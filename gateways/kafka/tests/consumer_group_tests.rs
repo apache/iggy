@@ -57,15 +57,18 @@ use tokio::time::{Instant, advance, timeout};
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::GatewayConfig;
+use iggy_gateway_kafka::auth::AuthenticatedPrincipal;
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig, SyncRequest};
+use iggy_gateway_kafka::protocol::acl::PrincipalPermissions;
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_DESCRIBE_GROUPS, API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT, API_KEY_JOIN_GROUP,
-    API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_SYNC_GROUP, BrokerAdvertise,
-    ERROR_FENCED_INSTANCE_ID, ERROR_GROUP_ID_NOT_FOUND, ERROR_GROUP_MAX_SIZE_REACHED,
-    ERROR_ILLEGAL_GENERATION, ERROR_INCONSISTENT_GROUP_PROTOCOL, ERROR_INVALID_GROUP_ID,
-    ERROR_INVALID_REQUEST, ERROR_INVALID_SESSION_TIMEOUT, ERROR_MEMBER_ID_REQUIRED, ERROR_NONE,
-    ERROR_REBALANCE_IN_PROGRESS, ERROR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
-    ERROR_UNKNOWN_MEMBER_ID, ERROR_UNKNOWN_SERVER_ERROR, GatewayState, handle_request_bounded,
+    API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_SYNC_GROUP, BrokerAdvertise, ConnectionState,
+    ERROR_FENCED_INSTANCE_ID, ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_GROUP_ID_NOT_FOUND,
+    ERROR_GROUP_MAX_SIZE_REACHED, ERROR_ILLEGAL_GENERATION, ERROR_INCONSISTENT_GROUP_PROTOCOL,
+    ERROR_INVALID_GROUP_ID, ERROR_INVALID_REQUEST, ERROR_INVALID_SESSION_TIMEOUT,
+    ERROR_MEMBER_ID_REQUIRED, ERROR_NONE, ERROR_REBALANCE_IN_PROGRESS,
+    ERROR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED, ERROR_UNKNOWN_MEMBER_ID,
+    ERROR_UNKNOWN_SERVER_ERROR, GatewayState, handle_connection_request, handle_request_bounded,
 };
 use iggy_gateway_kafka::protocol::header::response_header_version;
 
@@ -1871,6 +1874,189 @@ async fn given_a_running_group_when_describing_and_listing_should_report_members
     assert_eq!(classic.groups.len(), 1);
     let consumer_type = list_groups(&state, 5, &[], &["consumer"]).await;
     assert!(consumer_type.groups.is_empty());
+}
+
+// ── Permissions ─────────────────────────────────────────────────────────────
+
+/// The Iggy user that a connection signed in as, with `permissions`.
+fn signed_in(username: &str, permissions: PrincipalPermissions) -> AuthenticatedPrincipal {
+    AuthenticatedPrincipal {
+        username: username.to_owned(),
+        user: None,
+        permissions,
+        topic_reads: Arc::default(),
+        permissions_known: true,
+        cached_login: None,
+    }
+}
+
+/// Bob may poll messages, which is not a permission on a group. See `docs/ACL_MAPPING.md`.
+fn bob() -> AuthenticatedPrincipal {
+    signed_in(
+        "bob",
+        PrincipalPermissions {
+            poll_messages: true,
+            ..PrincipalPermissions::default()
+        },
+    )
+}
+
+/// The answer to one request of `principal`.
+async fn answer_to(
+    state: &GatewayState,
+    principal: &AuthenticatedPrincipal,
+    api_key: i16,
+    version: i16,
+    body: Bytes,
+) -> Bytes {
+    let connection = ConnectionState::default();
+    handle_connection_request(state, &connection, Some(principal), api_key, version, body)
+        .await
+        .expect_response("the gateway must answer")
+}
+
+/// The error code of a response that starts with `throttle_time_ms` and the code.
+fn code_after_throttle(body: Bytes) -> i16 {
+    let mut decoder = Decoder::new(body);
+    decoder.read_i32().unwrap();
+    decoder.read_i16().unwrap()
+}
+
+/// Kafka asks for `READ` on the group for each of these requests, also for a member that the
+/// request names by its instance id alone.
+#[tokio::test(start_paused = true)]
+async fn given_a_principal_that_may_read_no_topic_should_refuse_it_each_group_request() {
+    const INSTANCE: &str = "orders-1";
+    let state = test_state(immediate_config());
+    let alice = signed_in(
+        "alice",
+        PrincipalPermissions {
+            read_topics: true,
+            ..PrincipalPermissions::default()
+        },
+    );
+    let member = JoinGroupParams {
+        group_instance_id: Some(INSTANCE),
+        ..join_params("", &[("range", b"subscription")])
+    };
+    let joined = JoinResponse::decode(
+        JOIN_VERSION,
+        answer_to(
+            &state,
+            &alice,
+            API_KEY_JOIN_GROUP,
+            JOIN_VERSION,
+            build_join_group_request(JOIN_VERSION, &member),
+        )
+        .await,
+    );
+    assert_eq!((joined.error, joined.generation_id), (ERROR_NONE, 1));
+    let member_id = joined.member_id.as_str();
+    let assignment = SyncGroupParams {
+        group_id: GROUP,
+        member_id,
+        assignments: &[(member_id, b"partition-0")],
+        ..SyncGroupParams::default()
+    };
+    assert_eq!(
+        sync(&state, SYNC_VERSION, &assignment).await.error,
+        ERROR_NONE
+    );
+
+    for (api, api_key, version, body) in [
+        (
+            "JoinGroup",
+            API_KEY_JOIN_GROUP,
+            JOIN_VERSION,
+            build_join_group_request(JOIN_VERSION, &member),
+        ),
+        (
+            "SyncGroup",
+            API_KEY_SYNC_GROUP,
+            SYNC_VERSION,
+            build_sync_group_request(SYNC_VERSION, &assignment),
+        ),
+        (
+            "Heartbeat",
+            API_KEY_HEARTBEAT,
+            HEARTBEAT_VERSION,
+            build_heartbeat_request(HEARTBEAT_VERSION, GROUP, 1, member_id),
+        ),
+        (
+            "LeaveGroup",
+            API_KEY_LEAVE_GROUP,
+            LEAVE_VERSION,
+            build_leave_group_request(LEAVE_VERSION, GROUP, &[(member_id, None, None)]),
+        ),
+        (
+            "LeaveGroup by instance id",
+            API_KEY_LEAVE_GROUP,
+            LEAVE_VERSION,
+            build_leave_group_request(LEAVE_VERSION, GROUP, &[("", Some(INSTANCE), None)]),
+        ),
+    ] {
+        let answer = answer_to(&state, &bob(), api_key, version, body).await;
+        assert_eq!(
+            code_after_throttle(answer),
+            ERROR_GROUP_AUTHORIZATION_FAILED,
+            "{api}"
+        );
+    }
+
+    let described = describe(&state, 6, &[GROUP]).await;
+    let group = &described.groups[0];
+    let members: Vec<&str> = group
+        .members
+        .iter()
+        .map(|member| member.member_id.as_str())
+        .collect();
+    assert_eq!((group.state.as_str(), members), ("Stable", vec![member_id]));
+    assert_eq!(heartbeat(&state, 1, member_id).await, ERROR_NONE);
+}
+
+/// Kafka answers a group that the principal may not describe with a code, and leaves it out of
+/// the list. Iggy's `read_servers` is the cluster `DESCRIBE`, which lists each group.
+#[tokio::test(start_paused = true)]
+async fn given_a_principal_that_may_read_no_topic_should_show_it_groups_only_with_read_servers() {
+    let state = test_state(immediate_config());
+    two_member_group(&state).await;
+    let carol = signed_in(
+        "carol",
+        PrincipalPermissions {
+            read_servers: true,
+            ..PrincipalPermissions::default()
+        },
+    );
+    let mut described = Vec::new();
+    let mut listed = Vec::new();
+
+    for principal in [bob(), carol] {
+        let body = build_describe_groups_request(6, &[GROUP, "payments", GROUP], false);
+        let answer = answer_to(&state, &principal, API_KEY_DESCRIBE_GROUPS, 6, body).await;
+        described.push(DescribeResponse::decode(6, answer).groups);
+        let body = build_list_groups_request(5, &[], &[]);
+        let answer = answer_to(&state, &principal, API_KEY_LIST_GROUPS, 5, body).await;
+        listed.push(ListResponse::decode(5, answer));
+    }
+
+    let refused: Vec<(&str, i16, &str, usize)> = described[0]
+        .iter()
+        .map(|group| {
+            let (name, state) = (group.group_id.as_str(), group.state.as_str());
+            (name, group.error, state, group.members.len())
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (GROUP, ERROR_GROUP_AUTHORIZATION_FAILED, "", 0),
+            ("payments", ERROR_GROUP_AUTHORIZATION_FAILED, "", 0),
+        ]
+    );
+    assert_eq!((listed[0].error, listed[0].groups.len()), (ERROR_NONE, 0));
+    let shown = &described[1][0];
+    assert_eq!((shown.error, shown.members.len()), (ERROR_NONE, 2));
+    assert_eq!(listed[1].groups[0].group_id, GROUP);
 }
 
 #[tokio::test(start_paused = true)]

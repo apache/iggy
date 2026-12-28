@@ -185,3 +185,68 @@ async fn given_a_copy_of_the_first_segment_when_the_origin_answers_should_serve_
         "the exposed segment came from the origin"
     );
 }
+
+#[compio::test]
+async fn given_missing_copy_and_exposed_segments_when_polled_should_request_refresh_only_for_the_origin()
+ {
+    let bucket = tempfile::tempdir().unwrap();
+    let (_origin_directory, _origin, manifest) =
+        Box::pin(origin_in(&FsStore::new(bucket.path()))).await;
+    let empty = tempfile::tempdir().unwrap();
+    let (_directory, mut follower) = follower(Rc::new(FsStore::new(empty.path())));
+    let _ = follower.apply_peer_manifest(&manifest).unwrap();
+    let second = manifest.segments[1];
+    let copied = PartitionManifest {
+        floor: Some(manifest.segments[0].end_offset),
+        segments: vec![manifest.segments[0]],
+        ..manifest
+    };
+    follower.set_peer_copy(Some(copy_reads(
+        &empty,
+        &copied,
+        &[(second.start_offset, second.end_offset)],
+    )));
+    for (offset, origin) in [(0, false), (second.start_offset, true)] {
+        let read = plan(&mut follower, PollingStrategy::offset(offset), 1)
+            .execute()
+            .await;
+        assert_eq!(read.read_error, Some(IggyError::TieredReadFailed));
+        assert_eq!(
+            read.missing_remote_segment()
+                .map(|segment| segment.start_offset),
+            origin.then_some(offset),
+            "offset {offset}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_missing_local_copy_when_switching_to_the_origin_should_not_reuse_the_cached_copy_fault()
+ {
+    let bucket = tempfile::tempdir().unwrap();
+    let (_origin_directory, mut origin, manifest) =
+        Box::pin(origin_in(&FsStore::new(bucket.path()))).await;
+    let empty = tempfile::tempdir().unwrap();
+    let (_directory, mut follower) = follower(Rc::new(FsStore::new(bucket.path())));
+    let _ = follower.apply_peer_manifest(&manifest).unwrap();
+    let copied = PartitionManifest {
+        floor: Some(manifest.segments[0].end_offset),
+        segments: vec![manifest.segments[0]],
+        ..manifest
+    };
+    follower.set_peer_copy(Some(copy_reads(&empty, &copied, &[])));
+
+    let copy_miss = plan(&mut follower, PollingStrategy::offset(0), 1)
+        .execute()
+        .await;
+    assert_eq!(copy_miss.read_error, Some(IggyError::TieredReadFailed));
+    assert!(copy_miss.missing_remote_segment().is_none());
+
+    // Immediately after switching off the broken local copy, the origin store
+    // serves the segment without inheriting the cached local-copy failure.
+    follower.set_peer_copy(None);
+    let (_, count, messages) = Box::pin(polled(&mut follower, PollingStrategy::offset(0), 2)).await;
+    let (_, _, expected) = Box::pin(polled(&mut origin, PollingStrategy::offset(0), 2)).await;
+    assert_eq!(count, 2);
+    assert_eq!(messages, expected);
+}

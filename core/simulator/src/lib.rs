@@ -213,6 +213,10 @@ pub(crate) struct SimReplica {
     /// Copies their move left behind, with when that was first seen, in
     /// realtime micros.
     stranded_copies: RefCell<BTreeMap<IggyNamespace, u64>>,
+    /// Set once the transition driver told this node to leave the metadata
+    /// group. The next step stops it, as a server shuts down then.
+    #[cfg(test)]
+    departed: Rc<Cell<bool>>,
 }
 
 impl SimReplica {
@@ -263,6 +267,8 @@ impl SimReplica {
             group_offset_cleanups: Vec::new(),
             transition_reports: RefCell::default(),
             stranded_copies: RefCell::default(),
+            #[cfg(test)]
+            departed: Rc::default(),
         }
     }
 
@@ -1183,19 +1189,26 @@ impl Simulator {
         }
     }
 
-    /// [`Self::step`], with the replica that sent each reply.
-    ///
-    /// # Panics
-    /// As [`Self::step`].
-    pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
-        // Phase 0: Fire the pumps' consensus-tick timers (view change,
-        // retransmits) and run them to quiescence. Crashed replicas have no
-        // live pump tasks, so they are skipped implicitly.
+    /// Fire the pumps' consensus-tick timers (view change, retransmits) and run
+    /// them to quiescence. Crashed replicas have no live pump tasks, so they are
+    /// skipped implicitly.
+    fn tick_consensus(&mut self) {
+        #[cfg(test)]
+        self.stop_departed_replicas();
         self.wake_partitions_if_every_one_is_due();
         self.apply_throttles();
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
         self.persist_retirements();
+    }
+
+    /// [`Self::step`], with the replica that sent each reply.
+    ///
+    /// # Panics
+    /// As [`Self::step`].
+    pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
+        // Phase 0: Fire the pumps' consensus-tick timers.
+        self.tick_consensus();
         self.exchange_packets()
     }
 
@@ -2120,6 +2133,8 @@ impl Simulator {
             group_offset_cleanups,
             transition_reports: RefCell::default(),
             stranded_copies: RefCell::default(),
+            #[cfg(test)]
+            departed: Rc::default(),
         };
 
         self.rejoin_replica(replica_index, materialized_namespaces, metadata_lost);
@@ -2148,6 +2163,17 @@ impl Simulator {
         let recovered_state = superblock
             .read_latest_sync()
             .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
+        let interrupted_entry = replica::interrupted_entry(
+            &self.replicas[idx].system_path,
+            self.replicas[idx].data_dir.as_deref(),
+            replica_index,
+            metadata_journal,
+            recovered_state.as_ref(),
+        );
+        if let Some(entered) = &interrupted_entry {
+            superblock.write_sync(entered.to_bytes());
+        }
+        let recovered_state = interrupted_entry.or(recovered_state);
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
@@ -2647,7 +2673,9 @@ impl Simulator {
                     .metadata()
                     .consensus
                     .as_ref()?;
-                Some(consensus.primary_index(consensus.view()))
+                consensus
+                    .members()
+                    .node(consensus.primary_index(consensus.view()))
             })
     }
 
@@ -3159,6 +3187,9 @@ mod membership_growth_tests;
 mod partition_move_tests;
 
 #[cfg(test)]
+mod membership_recovery_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -3195,6 +3226,12 @@ mod partition_repair_driver_tests;
 
 #[cfg(test)]
 mod metadata_repair_driver_tests;
+
+#[cfg(test)]
+mod metadata_acked_suffix_tests;
+
+#[cfg(test)]
+mod metadata_primary_tests;
 
 #[cfg(test)]
 mod metadata_read_frontier_tests;

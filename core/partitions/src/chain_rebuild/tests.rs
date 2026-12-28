@@ -693,9 +693,19 @@ fn given_a_store_without_checksums_when_the_manifest_does_not_list_the_segment_s
 }
 
 #[test]
-fn given_a_missing_or_partial_index_when_rebuilding_should_refuse() {
+fn given_a_log_without_a_hint_when_rebuilding_should_keep_the_recorded_range() {
+    let mut view = view(&[(0, 9), (10, 19)], 0, 20);
+    view.listed.get_mut(&10).unwrap().index_size = None;
+    let local = Local::new(20, 0, Some(19));
+    assert_eq!(
+        local.rebuild(&view).unwrap().records,
+        [remote(0, 9), remote(10, 19)]
+    );
+}
+
+#[test]
+fn given_an_empty_or_partial_index_when_rebuilding_should_refuse() {
     for (index_size, reason) in [
-        (None, ChainLostReason::MissingIndex { start: 10 }),
         (Some(0), ChainLostReason::IndexSize { start: 10, size: 0 }),
         (
             Some(INDEX_BYTES + 1),
@@ -1147,9 +1157,9 @@ fn given_local_sealed_segments_stored_as_they_end_when_rebuilding_should_record_
 }
 
 #[test]
-fn given_a_local_sealed_segment_whose_stored_index_is_missing_empty_or_partial_when_rebuilding_should_not_confirm_it()
+fn given_a_local_sealed_segment_whose_stored_index_is_empty_or_partial_when_rebuilding_should_not_confirm_it()
  {
-    for index_size in [None, Some(0), Some(INDEX_BYTES + 1)] {
+    for index_size in [Some(0), Some(INDEX_BYTES + 1)] {
         let mut view = view(&[(0, 9), (10, 19)], 0, 10);
         if let Some(listed) = view.listed.get_mut(&10) {
             listed.index_size = index_size;

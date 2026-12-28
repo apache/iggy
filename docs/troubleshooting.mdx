@@ -88,6 +88,12 @@ The name is missing from the message because of a known bug where error details 
 
 Make sure that the client matches the server's protocol. Server 0.10.0 uses client protocol 0.12.2 and rejects incompatible clients during login. A malformed old client can report a disconnect rather than a useful compatibility error.
 
+Rust SDK 0.12.1-edge.11 and later limit the sign-in that runs when the client connects, for example with credentials in its connection string, to 30 seconds. The 30 seconds start when the first endpoint completes the transport handshake, which is the TCP connection and also the TLS handshake when TLS is on. When the client knows several endpoints, each endpoint except the last gets an even share of the time left, at most 5 seconds, so a later endpoint still gets its turn. If no endpoint signs in by then, `connect` fails with `Request transiently not accepted; retry, on any replica` (error code 58), the same error as an explicit login that runs out of time. This usually means that the process on that address is not a server that this client supports.
+
+In these builds, a connection or a TLS handshake that fails before that point does not count toward the 30 seconds. Each attempt ends after 2 seconds, and the client tries again under the reconnection policy, which `reconnection_max_retries` and `reconnection_interval` set (see [Connection strings](/docs/sdk/connection-strings#tcp-options)). The default policy retries without a limit. Thus `connect` keeps trying a server that accepts the TCP connection but never completes the TLS handshake. To make `connect` fail with `Cannot establish connection` (error code 9) instead, set `reconnection_max_retries`.
+
+Rust SDK 0.12.0 has no limit for the whole sign-in. Each login attempt gets its own timeout of 30 seconds. After a timeout, the client starts a new attempt under the reconnection policy and sends another login, without a limit by default. The TCP client of 0.12.0 sets the retry limit with `reconnection_retries` and rejects `reconnection_max_retries` with `InvalidConnectionString`. To make `connect` stop on 0.12.0, set `reconnection_retries`.
+
 Use Rust SDK 0.12.0 or Python SDK 0.10.0 with this server. See [Server compatibility](/docs/sdk/introduction#server-compatibility) for the other languages. Also make sure that credentials match the stored account, not just the current bootstrap environment.
 
 ## NUMA memory binding fails

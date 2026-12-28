@@ -98,7 +98,10 @@ async fn given_a_recorded_voter_endpoint_that_changed_when_restarting_should_nam
     assert!(refused.to_string().contains(JOIN_RECORD_FILE), "{refused}");
     assert_eq!(
         JoinRecord::load(directory.path()).expect("readable"),
-        Some(admitted)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..admitted
+        })
     );
 }
 
@@ -148,7 +151,10 @@ async fn given_a_joiner_when_preflighting_should_require_an_existing_admission_w
     offline.cluster.join.operation_id = OPERATION + 1;
     assert_eq!(
         inspect_join_record(&offline, Some(SLOT)).await.unwrap(),
-        Some(admitted)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..admitted
+        })
     );
     offline.cluster.join.enabled = false;
     assert!(matches!(
@@ -195,9 +201,20 @@ async fn given_admitted_node_or_its_full_disk_clone_when_restarting_without_the_
             .await
             .expect("boots from its record")
             .expect("a joiner");
-        assert_eq!(reused, admitted);
+        assert_eq!(
+            reused,
+            JoinRecord {
+                disk_minted: false,
+                ..admitted.clone()
+            }
+        );
     }
     assert_eq!(authority.calls.get(), calls, "no seed is asked again");
+
+    std::fs::remove_file(original.path().join(JOIN_RECORD_FILE)).expect("move the record aside");
+    let rejoined = admit(&original, seed).await;
+    assert_eq!(rejoined.storage_incarnation, admitted.storage_incarnation);
+    assert!(!rejoined.disk_minted, "the disk had an earlier life");
 }
 
 #[compio::test]
@@ -233,7 +250,10 @@ async fn given_admitted_node_at_a_new_endpoint_when_booting_should_refuse_before
     );
     assert_eq!(
         JoinRecord::load(directory.path()).expect("readable"),
-        Some(admitted)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..admitted
+        })
     );
 }
 
@@ -262,6 +282,32 @@ async fn given_a_wrong_secret_or_an_operation_bound_to_another_disk_when_a_fresh
         assert!(!fresh_disk.path().join(JOIN_RECORD_FILE).exists());
     }
     assert_eq!(authority.bound(), Some(admitted.storage_incarnation));
+}
+
+#[compio::test]
+async fn given_a_disk_that_its_slot_released_when_joining_should_ask_for_an_empty_data_directory() {
+    let directory = tempdir().expect("data directory");
+    let authority = ModelAuthority::new(SLOT);
+    authority.disk_released.set(true);
+    let seed = spawn_seed(CLUSTER_SECRET, authority.clone()).await;
+
+    let refused = join_with(&joiner_config(&directory, &[seed]), Some(SLOT), SCHEDULE)
+        .await
+        .expect_err("the seed refuses the disk");
+
+    assert!(
+        matches!(
+            &refused,
+            JoinError::DiskReleased {
+                operation_id: OPERATION,
+                slot: SLOT,
+                directory: named,
+            } if named == directory.path()
+        ),
+        "{refused}"
+    );
+    assert_eq!(authority.bound(), None);
+    assert!(!directory.path().join(JOIN_RECORD_FILE).exists());
 }
 
 #[compio::test]
@@ -294,7 +340,8 @@ async fn given_a_join_record_copied_to_a_disk_of_another_identity_when_booting_s
     let [bare, minted, voter] = [(); 3].map(|()| tempdir().expect("data directory"));
     let fresh = storage_identity::load_or_mint(minted.path(), cluster_id, SLOT)
         .await
-        .expect("a freshly minted identity of the same slot");
+        .expect("a freshly minted identity of the same slot")
+        .identity;
     storage_identity::load_or_mint(voter.path(), cluster_id, 0)
         .await
         .expect("the identity of voter 0");
@@ -360,7 +407,8 @@ async fn given_another_replica_id_than_the_reserved_slot_when_joining_should_bin
     let cluster_id = auth::cluster_domain_id(&shipped_config().cluster.name);
     let identity = storage_identity::load_or_mint(directory.path(), cluster_id, SLOT)
         .await
-        .expect("identity");
+        .expect("identity")
+        .identity;
     let path = directory.path().join(STORAGE_IDENTITY_FILE);
     for bound in [None, Some(identity.storage_incarnation)] {
         let authority = ModelAuthority::new(SLOT + 1);
@@ -463,10 +511,14 @@ async fn given_node_absent_from_every_roster_when_joining_should_skip_seeds_that
     .expect("identity")
     .expect("minted before the first attempt");
     assert_eq!(record.storage_incarnation, identity.storage_incarnation);
+    assert!(record.disk_minted);
     assert_eq!(authority.bound(), Some(identity.storage_incarnation));
     assert_eq!(
         JoinRecord::load(directory.path()).expect("readable"),
-        Some(record)
+        Some(JoinRecord {
+            disk_minted: false,
+            ..record
+        })
     );
 }
 
@@ -497,6 +549,7 @@ struct ModelAuthority {
     slot: u8,
     endpoint: ReplicaEndpoint,
     bound: RefCell<Option<StorageIncarnation>>,
+    disk_released: Cell<bool>,
     calls: Cell<usize>,
 }
 
@@ -507,6 +560,7 @@ impl ModelAuthority {
             slot,
             endpoint: ENDPOINT.parse().expect("endpoint"),
             bound: RefCell::new(None),
+            disk_released: Cell::new(false),
             calls: Cell::new(0),
         })
     }
@@ -540,6 +594,9 @@ impl JoinAuthority for ModelAuthority {
         }
         if request.endpoint != self.endpoint {
             return JoinDecision::Refused(JoinRefusal::EndpointMismatch);
+        }
+        if self.disk_released.get() {
+            return JoinDecision::Refused(JoinRefusal::DiskReleased);
         }
         if bound.is_none() {
             self.bound.replace(Some(request.storage_incarnation));

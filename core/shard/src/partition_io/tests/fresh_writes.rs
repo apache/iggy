@@ -376,11 +376,15 @@ pub(super) fn fresh_objects(store: &MemoryStore) -> Vec<u128> {
     objects
 }
 
+fn request_test_sweep(owner: &IoTestShard, at: IggyTimestamp) {
+    owner.request_sweep_fresh_objects_at(IggyTimestamp::now(), at.as_micros());
+}
+
 /// Run one sweep at `now` to the answer of every shard, and let the delete
 /// it started end.
 pub(super) async fn sweep(owner: &IoTestShard, now: IggyTimestamp) {
     let settled = owner.fresh_sweeps_settled();
-    owner.request_sweep_fresh_objects(now);
+    request_test_sweep(owner, now);
     until(owner, |owner| owner.fresh_sweeps_settled() > settled).await;
     // The delete runs inline in the memory store, and its result is one
     // frame behind.

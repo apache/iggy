@@ -69,6 +69,10 @@ impl ObjectStore for Shared {
         self.0.delete(keys).await
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        self.0.delete_if_match(key, etag).await
+    }
+
     async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
         self.0.list(request).await
     }
@@ -362,6 +366,8 @@ async fn given_objects_a_committed_offset_kept_when_the_consumer_moves_past_them
         .await,
         Some(ObjectDeleteWork::Delete {
             start_offsets: SEALED.map(|(start_offset, _)| start_offset).to_vec(),
+            retry_etags: BTreeMap::new(),
+            bound: watermark,
         })
     );
     assert_eq!(store.keys(), Vec::<String>::new());
@@ -392,6 +398,8 @@ async fn given_a_delete_that_waits_to_run_when_a_consumer_rewinds_should_keep_th
         job.work,
         ObjectDeleteWork::Delete {
             start_offsets: SEALED.map(|(start_offset, _)| start_offset).to_vec(),
+            retry_etags: BTreeMap::new(),
+            bound: watermark,
         }
     );
 
