@@ -1526,7 +1526,8 @@ which runs the periodic rounds too, is the lowest shard that owns
 partitions: shard 0, or shard 1 when
 `[cluster.coordinator] skip_shard_zero_for_partitions` keeps the partitions
 off shard 0. Only it and the shards above it take part in a round, so with
-that setting no round waits for shard 0. A stall of shard 0 longer than the
+that setting no round waits for shard 0. A client connected to shard 0 still
+gets its reply through that shard. A stall of shard 0 longer than the
 metadata freshness limit `K` (8 seconds by default, see
 [Metadata freshness and counters](#metadata-freshness-and-counters)) still
 makes every shard of a multi-replica node refuse new stores with 58
