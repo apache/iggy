@@ -39,10 +39,13 @@ use super::follow::{
     AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, SkipReason, Step,
 };
 use super::task::{plain_reads_for, probed};
-use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
+use super::{
+    BucketFence, Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState,
+};
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
-use crate::{LifecycleFrame, ShardFrame};
+use crate::peers::{PeerIdentity, PeerStatus, SharedPeerStatus};
+use crate::{LifecycleFrame, PartitionRead, PartitionReadReply, ShardFrame, channel};
 
 /// One batch record of `count` messages from `base_offset`, starting at its
 /// message `first_delta` as a read that began inside the batch returns it.
@@ -694,6 +697,10 @@ fn given_the_pumps_answer_to_a_handover_when_handled_should_stop_only_once_prima
         follow.after_handover(Some(HandoverStop::Malformed), NextRead::Now),
         AfterHandover::Read(NextRead::AfterBackoff)
     ));
+    assert!(matches!(
+        follow.after_handover(Some(HandoverStop::BucketFenced), NextRead::Now),
+        AfterHandover::Read(NextRead::Now)
+    ));
 }
 
 #[test]
@@ -789,7 +796,7 @@ async fn given_pulled_batches_when_the_pump_takes_their_handover_should_propose_
         },
     ];
 
-    let outcome = shard.hand_over(namespace, 7, handovers).unwrap();
+    let outcome = shard.hand_over(namespace, 7, handovers, None).unwrap();
     let ShardFrame::Lifecycle(LifecycleFrame::LinkedHandover { ticket }) =
         inbox.try_recv().unwrap()
     else {
@@ -817,7 +824,7 @@ async fn given_a_gap_that_the_log_no_longer_starts_at_when_handed_over_should_re
     }];
 
     let outcome = shard
-        .propose_linked(IggyNamespace::new(0, 0, 0), 7, handovers)
+        .propose_linked(IggyNamespace::new(0, 0, 0), 7, handovers, None)
         .await;
 
     assert!(outcome.proposed.is_empty());
@@ -846,6 +853,7 @@ async fn given_a_replica_that_is_not_the_primary_when_handed_over_should_propose
                 batch: batch(0, 1),
                 gap: HandoverGap::Next,
             }],
+            None,
         )
         .await;
 
@@ -867,11 +875,85 @@ async fn given_another_incarnation_when_handed_over_should_propose_nothing() {
                 batch: batch(0, 1),
                 gap: HandoverGap::Next,
             }],
+            None,
         )
         .await;
 
     assert!(outcome.proposed.is_empty());
     assert!(matches!(outcome.stop, Some(HandoverStop::Gone)));
+}
+
+#[compio::test]
+async fn given_a_bucket_handover_when_a_recovery_probe_arrives_before_pump_should_propose_nothing()
+{
+    const RETIRED: u128 = 0x55;
+    let (shard, inbox) = shard_with_linked_partition(0);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let status = SharedPeerStatus::default();
+    status.set(PeerStatus {
+        identity: PeerIdentity::Verified {
+            cluster_uid: RETIRED,
+        },
+        unreachable: false,
+        retired: false,
+    });
+    let fence = BucketFence::new(status.clone(), RETIRED);
+    let outcome = shard
+        .hand_over(
+            namespace,
+            7,
+            vec![Handover {
+                batch: batch(0, 2),
+                gap: HandoverGap::Next,
+            }],
+            Some(fence),
+        )
+        .unwrap();
+    let ShardFrame::Lifecycle(LifecycleFrame::LinkedHandover { ticket }) =
+        inbox.try_recv().unwrap()
+    else {
+        panic!("a handover frame");
+    };
+    // While the handover sits parked in the shard inbox, a recovery probe
+    // arrives on another shard and fences bucket catch-up, and Uncommitted
+    // must also see the parked handover before the pump runs it.
+    let (reply, replies) = channel(1);
+    shard
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+    assert!(
+        matches!(
+            replies.try_recv().unwrap(),
+            PartitionReadReply::Uncommitted {
+                pending: true,
+                created_revision: 7
+            }
+        ),
+        "a parked handover must mark the shadow partition unsettled"
+    );
+    assert!(status.note_recovery_probe(RETIRED, Instant::now()));
+
+    shard.on_linked_handover(ticket).await;
+    let outcome = outcome.await.unwrap();
+
+    assert!(outcome.proposed.is_empty());
+    assert!(matches!(outcome.stop, Some(HandoverStop::BucketFenced)));
+    assert_eq!(next_offset(&shard), 0);
+
+    let (reply, replies) = channel(1);
+    shard
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+    assert!(
+        matches!(
+            replies.try_recv().unwrap(),
+            PartitionReadReply::Uncommitted {
+                pending: false,
+                created_revision: 7
+            }
+        ),
+        "once the fenced handover drops, the settled primary has nothing pending"
+    );
 }
 
 #[test]

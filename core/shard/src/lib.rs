@@ -853,13 +853,14 @@ pub enum PartitionRead {
         /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
-    /// Whether the replica holds a batch of messages that it prepared and
-    /// has not committed yet, or one queued for its pipeline, or committed
-    /// ops outside its pipeline that it has not applied yet, as a primary
-    /// that just took over does. Only a primary fills its pipeline, so a
-    /// backup counts only what it has to apply, whatever its journal holds
-    /// past its commit. The owner answers at once, and one that holds no
-    /// built copy of the partition answers `NotFound`.
+    /// Whether the replica is unsettled for origin recovery: not a settled
+    /// acting primary, holds a batch of messages it prepared and has not
+    /// committed yet, has one queued or parked for handover, or has committed
+    /// ops outside its pipeline that it has not applied yet. A backup or
+    /// recovering replica answers `pending: true` so a view change before the
+    /// follow-up read cannot mistake it for settled. The owner answers at
+    /// once, and one that holds no built copy of the partition answers
+    /// `NotFound`.
     Uncommitted,
 }
 

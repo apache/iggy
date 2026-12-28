@@ -39,7 +39,8 @@ use crate::{
 };
 use consensus::client_table::SessionAttachment;
 use consensus::{
-    Consensus, MetadataHandle, PartitionsHandle, Pipeline, is_partition_receipt_operation,
+    Consensus, MetadataHandle, PartitionsHandle, Pipeline, Sequencer,
+    is_partition_receipt_operation,
 };
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
@@ -801,32 +802,45 @@ where
         })
     }
 
-    /// The reply to a [`PartitionRead::Uncommitted`]. A primary holds the
-    /// batches it prepared and has not committed in its pipeline, and the
-    /// ones that wait for a slot there in its request queue. The other
-    /// operations of a partition, such as a store of a consumer offset, append no
-    /// message, so consumers of the partition do not hold the answer back.
-    ///
-    /// A primary that took over rebuilds its pipeline past the commit of its
-    /// group and applies the committed ops below it from its journal, so its
-    /// reads end below batches that commit with no entry in the pipeline. It
-    /// counts as pending until it applied them, whatever their operation:
-    /// it refuses requests meanwhile, so consumers do not prolong that.
+    /// The reply to a [`PartitionRead::Uncommitted`]. Only a settled acting
+    /// primary with no uncommitted message batches, no unapplied committed
+    /// operations outside its pipeline, and no parked or in-flight linked
+    /// handovers answers `pending: false`. A backup, a replica in view change
+    /// or state transfer, or one whose linked log holds uncommitted writes
+    /// answers `pending: true`: a backup can become primary and commit an
+    /// already-prepared batch before the caller reads the shadow.
     fn uncommitted_reply(&self, namespace: IggyNamespace) -> PartitionReadReply {
         self.plane
             .partitions()
             .with_partition(&namespace, |partition| {
+                let created_revision = partition.created_revision();
                 let consensus = partition.consensus();
                 let (commit_min, commit_max) = (consensus.commit_min(), consensus.commit_max());
-                let pending = consensus.with_pipeline(|pipeline| {
-                    pipeline.holds_operation(Operation::SendMessages)
-                        || (commit_min < commit_max
-                            && (pipeline.entry_by_op(commit_min + 1).is_none()
-                                || pipeline.entry_by_op(commit_max).is_none()))
-                });
+                let seq = consensus.sequencer().current_sequence();
+                let pending = !consensus.is_acting_primary()
+                    || !consensus.applied_view_start()
+                    || consensus.is_transferring()
+                    || consensus.view_log_is_pending()
+                    || consensus.view_log_unproven()
+                    || consensus.has_observed_newer_view()
+                    || partition.view_fenced()
+                    || partition.requires_state_transfer()
+                    || partition.read_history_is_changing()
+                    || partition.sealed_source()
+                    || partition.fatal().is_some()
+                    || (partition.is_linked()
+                        && partition.mint_frontier() > partition.offset_frontier())
+                    || self.link_handovers.has_pending(namespace, created_revision)
+                    || consensus.with_pipeline(|pipeline| {
+                        pipeline.holds_operation(Operation::SendMessages)
+                            || (commit_min < commit_max
+                                && (pipeline.entry_by_op(commit_min + 1).is_none()
+                                    || pipeline.entry_by_op(commit_max).is_none()))
+                            || (seq > commit_max && pipeline.entry_by_op(seq).is_none())
+                    });
                 PartitionReadReply::Uncommitted {
                     pending,
-                    created_revision: partition.created_revision(),
+                    created_revision,
                 }
             })
             .unwrap_or(PartitionReadReply::NotFound)

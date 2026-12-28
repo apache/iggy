@@ -423,6 +423,11 @@ impl PartitionFollow {
             Some(HandoverStop::NoRoom(rest)) => AfterHandover::WaitForRoom(rest),
             Some(HandoverStop::Refused(error)) => AfterHandover::Read(self.on_refused(error)),
             Some(HandoverStop::Malformed) => AfterHandover::Read(self.on_not_accepted()),
+            Some(HandoverStop::BucketFenced) => {
+                let _: Option<FetchedBatch> = self.assembler.reset();
+                self.gap = None;
+                AfterHandover::Read(NextRead::Now)
+            }
         }
     }
 

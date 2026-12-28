@@ -77,6 +77,7 @@ impl LinkedLogs for Logs {
         _: IggyNamespace,
         _: u64,
         handovers: Vec<Handover>,
+        _: Option<crate::link_pulls::BucketFence>,
     ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>> {
         if !self.room.get() {
             return Err(handovers);

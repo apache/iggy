@@ -1186,26 +1186,33 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     /// Hand the pending batches of a partition to the pump. The rest of a
     /// read of the bucket that waited for room goes only while the bucket
-    /// still gives batches, see [`bucket_gives`].
+    /// still gives batches, see [`crate::link_pulls::BucketFence::allows`].
     fn hand_over(&mut self, partition_id: u32) {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
         };
-        if pulled.pending_source == Source::Bucket
-            && !pulled.pending.is_empty()
-            && !bucket_gives(&*self.logs, &self.key)
-        {
-            pulled.pending.clear();
-            pulled
-                .catch_up
-                .pause(Instant::now(), self.settings.bucket_pause);
-            return self.after(partition_id, NextRead::Now);
-        }
+        let bucket_fence = if pulled.pending_source == Source::Bucket {
+            let fence = self
+                .logs
+                .peer_bucket(&self.key.origin)
+                .map(|bucket| bucket.fence(self.key.cluster_uid));
+            if !pulled.pending.is_empty() && fence.as_ref().is_none_or(|fence| !fence.allows()) {
+                pulled.pending.clear();
+                pulled
+                    .catch_up
+                    .pause(Instant::now(), self.settings.bucket_pause);
+                return self.after(partition_id, NextRead::Now);
+            }
+            fence
+        } else {
+            None
+        };
         let handovers = std::mem::take(&mut pulled.pending);
         match self.logs.hand_over(
             pulled.member.namespace,
             pulled.member.created_revision,
             handovers,
+            bucket_fence,
         ) {
             Ok(outcome) => {
                 pulled.phase = Phase::HandingOver;
@@ -1265,6 +1272,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                 namespace_raw = pulled.member.namespace.inner(),
                 "a pulled batch does not fit in a request of the linked shadow partition"
             );
+        }
+        if matches!(outcome.stop, Some(HandoverStop::BucketFenced)) {
+            pulled
+                .catch_up
+                .pause(Instant::now(), self.settings.bucket_pause);
         }
         let then = std::mem::replace(&mut pulled.then, NextRead::Now);
         let next = match pulled.follow.after_handover(outcome.stop, then) {
@@ -1754,16 +1766,6 @@ pub(super) const fn probed(
         current_offset: polled.current_offset,
         found: polled.messages_count > 0,
     })
-}
-
-/// Whether the origin's bucket may still give the shadows of `key` batches
-/// that were read from it, see [`PeerBucket::reads`]. A successor of the
-/// origin's cluster can ask this node about a shadow while a read is out,
-/// or while what it brought waits for the pump, and it restarts the
-/// partition past what the shadow held when it asked.
-fn bucket_gives<L: LinkedLogs>(logs: &L, key: &TopicKey) -> bool {
-    logs.peer_bucket(&key.origin)
-        .is_some_and(|bucket| bucket.reads(key.cluster_uid))
 }
 
 /// A partition that a read named and whose answer is missing.

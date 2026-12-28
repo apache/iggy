@@ -212,6 +212,84 @@ async fn given_a_primary_with_a_prepare_that_appends_no_message_when_asked_shoul
 }
 
 #[compio::test]
+async fn given_a_backup_or_view_changing_replica_when_asked_for_uncommitted_should_report_pending()
+{
+    const CREATED_REVISION: u64 = 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let config = partitions_config();
+    let consensus = VsrConsensus::new(
+        1,
+        1,
+        3,
+        namespace.inner(),
+        bus.clone(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut backup = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        config.segment_size,
+    );
+    backup.set_created_revision(CREATED_REVISION);
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), CREATED_REVISION),
+    );
+    owner.plane.partitions().insert(namespace, backup);
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+    assert!(
+        matches!(
+            replies.try_recv().unwrap(),
+            PartitionReadReply::Uncommitted {
+                pending: true,
+                created_revision: CREATED_REVISION
+            }
+        ),
+        "a backup must answer pending so a view change before fetch cannot mistake it for settled"
+    );
+
+    // An acting primary with a deferred view transition must also report pending.
+    let (mut primary, _) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let revision = primary.created_revision();
+    let message = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.view = 1;
+            header.replica = 1;
+        });
+    primary.defer_view_transition(server_common::MessageBag::StartViewChange(message));
+    owner.plane.partitions().remove(&namespace);
+    owner.plane.partitions().insert(namespace, primary);
+    owner
+        .shards_table
+        .insert(namespace, PartitionLocation::new(ShardId::new(0), revision));
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+    assert!(
+        matches!(
+            replies.try_recv().unwrap(),
+            PartitionReadReply::Uncommitted {
+                pending: true,
+                created_revision
+            } if created_revision == revision
+        ),
+        "a primary with a deferred view transition must report pending"
+    );
+}
+
+#[compio::test]
 async fn given_deleted_history_when_retirement_read_names_old_incarnation_should_refuse_replacement()
  {
     const ORIGINAL_REVISION: u64 = 7;

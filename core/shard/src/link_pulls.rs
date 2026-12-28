@@ -78,7 +78,7 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame};
 use iggy_binary_protocol::PrepareHeader;
 
-pub use bucket::PeerBucket;
+pub use bucket::{BucketFence, PeerBucket};
 pub(crate) use follow::PullState;
 pub use follow::{Handover, HandoverGap};
 
@@ -218,6 +218,9 @@ pub enum HandoverStop {
     Refused(LinkedAppendError),
     /// The batch is not one the partition can append.
     Malformed,
+    /// A recovery probe or identity change stopped bucket catch-up for this
+    /// handover before all of its batches were proposed.
+    BucketFenced,
 }
 
 /// What the pump did with a handover.
@@ -251,8 +254,10 @@ pub trait LinkedLogs: 'static {
     /// Current leadership and offsets for this partition incarnation.
     fn linked_log(&self, namespace: IggyNamespace, created_revision: u64) -> LinkedLogView;
 
-    /// Hand `handovers` to the pump. `Err` gives them back when the pump's
-    /// inbox is full.
+    /// Hand `handovers` to the pump. `bucket_fence` is set for batches read
+    /// from the origin's bucket, so the pump stops proposing them if a
+    /// recovery probe or identity change arrived before or during the
+    /// handover. `Err` gives them back when the pump's inbox is full.
     ///
     /// # Errors
     /// The handovers, when the inbox refused the frame.
@@ -261,6 +266,7 @@ pub trait LinkedLogs: 'static {
         namespace: IggyNamespace,
         created_revision: u64,
         handovers: Vec<Handover>,
+        bucket_fence: Option<BucketFence>,
     ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>>;
 
     /// Run a pull task on the executor that owns this shard.
@@ -273,13 +279,57 @@ pub trait LinkedLogs: 'static {
 #[derive(Default)]
 pub(crate) struct LinkHandovers {
     parked: RefCell<HashMap<u64, ParkedHandover>>,
+    /// Partition incarnations whose handover was popped from `parked` and is
+    /// still proposing batches on the pump.
+    active: RefCell<Vec<(IggyNamespace, u64)>>,
     tickets: Cell<u64>,
+}
+
+impl LinkHandovers {
+    /// Whether this shard holds parked or in-flight linked batches waiting to
+    /// be proposed for `namespace` at `created_revision`.
+    pub(crate) fn has_pending(&self, namespace: IggyNamespace, created_revision: u64) -> bool {
+        self.parked.borrow().values().any(|parked| {
+            parked.namespace == namespace && parked.created_revision == created_revision
+        }) || self
+            .active
+            .borrow()
+            .contains(&(namespace, created_revision))
+    }
+
+    fn activate(&self, namespace: IggyNamespace, created_revision: u64) -> ActiveHandover<'_> {
+        self.active.borrow_mut().push((namespace, created_revision));
+        ActiveHandover {
+            handovers: self,
+            namespace,
+            created_revision,
+        }
+    }
+}
+
+struct ActiveHandover<'a> {
+    handovers: &'a LinkHandovers,
+    namespace: IggyNamespace,
+    created_revision: u64,
+}
+
+impl Drop for ActiveHandover<'_> {
+    fn drop(&mut self) {
+        let mut active = self.handovers.active.borrow_mut();
+        if let Some(position) = active
+            .iter()
+            .position(|entry| *entry == (self.namespace, self.created_revision))
+        {
+            let _: (IggyNamespace, u64) = active.swap_remove(position);
+        }
+    }
 }
 
 struct ParkedHandover {
     namespace: IggyNamespace,
     created_revision: u64,
     handovers: Vec<Handover>,
+    bucket_fence: Option<BucketFence>,
     done: oneshot::Sender<HandoverOutcome>,
 }
 
@@ -414,6 +464,7 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         handovers: Vec<Handover>,
+        bucket_fence: Option<BucketFence>,
     ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>> {
         let Some(sender) = self.senders.get(usize::from(self.id)) else {
             return Err(handovers);
@@ -427,6 +478,7 @@ where
                 namespace,
                 created_revision,
                 handovers,
+                bucket_fence,
                 done,
             },
         );
@@ -461,8 +513,16 @@ where
         let Some(parked) = self.link_handovers.parked.borrow_mut().remove(&ticket) else {
             return;
         };
+        let _active = self
+            .link_handovers
+            .activate(parked.namespace, parked.created_revision);
         let outcome = self
-            .propose_linked(parked.namespace, parked.created_revision, parked.handovers)
+            .propose_linked(
+                parked.namespace,
+                parked.created_revision,
+                parked.handovers,
+                parked.bucket_fence.as_ref(),
+            )
             .await;
         let _: Option<()> = parked.done.send(outcome).ok();
     }
@@ -472,6 +532,7 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         handovers: Vec<Handover>,
+        bucket_fence: Option<&BucketFence>,
     ) -> HandoverOutcome
     where
         MJ: JournalHandle,
@@ -486,6 +547,9 @@ where
             let Some(handover) = handovers.next() else {
                 break None;
             };
+            if bucket_fence.is_some_and(|fence| !fence.allows()) {
+                break Some(HandoverStop::BucketFenced);
+            }
             let gap = {
                 let partitions = self.plane.partitions();
                 let Some(partition) = partitions
