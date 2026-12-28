@@ -58,11 +58,12 @@ class ConsumerOffsetsHttpClientTest extends ConsumerOffsetsClientBaseTest {
         var offsets = client.consumerOffsets();
 
         // when / then
-        assertRefusedAsUnavailable(() ->
-                offsets.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group, BigInteger.ZERO));
+        assertRefusedAsUnavailable(
+                () -> offsets.storeConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group, BigInteger.ZERO));
         assertRefusedAsUnavailable(() -> offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group));
         assertRefusedAsUnavailable(() -> offsets.deleteConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), group));
-        assertThat(offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), plainConsumer)).isEmpty();
+        assertThat(offsets.getConsumerOffset(STREAM_NAME, TOPIC_NAME, Optional.of(0L), plainConsumer))
+                .isEmpty();
     }
 
     private static void assertRefusedAsUnavailable(ThrowingCallable call) {
