@@ -188,9 +188,7 @@ where
         (
             self.poll_history,
             PollVisibility {
-                offset: self
-                    .offset_space
-                    .committed_seeded
+                offset: (self.offset_space.committed_seeded && !self.peer_log_awaiting_replay())
                     .then(|| self.offset.load(Ordering::Acquire)),
                 committed_bytes: self.committed_bytes,
             },
