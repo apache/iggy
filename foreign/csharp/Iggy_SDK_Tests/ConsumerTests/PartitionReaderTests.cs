@@ -3142,7 +3142,7 @@ public sealed class PartitionReaderTests
     {
         // The doubled wait of the old session must outlast the sync that finds the new session within a second.
         var retryInterval = TimeSpan.FromSeconds(2);
-        using var cluster = new ReaderCluster(1) { Assignment = [1], HoldFetches = true };
+        using var cluster = new ReaderCluster(1) { Assignment = [1], HoldFetches = true, HoldPolls = true };
         cluster.NotOwned.Add(1);
         using var client = await cluster.ConnectAsync();
         var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
@@ -3150,32 +3150,34 @@ public sealed class PartitionReaderTests
             .WithRetryInterval(retryInterval).BuildAsync(Token);
         try
         {
-            int Reads() => cluster.Fetches.Count + cluster.Polls.Count;
+            bool ReadHeld() => cluster.HeldFetches == 1 || cluster.HeldPolls.Count == 1;
 
             // After its second refusal in a row the partition waits two retry intervals.
             await UntilAsync(() => cluster.HeldFetches == 1);
-            await cluster.ReleaseHeldAsync();
+            await cluster.ReleaseHeldAsync(1);
             await UntilAsync(() => cluster.HeldFetches == 1);
 
-            cluster.HoldFetches = false;
-            await cluster.ReleaseHeldAsync();
+            var lookups = cluster.RouteLookups;
+            var sinceRefusal = Stopwatch.StartNew();
+            await cluster.ReleaseHeldAsync(1);
+            await UntilAsync(() => cluster.RouteLookups > lookups);
 
-            cluster.HoldFetches = true;
-            var refused = Reads();
             await client.LogoutUserAsync(Token);
             await SignInAgainAsync(cluster, client);
-            var sinceSessionChange = Stopwatch.StartNew();
-            await UntilAsync(() => cluster.HeldFetches == 1, (long)(retryInterval * 3).TotalMilliseconds);
-            Assert.InRange(sinceSessionChange.Elapsed, TimeSpan.Zero, retryInterval * 1.5);
+            await UntilAsync(ReadHeld, (long)(retryInterval * 3).TotalMilliseconds);
+            Assert.InRange(sinceRefusal.Elapsed, TimeSpan.Zero, retryInterval * 1.5);
 
-            cluster.HoldFetches = false;
             var sinceRead = Stopwatch.StartNew();
-            await cluster.ReleaseHeldAsync();
-            await UntilAsync(() => Reads() > refused + 1, (long)(retryInterval * 2).TotalMilliseconds);
+            await (cluster.HeldFetches == 1 ? cluster.ReleaseHeldAsync(1) : cluster.ReleaseHeldPollsAsync(1));
+            await UntilAsync(ReadHeld, (long)(retryInterval * 2).TotalMilliseconds);
             Assert.InRange(sinceRead.Elapsed, retryInterval / 2, retryInterval * 1.5);
         }
         finally
         {
+            cluster.HoldFetches = false;
+            cluster.HoldPolls = false;
+            await cluster.ReleaseHeldAsync();
+            await cluster.ReleaseHeldPollsAsync();
             await reader.CloseAsync(Token);
         }
     }
