@@ -64,15 +64,27 @@ final class RackCache: Sendable {
         /// due again, while a caller holds it or after it failed.
         var primaryLookupsDue: [UInt32: ContinuousClock.Instant] = [:]
         var balanced: BalancedPartitions?
+        /// The value of ``State/destinations`` when the in-sync replicas of
+        /// the topic last changed, or when a fetch found that its partitions
+        /// no longer read on one node.
+        var destinations: UInt64 = 0
     }
 
     private struct SentPrimary {
         let primary: UInt8
+        /// The fence of the session whose route lookup named the primary.
+        let fence: UInt128Value
         let learnedAt: ContinuousClock.Instant
 
-        /// The primary, or nil once it is older than ``RackCache/racksTTL``.
-        func primary(at now: ContinuousClock.Instant) -> UInt8? {
-            now - learnedAt <= RackCache.racksTTL ? primary : nil
+        /// The primary for the session of `fence`, or nil once it is older
+        /// than ``RackCache/racksTTL``, when another session learned it, or
+        /// when it was learned before `invalidated`, the instant that the
+        /// route of its partition in the router became unusable.
+        func primary(at now: ContinuousClock.Instant, fence: UInt128Value, learnedAfter invalidated: ContinuousClock.Instant?) -> UInt8? {
+            guard self.fence == fence, now - learnedAt <= RackCache.racksTTL, invalidated.map({ learnedAt > $0 }) ?? true else {
+                return nil
+            }
+            return primary
         }
     }
 
@@ -88,6 +100,18 @@ final class RackCache: Sendable {
         var nodesDue: ContinuousClock.Instant?
         var topics: [TopicKey: TopicRacks] = [:]
         var pausedNodes: [UInt8: ContinuousClock.Instant] = [:]
+        /// Moves on with each change of where a read can go, so that no two
+        /// changes share a value.
+        var destinations: UInt64 = 0
+        /// The value of ``destinations`` when the racks of the nodes last
+        /// changed.
+        var nodeDestinations: UInt64 = 0
+
+        /// A value of ``destinations`` that no earlier change took.
+        mutating func moveDestinations() -> UInt64 {
+            destinations += 1
+            return destinations
+        }
 
         /// Runs `update` on the racks of `key`. A topic the cache does not
         /// hold yet takes the place of another once ``RackCache/topicsMax``
@@ -111,6 +135,9 @@ final class RackCache: Sendable {
 
     func setNodes(_ nodes: [UInt8: String]) {
         state.withLockedValue { state in
+            if state.nodes != nodes {
+                state.nodeDestinations = state.moveDestinations()
+            }
             state.nodes = nodes
             for key in Array(state.topics.keys) {
                 state.topics[key]?.balanced = nil
@@ -143,7 +170,23 @@ final class RackCache: Sendable {
     }
 
     func setTopic(_ key: TopicKey, inSync: [UInt32: [UInt8]]) {
-        state.withLockedValue { state in state.updateTopic(key) { $0.inSync = inSync } }
+        state.withLockedValue { state in
+            let destinations: UInt64? = state.topics[key]?.inSync == inSync ? nil : state.moveDestinations()
+            state.updateTopic(key) { topic in
+                topic.inSync = inSync
+                if let destinations {
+                    topic.destinations = destinations
+                }
+            }
+        }
+    }
+
+    /// Where the reads of the topic go, as a value that moves whenever the
+    /// racks of the nodes or the in-sync replicas of the topic change, or a
+    /// fetch finds that its partitions no longer read on one node. A reader
+    /// that grouped its partitions under another value groups them again.
+    func destinationsGeneration(_ key: TopicKey) -> UInt64 {
+        state.withLockedValue { state in max(state.nodeDestinations, state.topics[key]?.destinations ?? 0) }
     }
 
     /// Keeps the cached in-sync replicas of the topic after a failed lookup,
@@ -168,11 +211,25 @@ final class RackCache: Sendable {
         }
     }
 
-    /// ``readNode(rack:key:partitionID:primary:now:)`` of each partition, under
-    /// one look at the cache.
-    func readNodes(rack: String, key: TopicKey, partitions: [(partitionID: UInt32, primary: UInt8)], now: ContinuousClock.Instant) -> [UInt8] {
+    /// The node that ``readNode(rack:key:partitionID:primary:now:)`` names
+    /// for every one of `partitions`, under one look at the cache, unless it
+    /// is the primary of each of them. Nil when they read on different
+    /// nodes, which also moves the destinations of the topic: a pause that
+    /// started or ended, or a replica that left the in-sync set of one
+    /// partition, split a group that a reader formed, and the reader groups
+    /// its partitions again.
+    func sharedReadNode(rack: String, key: TopicKey, partitions: [(partitionID: UInt32, primary: UInt8)], now: ContinuousClock.Instant) -> UInt8? {
         state.withLockedValue { state in
-            partitions.map { Self.readNode(in: state, rack: rack, key: key, partitionID: $0.partitionID, primary: $0.primary, now: now) }
+            let readers = partitions.map { Self.readNode(in: state, rack: rack, key: key, partitionID: $0.partitionID, primary: $0.primary, now: now) }
+            guard let reader = readers.first else {
+                return nil
+            }
+            guard readers.allSatisfy({ $0 == reader }) else {
+                let destinations = state.moveDestinations()
+                state.updateTopic(key) { $0.destinations = destinations }
+                return nil
+            }
+            return zip(readers, partitions).contains(where: { $0 != $1.primary }) ? reader : nil
         }
     }
 
@@ -194,25 +251,30 @@ final class RackCache: Sendable {
         }
     }
 
-    /// Records the primary that the route lookup of a send named, which ends
-    /// any claim of its lookup.
-    func learnPrimary(_ key: TopicKey, partitionID: UInt32, primary: UInt8, now: ContinuousClock.Instant) {
+    /// Records the primary that the route lookup of a send in the session of
+    /// `fence` named, which ends any claim of its lookup.
+    func learnPrimary(_ key: TopicKey, partitionID: UInt32, primary: UInt8, fence: UInt128Value, now: ContinuousClock.Instant) {
         state.withLockedValue { state in
             state.updateTopic(key) { topic in
-                topic.sentPrimaries[partitionID] = SentPrimary(primary: primary, learnedAt: now)
+                topic.sentPrimaries[partitionID] = SentPrimary(primary: primary, fence: fence, learnedAt: now)
                 topic.primaryLookupsDue[partitionID] = nil
             }
         }
     }
 
     /// Whether the primary of the partition needs a lookup of a balanced
-    /// send, which the caller then owes: no send learned it within
-    /// ``racksTTL`` and no other caller looks it up, so concurrent sends ask
-    /// once. The claim lasts ``racksTTL``, as ``claimNodes(now:)``.
-    func claimPrimary(_ key: TopicKey, partitionID: UInt32, now: ContinuousClock.Instant) -> Bool {
+    /// send in the session of `fence`, which the caller then owes: no send of
+    /// the session learned it within ``racksTTL`` and after `invalidated`,
+    /// the instant that its route in the router became unusable, and no
+    /// other caller looks it up, so concurrent sends ask once. The claim
+    /// lasts ``racksTTL``, as ``claimNodes(now:)``.
+    func claimPrimary(
+        _ key: TopicKey, partitionID: UInt32, fence: UInt128Value, learnedAfter invalidated: ContinuousClock.Instant?, now: ContinuousClock.Instant
+    ) -> Bool {
         state.withLockedValue { state in
             if let topic = state.topics[key],
-                topic.sentPrimaries[partitionID]?.primary(at: now) != nil || topic.primaryLookupsDue[partitionID].map({ now < $0 }) == true
+                topic.sentPrimaries[partitionID]?.primary(at: now, fence: fence, learnedAfter: invalidated) != nil
+                    || topic.primaryLookupsDue[partitionID].map({ now < $0 }) == true
             {
                 return false
             }
@@ -233,20 +295,25 @@ final class RackCache: Sendable {
         state.withLockedValue { state in state.topics[key]?.primaryLookupsDue[partitionID] = nil }
     }
 
-    /// Whether a send learned the primary of the partition within
-    /// ``racksTTL``, so a later send need not look it up again for the
-    /// balanced sends that follow.
-    func knowsPrimary(_ key: TopicKey, partitionID: UInt32, now: ContinuousClock.Instant) -> Bool {
-        state.withLockedValue { state in state.topics[key]?.sentPrimaries[partitionID]?.primary(at: now) != nil }
+    /// Whether a send in the session of `fence` learned the primary of the
+    /// partition within ``racksTTL``, so a later send need not look it up
+    /// again for the balanced sends that follow.
+    func knowsPrimary(_ key: TopicKey, partitionID: UInt32, fence: UInt128Value, now: ContinuousClock.Instant) -> Bool {
+        state.withLockedValue { state in
+            state.topics[key]?.sentPrimaries[partitionID]?.primary(at: now, fence: fence, learnedAfter: nil) != nil
+        }
     }
 
-    /// The partitions of a topic of `count` that a balanced send prefers, as
-    /// ``balancedPartitions(count:inRack:)`` picks them from the primaries
-    /// that `primaryOf` names, or a send learned within ``racksTTL``.
-    /// Recomputed at most every ``balancedPartitionsTTL`` once every primary
-    /// is known.
+    /// The partitions of a topic of `count` that a balanced send in the
+    /// session of `fence` prefers, as ``balancedPartitions(count:inRack:)``
+    /// picks them from the cached routes that `primaryOf` describes. The
+    /// primary that a send of the session learned within ``racksTTL`` stands
+    /// in for a route that is absent, and for an invalidated one only when
+    /// the send learned it after the route became unusable. Recomputed at
+    /// most every ``balancedPartitionsTTL`` once every primary is known.
     func balancedPartitions(
-        rack: String, key: TopicKey, count: UInt32, now: ContinuousClock.Instant, primaryOf: (UInt32) -> UInt8?
+        rack: String, key: TopicKey, count: UInt32, fence: UInt128Value, now: ContinuousClock.Instant,
+        primaryOf: (UInt32) -> PollRouter.CachedPrimary
     ) -> [UInt32] {
         let cached = state.withLockedValue { state -> [UInt32]? in
             guard let balanced = state.topics[key]?.balanced, balanced.count == count, now < balanced.due else {
@@ -264,7 +331,16 @@ final class RackCache: Sendable {
             let nodes = state.nodes
             let learned = state.topics[key]?.sentPrimaries ?? [:]
             let (partitions, everyPrimaryKnown) = Self.balancedPartitions(count: count) { partition in
-                (routed[Int(partition)] ?? learned[partition]?.primary(at: now)).map { nodes[$0] == rack }
+                let primary: UInt8?
+                switch routed[Int(partition)] {
+                case .current(let current):
+                    primary = current
+                case .invalidated(let since):
+                    primary = learned[partition]?.primary(at: now, fence: fence, learnedAfter: since)
+                case .absent:
+                    primary = learned[partition]?.primary(at: now, fence: fence, learnedAfter: nil)
+                }
+                return primary.map { nodes[$0] == rack }
             }
             // While the sends still learn primaries, each one changes the choice.
             if everyPrimaryKnown {

@@ -52,6 +52,17 @@ extension IggyClient {
         }
     }
 
+    /// Where the reads of the topic go, as
+    /// ``RackCache/destinationsGeneration(_:)`` tells it. A client without a
+    /// rack reads every partition from its primary, so the value never
+    /// moves.
+    func destinationsGeneration(streamID: Identifier, topicID: Identifier) -> UInt64 {
+        guard clientRack != nil else {
+            return 0
+        }
+        return core.racks.destinationsGeneration(ConsumerGroupState.TopicKey(stream: streamID, topic: topicID))
+    }
+
     /// The replica in the rack of the client that reads every one of
     /// `partitions`, unless one of them reads from its primary or has no
     /// cached route. Nil without a rack. It goes by the racks as they are:
@@ -70,11 +81,7 @@ extension IggyClient {
             routed.append((partitionID: partition, primary: primary))
         }
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
-        let readers = core.racks.readNodes(rack: rack, key: key, partitions: routed, now: .now)
-        guard let reader = readers.first, readers.allSatisfy({ $0 == reader }), zip(readers, routed).contains(where: { $0 != $1.primary }) else {
-            return nil
-        }
-        return reader
+        return core.racks.sharedReadNode(rack: rack, key: key, partitions: routed, now: .now)
     }
 
     /// A fetch read once from `replica`, or nil when the caller reads from
@@ -128,21 +135,27 @@ extension IggyClient {
     }
 
     /// The partitions of a topic of `count` that a balanced send prefers:
-    /// those whose primary, as the client saw it within
+    /// those whose primary, as the client saw it in this session within
     /// ``RackCache/racksTTL``, is in the rack of the client, and those whose
-    /// primary it has not seen in that time. Empty without a rack, or when no
-    /// primary it saw is in the rack, so the sends spread over every
-    /// partition. The racks are looked up again when due, until `budget`.
+    /// primary it has not seen in that time. A route that a request could no
+    /// longer go by, such as one that a refusal as not primary marked moved,
+    /// counts as not seen until a send learns its primary again. Empty
+    /// without a rack, or when no primary it saw is in the rack, so the sends
+    /// spread over every partition. The racks are looked up again when due,
+    /// until `budget`.
     func balancedPartitions(_ key: ConsumerGroupState.TopicKey, count: UInt32, by budget: ContinuousClock.Instant) async -> [UInt32] {
         guard let rack = clientRack else {
             return []
         }
         await refreshNodeRacks(by: budget, deadline: nil)
         let router = core.pollRouter
+        let watermark = await core.metadataWatermark
+        let fence = router.sessionFence
         let now = ContinuousClock.now
-        return core.racks.balancedPartitions(rack: rack, key: key, count: count, now: now) { partition in
+        return core.racks.balancedPartitions(rack: rack, key: key, count: count, fence: fence, now: now) { partition in
             router.cachedPrimary(
-                PollRouter.RouteKey(stream: key.stream, topic: key.topic, partitionID: partition), lookedUpWithin: RackCache.racksTTL, now: now)
+                PollRouter.RouteKey(stream: key.stream, topic: key.topic, partitionID: partition), usableAt: watermark,
+                lookedUpWithin: RackCache.racksTTL, now: now)
         }
     }
 
@@ -151,25 +164,40 @@ extension IggyClient {
     /// partitions in the rack. A send goes over the coordinator and never
     /// fills the router's routes, and a cached partition context skips the
     /// lookup of the send, so the primary is learned here instead, by one
-    /// caller at a time, once per partition and ``RackCache/racksTTL``. Best
-    /// effort: a lookup that fails, or that does not end by `budget`, leaves
-    /// the primary for a send after ``RackCache/racksRetry``. No request of
-    /// it outlives `deadline`, the deadline of the send.
+    /// caller at a time, once per partition and ``RackCache/racksTTL``, and
+    /// again once the route of the partition in the router became unusable.
+    /// Best effort: a lookup that fails, or that does not end by `budget`,
+    /// leaves the primary for a send after ``RackCache/racksRetry``. No
+    /// request of it outlives `deadline`, the deadline of the send.
     func learnSendPrimary(
         _ key: ConsumerGroupState.TopicKey, partitionID: UInt32, route: PollRouter.RouteKey, lineage: UInt64, by budget: ContinuousClock.Instant,
         deadline: ContinuousClock.Instant
     ) async {
-        let now = ContinuousClock.now
-        guard clientRack != nil, now < budget, core.pollRouter.cachedPrimary(route, lookedUpWithin: RackCache.racksTTL, now: now) == nil,
-            core.racks.claimPrimary(key, partitionID: partitionID, now: now)
-        else {
+        guard clientRack != nil else {
             return
         }
         let core = self.core
         let router = core.pollRouter
+        let watermark = await core.metadataWatermark
+        // Read before the lookup: a session that replaces this one during it
+        // fails the lookup or leaves a primary that the new session ignores.
+        let fence = router.sessionFence
+        let now = ContinuousClock.now
+        let invalidated: ContinuousClock.Instant?
+        switch router.cachedPrimary(route, usableAt: watermark, lookedUpWithin: RackCache.racksTTL, now: now) {
+        case .current:
+            return
+        case .invalidated(let since):
+            invalidated = since
+        case .absent:
+            invalidated = nil
+        }
+        guard now < budget, core.racks.claimPrimary(key, partitionID: partitionID, fence: fence, learnedAfter: invalidated, now: now) else {
+            return
+        }
         switch await lookUp(by: budget, { try await router.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline).primary }) {
         case .found(let primary):
-            core.racks.learnPrimary(key, partitionID: partitionID, primary: primary, now: .now)
+            core.racks.learnPrimary(key, partitionID: partitionID, primary: primary, fence: fence, now: .now)
         case .failed(let error):
             logger.debug("Failed to learn the primary of partition \(partitionID) in topic \(key.topic) of stream \(key.stream): \(error)")
             core.racks.retryPrimary(key, partitionID: partitionID, now: .now)

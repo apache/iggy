@@ -23,6 +23,8 @@ import Testing
 private let rack = "zone-a"
 private let primary: UInt8 = 0
 private let topic = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
+/// The session fence under which the tests of the cache learn primaries.
+private let fence: UInt128Value = 1
 
 /// Keeps the level and the message of each record, for a test that checks
 /// what the client logged.
@@ -62,6 +64,12 @@ private func makeCache() -> RackCache {
     return racks
 }
 
+/// The cached routes of a balanced send that name the primaries of
+/// `primaries` and no other.
+private func routes(_ primaries: [UInt32: UInt8]) -> (UInt32) -> PollRouter.CachedPrimary {
+    { partition in primaries[partition].map(PollRouter.CachedPrimary.current) ?? .absent }
+}
+
 private func racksBody(_ racks: [(node: UInt8, rack: String)]) -> [UInt8] {
     var writer = ByteWriter()
     writer.write(UInt8(racks.count))
@@ -97,6 +105,13 @@ private func fetchedTargets(
     ((try? request.fetch)?.targets ?? []).map { section($0.partitionID) }
 }
 
+/// A section for each target of the fetch that `request` carries, with one
+/// message at the offset the target starts at.
+private func echoedTargets(_ request: FakeVSRServer.Request) -> FakeVSRServer.Reply {
+    let targets = (try? request.fetch)?.targets ?? []
+    return .ok(FakeVSRServer.fetchedBody(targets.map { FakeVSRServer.FetchedSection(partitionID: $0.partitionID, offsets: [$0.value]) }))
+}
+
 private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
     await server.requests.filter { $0.code == code.rawValue }
 }
@@ -120,11 +135,12 @@ private func readsOnReplica(_ client: IggyClient) -> Bool {
 }
 
 /// The coordinator, replica 0 in `zone-b` and the primary of every
-/// partition, and replica 1 in `zone-a`, in sync on the partitions of
-/// `inSync`. The replica answers a `FetchMessagesFromReplica` with
-/// `replicaFetch`, and refuses its first `refusedBinds` binds as
-/// unauthenticated. A command that `lookups` names gets its reply there
-/// instead.
+/// partition unless `primaryOf` names another, and replica 1 in `zone-a`, in
+/// sync on the partitions of `inSync`. The replica answers a
+/// `FetchMessagesFromReplica` with `replicaFetch`, and refuses its first
+/// `refusedBinds` binds as unauthenticated. The coordinator answers a
+/// `FetchMessages` with `primaryFetch`. A command that `lookups` names gets
+/// its reply there instead.
 private struct RackCluster {
     let coordinator: FakeVSRServer
     let replica: FakeVSRServer
@@ -135,7 +151,11 @@ private struct RackCluster {
         lookups: [CommandCode: FakeVSRServer.Reply] = [:],
         replicaFetch: @escaping FakeVSRServer.Responder = { request in
             .ok(FakeVSRServer.fetchedBody(fetchedTargets(request) { FakeVSRServer.FetchedSection(partitionID: $0, offsets: [5]) }))
-        }
+        },
+        primaryFetch: @escaping FakeVSRServer.Responder = { request in
+            .ok(FakeVSRServer.fetchedBody([.init(partitionID: (try? request.fetch)?.targets.first?.partitionID ?? 0, offsets: [9])]))
+        },
+        primaryOf: @escaping @Sendable (UInt32) -> UInt8 = { _ in primary }
     ) async throws -> RackCluster {
         let cluster = RackCluster(coordinator: try await FakeVSRServer.started(), replica: try await FakeVSRServer.started())
         let roster = FakeVSRServer.rosterBody([cluster.coordinator.address, cluster.replica.address])
@@ -154,13 +174,13 @@ private struct RackCluster {
                 case .getClusterMetadata:
                     return .ok(roster)
                 case .getPartitionRoute:
-                    return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: primary))
+                    return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: primaryOf(routedPartition(request))))
                 case .getNodeRacks:
                     return .ok(racks)
                 case .getPartitions:
                     return .ok(partitions)
                 case .fetchMessages where !isReplica:
-                    return .ok(FakeVSRServer.fetchedBody([.init(partitionID: (try? request.fetch)?.targets.first?.partitionID ?? 0, offsets: [9])]))
+                    return await primaryFetch(request)
                 case .fetchMessagesFromReplica where isReplica:
                     return await replicaFetch(request)
                 case .bindSession where isReplica:
@@ -241,6 +261,40 @@ struct RackAwareTests {
         #expect(!cache.claimTopic(topic, now: now))
     }
 
+    /// The destinations of a topic move with the racks of the nodes, with
+    /// its in-sync replicas, and with a fetch whose partitions no longer read
+    /// on one node, and only then, so a reader groups its partitions again
+    /// only when a read can go elsewhere.
+    @Test func theDestinationsOfATopicMoveOnlyWhenAReadCanGoElsewhere() {
+        let racks = makeCache()
+        let other = ConsumerGroupState.TopicKey(stream: 1, topic: 9)
+        let now = ContinuousClock.now
+        // Partitions 0 and 2 of primary 0 both read on replica 1.
+        let group: [(partitionID: UInt32, primary: UInt8)] = [(0, primary), (2, primary)]
+        let initial = racks.destinationsGeneration(topic)
+        let initialOther = racks.destinationsGeneration(other)
+        racks.setNodes([0: "zone-b", 1: rack, 2: rack, 3: "zone-c"])
+        racks.setTopic(topic, inSync: Dictionary(uniqueKeysWithValues: (UInt32(0)..<4).map { ($0, [0, 1, 2, 3] as [UInt8]) }))
+        #expect(racks.sharedReadNode(rack: rack, key: topic, partitions: group, now: now) == 1)
+        #expect(racks.destinationsGeneration(topic) == initial)
+
+        racks.pausePartitions(topic, [2], now: now)
+        #expect(racks.sharedReadNode(rack: rack, key: topic, partitions: group, now: now) == nil)
+        let split = racks.destinationsGeneration(topic)
+        #expect(split != initial)
+        #expect(racks.destinationsGeneration(other) == initialOther)
+
+        racks.setTopic(topic, inSync: [0: [0, 1], 2: [0, 2]])
+        let shrunk = racks.destinationsGeneration(topic)
+        #expect(shrunk != split)
+        racks.setTopic(topic, inSync: [0: [0, 1], 2: [0, 2]])
+        #expect(racks.destinationsGeneration(topic) == shrunk)
+
+        racks.setNodes([0: "zone-b", 1: rack, 2: "zone-c"])
+        #expect(racks.destinationsGeneration(topic) != shrunk)
+        #expect(racks.destinationsGeneration(other) != initialOther)
+    }
+
     // MARK: Balanced sends
 
     @Test func aBalancedSendPrefersLocalAndUnknownPrimaries() {
@@ -257,12 +311,14 @@ struct RackAwareTests {
     @Test func theBalancedChoiceIsKeptOnlyOnceEveryPrimaryIsKnown() {
         let racks = makeCache()
         let now = ContinuousClock.now
-        let primaries: [UInt32: UInt8] = [0: 1, 1: 0]
-        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0, 2])
-        racks.learnPrimary(topic, partitionID: 2, primary: 3, now: now)
-        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0])
-        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { _ in 2 } == [0])
-        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now + RackCache.balancedPartitionsTTL) { _ in 2 } == [0, 1, 2])
+        let primaries = routes([0: 1, 1: 0])
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: now, primaryOf: primaries) == [0, 2])
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, fence: fence, now: now)
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: now, primaryOf: primaries) == [0])
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: now) { _ in .current(2) } == [0])
+        #expect(
+            racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: now + RackCache.balancedPartitionsTTL) { _ in .current(2) }
+                == [0, 1, 2])
     }
 
     /// A primary learned longer ago than the racks stay cached counts as
@@ -271,13 +327,44 @@ struct RackAwareTests {
     @Test func aPrimaryASendLearnedLongAgoCountsAsUnknown() {
         let racks = makeCache()
         let now = ContinuousClock.now
-        let primaries: [UInt32: UInt8] = [0: 1, 1: 0]
-        racks.learnPrimary(topic, partitionID: 2, primary: 3, now: now)
-        #expect(racks.knowsPrimary(topic, partitionID: 2, now: now))
-        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: now) { primaries[$0] } == [0])
+        let primaries = routes([0: 1, 1: 0])
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, fence: fence, now: now)
+        #expect(racks.knowsPrimary(topic, partitionID: 2, fence: fence, now: now))
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: now, primaryOf: primaries) == [0])
         let later = now + RackCache.racksTTL + .seconds(1)
-        #expect(!racks.knowsPrimary(topic, partitionID: 2, now: later))
-        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, now: later) { primaries[$0] } == [0, 2])
+        #expect(!racks.knowsPrimary(topic, partitionID: 2, fence: fence, now: later))
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: later, primaryOf: primaries) == [0, 2])
+    }
+
+    /// A primary that a send learned in a session that another one replaced
+    /// counts as unknown, so a balanced send of the new session learns it
+    /// again.
+    @Test func aPrimaryASendLearnedInAnEarlierSessionCountsAsUnknown() {
+        let racks = makeCache()
+        let now = ContinuousClock.now
+        let newSession: UInt128Value = 2
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, fence: fence, now: now)
+        #expect(racks.knowsPrimary(topic, partitionID: 2, fence: fence, now: now))
+        #expect(!racks.knowsPrimary(topic, partitionID: 2, fence: newSession, now: now))
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: newSession, now: now, primaryOf: routes([0: 1, 1: 0])) == [0, 2])
+        #expect(racks.claimPrimary(topic, partitionID: 2, fence: newSession, learnedAfter: nil, now: now))
+    }
+
+    /// A primary that a send learned before the route of its partition in
+    /// the router became unusable counts as unknown, and a balanced send
+    /// looks it up again at once. One learned after that counts.
+    @Test func aPrimaryASendLearnedBeforeItsRouteWasInvalidatedCountsAsUnknown() {
+        let racks = makeCache()
+        let now = ContinuousClock.now
+        let invalidatedAt = now + .seconds(1)
+        let known = routes([0: 1, 1: 0])
+        let primaryOf: (UInt32) -> PollRouter.CachedPrimary = { $0 == 2 ? .invalidated(since: invalidatedAt) : known($0) }
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, fence: fence, now: now)
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: invalidatedAt, primaryOf: primaryOf) == [0, 2])
+        #expect(racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: invalidatedAt, now: invalidatedAt))
+        let relearnedAt = invalidatedAt + .seconds(1)
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, fence: fence, now: relearnedAt)
+        #expect(racks.balancedPartitions(rack: rack, key: topic, count: 3, fence: fence, now: relearnedAt, primaryOf: primaryOf) == [0])
     }
 
     /// Concurrent balanced sends look the primary of one partition up once.
@@ -286,17 +373,17 @@ struct RackAwareTests {
     @Test func eachPrimaryLookupGoesToOneCallerUntilItEnds() {
         let racks = makeCache()
         let now = ContinuousClock.now
-        #expect(racks.claimPrimary(topic, partitionID: 2, now: now))
-        #expect(!racks.claimPrimary(topic, partitionID: 2, now: now))
-        #expect(racks.claimPrimary(topic, partitionID: 1, now: now))
+        #expect(racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now))
+        #expect(!racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now))
+        #expect(racks.claimPrimary(topic, partitionID: 1, fence: fence, learnedAfter: nil, now: now))
         racks.retryPrimary(topic, partitionID: 2, now: now)
-        #expect(!racks.claimPrimary(topic, partitionID: 2, now: now))
-        #expect(racks.claimPrimary(topic, partitionID: 2, now: now + RackCache.racksRetry))
+        #expect(!racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now))
+        #expect(racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now + RackCache.racksRetry))
         racks.releasePrimary(topic, partitionID: 2)
-        #expect(racks.claimPrimary(topic, partitionID: 2, now: now))
-        racks.learnPrimary(topic, partitionID: 2, primary: 3, now: now)
-        #expect(!racks.claimPrimary(topic, partitionID: 2, now: now + RackCache.racksRetry))
-        #expect(racks.claimPrimary(topic, partitionID: 2, now: now + RackCache.racksTTL + .seconds(1)))
+        #expect(racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now))
+        racks.learnPrimary(topic, partitionID: 2, primary: 3, fence: fence, now: now)
+        #expect(!racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now + RackCache.racksRetry))
+        #expect(racks.claimPrimary(topic, partitionID: 2, fence: fence, learnedAfter: nil, now: now + RackCache.racksTTL + .seconds(1)))
     }
 
     /// A send with a key or a partition id never prefers a partition, so it
@@ -338,10 +425,60 @@ struct RackAwareTests {
         _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
         let key = PollRouter.RouteKey(stream: 1, topic: 2, partitionID: 1)
         let router = client.core.pollRouter
+        let watermark = await client.core.metadataWatermark
         let now = ContinuousClock.now
-        #expect(router.cachedPrimary(key, lookedUpWithin: RackCache.racksTTL, now: now) == primary)
-        #expect(router.cachedPrimary(key, lookedUpWithin: RackCache.racksTTL, now: now + RackCache.racksTTL + .seconds(1)) == nil)
+        #expect(router.cachedPrimary(key, usableAt: watermark, lookedUpWithin: RackCache.racksTTL, now: now) == .current(primary))
+        #expect(router.cachedPrimary(key, usableAt: watermark, lookedUpWithin: RackCache.racksTTL, now: now + RackCache.racksTTL + .seconds(1)) == .absent)
         #expect(router.cachedPrimary(key) == primary)
+        await client.shutdown()
+    }
+
+    /// A refusal as not primary marks the route of its partition moved, so
+    /// within the racks interval a balanced send already takes its primary
+    /// as unknown and prefers the partition again, to learn where it went. A
+    /// primary that a send learned before the refusal does not stand in for
+    /// the route, and one learned after it does.
+    @Test func aRouteMarkedMovedNamesNoPrimaryForABalancedSend() async throws {
+        let refusesPartition1 = Locked(false)
+        // Replica 1, in the rack of the client, is the primary of partitions 0
+        // and 2. Partition 1 is in sync on its primary only, so its fetches
+        // read from the coordinator.
+        let cluster = try await RackCluster.started(
+            inSync: [0: [0, 1], 1: [0], 2: [0, 1]],
+            primaryFetch: { request in
+                let refuses = refusesPartition1.withLock { $0 }
+                return .ok(
+                    FakeVSRServer.fetchedBody(
+                        fetchedTargets(request) { partition in
+                            partition == 1 && refuses
+                                ? FakeVSRServer.FetchedSection(partitionID: partition, status: IggyErrorCode.notPrimary.rawValue)
+                                : FakeVSRServer.FetchedSection(partitionID: partition, offsets: [5])
+                        }))
+            },
+            primaryOf: { $0 == 1 ? primary : 1 })
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        for partition in UInt32(0)..<3 {
+            _ = try await client.fetchMessages(
+                streamID: 1, topicID: 2, targets: [(partition, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        }
+        let moved = PollRouter.RouteKey(stream: 1, topic: 2, partitionID: 1)
+        let router = client.core.pollRouter
+        let watermark = await client.core.metadataWatermark
+        #expect(router.cachedPrimary(moved, usableAt: watermark, lookedUpWithin: RackCache.racksTTL, now: .now) == .current(primary))
+        client.core.racks.learnPrimary(topic, partitionID: 1, primary: primary, fence: router.sessionFence, now: .now)
+
+        refusesPartition1.withLock { $0 = true }
+        let sections = try await client.fetchMessages(
+            streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
+        #expect(sections.map(\.error) == [IggyError(.notPrimary)])
+        let afterRefusal = router.cachedPrimary(moved, usableAt: watermark, lookedUpWithin: RackCache.racksTTL, now: .now)
+        #expect(afterRefusal != .current(primary) && afterRefusal != .absent, "\(afterRefusal)")
+        #expect(router.cachedPrimary(moved) == primary)
+        #expect(await client.balancedPartitions(topic, count: 3, by: .now + RackCache.refreshBudget) == [0, 1, 2])
+
+        client.core.racks.learnPrimary(topic, partitionID: 1, primary: primary, fence: router.sessionFence, now: .now)
+        #expect(await client.balancedPartitions(topic, count: 3, by: .now + RackCache.refreshBudget) == [0, 2])
         await client.shutdown()
     }
 
@@ -533,6 +670,37 @@ struct RackAwareTests {
         #expect(try await rackless.readinessGroups(streamID: 1, topicID: 2, partitions: [0, 1, 2]) == [[0, 1, 2]])
         await client.shutdown()
         await rackless.shutdown()
+    }
+
+    /// One partition of a group that a reader reads on the replica in the
+    /// rack loses that replica from its in-sync set, so the fetch of the
+    /// group goes to the primary. The reader groups its partitions again,
+    /// and the others read on the replica again.
+    @Test func aReaderGroupsAgainWhenAPartitionLosesItsReplicaInTheRack() async throws {
+        let cluster = try await RackCluster.started(replicaFetch: { echoedTargets($0) }, primaryFetch: { echoedTargets($0) })
+        defer { Task { await cluster.stop() } }
+        let client = try await cluster.client()
+        let reader = try await client.reader(
+            streamID: 1, topicID: 2, consumer: .consumer(9),
+            configuration: ReaderConfiguration(
+                partitions: [0, 1, 2], start: .offset(0), options: PollOptions(count: 3, maxWait: .milliseconds(50), commit: .manual),
+                retryInterval: .milliseconds(50)))
+        let draining = Task {
+            while !Task.isCancelled {
+                _ = try? await reader.next()
+            }
+        }
+        let replicaReads = { @Sendable in
+            await requests(cluster.replica, .fetchMessagesFromReplica).compactMap { try? Set($0.fetch.targets.map(\.partitionID)) }
+        }
+        #expect(await eventually { await replicaReads().contains([0, 1, 2]) })
+
+        client.core.racks.setTopic(topic, inSync: [0: [0, 1], 1: [0], 2: [0, 1]])
+        #expect(await eventually { await replicaReads().contains([0, 2]) })
+        draining.cancel()
+        await draining.value
+        try await reader.close()
+        await client.shutdown()
     }
 
     @Test func aBindTheReplicaRefusesFallsBackWithoutPausingTheReplica() async throws {

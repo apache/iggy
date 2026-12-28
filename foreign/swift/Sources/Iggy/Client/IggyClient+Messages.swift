@@ -458,11 +458,12 @@ extension IggyClient {
                         await learnSendPrimary(key, partitionID: partitionID, route: route, lineage: lineage, by: rackLookups, deadline: deadline)
                     }
                 } else {
+                    let fence = core.pollRouter.sessionFence
                     let looked = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
                     captured = looked.context
                     state.setPartitionContext(key, partitionID: partitionID, captured)
                     if clientRack != nil {
-                        core.racks.learnPrimary(key, partitionID: partitionID, primary: looked.primary, now: .now)
+                        core.racks.learnPrimary(key, partitionID: partitionID, primary: looked.primary, fence: fence, now: .now)
                     }
                 }
                 return try await core.pollRouter.sendMessages(

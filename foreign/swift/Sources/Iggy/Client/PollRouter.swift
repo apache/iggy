@@ -69,6 +69,22 @@ final class PollRouter: Sendable {
         let incarnation: UInt64
     }
 
+    /// What the cached route of a partition tells a balanced send, which
+    /// takes only a current primary, as `fresh_primary` in the Rust SDK.
+    enum CachedPrimary: Equatable {
+        /// The primary of a route that a request could go by, looked up
+        /// within the age that the caller allows.
+        case current(UInt8)
+        /// A route that a request could no longer go by since the instant: a
+        /// fetch found it out of date, a refusal as not primary marked it
+        /// moved, or the session or the metadata it saw moved past it. Its
+        /// primary counts as unknown, and so does one that a send learned
+        /// before that instant.
+        case invalidated(since: ContinuousClock.Instant)
+        /// No route, or one looked up longer ago than the caller allows.
+        case absent
+    }
+
     private struct ProgressLane {
         let semaphore = AsyncSemaphore(permits: 1)
         var users = 0
@@ -186,6 +202,17 @@ final class PollRouter: Sendable {
         var stale = false
         var askFirst: UInt8?
         let lookedUpAt = ContinuousClock.now
+        /// When a fetch or a refusal as not primary last made the route
+        /// unusable, nil before.
+        var invalidatedAt: ContinuousClock.Instant?
+
+        /// Whether a request of the session of `fence` that saw metadata
+        /// commit `watermark` can go by the route: no fetch found it out of
+        /// date, no refusal as not primary marked it moved, and neither the
+        /// session nor the metadata it saw is newer than the route.
+        func isUsable(fence: UInt128Value, watermark: UInt64) -> Bool {
+            self.fence == fence && !stale && askFirst == nil && refusedAt == 0 && context.metadataOp >= watermark
+        }
 
         func accepts(_ response: Responses.PartitionRoute, from source: UInt8?, started: UInt64) -> Bool {
             let candidate = (response.configurationEpoch, response.view)
@@ -1387,7 +1414,7 @@ final class PollRouter: Sendable {
     ) async throws -> Route {
         let watermark = await coordinator.metadataWatermark
         let (fence, cached, started) = state.withLockedValue { ($0.fence, $0.routes[key], $0.sequence) }
-        if let cached, cached.fence == fence, !cached.stale, cached.askFirst == nil, cached.refusedAt == 0, cached.context.metadataOp >= watermark {
+        if let cached, cached.isUsable(fence: fence, watermark: watermark) {
             return cached
         }
         var preferred = cached
@@ -1428,7 +1455,10 @@ final class PollRouter: Sendable {
                     if var known = state.routes[alias] {
                         known.floor = response
                         known.refusedAt = 0
-                        known.stale = known.stale || known.version < version
+                        if !known.stale, known.version < version {
+                            known.stale = true
+                            known.invalidatedAt = ContinuousClock.now
+                        }
                         state.routes[alias] = known
                     }
                 }
@@ -1668,6 +1698,7 @@ final class PollRouter: Sendable {
     }
 
     private func markNotPrimary(_ route: Route, partitionID: UInt32) {
+        let now = ContinuousClock.now
         state.withLockedValue { state in
             guard state.fence == route.fence else { return }
             state.sequence &+= 1
@@ -1677,6 +1708,7 @@ final class PollRouter: Sendable {
                 else { continue }
                 state.routes[key]?.refusedAt = state.sequence
                 state.routes[key]?.askFirst = route.primaryReplica
+                state.routes[key]?.invalidatedAt = now
             }
         }
     }
@@ -1701,8 +1733,11 @@ final class PollRouter: Sendable {
         }
     }
 
+    /// Runs `update`, which leaves a route unusable, on every alias of the
+    /// histories of `keys`, with the primary of the route of the key.
     private func updateAliases(_ keys: [RouteKey], update: (inout Route, UInt8) -> Void) {
         guard !keys.isEmpty else { return }
+        let now = ContinuousClock.now
         state.withLockedValue { state in
             var primaries: [ProgressKey: UInt8] = [:]
             primaries.reserveCapacity(keys.count)
@@ -1714,6 +1749,7 @@ final class PollRouter: Sendable {
                 for key in state.aliases[history] ?? [] {
                     guard var route = state.routes[key] else { continue }
                     update(&route, primary)
+                    route.invalidatedAt = now
                     state.routes[key] = route
                 }
             }
@@ -1733,13 +1769,29 @@ final class PollRouter: Sendable {
         state.withLockedValue { $0.routes[key]?.primaryReplica }
     }
 
-    /// ``cachedPrimary(_:)`` of a route looked up at most `maxAge` before
-    /// `now`, else nil. A balanced send takes an older primary as unknown, so
-    /// it learns the primary again and follows a partition that moved into
-    /// the rack of the client.
-    func cachedPrimary(_ key: RouteKey, lookedUpWithin maxAge: Duration, now: ContinuousClock.Instant) -> UInt8? {
+    /// The fence of the current session, which a primary that a send learns
+    /// is kept with.
+    var sessionFence: UInt128Value {
+        state.withLockedValue { $0.fence }
+    }
+
+    /// The cached route of `key` for a balanced send of the session at
+    /// metadata `watermark`: its primary while a routed request could go by
+    /// it and it was looked up at most `maxAge` before `now`. A balanced send
+    /// takes any other primary as unknown, so it learns the primary again
+    /// and follows a partition that moved into the rack of the client, also
+    /// one whose route a refusal as not primary marked moved. A route that
+    /// became unusable without a fetch or a refusal counts as unusable since
+    /// its lookup.
+    func cachedPrimary(_ key: RouteKey, usableAt watermark: UInt64, lookedUpWithin maxAge: Duration, now: ContinuousClock.Instant) -> CachedPrimary {
         state.withLockedValue { state in
-            state.routes[key].flatMap { now - $0.lookedUpAt <= maxAge ? $0.primaryReplica : nil }
+            guard let route = state.routes[key] else {
+                return .absent
+            }
+            guard route.isUsable(fence: state.fence, watermark: watermark) else {
+                return .invalidated(since: route.invalidatedAt ?? route.lookedUpAt)
+            }
+            return now - route.lookedUpAt <= maxAge ? .current(route.primaryReplica) : .absent
         }
     }
 
