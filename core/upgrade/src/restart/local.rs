@@ -1053,17 +1053,12 @@ impl RestartExecutor for LocalRestartExecutor {
             .lifetime;
         // The metadata primary may have stopped with the previous slot, so
         // wait for the remaining voters to elect another.
-        let deadline = Instant::now() + self.settings.boot_budget;
-        loop {
-            match self.live_release_state(lifetime, &plan.source).await {
-                Ok(state) => return Ok(state),
-                Err(RestartError::Request(error)) if Instant::now() < deadline => {
-                    tracing::debug!("The release state cannot be read yet: {error}");
-                    sleep(self.settings.poll_interval).await;
-                }
-                Err(error) => return Err(unavailable(error.to_string())),
-            }
-        }
+        let budget = self.settings.boot_budget;
+        let this = &*self;
+        read_release_within(Instant::now() + budget, this.settings.poll_interval, || {
+            this.live_release_state(lifetime, &plan.source)
+        })
+        .await
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
@@ -1562,6 +1557,40 @@ fn store_recovery(
         .store(&recovery_record_path(&plan.backup.root, generation))
         .map_err(|error| refused(ExecutorRefusal::Unavailable, error.to_string()))?;
     Ok(())
+}
+
+/// Read the release state with `read` until it answers, retrying a failed
+/// request every `poll_interval`. One deadline bounds every read and every
+/// pause, so an answer that arrives after it is never accepted.
+async fn read_release_within<F>(
+    deadline: Instant,
+    poll_interval: Duration,
+    mut read: impl FnMut() -> F,
+) -> Result<ReleaseState, ExecutorError>
+where
+    F: Future<Output = Result<ReleaseState, RestartError>>,
+{
+    let mut last = None;
+    let attempts = async {
+        loop {
+            match read().await {
+                Ok(state) => return Ok(state),
+                Err(RestartError::Request(error)) => {
+                    tracing::debug!("The release state cannot be read yet: {error}");
+                    last = Some(error);
+                    sleep(poll_interval).await;
+                }
+                Err(error) => return Err(unavailable(error.to_string())),
+            }
+        }
+    };
+    let outcome = timeout_at(deadline, attempts).await;
+    outcome.unwrap_or_else(|_| {
+        Err(unavailable(last.map_or_else(
+            || "the release state read did not answer in time".to_owned(),
+            |error| format!("the release state could not be read in time: {error}"),
+        )))
+    })
 }
 
 fn worker_failure(error: &tokio::task::JoinError) -> ExecutorError {

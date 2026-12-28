@@ -25,7 +25,9 @@ use crate::rolling::{METADATA_NAMESPACE, release_change};
 
 impl<E: RestartExecutor> CoordinatedRestart<E> {
     /// Halt a restart before the stop of `slot` once its release state moved
-    /// since assessment, while enough voters still run to answer the read.
+    /// since assessment, while the voters still running can elect a primary
+    /// to answer the read. Later stops go without it, and the source
+    /// rehearsal of the backup covers them.
     pub(super) async fn check_release(
         &mut self,
         plan: &PlanState<CoordinatedPlan>,
@@ -34,7 +36,7 @@ impl<E: RestartExecutor> CoordinatedRestart<E> {
         let Some(assessed) = assessed_release(&plan.plan) else {
             return Ok(());
         };
-        if !quorum_runs(plan) {
+        if !primary_electable(plan) {
             return Ok(());
         }
         let current = self
@@ -93,8 +95,9 @@ fn assessed_release(plan: &CoordinatedPlan) -> Option<ReleaseState> {
     })
 }
 
-/// Whether the metadata voters the plan has not stopped yet form a quorum.
-fn quorum_runs(plan: &PlanState<CoordinatedPlan>) -> bool {
+/// Whether the metadata voters the plan has not stopped yet can elect a
+/// primary, which the read needs when the previous stop took the primary.
+fn primary_electable(plan: &PlanState<CoordinatedPlan>) -> bool {
     let Some(voters) = plan.plan.assessment.as_ref().and_then(|inputs| {
         inputs
             .observation
@@ -106,5 +109,56 @@ fn quorum_runs(plan: &PlanState<CoordinatedPlan>) -> bool {
         return false;
     };
     let stopped = Progress::of(plan).stopped;
-    voters.difference(&stopped).count() * 2 > voters.len()
+    elects_primary(voters.len(), voters.difference(&stopped).count())
+}
+
+/// Whether `running` of `voters` metadata voters can elect a primary.
+const fn elects_primary(voters: usize, running: usize) -> bool {
+    running >= view_change_quorum(voters)
+}
+
+/// The voters of a group of `voters` that must join a view change, counted as
+/// `consensus::quorum_view_change` counts them. The replication quorum stops
+/// growing at three, so from seven voters on a majority cannot elect a
+/// primary.
+const fn view_change_quorum(voters: usize) -> usize {
+    const REPLICATION_QUORUM_MAX: usize = 3;
+    if voters == 2 {
+        return 2;
+    }
+    let replication = voters.div_ceil(2);
+    let replication = if replication < REPLICATION_QUORUM_MAX {
+        replication
+    } else {
+        REPLICATION_QUORUM_MAX
+    };
+    voters - replication + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{elects_primary, view_change_quorum};
+
+    #[test]
+    fn given_each_group_size_when_counting_the_view_change_quorum_should_match_consensus() {
+        for voters in 1..=u8::MAX {
+            assert_eq!(
+                view_change_quorum(usize::from(voters)),
+                consensus::quorum_view_change(voters),
+                "{voters} voters"
+            );
+        }
+    }
+
+    /// The third stop of seven voters can take the primary, and the four
+    /// voters left are a majority that cannot elect a successor.
+    #[test]
+    fn given_four_of_seven_voters_running_when_checking_the_release_should_skip_the_live_read() {
+        assert!(!elects_primary(7, 4));
+        assert!(elects_primary(7, 5));
+        assert!(!elects_primary(5, 2));
+        assert!(elects_primary(5, 3));
+        assert!(!elects_primary(3, 1));
+        assert!(elects_primary(3, 2));
+    }
 }
