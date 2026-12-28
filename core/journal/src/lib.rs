@@ -48,6 +48,9 @@ pub mod superblock;
 mod temporary_files;
 #[cfg(test)]
 mod test_process;
+/// Shared filesystem injection for the simulator's journals and snapshots.
+#[cfg(feature = "simulator")]
+pub mod wal_storage;
 mod write_back;
 
 /// The log of prepares a consensus replica appends to and repairs from.

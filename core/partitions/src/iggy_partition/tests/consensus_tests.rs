@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::migration_seal::MigrationSealTarget;
+use consensus::verify_prepare_integrity;
 use server_common::disk_io::{DiskIo, direct_test_supported};
+use server_common::send_messages::BATCH_CHECKSUM_OFFSET;
 
 #[compio::test]
 async fn given_a_migration_seal_replicated_before_commit_when_the_backup_leads_should_refuse_sends()
@@ -163,6 +165,36 @@ async fn given_a_fenced_direct_partition_when_opening_should_enable_only_an_empt
         let wal = partition.persistence.as_ref().unwrap();
         assert_eq!(wal.head(), 0);
         assert_eq!(wal.segment_checkpoint().map(|pos| pos.length), expected);
+    }
+}
+
+#[compio::test]
+async fn given_fenced_buffered_storage_when_opening_should_enable_the_wal_if_it_owns_the_empty_segment()
+ {
+    for (wal_owned, expected) in [(true, Some(0)), (false, None)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = offsets_config(&root);
+        let mut partition = Box::new(partition_at_view(0, 0));
+        let namespace = partition.namespace();
+        let directory = config.get_partition_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        partition.set_partition_dir(directory);
+        partition.log.retire_front().unwrap();
+        crate::ensure_initial_segment(&mut partition, &config, namespace, wal_owned, None)
+            .await
+            .unwrap();
+        partition.consensus.set_recovery_election_allowed(false);
+        partition.open_persistence().await.unwrap();
+        assert!(partition.requires_state_transfer());
+        let wal = partition.persistence.as_ref().unwrap();
+        assert_eq!(
+            wal.segment_checkpoint().map(|position| position.length),
+            expected
+        );
     }
 }
 
@@ -358,6 +390,100 @@ fn send_request_for_client(
     send.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
         .copy_from_slice(&build_segment_record(namespace, 0));
     send
+}
+
+#[compio::test]
+async fn given_a_changed_batch_when_replicating_should_only_journal_the_intact_prepare() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    let request = send_request_for_client(primary.namespace(), 1);
+    let mut corrupted = request.deep_copy();
+    *corrupted.as_mut_slice().last_mut().unwrap() ^= 1;
+    primary.on_request(corrupted, None).await;
+    assert_eq!(primary.consensus.sequencer().current_sequence(), 0);
+
+    primary.on_request(request, None).await;
+    let prepare = retained_prepare(&primary, 1);
+    assert_ne!(prepare.header().checksum_body, 0);
+    let mut payload = prepare.deep_copy();
+    *payload.as_mut_slice().last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(payload.header(), payload.as_slice()),
+        Ok(())
+    );
+    let mut stamp = prepare.deep_copy();
+    stamp.as_mut_slice()[size_of::<PrepareHeader>() + BATCH_CHECKSUM_OFFSET] ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(stamp.header(), stamp.as_slice()),
+        Ok(())
+    );
+    let mut legacy = checksummed_segment_prepare(1, 0, 0, b"legacy");
+    assert_eq!(legacy.header().checksum_body, 0);
+    *legacy.as_mut_slice().last_mut().unwrap() ^= 1;
+
+    for replica in [0, 1] {
+        let (mut receiver, _) = recording_partition_at(replica, 3);
+        if receiver.consensus.is_primary() {
+            receiver
+                .consensus
+                .pipeline_message(PlaneKind::Partitions, &prepare);
+        }
+        let sent = receiver.consensus().message_bus().sent_to_replicas.clone();
+        for (damage, bad) in [
+            ("payload", &payload),
+            ("batch checksum", &stamp),
+            ("legacy payload", &legacy),
+        ] {
+            receiver.on_replicate(bad.clone()).await;
+            assert!(
+                !receiver.log.journal().inner.holds_op(1),
+                "{replica}: {damage}"
+            );
+            assert!(sent.borrow().is_empty(), "{replica}: {damage}");
+            assert!(receiver.fatal.is_none(), "{replica}: {damage}");
+        }
+
+        receiver.on_replicate(prepare.clone()).await;
+        assert_eq!(
+            retained_prepare(&receiver, 1).as_slice(),
+            prepare.as_slice()
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_gap_when_replicating_should_check_the_header_before_the_gap_and_the_body_after() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    for client in [1, 2] {
+        let request = send_request_for_client(primary.namespace(), client);
+        primary.on_request(request, None).await;
+    }
+    let second = retained_prepare(&primary, 2);
+    let bad_header = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.commit = 1;
+        });
+    let bad_body = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.checksum_body ^= 1;
+            header.checksum = header.identity_checksum();
+        });
+
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.on_replicate(bad_header).await;
+    assert_eq!(backup.consensus.commit_max(), 0);
+    assert_eq!(backup.prepare_gap_drops(), 0);
+    backup.on_replicate(bad_body.clone()).await;
+    assert_eq!(backup.prepare_gap_drops(), 1);
+
+    backup.on_replicate(retained_prepare(&primary, 1)).await;
+    backup.on_replicate(bad_body).await;
+    assert!(!backup.log.journal().inner.holds_op(2));
+    backup.on_replicate(second.clone()).await;
+    assert_eq!(retained_prepare(&backup, 2).as_slice(), second.as_slice());
 }
 
 #[compio::test]
@@ -1463,7 +1589,7 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     let temporary = directory
         .path()
         .join(format!("prepares-0/receipts-{}.checkpoint.tmp", header.op));
-    std::fs::create_dir(temporary).unwrap();
+    std::fs::create_dir(&temporary).unwrap();
     persistence.request_checkpoint();
     partition.checkpoint_persistence(&repair_config()).await;
     assert!(
@@ -1477,6 +1603,10 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     );
     assert_eq!(persistence.head(), header.op);
     assert_eq!(std::fs::read(&frontier).unwrap(), before);
+    assert!(
+        !temporary.with_extension("spill.staging").exists(),
+        "failed receipt publication left a scratch file that recovery cannot reclaim"
+    );
     assert!(
         !directory
             .path()

@@ -19,9 +19,7 @@
 //! allocations, because an RSS slope under mimalloc is too noisy to catch a
 //! regression of a few KB per partition.
 //!
-//! Every partition here uses in-memory storage. The server builds its
-//! partitions on file storage (`build_partition_fresh`), and these tests do
-//! not count the heap of that storage.
+//! File handles are excluded so the budget counts only the partition and its queues.
 
 #![expect(
     clippy::future_not_send,
@@ -166,11 +164,16 @@ fn never_written_partition(
         LocalPipeline::with_capacities(PREPARE_QUEUE_DEPTH, 2 * PREPARE_QUEUE_DEPTH),
     );
     consensus.init();
-    IggyPartition::with_in_memory_storage(
-        Arc::new(PartitionStats::default()),
-        consensus,
-        IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
-    )
+    let mut partition = IggyPartition::new(Arc::new(PartitionStats::default()), consensus);
+    partition.log.add_persisted_segment(
+        partitions::Segment::new(0, IggyByteSize::from(DEFAULT_SEGMENT_SIZE)),
+        server_common::SegmentStorage::default(),
+        None,
+        None,
+    );
+    partition.set_offset_space_used(false);
+    partition.stats.increment_segments_count(1);
+    partition
 }
 
 fn config() -> PartitionsConfig {

@@ -47,7 +47,8 @@ use message_bus::{AUTO_COMMIT_CLIENT_ID, IggyMessageBus};
 use partitions::offset_storage::persist_offset_with_storage;
 use partitions::{
     IggyPartition, IggyPartitions, Partition, PartitionPathLayout, PartitionsConfig, PollingArgs,
-    PollingConsumer, configure_consumer_offsets_with_storage,
+    PollingConsumer, WalStorage, configure_consumer_offsets_with_storage,
+    ensure_initial_segment_with_storage,
 };
 use server_common::Message;
 use server_common::send_messages::decode_batch_slice;
@@ -172,7 +173,7 @@ impl BookmarkStorageHarness {
 
     /// Rebuild messages and consumer progress from storage.
     ///
-    /// Journal entries are appended and committed into a fresh in-memory partition
+    /// Journal entries are appended and committed into a fresh partition
     /// before the shared server offset loader runs. This supplies real readable
     /// messages for `Next` without claiming to exercise the full server boot path.
     /// The journal must still hold `expected_messages`.
@@ -185,7 +186,7 @@ impl BookmarkStorageHarness {
         )
         .await
         .unwrap();
-        let mut partition = self.empty_partition();
+        let mut partition = self.empty_partition().await;
         for prepare in journal.prepares().await.unwrap() {
             append_committed(&mut partition, prepare, &self.config).await;
         }
@@ -243,7 +244,7 @@ impl BookmarkStorageHarness {
 
     /// Create a partition with no recovered messages or consumer progress.
     /// Its identity matches the durable records so recovery can accept those records.
-    fn empty_partition(&self) -> TestPartition {
+    async fn empty_partition(&self) -> TestPartition {
         let consensus = VsrConsensus::new(
             1,
             0,
@@ -253,19 +254,27 @@ impl BookmarkStorageHarness {
             LocalPipeline::new(),
         );
         consensus.init();
-        let mut partition = IggyPartition::with_in_memory_storage(
-            Arc::new(PartitionStats::default()),
-            consensus,
-            self.config.segment_size,
-        );
+        let mut partition = IggyPartition::new(Arc::new(PartitionStats::default()), consensus);
         partition.set_disk_io(self.config.disk_io);
         partition.set_partition_dir(self.partition_directory());
         partition.set_created_revision(CREATED_REVISION);
         partition.set_runtime_options(TopicRuntimeOptions {
             durability: Durability::Replicated,
             consumer_offset_durability: self.policy,
+            segment_size: Some(self.config.segment_size),
+            preallocate_segments: Some(self.config.preallocate_segments),
             ..TopicRuntimeOptions::default()
         });
+        ensure_initial_segment_with_storage(
+            &WalStorage::Injected(Rc::new(self.storage.clone())),
+            &mut partition,
+            &self.config,
+            self.namespace,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
         partition
     }
 
@@ -409,7 +418,7 @@ fn given_stored_progress_when_power_is_lost_should_recover_both_consumer_bookmar
             harness.persist_fresh_history().await;
 
             harness.storage.crash(Crash::PowerLoss);
-            let mut recovered = harness.recover_partition(FRESH_MESSAGE_COUNT).await;
+            let mut recovered = Box::pin(harness.recover_partition(FRESH_MESSAGE_COUNT)).await;
 
             assert_bookmarks(&recovered);
             harness.install_group_owner(&mut recovered).await;
@@ -430,7 +439,7 @@ fn given_stored_progress_when_history_is_lost_should_poll_new_history_from_its_s
             let harness = BookmarkStorageHarness::with_stored_progress(policy, disk_io).await;
 
             harness.storage.crash(Crash::PowerLoss);
-            let mut recovered = harness.recover_partition(0).await;
+            let mut recovered = Box::pin(harness.recover_partition(0)).await;
             for prepare in fresh_history() {
                 append_committed(&mut recovered, prepare, &harness.config).await;
             }
@@ -454,11 +463,11 @@ fn given_bookmarks_removed_at_recovery_when_power_is_lost_again_should_not_resto
         for (policy, disk_io) in recovery_modes() {
             let harness = BookmarkStorageHarness::with_stored_progress(policy, disk_io).await;
             harness.storage.crash(Crash::PowerLoss);
-            drop(harness.recover_partition(0).await);
+            drop(Box::pin(harness.recover_partition(0)).await);
             harness.persist_fresh_history().await;
 
             harness.storage.crash(Crash::PowerLoss);
-            let mut recovered = harness.recover_partition(FRESH_MESSAGE_COUNT).await;
+            let mut recovered = Box::pin(harness.recover_partition(FRESH_MESSAGE_COUNT)).await;
 
             harness.install_group_owner(&mut recovered).await;
             harness.poll_next_and_assert_messages(recovered, &[0, 1, 2, 3, 4]);
