@@ -23,6 +23,7 @@ use super::offsets::persisted_offset;
 use super::peer_log::{ORIGIN_ROOT, follower, listed, log_shape, manifest_of, unattached};
 use super::segment_chain::PREFIX;
 use super::*;
+use crate::inspection::{builtin_state_machines, inspect_offsets, inspect_retry_checkpoint};
 use crate::peer_manifests::{
     DELTA_SEGMENTS_MAX, FOLLOW_PEER_MANIFEST, PEER_MANIFEST_MACHINE, PeerManifestCommitError,
     PeerManifestDelta, PeerManifests, deltas,
@@ -32,6 +33,7 @@ use crate::state_transfer::ConsumerOffsetsWire;
 use crate::{PeerLogError, PeerManifestRefusal, SegmentLocation};
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, PollingStrategy};
 use iggy_object_store::{MemoryStore, ObjectPrefix, PartitionManifest};
+use journal::read_only_storage::ReadOnlyStorage;
 use std::time::Duration;
 
 const CONSUMER_ID: u32 = 7;
@@ -484,10 +486,35 @@ async fn given_a_checkpoint_before_the_first_peer_floor_sync_when_restarting_sho
     drop(before);
 
     let mut shadow = backup();
+    let namespace = shadow.namespace();
+    let storage = ReadOnlyStorage::new(Path::new(&directory)).unwrap();
+    let mut machines = builtin_state_machines().unwrap();
+    assert_eq!(machines.peer_manifest_end(), None);
+    inspect_retry_checkpoint(
+        &storage,
+        path.parent().unwrap(),
+        namespace.inner(),
+        shadow.created_revision(),
+        checkpoint,
+        None,
+        &mut machines,
+    )
+    .await
+    .unwrap();
+    let frontier = machines.peer_manifest_end().unwrap();
+    assert_eq!(frontier, floor + 1);
+    let inspected = inspect_offsets(&storage, &config, namespace).await.unwrap();
+    let clamps: Vec<_> = inspected
+        .positions
+        .iter()
+        .filter(|position| position.offset >= frontier)
+        .map(|position| (position.kind, position.id))
+        .collect();
+    assert_eq!(clamps, [(ConsumerKind::ConsumerGroup, AHEAD_GROUP_ID)]);
+
     shadow.set_partition_dir(directory);
     shadow.restore_retry_checkpoint(checkpoint).await.unwrap();
     assert_eq!(shadow.committed_peer_manifest(), Some(&manifest));
-    let namespace = shadow.namespace();
     crate::configure_consumer_offsets_with_storage(
         &DiskStorage::default(),
         &mut shadow,
@@ -505,7 +532,7 @@ async fn given_a_checkpoint_before_the_first_peer_floor_sync_when_restarting_sho
         let path = shadow.persisted_offset_path(kind, CONSUMER_ID).unwrap();
         assert_eq!(persisted_offset(&path), Some(offset), "{kind}");
     }
-    assert_eq!(persisted_offset(&past_end), Some(floor));
+    assert_eq!(persisted_offset(&past_end), Some(frontier - 1));
     shadow
         .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
         .unwrap();

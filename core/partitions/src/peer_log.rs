@@ -635,7 +635,7 @@ where
     ///
     /// # Errors
     /// Returns [`PeerLogError`] if the partition holds a local log, has
-    /// unreplayed prepares, or already follows a peer.
+    /// unreplayed sends, or already follows a peer.
     pub fn recover_peer_log(
         &mut self,
         origin: String,
@@ -668,7 +668,7 @@ where
                 && self
                     .persistence
                     .as_ref()
-                    .is_some_and(|wal| wal.head() > wal.checkpoint_op()))
+                    .is_some_and(|wal| wal.may_hold_unreplayed_sends()))
             || self
                 .log
                 .segments()

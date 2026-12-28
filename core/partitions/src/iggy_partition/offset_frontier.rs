@@ -575,11 +575,8 @@ where
     /// Recovery and transfer must preserve offsets committed against a peer
     /// manifest even while its superblock write delays local publication.
     pub(crate) fn offset_frontier_with_peer_manifest(&self) -> u64 {
-        let peer_frontier = self
-            .committed_peer_manifest()
-            .and_then(|manifest| manifest.floor)
-            .map_or(0, |floor| floor.saturating_add(1));
-        self.offset_frontier().max(peer_frontier)
+        self.offset_frontier()
+            .max(self.state_machines.peer_manifest_end().unwrap_or(0))
     }
 
     /// [`Self::offset_frontier`] as it stood once every op below `op` was

@@ -366,7 +366,31 @@ async fn given_waiting_backup_of_two_when_it_holds_a_stored_consumer_offset_shou
 }
 
 #[compio::test]
-async fn given_a_wal_above_the_checkpoint_when_recovering_a_waiting_shadow_should_refuse() {
+async fn given_only_offsets_above_the_checkpoint_when_recovering_a_shadow_should_keep_the_fence() {
+    let (primary, _) = recording_partition_at(0, 2);
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
+    let prepare = offset_prepare(&primary, request, 1, 0);
+    let checksum = prepare.header().checksum;
+    let (_directory, mut backup) = Box::pin(waiting_backup_with_wal(vec![prepare])).await;
+
+    backup
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+
+    assert!(backup.peer_log().is_some());
+    assert!(backup.requires_state_transfer());
+    assert_eq!(
+        backup.consensus().state_transfer_stage(),
+        consensus::StateTransferStage::AwaitingTarget
+    );
+    assert_eq!(
+        backup.persistence.as_ref().unwrap().checksum(1),
+        Some(checksum)
+    );
+}
+
+#[compio::test]
+async fn given_sends_above_the_checkpoint_when_recovering_a_waiting_shadow_should_refuse() {
     let (_directory, mut backup) = Box::pin(waiting_backup_with_wal(wal_sends(0))).await;
     let wal = backup.persistence.as_ref().unwrap();
     assert!(wal.head() > wal.checkpoint_op());

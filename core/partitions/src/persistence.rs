@@ -1735,6 +1735,21 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.checkpoint.get()
     }
 
+    pub(crate) fn may_hold_unreplayed_sends(&self) -> bool {
+        let checkpoint = self.checkpoint_op();
+        if self.head() <= checkpoint {
+            return false;
+        }
+        // A writer can own the log or still have a prepare in flight.
+        // Only a complete suffix can rule out a local send.
+        !self.is_written_through(self.head())
+            || self.journal.borrow().as_ref().is_none_or(|logs| {
+                logs.data
+                    .replay_buffers(checkpoint + 1)
+                    .any(|(operation, _)| operation == Operation::SendMessages)
+            })
+    }
+
     /// The checksum of `op`, from the checkpoint or the accepted history,
     /// `None` when neither holds it.
     pub fn checksum(&self, op: u64) -> Option<u128> {

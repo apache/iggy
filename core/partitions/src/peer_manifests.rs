@@ -49,7 +49,7 @@ use crate::long_term::{SEGMENT_PAYLOAD_SIZE, decode_segment, encode_segment};
 use crate::peer_log::{self, PeerLog, PeerManifestRefusal};
 use crate::state_machine::{
     Applied, COMMAND_BYTES_MAX, CommandEncodeError, CommandKind, MachineCommand, MachineId,
-    MachineRestoreError, PartitionStateMachine,
+    MachineRestoreError, PartitionStateMachine, StateMachines,
 };
 
 /// The machine's id in snapshots, stable within a storage format.
@@ -390,6 +390,18 @@ impl PartitionStateMachine for PeerManifests {
 
     fn reset(&mut self) {
         self.applied = None;
+    }
+}
+
+impl StateMachines {
+    /// The exclusive end of the committed peer log, even when the shadow's
+    /// superblock has yet to record the manifest's floor.
+    #[must_use]
+    pub fn peer_manifest_end(&self) -> Option<u64> {
+        self.machine::<PeerManifests>(PEER_MANIFEST_MACHINE)?
+            .applied()?
+            .floor
+            .map(|floor| floor.saturating_add(1))
     }
 }
 

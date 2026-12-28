@@ -138,6 +138,7 @@ struct WalFacts {
     proven_commit: u64,
     tiered_floor: Option<u64>,
     import_end: Option<u64>,
+    peer_end: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
 }
@@ -559,6 +560,7 @@ impl Preflight<'_> {
             proven_commit: proven_commit.max(commit_max),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
             import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
+            peer_end: machines.peer_manifest_end(),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
         })
@@ -611,6 +613,7 @@ impl Preflight<'_> {
                 .map(|checkpoint| checkpoint.next_offset),
             wal.data_end,
             wal.import_end,
+            wal.peer_end,
         ]
         .into_iter()
         .flatten()
