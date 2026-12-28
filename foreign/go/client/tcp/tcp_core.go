@@ -314,21 +314,24 @@ var opContextPool = sync.Pool{
 	New: func() any { return &opContext{} },
 }
 
-// opContext is a lightweight, pooled context.Context for internal client calls.
-// It avoids allocating a timerCtx, a time.Timer, a valueCtx and a Done channel
-// on the uncontended fast path, materializing Done() lazily only when needed.
+// opContext is a lightweight, pooled context.Context for internal client calls
+// whose parent has no Done channel (such as context.Background). It avoids
+// allocating a timerCtx, a time.Timer, a valueCtx and a Done channel on the
+// uncontended fast path, materializing Done() lazily only when needed.
+// Cancellable parents use stdlib context derivations so child contexts inherit
+// cancellation synchronously without spawning propagation goroutines.
 type opContext struct {
 	parent   context.Context
 	client   *IggyTcpClient
 	epoch    *signInEpoch
 	deadline time.Time
+	cancel   context.CancelFunc
 
 	materialized atomic.Bool
 	mu           sync.Mutex
 	done         chan struct{}
 	err          error
 	timer        *time.Timer
-	stopParent   func() bool
 }
 
 func (o *opContext) Deadline() (time.Time, bool) {
@@ -345,12 +348,6 @@ func (o *opContext) Done() <-chan struct{} {
 	ch := make(chan struct{})
 	o.done = ch
 	o.materialized.Store(true)
-	if err := o.parent.Err(); err != nil {
-		o.err = err
-		close(ch)
-		o.mu.Unlock()
-		return ch
-	}
 	remaining := time.Until(o.deadline)
 	if remaining <= 0 {
 		o.err = context.DeadlineExceeded
@@ -361,11 +358,6 @@ func (o *opContext) Done() <-chan struct{} {
 	o.timer = time.AfterFunc(remaining, func() {
 		o.finish(context.DeadlineExceeded)
 	})
-	if o.parent.Done() != nil {
-		o.stopParent = context.AfterFunc(o.parent, func() {
-			o.finish(o.parent.Err())
-		})
-	}
 	o.mu.Unlock()
 	return ch
 }
@@ -381,10 +373,6 @@ func (o *opContext) finish(err error) {
 			o.timer.Stop()
 			o.timer = nil
 		}
-		if o.stopParent != nil {
-			o.stopParent()
-			o.stopParent = nil
-		}
 		close(o.done)
 	}
 	o.mu.Unlock()
@@ -395,11 +383,6 @@ func (o *opContext) Err() error {
 		o.mu.Lock()
 		err := o.err
 		o.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	if err := o.parent.Err(); err != nil {
 		return err
 	}
 	if time.Now().After(o.deadline) {
@@ -416,6 +399,13 @@ func (o *opContext) Value(key any) any {
 }
 
 func (o *opContext) release() {
+	if o.cancel != nil {
+		cancel := o.cancel
+		o.cancel = nil
+		cancel()
+		opContextPool.Put(o)
+		return
+	}
 	if o.materialized.Load() {
 		o.finish(context.Canceled)
 		return
@@ -434,6 +424,22 @@ func (c *IggyTcpClient) beginOp(ctx context.Context) (context.Context, *opContex
 		return ctx, nil
 	}
 	deadline := time.Now().Add(responseReadTimeout)
+	if ctx.Done() != nil {
+		var timed context.Context
+		var cancel context.CancelFunc
+		if parentDeadline, ok := ctx.Deadline(); ok && !parentDeadline.After(deadline) {
+			timed = ctx
+		} else {
+			timed, cancel = context.WithDeadline(ctx, deadline)
+		}
+		scoped := context.WithValue(timed, operationScope{c}, c.epoch.Load())
+		if cancel == nil {
+			return scoped, nil
+		}
+		op := opContextPool.Get().(*opContext)
+		op.cancel = cancel
+		return scoped, op
+	}
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
 	}

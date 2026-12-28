@@ -715,31 +715,58 @@ func TestOpContext_LazyDeadlineAndParentCancel(t *testing.T) {
 	assert.False(t, op.materialized.Load())
 	op.release()
 
-	// Materialized path: parent cancellation propagates to Done().
+	// Materialized fast-path opContext: release closes Done().
+	ctxMat, opMat := client.beginOp(context.Background())
+	require.NotNil(t, opMat)
+	doneMat := ctxMat.Done()
+	assert.True(t, opMat.materialized.Load())
+	assert.NoError(t, ctxMat.Err())
+	opMat.release()
+	select {
+	case <-doneMat:
+	default:
+		t.Fatal("opContext.Done did not close synchronously on release")
+	}
+	assert.ErrorIs(t, ctxMat.Err(), context.Canceled)
+
+	// Cancellable parent without a shorter deadline: parent cancellation
+	// propagates synchronously to ctx2 and any child context derived from it.
 	parent, cancelParent := context.WithCancel(context.Background())
 	ctx2, op2 := client.beginOp(parent)
 	require.NotNil(t, op2)
-	done := ctx2.Done()
-	assert.True(t, op2.materialized.Load())
+	assert.Equal(t, client.epoch.Load(), ctx2.Value(operationScope{client}))
+	child2, cancelChild2 := context.WithCancel(ctx2)
+	defer cancelChild2()
 	cancelParent()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("opContext.Done did not close after parent cancellation")
-	}
 	assert.ErrorIs(t, ctx2.Err(), context.Canceled)
+	assert.ErrorIs(t, child2.Err(), context.Canceled)
+	select {
+	case <-child2.Done():
+	default:
+		t.Fatal("child context Done did not close synchronously after parent cancellation")
+	}
 	op2.release()
 
-	// Deadline path: expired parent deadline fires DeadlineExceeded.
+	// Shorter-deadline parent: parent cancellation propagates synchronously
+	// through closeBoundContext as well.
+	timed, cancelTimed := context.WithTimeout(context.Background(), 2*time.Second)
+	ctxTimed, opTimed := client.beginOp(timed)
+	assert.Nil(t, opTimed)
+	assert.Equal(t, client.epoch.Load(), ctxTimed.Value(operationScope{client}))
+	bound, _, stopBound := client.closeBoundContext(ctxTimed)
+	defer stopBound()
+	cancelTimed()
+	assert.ErrorIs(t, bound.Err(), context.Canceled)
+
+	// Expired parent deadline fires DeadlineExceeded immediately.
 	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
 	defer cancelExpired()
 	ctx3, op3 := client.beginOp(expired)
-	require.NotNil(t, op3)
+	assert.Nil(t, op3)
 	assert.ErrorIs(t, ctx3.Err(), context.DeadlineExceeded)
 	select {
 	case <-ctx3.Done():
-	case <-time.After(time.Second):
-		t.Fatal("opContext.Done did not close for expired deadline")
+	default:
+		t.Fatal("ctx3.Done was not closed for expired deadline")
 	}
-	op3.release()
 }
