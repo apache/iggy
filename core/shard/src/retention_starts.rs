@@ -15,9 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The first offset each voter still retains after its own retention, which
-//! it reports to the metadata primary, and the queue in which shard 0 of the
-//! primary commits those reports.
+//! The retained starts that voters report to the metadata primary.
+//!
+//! A voter reports the first offset it still retains after its own retention.
+//! Shard 0 of the primary commits those reports through a queue, and waits for
+//! every voter to repeat its start before it proposes a deletion floor.
 
 use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable};
 use consensus::{MetadataHandle, PartitionsHandle};
@@ -27,26 +29,53 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::stm::migration::MigrationGate;
+use metadata::stm::retention_floor::{RetentionFloor, RetentionFloorWalk};
 use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// How many drains of a [`RetentionStartQueue`] commit at once.
+/// How many drains of the retention start queue commit at once.
 ///
 /// Each drain waits for the commit of its report before it takes the next,
 /// so the retention starts hold at most this many slots of the metadata
 /// pipeline.
 pub const RETENTION_START_DRAINS: usize = 8;
 
+/// A voter's report of one partition incarnation:
+/// `(namespace, incarnation, node)`.
+type StartKey = (u64, u64, u8);
+
 /// The retention starts that shard 0 of the metadata primary has still to
 /// commit, the latest per voter of each partition incarnation, and how many
 /// drains commit them. Every voter reports each partition it trimmed in the
-/// same cleaner pass, more at once than the metadata pipeline holds.
+/// same cleaner pass, more at once than the metadata pipeline holds. A drain
+/// submits one report per voter and partition at a time, so a later report,
+/// such as a retraction, applies after the one it replaces.
+///
+/// The floors of the partitions whose voters all reported wait here too,
+/// for the repeats that confirm them.
 #[derive(Debug, Default)]
 pub(crate) struct RetentionStartQueue {
-    pending: BTreeMap<(u64, u64, u8), ReportClusterTransitionRequest>,
+    pending: BTreeMap<StartKey, ReportClusterTransitionRequest>,
+    submitted: BTreeSet<StartKey>,
     drains: usize,
+    /// The metadata view that opened the candidates.
+    view: Option<u32>,
+    /// Per `(namespace, incarnation)`, the floor that waits for repeats.
+    candidates: BTreeMap<(u64, u64), FloorCandidate>,
+}
+
+/// The starts each voter of a ready floor reported since the floor became
+/// ready. The applied record is no proof: it is never snapshotted, so a voter
+/// that restarted from a snapshot no longer sees the start it reported, and
+/// never repeats the retraction of one whose report was lost. Only a report
+/// that reaches this primary after every voter reported shows what each voter
+/// holds now.
+#[derive(Debug)]
+struct FloorCandidate {
+    configuration_epoch: u64,
+    repeated: BTreeMap<u8, u64>,
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -61,8 +90,10 @@ where
     /// Report the retained start of the partition of `namespace` on this
     /// shard, whose topic has no retention policy left. An earlier policy can
     /// have trimmed it, and a migration needs retention off. The cleaner calls
-    /// this on each pass in place of a pass that removes nothing.
-    pub fn report_unretained_start(&self, namespace: IggyNamespace) {
+    /// this on each pass in place of a pass that removes nothing. Returns
+    /// `false` when shard 0's inbox refused the report, so the cleaner starts
+    /// its next pass there.
+    pub fn report_unretained_start(&self, namespace: IggyNamespace) -> bool {
         let report = self
             .plane
             .partitions()
@@ -70,9 +101,9 @@ where
                 self.retention_start_report(namespace, partition)
             })
             .flatten();
-        if let Some(report) = report {
-            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report));
-        }
+        report.is_none_or(|report| {
+            self.try_forward_metadata_submit(MetadataSubmit::ReportClusterTransition(report))
+        })
     }
 
     /// Queue `report`, a retention start that this node commits as the
@@ -83,15 +114,79 @@ where
         self.retention_starts.borrow_mut().queue(report)
     }
 
-    /// The next retention start for a drain to commit. `None` ends the drain.
+    /// The next retention start for a drain to commit, of a voter whose
+    /// earlier report is not still being submitted. The drain settles it with
+    /// [`Self::finish_retention_start`] or [`Self::requeue_retention_start`].
+    /// `None` ends the drain.
     pub fn next_queued_retention_start(&self) -> Option<ReportClusterTransitionRequest> {
         self.retention_starts.borrow_mut().next()
     }
 
-    /// Drop the queued retention starts once this node commits none. Voters
-    /// report again to the next metadata primary on their next pass.
+    /// The submit of `report` that a drain took is over.
+    pub fn finish_retention_start(&self, report: &ReportClusterTransitionRequest) {
+        self.retention_starts.borrow_mut().finish(report);
+    }
+
+    /// The metadata pipeline refused `report` for now. It goes back to the
+    /// queue unless its voter reported again meanwhile.
+    pub fn requeue_retention_start(&self, report: ReportClusterTransitionRequest) {
+        self.retention_starts.borrow_mut().requeue(report);
+    }
+
+    /// Whether an earlier report of the voter of `report` is still queued or
+    /// being submitted. A retraction then commits after it, even when the
+    /// applied record does not hold the start it retracts yet.
+    pub fn retention_start_waits(&self, report: &ReportClusterTransitionRequest) -> bool {
+        self.retention_starts.borrow().waits(report)
+    }
+
+    /// Drop the queued retention starts and the floors that wait for repeats
+    /// once this node commits none. Voters report again to the next metadata
+    /// primary on their next pass.
     pub fn clear_queued_retention_starts(&self) {
-        self.retention_starts.borrow_mut().pending.clear();
+        let mut queue = self.retention_starts.borrow_mut();
+        queue.pending.clear();
+        queue.candidates.clear();
+    }
+
+    /// Count `report`, which reached this metadata primary, as the repeat of
+    /// its voter for the floor that waits for one. A repeat that changes
+    /// nothing takes no prepare, so this is where it counts.
+    pub fn note_retention_start(&self, report: &ReportClusterTransitionRequest) {
+        self.retention_starts.borrow_mut().note(report);
+    }
+
+    /// The deletion floor of `created_revision` of `namespace` to propose
+    /// now, read again from the applied state. The caller prepares it in the
+    /// same step, so every report or membership change that applies before it
+    /// is in the applied state already. `None` while this node does not lead
+    /// the metadata view that opened the floor, while a report of the
+    /// partition is queued or being submitted, while the metadata pipeline
+    /// may hold a cluster transition report or a membership change, and until
+    /// every voter repeated a start above the floor read now. Takes the
+    /// floor, so a later one waits for new repeats.
+    pub fn take_retention_floor(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+    ) -> Option<u64> {
+        let metadata = self.plane.metadata();
+        let consensus = metadata.consensus.as_ref()?;
+        if !consensus.is_primary() || metadata.placement_change_pending() {
+            return None;
+        }
+        let nodes = self.partition_consensus.replica_count;
+        let floor = metadata
+            .mux_stm
+            .streams()
+            .read(|inner| inner.ready_retention_floor(namespace, created_revision, nodes))?;
+        let mut queue = self.retention_starts.borrow_mut();
+        let key = (namespace.inner(), created_revision);
+        if queue.view != Some(consensus.view()) || queue.waits_on(key) || !queue.confirms(&floor) {
+            return None;
+        }
+        let _: Option<FloorCandidate> = queue.candidates.remove(&key);
+        Some(floor.up_to_offset)
     }
 
     /// Report this voter's first retained offset to the metadata primary when
@@ -100,13 +195,16 @@ where
     /// A migration source that retention trimmed equally on all voters then
     /// covers its promised range. Nothing is reported until the physical start
     /// passes the committed floor, and the floor rises only once every voter
-    /// has reported, so a source whose copies diverge is still refused.
+    /// has reported and repeated its start, so a source whose copies diverge
+    /// is still refused.
     ///
     /// The report repeats on every pass while the start stays above the
-    /// floor. The metadata primary drops a repeat it already recorded, and
-    /// the repeat is what rebuilds its record after a restore. A start that
-    /// differs from the one recorded for this voter is reported even at the
-    /// floor, which retracts the record.
+    /// floor, once no removal of the partition is in progress. A repeat the
+    /// metadata primary already recorded takes no prepare, but it confirms
+    /// the floor that waits for it, and it rebuilds the record after a
+    /// restore. A start that differs from the one recorded for this voter is
+    /// reported even at or below the first offset that the floor keeps,
+    /// which retracts the record.
     pub(crate) fn report_retention_start(
         &self,
         namespace: IggyNamespace,
@@ -191,20 +289,43 @@ where
 }
 
 impl RetentionStartQueue {
+    /// The floors of `walk`, a part of the walk from `from` on, whose every
+    /// voter repeated a start above the floor since it became ready, and
+    /// whose partition has no report queued or being submitted. Opens a
+    /// candidate for each other ready floor, and drops the candidates of the
+    /// walked keys whose floor is no longer ready. A new metadata `view`
+    /// drops every candidate: a repeat that an earlier view counted can
+    /// predate a voter's restart.
+    pub(crate) fn confirmed_floors(
+        &mut self,
+        view: u32,
+        from: (u64, u64),
+        walk: RetentionFloorWalk,
+    ) -> Vec<RetentionFloor> {
+        if self.view != Some(view) {
+            self.view = Some(view);
+            self.candidates.clear();
+        }
+        let ready: BTreeSet<(u64, u64)> = walk.floors.iter().map(floor_key).collect();
+        let walked = |key: &(u64, u64)| *key >= from && walk.next.is_none_or(|next| *key < next);
+        self.candidates
+            .retain(|key, _| !walked(key) || ready.contains(key));
+        walk.floors
+            .into_iter()
+            .filter(|floor| {
+                self.open(floor);
+                self.confirms(floor) && !self.waits_on(floor_key(floor))
+            })
+            .collect()
+    }
+
     /// Keep `report` as the latest start of its voter. Returns whether the
     /// caller starts a drain.
     fn queue(&mut self, report: ReportClusterTransitionRequest) -> bool {
-        let ReportClusterTransitionRequest::RetentionStart {
-            namespace,
-            incarnation,
-            node,
-            ..
-        } = report
-        else {
+        let Some(key) = start_key(&report) else {
             return false;
         };
-        let _: Option<ReportClusterTransitionRequest> =
-            self.pending.insert((namespace, incarnation, node), report);
+        let _: Option<ReportClusterTransitionRequest> = self.pending.insert(key, report);
         if self.drains >= RETENTION_START_DRAINS {
             return false;
         }
@@ -212,19 +333,125 @@ impl RetentionStartQueue {
         true
     }
 
-    /// The next start of a drain. `None` ends that drain.
+    /// The next start of a drain, of a voter with no report being submitted.
+    /// `None` ends that drain. A drain that submits a voter's report takes
+    /// the voter's next one after it, so none waits without a drain.
     fn next(&mut self) -> Option<ReportClusterTransitionRequest> {
-        let next = self.pending.pop_first().map(|(_, report)| report);
-        if next.is_none() {
+        let key = self
+            .pending
+            .keys()
+            .find(|key| !self.submitted.contains(key))
+            .copied();
+        let Some(key) = key else {
             self.drains = self.drains.saturating_sub(1);
-        }
-        next
+            return None;
+        };
+        let _: bool = self.submitted.insert(key);
+        self.pending.remove(&key)
     }
+
+    fn finish(&mut self, report: &ReportClusterTransitionRequest) {
+        if let Some(key) = start_key(report) {
+            let _: bool = self.submitted.remove(&key);
+        }
+    }
+
+    fn requeue(&mut self, report: ReportClusterTransitionRequest) {
+        let Some(key) = start_key(&report) else {
+            return;
+        };
+        let _: bool = self.submitted.remove(&key);
+        let _: &mut ReportClusterTransitionRequest = self.pending.entry(key).or_insert(report);
+    }
+
+    fn waits(&self, report: &ReportClusterTransitionRequest) -> bool {
+        start_key(report)
+            .is_some_and(|key| self.pending.contains_key(&key) || self.submitted.contains(&key))
+    }
+
+    /// Whether a report of any voter of the partition incarnation `key` is
+    /// queued or being submitted.
+    fn waits_on(&self, (namespace, incarnation): (u64, u64)) -> bool {
+        let voters = (namespace, incarnation, 0)..=(namespace, incarnation, u8::MAX);
+        self.pending.range(voters.clone()).next().is_some()
+            || self.submitted.range(voters).next().is_some()
+    }
+
+    fn note(&mut self, report: &ReportClusterTransitionRequest) {
+        let ReportClusterTransitionRequest::RetentionStart {
+            namespace,
+            incarnation,
+            configuration_epoch,
+            node,
+            start_offset,
+        } = *report
+        else {
+            return;
+        };
+        if let Some(candidate) = self.candidates.get_mut(&(namespace, incarnation))
+            && candidate.configuration_epoch == configuration_epoch
+        {
+            let _: Option<u64> = candidate.repeated.insert(node, start_offset);
+        }
+    }
+
+    /// Open the candidate of `floor`, or open it again when its partition
+    /// was reconfigured.
+    fn open(&mut self, floor: &RetentionFloor) {
+        let candidate = self
+            .candidates
+            .entry(floor_key(floor))
+            .or_insert_with(|| FloorCandidate {
+                configuration_epoch: floor.configuration_epoch,
+                repeated: BTreeMap::new(),
+            });
+        if candidate.configuration_epoch != floor.configuration_epoch {
+            candidate.configuration_epoch = floor.configuration_epoch;
+            candidate.repeated.clear();
+        }
+    }
+
+    /// Whether every voter of `floor` repeated a start above it since its
+    /// candidate opened.
+    fn confirms(&self, floor: &RetentionFloor) -> bool {
+        self.candidates
+            .get(&floor_key(floor))
+            .filter(|candidate| candidate.configuration_epoch == floor.configuration_epoch)
+            .is_some_and(|candidate| {
+                floor.members.nodes().iter().all(|node| {
+                    candidate
+                        .repeated
+                        .get(node)
+                        .is_some_and(|&start| start > floor.up_to_offset)
+                })
+            })
+    }
+}
+
+const fn start_key(report: &ReportClusterTransitionRequest) -> Option<StartKey> {
+    if let ReportClusterTransitionRequest::RetentionStart {
+        namespace,
+        incarnation,
+        node,
+        ..
+    } = *report
+    {
+        Some((namespace, incarnation, node))
+    } else {
+        None
+    }
+}
+
+const fn floor_key(floor: &RetentionFloor) -> (u64, u64) {
+    (floor.namespace.inner(), floor.created_revision)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus::ReplicaSet;
+
+    const VIEW: u32 = 3;
 
     fn start(namespace: u64, node: u8, start_offset: u64) -> ReportClusterTransitionRequest {
         ReportClusterTransitionRequest::RetentionStart {
@@ -234,6 +461,23 @@ mod tests {
             node,
             start_offset,
         }
+    }
+
+    /// The floor 19 of the incarnation that [`start`] names, which all three
+    /// nodes store.
+    fn floor(namespace: u64) -> RetentionFloor {
+        RetentionFloor {
+            namespace: IggyNamespace::from_raw(namespace),
+            created_revision: 7,
+            configuration_epoch: 0,
+            members: ReplicaSet::all(3),
+            up_to_offset: 19,
+        }
+    }
+
+    /// A walk over every reported incarnation that found `floors` ready.
+    fn walk(floors: Vec<RetentionFloor>) -> RetentionFloorWalk {
+        RetentionFloorWalk { floors, next: None }
     }
 
     #[test]
@@ -247,6 +491,7 @@ mod tests {
 
         let mut drained = Vec::new();
         while let Some(report) = queue.next() {
+            queue.finish(&report);
             drained.push(report);
         }
         assert_eq!(drained.len(), usize::try_from(namespaces).unwrap());
@@ -268,5 +513,110 @@ mod tests {
         assert_eq!(queue.next(), Some(start(1, 0, 30)));
         assert_eq!(queue.next(), Some(start(1, 1, 20)));
         assert_eq!(queue.next(), None);
+    }
+
+    /// A retraction that a drain took while the start it retracts was still
+    /// being submitted could commit first, and the start would stay.
+    #[test]
+    fn given_a_submitted_start_when_its_voter_retracts_it_should_hold_the_retraction_until_the_start_settles()
+     {
+        let mut queue = RetentionStartQueue::default();
+        assert!(queue.queue(start(1, 0, 20)));
+        assert_eq!(queue.next(), Some(start(1, 0, 20)));
+        assert!(queue.waits(&start(1, 0, 0)));
+        assert!(queue.queue(start(1, 0, 0)));
+
+        assert_eq!(queue.next(), None, "one report per voter at a time");
+        queue.finish(&start(1, 0, 20));
+        assert!(queue.queue(start(1, 1, 20)));
+        assert_eq!(queue.next(), Some(start(1, 0, 0)));
+        assert_eq!(queue.next(), Some(start(1, 1, 20)));
+    }
+
+    #[test]
+    fn given_a_refused_start_when_requeuing_should_keep_a_newer_report_of_its_voter() {
+        let mut queue = RetentionStartQueue::default();
+        let _: bool = queue.queue(start(1, 0, 20));
+        let refused = queue.next().unwrap();
+        queue.requeue(refused);
+        assert_eq!(queue.next(), Some(start(1, 0, 20)));
+
+        let _: bool = queue.queue(start(1, 0, 30));
+        queue.requeue(start(1, 0, 20));
+        assert_eq!(queue.next(), Some(start(1, 0, 30)));
+        assert_eq!(queue.next(), None);
+    }
+
+    #[test]
+    fn given_a_ready_floor_when_every_voter_repeats_after_it_opened_should_confirm_it() {
+        let mut queue = RetentionStartQueue::default();
+        for node in 0..3 {
+            queue.note(&start(1, node, 20));
+        }
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            [],
+            "a start noted before the floor opened is no repeat"
+        );
+
+        for node in 0..2 {
+            queue.note(&start(1, node, 20));
+        }
+        queue.note(&start(1, 2, 19));
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            [],
+            "a repeat at the floor does not confirm it"
+        );
+
+        queue.note(&start(1, 2, 25));
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            [floor(1)]
+        );
+        let _: bool = queue.queue(start(1, 0, 0));
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            [],
+            "a queued report of the partition holds its floor"
+        );
+    }
+
+    #[test]
+    fn given_a_new_view_when_walking_should_drop_the_repeats_counted_before() {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> = queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)]));
+        for node in 0..3 {
+            queue.note(&start(1, node, 20));
+        }
+
+        assert_eq!(
+            queue.confirmed_floors(VIEW + 1, (0, 0), walk(vec![floor(1)])),
+            []
+        );
+    }
+
+    #[test]
+    fn given_a_floor_no_longer_ready_when_its_key_is_walked_should_drop_its_repeats() {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)]));
+        for namespace in [1, 5] {
+            for node in 0..3 {
+                queue.note(&start(namespace, node, 20));
+            }
+        }
+
+        let part = RetentionFloorWalk {
+            floors: Vec::new(),
+            next: Some((4, 0)),
+        };
+        assert_eq!(queue.confirmed_floors(VIEW, (0, 0), part), []);
+
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)])),
+            [floor(5)],
+            "only the walked key lost its repeats"
+        );
     }
 }

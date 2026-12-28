@@ -337,7 +337,9 @@ pub enum ReportClusterTransitionRequest {
     },
     /// A voter reports the first offset it still holds after local retention
     /// trimmed its prefix, so the metadata primary can raise the deletion
-    /// floor to the offset every voter has already dropped.
+    /// floor to the offset every voter has already dropped. A start at or
+    /// below the first offset that the committed floor keeps retracts the
+    /// voter's earlier report.
     RetentionStart {
         /// Packed namespace of the partition group.
         namespace: u64,
@@ -347,7 +349,9 @@ pub enum ReportClusterTransitionRequest {
         configuration_epoch: u64,
         /// Voter reporting its own retained start.
         node: u8,
-        /// First offset the voter still retains locally.
+        /// First offset the voter still retains locally. A voter sends 0
+        /// after each state transfer. Zero, or any start up to the first
+        /// offset that the committed floor keeps, retracts the report.
         start_offset: u64,
     },
 }

@@ -132,7 +132,7 @@ for file in "${CHANGED_FILES[@]}"; do
 
   # Check if file ends with a newline
   # Use tail to get last byte and od to check if it's a newline (0x0a)
-  if ! tail -c 1 "$file" | od -An -tx1 | grep -q '0a'; then
+  if ! grep -q '0a' < <(tail -c 1 "$file" | od -An -tx1); then
     FILES_WITHOUT_NEWLINE+=("$file")
   fi
 done

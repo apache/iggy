@@ -26,8 +26,9 @@
 //! here, because only the primary proposes and it may hold no replica of the
 //! partition. The retention decision of a tiered partition's primary takes the
 //! same relay, because that primary can sit on a metadata backup. The deletion
-//! floor that the metadata primary raises once every voter reported a retained
-//! start above it commits through the same path.
+//! floor that the metadata primary raises once every voter reported and
+//! repeated a retained start above it is read again and committed here, and is
+//! never relayed.
 
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::cluster::evidence_on_shard_zero;
@@ -151,9 +152,16 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::RetentionTruncate {
                 namespace,
                 created_revision,
-                up_to_offset,
+                up_to_offset: Some(up_to_offset),
             } => {
                 truncate_retention(&shard, namespace, created_revision, up_to_offset).await;
+            }
+            shard::MetadataSubmit::RetentionTruncate {
+                namespace,
+                created_revision,
+                up_to_offset: None,
+            } => {
+                propose_retention_floor(&shard, namespace, created_revision).await;
             }
             shard::MetadataSubmit::ReportClusterTransition(report) => {
                 report_cluster_transition(&shard, &report).await;
@@ -312,9 +320,8 @@ fn answer_submit<T: Send + 'static>(reply: &shard::Sender<T>, answer: T) {
     let _: Option<()> = reply.try_send(answer).ok();
 }
 
-/// Relay a retention truncation to the metadata primary, or commit it here:
-/// the decision of a tiered partition's primary, or the floor the metadata
-/// primary raised to the prefix every voter dropped.
+/// Relay the retention decision of a tiered partition's primary to the
+/// metadata primary, or commit it here.
 async fn truncate_retention<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
@@ -342,6 +349,38 @@ async fn truncate_retention<B, MJ, S, SB>(
     }
 }
 
+/// Commit, on this metadata primary, the deletion floor of `namespace` that
+/// every voter's retained start covers. The floor is read again from the
+/// applied state in the step that prepares it, so a retraction or a membership
+/// change that committed after the walk, or that waits in the pipeline, is not
+/// overtaken. Never relayed: a node that stopped leading drops it, and the
+/// next primary walks the reports itself.
+async fn propose_retention_floor<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    namespace: IggyNamespace,
+    created_revision: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let Some(up_to_offset) = shard.take_retention_floor(namespace, created_revision) else {
+        return;
+    };
+    let committed =
+        commit_retention_truncate(shard, namespace, created_revision, up_to_offset).await;
+    if let Some(Err(error)) = committed {
+        trace!(
+            ?error,
+            namespace_raw = namespace.inner(),
+            up_to_offset,
+            "deletion floor not committed; it waits for the voters to repeat their starts"
+        );
+    }
+}
+
 /// Relay a cluster transition report to the metadata primary, or commit it
 /// here once the heir it names is ready.
 async fn report_cluster_transition<B, MJ, S, SB>(
@@ -362,18 +401,17 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     {
         return;
     }
-    if relay_cluster_transition(shard, report).await
-        || !shard.store_heir_ready(report)
-        || !shard.placement_step_current(report).await
-        || !retention_start_is_news(shard, report)
-    {
+    if relay_cluster_transition(shard, report).await {
         return;
     }
     if matches!(
         report,
         ReportClusterTransitionRequest::RetentionStart { .. }
     ) {
-        commit_retention_starts(shard, *report).await;
+        receive_retention_start(shard, *report).await;
+        return;
+    }
+    if !shard.store_heir_ready(report) || !shard.placement_step_current(report).await {
         return;
     }
     if let Err(error) = shard
@@ -393,12 +431,40 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     }
 }
 
+/// Take a retention start that reached this node as the metadata primary.
+/// It counts as its voter's repeat for a floor that waits for one. It is
+/// queued when it changes the applied state, and also when an earlier report
+/// of its voter is still queued or being submitted: the applied record does
+/// not hold that start yet, and a retraction dropped behind it would leave the
+/// start in place.
+async fn receive_retention_start<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: ReportClusterTransitionRequest,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    shard.note_retention_start(&report);
+    if retention_start_is_news(shard, &report) || shard.retention_start_waits(&report) {
+        commit_retention_starts(shard, report).await;
+    }
+}
+
 /// Queue a retention start on this metadata primary and, while fewer than
 /// [`shard::retention_starts::RETENTION_START_DRAINS`] drains run, commit
-/// the queue one report at a time. Every voter reports each partition it
-/// trimmed in the same cleaner pass, more at once than the metadata pipeline
-/// holds, and a report that met a full pipeline would wait for the next
-/// pass. A report that stopped being news while queued takes no prepare.
+/// the queue one report at a time, never two of one voter and partition at
+/// once. Every voter reports each partition it trimmed in the same cleaner
+/// pass, more at once than the metadata pipeline holds, and a report that met
+/// a full pipeline would wait for the next pass. A report that stopped being
+/// news while queued takes no prepare.
+///
+/// A pipeline that is full, still catching up or reset by a view change
+/// refuses the report only for now: it goes back to the queue, unless its
+/// voter reported again meanwhile, and the drain waits a tick. Only a node
+/// that no longer leads the metadata group drops the queue.
 async fn commit_retention_starts<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     report: ReportClusterTransitionRequest,
@@ -414,19 +480,30 @@ async fn commit_retention_starts<B, MJ, S, SB>(
     }
     while let Some(queued) = shard.next_queued_retention_start() {
         if !retention_start_is_news(shard, &queued) {
+            shard.finish_retention_start(&queued);
             continue;
         }
-        match shard
+        let submitted = shard
             .plane
             .metadata()
             .submit_report_cluster_transition_in_process(&queued)
-            .await
-        {
-            Ok(_) => {}
-            Err(MetadataSubmitError::NotPrimary | MetadataSubmitError::NotCaughtUp) => {
+            .await;
+        match submitted {
+            Ok(_) => shard.finish_retention_start(&queued),
+            Err(MetadataSubmitError::NotPrimary) => {
+                shard.finish_retention_start(&queued);
                 shard.clear_queued_retention_starts();
             }
+            Err(
+                MetadataSubmitError::NotCaughtUp
+                | MetadataSubmitError::PipelineFull
+                | MetadataSubmitError::Canceled,
+            ) => {
+                shard.requeue_retention_start(queued);
+                shard.bus.sleep(shard::CONSENSUS_TICK_INTERVAL).await;
+            }
             Err(error) => {
+                shard.finish_retention_start(&queued);
                 trace!(
                     ?error,
                     "retention start not committed, the next pass reports again"
@@ -1332,14 +1409,14 @@ async fn propose_relayed_transition<B, MJ, S, SB>(
         );
         return;
     }
-    if !shard.store_heir_ready(&report) || !retention_start_is_news(shard, &report) {
-        return;
-    }
     if matches!(
         report,
         ReportClusterTransitionRequest::RetentionStart { .. }
     ) {
-        commit_retention_starts(shard, report).await;
+        receive_retention_start(shard, report).await;
+        return;
+    }
+    if !shard.store_heir_ready(&report) {
         return;
     }
     let applied = metadata

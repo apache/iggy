@@ -129,6 +129,16 @@ where
         }
     }
 
+    /// Whether the pipeline may hold an uncommitted op that changes a
+    /// partition's members or a cluster transition report, such as a
+    /// retention start that retracts a voter's report. A proposal that
+    /// depends on the applied state of those must wait, since those ops
+    /// apply before it. `true` also when the pipeline cannot be read.
+    #[must_use]
+    pub fn placement_change_pending(&self) -> bool {
+        self.check_pending_placement_changes().is_err()
+    }
+
     /// Merge locally published normal views without treating missing reports as
     /// failures. Incarnation checks keep deleted namespaces from transferring load.
     pub fn observe_partition_views(&self, reports: &[PartitionPlacementView]) {

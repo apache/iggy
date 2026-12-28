@@ -250,7 +250,7 @@ where
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
                 namespace,
                 created_revision: partition.created_revision(),
-                up_to_offset,
+                up_to_offset: Some(up_to_offset),
             });
         }
     }

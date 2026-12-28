@@ -281,7 +281,7 @@ where
 /// first one copies, and a source whose every message was deleted copies
 /// none, so its empty log at offset 0 sits at the floor, where the fence
 /// resumes it. A fence installs its start, so a fenced log never reads as
-/// empty at 0 above its floor. Any other log that ends below the floor misses
+/// empty at 0 below its floor. Any other log that ends below the floor misses
 /// committed offsets.
 fn range_reply(
     reply: MigrationImportReply,

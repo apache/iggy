@@ -28,25 +28,30 @@
 //! raises the floor to the offset below the lowest reported start, the prefix
 //! every voter has already dropped. When only some voters trimmed, a member is
 //! missing and the floor stays put, so a source whose copies diverge is still
-//! refused. A start at or below the committed floor retracts the voter's
-//! report: its copy holds the prefix again, as after a state transfer
-//! installed earlier segments. This state is never snapshotted: voters repeat
-//! their report on each retention pass, so a metadata failover or a restore
-//! rebuilds it.
+//! refused. A start at or below the first offset that the committed floor
+//! keeps retracts the voter's report: its copy holds the prefix again, as
+//! after a state transfer installed earlier segments. This state is never
+//! snapshotted: voters repeat their report on each retention pass, so a
+//! metadata failover or a restore rebuilds it. A replica restored from a
+//! snapshot can therefore lack a record that others hold, so the metadata
+//! primary proposes a floor only after every voter repeated its start.
 
 use ahash::AHashMap;
+use consensus::ReplicaSet;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use server_common::sharding::IggyNamespace;
+use std::collections::BTreeMap;
 
 use crate::stm::result::ReportClusterTransitionResult;
 use crate::stm::stream::{Partition, StreamsInner};
 
 /// First-retained offsets reported by the voters of each partition
-/// incarnation, keyed by `(namespace, incarnation)`.
+/// incarnation, keyed by `(namespace, incarnation)` in order, so a walk over
+/// them can stop and go on later where it stopped.
 #[derive(Debug, Clone, Default)]
 pub struct RetentionStarts {
-    groups: AHashMap<(u64, u64), ReportedStarts>,
+    groups: BTreeMap<(u64, u64), ReportedStarts>,
 }
 
 /// A deletion floor the metadata primary can commit as a retention
@@ -57,8 +62,22 @@ pub struct RetentionFloor {
     pub namespace: IggyNamespace,
     /// The incarnation every voter reported for.
     pub created_revision: u64,
+    /// The committed configuration the voters reported under.
+    pub configuration_epoch: u64,
+    /// The voters that reported, the current members of the partition.
+    pub members: ReplicaSet,
     /// The offset below the lowest reported start.
     pub up_to_offset: u64,
+}
+
+/// One bounded part of a walk over the reported incarnations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionFloorWalk {
+    /// The ready floors among the visited incarnations, in key order.
+    pub floors: Vec<RetentionFloor>,
+    /// The first `(namespace, incarnation)` the walk did not visit, where
+    /// the next part starts. `None` when this part reached the end.
+    pub next: Option<(u64, u64)>,
 }
 
 /// The reports of one partition incarnation under its configuration epoch.
@@ -187,8 +206,8 @@ impl RetentionStarts {
 impl StreamsInner {
     /// Record the retention start `node` reported for `incarnation` of
     /// `namespace`, the apply of [`ReportClusterTransitionRequest::RetentionStart`].
-    /// A start at or below the committed floor retracts the start recorded
-    /// for `node`.
+    /// A start at or below the first offset that the committed floor keeps
+    /// retracts the start recorded for `node`.
     ///
     /// # Errors
     /// `TransitionMismatch` when [`Self::retention_start_floor`] refuses it.
@@ -280,43 +299,94 @@ impl StreamsInner {
         }
     }
 
-    /// The deletion floors to commit in a cluster of `nodes` nodes: each
+    /// The deletion floors to commit in a cluster of `nodes` nodes among at
+    /// most `limit` reported incarnations from `from` on, in key order: each
     /// committed incarnation whose current voters all reported a start above
-    /// its floor under its committed configuration.
+    /// its floor under its committed configuration. The walk stops at
+    /// `limit`, so the metadata primary goes on from
+    /// [`RetentionFloorWalk::next`] on its next tick instead of reading every
+    /// reported partition at once.
     ///
     /// Empty while the migration gate refuses a truncation, since the export
     /// checks coverage against the floor it captured. A partition with a
     /// pending delete is skipped, since its truncation commits as
     /// `LifecycleBusy`.
     #[must_use]
-    pub fn ready_retention_floors(&self, nodes: u8) -> Vec<RetentionFloor> {
+    pub fn ready_retention_floors(
+        &self,
+        nodes: u8,
+        from: (u64, u64),
+        limit: usize,
+    ) -> RetentionFloorWalk {
         if self.cluster.migration.refuses(Operation::TruncatePartition) {
-            return Vec::new();
+            return RetentionFloorWalk {
+                floors: Vec::new(),
+                next: None,
+            };
         }
-        self.retention_starts
-            .reported_incarnations()
-            .filter_map(|(namespace_raw, incarnation)| {
-                let namespace = IggyNamespace::from_raw(namespace_raw);
-                let partition = self
-                    .committed_partition(namespace)
-                    .filter(|partition| partition.created_revision == incarnation)?;
-                if self.lifecycle_blocks(namespace.stream_id(), Some(namespace.topic_id())) {
-                    return None;
-                }
-                let up_to_offset = self.retention_starts.ready_watermark(
-                    namespace_raw,
-                    incarnation,
-                    partition.configuration_epoch,
-                    partition.replica_set(nodes).nodes(),
-                    partition.delete_watermark(),
-                )?;
-                Some(RetentionFloor {
-                    namespace,
-                    created_revision: incarnation,
-                    up_to_offset,
-                })
+        let mut keys = self
+            .retention_starts
+            .groups
+            .range(from..)
+            .map(|(&key, _)| key);
+        let floors = keys
+            .by_ref()
+            .take(limit)
+            .filter_map(|(namespace, incarnation)| {
+                self.ready_floor(IggyNamespace::from_raw(namespace), incarnation, nodes)
             })
-            .collect()
+            .collect();
+        RetentionFloorWalk {
+            floors,
+            next: keys.next(),
+        }
+    }
+
+    /// The deletion floor to commit for `incarnation` of `namespace` in a
+    /// cluster of `nodes` nodes, read again from the applied state just
+    /// before the metadata primary proposes it, so a report or a membership
+    /// change that applied after the walk is not overtaken. `None` when
+    /// [`Self::ready_retention_floors`] would skip it.
+    #[must_use]
+    pub fn ready_retention_floor(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: u64,
+        nodes: u8,
+    ) -> Option<RetentionFloor> {
+        if self.cluster.migration.refuses(Operation::TruncatePartition) {
+            return None;
+        }
+        self.ready_floor(namespace, incarnation, nodes)
+    }
+
+    fn ready_floor(
+        &self,
+        namespace: IggyNamespace,
+        incarnation: u64,
+        nodes: u8,
+    ) -> Option<RetentionFloor> {
+        let partition = self
+            .committed_partition(namespace)
+            .filter(|partition| partition.created_revision == incarnation)?;
+        if self.lifecycle_blocks(namespace.stream_id(), Some(namespace.topic_id())) {
+            return None;
+        }
+        let members = partition.replica_set(nodes);
+        let up_to_offset = self.retention_starts.ready_watermark(
+            namespace.inner(),
+            incarnation,
+            partition.configuration_epoch,
+            members.nodes(),
+            partition.delete_watermark(),
+        )?;
+        Some(RetentionFloor {
+            namespace,
+            created_revision: incarnation,
+            configuration_epoch: partition.configuration_epoch,
+            members,
+            up_to_offset,
+        })
     }
 }
 

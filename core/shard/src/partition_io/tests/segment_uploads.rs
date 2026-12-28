@@ -1132,7 +1132,7 @@ fn retention_truncate(owner: &IoTestShard) -> Option<(u64, u64)> {
                 created_revision,
                 up_to_offset,
             },
-        ))) if decided == namespace() => Some((created_revision, up_to_offset)),
+        ))) if decided == namespace() => Some((created_revision, up_to_offset.unwrap())),
         Ok(_) => panic!("only a retention decision is on its way"),
         Err(_) => None,
     }
