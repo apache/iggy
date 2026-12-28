@@ -730,14 +730,26 @@ files aside and rejoins by state transfer. Each shard exports
 `partitions_awaiting_chain_rebuild`, the partitions that wait for the store.
 
 A node that finds the chain file refuses the partition the same way when the
-first `.log` starts more than one offset above the chain's trim point, or
-above a segment that the chain records as sealed. Retention raises the trim
-point, and an eviction records the segment as remote, before either unlinks a
-`.log`, so such a front left the disk some other way. A new chain file holds
-the trim point of the front from its first write, so a replicated partition
-whose chain file records no trim point is refused too when its first `.log`
-starts above the first offset that the committed truncation kept. A partition
-with one replica serves that front, as it does when its chain file is lost.
+front starts more than one offset above the chain's trim point, or above a
+segment that the chain records as sealed. The front is the first `.log`, or,
+with no `.log` left, the offset after the WAL checkpoint, where boot starts
+the active segment. Retention raises the trim point, and an eviction records
+the segment as remote, before either unlinks a `.log`, so such a front left
+the disk some other way. A new chain file holds the trim point of the front
+from its first write, so a replicated partition whose chain file records no
+trim point is refused too when its front starts above the first offset that
+the committed truncation kept. The one exception is a first `.log` whose
+first batch marks a gap that starts at or below that offset: a linked log can
+start after a gap, and a chain file that an older release created records no
+trim point for it. A partition with one replica serves such a front, as it
+does when its chain file is lost.
+
+Nothing compares a replica's front with the other replicas when its topic
+turns tiering on. A replica that lost its first segments before then starts
+a chain whose trim point is the offset before its first `.log`, and as the
+primary it commits that trim point as a truncation, which removes the same
+offsets from every replica. Before tiering is turned on for a topic, check
+that the replicas of each partition start at the same offset.
 
 The primary of each partition of a tiered topic checks once a day that the
 store still holds the segments its chain records as stored, and once more each

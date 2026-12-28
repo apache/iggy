@@ -553,6 +553,65 @@ async fn given_a_sealed_record_below_the_first_local_segment_when_recovering_sho
     ));
 }
 
+/// Every log is gone, and the WAL checkpoint ends the last sealed segment,
+/// so boot would plant the active segment at the offset after it. That is
+/// the front the chain has to account for, by a trim point or by records.
+#[compio::test]
+async fn given_no_log_left_below_a_checkpoint_at_a_segment_end_when_recovering_should_judge_the_checkpoint_as_the_front()
+ {
+    let lose_every_log = |fixture: &Fixture| {
+        for start in &fixture.starts {
+            fixture.unlink_log(*start);
+            fs::remove_file(fixture.index_path(*start)).unwrap();
+        }
+    };
+    let checkpoint = |fixture: &Fixture| SegmentPosition {
+        start_offset: fixture.start(1),
+        length: fixture.logs[1].len() as u64,
+        next_offset: fixture.start(2),
+        first_timestamp: 0,
+    };
+
+    let sealed = fixture();
+    sealed
+        .write_chain(&[
+            ChainRecord::Sealed(sealed.record(0)),
+            ChainRecord::Sealed(sealed.record(1)),
+        ])
+        .await;
+    lose_every_log(&sealed);
+    assert!(matches!(
+        sealed.refusal(Some(checkpoint(&sealed))).await,
+        PartitionRecoveryRefusal::FrontAboveSealedRecord {
+            first_start: 6,
+            sealed_start: 0,
+        }
+    ));
+
+    let trimmed = fixture();
+    trimmed.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+    lose_every_log(&trimmed);
+    assert!(matches!(
+        trimmed.refusal(Some(checkpoint(&trimmed))).await,
+        PartitionRecoveryRefusal::FrontAboveTrimPoint {
+            first_start: 6,
+            trim_point: 2,
+        }
+    ));
+
+    // Retention through the checkpoint leaves the same disk, and the trim
+    // point accounts for it.
+    let retained = fixture();
+    retained.write_chain(&[ChainRecord::TrimPoint(5)]).await;
+    lose_every_log(&retained);
+    let recovered = retained
+        .recover(Some(checkpoint(&retained)), &PartitionStats::default())
+        .await
+        .unwrap();
+    assert!(recovered.segments.is_empty());
+    assert_eq!(recovered.front, Some(6));
+}
+
 /// Retention raises the trim point before it unlinks, so a record at or below
 /// it describes a segment retention removed, not one to serve.
 #[compio::test]

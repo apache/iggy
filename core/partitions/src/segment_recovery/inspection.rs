@@ -16,6 +16,7 @@
 // under the License.
 
 use super::file_scanner::FileScanner;
+use super::front::planned_front;
 use super::{
     PartitionIdentity, PartitionRecoveryError, PlannedSegment, ScanScratch, SegmentFiles,
     SegmentLoad, SegmentPlan, WalkedBatches, batch_verifies, file_len, header_at,
@@ -46,6 +47,9 @@ pub struct SegmentInspection {
     pub untrimmed_chain: bool,
     /// First offset of the recovered log.
     pub first_start: Option<u64>,
+    /// Where the log starts once boot serves it, see
+    /// [`crate::RecoveredLog::front`].
+    pub front: Option<u64>,
     /// Lower bound recorded by the first batch after a gap.
     pub first_gap_start: Option<u64>,
     /// Index or anchor offsets with no local log.
@@ -231,6 +235,7 @@ pub async fn inspect_segments(
                 .as_ref()
                 .is_some_and(|chain| chain.trim_point().is_none()),
         first_start: planned.first().map(|plan| plan.segment.start_offset),
+        front: planned_front(&planned, checkpoint),
         first_gap_start: planned.first().and_then(|plan| plan.gap_start),
         stems_without_log,
         repairs: swept

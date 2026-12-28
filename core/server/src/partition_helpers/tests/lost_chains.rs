@@ -68,6 +68,36 @@ async fn given_a_replicated_tiered_copy_whose_chain_holds_no_record_when_its_fir
     assert_waits_for_a_state_transfer(&directory, &partition);
 }
 
+/// Every log left the disk, and the WAL checkpoint ends the last segment,
+/// so boot would plant the active segment there. The chain holds only its
+/// header and accounts for none of the offsets below that front, which the
+/// peers still hold.
+#[compio::test]
+async fn given_a_replicated_tiered_copy_that_lost_every_log_below_its_checkpoint_when_its_chain_records_no_trim_point_should_wait_for_a_state_transfer()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(lose_the_first_segment(&config)).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "log" || extension == "index")
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    partitions::segment_chain::create_chain(&directory, &partitions::object_prefix(namespace(), 0))
+        .await
+        .unwrap();
+
+    let (partition, _) = Box::pin(load_tiered_copy(&config, runtime)).await;
+    let partition = partition.expect("the copy is built again for a state transfer");
+
+    assert_waits_for_a_state_transfer(&directory, &partition);
+}
+
 fn namespace() -> IggyNamespace {
     IggyNamespace::new(1, 1, 0)
 }

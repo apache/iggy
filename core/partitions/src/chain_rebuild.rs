@@ -329,19 +329,24 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
 /// A new chain holds the trim point of a front above zero from its first
 /// write, and retention raises the trim point before it unlinks anything.
 /// So a front above the first offset retention kept left the disk some
-/// other way after the chain was created. A copy with peers is refused for
-/// a state transfer: its primary would commit the trim point of that front
-/// as a truncation of every replica. A sole copy serves it, as one that
-/// lost its chain does.
+/// other way after the chain was created, unless the log never held the
+/// offsets below it: a linked log can start after a gap, which the first
+/// batch of its first segment records from `front_gap_start`, and a chain
+/// an older build created records no trim point for it. A copy with peers
+/// is refused for a state transfer: its primary would commit the trim point
+/// of that front as a truncation of every replica. A sole copy serves it,
+/// as one that lost its chain does.
 #[must_use]
 pub const fn untrimmed_front(
     front: Option<u64>,
+    front_gap_start: Option<u64>,
     watermark: Option<u64>,
     replica_count: u8,
 ) -> Option<PartitionRecoveryRefusal> {
     let first_kept = first_kept(watermark);
+    let never_held = matches!(front_gap_start, Some(gap_start) if gap_start <= first_kept);
     match front {
-        Some(first_start) if first_start > first_kept && replica_count > 1 => {
+        Some(first_start) if first_start > first_kept && replica_count > 1 && !never_held => {
             Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
                 first_start,
                 first_kept,

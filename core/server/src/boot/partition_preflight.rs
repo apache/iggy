@@ -982,7 +982,8 @@ fn check_untrimmed_chain(
     replica_count: u8,
 ) -> Result<(), RefusalReason> {
     let refusal = untrimmed_front(
-        segments.first_start,
+        segments.front,
+        segments.first_gap_start,
         copy.metadata.delete_watermark(),
         replica_count,
     );

@@ -296,16 +296,35 @@ fn given_a_sole_copy_with_a_front_above_the_trim_and_no_trace_of_an_eviction_whe
 fn given_a_chain_without_a_trim_point_when_deciding_should_refuse_only_a_front_above_the_first_kept_offset_with_peers()
  {
     assert!(matches!(
-        untrimmed_front(Some(50), Some(20), REPLICAS),
+        untrimmed_front(Some(50), None, Some(20), REPLICAS),
         Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
             first_start: 50,
             first_kept: 21,
         })
     ));
-    assert!(untrimmed_front(Some(21), Some(20), REPLICAS).is_none());
-    assert!(untrimmed_front(Some(0), None, REPLICAS).is_none());
-    assert!(untrimmed_front(None, None, REPLICAS).is_none());
-    assert!(untrimmed_front(Some(50), None, 1).is_none());
+    assert!(untrimmed_front(Some(21), None, Some(20), REPLICAS).is_none());
+    assert!(untrimmed_front(Some(0), None, None, REPLICAS).is_none());
+    assert!(untrimmed_front(None, None, None, REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), None, None, 1).is_none());
+}
+
+/// A linked log can start after a gap, and a chain an older build created
+/// records no trim point for that front. A gap from the first kept offset
+/// or lower accounts for the front, and one that starts above it leaves
+/// the offsets between them unaccounted for.
+#[test]
+fn given_a_chain_without_a_trim_point_when_the_front_starts_after_a_gap_should_refuse_only_a_gap_above_the_first_kept_offset()
+ {
+    assert!(untrimmed_front(Some(50), Some(0), None, REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), Some(21), Some(20), REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), Some(10), Some(20), REPLICAS).is_none());
+    assert!(matches!(
+        untrimmed_front(Some(50), Some(22), Some(20), REPLICAS),
+        Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: 50,
+            first_kept: 21,
+        })
+    ));
 }
 
 #[test]

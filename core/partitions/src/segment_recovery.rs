@@ -58,10 +58,12 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, error, info, warn};
 
 mod file_scanner;
+mod front;
 mod index_anchor;
 mod inspection;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
+use front::{check_front, planned_front};
 use index_anchor::{find_provable_index_anchor, index_is_consistent};
 pub use inspection::{SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments};
 
@@ -757,6 +759,14 @@ pub struct RecoveredLog {
     /// `.log` that [`load_tiered_segments`] kept without a `.log`, because no
     /// chain names their segments. Empty from every other loader.
     pub stems_without_log: Vec<u64>,
+    /// Where the log starts once boot serves it: at the first segment, or,
+    /// with none, at the offset after the WAL checkpoint, where boot plants
+    /// the active segment.
+    pub front: Option<u64>,
+    /// Where the gap before the first segment starts, as its first batch
+    /// records it. `None` for a tiered first segment, whose chain record
+    /// carries only the mark.
+    pub front_gap_start: Option<u64>,
 }
 
 /// Loads every persisted segment for a partition, sorted by start offset.
@@ -1042,6 +1052,8 @@ async fn load_segments(
             })?;
         chain.torn_tail = false;
     }
+    let front = planned_front(&planned, checkpoint);
+    let front_gap_start = planned.first().and_then(|plan| plan.gap_start);
     let mut recovered = Vec::with_capacity(planned.len());
     for plan in planned {
         recovered.push(open_planned_segment(identity, checkpoint, stats, plan).await?);
@@ -1051,6 +1063,8 @@ async fn load_segments(
         segments: recovered,
         chain,
         stems_without_log,
+        front,
+        front_gap_start,
     })
 }
 
@@ -1121,34 +1135,11 @@ async fn plan_segments(
         planned.push(plan_local_segment(load, start_offset, previous_end, &mut scratch).await?);
     }
 
-    // Local on purpose: metadata at boot can trail the last truncation this
-    // replica enforced, so comparing with it would refuse healthy replicas.
-    if let (Some(trim_point), Some(first)) =
-        (chain.as_ref().and_then(Chain::trim_point), planned.first())
-        && first.segment.start_offset > trim_point.saturating_add(1)
-    {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::FrontAboveTrimPoint {
-                first_start: first.segment.start_offset,
-                trim_point,
-            }),
-        );
-    }
-    // Retention retires a record with the trim point, and an eviction makes
-    // it remote, before either unlinks the segment.
-    if let (Some(chain), Some(first)) = (chain.as_ref(), planned.first())
-        && let Some(sealed_start) = chain
-            .live_segments()
-            .range(..first.segment.start_offset)
-            .find_map(|(start, record)| matches!(record, ChainRecord::Sealed(_)).then_some(*start))
-    {
-        return Err(
-            identity.refusal(PartitionRecoveryRefusal::FrontAboveSealedRecord {
-                first_start: first.segment.start_offset,
-                sealed_start,
-            }),
-        );
-    }
+    check_front(
+        identity,
+        chain.as_ref(),
+        planned_front(&planned, checkpoint),
+    )?;
 
     // Pass B: the chain guard reads the planned bounds and, for a gap, the
     // anchor beside it, so it can refuse BEFORE anything is truncated.

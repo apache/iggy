@@ -1670,10 +1670,8 @@ async fn recover_loaded_log(
             .as_ref()
             .is_some_and(|chain| chain.trim_point().is_none())
         && let Some(refusal) = untrimmed_front(
-            recovered
-                .segments
-                .first()
-                .map(|recovered| recovered.segment.start_offset),
+            recovered.front,
+            recovered.front_gap_start,
             partition_metadata.delete_watermark(),
             partition.consensus().replica_count(),
         )
@@ -1948,8 +1946,7 @@ async fn read_front_gap_start(
         })
 }
 
-/// The refusal of a partition whose lost chain leaves `refusal` unaccounted
-/// for.
+/// The refusal of the copy in `partition_dir` for the reason in `refusal`.
 fn refused_copy(
     partition_dir: &str,
     namespace: IggyNamespace,

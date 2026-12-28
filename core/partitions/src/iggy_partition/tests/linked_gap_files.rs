@@ -614,6 +614,30 @@ fn is_hole(
     )
 }
 
+/// Boot hands the server where the gap before the first segment starts, so
+/// a chain that records no trim point can still account for a front that
+/// starts after a gap, see [`crate::untrimmed_front`].
+#[compio::test]
+async fn given_a_first_segment_above_a_gap_when_the_partition_boots_should_return_where_the_gap_starts()
+ {
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+
+    let whole = Box::pin(boot_after(&batches, |_| {})).await.unwrap();
+    let lost_first = Box::pin(boot_after(&batches, |config| {
+        let (stream, topic, partition) = NAMESPACE;
+        std::fs::remove_file(config.get_messages_path(stream, topic, partition, 0)).unwrap();
+        std::fs::remove_file(config.get_index_path(stream, topic, partition, 0)).unwrap();
+    }))
+    .await
+    .unwrap();
+
+    assert_eq!((whole.front, whole.front_gap_start), (Some(0), None));
+    assert_eq!(
+        (lost_first.front, lost_first.front_gap_start),
+        (Some(40), Some(3))
+    );
+}
+
 /// The mark above a gap names where the gap starts, so a boot that lost the
 /// segment between two gaps does not take the gaps for one.
 #[compio::test]
