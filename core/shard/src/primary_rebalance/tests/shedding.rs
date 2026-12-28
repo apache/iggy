@@ -664,14 +664,23 @@ fn given_a_member_that_drains_after_it_took_a_partition_when_handing_off_should_
 }
 
 /// A handoff names why the node gives its partition up, in the request and
-/// in the log of its transfer.
+/// in the log of its transfer. A credit that stayed out names it also while
+/// the node is overloaded, since the node then serves no request to the
+/// partition.
 #[compio::test]
 async fn given_a_shedding_pass_when_it_hands_off_should_name_the_overload_or_the_lapse_as_its_origin()
  {
-    for (overloaded, origin, logged) in [
-        (true, PrimaryTransferOrigin::Overload, "overload"),
+    for (overloaded, lapsed, origin, logged) in [
+        (true, false, PrimaryTransferOrigin::Overload, "overload"),
         (
             false,
+            true,
+            PrimaryTransferOrigin::AdmissionLapse,
+            "admission lapse",
+        ),
+        (
+            true,
+            true,
             PrimaryTransferOrigin::AdmissionLapse,
             "admission lapse",
         ),
@@ -679,16 +688,18 @@ async fn given_a_shedding_pass_when_it_hands_off_should_name_the_overload_or_the
         let (shard, _inbox) = owner();
         let namespace = IggyNamespace::new(1, 1, 0);
         insert_led_partition(&shard, namespace);
-        if overloaded {
-            set_overloaded(&shard, true);
-        } else {
+        set_overloaded(&shard, overloaded);
+        if lapsed {
             lapse_admission(&shard);
         }
         shard.tick_primary_shedding();
         answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
         shard.tick_primary_handoff();
         let request = handed_off_transfer(&shard);
-        assert_eq!(request.origin, origin);
+        assert_eq!(
+            request.origin, origin,
+            "overloaded={overloaded} lapsed={lapsed}"
+        );
         // The drain ends as it would before the transfer applies.
         let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
         assert!(partition.cancel_primary_transfer_of(&request));
@@ -709,25 +720,44 @@ async fn given_a_shedding_pass_when_it_hands_off_should_name_the_overload_or_the
 /// A handoff of a node whose credit stayed out can expire in its drain, for
 /// example while the log writes of its partition hang with shard 0. The node
 /// serves no request to the partition, so the partition stops its
-/// heartbeats and lets the backups elect another primary. An overloaded node
-/// still serves the partition and keeps it.
+/// heartbeats and lets the backups elect another primary. That holds for a
+/// handoff that an overload asked for before the credit ran out too. An
+/// overloaded node whose credit lasts still serves the partition and keeps
+/// it.
 #[compio::test]
 async fn given_a_handoff_that_expires_in_its_drain_when_the_credit_stays_out_should_probe_the_view()
 {
-    for (overloaded, status) in [(true, Status::Normal), (false, Status::Recovering)] {
+    /// What keeps the node shedding until the drain of the handoff expires.
+    #[derive(Debug, Clone, Copy)]
+    enum Cause {
+        Overload,
+        Lapse,
+        OverloadThenLapse,
+    }
+    for (cause, status) in [
+        (Cause::Overload, Status::Normal),
+        (Cause::Lapse, Status::Recovering),
+        (Cause::OverloadThenLapse, Status::Recovering),
+    ] {
         let (shard, _inbox) = owner();
         let namespace = IggyNamespace::new(1, 1, 0);
         insert_led_partition(&shard, namespace);
-        if overloaded {
-            set_overloaded(&shard, true);
-        } else {
-            lapse_admission(&shard);
+        match cause {
+            Cause::Overload | Cause::OverloadThenLapse => {
+                credit_admission(&shard);
+                set_overloaded(&shard, true);
+            }
+            Cause::Lapse => lapse_admission(&shard),
         }
         shard.tick_primary_shedding();
         answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
         shard.tick_primary_handoff();
         let request = handed_off_transfer(&shard);
-        shard.bus.now.set(Some(request.expires_at));
+        let lapsed = shard.bus.monotonic_now() + FRESHNESS_WINDOW + ADMISSION_LAPSE_HANDOFF_AFTER;
+        shard.bus.now.set(Some(request.expires_at.max(lapsed)));
+        if matches!(cause, Cause::Overload) {
+            credit_admission(&shard);
+        }
         let partitions = shard.plane.partitions();
         let partition = partitions.get_mut_by_ns(&namespace).unwrap();
         let step = partition.resume_io(partitions.config()).await;
@@ -739,8 +769,8 @@ async fn given_a_handoff_that_expires_in_its_drain_when_the_credit_stays_out_sho
         shard.tick_primary_handoff();
 
         let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
-        assert_eq!(consensus.status(), status, "overloaded={overloaded}");
-        assert_eq!(consensus.view(), 0, "overloaded={overloaded}");
+        assert_eq!(consensus.status(), status, "{cause:?}");
+        assert_eq!(consensus.view(), 0, "{cause:?}");
     }
 }
 
@@ -832,67 +862,141 @@ async fn given_a_drained_voter_when_a_move_probes_it_should_answer_ready_unless_
     );
 }
 
+/// One pass of a node whose credit stayed out over the partition
+/// `namespace`, which each node of `members` answers and declines.
+fn pass_with_declines(shard: &TestShard, namespace: IggyNamespace, members: &[u8]) {
+    let partitions = shard.plane.partitions();
+    // The members confirm the copies they hold by their answers to the
+    // heartbeats of the partition.
+    grant_quorum_lease(
+        partitions.get_by_ns(&namespace).unwrap().consensus(),
+        PlaneKind::Partitions,
+    );
+    shard.tick_primary_shedding();
+    assert!(shedding(shard));
+    answer_heartbeats(shard, members, CommitReplyEntry::LEAVING);
+    for _ in 0..=heartbeat_answer_wait(shard, namespace) {
+        shard.tick_primary_handoff();
+        partitions.tick_clock().advance();
+    }
+}
+
+/// Let the next shedding pass of `shard` fall due.
+fn await_next_pass(shard: &TestShard) {
+    shard
+        .bus
+        .now
+        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
+}
+
 /// A node whose credit stayed out serves no request to the partitions it
 /// leads, and its heartbeats keep the backups from electing another primary.
 /// When every member in sync declines a partition, the node still gives it to
 /// the one that an election would pick, but once per lapse: when the credits
 /// of every node lapse at once, a partition would otherwise go around on
-/// every pass.
+/// every pass. A handoff cancelled before its view change moved nothing, so
+/// it uses no allowance. An overload changes none of this.
 #[test]
 fn given_a_lapsed_primary_whose_members_all_decline_when_handing_off_should_force_one_handoff_per_lapse()
  {
+    for overloaded in [false, true] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        set_overloaded(&shard, overloaded);
+        let partitions = shard.plane.partitions();
+
+        lapse_admission(&shard);
+        pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+        let forced = handed_off_transfer(&shard);
+        assert_eq!(
+            forced.target, SOURCE,
+            "the member an election would pick, overloaded={overloaded}"
+        );
+        assert_eq!(forced.origin, PrimaryTransferOrigin::AdmissionLapse);
+
+        // A short loss of the link to the target cancels the drain before
+        // the view change.
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.cancel_primary_transfer_of(&forced));
+        shard.tick_primary_handoff();
+        assert_eq!(
+            handed_off_transfer(&shard).target,
+            SOURCE,
+            "a handoff cancelled before its view change, overloaded={overloaded}"
+        );
+
+        // The view changed, and an election gave the partition back to this
+        // node within the same lapse.
+        insert_partition(&shard, namespace, u32::from(REPLICAS));
+        shard.tick_primary_handoff();
+        assert!(!shedding(&shard), "the pass ends with the view change");
+        await_next_pass(&shard);
+        pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            0,
+            "a later pass of the same lapse, overloaded={overloaded}"
+        );
+
+        lapse_admission(&shard);
+        await_next_pass(&shard);
+        pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+        assert_eq!(
+            handed_off_transfer(&shard).target,
+            SOURCE,
+            "another lapse, overloaded={overloaded}"
+        );
+    }
+}
+
+/// A handoff to a member that declines needs the voters of its view change
+/// as much as any other. With four voters and two of them down, the view
+/// change that it starts could never end, and the partition would refuse
+/// writes until the voters return, also once the credit came back.
+#[test]
+fn given_four_voters_with_two_down_when_a_lapsed_primary_finds_no_taker_should_force_no_handoff() {
+    const VOTERS: u8 = 4;
+    const OFFLINE: u8 = 3;
+    for (down, members, expected) in [
+        (1 << OFFLINE, &[SOURCE, TARGET][..], 1),
+        ((1 << OFFLINE) | (1 << TARGET), &[SOURCE][..], 0),
+    ] {
+        let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        shard.bus.links_down.set(down);
+        lapse_admission(&shard);
+
+        pass_with_declines(&shard, namespace, members);
+
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            expected,
+            "links down {down:#06b}"
+        );
+    }
+}
+
+/// A lapse keeps its record of the handoffs to members that declined across
+/// its passes. Once the credit returns, the record goes, even while an
+/// overload keeps the node shedding.
+#[test]
+fn given_a_forced_handoff_when_the_credit_returns_should_forget_it_while_the_node_stays_overloaded()
+{
     let (shard, _inbox) = owner();
     let namespace = IggyNamespace::new(1, 1, 0);
     insert_led_partition(&shard, namespace);
-    let wait = heartbeat_answer_wait(&shard, namespace);
-    let partitions = shard.plane.partitions();
-    let pass = || {
-        // The members confirm the copies they hold by their answers to the
-        // heartbeats of the partition.
-        grant_quorum_lease(
-            partitions.get_by_ns(&namespace).unwrap().consensus(),
-            PlaneKind::Partitions,
-        );
-        shard.tick_primary_shedding();
-        assert!(shedding(&shard));
-        answer_heartbeats(&shard, &[SOURCE, TARGET], CommitReplyEntry::LEAVING);
-        for _ in 0..=wait {
-            shard.tick_primary_handoff();
-            partitions.tick_clock().advance();
-        }
-    };
-    let cancel = |request: &PreparedPrimaryTransfer| {
-        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
-        assert!(partition.cancel_primary_transfer_of(request));
-    };
-
     lapse_admission(&shard);
-    pass();
-    let forced = handed_off_transfer(&shard);
-    assert_eq!(forced.target, SOURCE, "the member an election would pick");
-    assert_eq!(forced.origin, PrimaryTransferOrigin::AdmissionLapse);
+    pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+    assert_eq!(shard.forced_handoffs.borrow().len(), 1);
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    assert_eq!(shard.forced_handoffs.borrow().len(), 1, "the same lapse");
 
-    // The view change did not happen, so the node still leads the partition.
-    cancel(&forced);
-    shard.tick_primary_handoff();
-    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
-    assert!(!shedding(&shard), "the pass ends without another handoff");
-    shard
-        .bus
-        .now
-        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
-    pass();
-    assert_eq!(
-        transfers_pending(&shard, &[namespace]),
-        0,
-        "a later pass of the same lapse"
-    );
+    credit_admission(&shard);
+    shard.tick_primary_shedding();
 
-    lapse_admission(&shard);
-    shard
-        .bus
-        .now
-        .set(Some(shard.bus.monotonic_now() + SHED_PASS_INTERVAL));
-    pass();
-    assert_eq!(handed_off_transfer(&shard).target, SOURCE, "another lapse");
+    assert_eq!(shard.forced_handoffs.borrow().len(), 0);
+    assert!(shedding(&shard), "the overload keeps the pass");
 }

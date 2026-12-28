@@ -35,7 +35,8 @@
 //! probe as not ready, so that the coordinator counts the handoffs as asked
 //! for. A partition that no member takes goes once per lapse to an in-sync
 //! member that declines it, so that the node does not keep a partition it
-//! serves no request for.
+//! serves no request for, as long as the members with a healthy copy could
+//! complete the view change.
 
 use crate::{IggyShard, RestorableMetadataStm};
 use consensus::MetadataHandle;
