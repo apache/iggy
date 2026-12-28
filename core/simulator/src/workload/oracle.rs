@@ -139,8 +139,7 @@ struct CommittedSettings {
 /// outstanding, then runs a settle window so trailing backups apply the final
 /// committed prepares via the primary's commit broadcast.
 ///
-/// Returns `true` once drained, `false` if `max_ticks` elapses with requests
-/// still outstanding (a liveness failure the caller should surface).
+/// Returns `true` once drained, `false` on timeout or an oversized transfer.
 ///
 /// `invariants` is the checker the active phase ran, carried in rather than built
 /// here. A drain is up to 50,000 ticks of a cluster still repairing itself, so a
@@ -178,6 +177,9 @@ pub fn drive_to_quiesce(
         workload.readback.check_served(sim, workload.options.seed);
         recover_evicted_clients(sim, workload, clients);
         invariants.check(sim, workload);
+        if sim.oversized_transfer().is_some() {
+            return false;
+        }
         if workload.total_in_flight() == 0 {
             drained = true;
             break;
@@ -191,6 +193,9 @@ pub fn drive_to_quiesce(
             workload.on_reply(&reply);
         }
         invariants.check(sim, workload);
+        if sim.oversized_transfer().is_some() {
+            return false;
+        }
     }
     true
 }
@@ -408,8 +413,8 @@ fn write_pending_lifecycles(report: &mut String, sim: &Simulator, replica_idx: u
 /// at all, so the leader lookup fails or names a deposed one: a false failure, not
 /// a divergence.
 ///
-/// Returns `false` if the views never converge, which is a real liveness failure
-/// the caller should report rather than assert against an unsettled cluster.
+/// Returns `false` on timeout or an oversized transfer. Check the transfer
+/// budget before reporting a liveness failure.
 ///
 /// Also steps while an owner install is pending:
 /// the reconciler installs an owner on its own schedule, and the owner oracle
@@ -427,6 +432,9 @@ pub fn settle_to_stable_view(
     for _ in 0..max_ticks {
         if views_are_settled(sim, workload) && !owner_install_pending(sim, workload) {
             return true;
+        }
+        if sim.oversized_transfer().is_some() {
+            return false;
         }
         workload.tick();
         resubmit_due(sim, workload);

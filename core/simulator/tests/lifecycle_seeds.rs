@@ -264,6 +264,13 @@ fn given_limited_transfer_space_when_draining_should_require_room_for_the_larges
 }
 
 #[test]
+fn given_a_lost_partition_when_only_individual_sends_fit_should_reject_the_run() {
+    // Seed 1 loses a partition after it has committed several sends.
+    let args = [TRANSFER_ARGS, &["--transfer-space", "1KiB"]].concat();
+    run_seed_expecting(1, &args, 2);
+}
+
+#[test]
 fn given_no_transfer_space_when_no_send_must_drain_should_allow_the_run() {
     run_seed(
         1,

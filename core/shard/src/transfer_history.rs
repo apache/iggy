@@ -140,6 +140,7 @@ struct CopyTransfers {
 struct History {
     copies: BTreeMap<(u64, u8), CopyTransfers>,
     last_session: u128,
+    refused_staging_bytes: u64,
 }
 
 /// Each simulation owns one history. Totals outlive the bounded session and range lists.
@@ -147,6 +148,17 @@ struct History {
 pub struct TransferHistory(Rc<RefCell<History>>);
 
 impl TransferHistory {
+    /// Largest single reservation denied after the receiver's reuse scan.
+    #[must_use]
+    pub fn refused_staging_bytes(&self) -> u64 {
+        self.0.borrow().refused_staging_bytes
+    }
+
+    pub(super) fn record_staging_refusal(&self, bytes: u64) {
+        let mut history = self.0.borrow_mut();
+        history.refused_staging_bytes = history.refused_staging_bytes.max(bytes);
+    }
+
     /// Snapshot of the receiver's retained sessions, oldest first.
     #[must_use]
     pub fn partition(&self, namespace: IggyNamespace, receiver: u8) -> Vec<TransferRecord> {

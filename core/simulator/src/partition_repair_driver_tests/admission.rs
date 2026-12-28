@@ -24,6 +24,40 @@ const SEED: u64 = 0x5EED_0245;
 const STAGING_BYTES: u64 = 4 * 1024 * 1024;
 
 #[test]
+fn given_a_temporary_staging_shortage_when_space_returns_should_retry_and_install() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let config = FileBackedConfig {
+        messages_required_to_save: 1,
+        transfer_space: IggyByteSize::from(STAGING_BYTES),
+        ..FileBackedConfig::default()
+    };
+    let (mut sim, client) = file_cluster(SEED, CLUSTER_REPLICAS, namespace, false, config);
+    let sent = send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"history"),
+        None,
+    );
+    sim.replica_crash(LAGGING);
+    sim.replica_restart_losing_partitions(LAGGING, &[namespace]);
+    let space = sim.replicas[usize::from(LAGGING)].shards[0]
+        .plane
+        .partitions()
+        .transfer_space()
+        .unwrap();
+    space.add_pending(STAGING_BYTES);
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        sim.transfer_history.refused_staging_bytes() > 0
+    }));
+    assert_eq!(sim.oversized_transfer(), None);
+    space.release_pending(STAGING_BYTES);
+    let installed = wait_for_install(&mut sim, namespace);
+    assert_eq!(installed.applied_op, Some(sent.op));
+    assert_receiver_messages(&mut sim, namespace, &[sent]);
+}
+
+#[test]
 fn given_one_receive_slot_when_a_spill_stalls_should_commit_other_groups_and_recover_in_turn() {
     let lost = [IggyNamespace::new(1, 1, 0), IggyNamespace::new(1, 1, 1)];
     let healthy = IggyNamespace::new(1, 1, 2);

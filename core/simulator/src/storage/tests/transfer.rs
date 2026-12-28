@@ -51,6 +51,26 @@ const TIMER_STEP: Duration = Duration::from_millis(100);
 const MAX_TIMER_STEPS: usize = 300;
 
 #[test]
+fn given_a_large_segment_when_the_disk_never_pauses_should_yield_during_verification() {
+    const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+    const LOG: &str = "/partition/0.log";
+    block_on(async {
+        let storage = storage_for_partition().await;
+        let bytes = vec![0x71; SEGMENT_BYTES];
+        replace(&storage, Path::new(LOG), &bytes).await.unwrap();
+        let entry =
+            consensus::StateArtifact::for_bytes(consensus::artifact_kind::SEGMENT_LOG, 0, &bytes);
+        let backend = WalStorage::Injected(Rc::new(storage));
+        let mut load = std::pin::pin!(load_verified_segment_artifact(LOG, &entry, backend));
+        assert!(
+            poll!(&mut load).is_pending(),
+            "one poll consumed the full log"
+        );
+        assert_eq!(load.await.unwrap(), bytes);
+    });
+}
+
+#[test]
 fn given_a_torn_index_when_recovering_should_sweep_scratch_and_rebuild_to_the_checkpoint() {
     for mode in DISK_MODES {
         block_on(recover_segments(mode));

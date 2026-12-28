@@ -218,10 +218,17 @@ impl PartitionTransferSession {
                 tables = tables.saturating_add(progress.entry.len);
             }
         }
-        // Installing also rebuilds indexes and checkpoints beside the staged files.
-        let disk = self.missing_len().saturating_mul(2);
-        self.slot
-            .reserve(disk, segment.saturating_add(tables), buffer_limit)
+        self.slot.reserve(
+            self.staging_bytes(),
+            segment.saturating_add(tables),
+            buffer_limit,
+        )
+    }
+
+    /// Installation rebuilds indexes and checkpoints beside the staged files.
+    #[must_use]
+    pub fn staging_bytes(&self) -> u64 {
+        self.missing_len().saturating_mul(2)
     }
 
     /// The bytes of the artifacts still to pull.
@@ -2523,8 +2530,7 @@ const OFFER_HASH_BUDGET_PER_ROUND_BYTES: u64 = 256 * 1024 * 1024;
 const PREFIX_READ_PIECE_LEN: u64 = 16 * OFFER_HASH_CHUNK_LEN as u64;
 
 /// Feed bytes `[from, to)` of `path` into `hasher`, read in
-/// [`OFFER_HASH_CHUNK_LEN`] chunks with one reactor yield per chunk, appending
-/// each chunk to `sink` when one is given.
+/// [`OFFER_HASH_CHUNK_LEN`] chunks, appending each to `sink` when one is given.
 ///
 /// The single chunked reader for both passes over a segment file: the offer
 /// build's checksum extension (no sink) and the serving side's load + re-verify
@@ -2563,13 +2569,17 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
             sink.extend_from_slice(bytes);
         }
         position += want as u64;
+        // The simulated disk can complete every read in the same poll.
+        #[cfg(feature = "simulator")]
+        if position < to && matches!(file, crate::WalFile::Injected(_)) {
+            yield_between_chunks().await;
+        }
     }
     Ok(())
 }
 
 /// Read the first `entry.len` bytes of a served segment file and re-verify them
-/// against the manifest entry, chunked through `hash_segment_range` with one
-/// reactor yield per chunk.
+/// against the manifest entry, chunked through `hash_segment_range`.
 ///
 /// The serving side caches only artifacts that fit one chunk. Larger files
 /// use bounded range reads and are verified by the receiver before install.

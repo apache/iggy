@@ -39,7 +39,7 @@ use shard::{PARTITION_TRANSFERS_INFLIGHT_MAX, REPAIR_CHUNK_MAX};
 
 use crate::bus::SharedSimOutbox;
 use crate::deps::SimSuperblock;
-use crate::replica;
+use crate::{Simulator, replica};
 
 // The process-wide usage counter includes other simulations and host I/O.
 // Only pending bytes and transfer leases change a simulator's fixed sample.
@@ -152,6 +152,15 @@ impl FileBackedConfig {
                 streams_root: "/streams".to_owned(),
             },
         }
+    }
+}
+
+impl Simulator {
+    /// A reservation that cannot fit even after all concurrent writes finish.
+    #[must_use]
+    pub fn oversized_transfer(&self) -> Option<u64> {
+        let bytes = self.transfer_history.refused_staging_bytes();
+        (bytes > self.file_backed.transfer_space.as_bytes_u64()).then_some(bytes)
     }
 }
 

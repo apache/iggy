@@ -341,7 +341,7 @@ struct StorageOptions {
     #[arg(long)]
     transfer_slots: Option<NonZeroUsize>,
     /// Bytes above each replica's disk reserve, shared by sends and transfer staging.
-    /// A drain requires enough space for each prepared send frame on its own.
+    /// Each transfer must fit after local reuse. A drain must also fit each send frame.
     #[arg(long)]
     transfer_space: Option<IggyByteSize>,
     /// Time after the last operation before an idle partition checkpoints.
@@ -757,12 +757,18 @@ fn exit_on_unusable_configuration(args: &Args, network: &PacketSimulatorOptions)
     }
 }
 
-fn check_send_space(args: &Args, workload: &Workload) -> Result<(), ExitCode> {
+fn check_space(args: &Args, sim: &Simulator, workload: &Workload) -> Result<(), ExitCode> {
     let Some(space) = args.storage.transfer_space else {
         return Ok(());
     };
+    if let Some(bytes) = sim.oversized_transfer() {
+        eprintln!(
+            "workload-fuzz: --transfer-space {space} cannot fit a {bytes}-byte transfer reservation after reuse"
+        );
+        return Err(ExitCode::from(EXIT_UNUSABLE_CONFIGURATION));
+    }
     let bytes = workload.required_send_space();
-    if bytes > space.as_bytes_u64() {
+    if !args.no_quiesce && bytes > space.as_bytes_u64() {
         eprintln!("workload-fuzz: --transfer-space {space} cannot fit a {bytes}-byte send frame");
         return Err(ExitCode::from(EXIT_UNUSABLE_CONFIGURATION));
     }
@@ -783,9 +789,6 @@ fn run_quiesce_phase(
     clients: &[SimClient],
     invariants: &mut Invariants,
 ) -> Result<(), ExitCode> {
-    // Fixture restoration and the group lifecycle can each generate more sends.
-    check_send_space(args, workload)?;
-
     // Liveness phase, opt-in: a drain against a handicapped cluster has no
     // verdict, but healing unconditionally resolves the wedges worth reporting.
     // See the flag's own doc.
@@ -807,7 +810,7 @@ fn run_quiesce_phase(
     // a topic left deleted would make it skip one.
     let restored =
         restore_fixture_topics(sim, workload, clients, FIXTURE_RESTORE_TICKS, invariants);
-    check_send_space(args, workload)?;
+    check_space(args, sim, workload)?;
     assert!(
         restored,
         "fixture topics or their groups were not restored before the drain\n{}",
@@ -817,19 +820,19 @@ fn run_quiesce_phase(
     // lost request could not be retried, making stalls expected and
     // unactionable; with the client resending, a request unanswered inside the
     // budget is either a wedge or a liveness bug.
-    assert!(
-        oracle::drive_to_quiesce(sim, workload, clients, 50_000, invariants),
-        "{}",
-        oracle::quiesce_failure_report(sim, workload),
-    );
+    let drained = oracle::drive_to_quiesce(sim, workload, clients, 50_000, invariants);
+    check_space(args, sim, workload)?;
+    assert!(drained, "{}", oracle::quiesce_failure_report(sim, workload));
     // After the drain, so no client has a request in flight.
     let lifecycle = run_group_lifecycle(sim, workload, clients, invariants);
-    check_send_space(args, workload)?;
+    check_space(args, sim, workload)?;
     // Then wait for one agreed view before asserting. `assert_converged` resolves
     // the leader as whichever live replica claims to be primary, so asserting
     // mid-view-change finds none or finds a deposed one, both false failures.
+    let settled = oracle::settle_to_stable_view(sim, workload, 50_000, invariants);
+    check_space(args, sim, workload)?;
     assert!(
-        oracle::settle_to_stable_view(sim, workload, 50_000, invariants),
+        settled,
         "metadata views never converged after the drain\n{}",
         oracle::quiesce_failure_report(sim, workload),
     );
@@ -1122,6 +1125,7 @@ fn run() -> Result<(), ExitCode> {
         &mut injector,
         &mut invariants,
     );
+    check_space(&args, &sim, &workload)?;
     println!(
         "ran {ticks} ticks; {replies} replies; crashes={} restarts={} still down: {}",
         injector.crashes(),

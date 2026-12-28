@@ -1233,8 +1233,8 @@ impl Workload {
     }
 }
 
-/// Drive the simulator until `tick_budget` elapses or `replies_target`
-/// replies are seen. Returns the number of replies seen.
+/// Drive the simulator until `tick_budget` elapses, `replies_target` replies
+/// arrive or a transfer exceeds the disk budget. Returns the number of replies seen.
 ///
 /// The invariants are asserted after every tick, so a consensus or workload
 /// regression panics at the tick it occurs (the seed in the message replays it).
@@ -1297,7 +1297,7 @@ pub fn run_with_faults(
         workload.tick();
         injector.step(sim, workload);
         replies_seen += drive_tick(sim, workload, clients, invariants);
-        if replies_seen >= replies_target {
+        if replies_seen >= replies_target || sim.oversized_transfer().is_some() {
             break;
         }
     }
@@ -1336,7 +1336,7 @@ pub fn create_fixture_groups(sim: &mut Simulator, workload: &mut Workload, clien
 }
 
 /// Recreate every deleted fixture topic and its fixture group, and step until
-/// every replacement settles. Returns `false` if `max_ticks` elapse first.
+/// every replacement settles. Returns `false` on timeout or an oversized transfer.
 ///
 /// The usual traffic keeps running until a join also committed on every fixture
 /// group since its topic was last replaced, so the owner oracle has assignments
@@ -1355,6 +1355,9 @@ pub fn restore_fixture_topics(
     for _ in 0..max_ticks {
         if workload.shadow.fixtures_restored() {
             return true;
+        }
+        if sim.oversized_transfer().is_some() {
+            return false;
         }
         workload.tick();
         drive_tick(sim, workload, clients, invariants);
@@ -1580,7 +1583,7 @@ impl GroupLifecycle<'_> {
         for _ in 0..LIFECYCLE_GROUP_WAIT_TICKS {
             sent = self.workload.shadow.sends_committed(self.namespace) > 0
                 && self.workload.total_in_flight() == 0;
-            if sent {
+            if sent || self.sim.oversized_transfer().is_some() {
                 break;
             }
             self.workload.tick();
@@ -1678,6 +1681,9 @@ fn step_until(
     for _ in 0..max_ticks {
         if done(sim) {
             return true;
+        }
+        if sim.oversized_transfer().is_some() {
+            return false;
         }
         workload.tick();
         for reply in sim.step() {

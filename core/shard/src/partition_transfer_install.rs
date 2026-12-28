@@ -201,6 +201,10 @@ where
         if session.reserve_missing(buffer_limit) {
             return true;
         }
+        #[cfg(feature = "simulator")]
+        if let Some(history) = self.transfer_history.get() {
+            history.record_staging_refusal(session.staging_bytes());
+        }
         let peer = session.peer;
         tracing::info!(
             shard = self.id,

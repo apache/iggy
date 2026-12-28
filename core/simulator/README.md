@@ -247,7 +247,7 @@ To evict the older entry after two workload batches, use `--messages-required-to
 
 `--transfer-slots` limits receive permits shared by a replica's shards. Each replica admits at most four concurrent partition receives even with more permits.
 
-`--transfer-space` sets the free bytes above each replica's disk reserve. A primary must fit the entire prepared send frame, including its header, in that space. If an outstanding send exceeds the budget and the run requires a drain, the fuzzer exits 2. A transfer can temporarily consume space and release it before the next retry.
+`--transfer-space` sets the free bytes above each replica's disk reserve. A drain must fit each outstanding send frame, including its header. After reuse, a receiver reserves twice the size of the remaining artifacts to stage the files and rebuild indexes and checkpoints. The fuzzer exits 2 if either request exceeds the full budget. The receiver retries if other writes temporarily hold the space.
 
 The nightly campaigns replay each passing seed and compare coverage, transfer counts, command counts, convergence and the executor schedule. The metadata campaign uses two shards per replica and an 80-slot journal. To run seeds 1 through 16 with four workers, use
 
