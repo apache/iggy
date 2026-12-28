@@ -139,10 +139,10 @@ async fn given_a_retry_interrupted_after_the_corrected_report_when_a_new_supervi
  {
     let reference = World::new();
     reference.state().evidence_fault_slot = Some(NodeSlot(0));
-    let directory = TempDir::new().expect("journal");
-    let mut controller = refused_restart(&reference, directory.path()).await;
-    controller.resume().expect("resume");
-    let _: RunOutcome = controller.run().await.expect("run");
+    let reference_journal = TempDir::new().expect("journal");
+    let mut uninterrupted = refused_restart(&reference, reference_journal.path()).await;
+    uninterrupted.resume().expect("resume");
+    let _: RunOutcome = uninterrupted.run().await.expect("run");
     let calls = reference.state().calls.clone();
     let retried = calls
         .iter()
