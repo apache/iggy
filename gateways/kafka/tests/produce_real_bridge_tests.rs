@@ -37,8 +37,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use iggy::prelude::{
-    Consumer, HeaderKey, Identifier, IggyClient, IggyMessage, MessageClient, PollOptions,
-    PollingStrategy, SystemClient, TopicClient,
+    Consumer, HeaderKey, Identifier, IggyClient, IggyError, IggyMessage, MessageClient,
+    PollOptions, PollingStrategy, SystemClient, TopicClient,
 };
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::protocol::StrBytes;
@@ -52,13 +52,15 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::bridge::{
-    IggyBridge, IggyBridgeConfig, PartitionBatch, Producer, kafka_producer_id,
+    BridgeError, IggyBridge, IggyBridgeConfig, PartitionBatch, ProduceTurn, Producer,
+    kafka_producer_id,
 };
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_INIT_PRODUCER_ID, API_KEY_PRODUCE, ERROR_INVALID_PRODUCER_EPOCH, ERROR_NONE,
-    ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_OUT_OF_ORDER_SEQUENCE_NUMBER, ERROR_UNKNOWN_PRODUCER_ID,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome, handle_request_bounded,
+    API_KEY_INIT_PRODUCER_ID, API_KEY_PRODUCE, ConnectionState, ERROR_INVALID_PRODUCER_EPOCH,
+    ERROR_NONE, ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_OUT_OF_ORDER_SEQUENCE_NUMBER,
+    ERROR_UNKNOWN_PRODUCER_ID, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome,
+    handle_connection_request, handle_request_bounded,
 };
 use iggy_gateway_kafka::records::{KEY_HEADER, MAPPING_VERSION, VERSION_HEADER, from_iggy};
 
@@ -66,9 +68,12 @@ use iggy_gateway_kafka::records::{KEY_HEADER, MAPPING_VERSION, VERSION_HEADER, f
 mod codec;
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 
 use codec::{Decoder, Encoder};
 use iggy_server::{TestServer, raw_client};
+use poll_relay::PollRelay;
 
 /// The stream every unmapped Kafka topic resolves to, per `TopicMapping`'s default rule.
 const STREAM: &str = "kafka";
@@ -694,6 +699,72 @@ async fn given_a_stopped_server_when_handled_should_answer_retriable() {
     );
 }
 
+/// Two producers on one Iggy session. The send of the second one waits behind that of the first,
+/// which Iggy did not answer. It is not in doubt itself, because it never went out.
+#[tokio::test]
+#[serial]
+async fn given_a_send_behind_one_in_doubt_when_it_gives_up_should_not_count_it_in_doubt() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let mut config = relay.config(&server);
+    config.produce_sessions.max = 0;
+    let state = gateway_on(config, 1).await;
+    let bridge = state.bridge.as_deref().expect("a bridge");
+    let (first, second) = (Producer::Connection(1), Producer::Connection(2));
+    send_each(bridge, first.clone(), "a", 1).await;
+    relay.stall_sends(true);
+
+    let patience = Duration::from_millis(500);
+    let in_doubt = send(bridge, first, "kept back", patience).await;
+    let blocked = send(bridge, second.clone(), "behind it", patience).await;
+
+    let answers = [(&in_doubt, "went out"), (&blocked, "never left")].map(|(sent, case)| {
+        let error = sent.as_ref().expect_err(case);
+        assert_eq!(
+            error.to_produce_error_code(),
+            ERROR_REQUEST_TIMED_OUT,
+            "{case}: {error}"
+        );
+        error
+    });
+    assert!(
+        matches!(
+            answers,
+            [
+                BridgeError::Iggy(IggyError::OperationUncertain(earlier)),
+                BridgeError::Iggy(IggyError::LaneBlocked(blocker)),
+            ] if earlier == blocker
+        ),
+        "{answers:?}"
+    );
+    assert_eq!(bridge.sends_in_doubt(), 1, "only the first send went out");
+
+    // Less than the time by which the SDK stops a send before its caller. So this caller can give
+    // up before it learns that the send never left.
+    let hurry = Duration::from_millis(20);
+    let (hurried, _) = send_within(bridge, second.clone(), "in a hurry", hurry).await;
+    assert_eq!(
+        hurried.expect_err("never left").to_produce_error_code(),
+        ERROR_REQUEST_TIMED_OUT
+    );
+    let turn = bridge.produce_turn(second.clone(), soon_enough()).await;
+    assert!(turn.is_some(), "the turn is free once the send ended");
+    drop(turn);
+    assert_eq!(bridge.sends_in_doubt(), 1, "the hurried send never left");
+
+    relay.stall_sends(false);
+    send(bridge, second, "behind it", STEP)
+        .await
+        .expect("the retry lands");
+    let payloads: Vec<Bytes> = stored(&server, 0, 10)
+        .await
+        .into_iter()
+        .map(|message| message.payload)
+        .collect();
+    assert_eq!(payloads, [&b"a-0"[..], b"kept back", b"behind it"]);
+}
+
 /// The SDK stops a send that cannot reach Iggy by its request's deadline. Otherwise the send lands
 /// once Iggy is back, after the client got its answer, and the client's retry writes the batch a
 /// second time.
@@ -921,31 +992,54 @@ async fn given_a_producers_request_still_running_when_handled_should_hold_back_o
 
 /// Sends `count` one-message batches of `producer` to partition 0, one request after the other.
 async fn send_each(bridge: &IggyBridge, producer: Producer, name: &str, count: usize) {
-    let target = bridge.topic_target(TOPIC).expect("a valid topic");
     for index in 0..count {
-        let message = IggyMessage::builder()
-            .payload(Bytes::from(format!("{name}-{index}")))
-            .build()
-            .expect("a message");
-        let (sent, held) = bridge
-            .send_records(
-                bridge
-                    .produce_turn(producer.clone(), soon_enough())
-                    .await
-                    .expect("the producer's own turn"),
-                (),
-                &target,
-                PartitionBatch {
-                    partition: 0,
-                    producer: None,
-                    messages: vec![message],
-                },
-                soon_enough(),
-            )
-            .await;
-        sent.expect("the send lands");
-        assert!(held.is_some(), "a send that ends hands its turn back");
+        send(bridge, producer.clone(), &format!("{name}-{index}"), STEP)
+            .await
+            .expect("the send lands");
     }
+}
+
+/// Sends one message of `producer` to partition 0, and gives up on it after `patience`. The send
+/// must end by then.
+async fn send(
+    bridge: &IggyBridge,
+    producer: Producer,
+    payload: &str,
+    patience: Duration,
+) -> Result<Option<u64>, BridgeError> {
+    let (sent, turn) = send_within(bridge, producer, payload, patience).await;
+    assert!(turn.is_some(), "a send that ends hands its turn back");
+    sent
+}
+
+/// As [`send`], with the turn, or `None` when the send still ran after `patience`.
+async fn send_within(
+    bridge: &IggyBridge,
+    producer: Producer,
+    payload: &str,
+    patience: Duration,
+) -> (Result<Option<u64>, BridgeError>, Option<(ProduceTurn, ())>) {
+    let target = bridge.topic_target(TOPIC).expect("a valid topic");
+    let message = IggyMessage::builder()
+        .payload(Bytes::from(payload.to_string()))
+        .build()
+        .expect("a message");
+    bridge
+        .send_records(
+            bridge
+                .produce_turn(producer, soon_enough())
+                .await
+                .expect("the producer's own turn"),
+            (),
+            &target,
+            PartitionBatch {
+                partition: 0,
+                producer: None,
+                messages: vec![message],
+            },
+            tokio::time::Instant::now() + patience,
+        )
+        .await
 }
 
 /// How many clients Iggy counts as connected, `raw` among them.
@@ -994,6 +1088,198 @@ async fn given_two_producers_when_they_send_at_once_should_keep_the_order_of_eac
             .collect();
         assert_eq!(stored, sent, "producer {name} keeps its order");
     }
+}
+
+/// One producer has the only session of its own, so the others share one. A batch "a" of such a
+/// producer is late, and then the first producer leaves. On a session of its own, "b" would land
+/// ahead of "a", and Iggy would not know the idempotent producer yet.
+#[tokio::test]
+#[serial]
+async fn given_a_send_in_doubt_on_the_shared_session_when_room_comes_should_keep_the_order() {
+    const VERSION: i16 = 3;
+    for idempotent in [false, true] {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let server = TestServer::spawn(data_dir.path()).await;
+        let relay = PollRelay::start(&server, &[]).await;
+        let mut config = relay.config(&server);
+        config.produce_sessions.max = 1;
+        let state = gateway_on(config, 1).await;
+        let bridge = state.bridge.as_deref().expect("a bridge");
+        let id = issued_producer_id(&state).await;
+        let connection = ConnectionState::default();
+        let send = |value: &'static [u8], sequence, timeout_ms| {
+            let records = if idempotent {
+                producer_batch(id, 0, sequence, &[value])
+            } else {
+                batch(&[record(0, None, value, &[])], Compression::None)
+            };
+            let body = encode_timed_request(VERSION, -1, timeout_ms, TOPIC, &[(0, records)]);
+            let (state, connection) = (&state, &connection);
+            async move {
+                let answer = handle_connection_request(
+                    state,
+                    connection,
+                    None,
+                    API_KEY_PRODUCE,
+                    VERSION,
+                    body,
+                )
+                .await
+                .expect_response("acks=-1 is answered");
+                partition_results(VERSION, answer)
+            }
+        };
+        let (own, sharing) = (
+            Producer::Connection(u64::MAX),
+            Producer::Connection(u64::MAX - 1),
+        );
+        send_each(bridge, own, "own", 1).await;
+        send_each(bridge, sharing, "sharing", 1).await;
+
+        relay.stall_open_sends();
+        let late = vec![(0, ERROR_REQUEST_TIMED_OUT, -1)];
+        assert_eq!(
+            send(b"a", 0, 500).await,
+            late,
+            "it never reached Iggy in time"
+        );
+        bridge.end_connection(u64::MAX);
+        assert_eq!(
+            send(b"b", 1, 500).await,
+            late,
+            "it waits behind the late batch (idempotent: {idempotent})"
+        );
+        assert_eq!(
+            send(b"a", 0, 500).await,
+            late,
+            "a retry waits behind it too"
+        );
+
+        relay.stall_sends(false);
+        let (retried, next) = if idempotent { (2, 3) } else { (3, 4) };
+        assert_eq!(send(b"a", 0, 5_000).await, vec![(0, ERROR_NONE, retried)]);
+        assert_eq!(send(b"b", 1, 5_000).await, vec![(0, ERROR_NONE, next)]);
+        let payloads: Vec<Bytes> = stored(&server, 0, 10)
+            .await
+            .into_iter()
+            .skip(2)
+            .map(|message| message.payload)
+            .collect();
+        let expected: &[&[u8]] = if idempotent {
+            &[b"a", b"b"]
+        } else {
+            &[b"a", b"a", b"b"]
+        };
+        assert_eq!(payloads, expected, "idempotent: {idempotent}");
+    }
+}
+
+/// Once the topic of a send in doubt is created again, Iggy refuses each replay of that send, so
+/// nothing can prove how it ended. The producer does not wait for it then, and its session closes.
+#[tokio::test]
+#[serial]
+async fn given_a_send_in_doubt_when_its_topic_is_created_again_should_free_the_producer() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let mut config = relay.config(&server);
+    config.produce_sessions.max = 1;
+    config.produce_sessions.idle = Duration::from_secs(1);
+    let state = gateway_on(config, 1).await;
+    let bridge = state.bridge.as_deref().expect("a bridge");
+    let (waiting, other) = (Producer::Connection(1), Producer::Connection(2));
+    send_each(bridge, waiting.clone(), "first", 1).await;
+
+    relay.stall_sends(true);
+    let late = send(bridge, waiting, "late", Duration::from_millis(500)).await;
+    assert!(
+        matches!(
+            late,
+            Err(BridgeError::Iggy(IggyError::OperationUncertain(_)))
+        ),
+        "{late:?}"
+    );
+    raw_client(&server)
+        .await
+        .delete_topic(
+            &Identifier::named(STREAM).expect("stream name"),
+            &Identifier::named(TOPIC).expect("topic name"),
+        )
+        .await
+        .expect("delete the topic");
+    bridge
+        .ensure_stream_and_topic(TOPIC, 1)
+        .await
+        .expect("create it again");
+    relay.stall_sends(false);
+
+    let freed = async {
+        loop {
+            // It gets the only session once the first producer is free. A send can still name the
+            // older topic, so its result does not count.
+            drop(send(bridge, other.clone(), "other", STEP).await);
+            if bridge.produce_sessions().shared == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(STEP, freed)
+        .await
+        .expect("nothing holds the first producer");
+}
+
+/// Iggy refuses each replay of a batch while the producer's batch before it is missing. The missing
+/// one takes the same lane, so it lands only once the gateway lets go of the later one.
+#[tokio::test]
+#[serial]
+async fn given_a_batch_in_doubt_that_skips_one_when_the_skipped_one_comes_should_store_both() {
+    const VERSION: i16 = 3;
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let state = gateway_on(relay.config(&server), 1).await;
+    let id = issued_producer_id(&state).await;
+    let batch_of = |sequence, value| [(0, producer_batch(id, 0, sequence, &[value]))];
+    assert_eq!(
+        produce(&state, VERSION, -1, TOPIC, &batch_of(0, b"first")).await,
+        vec![(0, ERROR_NONE, 0)]
+    );
+
+    relay.stall_sends(true);
+    let body = encode_timed_request(VERSION, -1, 500, TOPIC, &batch_of(2, b"third"));
+    let late = handle_request_bounded(&state, API_KEY_PRODUCE, VERSION, body)
+        .await
+        .expect_response("acks=-1 is answered");
+    assert_eq!(
+        partition_results(VERSION, late),
+        vec![(0, ERROR_REQUEST_TIMED_OUT, -1)]
+    );
+    relay.stall_sends(false);
+
+    for (sequence, value) in [(1, &b"second"[..]), (2, b"third")] {
+        let resent = async {
+            // As a Kafka client, which sends a batch again after 7.
+            loop {
+                let entries = batch_of(sequence, value);
+                let answer = produce(&state, VERSION, -1, TOPIC, &entries).await;
+                if answer != [(0, ERROR_REQUEST_TIMED_OUT, -1)] {
+                    return answer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let answer = tokio::time::timeout(STEP, resent)
+            .await
+            .expect("nothing holds the batch back");
+        assert_eq!(answer, vec![(0, ERROR_NONE, i64::from(sequence))]);
+    }
+    let payloads: Vec<Bytes> = stored(&server, 0, 10)
+        .await
+        .into_iter()
+        .map(|message| message.payload)
+        .collect();
+    assert_eq!(payloads, [&b"first"[..], b"second", b"third"]);
 }
 
 #[tokio::test]
@@ -1146,11 +1432,22 @@ async fn given_idempotent_batches_out_of_line_when_handled_should_refuse_them_as
         vec![(0, ERROR_INVALID_PRODUCER_EPOCH, -1, Some(-1))],
         "a batch of an older epoch"
     );
-    assert_eq!(
-        send(vec![(0, producer_batch(unknown, 0, 3, &[b"late"]))]).await,
-        vec![(0, ERROR_UNKNOWN_PRODUCER_ID, -1, Some(0))],
-        "a producer the partition does not hold, with a log start so the client starts over"
-    );
+    for (log_start, case) in [
+        (
+            -1,
+            "its first batch can still be on its way, so the client sends this one again",
+        ),
+        (
+            0,
+            "the partition forgot it, and with a log start the client starts over",
+        ),
+    ] {
+        assert_eq!(
+            send(vec![(0, producer_batch(unknown, 0, 3, &[b"late"]))]).await,
+            vec![(0, ERROR_UNKNOWN_PRODUCER_ID, -1, Some(log_start))],
+            "a producer the partition does not hold: {case}"
+        );
+    }
     assert_eq!(
         stored(&server, 0, 10).await.len(),
         2,
@@ -1180,6 +1477,71 @@ async fn given_a_producer_that_moves_to_another_gateway_when_it_resends_should_s
         "the reply was lost, and the producer sends the batch again through another gateway"
     );
     assert_eq!(stored(&server, 0, 10).await.len(), 1);
+}
+
+/// The producer sends its second batch to another gateway while the first one is still on its way,
+/// so that batch reaches a partition that does not know the producer. A log start in the answer
+/// would make the Java producer send the first batch again in a new epoch, and the partition would
+/// store both copies.
+#[tokio::test]
+#[serial]
+async fn given_a_first_batch_on_its_way_when_the_next_takes_another_gateway_should_store_each_once()
+{
+    const VERSION: i16 = 5;
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let slow = gateway_on(relay.config(&server), 1).await;
+    let fast = gateway_on(server.test_config(), 1).await;
+    let id = issued_producer_id(&slow).await;
+    let (first, second) = (
+        producer_batch(id, 0, 0, &[b"first"]),
+        producer_batch(id, 0, 1, &[b"second"]),
+    );
+    let send = |gateway, batch: &Bytes, timeout_ms| {
+        let entries = [(0, batch.clone())];
+        let body = encode_timed_request(VERSION, -1, timeout_ms, TOPIC, &entries);
+        async move {
+            let answer = handle_request_bounded(gateway, API_KEY_PRODUCE, VERSION, body)
+                .await
+                .expect_response("acks=-1 is answered");
+            partition_entries(VERSION, answer)
+        }
+    };
+
+    relay.stall_sends(true);
+    assert_eq!(
+        send(&slow, &first, 500).await,
+        vec![(0, ERROR_REQUEST_TIMED_OUT, -1, Some(-1))]
+    );
+    assert_eq!(
+        send(&fast, &second, 5_000).await,
+        vec![(0, ERROR_UNKNOWN_PRODUCER_ID, -1, Some(-1))],
+        "without a log start, the producer keeps its epoch"
+    );
+
+    relay.stall_sends(false);
+    let late = async {
+        while stored(&server, 0, 10).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(STEP, late)
+        .await
+        .expect("the late copy of the first batch lands");
+    for (offset, batch) in [(0, &first), (1, &second)] {
+        assert_eq!(
+            send(&fast, batch, 5_000).await,
+            vec![(0, ERROR_NONE, offset, Some(-1))],
+            "the producer sends both again, in order"
+        );
+    }
+    let payloads: Vec<Bytes> = stored(&server, 0, 10)
+        .await
+        .into_iter()
+        .map(|message| message.payload)
+        .collect();
+    assert_eq!(payloads, [&b"first"[..], b"second"]);
 }
 
 #[tokio::test]

@@ -148,6 +148,12 @@ impl ObjectStore for MockS3Store {
         meta
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        wait(self.latency.other).await;
+        self.write(|objects| objects.delete_if_match(key, etag))
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         wait(self.latency.other).await;

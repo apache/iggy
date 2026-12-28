@@ -18,16 +18,16 @@ fetches the principal's own record, and the connection keeps the result. No seco
 stored password, one extra round trip on a path that already does one.
 
 **Global permissions only, as wildcard bindings.** Iggy's per-stream and per-topic permissions are
-not rendered. The checks the gateway makes against a principal read the same global grants, except
-`OffsetCommit`, which also reads stream and topic grants. See
-[What is not mapped](#what-is-not-mapped).
+not rendered. The checks the gateway makes against a principal read the same global grants. The
+checks of `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `DescribeGroups`, `ListGroups` and
+`OffsetCommit` also read stream and topic grants. See [What is not mapped](#what-is-not-mapped).
 
 ## Why this is worth doing before the data plane exists
 
-Authorization cannot be *enforced* on the data plane yet. Produce and Fetch act as the bridge's
-Iggy user for every client, so no read or write runs as the principal. The gateway checks a
-principal only before a few admin requests and each `OffsetCommit`, listed under
-[What is not mapped](#what-is-not-mapped).
+Authorization cannot be *enforced* on the data plane yet. Produce and Fetch act as the bridge's Iggy
+user for every client, so no read or write runs as the principal. The gateway checks a principal
+only before admin requests, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup` and `OffsetCommit`.
+[`AUTHENTICATION.md`](AUTHENTICATION.md#permission-checks) lists them.
 
 `DescribeAcls` is the one authorization surface that needs neither. It is a read: take the
 authenticated principal, take the permissions Iggy already holds for it, and answer in Kafka's
@@ -83,6 +83,12 @@ commits nothing. A read or manage grant on the topic's stream, or on the topic, 
 principal commit there, since Iggy needs one of these grants to create a consumer group. Without
 them, the commit answers `GROUP_AUTHORIZATION_FAILED` (30)
 ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#gateway-rules)). `OffsetFetch` is not gated.
+
+`JoinGroup`, `SyncGroup`, `Heartbeat` and `LeaveGroup` are gated on the same `GROUP READ`. A read or
+manage grant on one stream or one topic is enough for them. It opens every group, because Iggy
+has no permission for a single group. `DescribeGroups` and `ListGroups` show the groups to such a
+principal, and also to one with the `CLUSTER` `DESCRIBE` above, as in Kafka
+([`CONSUMER_GROUPS.md`](CONSUMER_GROUPS.md)).
 
 **`manage_servers` renders nothing of its own.** Iggy reads it in exactly one rule, as an alias for
 `read_servers`, so it gates no mutation anywhere. Rendering `CLUSTER ALTER` from it would advertise
@@ -140,10 +146,11 @@ deliberately rather than half-built.
 
 **Enforcement of per-stream grants.** The gateway refuses `CreateTopics`, `DeleteTopics`,
 `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs` and the auto topic creation a
-`Metadata` request asks for unless the principal holds `manage_topics` or `manage_streams` in
-the global projection above. A principal granted `manage_topics` on one stream
-alone is therefore refused, though Iggy would let it manage topics there. `OffsetCommit` reads
-stream and topic grants too. A refused auto-creation is
+`Metadata` request asks for unless the principal holds `manage_topics` or `manage_streams` in the
+global projection above. A principal granted `manage_topics` on one stream alone is therefore
+refused, though Iggy would let it manage topics there. `DeleteGroups` and `OffsetDelete` ask for the
+same global grants. `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `DescribeGroups`,
+`ListGroups` and `OffsetCommit` read stream and topic grants too. A refused auto-creation is
 answered `TOPIC_AUTHORIZATION_FAILED` (29), which Kafka clients treat as fatal (see the README's
 [Auto topic creation](../README.md#auto-topic-creation)). A request that passes still runs as the
 bridge's Iggy user, and Iggy decides it against that user's grants.
@@ -185,8 +192,28 @@ them again.
 
 A change follows the Iggy user, by its id and creation time, not its name. So a connection keeps
 following its user after a rename, and never takes the permissions of a new user of the same name.
-A connection whose login could not read its user takes no change, and closes when a user of its
-name is revoked or renamed.
+
+If a login did not read its user, the connection knows only the name. It has no permissions until
+the bridge read the log past the login. Then it takes the active user of that name. When a user of
+that name is revoked or renamed before that, the connection closes.
+
+Until the permissions are known, the checks of a request depend on the log. While the gateway
+follows it, `JoinGroup`, `Heartbeat`, `LeaveGroup`, `DescribeGroups`, `ListGroups` and
+`OffsetCommit` answer `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. `SyncGroup` answers
+`REBALANCE_IN_PROGRESS` (27), and the member joins again. Without the log, the gateway refuses the
+requests as if the principal held nothing.
+
+A client certificate names a user without a login. One Iggy node answers the lookup of that user,
+and this node can be behind the others. So the connection also takes the permissions that the log
+shows for the user, once the bridge read the log past the lookup. Before that read, the log can show
+older permissions than the lookup, so the permissions of the lookup apply. If the log shows that the
+user was deleted or deactivated, the connection closes at once. If the bridge read the log past the
+lookup and the log does not show the user, the connection closes too.
+
+The bridge reads all users at its start, and again after a gap in the log. If that read does not list
+the user of a connection, the connection closes. A connection that still knows only the name closes
+too. The client then signs in again. So a user that Iggy creates during such a read can lose its
+connection once.
 
 Say so in the README rather than leaving an operator to discover that an ACL view can lag.
 
