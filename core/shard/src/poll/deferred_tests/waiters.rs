@@ -369,6 +369,71 @@ async fn given_a_backup_that_heard_a_newer_view_when_checking_a_read_should_refe
 }
 
 #[compio::test]
+async fn given_a_damaged_local_batch_when_a_rack_read_fails_should_refer_only_a_backup_reader_to_the_primary()
+ {
+    for backup in [false, true] {
+        let owner = owner(&["message"]).await;
+        evict_messages_for_disk_dispatch(&owner, namespace());
+        // The partition has no files, so no read finds the bytes of this
+        // segment, as with a damaged batch.
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .log
+            .active_segment_mut()
+            .size = IggyByteSize::from(1);
+        let mut rack_read = request(&owner, 1, false, false);
+        rack_read.args = PollingArgs::new(PollingStrategy::offset(0), 1, false);
+        let (consumer, args) = (rack_read.consumer, rack_read.args.clone());
+        let replies = submit(&owner, rack_read).await;
+        assert_eq!(owner.bus.spawned_tasks.borrow().len(), 1, "a disk read");
+        owner.bus.spawned_tasks.borrow_mut().clear();
+        let failure = owner
+            .plane
+            .partitions()
+            .build_poll_snapshot(&namespace(), consumer, &args)
+            .unwrap()
+            .execute()
+            .await
+            .permanent_read_failure();
+        assert_eq!(failure, Some(IggyError::CannotReadMessage));
+        // A completion checks the history of the waiter first, which another
+        // partition replaces, so the waiter is rejected as that completion
+        // rejects it.
+        let waiter = owner
+            .deferred_polls
+            .state
+            .borrow_mut()
+            .waiters
+            .remove(&1)
+            .unwrap();
+        if backup {
+            owner.plane.partitions().insert(
+                namespace(),
+                normal_backup(PollTestBus::default(), namespace(), CREATED_REVISION),
+            );
+        }
+
+        owner.reject_deferred_poll(1, &waiter, IggyError::CannotReadMessage);
+
+        // The primary of the partition keeps the failure, as no other node
+        // holds a better copy.
+        let expected = if backup {
+            IggyError::NotPrimary
+        } else {
+            IggyError::CannotReadMessage
+        };
+        let reply = replies.try_recv();
+        assert!(
+            matches!(&reply, Ok(PartitionReadReply::Rejected(error)) if *error == expected),
+            "backup {backup}: {reply:?}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_a_pending_view_write_when_checking_a_primary_poll_should_refuse_until_it_lands() {
     let owner = owner(&["message"]).await;
     let request = request(&owner, 1, false, false);

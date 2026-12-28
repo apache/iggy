@@ -2104,12 +2104,15 @@ where
     fn reject_deferred_poll(&self, id: u64, waiter: &Waiter, error: IggyError) {
         let _: u64 = self.metrics.deferred_polls.failed.inc();
         self.remove_deferred_poll(id, waiter);
-        // A backup that fails its own tiered read answers NotPrimary, so the
-        // rack reader goes on at the primary rather than surfacing an object
-        // store failure that only this node saw. The primary keeps the failure,
-        // because no other node can serve the read instead.
-        let error = if error == IggyError::TieredReadFailed
-            && !waiter.request.context.primary
+        // A backup that fails its own tiered read, or finds its own copy of a
+        // batch damaged, answers NotPrimary, so the rack reader goes on at the
+        // primary rather than surfacing a failure that only this node saw. The
+        // primary keeps the failure, because no other node can serve the read
+        // instead.
+        let error = if matches!(
+            error,
+            IggyError::TieredReadFailed | IggyError::CannotReadMessage
+        ) && !waiter.request.context.primary
             && !self.serves_as_primary(waiter.namespace)
         {
             IggyError::NotPrimary
