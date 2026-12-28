@@ -324,19 +324,37 @@ impl PollMessagesCmd {
             max_wait: IggyDuration::new(POLL_WAIT),
             ..self.options
         };
-        // Resolve Next once against the primary. Later commits by another
-        // session must not move this follower while it is idle.
-        let mut strategy = if self.strategy.kind == PollingKind::Next {
-            PollingStrategy::offset(
-                stored_offset
-                    .await?
-                    .map_or(0, |offset| offset.saturating_add(1)),
-            )
-        } else {
-            self.strategy
-        };
         let finish_on_interrupt = !matches!(options.commit, CommitPolicy::Manual);
         tokio::pin!(interrupt);
+        let mut strategy = self.strategy;
+        if strategy.kind == PollingKind::Next {
+            // The offset lookup carries no partition history. Pin it before the lookup
+            // so a recreated topic cannot accept an offset from the previous one.
+            let probe = PollOptions {
+                count: 1,
+                ..PollOptions::default()
+            };
+            let batch = tokio::select! {
+                biased;
+                result = &mut interrupt => return result.context("Problem waiting for Ctrl-C"),
+                result = poll(PollingStrategy::last(), probe) => result?,
+            };
+            let context = batch.context();
+            if context == PartitionContext::default() {
+                return Err(iggy_common::IggyError::HistoryUnavailable.into());
+            }
+            let stored = tokio::select! {
+                biased;
+                result = &mut interrupt => return result.context("Problem waiting for Ctrl-C"),
+                result = stored_offset => result?,
+            };
+            strategy = PollingStrategy::continuation(
+                batch.partition_id,
+                PollingKind::Offset,
+                stored.map_or(0, |offset| offset.saturating_add(1)),
+                context,
+            );
+        }
         if output.is_none() {
             let mut stdout = tokio::io::stdout();
             stdout
@@ -579,6 +597,7 @@ impl CliCommand for PollMessagesCmd {
                 std::process::exit(130)
             };
             return tokio::select! {
+                biased;
                 result = signals => result,
                 result = self.follow_partition(output, stored_offset, poll, async {
                     stop.notified().await;
@@ -765,6 +784,113 @@ mod tests {
         check_partition_follow(false, CommitPolicy::Manual, PollingStrategy::next()).await;
     }
 
+    fn next_follower() -> PollMessagesCmd {
+        let id = Identifier::numeric(1).unwrap();
+        PollMessagesCmd::new(
+            id.clone(),
+            id.clone(),
+            Some(1),
+            1,
+            true,
+            PollingStrategy::next(),
+            id,
+            false,
+            None,
+            None,
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn given_next_when_topic_is_recreated_should_poll_with_the_original_context() {
+        let context = PartitionContext {
+            incarnation: 3,
+            owner_generation: 9,
+            metadata_op: 12,
+        };
+        let probed = std::cell::Cell::new(false);
+        let lookup = async {
+            assert!(probed.get());
+            Ok(Some(9))
+        };
+        let poll = |strategy: PollingStrategy, options: PollOptions| {
+            if !probed.replace(true) {
+                assert_eq!(options.commit, CommitPolicy::Manual);
+                assert_eq!(options.count, 1);
+                assert_eq!(options.max_wait.get_duration(), Duration::ZERO);
+                return std::future::ready(Ok(PolledMessages::new(context, 1, 9, 0, vec![])));
+            }
+            assert_eq!(strategy.kind, PollingKind::Offset);
+            assert_eq!(strategy.value, 10);
+            assert_eq!(strategy.context(), Some(context));
+            assert_eq!(strategy.partition_id(), Some(1));
+            assert_eq!(options.commit, CommitPolicy::OnRead);
+            std::future::ready(Err(iggy_common::IggyError::HistoryUnavailable.into()))
+        };
+        let error = next_follower()
+            .follow_partition(None, lookup, poll, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(iggy_common::IggyError::HistoryUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_next_when_probe_has_no_context_should_stop_before_lookup() {
+        let poll = |_: PollingStrategy, options: PollOptions| {
+            assert_eq!(options.commit, CommitPolicy::Manual);
+            std::future::ready(Ok(PolledMessages::new(
+                PartitionContext::default(),
+                1,
+                0,
+                0,
+                vec![],
+            )))
+        };
+        let error = next_follower()
+            .follow_partition(
+                None,
+                async { panic!("unexpected offset lookup") },
+                poll,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(iggy_common::IggyError::HistoryUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_pending_offset_lookup_when_interrupted_should_stop_without_committing() {
+        let started = tokio::sync::Notify::new();
+        let lookup = async {
+            started.notify_one();
+            std::future::pending().await
+        };
+        let poll = |_: PollingStrategy, options: PollOptions| {
+            assert_eq!(options.commit, CommitPolicy::Manual);
+            let context = PartitionContext {
+                incarnation: 1,
+                owner_generation: 1,
+                metadata_op: 1,
+            };
+            std::future::ready(Ok(PolledMessages::new(context, 1, 0, 0, vec![])))
+        };
+        let cmd = next_follower();
+        let follow = cmd.follow_partition(None, lookup, poll, async {
+            started.notified().await;
+            Ok(())
+        });
+        time::timeout(Duration::from_secs(1), follow)
+            .await
+            .expect("Ctrl-C did not cancel the offset lookup")
+            .unwrap();
+    }
+
     async fn check_partition_follow(
         auto_commit: bool,
         expected_commit: CommitPolicy,
@@ -805,9 +931,14 @@ mod tests {
         let stop = tokio::sync::Notify::new();
         let poll = |strategy: PollingStrategy, options: PollOptions| {
             assert_eq!(options.commit, expected_commit);
-            assert!(options.max_wait.get_duration() > Duration::ZERO);
-            starts.push((strategy.kind, strategy.value));
-            let messages = replies.next();
+            let messages = if strategy.kind == PollingKind::Last {
+                assert_eq!(initial_strategy.kind, PollingKind::Next);
+                Some(batch(&["probe"]))
+            } else {
+                assert!(options.max_wait.get_duration() > Duration::ZERO);
+                starts.push((strategy.kind, strategy.value));
+                replies.next()
+            };
             let stop = &stop;
             async move {
                 let context = PartitionContext {
