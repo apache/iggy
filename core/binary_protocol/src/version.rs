@@ -293,6 +293,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
 ///
+/// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
+/// segment delete reply and in the replicated truncate. Unmarked entries replay
+/// with the original zero-watermark rules.
+///
 /// Revision 26 lets a `FOLLOW_PEER_MANIFEST` command (kind 7) of a shadow
 /// partition name the cluster that wrote the peer manifest it leads to, in
 /// flag bit 3 and 16 bytes after its header, and drop segments from the end

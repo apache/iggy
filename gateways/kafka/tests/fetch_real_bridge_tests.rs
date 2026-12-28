@@ -39,15 +39,19 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures::future::join_all;
 use iggy::prelude::{
-    HeaderKey, HeaderValue, Identifier, IggyMessage, MessageClient, Partitioning,
-    PersonalAccessTokenClient, PersonalAccessTokenExpiry, TopicClient,
+    HeaderKey, HeaderValue, Identifier, IggyDuration, IggyExpiry, IggyMessage, MessageClient,
+    Partitioning, PersonalAccessTokenClient, PersonalAccessTokenExpiry, StreamClient,
+    StreamCreateOptions, TopicClient, TopicCreateOptions,
 };
+use iggy_binary_protocol::codes::FETCH_MESSAGES_CODE;
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::fetch_response::PartitionData;
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
-    FetchRequest, FetchResponse, ProduceRequest, ProduceResponse, TopicName,
+    FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse, ProduceRequest,
+    ProduceResponse, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::{
@@ -62,8 +66,8 @@ use tokio_util::sync::CancellationToken;
 use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_FETCH, API_KEY_PRODUCE, ConnectionState, GatewayState, handle_connection_request,
-    handle_request_bounded,
+    API_KEY_FETCH, API_KEY_LIST_OFFSETS, API_KEY_PRODUCE, ConnectionState, GatewayState,
+    handle_connection_request, handle_request_bounded,
 };
 use iggy_gateway_kafka::records::{MAPPING_VERSION, TimestampWindow, VERSION_HEADER, to_iggy};
 
@@ -82,6 +86,8 @@ const CREATE_TIME: i64 = 1_700_000_000_123;
 const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 /// The highest version a consumer without topic ids sends.
 const VERSION: i16 = 12;
+const LIST_OFFSETS_VERSION: i16 = 6;
+const LATEST_TIMESTAMP: i64 = -1;
 /// Java's `max.partition.fetch.bytes` default.
 const PARTITION_MAX_BYTES: i32 = 1024 * 1024;
 /// A Fetch that finds records or an error answers well inside this.
@@ -121,6 +127,10 @@ async fn gateway_on(config: IggyBridgeConfig, partitions: u32) -> GatewayState {
         .ensure_stream_and_topic(TOPIC, partitions)
         .await
         .expect("the topic must exist before fetching from it");
+    gateway_with(bridge)
+}
+
+fn gateway_with(bridge: IggyBridge) -> GatewayState {
     GatewayState::new(
         Some(Arc::new(bridge)),
         MAX_FRAME_SIZE,
@@ -680,6 +690,21 @@ async fn given_a_record_wait_that_native_writes_end_when_fetching_should_serve_i
     }
 }
 
+/// Waits until a record wait from `start`, a partition and an offset, is in flight.
+async fn until_record_wait(bridge: &IggyBridge, start: (u32, u64)) {
+    tokio::time::timeout(PROMPT, async {
+        while !bridge
+            .record_waits_in_flight()
+            .iter()
+            .any(|wait| wait.contains(&start))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the record wait is in flight");
+}
+
 /// A Produce through this gateway to a partition that a record wait covers neither probes nor polls
 /// for the waiting Fetch: the wait reads the records of the write and hands them over. The gateway
 /// probes each minute, and each round writes only once the record wait of the round is in flight.
@@ -699,17 +724,7 @@ async fn given_a_write_through_the_gateway_that_a_record_wait_covers_when_fetchi
         let start = (0, u64::try_from(offset).expect("a round offset"));
         let waiting = request(TOPIC, &[(0, offset)]).with_max_wait_ms(10_000);
         let (response, asked) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
-            tokio::time::timeout(PROMPT, async {
-                while !bridge
-                    .record_waits_in_flight()
-                    .iter()
-                    .any(|wait| wait.contains(&start))
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the record wait of this round is in flight");
+            until_record_wait(&bridge, start).await;
             let asked = (relay.polls(), relay.topic_reads());
             produce(&state, &[keyed(b"through")]).await;
             asked
@@ -721,6 +736,34 @@ async fn given_a_write_through_the_gateway_that_a_record_wait_covers_when_fetchi
             "round {offset} asked Iggy for the records"
         );
     }
+}
+
+/// A record wait names the topic of its Fetch, so once the topic is deleted and created again, it
+/// reads the new one. The gateway probes each minute, so only the record wait can tell the Fetch.
+#[tokio::test]
+#[serial]
+async fn given_a_topic_created_again_when_a_fetch_waits_should_return_its_next_record_at_once() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = gateway_with_topic(&server, 1)
+        .await
+        .with_probe_interval(NO_PROBE_ROUNDS);
+    let bridge = Arc::clone(state.bridge.as_ref().expect("a bridge"));
+
+    let waiting = request(TOPIC, &[(0, 0)]).with_max_wait_ms(10_000);
+    let (response, written) = tokio::join!(fetch_at(&state, VERSION, &waiting), async {
+        until_record_wait(&bridge, (0, 0)).await;
+        recreate(&server, &state, 1).await;
+        produce(&state, &[keyed(b"new")]).await;
+        Instant::now()
+    });
+    let took = written.elapsed();
+    assert_eq!(offsets(only(&response)), vec![0]);
+    assert_eq!(
+        values(only(&response)),
+        vec![Some(Bytes::from_static(b"new"))]
+    );
+    assert!(took < Duration::from_secs(2), "answered after {took:?}");
 }
 
 /// A short record after large ones: the average size of the probe puts it above `min_bytes`,
@@ -884,6 +927,127 @@ async fn given_an_empty_partition_when_fetching_past_it_should_answer_6_after_th
     let partition = only(&response);
     assert_eq!(partition.error_code, ERROR_NONE, "caught up, not refused");
     assert_eq!(records(partition), []);
+}
+
+/// The code and the offset that `LATEST` gets for each of the first `partitions` partitions.
+async fn latest(state: &GatewayState, partitions: i32) -> Vec<(i16, i64)> {
+    let asked = (0..partitions).map(|partition| {
+        ListOffsetsPartition::default()
+            .with_partition_index(partition)
+            .with_timestamp(LATEST_TIMESTAMP)
+    });
+    let request = ListOffsetsRequest::default().with_topics(vec![
+        ListOffsetsTopic::default()
+            .with_name(TopicName(StrBytes::from_static_str(TOPIC)))
+            .with_partitions(asked.collect()),
+    ]);
+    let mut body = BytesMut::new();
+    request
+        .encode(&mut body, LIST_OFFSETS_VERSION)
+        .expect("the request encodes");
+    let mut response = handle_request_bounded(
+        state,
+        API_KEY_LIST_OFFSETS,
+        LIST_OFFSETS_VERSION,
+        body.freeze(),
+    )
+    .await
+    .expect_response("ListOffsets always answers");
+    let response = ListOffsetsResponse::decode(&mut response, LIST_OFFSETS_VERSION)
+        .expect("a Kafka client decodes it");
+    response.topics[0]
+        .partitions
+        .iter()
+        .map(|partition| (partition.error_code, partition.offset))
+        .collect()
+}
+
+/// Iggy counts a partition whose only record expired as one that never held a record. The consumer
+/// that read the record is at the end of the first, and past the end of the second.
+#[tokio::test]
+#[serial]
+async fn given_partitions_whose_only_record_expired_when_fetching_past_it_should_answer_no_error() {
+    // One more than the reads that a Fetch runs at once. The last partition never holds a record.
+    const WRITTEN: i32 = 9;
+    let each = |offset| -> Vec<(i32, i64)> { (0..=WRITTEN).map(|at| (at, offset)).collect() };
+    let ends: Vec<(i16, i64)> = (0..=WRITTEN)
+        .map(|partition| (ERROR_NONE, i64::from(partition < WRITTEN)))
+        .collect();
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let cleaner = [("IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL", "100ms")];
+    let server = TestServer::spawn_with_env(data_dir.path(), &cleaner).await;
+    let client = raw_client(&server).await;
+    client
+        .create_stream(STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create the stream");
+    // Only a record in a segment file expires, so each write goes there at once.
+    let options = TopicCreateOptions {
+        partitions_count: Some(10),
+        message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::ONE_SECOND)),
+        messages_required_to_save: Some(1),
+        ..TopicCreateOptions::default()
+    };
+    let stream = Identifier::named(STREAM).expect("valid stream name");
+    client
+        .create_topic(&stream, TOPIC, &options)
+        .await
+        .expect("create the topic");
+    let relay = PollRelay::start(&server, &[]).await;
+    let bridge = IggyBridge::connect(relay.config(&server))
+        .await
+        .expect("bridge should connect to a ready server");
+    let state = gateway_with(bridge);
+    for partition in 0..WRITTEN.unsigned_abs() {
+        store(&server, partition, &[keyed(b"only")]).await;
+    }
+    assert_eq!(latest(&state, WRITTEN + 1).await, ends);
+
+    let from_start = request(TOPIC, &each(0)).with_max_wait_ms(0);
+    let deadline = Instant::now() + 3 * PROMPT;
+    loop {
+        let response = fetch(&state, &from_start).await;
+        let partitions = &response.responses[0].partitions;
+        if partitions.iter().all(|answer| records(answer).is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the records never expired");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let after_it = request(TOPIC, &each(1)).with_max_wait_ms(300);
+    let response = fetch(&state, &after_it).await;
+    let (never_written, expired) = response.responses[0]
+        .partitions
+        .split_last()
+        .expect("an answer for each partition");
+    for partition in expired {
+        assert_eq!(partition.error_code, ERROR_NONE, "caught up, not refused");
+        assert_eq!(partition.high_watermark, 1);
+        assert_eq!(records(partition), []);
+    }
+    assert_refused(never_written, ERROR_NOT_LEADER_OR_FOLLOWER);
+    let polls = relay.polls();
+    assert_eq!(latest(&state, WRITTEN + 1).await, ends);
+    assert_eq!(
+        relay.polls(),
+        polls,
+        "the read of the first offset suffices"
+    );
+
+    // No answer in time shows nothing about the offset, so it is no error either.
+    relay.stall_reads(Some(FETCH_MESSAGES_CODE));
+    let one = request(TOPIC, &[(0, 1)]).with_max_wait_ms(0);
+    let response = fetch(&state, &one).await;
+    let partition = only(&response);
+    assert_eq!(partition.error_code, ERROR_NONE, "not proven, not refused");
+    assert_eq!(partition.high_watermark, 1);
+    assert_eq!(records(partition), []);
+    relay.stall_reads(None);
+
+    store(&server, 0, &[keyed(b"next")]).await;
+    let response = fetch(&state, &request(TOPIC, &[(0, 1)])).await;
+    assert_eq!(offsets(only(&response)), [1], "the consumer goes on");
 }
 
 #[tokio::test]
@@ -1254,37 +1418,74 @@ async fn given_more_stalled_partitions_than_polls_at_once_when_fetching_should_a
     assert!(took < AT_ONCE, "{took:?}");
 }
 
-#[tokio::test]
-#[serial]
-async fn given_a_record_slower_to_send_than_one_poll_time_when_fetching_should_still_serve_it() {
-    let data_dir = tempfile::tempdir().expect("tempdir");
-    let server = TestServer::spawn(data_dir.path()).await;
-    let relay = PollRelay::start(&server, &[]).await;
-    let state = gateway_on(relay.config(&server), 1).await;
+/// A gateway with a record of 3 MiB in partition 0, over a link that needs about 3 s for it, which
+/// is longer than one poll time. The link lasts as long as the relay.
+async fn gateway_with_a_slow_record(server: &TestServer) -> (PollRelay, GatewayState, Bytes) {
+    let relay = PollRelay::start(server, &[]).await;
+    let state = gateway_on(relay.config(server), 1).await;
     let large = vec![b'x'; 3 * 1024 * 1024];
-    store(&server, 0, &[keyed(&large)]).await;
-    // About 3 s for the record, longer than one poll time.
+    store(server, 0, &[keyed(&large)]).await;
     relay.pace(Some(1024 * 1024));
+    (relay, state, Bytes::from(large))
+}
 
+/// Fetches partition 0 from offset 0 until an answer brings records. Returns that answer, and the
+/// code of each one.
+async fn fetch_until_served(state: &GatewayState) -> (PartitionData, Vec<i16>) {
     let one = request(TOPIC, &[(0, 0)]).with_max_wait_ms(0);
     let serves_by = Instant::now() + 2 * MAX_POLL_ALLOWANCE;
     let mut codes = Vec::new();
-    let served = loop {
-        let response = tokio::time::timeout(MAX_POLL_ALLOWANCE, fetch_at(&state, VERSION, &one))
+    loop {
+        let response = tokio::time::timeout(MAX_POLL_ALLOWANCE, fetch_at(state, VERSION, &one))
             .await
             .expect("no poll takes longer than the SDK's limit");
         let partition = only(&response).clone();
         codes.push(partition.error_code);
         if !records(&partition).is_empty() {
-            break partition;
+            return (partition, codes);
         }
         assert!(Instant::now() < serves_by, "never served: {codes:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert_eq!(values(&served), vec![Some(Bytes::from(large))]);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn given_a_record_slower_to_send_than_one_poll_time_when_fetching_should_still_serve_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (_relay, state, large) = gateway_with_a_slow_record(&server).await;
+
+    let (served, codes) = fetch_until_served(&state).await;
+    assert_eq!(values(&served), vec![Some(large)]);
     assert_eq!(
         codes.first(),
         Some(&ERROR_NOT_LEADER_OR_FOLLOWER),
         "the first poll had too little time: {codes:?}"
     );
+}
+
+/// A lag monitor looks the end of the partition up all the time. Iggy answers it while the page of
+/// the consumer misses its time, and the next page must get more time all the same.
+#[tokio::test]
+#[serial]
+async fn given_ends_looked_up_during_a_slow_record_when_fetching_should_still_serve_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (_relay, state, large) = gateway_with_a_slow_record(&server).await;
+
+    let mut ends = Vec::new();
+    let monitor = async {
+        loop {
+            ends.extend(latest(&state, 1).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let (served, codes) = tokio::select! {
+        served = fetch_until_served(&state) => served,
+        () = monitor => panic!("the monitor stopped"),
+    };
+    assert_eq!(values(&served), vec![Some(large)]);
+    assert!(codes.len() > 1, "the first poll had too little time");
+    assert!(ends.contains(&(ERROR_NONE, 1)), "{ends:?}");
 }

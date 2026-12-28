@@ -55,7 +55,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::coordinator_log::{CoordinatorLogCall, LogTopic};
-use super::{IggyBridge, Unsettled, connect_client, send_settled, sign_out_and_shut_down};
+use super::{
+    IggyBridge, TopicTarget, Unsettled, connect_client, send_settled, sign_out_and_shut_down,
+};
 use crate::bridge::error::BridgeError;
 use crate::bridge::topic_map::{CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC};
 use crate::coordinator::unix_millis;
@@ -106,17 +108,30 @@ pub(super) enum FeedError {
     Stopped,
 }
 
-/// The queue of the writer task of `__consumer_offsets`.
+/// The writer task of `__consumer_offsets`, and its queue.
 #[derive(Debug)]
 pub(super) struct OffsetsFeed {
-    queue: mpsc::UnboundedSender<Vec<Record>>,
-    /// One permit per record that may still queue, so the queue holds at most [`QUEUED_RECORDS`]
-    /// however the records split into requests.
-    room: Arc<Semaphore>,
+    queue: FeedQueue,
     stop: CancellationToken,
     writer: Mutex<Option<JoinHandle<()>>>,
     /// The writer's Iggy client, which [`Self::close`] signs out. None for a sink of a test.
     client: Option<Arc<IggyClient>>,
+}
+
+/// The queue of the writer. A copy can queue records after its request ended.
+#[derive(Debug, Clone)]
+struct FeedQueue {
+    records: mpsc::UnboundedSender<Vec<Record>>,
+    /// One permit per record that may still queue, so the queue holds at most [`QUEUED_RECORDS`]
+    /// however the records split into requests.
+    room: Arc<Semaphore>,
+}
+
+/// Appends the deletions of the offsets of one group on one topic, once Iggy deleted them.
+pub(super) struct OffsetDeletions {
+    queue: FeedQueue,
+    group: String,
+    kafka_topic: String,
 }
 
 /// Where the writer sends a batch of messages, so a test can stand in for Iggy.
@@ -131,7 +146,7 @@ impl OffsetsFeed {
     /// A writer task that sends to `sink`, with room for `capacity` waiting records and sends of
     /// `max_send_bytes` at most.
     pub(super) fn start(sink: impl FeedSink, capacity: usize, max_send_bytes: u64) -> Self {
-        let (queue, waiting) = mpsc::unbounded_channel();
+        let (records, waiting) = mpsc::unbounded_channel();
         let room = Arc::new(Semaphore::new(capacity));
         let stop = CancellationToken::new();
         let writer = tokio::spawn(write(
@@ -142,23 +157,11 @@ impl OffsetsFeed {
             max_send_bytes,
         ));
         Self {
-            queue,
-            room,
+            queue: FeedQueue { records, room },
             stop,
             writer: Mutex::new(Some(writer)),
             client: None,
         }
-    }
-
-    /// Queues `records` after the records of earlier calls. Returns at once.
-    fn append(&self, records: Vec<Record>) -> Result<(), FeedError> {
-        let count = u32::try_from(records.len()).map_err(|_| FeedError::Full)?;
-        self.room
-            .try_acquire_many(count)
-            .map_err(|_| FeedError::Full)?
-            // The writer gives the room back once it sent them.
-            .forget();
-        self.queue.send(records).map_err(|_| FeedError::Stopped)
     }
 
     /// Lets the writer send what waits, for [`DRAIN_LIMIT`] at most, then signs its client out
@@ -179,6 +182,55 @@ impl OffsetsFeed {
             Some(client) => sign_out_and_shut_down(client).await,
             None => Ok(()),
         }
+    }
+}
+
+impl FeedQueue {
+    /// Queues `records` after the records of earlier calls. Returns at once.
+    fn append(&self, records: Vec<Record>) -> Result<(), FeedError> {
+        let count = u32::try_from(records.len()).map_err(|_| FeedError::Full)?;
+        self.room
+            .try_acquire_many(count)
+            .map_err(|_| FeedError::Full)?
+            // The writer gives the room back once it sent them.
+            .forget();
+        self.records.send(records).map_err(|_| FeedError::Stopped)
+    }
+
+    /// As [`Self::append`]. A failure only logs, at most once a minute: the offsets the records
+    /// mirror stand either way.
+    fn append_or_warn(&self, records: Vec<Record>) {
+        match self.append(records) {
+            Ok(()) => {}
+            Err(error @ FeedError::Full) if warn_due(&WARNED_AT, WARN_EVERY, unix_secs()) => {
+                warn!("{error}; Iggy has not taken them for a while, the offsets stand");
+            }
+            Err(error) => debug!("{error}"),
+        }
+    }
+}
+
+impl OffsetDeletions {
+    /// Appends the deletion of the offset of each of the `partitions` of the topic, as Kafka
+    /// writes it for each offset it deletes. A partition the group never committed gets one too,
+    /// which neither reader minds.
+    pub(super) fn append(self, partitions: u32) {
+        let timestamp_ms = unix_millis();
+        // A valid group id and a Kafka topic name fit an `int16` length, so each record encodes.
+        let records = (0..partitions)
+            .filter_map(|partition| i32::try_from(partition).ok())
+            .filter_map(|partition| {
+                offset_commit_record(
+                    &self.group,
+                    &self.kafka_topic,
+                    partition,
+                    None,
+                    timestamp_ms,
+                )
+                .ok()
+            })
+            .collect();
+        self.queue.append_or_warn(records);
     }
 }
 
@@ -416,31 +468,21 @@ impl IggyBridge {
             }
             return;
         };
-        match feed.append(records) {
-            Ok(()) => {}
-            Err(error @ FeedError::Full) if warn_due(&WARNED_AT, WARN_EVERY, unix_secs()) => {
-                warn!("{error}; Iggy has not taken them for a while, the offsets stand");
-            }
-            Err(error) => debug!("{error}"),
-        }
+        feed.queue.append_or_warn(records);
     }
 
-    /// Appends the deletion of the offset of each partition of `kafka_topic` that `group`
-    /// committed, as Kafka writes it for each offset it deletes. A partition the group never
-    /// committed gets one too, which neither reader minds.
-    pub(super) fn append_offset_deletions(&self, group: &str, kafka_topic: &str, partitions: u32) {
-        if !self.serves_consumer_offsets() {
-            return;
-        }
-        let timestamp_ms = unix_millis();
-        // A valid group id and a Kafka topic name fit an `int16` length, so each record encodes.
-        let records = (0..partitions)
-            .filter_map(|partition| i32::try_from(partition).ok())
-            .filter_map(|partition| {
-                offset_commit_record(group, kafka_topic, partition, None, timestamp_ms).ok()
-            })
-            .collect();
-        self.append_consumer_offsets(records);
+    /// What appends the deletions of the offsets of `group` on `topic` once Iggy deleted them.
+    /// `None` when the gateway does not serve `__consumer_offsets`, or no Kafka name lists `topic`.
+    pub(super) fn offset_deletions(
+        &self,
+        group: &str,
+        topic: &TopicTarget,
+    ) -> Option<OffsetDeletions> {
+        Some(OffsetDeletions {
+            queue: self.consumer_offsets.get()?.queue.clone(),
+            group: group.to_owned(),
+            kafka_topic: self.kafka_topic_of(topic)?,
+        })
     }
 
     /// Appends the deletion of the offset of `group` for each of `partitions`, a Kafka topic and
@@ -634,8 +676,8 @@ mod tests {
     async fn given_requests_when_appended_should_send_their_records_in_order() {
         let sink = Recorder::default();
         let feed = start(&sink);
-        feed.append(records([1, 2])).expect("queued");
-        feed.append(records([3])).expect("queued");
+        feed.queue.append(records([1, 2])).expect("queued");
+        feed.queue.append(records([3])).expect("queued");
         assert_eq!(sink.holds(3).await.concat(), vec![1, 2, 3]);
     }
 
@@ -648,9 +690,9 @@ mod tests {
             ..Recorder::failing(2, || BridgeError::Timeout)
         };
         let feed = start(&sink);
-        feed.append(records([1])).expect("queued");
+        feed.queue.append(records([1])).expect("queued");
         tokio::time::sleep(Duration::from_secs(1)).await;
-        feed.append(records([2])).expect("queued");
+        feed.queue.append(records([2])).expect("queued");
         assert_eq!(sink.holds(2).await, vec![vec![1], vec![2]]);
     }
 
@@ -659,9 +701,9 @@ mod tests {
     async fn given_a_refused_send_should_drop_it_and_keep_sending_later_records() {
         let sink = Recorder::failing(1, || BridgeError::Iggy(IggyError::Unauthorized));
         let feed = start(&sink);
-        feed.append(records([1])).expect("queued");
+        feed.queue.append(records([1])).expect("queued");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        feed.append(records([2])).expect("queued");
+        feed.queue.append(records([2])).expect("queued");
         assert_eq!(sink.holds(1).await, vec![vec![2]]);
     }
 
@@ -672,8 +714,8 @@ mod tests {
             ..Recorder::default()
         };
         let feed = OffsetsFeed::start(sink, 2, u64::MAX);
-        feed.append(records([1, 2])).expect("queued");
-        assert_eq!(feed.append(records([3])), Err(FeedError::Full));
+        feed.queue.append(records([1, 2])).expect("queued");
+        assert_eq!(feed.queue.append(records([3])), Err(FeedError::Full));
     }
 
     #[tokio::test]
@@ -681,7 +723,7 @@ mod tests {
         let sink = Recorder::default();
         let feed = OffsetsFeed::start(sink.clone(), RECORDS_PER_SEND * 2, u64::MAX);
         let numbers = (0..=u8::MAX).cycle().take(RECORDS_PER_SEND + 5);
-        feed.append(records(numbers)).expect("queued");
+        feed.queue.append(records(numbers)).expect("queued");
         let batches = sink.holds(RECORDS_PER_SEND + 5).await;
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), RECORDS_PER_SEND);
@@ -696,7 +738,7 @@ mod tests {
             .as_bytes_u64();
         let sink = Recorder::default();
         let feed = OffsetsFeed::start(sink.clone(), 64, one * 2);
-        feed.append(records([1, 2, 3])).expect("queued");
+        feed.queue.append(records([1, 2, 3])).expect("queued");
         assert_eq!(sink.holds(3).await, vec![vec![1, 2], vec![3]]);
     }
 
@@ -707,10 +749,10 @@ mod tests {
             ..Recorder::default()
         };
         let feed = start(&sink);
-        feed.append(records([1])).expect("queued");
-        feed.append(records([2])).expect("queued");
+        feed.queue.append(records([1])).expect("queued");
+        feed.queue.append(records([2])).expect("queued");
         feed.close().await.expect("closed");
         assert_eq!(sink.batches().concat(), vec![1, 2]);
-        assert_eq!(feed.append(records([3])), Err(FeedError::Stopped));
+        assert_eq!(feed.queue.append(records([3])), Err(FeedError::Stopped));
     }
 }
