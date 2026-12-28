@@ -608,6 +608,25 @@ impl Succession {
         self.successor
     }
 
+    /// Whether the records lead from the one that retired `writer` to the
+    /// successor, whichever partitions each of them took.
+    #[must_use]
+    pub fn leads_from(&self, writer: u128) -> bool {
+        let mut at = writer;
+        // Each record names one successor, so a walk that reads more records
+        // than there are came back to one it read.
+        for _ in 0..self.records.len() {
+            let Some(record) = self.records.get(&at) else {
+                return false;
+            };
+            if record.successor_cluster_uid == self.successor {
+                return true;
+            }
+            at = record.successor_cluster_uid;
+        }
+        false
+    }
+
     /// Below which offset a shadow partition of the incarnation `prefix`
     /// keeps the segments that the cluster `writer` listed: the lowest
     /// published end of the records from the one that retired `writer` to

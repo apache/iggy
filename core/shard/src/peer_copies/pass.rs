@@ -1377,7 +1377,7 @@ impl CopyPass {
         let kept = lacking(&held.segments, &dropped).collect();
         let next = self.listing(
             held.segments_keyed_by_both_offsets,
-            self.recorded_writer(held.writer),
+            self.recorded_writer(held.writer, &held.segments),
             kept,
         );
         self.store_manifest(own, next, outcome, token).await?;
@@ -1409,7 +1409,7 @@ impl CopyPass {
             return Ok(());
         };
         let first_version = held.version == 0;
-        let held_writer = held.manifest.writer;
+        let held_writer = self.recorded_writer(held.manifest.writer, &held.manifest.segments);
         let attempts = self.attempts(&held.manifest);
         if attempts.is_empty() {
             return Ok(());
@@ -1417,7 +1417,7 @@ impl CopyPass {
         if first_version {
             let empty = self.listing(
                 self.wanted.segments_keyed_by_both_offsets,
-                self.recorded_writer(held_writer),
+                held_writer,
                 Vec::new(),
             );
             self.store_manifest(own, empty, outcome, token).await?;
@@ -1554,7 +1554,7 @@ impl CopyPass {
         segments.sort_by_key(|listed| listed.start_offset);
         let next = self.listing(
             self.wanted.segments_keyed_by_both_offsets,
-            self.recorded_writer(held.manifest.writer),
+            self.recorded_writer(held.manifest.writer, &held.manifest.segments),
             segments,
         );
         self.store_listing(own, next, copied.len(), outcome, token)
@@ -2121,25 +2121,38 @@ impl CopyPass {
     fn nothing_listed(&self) -> PartitionManifest {
         self.listing(
             self.wanted.segments_keyed_by_both_offsets,
-            self.recorded_writer(ManifestWriter::default()),
+            self.recorded_writer(ManifestWriter::default(), &[]),
             Vec::new(),
         )
     }
 
     /// The writer that a version stored after [`Self::drop_unwanted`]
-    /// records, where `held` is that of the version it follows: the writer
-    /// of the committed manifest, by which the pass judged what the copy
-    /// lists. The version keeps `held` while the committed manifest names no
-    /// writer or the wanted one names another, so a later pass still drops
-    /// what a change of writers supersedes. The wanted manifest may then be
-    /// one that a successor proposes, or one of the retired writer that the
-    /// primary read before the rewind committed.
-    fn recorded_writer(&self, held: ManifestWriter) -> ManifestWriter {
-        let committed = self
-            .committed
-            .as_ref()
-            .map_or(0, |committed| committed.writer.cluster_uid);
-        if committed == 0 || committed != self.wanted.writer.cluster_uid {
+    /// records, where `held` and `held_segments` are the writer and the
+    /// segments of the version it follows: the writer of the committed
+    /// manifest, by which the pass judged what the copy lists. The version
+    /// keeps `held` while the committed manifest names no writer or the
+    /// wanted one names another, so a later pass still drops what a change of
+    /// writers supersedes. The wanted manifest may then be one that a
+    /// successor proposes, or one of the retired writer that the primary read
+    /// before the rewind committed.
+    ///
+    /// Before any manifest commits, a copy that lists nothing yet records the
+    /// writer of the wanted manifest, whose segments it is about to list. A
+    /// writer of 0 would supersede nothing, so once a rewind to a successor
+    /// commits, a retired segment of that first copy would hold back the
+    /// shorter segments of the successor at its offsets.
+    fn recorded_writer(
+        &self,
+        held: ManifestWriter,
+        held_segments: &[ManifestSegment],
+    ) -> ManifestWriter {
+        let committed = match self.committed.as_ref() {
+            Some(committed) => committed.writer.cluster_uid,
+            None if held_segments.is_empty() => self.wanted.writer.cluster_uid,
+            None => 0,
+        };
+        let wanted = self.wanted.writer.cluster_uid;
+        if committed == 0 || committed != wanted {
             return held;
         }
         // A copy fences nothing, so only the writer's cluster counts.

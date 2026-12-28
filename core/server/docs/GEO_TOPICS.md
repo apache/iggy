@@ -583,7 +583,11 @@ How the copy works:
   the rebuilt cluster drops the lost cluster's segments past what the rebuilt cluster took, and
   the copy drops them from its manifest once the rewind commits, so it copies the rebuilt
   cluster's segments at those offsets. Their objects wait until the rebuilt cluster's manifests
-  pass them.
+  pass them. A copy manifest records the writer of the segments it lists, and one that names no
+  writer, as one that a build before replica wire revision 29 stored or one of a peer whose
+  manifests name none, cannot tell the lost cluster's segments from the rebuilt cluster's. Such
+  a copy keeps a segment of the lost cluster until the committed floor or trim point reaches its
+  end, and copies the rebuilt cluster's shorter segments at those offsets only then.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default, and its
@@ -2251,7 +2255,11 @@ manifest that lists it, and follows the rebuilt cluster again once it trims that
 shadow drops the lost cluster's segments in the meantime, it keeps only those that the rebuilt
 cluster trims or lists as they are once it trims that segment.
 
-A peer follows the recovery record from the lost cluster to its successor. It skips this lookup if the bucket identity already matches the cluster that its shadow streams follow. If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
+A peer follows the recovery record from the lost cluster to its successor. Its identity check skips this lookup if the bucket identity already matches the cluster that its shadow streams follow.
+
+The reads of manifests still look the records up for a shadow partition whose committed manifest names the lost cluster as its writer while the bucket names the successor, as after the identity check stopped handing out the records, see [Cost](#cost).
+
+If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
 
 A peer that pulls the `geo_link` topics over the link learns of the rebuilt cluster from the
 link itself. The rebuilt cluster answers the link's identity check with its own `cluster_uid`
@@ -2344,6 +2352,11 @@ per peer:
   before and after it: two more gets per group of up to 16 changed manifests per shard on both
   regular `[geo] manifest_poll_interval` passes and early refresh passes, and every
   `[geo] positions_poll_interval` per node while the peer's positions change;
+- after an origin recovery, a listing of changed manifests reads the recovery records from the
+  lost cluster to its successor once per shard, for the manifests of the successor whose shadow
+  partitions committed one of the lost cluster, unless the identity check holds those records
+  already. This goes on, also after the identity check passes, until each such partition commits
+  a manifest of the successor;
 - the metadata primary lists the peer's topic objects every 5 seconds, reads each new object,
   and reads each known object again every 30 seconds;
 - every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a geo or

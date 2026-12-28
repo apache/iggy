@@ -62,7 +62,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use consensus::{MetadataHandle, PartitionsHandle};
-use futures::future::join_all;
+use futures::FutureExt;
+use futures::future::{LocalBoxFuture, Shared, join_all};
 use iggy_binary_protocol::{PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyError, IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
@@ -275,13 +276,47 @@ struct Follow {
     /// A manifest the shard refused, which it reads again only once the
     /// refusal stops applying, see [`RefusedManifest::still_applies`].
     refused: Option<RefusedManifest>,
+    /// A manifest the shard refused after the rewind that its commands start
+    /// with, held back until a committed manifest shows that the rewind took,
+    /// see [`Follow::observe_rewind`].
+    rewinding: Option<RewindRefusal>,
     /// When a listing first found an etag the partition has not committed,
     /// in microseconds since the Unix epoch.
     behind_since: Option<u64>,
     reading: Option<u64>,
 }
 
+/// The refusal of a manifest whose commands stop after the rewind, and the
+/// writer that the rewind hands the shadow's log to.
+struct RewindRefusal {
+    refused: RefusedManifest,
+    writer: u128,
+}
+
 impl Follow {
+    /// Hold `refused` until the log that `committed` reports belongs to
+    /// `writer`, the writer the proposed rewind hands it to. The rewind
+    /// travels as a command that the partition can refuse, as when its queue
+    /// is full, and a refusal kept for the etag at once would stop the next
+    /// listings from proposing the rewind again, so the shadow would keep
+    /// serving the retired tail.
+    fn refuse_after_rewind(&mut self, refused: RefusedManifest, writer: u128) {
+        self.rewinding = Some(RewindRefusal { refused, writer });
+    }
+
+    /// Keep the refusal that waited for its rewind once `committed`, the
+    /// partition's committed manifest, names the writer the rewind hands the
+    /// log to.
+    fn observe_rewind(&mut self, committed: &PartitionManifest) {
+        if self
+            .rewinding
+            .as_ref()
+            .is_some_and(|pending| pending.writer == committed.writer.cluster_uid)
+        {
+            self.refused = self.rewinding.take().map(|pending| pending.refused);
+        }
+    }
+
     fn observe_commit(&mut self, committed: &PartitionManifest) -> Option<u64> {
         let target = &self.proposed.as_ref()?.manifest;
         if committed.floor != target.floor
@@ -654,6 +689,7 @@ where
             follow.peer_stream_id = peer_stream_id;
             follow.created_revision = manifest.created_revision;
             if let Some(committed) = partition.committed_peer_manifest() {
+                follow.observe_rewind(committed);
                 if let Some(started) = follow.observe_commit(committed) {
                     self.settle_missing_objects(manifest.namespace, partition, started, None);
                 }
@@ -807,10 +843,11 @@ where
                     .requests
                     .set(first.wrapping_add(requests.len() as u64));
                 let taken = if let Some(error) = stopped {
+                    let writer = manifest.writer.cluster_uid;
                     let refused = self.refuse_peer_manifest(
                         origin, namespace, etag, listed_at, partition, &manifest, error,
                     );
-                    follow.refused = Some(refused);
+                    follow.refuse_after_rewind(refused, writer);
                     None
                 } else {
                     let taken = partition
@@ -1186,11 +1223,13 @@ pub fn peer_manifest_passes(
     manifests: Vec<PeerManifestToRead>,
 ) -> Vec<impl Future<Output = Vec<FinishedPeerManifestRead>> + use<>> {
     let mut passes = Vec::with_capacity(manifests.len().div_ceil(MANIFESTS_PER_PASS));
+    let successions = SuccessionReads::default();
     let mut manifests = manifests.into_iter().peekable();
     while manifests.peek().is_some() {
         let pass = manifests.by_ref().take(MANIFESTS_PER_PASS).collect();
         passes.push(read_peer_manifests(
             source.clone(),
+            successions.clone(),
             origin.to_owned(),
             listed_at,
             pass,
@@ -1206,8 +1245,51 @@ type ReadManifest = Result<(PartitionManifest, Option<Arc<Succession>>), String>
 /// not read them.
 type ReadSuccession = Result<Option<Arc<Succession>>, String>;
 
+/// The reads of the recovery records that the passes of one listing of a
+/// peer share, by the writers they lead from and to. Each pair is read once
+/// for the listing, however many passes of [`MANIFESTS_PER_PASS`] manifests
+/// need it, also while the passes run at the same time.
+#[derive(Clone, Default)]
+struct SuccessionReads(Rc<RefCell<BTreeMap<(u128, u128), SuccessionRead>>>);
+
+/// One read of the records between two writers, which every pass that
+/// needs them awaits.
+type SuccessionRead = Shared<LocalBoxFuture<'static, ReadSuccession>>;
+
+impl SuccessionReads {
+    /// The records from the one that retired `retired` to one that names
+    /// `successor`, read once under the peer's root of `layout`.
+    fn read(
+        &self,
+        objects: &Rc<dyn RemoteObjects>,
+        layout: &KeyLayout,
+        retired: u128,
+        successor: u128,
+    ) -> SuccessionRead {
+        self.0
+            .borrow_mut()
+            .entry((retired, successor))
+            .or_insert_with(|| {
+                let objects = Rc::clone(objects);
+                let layout = layout.clone();
+                async move {
+                    read_succession(&*objects, &layout, retired, successor)
+                        .await
+                        .map(|succession| succession.map(Arc::new))
+                        .map_err(|error| {
+                            format!("reading a recovery record of the geo peer failed: {error}")
+                        })
+                }
+                .boxed_local()
+                .shared()
+            })
+            .clone()
+    }
+}
+
 async fn read_peer_manifests(
     source: PeerManifestSource,
+    successions: SuccessionReads,
     origin: String,
     listed_at: u64,
     manifests: Vec<PeerManifestToRead>,
@@ -1231,8 +1313,15 @@ async fn read_peer_manifests(
                 }
             }))
             .await;
-            let reads =
-                read_successions(objects, &source.layout, claim, &manifests, outcomes).await;
+            let shared = source.status.succession();
+            let reads = read_successions(
+                (&source.objects, &source.layout),
+                claim,
+                (shared.as_ref(), &successions),
+                &manifests,
+                outcomes,
+            )
+            .await;
             let after = read_identity(objects, &identity_key).await;
             (reads, IdentityBracket::of(&before, &after))
         }
@@ -1266,13 +1355,16 @@ async fn read_peer_manifests(
 /// fetched writer. A manifest of any other writer is refused on the pump,
 /// see [`manifest_writer_followed`], so its records are not read.
 ///
-/// The pass follows each pair of writers once. A read of a record that fails
-/// fails the read of each manifest that needs it, so the next listing reads
-/// them again, as it reads a manifest whose own read failed.
+/// The records that shard 0 shares, `shared`, answer first: a manifest whose
+/// writers they lead between takes them, and the pass reads nothing for it.
+/// Otherwise the passes of the listing follow each pair of writers once, see
+/// [`SuccessionReads`]. A read of a record that fails fails the read of each
+/// manifest that needs it, so the next listing reads them again, as it reads
+/// a manifest whose own read failed.
 async fn read_successions(
-    objects: &dyn RemoteObjects,
-    layout: &KeyLayout,
+    (objects, layout): (&Rc<dyn RemoteObjects>, &KeyLayout),
     claim: &IdentityRead,
+    (shared, successions): (Option<&Arc<Succession>>, &SuccessionReads),
     manifests: &[PeerManifestToRead],
     outcomes: Vec<Result<PartitionManifest, String>>,
 ) -> Vec<ReadManifest> {
@@ -1280,7 +1372,6 @@ async fn read_successions(
         IdentityRead::Found(identity) => Some(identity.cluster_uid),
         IdentityRead::Missing | IdentityRead::Invalid => None,
     };
-    let mut walks: BTreeMap<(u128, u128), ReadSuccession> = BTreeMap::new();
     let mut reads = Vec::with_capacity(outcomes.len());
     for (manifest, outcome) in manifests.iter().zip(outcomes) {
         let fetched = match outcome {
@@ -1296,18 +1387,16 @@ async fn read_successions(
             reads.push(Ok((fetched, None)));
             continue;
         }
-        let walk = if let Some(walk) = walks.get(&(retired, successor)) {
-            walk.clone()
-        } else {
-            let walk = read_succession(objects, layout, retired, successor)
-                .await
-                .map(|succession| succession.map(Arc::new))
-                .map_err(|error| {
-                    format!("reading a recovery record of the geo peer failed: {error}")
-                });
-            let _: Option<ReadSuccession> = walks.insert((retired, successor), walk.clone());
-            walk
-        };
+        // Shard 0 drops its records once committed metadata follows the
+        // successor, so the read hands them on rather than counting on the
+        // pump to find them there.
+        if let Some(shared) =
+            shared.filter(|shared| shared.successor() == successor && shared.leads_from(retired))
+        {
+            reads.push(Ok((fetched, Some(Arc::clone(shared)))));
+            continue;
+        }
+        let walk = successions.read(objects, layout, retired, successor).await;
         reads.push(walk.map(|succession| (fetched, succession)));
     }
     reads
@@ -1460,6 +1549,41 @@ mod tests {
             may_hold_unpublished_whole_batches: false,
             segments: Vec::new(),
         }
+    }
+
+    /// The commands of a successor's manifest stop after the rewind. The
+    /// refusal waits while the committed log is still the retired writer's,
+    /// as when the partition refused the rewind command, so the next listing
+    /// of the etag reads it and proposes the rewind again. Once the rewind
+    /// commits, the refusal stands for the etag.
+    #[test]
+    fn given_a_refusal_after_a_proposed_rewind_when_the_rewind_has_not_committed_should_read_the_etag_again()
+     {
+        let mut follow = Follow::default();
+        let refused = RefusedManifest {
+            etag: "e1".to_owned(),
+            followed_cluster: None,
+            retryable_offsets: Vec::new(),
+        };
+
+        follow.refuse_after_rewind(refused, FOLLOWED);
+        follow.observe_rewind(&manifest_of(RETIRED));
+        let before = follow
+            .refused
+            .as_ref()
+            .is_some_and(|refused| refused.still_applies("e1", Some(FOLLOWED)));
+        follow.observe_rewind(&manifest_of(FOLLOWED));
+        let after = follow
+            .refused
+            .as_ref()
+            .is_some_and(|refused| refused.still_applies("e1", Some(FOLLOWED)));
+
+        assert!(
+            !before,
+            "the rewind did not take, so the etag is read again"
+        );
+        assert!(after, "the rewind took, so the refusal stands");
+        assert!(follow.rewinding.is_none());
     }
 
     /// A log of the retired cluster keeps its segments below the published

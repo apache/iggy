@@ -106,6 +106,31 @@ fn given_a_rewind_below_segments_of_a_retired_writer_when_passing_should_drop_th
     assert_eq!(own.manifest(), Some(rewound));
 }
 
+/// The primary copies the retired writer's segments before any manifest
+/// commits. The copy records that writer, not one of 0, so the rewind to the
+/// successor drops them as it would after a committed manifest.
+#[test]
+fn given_a_first_copy_before_any_manifest_committed_when_a_rewind_commits_should_drop_the_retired_segments()
+ {
+    let peer = peer_of_both();
+    let own = Bucket::default();
+    let retired = written_by(retired_log(), RETIRED_CLUSTER);
+    let first = Pass {
+        committed: None,
+        ..Pass::of(retired.clone())
+    }
+    .run(&own, Some(&peer));
+    assert_eq!(first.error, None);
+    assert_eq!(own.manifest(), Some(retired));
+    let rewound = written_by(successor_log(), SUCCESSOR_CLUSTER);
+
+    let outcome = Pass::after(&first, rewound.clone(), 10 * HOUR + 1).run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.copied_segments, 2);
+    assert_eq!(own.manifest(), Some(rewound));
+}
+
 #[test]
 fn given_a_writer_of_zero_on_either_side_when_a_rewind_lowers_the_floor_should_keep_the_retired_segments_until_the_floor_passes_them()
  {
