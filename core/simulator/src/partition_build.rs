@@ -18,18 +18,22 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::rc::Rc;
 
 use consensus::{MetadataHandle, PartitionsHandle, VsrState};
 use futures::channel::oneshot;
 use futures::executor::block_on;
+use iggy_common::IggyError;
 use iggy_object_store::TierScope;
 use journal::durable_storage::DurableStorage;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Partition;
-use partitions::{IggyPartition, StoreView, WalStorage, copy_has_prior_life};
+use partitions::{
+    IggyPartition, PartitionRecoveryError, StoreView, WalStorage, copy_has_prior_life,
+};
 use server::server_error::ServerError;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::PartitionMaterialisation;
@@ -71,25 +75,14 @@ impl FilePartitions {
     pub fn publish_ready(&self, replica: &SimReplica) -> bool {
         let mut published = false;
         self.pending.borrow_mut().retain(|&namespace, build| {
-            let Some(copy) = build
+            let Some(result) = build
                 .result
                 .try_recv()
                 .expect("replica owns the live build task")
             else {
                 return true;
             };
-            let BuiltPartition { mut copy, prior_life } = match copy {
-                Ok(Some(copy)) => copy,
-                Ok(None) => return false,
-                Err(error) => {
-                    if matches!(*error, ServerError::PartitionChainMissing { .. }
-                        | ServerError::PartitionOffsetReservationClaim { .. }) {
-                        replica.deferred_partitions.borrow_mut().insert(namespace);
-                    }
-                    tracing::warn!(namespace_raw = namespace.inner(), %error, "Cannot open the partition on simulated disk");
-                    return false;
-                }
-            };
+            // A refusal only applies to the incarnation that started the open.
             let streams = replica.shards[0].plane.metadata().mux_stm.streams();
             if streams.created_revision_for_namespace(namespace) != Some(build.epoch)
                 || replica
@@ -99,11 +92,22 @@ impl FilePartitions {
                     .map(|(revision, _)| *revision)
                     != Some(build.epoch)
             {
-                drop(copy);
+                drop(result);
                 replica.remove_partition_files(namespace);
                 replica.deferred_partitions.borrow_mut().insert(namespace);
                 return false;
             }
+            let BuiltPartition { mut copy, prior_life } = match result {
+                Ok(Some(copy)) => copy,
+                Ok(None) => return false,
+                Err(error) => {
+                    if retryable_open(&error) {
+                        replica.deferred_partitions.borrow_mut().insert(namespace);
+                    }
+                    tracing::warn!(namespace_raw = namespace.inner(), %error, "Cannot open the partition on simulated disk");
+                    return false;
+                }
+            };
             if !server::attach_peer_log(&mut copy, namespace, peer_log_of(replica, namespace)) {
                 return false;
             }
@@ -125,6 +129,40 @@ impl FilePartitions {
         });
         published
     }
+}
+
+fn retryable_open(error: &ServerError) -> bool {
+    if let ServerError::PartitionSuperblockIo { source, .. }
+    | ServerError::PartitionCreatedRevisionIo { source, .. }
+    | ServerError::PartitionPrepareWalIo { source, .. }
+    | ServerError::PartitionChainRebuildIo { source, .. } = error
+    {
+        return matches!(
+            source.kind(),
+            ErrorKind::Other | ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+        );
+    }
+    if let ServerError::Iggy(source) = error {
+        return matches!(
+            source.as_ref(),
+            IggyError::CannotReadFile
+                | IggyError::CannotSyncFile
+                | IggyError::CannotDeleteFile
+                | IggyError::CannotWriteToFile
+                | IggyError::CannotCreateSegmentLogFile(_)
+        );
+    }
+    matches!(
+        error,
+        ServerError::PartitionChainMissing { .. }
+            | ServerError::PartitionOffsetReservationClaim { .. }
+            | ServerError::PartitionRecovery(
+                PartitionRecoveryError::ConsumerOffsetsLoad { .. }
+                    | PartitionRecoveryError::CreateOffsetsDirectory { .. }
+                    | PartitionRecoveryError::ConsumerOffsetClamp { .. }
+                    | PartitionRecoveryError::Iggy(_)
+            )
+    )
 }
 
 impl SimReplica {

@@ -29,7 +29,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
 use partitions::{
     CREATED_REVISION_FILE, ChainLostReason, PartitionRecoveryError, PartitionRecoveryRefusal,
-    PollingArgs, PollingConsumer, ReleasedRead, WalStorage,
+    PollingArgs, PollingConsumer, ReleasedRead, WalStorage, write_revision_record_with_storage,
 };
 use server::server_error::ServerError;
 use server_common::disk_io::DiskIo;
@@ -235,17 +235,78 @@ fn given_a_committed_backup_when_restarted_should_recover_its_wal_before_probing
 }
 
 #[test]
+fn given_a_seeded_partition_when_restart_io_fails_once_should_reopen_the_log() {
+    for operation in [StorageOperation::Exists, StorageOperation::Read] {
+        let (mut sim, client, namespace) = cluster(1, DiskIo::Buffered);
+        let reply = send_messages_to(&mut sim, &client, 0, namespace, b"committed");
+        assert_eq!(reply.header().status, 0);
+        sim.replica_crash(0);
+        sim.storage_faults(0)
+            .fail_next(operation, FaultMode::Before)
+            .unwrap();
+        sim.replica_restart(0);
+        assert!(sim.partition_incarnation(0, namespace).is_none());
+        assert!(
+            step_until_committed(&mut sim, 0, namespace, reply.header().op, SETUP_TOTAL_STEPS),
+            "restart did not retry after {operation:?}"
+        );
+        assert_eq!(
+            polled(&mut sim, 0, namespace),
+            [(0, "committed".to_owned())]
+        );
+    }
+}
+
+#[test]
 fn given_a_pending_restart_when_the_fixture_is_recreated_should_mount_the_new_revision() {
+    let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
+    sim.replica_crash(BACKUP);
+    assert_recreation_during_restart(&mut sim, &client, namespace);
+}
+
+#[test]
+fn given_a_mismatched_marker_when_the_fixture_is_recreated_should_retry_only_the_new_revision() {
     let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
     let original = partition_copy(&sim, BACKUP, namespace).created_revision();
     sim.replica_crash(BACKUP);
+    let replica = &sim.replicas[usize::from(BACKUP)];
+    block_on(write_revision_record_with_storage(
+        &replica.partition_storage,
+        &replica.partition_path(namespace),
+        CREATED_REVISION_FILE,
+        original + 1,
+    ))
+    .unwrap();
+    sim.replica_restart(BACKUP);
+    assert!(
+        sim.partition_incarnation(usize::from(BACKUP), namespace)
+            .is_none()
+    );
+    assert!(
+        !sim.replicas[usize::from(BACKUP)]
+            .deferred_partitions
+            .borrow()
+            .contains(&namespace),
+        "retry cannot fix a mismatched creation revision"
+    );
+
+    sim.replica_crash(BACKUP);
+    assert_recreation_during_restart(&mut sim, &client, namespace);
+}
+
+fn assert_recreation_during_restart(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+) {
+    let original = partition_copy(sim, 0, namespace).created_revision();
     sim.storage_faults(BACKUP)
         .pause_next(StorageOperation::Exists, StoragePhase::BeforeEffect);
     sim.replica_restart(BACKUP);
     assert!(sim.storage_faults(BACKUP).is_paused());
 
-    recreate_fixture(&mut sim, &client, namespace);
-    let replacement = partition_copy(&sim, 0, namespace).created_revision();
+    recreate_fixture(sim, client, namespace);
+    let replacement = partition_copy(sim, 0, namespace).created_revision();
     assert_ne!(replacement, original);
     sim.storage_faults(BACKUP).resume();
     sim.run_pumps();
@@ -256,11 +317,11 @@ fn given_a_pending_restart_when_the_fixture_is_recreated_should_mount_the_new_re
             .contains(&namespace),
         "discarding the stale build must schedule its replacement"
     );
-    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+    assert!(step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
         sim.incarnation_settled(0, &[namespace])
     }));
     assert_eq!(
-        partition_copy(&sim, BACKUP, namespace).created_revision(),
+        partition_copy(sim, BACKUP, namespace).created_revision(),
         replacement
     );
 }
