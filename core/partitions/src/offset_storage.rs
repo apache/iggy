@@ -543,9 +543,10 @@ async fn write_replacement<S: DurableStorage, const N: usize>(
     create_parent_dir_with_storage(storage, path).await?;
 
     // Keep the previous cursor intact until the complete replacement exists.
-    // A failed write after truncation otherwise turns a valid cursor into a torn
-    // file that boot discards. The fixed sibling is safe because writes to one
-    // consumer key are serialized by the partition pump.
+    // A failed write after truncation otherwise turns a valid cursor into a
+    // torn file, which boot keeps while it strands its key. The fixed sibling
+    // is safe because writes to one consumer key are serialized by the
+    // partition pump.
     let temporary = replacement_path(path);
     // The replacement is a fresh inode, so its record allocates a block. Renamed
     // over an existing file, it takes the place of the block the rename frees,
@@ -648,7 +649,7 @@ pub(crate) async fn read_offset_max(
 }
 
 /// Read whatever a consumer-offset file holds. `None` only when absent; a short file
-/// reports [`OffsetRecord::Torn`] and the caller folds it as the boot loader does.
+/// reports [`OffsetRecord::Torn`] and the caller folds it as absent.
 ///
 /// Real I/O errors propagate: unlike a failed checksum, an unreadable file may still
 /// hold an intact cursor, and folding it as absent would rewind the consumer.

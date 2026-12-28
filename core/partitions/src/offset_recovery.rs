@@ -55,44 +55,11 @@ pub struct RecoveredOffsets<T> {
 
 enum OffsetFileLoad {
     Loaded(AtomicU64),
-    Removed,
+    /// The file did not read, or its record is torn or fails its checksum.
+    /// A load keeps the file and strands its key: a peer may hold the offset
+    /// that this replica lost, and the file records across restarts that it
+    /// is not known here, until a store of the key overwrites it.
     Stranded,
-}
-
-/// What a load does with a file whose record is torn or fails its checksum.
-#[derive(Clone, Copy)]
-enum InvalidRecord {
-    /// Keep the file and strand its key, as for a file that does not read.
-    /// A peer may hold the offset that this replica lost, and the file
-    /// records across restarts that it is not known here, until a store of
-    /// the key overwrites it.
-    Keep,
-    /// Remove the file.
-    Remove,
-}
-
-impl InvalidRecord {
-    const fn outcome(self) -> &'static str {
-        match self {
-            Self::Keep => {
-                "keeping it until a store of this key overwrites it, and this consumer resumes \
-                 from the start"
-            }
-            Self::Remove => "removing it",
-        }
-    }
-
-    async fn settle<S: DurableStorage>(
-        self,
-        storage: &S,
-        path: &str,
-        offset_kind: &'static str,
-    ) -> OffsetFileLoad {
-        match self {
-            Self::Keep => OffsetFileLoad::Stranded,
-            Self::Remove => remove_invalid_offset_file(storage, path, offset_kind).await,
-        }
-    }
 }
 
 impl<T> Default for RecoveredOffsets<T> {
@@ -175,9 +142,8 @@ pub async fn load_emptied_marker_with_storage<S: DurableStorage>(
     {
         return Ok(0);
     }
-    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL, InvalidRecord::Remove).await? {
+    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL).await? {
         OffsetFileLoad::Loaded(op) => Ok(op.into_inner()),
-        OffsetFileLoad::Removed => Ok(0),
         OffsetFileLoad::Stranded => persist_emptied_marker_with_storage(storage, path, 0)
             .await
             .map(|()| 0),
@@ -232,17 +198,19 @@ async fn load_offsets<S: DurableStorage, T>(
             error!(?kind, name, "invalid consumer offset path");
             continue;
         };
-        let offset =
-            match read_offset_file(storage, &path, offset_kind_label(kind), InvalidRecord::Keep)
-                .await?
-            {
-                OffsetFileLoad::Loaded(offset) => offset,
-                OffsetFileLoad::Removed => continue,
-                OffsetFileLoad::Stranded => {
-                    recovered.stranded_ids.push(consumer_id);
-                    continue;
-                }
-            };
+        let offset = match read_offset_file(storage, &path, offset_kind_label(kind)).await? {
+            OffsetFileLoad::Loaded(offset) => offset,
+            OffsetFileLoad::Stranded => {
+                warn!(
+                    ?kind,
+                    path,
+                    "keeping the offset file until a store of this key overwrites it, and this \
+                     consumer resumes from the start"
+                );
+                recovered.stranded_ids.push(consumer_id);
+                continue;
+            }
+        };
         recovered.entries.push(construct(ConsumerOffset {
             kind,
             consumer_id,
@@ -256,9 +224,17 @@ async fn load_offsets<S: DurableStorage, T>(
 /// A crashed atomic replacement leaves its sibling behind. The rename never
 /// landed, so the sibling is never authoritative. Removal needs no directory
 /// sync because a resurrected sibling is still ignored on the next load.
-async fn remove_stale_replacement<S: DurableStorage>(storage: &S, path: &Path, name: &str) {
-    match storage.remove_file(path).await {
+pub async fn remove_stale_replacement<S: DurableStorage>(storage: &S, path: &Path, name: &str) {
+    #[cfg(test)]
+    let outcome = match path.to_str().and_then(crate::io::test_file_op::held_unlink) {
+        Some(unlink) => unlink.await,
+        None => storage.remove_file(path).await,
+    };
+    #[cfg(not(test))]
+    let outcome = storage.remove_file(path).await;
+    match outcome {
         Ok(()) => trace!("Removed stale offset replacement file: '{name}'."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!(
             "{COMPONENT} (error: {e}) - could not remove stale offset replacement \
              file: '{name}', skipping."
@@ -281,7 +257,6 @@ async fn read_offset_file<S: DurableStorage>(
     storage: &S,
     path: &str,
     offset_kind: &'static str,
-    invalid: InvalidRecord,
 ) -> Result<OffsetFileLoad, IggyError> {
     let bytes = match async {
         // Read-only, but a skipped record rewinds its consumer, so it counts
@@ -319,10 +294,9 @@ async fn read_offset_file<S: DurableStorage>(
         OffsetRecord::Torn => {
             warn!(
                 "{COMPONENT} - failed to read {offset_kind} from file (truncated), \
-                 path: {path}, {}.",
-                invalid.outcome()
+                 path: {path}, not loading it."
             );
-            invalid.settle(storage, path, offset_kind).await
+            OffsetFileLoad::Stranded
         }
         // Skipped rather than loaded: resuming from a cursor provably not the one
         // written reads as ordinary redelivery or a gap, never as corruption.
@@ -334,39 +308,11 @@ async fn read_offset_file<S: DurableStorage>(
             error!(
                 "{COMPONENT} - {offset_kind} file failed its checksum \
                  (offset: {offset}, expected: {expected}, found: {found}), \
-                 path: {path}, {}.",
-                invalid.outcome()
-            );
-            invalid.settle(storage, path, offset_kind).await
-        }
-    })
-}
-
-async fn remove_invalid_offset_file<S: DurableStorage>(
-    storage: &S,
-    path: &str,
-    offset_kind: &'static str,
-) -> OffsetFileLoad {
-    if let Err(error) = storage.remove_file(Path::new(path)).await {
-        error!(
-            "{COMPONENT} (error: {error}) - could not remove the invalid \
-             {offset_kind} file, path: {path}; remove it manually."
-        );
-        return OffsetFileLoad::Stranded;
-    }
-    let Some(parent) = Path::new(path).parent() else {
-        return OffsetFileLoad::Removed;
-    };
-    match storage.sync_directory(parent).await {
-        Ok(()) => OffsetFileLoad::Removed,
-        Err(error) => {
-            error!(
-                "{COMPONENT} (error: {error}) - removed invalid {offset_kind} file but \
-                 could not sync its directory, path: {path}; retaining its capacity slot."
+                 path: {path}, not loading it."
             );
             OffsetFileLoad::Stranded
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -464,6 +410,24 @@ mod tests {
 
         assert!(matches!(emptied_at, Ok(0)), "{emptied_at:?}");
         assert!(!marker.exists());
+    }
+
+    #[compio::test]
+    async fn given_torn_or_corrupt_emptied_marker_when_loading_should_remove_it() {
+        let mut corrupt = crate::offset_storage::encode_offset_record(2).to_vec();
+        corrupt[0] ^= 1;
+        for record in [vec![1, 2], corrupt] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join(crate::offset_storage::EMPTIED_MARKER_FILE);
+            std::fs::write(&marker, record).unwrap();
+
+            let emptied_at =
+                load_emptied_marker_with_storage(&DiskStorage::default(), marker.to_str().unwrap())
+                    .await;
+
+            assert!(matches!(emptied_at, Ok(0)), "{emptied_at:?}");
+            assert!(!marker.exists());
+        }
     }
 
     #[compio::test]

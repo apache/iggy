@@ -360,9 +360,16 @@ impl ShardMetrics {
         );
         registry.register(
             "fresh_objects_proving",
-            "fresh objects of this replica past their grace period that its last sweep kept \
-             for the proof rows of batches no long-term segment holds yet",
+            "fresh objects this replica's last sweep kept for proof rows, pending remote \
+             coverage, the grace period after a move or failed reads, including unreadable \
+             objects counted by fresh_objects_unreadable",
             self.fresh_objects_proving.clone(),
+        );
+        registry.register(
+            "fresh_objects_unreadable",
+            "fresh objects of this replica kept across sweeps because their index could not be \
+             read while remote partitions exist",
+            self.fresh_objects_unreadable.clone(),
         );
         registry.register(
             "fresh_listings_truncated",
@@ -623,7 +630,7 @@ impl ShardMetrics {
         registry.register(
             "partition_consumer_offsets_stranded",
             "consumer offset keys whose file could not be loaded or unlinked, still counted \
-             against the limit",
+             against the limit; on a tiered partition they stop the object deletes of its primary",
             self.partition_consumer_offsets_stranded.clone(),
         );
         registry.register(

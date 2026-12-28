@@ -352,13 +352,13 @@ where
     /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
     /// pump: delete sealed segments up to `up_to_offset`. The reconciler calls
     /// this after observing a committed delete watermark for an owned partition.
-    /// It names the partition mounted now, as [`Self::request_clean_partition`]
-    /// does.
-    pub fn request_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64) {
+    pub fn request_truncate_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        up_to_offset: u64,
+    ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
-            return;
-        };
-        let Some(created_revision) = self.mounted_revision(namespace) else {
             return;
         };
         // The reconciler keeps the namespace pending until the trim lands, so

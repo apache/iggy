@@ -592,10 +592,17 @@ func handle(_ error: IggyError) {
 }
 ```
 
-Three codes tell what happened to a request that did not complete:
+These codes tell what happened to a request that did not complete:
 
 - `transientNotAccepted` (58): the server did not admit the request, so a retry is
   safe.
+- `freeSpaceReserveReached` (4109): the free space on the data disk of the partition
+  primary would fall below `[node] free_space_reserve` once the batch is written,
+  and the partition committed nothing of it. The client already sent the request
+  again until its request timeout. A retry is safe, and it succeeds once the space
+  returns. A topic in the `geo` mode stores the batch in the object store before
+  the reserve check, so an origin recovery with `[geo] recover_unproven` can take
+  back the refused batch and its retry.
 - `operationUncertain` (14006): the outcome of a write is unknown, and the client keeps
   the write. Its lane refuses later writes with `laneBlocked` (14007) until
   `resolveOperation(_:timeout:)` or `abandonOperation(_:)` takes the operation.

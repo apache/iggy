@@ -275,25 +275,36 @@ public partial class HttpMessageStream : IIggyClient
 
         var key = new TopicKey(streamId, topicId);
         var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(partitioning.Value);
-        // The server refuses a replaced incarnation with status 87 before admission, so the send goes out once more
-        // under a fresh context.
-        var refreshAvailable = true;
+        // The server refuses a replaced incarnation with a 400 and error 87 before admission, so the send goes out
+        // once more under a fresh context, within the retry budget of the first attempt.
+        IggyInvalidStatusCodeException? refusal = null;
+        long? deadline = null;
         while (true)
         {
+            var context = _groupState.SendContext(key, partitionId)
+                          ?? await DiscoverSendContextAsync(streamId, topicId, partitionId, token);
+            deadline ??= TransientHttpRetryHandler.NewDeadline();
             var request = new MessageSendRequest
             {
                 StreamId = streamId,
                 TopicId = topicId,
                 Partitioning = partitioning,
                 Messages = messages,
-                Context = _groupState.SendContext(key, partitionId)
-                          ?? await DiscoverSendContextAsync(streamId, topicId, partitionId, token)
+                Context = context
             };
             var json = JsonSerializer.Serialize(request, _jsonSerializerOptions);
-            var data = new StringContent(json, Encoding.UTF8, "application/json");
+            using var post = new HttpRequestMessage(HttpMethod.Post,
+                $"/streams/{request.StreamId}/topics/{request.TopicId}/messages");
+            post.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            post.Options.Set(TransientHttpRetryHandler.Deadline, deadline.Value);
+            // A large batch can take the rest of the budget to serialize, and the retry handler sends the first
+            // attempt at once.
+            if (refusal is not null && Environment.TickCount64 >= deadline)
+            {
+                throw refusal;
+            }
 
-            var response = await _httpClient.PostAsync(
-                $"/streams/{request.StreamId}/topics/{request.TopicId}/messages", data, token);
+            var response = await _httpClient.SendAsync(post, token);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -301,17 +312,25 @@ public partial class HttpMessageStream : IIggyClient
                 {
                     await HandleResponseAsync(response);
                 }
-                catch (IggyInvalidStatusCodeException error) when (error.FromServer
+                catch (IggyInvalidStatusCodeException error) when (
+                    response.StatusCode == HttpStatusCode.BadRequest
                     && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
                 {
                     _groupState.InvalidateTopic(key);
-                    if (!refreshAvailable)
+                    if (refusal is not null)
                     {
                         throw;
                     }
 
-                    refreshAvailable = false;
+                    refusal = error;
                     continue;
+                }
+                catch (IggyInvalidStatusCodeException error) when (
+                    response.StatusCode == HttpStatusCode.InsufficientStorage
+                    && error.StatusCode != VsrError.FREE_SPACE_RESERVE_REACHED)
+                {
+                    // A proxy can answer 507 after the server stored the send.
+                    throw new VsrRequestOutcomeUnknownException(error);
                 }
             }
 
@@ -1627,7 +1646,10 @@ public partial class HttpMessageStream : IIggyClient
             return;
         }
 
-        var err = await response.Content.ReadAsStringAsync();
+        // A charset that .NET does not know makes ReadAsStringAsync throw, so the body is read as UTF-8, the
+        // encoding of the server's JSON.
+        var body = await response.Content.ReadAsByteArrayAsync();
+        var err = Encoding.UTF8.GetString(body);
         ErrorResponse? errorModel = null;
         try
         {
@@ -1639,7 +1661,17 @@ public partial class HttpMessageStream : IIggyClient
             // the exception message.
         }
 
-        var error = new IggyInvalidStatusCodeException(errorModel?.Id ?? -1, err, true);
+        var id = errorModel?.Id ?? -1;
+        // Only the server's 507 proves that the partition committed nothing of a write, so a body that names 4109
+        // under another status, or that is not the server's refusal, names no error.
+        if (id == VsrError.FREE_SPACE_RESERVE_REACHED
+            && (response.StatusCode != HttpStatusCode.InsufficientStorage
+                || !TransientHttpRetryHandler.IsFreeSpaceRefusal(body)))
+        {
+            id = -1;
+        }
+
+        var error = new IggyInvalidStatusCodeException(id, err, true);
         if (error.StatusCode == VsrError.REQUEST_TOO_OLD)
         {
             // The server no longer knows whether the request committed, so a resend could duplicate it.

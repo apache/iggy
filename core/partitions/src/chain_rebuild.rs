@@ -94,7 +94,7 @@ impl LocalFront<'_> {
         let to = self.watermark?.min(self.front?.checked_sub(1)?);
         let reason = match self.consumer_barrier {
             ConsumerBarrier::At(barrier) => ChainLostReason::BelowConsumerBarrier { barrier },
-            ConsumerBarrier::None | ConsumerBarrier::Unknown => {
+            ConsumerBarrier::None | ConsumerBarrier::Unknown { .. } => {
                 ChainLostReason::UnknownConsumerOffset
             }
         };
@@ -112,7 +112,11 @@ pub enum ConsumerBarrier {
     At(u64),
     /// The offset file of a consumer or a consumer group did not load, so
     /// the lowest offset is not known.
-    Unknown,
+    Unknown {
+        /// The lowest offset among the files that loaded, `None` while none
+        /// is stored.
+        lowest_loaded: Option<u64>,
+    },
 }
 
 impl ConsumerBarrier {
@@ -123,20 +127,22 @@ impl ConsumerBarrier {
         match self {
             Self::None => None,
             Self::At(barrier) => Some(barrier.saturating_add(1)),
-            Self::Unknown => Some(0),
+            Self::Unknown { .. } => Some(0),
         }
     }
 
     /// The offsets that the consumer with the lowest stored offset skips
-    /// when the partition serves from `resume` on. `None` when it skips
-    /// none, or while that offset is not known.
+    /// when the partition serves from `resume` on, `None` when it skips
+    /// none. While an offset file did not load, the lowest offset among
+    /// those that loaded.
     #[must_use]
     pub const fn skipped_before(self, resume: u64) -> Option<SkippedOffsets> {
         match self {
-            Self::At(barrier) if barrier.saturating_add(1) < resume => {
-                Some(SkippedOffsets { barrier, resume })
-            }
-            Self::None | Self::At(_) | Self::Unknown => None,
+            Self::At(barrier)
+            | Self::Unknown {
+                lowest_loaded: Some(barrier),
+            } if barrier.saturating_add(1) < resume => Some(SkippedOffsets { barrier, resume }),
+            Self::None | Self::At(_) | Self::Unknown { .. } => None,
         }
     }
 }
@@ -203,11 +209,6 @@ pub enum ChainLostReason {
     /// The store holds no object that covers the range, and no anchor on
     /// disk makes it a gap.
     MissingObject,
-    /// The object of the segment starting at `start` has no `.index`.
-    MissingIndex {
-        /// The first offset of the segment.
-        start: u64,
-    },
     /// The `.index` of the segment starting at `start` is empty or not a
     /// whole number of entries.
     IndexSize {
@@ -303,9 +304,6 @@ impl fmt::Display for ChainLostReason {
             Self::MissingObject => {
                 f.write_str("the store holds no segment for them, and no anchor makes them a gap")
             }
-            Self::MissingIndex { start } => {
-                write!(f, "the segment {start} in the store has no index")
-            }
             Self::IndexSize { start, size } => write!(
                 f,
                 "the index of the segment {start} in the store holds {size} bytes, not one or \
@@ -389,7 +387,10 @@ impl fmt::Display for ChainLostReason {
 ///
 /// A copy with peers is refused while a stored consumer may still read
 /// offsets below its local log, see [`LocalFront::missing_for_consumers`],
-/// for a state transfer from a peer that kept its chain. A sole copy decides
+/// and a segment may have left its disk, for a state transfer from a peer
+/// that kept its chain. Without a tiered floor and without an `.index` or an
+/// `.anchor` left behind, the copy evicted nothing, so its lost chain
+/// recorded no segment that retention kept off its disk. A sole copy decides
 /// as if no consumer were stored, and such a consumer goes on past them.
 ///
 /// An eviction needs an applied floor advance, and leaves the `.index` and
@@ -408,7 +409,9 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
             reason: ChainLostReason::NoLocalLog,
         });
     };
+    let evicted = local.floor.is_some() || !local.stems_without_log.is_empty();
     if local.replica_count > 1
+        && evicted
         && let Some(lost) = local.missing_for_consumers()
     {
         return ChainLoss::Refuse(lost);
@@ -818,27 +821,38 @@ async fn read_manifest<S: ObjectStore>(
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
 ) -> Result<ManifestRead, ObjectStoreError> {
+    read_manifest_with_etag(store, layout, prefix)
+        .await
+        .map(|(read, _)| read)
+}
+
+pub async fn read_manifest_with_etag<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    prefix: &ObjectPrefix,
+) -> Result<(ManifestRead, String), ObjectStoreError> {
     let key = layout.manifest_key(prefix);
     // No head first: the primary replaces the manifest under this key, so a
     // size read before the bytes can be of an older, shorter manifest. The
     // read reports the size of the object its bytes come from.
-    let bytes = match store
+    let (bytes, etag) = match store
         .get_range(&key, 0..MANIFEST_CROSS_CHECK_BYTES_MAX)
         .await
     {
         Ok(read) if read.size > MANIFEST_CROSS_CHECK_BYTES_MAX => {
-            return Ok(ManifestRead::TooLarge { size: read.size });
+            return Ok((ManifestRead::TooLarge { size: read.size }, read.etag));
         }
-        Ok(read) => read.bytes,
-        Err(ObjectStoreError::NotFound { .. }) => return Ok(ManifestRead::Absent),
+        Ok(read) => (read.bytes, read.etag),
+        Err(ObjectStoreError::NotFound { .. }) => return Ok((ManifestRead::Absent, String::new())),
         // An empty object has no readable range.
-        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => Bytes::new(),
+        Err(ObjectStoreError::InvalidRange { start: 0, .. }) => (Bytes::new(), String::new()),
         Err(error) => return Err(error),
     };
-    Ok(
+    Ok((
         PartitionManifest::decode(&bytes)
             .map_or_else(ManifestRead::Undecodable, ManifestRead::Read),
-    )
+        etag,
+    ))
 }
 
 /// One object the walk took.
@@ -1198,8 +1212,8 @@ impl Walk<'_> {
     }
 
     /// The advance that confirms the local sealed segment from `start` to
-    /// `end` again, when the store holds its object as it ends and an index a
-    /// reader can use.
+    /// `end` again, when the store holds its recorded log and the sparse
+    /// index is usable or can be rebuilt.
     fn stored_end(&self, start: u64, end: u64) -> Option<AdvanceTieredFloor> {
         let listed = self.view.listed.get(&start)?;
         let Some(StoredLog::Found {
@@ -1250,13 +1264,12 @@ impl Walk<'_> {
 }
 
 /// Why the `.index` listed for the segment keyed `start` is of no use to a
-/// reader, `None` when it holds one or more whole entries.
+/// reader. A missing hint can be rebuilt when the verified log is read.
 const fn index_fault(start: u64, listed: &ListedSegment) -> Option<ChainLostReason> {
     match listed.index_size {
-        None => Some(ChainLostReason::MissingIndex { start }),
         Some(size) if size == 0 || size % IGGY_INDEX_SIZE as u64 != 0 => {
             Some(ChainLostReason::IndexSize { start, size })
         }
-        Some(_) => None,
+        Some(_) | None => None,
     }
 }

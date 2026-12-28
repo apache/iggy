@@ -19,10 +19,11 @@ use super::{
     DeleteTenure, IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
     TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
 };
-use crate::PartitionsConfig;
 use crate::chain_rebuild::ConsumerBarrier;
 use crate::long_term_rewrite::LongTermRewrites;
+use crate::object_delete::{RETIRED_SEGMENTS_PER_TURN, RetiredSegment};
 use crate::segment::{Segment, SegmentLocation};
+use crate::{ObjectDeleteProgress, PartitionsConfig};
 use consensus::Consensus;
 use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
@@ -113,7 +114,7 @@ where
         let token = scope.token();
         self.segment_upload_attempts += 1;
         let attempt = crate::SegmentUploadAttempt(self.segment_upload_attempts);
-        self.segment_upload = Some((attempt, scope));
+        self.segment_upload = Some((attempt, scope, upload.record.start_offset));
         Some((upload, token, attempt))
     }
 
@@ -125,8 +126,8 @@ where
     pub fn segment_upload_attempt(&self) -> Option<crate::SegmentUploadAttempt> {
         self.segment_upload
             .as_ref()
-            .filter(|(_, scope)| !scope.is_cancelled())
-            .map(|(attempt, _)| *attempt)
+            .filter(|(_, scope, _)| !scope.is_cancelled())
+            .map(|(attempt, _, _)| *attempt)
     }
 
     /// Take the result of upload `attempt`, of the segment in `record`.
@@ -451,7 +452,7 @@ where
         match self.committed_offset_barrier() {
             ConsumerBarrier::None => Some(bound),
             ConsumerBarrier::At(barrier) => Some(bound.min(barrier)),
-            ConsumerBarrier::Unknown => None,
+            ConsumerBarrier::Unknown { .. } => None,
         }
     }
 
@@ -478,6 +479,7 @@ where
     /// its grace period from `now`. When nothing is due and a listing
     /// stopped reading above the bound, the job lists again and reads on
     /// from there, once nothing is kept or the bound reached that point.
+    /// After a delete that failed on a segment, that sweep goes first.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops
@@ -511,34 +513,41 @@ where
         } else {
             Some(0)
         };
-        if sweep_from.is_none() && self.object_deletes.retired.is_empty() {
+        if sweep_from.is_none() && deletes.retired.is_empty() {
             return None;
         }
-        let segments = self.log.segments();
-        let due = if self.object_deletes.swept() {
-            self.object_deletes.retired.due(now, bound, |start_offset| {
-                segments
-                    .binary_search_by_key(&start_offset, |segment| segment.start_offset)
-                    .is_ok()
-            })
+        let retry_waits = deletes.sweep_before_retry && sweep_from.is_some();
+        let due: Box<[_]> = if deletes.swept() && !retry_waits {
+            self.due_retired_segments(now, bound).collect()
         } else {
-            Vec::new()
+            Box::default()
         };
         let (work, running) = if due.is_empty() {
+            let from = sweep_from?;
+            self.object_deletes.sweep_before_retry = false;
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
                     bound,
                     keep_up_to,
-                    from: sweep_from?,
+                    from,
                 },
                 RunningObjectDelete::Sweep { committed_up_to },
             )
         } else {
             let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
+            let retired = &self.object_deletes.retired;
+            let retry_etags = due
+                .iter()
+                .filter_map(|(start, _)| Some((*start, retired.retry_etag(*start)?.clone())))
+                .collect();
             (
-                crate::ObjectDeleteWork::Delete { start_offsets },
-                RunningObjectDelete::Delete(due),
+                crate::ObjectDeleteWork::Delete {
+                    start_offsets,
+                    retry_etags,
+                    bound,
+                },
+                RunningObjectDelete::Delete { sent: due, bound },
             )
         };
         let scope = iggy_object_store::TierScope::new();
@@ -547,6 +556,23 @@ where
         let id = self.object_delete_jobs;
         self.object_deletes.running = Some(Box::new((id, running, scope)));
         Some((crate::ObjectDeleteJob { id, prefix, work }, token))
+    }
+
+    fn due_retired_segments(
+        &self,
+        now: IggyTimestamp,
+        bound: u64,
+    ) -> impl Iterator<Item = (u64, RetiredSegment)> {
+        let segments = self.log.segments();
+        let uploading = self.segment_upload.as_ref().map(|(_, _, start)| *start);
+        self.object_deletes
+            .retired
+            .due(now, bound, move |start_offset| {
+                uploading == Some(start_offset)
+                    || segments
+                        .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+                        .is_ok()
+            })
     }
 
     /// Take the result of the job numbered `id`. A result of a job this
@@ -561,19 +587,24 @@ where
     /// pass. A delete forgets the segments it removed, and the ones it
     /// did not stay queued.
     ///
-    /// Returns how many long-term objects a delete removed, which is none
-    /// on a partition that does not place its batches.
+    /// A full successful turn with more segments due requests another pass
+    /// at the same bound, behind the other partitions on the shard.
     pub fn finish_object_delete(
         &mut self,
         id: u64,
         outcome: crate::ObjectDeleteOutcome,
         now: IggyTimestamp,
-    ) -> usize {
+    ) -> ObjectDeleteProgress {
         if self.keeps_long_term_log() {
-            return self.finish_long_term_delete(id, outcome, now);
+            return ObjectDeleteProgress {
+                long_term_deleted: self.finish_long_term_delete(id, outcome, now),
+                ..Default::default()
+            };
         }
-        self.finish_segment_object_delete(id, outcome, now);
-        0
+        ObjectDeleteProgress {
+            continue_through: self.finish_segment_object_delete(id, outcome, now),
+            ..Default::default()
+        }
     }
 
     fn finish_segment_object_delete(
@@ -581,23 +612,20 @@ where
         id: u64,
         outcome: crate::ObjectDeleteOutcome,
         now: IggyTimestamp,
-    ) {
+    ) -> Option<u64> {
         let awaited = self
             .object_deletes
             .running
             .as_ref()
             .is_some_and(|running| running.0 == id);
         if !awaited {
-            return;
+            return None;
         }
         if !self.deletes_objects() || !self.object_deletes_are_current() {
             self.object_deletes = ObjectDeletes::default();
-            return;
+            return None;
         }
-        let Some(job) = self.object_deletes.running.take() else {
-            return;
-        };
-        let (_, running, _scope) = *job;
+        let (_, running, _scope) = *self.object_deletes.running.take()?;
         let namespace_raw = self.namespace().inner();
         match (running, outcome) {
             (
@@ -620,7 +648,7 @@ where
                 for (start_offset, end_offset) in &found {
                     deletes
                         .retired
-                        .retire_swept(*start_offset, *end_offset, now);
+                        .observe_range(*start_offset, *end_offset, now);
                 }
                 let kept_count = kept.len();
                 deletes.kept.keep(kept, swept.unread_from);
@@ -646,25 +674,40 @@ where
                 );
             }
             (
-                RunningObjectDelete::Delete(sent),
-                Ok(crate::ObjectDeleteDone::Deleted { failed }),
+                RunningObjectDelete::Delete { sent, bound },
+                Ok(crate::ObjectDeleteDone::Deleted { failed, wider }),
             ) => {
-                self.object_deletes.retired.settle(&sent, &failed);
-                if !failed.is_empty() {
+                let full_success = sent.len() == RETIRED_SEGMENTS_PER_TURN
+                    && failed.is_empty()
+                    && wider.is_empty();
+                // Keep a wider log until both watermarks reach its actual end.
+                for (start, end) in wider {
+                    self.object_deletes.retired.observe_range(start, end, now);
+                }
+                let failures = failed.len();
+                self.object_deletes.retired.settle(&sent, failed);
+                self.object_deletes.sweep_before_retry = failures > 0;
+                if failures > 0 {
                     warn!(
                         target: "partitions::iggy_partition",
                         namespace_raw,
-                        failed = failed.len(),
+                        failed = failures,
                         queued = self.object_deletes.retired.len(),
                         "some objects of removed segments were not deleted and are tried again"
                     );
+                } else if full_success
+                    && let Some(bound) = self.object_delete_bound(Some(bound))
+                    && self.due_retired_segments(now, bound).next().is_some()
+                {
+                    return Some(bound);
                 }
             }
             // A cancelled job, or a result of the other kind of work, settles
             // nothing: the queue is as the job found it, and a sweep that did
             // not finish runs again.
-            (RunningObjectDelete::Sweep { .. } | RunningObjectDelete::Delete(_), _) => {}
+            (RunningObjectDelete::Sweep { .. } | RunningObjectDelete::Delete { .. }, _) => {}
         }
+        None
     }
 
     /// Cancel the delete in flight when a consumer offset committed at
@@ -672,8 +715,8 @@ where
     /// stay queued, and a later pass takes up those the bound passes then.
     pub(super) fn stop_object_deletes_needed_after(&self, committed_offset: u64) {
         if let Some(running) = &self.object_deletes.running
-            && let RunningObjectDelete::Delete(segments) = &running.1
-            && segments
+            && let RunningObjectDelete::Delete { sent, .. } = &running.1
+            && sent
                 .iter()
                 .any(|(_, segment)| segment.end_offset > committed_offset)
         {
@@ -876,15 +919,9 @@ where
         let (Some(envelope), Some(floor)) = (self.local_envelope, self.tiered_floor()) else {
             return;
         };
-        let Some(through) = self.eviction_end(now, floor, envelope) else {
-            return;
-        };
-        self.maintenance.eviction = Some(
-            self.maintenance
-                .eviction
-                .map_or(through, |previous| previous.max(through)),
-        );
-        self.notify_io();
+        if self.queue_eviction(now, floor, envelope).is_some() {
+            self.notify_io();
+        }
     }
 
     /// Whether the tiering job that is ready lets other work go first. It
@@ -1057,6 +1094,11 @@ where
     }
 
     pub(super) fn eviction_is_ready(&mut self, through: u64) -> bool {
+        // Until retention durably unlinks the old front, evicting its successor
+        // can leave a local log before the remote prefix on restart.
+        if self.maintenance.removing.is_some() {
+            return false;
+        }
         let segments = self.log.segments();
         let slot = self.first_local_slot();
         let next = segments

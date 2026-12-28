@@ -66,14 +66,11 @@ impl OffsetsInspection {
     /// reads it after boot.
     #[must_use]
     pub fn consumer_barrier(&self) -> ConsumerBarrier {
+        let lowest_loaded = self.positions.iter().map(|position| position.offset).min();
         if self.unloaded_positions > 0 {
-            return ConsumerBarrier::Unknown;
+            return ConsumerBarrier::Unknown { lowest_loaded };
         }
-        self.positions
-            .iter()
-            .map(|position| position.offset)
-            .min()
-            .map_or(ConsumerBarrier::None, ConsumerBarrier::At)
+        lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
     }
 }
 

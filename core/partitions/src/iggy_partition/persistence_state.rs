@@ -168,7 +168,7 @@ where
     /// already runs, drops a superblock write that is not final, and retires
     /// the I/O lane.
     pub fn begin_quarantine(&mut self, frontier: u64) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Quarantine);
         if self
             .superblock_intent
             .get()
@@ -1441,7 +1441,10 @@ where
     /// consensus was restored at. A source view kept in the target would
     /// reach its first record, which then does not decode, or rank the
     /// source log above the target's in a view change.
-    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
+    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>)
+    where
+        SB: 'static,
+    {
         self.recovered_log_view = recovered.map(|state| state.log_view);
         let installed_epoch = self.consensus.configuration_epoch();
         let installed = recovered.filter(|state| {
@@ -1455,7 +1458,10 @@ where
             .restore_adopted_view(installed.and_then(|state| state.adopted_view.as_ref()));
         self.certified_view_cap =
             (recovered.is_some() && installed.is_none()).then(|| self.consensus.view());
-        self.superblock = Some(superblock);
+        self.superblock = Some(Box::new(super::PartitionSuperblock {
+            store: superblock,
+            start_install: super::offset_frontier::start_install_superblock,
+        }));
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));
         self.durable_offset_reserved

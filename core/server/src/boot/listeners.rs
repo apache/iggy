@@ -18,7 +18,7 @@
 //! Shard 0 listener start-up and the accept-fn factories.
 
 use crate::boot::credentials::{
-    RootCredentials, initialize_root_user, load_quic_server_credentials,
+    RootCredentials, initialize_root_user, load_quic_server_credentials, load_tcp_tls_client_auth,
     load_tcp_tls_server_credentials, load_wss_server_credentials,
 };
 use crate::boot::topology::{
@@ -639,17 +639,20 @@ fn start_client_listeners(
 
     if config.tcp.enabled && config.tcp.tls.enabled {
         let credentials = load_tcp_tls_server_credentials(config)?;
-        let (listener, tls_config, bound_addr) =
-            client_listener::tcp_tls::bind(topology.client_listen_addr, credentials).map_err(
-                |source| {
-                    error!(
-                        addr = %topology.client_listen_addr,
-                        error = %source,
-                        "failed to bind TCP TLS listener"
-                    );
-                    source
-                },
-            )?;
+        let client_auth = load_tcp_tls_client_auth(config)?;
+        let (listener, tls_config, bound_addr) = client_listener::tcp_tls::bind_with_client_auth(
+            topology.client_listen_addr,
+            credentials,
+            client_auth,
+        )
+        .map_err(|source| {
+            error!(
+                addr = %topology.client_listen_addr,
+                error = %source,
+                "failed to bind TCP TLS listener"
+            );
+            source
+        })?;
         let token = shard.bus.token();
         let accepted_tls = accepted_clients.tcp_tls.clone();
         let tls_handle = compio::runtime::spawn(async move {

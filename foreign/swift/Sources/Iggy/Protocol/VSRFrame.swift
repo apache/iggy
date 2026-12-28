@@ -97,13 +97,31 @@ enum VSRFrame {
 
     /// A request frame ready for the wire, plus the id it was stamped with.
     struct EncodedRequest {
-        let bytes: [UInt8]
-        let requestID: UInt64
+        private(set) var bytes: [UInt8]
+        private(set) var requestID: UInt64
         let operation: ConsensusOperation
         /// The session the frame was stamped under, which decides whether it
         /// can be replayed as it is after a reconnect.
-        let clientID: UInt128Value
-        let session: UInt64
+        private(set) var clientID: UInt128Value
+        private(set) var session: UInt64
+        /// Set when the server refused the frame and stored nothing. The frame
+        /// takes new ids before it goes out again.
+        var needsRestamp = false
+
+        /// Stamps this frame afresh under `session`, as ``VSRFrame/encodeRequest(session:code:payload:partitionContext:)``
+        /// stamps a new one, and keeps its body and partition context. The
+        /// header is rewritten in place, so a request that holds the only
+        /// reference to its bytes copies nothing.
+        mutating func restamp(session: inout ConsensusSession) throws {
+            let identity = try VSRFrame.identity(of: operation, session: &session)
+            bytes.withUnsafeMutableBytes { buffer in
+                VSRFrame.write(identity, clientID: session.clientID, into: buffer)
+            }
+            requestID = identity.requestID
+            clientID = session.clientID
+            self.session = identity.session
+            needsRestamp = false
+        }
 
         /// A cancellation for a deferred poll or fetch, as
         /// `RequestHeader::deferred_cancellation` in Rust: the header of this
@@ -145,6 +163,39 @@ enum VSRFrame {
             throw IggyError(.invalidConfiguration, context: "request of \(totalSize) bytes exceeds the frame size limit")
         }
         let operation = ConsensusOperation.forCode(code)
+        let identity = try identity(of: operation, session: &session)
+
+        var frame = [UInt8]()
+        frame.reserveCapacity(totalSize)
+        frame.append(contentsOf: repeatElement(0, count: headerSize))
+        frame.withUnsafeMutableBytes { buffer in
+            buffer.storeBytes(of: UInt32(totalSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
+            buffer[RequestOffset.command] = Command.request.rawValue
+            write(identity, clientID: session.clientID, into: buffer)
+            buffer[RequestOffset.operation] = operation.rawValue
+            if operation == .nonReplicated {
+                buffer.storeBytes(of: code.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
+            }
+            buffer.storeBytes(of: partitionContext.incarnation.littleEndian, toByteOffset: RequestOffset.partitionIncarnation, as: UInt64.self)
+            buffer.storeBytes(of: partitionContext.ownerGeneration.littleEndian, toByteOffset: RequestOffset.ownerGeneration, as: UInt64.self)
+            buffer.storeBytes(of: partitionContext.metadataOp.littleEndian, toByteOffset: RequestOffset.minimumMetadataOp, as: UInt64.self)
+        }
+        frame.append(contentsOf: payload)
+        return EncodedRequest(
+            bytes: frame, requestID: identity.requestID, operation: operation, clientID: session.clientID, session: identity.session)
+    }
+
+    /// The ids that sequence one request of `operation` in `session`.
+    private struct Identity {
+        let requestID: UInt64
+        let session: UInt64
+        let requestIdentifier: UInt128Value
+    }
+
+    /// Takes the next ids for a request of `operation`. Metadata and session
+    /// requests carry a random identifier, which partition and non-replicated
+    /// requests leave zero.
+    private static func identity(of operation: ConsensusOperation, session: inout ConsensusSession) throws -> Identity {
         let requestID: UInt64
         let sessionID: UInt64
         switch operation {
@@ -169,29 +220,18 @@ enum VSRFrame {
             } else {
                 .random()
             }
+        return Identity(requestID: requestID, session: sessionID, requestIdentifier: requestIdentifier)
+    }
 
-        var frame = [UInt8]()
-        frame.reserveCapacity(totalSize)
-        frame.append(contentsOf: repeatElement(0, count: headerSize))
-        frame.withUnsafeMutableBytes { buffer in
-            buffer.storeBytes(of: UInt32(totalSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
-            buffer[RequestOffset.command] = Command.request.rawValue
-            buffer.storeBytes(of: session.clientID.low.littleEndian, toByteOffset: RequestOffset.client, as: UInt64.self)
-            buffer.storeBytes(of: session.clientID.high.littleEndian, toByteOffset: RequestOffset.client + 8, as: UInt64.self)
-            buffer.storeBytes(of: requestIdentifier.low.littleEndian, toByteOffset: RequestOffset.requestChecksum, as: UInt64.self)
-            buffer.storeBytes(of: requestIdentifier.high.littleEndian, toByteOffset: RequestOffset.requestChecksum + 8, as: UInt64.self)
-            buffer.storeBytes(of: requestID.littleEndian, toByteOffset: RequestOffset.request, as: UInt64.self)
-            buffer[RequestOffset.operation] = operation.rawValue
-            buffer.storeBytes(of: sessionID.littleEndian, toByteOffset: RequestOffset.session, as: UInt64.self)
-            if operation == .nonReplicated {
-                buffer.storeBytes(of: code.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
-            }
-            buffer.storeBytes(of: partitionContext.incarnation.littleEndian, toByteOffset: RequestOffset.partitionIncarnation, as: UInt64.self)
-            buffer.storeBytes(of: partitionContext.ownerGeneration.littleEndian, toByteOffset: RequestOffset.ownerGeneration, as: UInt64.self)
-            buffer.storeBytes(of: partitionContext.metadataOp.littleEndian, toByteOffset: RequestOffset.minimumMetadataOp, as: UInt64.self)
-        }
-        frame.append(contentsOf: payload)
-        return EncodedRequest(bytes: frame, requestID: requestID, operation: operation, clientID: session.clientID, session: sessionID)
+    private static func write(_ identity: Identity, clientID: UInt128Value, into buffer: UnsafeMutableRawBufferPointer) {
+        buffer.storeBytes(of: clientID.low.littleEndian, toByteOffset: RequestOffset.client, as: UInt64.self)
+        buffer.storeBytes(of: clientID.high.littleEndian, toByteOffset: RequestOffset.client + 8, as: UInt64.self)
+        buffer.storeBytes(
+            of: identity.requestIdentifier.low.littleEndian, toByteOffset: RequestOffset.requestChecksum, as: UInt64.self)
+        buffer.storeBytes(
+            of: identity.requestIdentifier.high.littleEndian, toByteOffset: RequestOffset.requestChecksum + 8, as: UInt64.self)
+        buffer.storeBytes(of: identity.requestID.littleEndian, toByteOffset: RequestOffset.request, as: UInt64.self)
+        buffer.storeBytes(of: identity.session.littleEndian, toByteOffset: RequestOffset.session, as: UInt64.self)
     }
 
     /// Reads the total frame length, header included, from any consensus

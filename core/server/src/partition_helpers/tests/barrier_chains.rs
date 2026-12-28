@@ -125,6 +125,43 @@ async fn given_a_replicated_copy_whose_log_holds_what_its_consumer_needs_when_it
     assert_eq!(partition.first_retained_offset(), 0);
 }
 
+/// Retention removed segments 0 and 2 before tiering took effect, so no
+/// replica evicted a segment or wrote a chain, and every replica would be
+/// refused alike. The copy serves from the first offset it holds.
+#[compio::test]
+async fn given_a_replicated_copy_that_evicted_nothing_when_its_consumer_needs_removed_offsets_should_serve_it()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(write_the_segments(&config, REPLICAS)).await;
+    let partitions_config = solo_partitions_config(&config);
+    for start_offset in [0, 2] {
+        std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, start_offset)).unwrap();
+        if let Err(error) =
+            std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, start_offset))
+        {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+    store_offset(&config, CONSUMER, BARRIER).await;
+
+    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, REPLICAS, Some(3)))
+        .await
+        .unwrap();
+    let partition = partition.expect("the copy loads");
+
+    assert_eq!(
+        chain,
+        ChainRecovery::Started {
+            skipped: Some(SkippedOffsets {
+                barrier: BARRIER,
+                resume: 4,
+            }),
+        }
+    );
+    assert!(!partition.requires_state_transfer());
+}
+
 /// The copy restarts before the state transfer that its refusal waits for
 /// replaced its files. Its consumer is still below the watermark and its
 /// chain still absent, which is no new loss.
@@ -209,6 +246,36 @@ async fn given_a_sole_copy_whose_watermark_covers_every_sealed_segment_when_its_
     );
 }
 
+/// As above, with the offset file of another consumer damaged. That file
+/// hides whatever offset it held, and the consumer whose offset loaded
+/// still skips the offsets of the evicted segments.
+#[compio::test]
+async fn given_a_sole_copy_with_a_damaged_offset_file_when_its_chain_is_lost_should_report_the_offsets_a_loaded_consumer_skips()
+ {
+    const DAMAGED: u32 = 9;
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+    let mut record = partitions::offset_storage::encode_offset_record(1);
+    record[0] ^= 1;
+    std::fs::write(consumer_offset_path(&config, DAMAGED), record).unwrap();
+
+    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, 1, Some(5)))
+        .await
+        .unwrap();
+
+    assert!(partition.is_some());
+    assert_eq!(
+        chain,
+        ChainRecovery::Started {
+            skipped: Some(SkippedOffsets {
+                barrier: BARRIER,
+                resume: 6,
+            }),
+        }
+    );
+}
+
 /// A consumer whose offset file boot cannot trust is absent from the
 /// offsets of the copy, so the lowest offset that the copy knows is no bound
 /// of what its consumers need.
@@ -233,7 +300,9 @@ async fn given_a_corrupt_consumer_offset_when_a_tiered_copy_boots_should_leave_i
 
         assert_eq!(
             partition.committed_offset_barrier(),
-            ConsumerBarrier::Unknown
+            ConsumerBarrier::Unknown {
+                lowest_loaded: Some(PASSED)
+            }
         );
     }
     assert!(std::fs::metadata(&damaged).is_ok());
@@ -265,10 +334,15 @@ async fn given_an_unreadable_consumer_offset_when_a_tiered_copy_boots_should_lea
 
     assert_eq!(
         partition.committed_offset_barrier(),
-        ConsumerBarrier::Unknown
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(PASSED)
+        }
     );
 }
 
+/// The store may hold every segment this partition ever stored, and
+/// still only a prefix of what it acknowledged, so a tiered partition
+/// whose disk lost every `.log` is not rebuilt from it.
 #[compio::test]
 async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_refuse_without_planting_a_segment()
  {
@@ -510,7 +584,7 @@ async fn store_offset(config: &ServerConfig, consumer_id: u32, offset: u64) {
         .expect("store the consumer offset");
 }
 
-fn consumer_offset_path(config: &ServerConfig, consumer_id: u32) -> String {
+pub fn consumer_offset_path(config: &ServerConfig, consumer_id: u32) -> String {
     format!(
         "{}/{consumer_id}",
         solo_partitions_config(config).get_consumer_offsets_path(1, 1, 0)

@@ -506,3 +506,19 @@ async fn given_a_directory_when_renaming_a_file_over_it_should_leave_the_overlay
     assert!(storage.exists(&source).await.unwrap());
     assert!(storage.entries(&target).await.unwrap().is_empty());
 }
+
+#[compio::test]
+async fn given_an_existing_file_when_opened_create_new_write_only_should_refuse_and_keep_bytes() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("scratch.tmp");
+    std::fs::write(&path, b"existing").unwrap();
+    let storage = ReadOnlyStorage::new(directory.path()).unwrap();
+
+    let Err(error) = storage.open(&path, OpenMode::CreateNewWriteOnly).await else {
+        panic!("O_EXCL must refuse an existing path");
+    };
+
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    let file = storage.open(&path, OpenMode::Read).await.unwrap();
+    assert_eq!(file.read(0, 8).await.unwrap(), b"existing");
+}

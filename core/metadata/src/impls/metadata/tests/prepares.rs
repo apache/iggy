@@ -721,6 +721,7 @@ fn given_a_client_truncate_when_built_and_prepared_should_keep_the_clients_reque
         topic_id: WireIdentifier::named("orders").unwrap(),
         partition_id: 2,
         up_to_offset: 9,
+        delete_first_offset: false,
         expected_history: None,
     };
     let metadata = placement_metadata();
@@ -1191,6 +1192,7 @@ async fn given_retention_truncates_when_submitted_in_process_should_report_wheth
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: 5,
+            delete_first_offset: false,
             expected_history: None,
         };
         assert_eq!(
@@ -1268,7 +1270,10 @@ fn given_begin_migration_without_verifier_or_root_when_projecting_should_refuse_
 
 #[test]
 fn given_removed_voter_admission_refusal_when_checking_classification_should_reply_not_evict() {
-    assert!(super::super::is_admission_refusal(
-        &IggyError::ClusterMetadataVoterRemoved
-    ));
+    for refusal in [
+        IggyError::ClusterMetadataVoterRemoved,
+        IggyError::ClusterStoreObjectsHeld,
+    ] {
+        assert!(super::super::is_admission_refusal(&refusal), "{refusal}");
+    }
 }
