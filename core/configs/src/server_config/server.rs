@@ -100,6 +100,9 @@ pub(crate) const SERVER_ALLOWED_ENV_PREFIXES: &[&str] =
 /// would let in the people whom the operator meant to keep out.
 const SERVER_STRICT_ENV_PREFIXES: &[&str] = &["IGGY_HTTP_OIDC_"];
 
+/// The keys that `#[config_env(skip)]` leaves without a variable.
+const SERVER_FILE_ONLY_KEYS: &[&str] = &["http.oidc.required_claims"];
+
 const DEFAULT_CONFIG_PATH: &str = "core/server/config.toml";
 
 /// Server config keys that became per-topic options, or went away with the
@@ -353,6 +356,7 @@ impl ServerConfig {
         )
         .with_allowed_env_prefixes(SERVER_ALLOWED_ENV_PREFIXES)
         .with_strict_env_prefixes(SERVER_STRICT_ENV_PREFIXES)
+        .with_file_only_keys(SERVER_FILE_ONLY_KEYS)
     }
 
     /// All recognised env var names for [`ServerConfig`].
@@ -1519,5 +1523,37 @@ mod tests {
             "the shipped file sets [ipc]"
         );
         shipped
+    }
+
+    #[test]
+    fn given_unknown_oidc_variable_when_starting_a_release_build_should_refuse_and_name_the_file_key()
+     {
+        let provider = ServerConfig::config_provider("nonexistent-config.toml");
+        let refusal = |name| provider.refusal_of_unknown_env_name(name, false);
+
+        for name in [
+            "IGGY_HTTP_OIDC_REQUIRED_CLAIMS",
+            "IGGY_HTTP_OIDC_REQUIRED_CLAIMS_HD",
+        ] {
+            let message = refusal(name).expect("an ignored restriction must stop the boot");
+            assert!(
+                message.contains("'http.oidc.required_claims' can only be set in the config file"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            refusal("IGGY_HTTP_OIDC_UNKNOWN").as_deref(),
+            Some("Unset it to boot.")
+        );
+        assert_eq!(refusal("IGGY_HTTP_UNKNOWN"), None);
+    }
+
+    #[test]
+    fn given_file_only_keys_when_listing_variables_should_have_none_for_them() {
+        let names = ServerConfig::all_env_var_names();
+        for key in SERVER_FILE_ONLY_KEYS {
+            let name = format!("IGGY_{}", key.replace('.', "_").to_uppercase());
+            assert!(!names.contains(&name.as_str()), "{key} has a variable");
+        }
     }
 }

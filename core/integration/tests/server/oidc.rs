@@ -905,7 +905,7 @@ async fn given_failing_key_endpoint_when_signing_in_again_should_keep_blaming_th
         .with_priority(1)
         .mount(&provider.server)
         .await;
-    let (_harness, server, root) = start_server(&provider).await;
+    let (harness, server, root) = start_server(&provider).await;
     create_user(&root, USER).await;
     let browser = Browser::new();
 
@@ -916,6 +916,41 @@ async fn given_failing_key_endpoint_when_signing_in_again_should_keep_blaming_th
         assert_refused(&response, "provider_unavailable", case);
     }
     assert_eq!(provider.calls_to("/jwks").await, 1, "one fetch per window");
+    assert!(
+        harness
+            .server()
+            .stdout_plain()
+            .contains("the key endpoint answered HTTP 503"),
+        "the log must name the status"
+    );
+}
+
+#[tokio::test]
+async fn given_callbacks_with_invented_codes_when_another_call_fails_should_still_warn_about_it() {
+    let provider = FakeProvider::start().await;
+    let (harness, server, root) = start_server(&provider).await;
+    create_user(&root, USER).await;
+    let browser = Browser::new();
+
+    for _ in 0..5 {
+        let login = browser.start_login(server).await;
+        let response = browser.finish_login(server, &login, "invented").await;
+        assert_refused(&response, "provider_rejected", "invented code");
+    }
+    // The ID token lacks the email, and the UserInfo endpoint answers 404.
+    let login = browser.start_login(server).await;
+    let code = provider.grant(&login, &json!({"email": null}), Signature::Valid);
+    let response = browser.finish_login(server, &login, &code).await;
+    assert_refused(&response, "provider_rejected", "no userinfo");
+
+    let log = harness.server().stdout_plain();
+    let warnings = |call: &str| {
+        log.lines()
+            .filter(|line| line.contains("WARN") && line.contains(&format!("call=\"{call}\"")))
+            .count()
+    };
+    assert_eq!(warnings("code exchange"), 1, "one warning per interval");
+    assert_eq!(warnings("userinfo"), 1, "its own warning");
 }
 
 #[tokio::test]

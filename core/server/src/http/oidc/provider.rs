@@ -21,7 +21,9 @@
 //! A response body of the provider is never logged, because it can hold
 //! tokens. Of an error response only a code that RFC 6749 defines is logged.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +40,7 @@ use tracing::{debug, warn};
 
 use super::attempt::{LoginAttempt, SignInError};
 use super::claims::{ClaimPolicy, Claims, add_userinfo};
-use crate::external_auth::{WarnThrottle, get_http_client, read_capped_body, warn_due};
+use crate::external_auth::{WarnThrottle, get_http_client, read_capped_body};
 use crate::http::jwks::JwksClient;
 
 /// Longest wait for one call to the provider.
@@ -47,17 +49,23 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_MAX_AGE: Duration = Duration::from_hours(1);
 /// Longest wait for a newer document while the old one still works.
 const DISCOVERY_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Gap before the next try after a failed refresh. That try gets the full
+/// [`CALL_TIMEOUT`], so a provider that is always slow can still be refreshed.
+const DISCOVERY_REFRESH_RETRY: Duration = Duration::from_mins(1);
 /// Shortest gap between two finished reads while there is no document to use,
 /// so sign-in attempts cannot flood a provider that is down. A read whose
 /// client disconnects does not count, but only one runs at a time.
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 thread_local! {
-    // A callback with an invented cookie and code reaches both, so they are
-    // limited like the refusals in `external_auth`.
-    static REFUSED_CALL_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
-    static UNAVAILABLE_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+    // Counted apart for each call and fault. A callback with an invented code
+    // makes the code exchange fail, and must not hide the failure of another
+    // call. Both parts of the key are fixed words, so the map stays small.
+    static FAULT_WARNS: RefCell<HashMap<(&'static str, Fault), WarnThrottle>> =
+        RefCell::new(HashMap::new());
 }
+
+const CODE_EXCHANGE: &str = "code exchange";
 
 /// Algorithms that an ID token may be signed with. Each needs a public key,
 /// so neither `none` nor an HMAC over a known value passes.
@@ -90,6 +98,8 @@ pub(super) struct Provider {
 struct Discovery {
     endpoints: Option<Arc<Endpoints>>,
     read_at: Option<Instant>,
+    /// Whether the last read failed and left an old document in use.
+    refresh_failed: bool,
 }
 
 /// The members of a discovery document that a sign-in reads.
@@ -112,6 +122,15 @@ struct TokenResponse {
 #[derive(Deserialize)]
 struct ErrorBody {
     error: String,
+}
+
+/// Why a call to the provider failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Fault {
+    Refused,
+    Unreachable,
+    UnexpectedBody,
+    NoClientAuth,
 }
 
 /// How the client proves itself at the token endpoint.
@@ -198,10 +217,10 @@ impl Provider {
     /// lock is held across the read, so concurrent sign-ins share one request.
     async fn endpoints(&self) -> Result<Arc<Endpoints>, SignInError> {
         let mut discovery = self.discovery.lock().await;
-        let max_age = if discovery.endpoints.is_some() {
-            DISCOVERY_MAX_AGE
-        } else {
-            DISCOVERY_RETRY_INTERVAL
+        let (max_age, limit) = match (&discovery.endpoints, discovery.refresh_failed) {
+            (None, _) => (DISCOVERY_RETRY_INTERVAL, CALL_TIMEOUT),
+            (Some(_), false) => (DISCOVERY_MAX_AGE, DISCOVERY_REFRESH_TIMEOUT),
+            (Some(_), true) => (DISCOVERY_REFRESH_RETRY, CALL_TIMEOUT),
         };
         if discovery.read_at.is_some_and(|at| at.elapsed() < max_age) {
             return discovery
@@ -209,15 +228,11 @@ impl Provider {
                 .clone()
                 .ok_or(SignInError::ProviderUnavailable);
         }
-        let limit = if discovery.endpoints.is_some() {
-            DISCOVERY_REFRESH_TIMEOUT
-        } else {
-            CALL_TIMEOUT
-        };
         let read = self.read_discovery(limit).await;
         // Set after the read, so a client that disconnects during it does not
         // use up the attempt for everyone else.
         discovery.read_at = Some(Instant::now());
+        discovery.refresh_failed = read.is_err();
         match read {
             Ok(endpoints) => {
                 let endpoints = Arc::new(endpoints);
@@ -252,7 +267,7 @@ impl Provider {
         code: &SecretString,
         attempt: &LoginAttempt,
     ) -> Result<TokenResponse, SignInError> {
-        const CALL: &str = "code exchange";
+        const CALL: &str = CODE_EXCHANGE;
         let secret = self.client_secret.expose_secret();
         let mut form = vec![
             ("grant_type", "authorization_code"),
@@ -387,11 +402,7 @@ impl Endpoints {
         } else if supports("client_secret_post") {
             Ok(ClientAuth::Post)
         } else {
-            warn!(
-                ?methods,
-                "single sign-on unavailable: the provider takes neither client_secret_basic \
-                 nor client_secret_post"
-            );
+            report(CODE_EXCHANGE, Fault::NoClientAuth, &methods.join(" "));
             Err(SignInError::ProviderUnavailable)
         }
     }
@@ -427,7 +438,7 @@ fn client() -> Result<cyper::Client, SignInError> {
 
 /// Send a request and return the body of a successful response.
 async fn send(
-    call: &str,
+    call: &'static str,
     limit: Duration,
     request: cyper::RequestBuilder,
 ) -> Result<Vec<u8>, SignInError> {
@@ -443,25 +454,14 @@ async fn send(
         if status.is_success() {
             return Ok(body);
         }
+        let code = status.as_u16();
         let error = body_error_code(&body);
-        let status_code = status.as_u16();
-        if let Some(suppressed) = warn_due(&REFUSED_CALL_WARN) {
-            warn!(
-                call,
-                status = status_code,
-                error,
-                suppressed,
-                "single sign-on: the provider refused a call"
-            );
-        } else {
-            debug!(
-                call,
-                status = status_code,
-                error,
-                "single sign-on: the provider refused a call"
-            );
-        }
-        Err(if status.is_client_error() && status_code != 429 {
+        report(
+            call,
+            Fault::Refused,
+            &format_args!("HTTP {code}, error {error}"),
+        );
+        Err(if status.is_client_error() && code != 429 {
             SignInError::ProviderRejected
         } else {
             SignInError::ProviderUnavailable
@@ -471,7 +471,7 @@ async fn send(
 }
 
 async fn within_timeout<T>(
-    call: &str,
+    call: &'static str,
     limit: Duration,
     work: impl Future<Output = Result<T, SignInError>>,
 ) -> Result<T, SignInError> {
@@ -480,27 +480,53 @@ async fn within_timeout<T>(
         .unwrap_or_else(|_| Err(unavailable(call, &"timed out")))
 }
 
-fn unavailable(call: &str, error: &dyn std::fmt::Display) -> SignInError {
-    if let Some(suppressed) = warn_due(&UNAVAILABLE_WARN) {
-        warn!(call, %error, suppressed, "single sign-on: the provider cannot be reached");
-    } else {
-        debug!(call, %error, "single sign-on: the provider cannot be reached");
-    }
+fn unavailable(call: &'static str, error: &dyn Display) -> SignInError {
+    report(call, Fault::Unreachable, error);
     SignInError::ProviderUnavailable
 }
 
 /// The error of `serde_json` can quote the input, so only its position is
 /// logged.
-fn parse<T: DeserializeOwned>(call: &str, body: &[u8]) -> Result<T, SignInError> {
+fn parse<T: DeserializeOwned>(call: &'static str, body: &[u8]) -> Result<T, SignInError> {
     serde_json::from_slice(body).map_err(|error| {
-        warn!(
+        let (line, column) = (error.line(), error.column());
+        report(
             call,
-            line = error.line(),
-            column = error.column(),
-            "single sign-on: the provider sent an unexpected body"
+            Fault::UnexpectedBody,
+            &format_args!("line {line}, column {column}"),
         );
         SignInError::ProviderUnavailable
     })
+}
+
+/// Log a failed call. Anyone can cause some of these with an invented cookie
+/// and code, so each kind is a warning at most once per interval.
+fn report(call: &'static str, fault: Fault, detail: &dyn Display) {
+    let due = FAULT_WARNS.with_borrow_mut(|warns| {
+        warns
+            .entry((call, fault))
+            .or_insert_with(WarnThrottle::new)
+            .due()
+    });
+    let reason = fault.reason();
+    if let Some(suppressed) = due {
+        warn!(call, reason, %detail, suppressed, "single sign-on: a call to the provider failed");
+    } else {
+        debug!(call, reason, %detail, "single sign-on: a call to the provider failed");
+    }
+}
+
+impl Fault {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Refused => "the provider refused it",
+            Self::Unreachable => "the provider cannot be reached",
+            Self::UnexpectedBody => "the provider sent an unexpected body",
+            Self::NoClientAuth => {
+                "the provider takes neither client_secret_basic nor client_secret_post"
+            }
+        }
+    }
 }
 
 fn body_error_code(body: &[u8]) -> &'static str {

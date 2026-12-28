@@ -132,7 +132,7 @@ pub fn log_callout_refusal(
 /// last one. For warnings that a client can cause without credentials.
 pub fn warn_due(throttle: &'static LocalKey<Cell<WarnThrottle>>) -> Option<u64> {
     let mut state = throttle.get();
-    let due = state.record(Instant::now(), REFUSAL_WARN_INTERVAL);
+    let due = state.due();
     throttle.set(state);
     due
 }
@@ -150,6 +150,11 @@ impl WarnThrottle {
             last_warned_at: None,
             suppressed: 0,
         }
+    }
+
+    /// [`warn_due`] for a throttle that the caller keeps itself.
+    pub fn due(&mut self) -> Option<u64> {
+        self.record(Instant::now(), REFUSAL_WARN_INTERVAL)
     }
 
     fn record(&mut self, now: Instant, interval: Duration) -> Option<u64> {

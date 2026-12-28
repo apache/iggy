@@ -46,7 +46,7 @@ If the ID token lacks a claim that the server needs, the server asks the UserInf
 | Keycloak | `issuer = "https://<host>/realms/<realm>"`. |
 | Microsoft Entra ID | Use the issuer of your tenant, `https://login.microsoftonline.com/<tenant-id>/v2.0`. The shared `common` and `organizations` issuers do not work. Entra normally sends no `email_verified`, so select another claim, such as `oid`, which never changes. |
 
-`required_claims` restricts who may sign in at all. Every listed claim must be present with the given value, and a list, such as `groups`, must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. It can only be set in the config file. The server does not start when an environment variable tries to set it.
+`required_claims` restricts who may sign in at all. Every listed claim must be present with the given value, and a list, such as `groups`, must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. It can only be set in the config file. The server does not start when an environment variable tries to set it. Move the value to the config file before you unset the variable, or the server starts without the restriction.
 
 The provider must sign ID tokens with an RSA key, or with an EC key for `ES256` or `ES384`, and name the key in the `kid` header.
 
@@ -84,13 +84,13 @@ Single sign-on covers the embedded Web UI only. The standalone Web UI image, the
 
 ## Troubleshooting
 
-A failed sign-in returns to `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens. It shows `login_expired` only at the `debug` level, and it limits warnings that anyone can cause to one per 10 seconds.
+A failed sign-in returns to `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens. It shows `login_expired`, and `server_unavailable` while a node recovers, only at the `debug` level. It limits warnings that anyone can cause to one of each kind per 10 seconds, and logs the rest at the `debug` level.
 
 | Code | Meaning |
 | --- | --- |
 | `login_expired` | The sign-in took longer than 10 minutes, was started in another browser or tab, or did not start at `public_url`. |
 | `provider_denied` | The user cancelled, or a policy of the provider refused the sign-in. |
-| `provider_unavailable` | The provider cannot be reached, reports an outage, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. |
+| `provider_unavailable` | The provider cannot be reached, reports an outage, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. The server follows no redirects from the endpoints that it calls itself. |
 | `provider_rejected` | The provider refused the request. Check the client ID, the client secret and the redirect URL. |
 | `invalid_id_token` | The ID token failed a check, such as its signature, audience or expiry. Check the clocks of both sides. |
 | `claim_not_allowed` | A claim of `required_claims` is missing or has another value. |

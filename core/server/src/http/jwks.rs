@@ -36,8 +36,9 @@ use tokio::sync::Mutex;
 use crate::external_auth::read_capped_body;
 
 /// Minimum wall-clock gap between outbound JWKS fetches for one trusted issuer.
-/// Inside this window a cache miss is authoritative: the issuer's key set was
-/// just read, so an absent `kid` is genuinely absent and no fetch is issued.
+/// No fetch is issued inside this window. A miss is authoritative when the
+/// last fetch succeeded: the issuer's key set was just read, so an absent `kid`
+/// is genuinely absent. After a fetch that failed, a miss reports that failure.
 /// This bounds a pre-auth caller replaying unknown `kid`s to at most one
 /// outbound request per issuer per window; the trade is that a freshly rotated
 /// key is only discoverable once the window elapses.
@@ -200,8 +201,9 @@ impl JwksClient {
 
         // Inside the refresh window the key set of a fetch that succeeded still
         // stands, so a miss here means the kid is genuinely absent: reject
-        // without touching the network. One per-issuer timestamp both negative-caches unknown kids
-        // and rate-limits outbound fetches, with no attacker-keyed state.
+        // without touching the network. One per-issuer timestamp both
+        // negative-caches unknown kids and rate-limits outbound fetches, with no
+        // attacker-keyed state.
         if let Some(fetch) = *last_fetch
             && fetch.started_at.elapsed() < JWKS_REFRESH_MIN_INTERVAL
         {
@@ -214,16 +216,12 @@ impl JwksClient {
 
         // Stale or first contact: fetch. Record the attempt up front so a failing
         // issuer is rate-limited too, not re-hit on every miss.
-        let started_at = Instant::now();
-        *last_fetch = Some(LastFetch {
-            started_at,
+        let fetch = last_fetch.insert(LastFetch {
+            started_at: Instant::now(),
             succeeded: false,
         });
         self.refresh_keys(issuer, jwks_url).await?;
-        *last_fetch = Some(LastFetch {
-            started_at,
-            succeeded: true,
-        });
+        fetch.succeeded = true;
 
         self.cache
             .get(&cache_key)
@@ -248,6 +246,14 @@ impl JwksClient {
             .execute(request)
             .await
             .map_err(|e| IggyError::CannotFetchJwks(format!("HTTP request failed: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(IggyError::CannotFetchJwks(format!(
+                "the key endpoint answered HTTP {}",
+                status.as_u16()
+            )));
+        }
 
         let body = read_capped_body(response).await.map_err(|e| {
             IggyError::CannotFetchJwks(format!("Failed to read response body: {e}"))
