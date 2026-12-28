@@ -504,31 +504,33 @@ struct ClientSessionTests {
                 }
                 return FakeVSRServer.defaultReply(request, address: server.address)
             }
-            let client = makeSessionClient(server, maxRetries: 0, heartbeatInterval: .milliseconds(25))
+            let client = makeSessionClient(server, maxRetries: 0, requestTimeout: .seconds(5), heartbeatInterval: .milliseconds(25))
             defer { Task { await client.shutdown() } }
             await expectCode(.invalidCredentials) { try await client.connect() }
             rejectAuto.withLock { $0 = false }
             _ = try await client.login(username: "iggy", password: "iggy")
-            #expect(await eventually(timeout: .seconds(2)) { await server.requests.filter { $0.code == CommandCode.ping.rawValue }.count >= 2 })
+            #expect(await client.state == .authenticated)
+            #expect(await eventually { await requests(server, .ping).count >= 2 })
         }
 
         do {
             let server = try await FakeVSRServer.started()
             defer { Task { await server.stop() } }
-            let refuse = Locked(true)
+            let dropFirstRegister = Locked(true)
             await server.respond { request in
-                if request.operation == .register, refuse.withLock({ $0 }) {
-                    return .status(IggyErrorCode.transientNotAccepted.rawValue)
+                if request.operation == .register, dropFirstRegister.exchange(false) {
+                    return .close
                 }
                 return FakeVSRServer.defaultReply(request, address: server.address)
             }
-            let client = makeSessionClient(server, maxRetries: 0, requestTimeout: .milliseconds(200), heartbeatInterval: .milliseconds(25))
+            let client = makeSessionClient(server, maxRetries: 0, requestTimeout: .seconds(5), heartbeatInterval: .milliseconds(25))
             defer { Task { await client.shutdown() } }
-            await expectCode(.transientNotAccepted) { try await client.connect() }
+            await expectCode(.disconnected) { try await client.connect() }
             #expect(await client.state == .disconnected)
-            refuse.withLock { $0 = false }
             _ = try await client.getStreams()
-            #expect(await eventually(timeout: .seconds(2)) { await requests(server, .ping).count >= 2 })
+            #expect(await client.state == .authenticated)
+            #expect(await server.connectionCount == 2)
+            #expect(await eventually { await requests(server, .ping).count >= 2 })
         }
     }
 
