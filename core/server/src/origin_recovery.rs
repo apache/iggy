@@ -187,6 +187,7 @@ impl OriginRecoveryError {
             Self::OtherOrigin { .. }
                 | Self::UndecodableTopic { .. }
                 | Self::Manifest { .. }
+                | Self::Plan { .. }
                 | Self::NotEmpty(_)
                 | Self::RecoveredByAnother(_)
                 | Self::InvalidRecord
@@ -608,9 +609,12 @@ impl OriginRecovery {
     ) -> Result<ProbedPartition, OriginRecoveryError> {
         let trim_point = match read_manifest(store, layout, &prefix).await? {
             Some(manifest) if manifest.prefix != prefix => {
-                return Err(OriginRecoveryError::LinkPlan {
+                return Err(OriginRecoveryError::Plan {
                     prefix,
-                    reason: format!("its manifest is of {:?}", manifest.prefix),
+                    error: RecoveryPlanError::ManifestOfAnotherPartition {
+                        expected: prefix,
+                        found: manifest.prefix,
+                    },
                 });
             }
             manifest => manifest.and_then(|manifest| manifest.trim_point),
@@ -1975,5 +1979,34 @@ mod tests {
                 read_ahead: Some(IggyByteSize::from(0)),
             }
         );
+    }
+
+    #[test]
+    fn given_a_plan_error_when_checking_needs_operator_should_require_operator_intervention() {
+        let prefix = ObjectPrefix {
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 0,
+            created_revision: 3,
+        };
+        let other = ObjectPrefix {
+            partition_id: 1,
+            ..prefix
+        };
+        for error in [
+            OriginRecoveryError::Plan {
+                prefix,
+                error: RecoveryPlanError::ManifestOfAnotherPartition {
+                    expected: prefix,
+                    found: other,
+                },
+            },
+            OriginRecoveryError::Plan {
+                prefix,
+                error: RecoveryPlanError::NotLongTermSegments(prefix),
+            },
+        ] {
+            assert!(error.needs_operator(), "{error:?}");
+        }
     }
 }

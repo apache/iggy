@@ -62,6 +62,7 @@ pub struct AppliedFrontier {
     store_identity_verified: AtomicBool,
     store_claimed_by_another: AtomicBool,
     origin_recovery_pending: AtomicBool,
+    origin_recovery_running: AtomicBool,
     store_mutations: AtomicU64,
     applied_settled_primary_hint: AtomicBool,
 }
@@ -74,6 +75,15 @@ pub struct StoreMutation<'a>(&'a AtomicU64);
 impl Drop for StoreMutation<'_> {
     fn drop(&mut self) {
         let _: u64 = self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Active origin recovery run on shard 0, cleared on drop.
+pub struct OriginRecoveryGuard<'a>(&'a AtomicBool);
+
+impl Drop for OriginRecoveryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -147,6 +157,7 @@ impl AppliedFrontier {
             store_identity_verified: AtomicBool::new(false),
             store_claimed_by_another: AtomicBool::new(false),
             origin_recovery_pending: AtomicBool::new(false),
+            origin_recovery_running: AtomicBool::new(false),
             store_mutations: AtomicU64::new(0),
             applied_settled_primary_hint: AtomicBool::new(false),
         }
@@ -279,6 +290,21 @@ impl AppliedFrontier {
     #[must_use]
     pub fn origin_recovery_pending(&self) -> bool {
         self.origin_recovery_pending.load(Ordering::Acquire)
+    }
+
+    /// Mark an origin recovery run as actively executing until the returned
+    /// guard drops. While held, placement coordination holds back new metadata
+    /// voter changes without blocking placements that recovery waits for.
+    #[must_use]
+    pub fn begin_origin_recovery(&self) -> OriginRecoveryGuard<'_> {
+        self.origin_recovery_running.store(true, Ordering::Release);
+        OriginRecoveryGuard(&self.origin_recovery_running)
+    }
+
+    /// Whether an origin recovery run is actively executing on this node.
+    #[must_use]
+    pub fn origin_recovery_running(&self) -> bool {
+        self.origin_recovery_running.load(Ordering::Acquire)
     }
 
     /// Record shard 0's current `is_applied_settled_primary` answer so peer

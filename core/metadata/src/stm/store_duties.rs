@@ -578,8 +578,7 @@ impl ClusterState {
             WireClusterAction::EvacuateNode { node }
             | WireClusterAction::ReplaceNode { node, .. }
             | WireClusterAction::RemoveMetadataVoter { node, .. } => {
-                node == claimer
-                    && self.store_duty(claimer, static_roster, streams) != Some(StoreDuty::Claim)
+                node == claimer && self.store.claim.is_none() && !streams.keeps_store_data()
             }
             WireClusterAction::MaintainNode { node } => node == own,
             WireClusterAction::AdmitNode(_)
@@ -1591,6 +1590,15 @@ pub(crate) mod tests {
         assert!(admits(&removing_zero, &evacuate(1), 0));
         assert!(admits(&removing_zero, &maintain(0), 0));
         assert!(!admits(&removing_zero, &evacuate(0), 2));
+
+        let mut removing_zero_restored = removing_zero.clone();
+        keep_store_data(&mut removing_zero_restored, true);
+        for action in [evacuate(1), remove(1), replace(1)] {
+            assert!(
+                !admits(&removing_zero_restored, &action, 0),
+                "successor claimer already restored topics: {action:?}"
+            );
+        }
     }
 
     fn keep_store_data(inner: &mut StreamsInner, tiered: bool) {

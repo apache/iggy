@@ -133,6 +133,18 @@ where
         }
     }
 
+    pub(super) fn check_pending_membership_changes(&self) -> Result<(), IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        if has_pending(consensus, changes_membership)? {
+            Err(IggyError::TransientNotAccepted)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether a cluster change waits in the metadata pipeline uncommitted,
     /// or this primary cannot tell. Such a change may have been admitted
     /// before `refuse_during_origin_recovery` began to refuse it.
@@ -140,7 +152,10 @@ where
     pub fn has_pending_cluster_change(&self) -> bool {
         self.consensus.as_ref().is_some_and(|consensus| {
             has_pending(consensus, |header| {
-                header.operation == Operation::ManageClusterResolved
+                matches!(
+                    header.operation,
+                    Operation::ManageClusterResolved | Operation::ReportClusterTransition
+                )
             })
             .unwrap_or(true)
         })
@@ -179,23 +194,10 @@ where
         Ok(())
     }
 
-    /// Refuse a new placement operation or metadata voter change while the
-    /// geo topics of a lost cluster wait for their recovery, as
-    /// [`crate::AppliedFrontier::origin_recovery_pending`] records it. Only the
-    /// store claimer runs that recovery, and only while it leads the
-    /// metadata, so such a change can stop it for good, or leave a restored
-    /// topic too few nodes to place it on. A primary that is not the claimer
-    /// still admits what
-    /// [`crate::stm::cluster::ClusterState::admits_during_origin_recovery`]
-    /// lets through, so a lost claimer can be replaced and the lead can move
-    /// to the claimer.
-    ///
-    /// # Errors
-    /// [`IggyError::ClusterOriginRecoveryPending`] for a refused change.
-    pub fn refuse_during_origin_recovery(
-        &self,
-        request: &ManageClusterRequest,
-    ) -> Result<(), IggyError> {
+    /// Whether `request` would be refused by
+    /// [`Self::refuse_during_origin_recovery`], without emitting a warning.
+    #[must_use]
+    pub fn is_refused_during_origin_recovery(&self, request: &ManageClusterRequest) -> bool {
         let changes_cluster = matches!(
             request.action,
             WireClusterAction::EvacuateNode { .. }
@@ -206,7 +208,7 @@ where
                 | WireClusterAction::RemoveMetadataVoter { .. }
         );
         if !changes_cluster || !self.applied_frontier.origin_recovery_pending() {
-            return Ok(());
+            return false;
         }
         let own = self.consensus.as_ref().map(|consensus| {
             let roster = self
@@ -226,7 +228,27 @@ where
                     )
                 })
         });
-        if admitted {
+        !admitted
+    }
+
+    /// Refuse a new placement operation or metadata voter change while the
+    /// geo topics of a lost cluster wait for their recovery, as
+    /// [`crate::AppliedFrontier::origin_recovery_pending`] records it. Only the
+    /// store claimer runs that recovery, and only while it leads the
+    /// metadata, so such a change can stop it for good, or leave a restored
+    /// topic too few nodes to place it on. A primary that is not the claimer
+    /// still admits what
+    /// [`crate::stm::cluster::ClusterState::admits_during_origin_recovery`]
+    /// lets through, so a lost claimer can be replaced and the lead can move
+    /// to the claimer.
+    ///
+    /// # Errors
+    /// [`IggyError::ClusterOriginRecoveryPending`] for a refused change.
+    pub fn refuse_during_origin_recovery(
+        &self,
+        request: &ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        if !self.is_refused_during_origin_recovery(request) {
             return Ok(());
         }
         warn!(

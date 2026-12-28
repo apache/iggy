@@ -931,6 +931,15 @@ where
         ) {
             self.check_pending_placement_changes()
                 .map_err(|_| MetadataSubmitError::InProgress)?;
+        } else if matches!(
+            request,
+            ReportClusterTransitionRequest::AdvancePlacement {
+                step: WirePlacementStep::MetadataVoters { .. },
+                ..
+            }
+        ) {
+            self.check_pending_membership_changes()
+                .map_err(|_| MetadataSubmitError::InProgress)?;
         }
         self.check_departing_duties(request)?;
         if self

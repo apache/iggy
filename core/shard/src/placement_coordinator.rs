@@ -296,6 +296,11 @@ where
             return true;
         };
         if let WirePlacementStep::MetadataVoters { primary } = *step {
+            let frontier = self.plane.metadata().applied_frontier();
+            if frontier.origin_recovery_running() {
+                self.discard_placement_step(report);
+                return false;
+            }
             let Some((members, next)) = self.plane.metadata().mux_stm.streams().read(|inner| {
                 inner.cluster.placement(*operation_id).and_then(|record| {
                     inner
@@ -309,6 +314,10 @@ where
                 self.discard_placement_step(report);
                 return false;
             };
+            if frontier.origin_recovery_running() {
+                self.discard_placement_step(report);
+                return false;
+            }
             if let Err(shortfall) = metadata_target_quorum_check(&members, next, live) {
                 self.log_target_shortfall(*operation_id, &shortfall);
                 self.discard_placement_step(report);
@@ -940,5 +949,34 @@ mod tests {
             expected_revision: OPERATION_REVISION,
             step,
         }
+    }
+
+    #[compio::test]
+    async fn given_active_origin_recovery_when_checking_metadata_voters_step_should_discard_without_probing()
+     {
+        let (mut shard, _inbox) = owner();
+        install(&mut shard, leaving_voter(false));
+        let report = propose(
+            &shard,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            false,
+        );
+        let guard = shard
+            .plane
+            .metadata()
+            .applied_frontier()
+            .begin_origin_recovery();
+
+        assert!(!shard.placement_step_current(&report).await);
+        assert_eq!(shard.bus.sent.borrow().len(), 0);
+        assert_eq!(shard.placement_coordinator.borrow().proposed.len(), 0);
+        drop(guard);
+        assert!(
+            !shard
+                .plane
+                .metadata()
+                .applied_frontier()
+                .origin_recovery_running()
+        );
     }
 }

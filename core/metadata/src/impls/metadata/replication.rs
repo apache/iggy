@@ -247,6 +247,9 @@ where
         let mut request = request;
         self.upgrade_legacy_manage_action(&mut request);
         self.refuse_during_origin_recovery(&request)?;
+        if matches!(request.action, WireClusterAction::MaintainNode { .. }) {
+            self.check_pending_membership_changes()?;
+        }
         self.mux_stm
             .streams()
             .read(|inner| inner.cluster.admit_maintenance(&request))?;

@@ -479,13 +479,10 @@ where
         let view = primary_view();
         let target = metadata.consensus.as_ref().and_then(|consensus| {
             let _: u32 = view?;
-            // The ordinary submit answers a change that an origin recovery
-            // holds with its own code, which a short target would hide.
-            metadata.refuse_during_origin_recovery(&manage).ok()?;
             let static_roster = (0..consensus.replica_count())
                 .filter_map(|slot| 1_u32.checked_shl(u32::from(slot)))
                 .fold(0, |mask, bit| mask | bit);
-            metadata.mux_stm.streams().read(|inner| {
+            let target = metadata.mux_stm.streams().read(|inner| {
                 // Preserve idempotent retries of committed requests, revision
                 // mismatch checks, and active-operation conflicts in apply.
                 if inner.cluster.has_request(manage.request_id)
@@ -496,13 +493,13 @@ where
                 inner
                     .cluster
                     .proposed_metadata_target(&manage.action, static_roster, inner)
-            })
+            })?;
+            // The ordinary submit answers a change that an origin recovery
+            // holds with its own code, which a short target would hide.
+            (!metadata.is_refused_during_origin_recovery(&manage)).then_some(target)
         });
         if let Some((target_members, primary_node)) = target {
-            let reachable = shard
-                .probe_metadata_target_voters(&target_members)
-                .await
-                .unwrap_or_default();
+            let probe = shard.probe_metadata_target_voters(&target_members).await;
             // A view change or a commit during the probe leaves the answer to
             // the ordinary submit, which refuses a backup and replays a commit.
             let still_new = primary_view() == view
@@ -510,31 +507,42 @@ where
                     !inner.cluster.has_request(manage.request_id)
                         && manage.expected_revision == inner.cluster.revision
                 });
-            if still_new
-                && let Err(error) =
-                    metadata_target_quorum_check(&target_members, primary_node, reachable)
-            {
-                warn!(
-                    request_id = manage.request_id,
-                    required_quorum = error.required_quorum,
-                    missing_members = ?error.missing_members,
-                    waiting_members = ?error.waiting_members,
-                    primary_ready = error.primary_ready,
-                    "Refusing metadata voter change {}: {error}",
-                    manage.request_id
-                );
+            if still_new {
                 let commit = metadata
                     .consensus
                     .as_ref()
                     .map_or(0, consensus::VsrConsensus::commit_max);
-                return Some(
-                    build_result_rejection_reply(
-                        request.header(),
-                        commit,
-                        IggyError::ClusterMetadataQuorumUnavailable.as_code(),
-                    )
-                    .into_generic(),
-                );
+                let Some(reachable) = probe else {
+                    return Some(
+                        build_result_rejection_reply(
+                            request.header(),
+                            commit,
+                            IggyError::TransientNotAccepted.as_code(),
+                        )
+                        .into_generic(),
+                    );
+                };
+                if let Err(error) =
+                    metadata_target_quorum_check(&target_members, primary_node, reachable)
+                {
+                    warn!(
+                        request_id = manage.request_id,
+                        required_quorum = error.required_quorum,
+                        missing_members = ?error.missing_members,
+                        waiting_members = ?error.waiting_members,
+                        primary_ready = error.primary_ready,
+                        "Refusing metadata voter change {}: {error}",
+                        manage.request_id
+                    );
+                    return Some(
+                        build_result_rejection_reply(
+                            request.header(),
+                            commit,
+                            IggyError::ClusterMetadataQuorumUnavailable.as_code(),
+                        )
+                        .into_generic(),
+                    );
+                }
             }
         }
     }

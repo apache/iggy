@@ -83,7 +83,7 @@ use journal::superblock::SuperblockStore;
 use metadata::AppliedFrontier;
 use metadata::change_log::ChangeLog;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::placement_operation::PlacementKind;
+use metadata::stm::placement_operation::{PlacementKind, PlacementPhase};
 use metadata::stm::stream::{Streams, StreamsInner};
 use partitions::{
     FreshObjectSweeper, FreshObjectUploader, LongTermMerger, LongTermWriter, ManifestPublisher,
@@ -538,6 +538,8 @@ impl<S: ObjectStore> IdentityChecker<S> {
         if let Some(pending) = awaits_recovery(check, retired, streams) {
             self.identity_read = true;
             frontier.set_origin_recovery_pending(pending);
+        } else if !frontier.store_identity_verified() && streams.read(holds_unfinished_restore) {
+            frontier.set_origin_recovery_pending(true);
         }
     }
 
@@ -598,6 +600,9 @@ impl<S: ObjectStore> IdentityChecker<S> {
         let Some(recovery) = &self.recovery else {
             return RecoveryOutcome::Waiting;
         };
+        let frontier = metadata.applied_frontier();
+        frontier.set_origin_recovery_pending(true);
+        let _running = frontier.begin_origin_recovery();
         info!(
             root = self.layout.root(),
             retired_cluster_uid,
@@ -836,7 +841,14 @@ fn open_cluster_change(inner: &StreamsInner, retired: u128) -> Option<u64> {
     let restored = restores_from(inner, retired);
     cluster
         .active_placements()
-        .find(|record| !restored || matches!(record.kind, PlacementKind::Maintain { .. }))
+        .find(|record| {
+            !restored
+                || matches!(record.kind, PlacementKind::Maintain { .. })
+                || matches!(
+                    record.phase,
+                    PlacementPhase::AwaitingMetadataMembership { include, .. } if include != 0
+                )
+        })
         .map(|record| record.operation_id)
         .or_else(|| {
             cluster
@@ -1816,6 +1828,145 @@ mod tests {
         restore(&shard, THEIRS);
         checker.mark_recovery(&theirs, mux_stm.streams(), &frontier);
         assert!(frontier.origin_recovery_pending());
+    }
+
+    #[compio::test]
+    async fn given_a_refused_recovery_when_retrying_recover_should_mark_origin_recovery_pending_while_running()
+     {
+        struct ObserveFrontier {
+            inner: MemoryStore,
+            frontier: std::sync::Arc<AppliedFrontier>,
+            saw_pending: Rc<std::cell::Cell<bool>>,
+            saw_running: Rc<std::cell::Cell<bool>>,
+        }
+
+        impl ObjectStore for ObserveFrontier {
+            async fn put(
+                &self,
+                key: &str,
+                body: iggy_object_store::PutBody,
+                options: &PutOptions,
+            ) -> Result<iggy_object_store::PutOutcome, ObjectStoreError> {
+                self.inner.put(key, body, options).await
+            }
+
+            async fn get_range(
+                &self,
+                key: &str,
+                range: std::ops::Range<u64>,
+            ) -> Result<iggy_object_store::ObjectRange, ObjectStoreError> {
+                self.inner.get_range(key, range).await
+            }
+
+            async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+                self.inner.head(key).await
+            }
+
+            async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+                self.inner.delete(keys).await
+            }
+
+            async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+                self.saw_pending
+                    .set(self.frontier.origin_recovery_pending());
+                self.saw_running
+                    .set(self.frontier.origin_recovery_running());
+                self.inner.list(request).await
+            }
+        }
+
+        let shard = server_shard();
+        let frontier = std::sync::Arc::clone(shard.plane.metadata().applied_frontier());
+        let saw_pending = Rc::new(std::cell::Cell::new(false));
+        let saw_running = Rc::new(std::cell::Cell::new(false));
+        let store = ObserveFrontier {
+            inner: MemoryStore::new(),
+            frontier: std::sync::Arc::clone(&frontier),
+            saw_pending: Rc::clone(&saw_pending),
+            saw_running: Rc::clone(&saw_running),
+        };
+        let mut checker = IdentityChecker::new(
+            store,
+            layout(),
+            0,
+            ROSTER,
+            Duration::from_secs(5),
+            Some(recovery_of(THEIRS)),
+        );
+        checker.recovery_refused = true;
+        frontier.set_origin_recovery_pending(false);
+
+        let _outcome = checker.recover(&shard, OURS).await;
+
+        assert!(saw_pending.get(), "origin_recovery_pending during run");
+        assert!(saw_running.get(), "origin_recovery_running during run");
+        assert!(
+            !frontier.origin_recovery_running(),
+            "origin_recovery_running clears on exit"
+        );
+    }
+
+    #[test]
+    fn given_an_unnamed_node_that_read_foreign_before_restore_when_store_becomes_unread_should_mark_recovery_pending()
+     {
+        let shard = server_shard();
+        let streams = shard.plane.metadata().mux_stm.streams();
+        let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
+        let mut checker = IdentityChecker::new(
+            MemoryStore::new(),
+            layout(),
+            1,
+            ROSTER,
+            Duration::from_secs(5),
+            None,
+        );
+        checker.mark_recovery(&IdentityCheck::Foreign(Some(THEIRS)), streams, &frontier);
+        assert!(checker.identity_read);
+        assert!(!frontier.origin_recovery_pending());
+
+        restore(&shard, THEIRS);
+        for check in [
+            IdentityCheck::Unreachable(ObjectStoreError::Transport("down".to_owned())),
+            IdentityCheck::Refused(ObjectStoreError::Auth("denied".to_owned())),
+        ] {
+            frontier.set_origin_recovery_pending(false);
+            checker.mark_recovery(&check, streams, &frontier);
+            assert!(frontier.origin_recovery_pending(), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_partial_restore_with_an_awaiting_promotion_when_checking_open_cluster_change_should_wait()
+     {
+        let shard = server_shard();
+        restore(&shard, THEIRS);
+        let mut inner = shard.plane.metadata().mux_stm.streams().read(Clone::clone);
+        assert!(
+            inner
+                .cluster
+                .placements
+                .insert(
+                    77,
+                    metadata::stm::placement_operation::PlacementRecord {
+                        operation_id: 77,
+                        request_id: 77,
+                        static_roster: ROSTER,
+                        kind: PlacementKind::Redistribute { nodes: vec![3] },
+                        phase: PlacementPhase::AwaitingMetadataMembership {
+                            include: 1 << 3,
+                            exclude: 0,
+                        },
+                        revision: 77,
+                        inflight: std::collections::BTreeSet::new(),
+                        moves_started: 0,
+                        moves_completed: 0,
+                        moves_abandoned: 0,
+                        created_at_us: 0,
+                    },
+                )
+                .is_none()
+        );
+        assert_eq!(open_cluster_change(&inner, THEIRS), Some(77));
     }
 
     /// Before a check reads the identity, as after a restart while the store

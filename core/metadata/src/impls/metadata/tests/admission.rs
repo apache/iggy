@@ -1838,3 +1838,106 @@ fn given_retained_source_primary_when_transition_cuts_or_confirms_should_reject_
     assert!(metadata.is_applied_settled_primary());
     assert!(metadata.applied_frontier().applied_settled_primary_hint());
 }
+
+#[compio::test]
+async fn given_pending_membership_changes_when_checking_maintain_voter_step_and_recovery_should_defer()
+ {
+    // `has_pending_cluster_change` must see `ReportClusterTransition` too.
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    assert!(!metadata.has_pending_cluster_change());
+    leave_pending(consensus, Operation::ReportClusterTransition);
+    assert!(metadata.has_pending_cluster_change());
+
+    // `MaintainNode` defers on pending membership ops, not unrelated stream DDL.
+    let maintain = ManageClusterRequest {
+        request_id: 41,
+        expected_revision: 0,
+        action: WireClusterAction::MaintainNode { node: 0 },
+    }
+    .to_bytes();
+    for (pending, expected) in [
+        (
+            Operation::ReportClusterTransition,
+            Err(IggyError::TransientNotAccepted),
+        ),
+        (
+            Operation::ManageClusterResolved,
+            Err(IggyError::TransientNotAccepted),
+        ),
+        (
+            Operation::CreateStream,
+            Ok(Operation::ManageClusterResolved),
+        ),
+    ] {
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            StreamsInner::new(),
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+        let consensus = metadata.consensus.as_ref().expect("consensus");
+        consensus.sequencer().set_sequence(1);
+        consensus.restore_commit_state(1, 1);
+        leave_pending(consensus, pending);
+        let result = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &maintain,
+            ))
+            .map(|prepare| prepare.header().operation);
+        assert_eq!(result, expected, "pending={pending:?}");
+    }
+
+    // `AdvancePlacement(MetadataVoters)` defers on pending membership ops too.
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    leave_pending(consensus, Operation::ManageClusterResolved);
+    let voter_step = ReportClusterTransitionRequest::AdvancePlacement {
+        operation_id: 20,
+        expected_revision: 20,
+        step: WirePlacementStep::MetadataVoters { primary: 0 },
+    };
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&voter_step)
+            .await,
+        Err(MetadataSubmitError::InProgress)
+    );
+}
+
+#[test]
+fn given_a_pending_origin_recovery_when_checking_refusal_silently_should_log_no_warning() {
+    let metadata = placement_metadata();
+    metadata.set_static_roster(3);
+    metadata
+        .applied_frontier()
+        .set_origin_recovery_pending(true);
+    let request = ManageClusterRequest {
+        request_id: 55,
+        expected_revision: 0,
+        action: WireClusterAction::MaintainNode { node: 0 },
+    };
+
+    let silent_events = server_common::tracing_capture::logged_events(|| {
+        assert!(metadata.is_refused_during_origin_recovery(&request));
+    });
+    assert_eq!(silent_events.len(), 0);
+
+    let refusal_events = server_common::tracing_capture::logged_events(|| {
+        assert_eq!(
+            metadata.refuse_during_origin_recovery(&request),
+            Err(IggyError::ClusterOriginRecoveryPending)
+        );
+    });
+    assert_eq!(refusal_events.len(), 1);
+}
