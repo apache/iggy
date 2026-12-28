@@ -155,6 +155,57 @@ async fn given_an_unsignalled_stop_when_cancelled_after_the_source_is_restored_s
     assert_eq!(world.snapshot().events, Vec::<Event>::new());
 }
 
+/// The same restored source while another voter is down. Closing the window
+/// would end the plan with the restored slot unprotected, so the cancel waits
+/// for the other voter and names it when the budget runs out.
+#[tokio::test(start_paused = true)]
+async fn given_an_unsignalled_stop_when_cancelled_while_another_voter_is_down_should_halt_on_that_voter()
+ {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.state().blocker = Some(ServerBlocker {
+        kind: ClusterOperationBlocker::UniqueRepairSource,
+        group: Some(4),
+        node: Some(NodeSlot(3)),
+    });
+    assert!(matches!(
+        controller.drive(false).await.unwrap(),
+        RollProgress::Halted(_)
+    ));
+    world.state().blocker = None;
+    world.state().nodes.get_mut(&NodeSlot(2)).unwrap().process = None;
+    let halted = controller.drive(true).await.unwrap();
+    assert!(
+        matches!(&halted, RollProgress::Halted(recovery) if recovery.cause == RecoveryCause::StopOutcomeUnknown),
+        "{halted:?}"
+    );
+    world.apply(Twist::ExternalRestart(NodeSlot(2)));
+    world.apply(Twist::Lose(NodeSlot(3)));
+    controller.request_cancel().unwrap();
+
+    let progress = controller.drive(true).await.unwrap();
+
+    let RollProgress::Halted(recovery) = &progress else {
+        panic!("expected a halt on node 3, got {progress:?}");
+    };
+    assert_eq!(
+        (recovery.slot, recovery.cause, recovery.choice),
+        (
+            Some(NodeSlot(3)),
+            RecoveryCause::AnotherNodeLost,
+            RecoveryChoice::RestoreNodeThenResume
+        ),
+        "{recovery}"
+    );
+    assert!(world.snapshot().active.is_some(), "the window stays open");
+    world.state().nodes.get_mut(&NodeSlot(3)).unwrap().lost = false;
+    let resumed = controller.drive(true).await.unwrap();
+    assert_eq!(resumed, RollProgress::Cancelled);
+    assert_eq!(world.snapshot().active, None);
+    assert_eq!(world.snapshot().events, Vec::<Event>::new());
+}
+
 /// The supervisor dies after it restarted slot 2 and a learner joins before
 /// the window closes. The resume must name the roster change instead of
 /// blaming the healthy restarted slot, and a cancel must close the window.

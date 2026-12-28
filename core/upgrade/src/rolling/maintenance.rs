@@ -106,16 +106,24 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                         ),
                     );
                 }
-                Ok(None) if cancelled => {
-                    // The request opened no window and the plan is cancelled.
-                    // Never dispatch the outstanding MaintainNode for a
-                    // cancelled plan: a fresh open would raise a window the
-                    // cancellation then has to close.
+                Ok(None) if cancelled && !uncertain => {
+                    // No copy of the request is in doubt, so dispatching the
+                    // outstanding MaintainNode would only raise a window the
+                    // cancellation has to close.
                     return self.withhold(
                         intent,
                         WithheldReason::Cancelled,
                         "the plan was cancelled before the window opened",
                     );
+                }
+                Ok(None) if cancelled => {
+                    match self
+                        .settle_doubtful_open(intent, revision, &mut uncertain)
+                        .await?
+                    {
+                        OpenProgress::Settled => return Ok(()),
+                        OpenProgress::Retry(failure) => failure,
+                    }
                 }
                 Ok(None) => match self.dispatch_open(intent, revision, &mut uncertain).await? {
                     OpenProgress::Settled => return Ok(()),
@@ -132,6 +140,46 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 );
             }
             self.pause().await;
+        }
+    }
+
+    /// Settle an open of a cancelled plan that found no window while an
+    /// earlier copy of its request is in doubt. One empty lookup proves
+    /// nothing then, because that copy can still open the window. Once the
+    /// membership revision moved past the one the request names, no copy can
+    /// apply any more, and a fresh empty lookup withholds the step. While the
+    /// revision stays, the same request goes out again, so the server settles
+    /// every copy at once, and the cancellation closes a window it opens.
+    async fn settle_doubtful_open(
+        &mut self,
+        intent: &StepIntent,
+        revision: MembershipRevision,
+        uncertain: &mut bool,
+    ) -> Result<OpenProgress, RollingError> {
+        let current = match self.cluster.members().await {
+            Ok(members) => members.revision,
+            Err(error) => return Ok(OpenProgress::Retry(error.to_string())),
+        };
+        if current == revision {
+            return self.dispatch_open(intent, revision, uncertain).await;
+        }
+        match self.cluster.operation_by_request(intent.request).await {
+            Ok(None) => {
+                self.withhold(
+                    intent,
+                    WithheldReason::Cancelled,
+                    &format!(
+                        "the plan was cancelled and the revision moved from {revision} to {current} before request {} opened a window",
+                        intent.request
+                    ),
+                )?;
+                Ok(OpenProgress::Settled)
+            }
+            Ok(Some(view)) => Ok(OpenProgress::Retry(format!(
+                "request {} started {}",
+                intent.request, view.operation
+            ))),
+            Err(error) => Ok(OpenProgress::Retry(error.to_string())),
         }
     }
 
@@ -201,6 +249,26 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             }
             Err(error) => Ok(OpenProgress::Retry(error.to_string())),
         }
+    }
+
+    /// Finish the local close that [`Self::forget_cancelled_window`] journaled
+    /// before the supervisor died. Only that close names no revision, and the
+    /// server had already cancelled its window, so the step replays as
+    /// withheld instead of reaching a close that needs a revision.
+    pub(super) fn replay_forgotten_window(
+        &mut self,
+        intent: &StepIntent,
+    ) -> Result<(), RollingError> {
+        let slot = intent.target.slot;
+        tracing::warn!(
+            slot = slot.0,
+            "Replaying the close of the window on {slot} that was cancelled outside the plan."
+        );
+        self.withhold(
+            intent,
+            WithheldReason::Cancelled,
+            "the window was cancelled outside the plan before any stop",
+        )
     }
 
     /// Record that the server cancelled the slot's window before any stop, so

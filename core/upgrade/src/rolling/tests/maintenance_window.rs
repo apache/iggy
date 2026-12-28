@@ -54,12 +54,13 @@ async fn given_an_uncertain_open_then_a_refusal_when_settling_should_open_on_ret
     );
 }
 
-/// A cancelled plan must never dispatch an outstanding `MaintainNode`. A crash
-/// before the open leaves the step outstanding with no window; cancelling and
-/// driving records the window withheld rather than opening one.
+/// A crash after the open was journaled leaves its request in doubt: the
+/// supervisor may have sent it. A cancel must not end the plan on one empty
+/// lookup while the revision still admits that copy. It sends the same request
+/// again, so at most one window opens, and closes that window.
 #[tokio::test(start_paused = true)]
-async fn given_a_cancelled_plan_with_an_outstanding_open_when_driving_should_withhold_it_unopened()
-{
+async fn given_a_cancelled_plan_with_an_outstanding_open_when_driving_should_settle_the_request_and_close_its_window()
+ {
     let world = world(3);
     let directory = TempDir::new().unwrap();
     let mut controller = planned(&world, directory.path(), None).await;
@@ -73,30 +74,32 @@ async fn given_a_cancelled_plan_with_an_outstanding_open_when_driving_should_wit
     let mut resumed = controller_over(&world, directory.path());
     resumed.request_cancel().unwrap();
 
-    let progress = resumed.drive(false).await.unwrap();
-
-    assert_eq!(progress, RollProgress::Cancelled);
-    let state = world.snapshot();
-    assert_eq!(
-        state.operations.len(),
-        0,
-        "a cancelled plan opened a window"
-    );
-    assert_eq!(state.active, None);
+    for _ in 0..3 {
+        let progress = resumed.drive(true).await.unwrap();
+        assert_eq!(progress, RollProgress::Cancelled);
+        let state = world.snapshot();
+        assert_eq!(state.operations.len(), 1, "one request opened one window");
+        assert_eq!(state.active, None, "the cancellation closed it");
+        assert_eq!(
+            state.events,
+            Vec::<Event>::new(),
+            "a cancelled plan stopped a node"
+        );
+    }
     assert!(matches!(
         open_outcomes(&resumed).last(),
-        Some(StepOutcome::Withheld {
-            reason: WithheldReason::Cancelled,
+        Some(StepOutcome::MaintenanceOpened {
+            operation: OperationId(1),
             ..
         })
     ));
 }
 
-/// Resuming a cancelled plan whose outstanding open never opened a window must
-/// record the window withheld, not opened, and every later resume stays
-/// cancelled instead of halting on a reopened window.
+/// The same doubtful request after the membership revision moved past it. No
+/// copy can apply any more, so a fresh empty lookup withholds the step without
+/// sending the request again.
 #[tokio::test(start_paused = true)]
-async fn given_a_cancelled_outstanding_open_when_resuming_should_record_it_withheld_and_stay_cancelled()
+async fn given_a_cancelled_outstanding_open_after_the_revision_moved_when_driving_should_withhold_it_unopened()
  {
     let world = world(3);
     let directory = TempDir::new().unwrap();
@@ -107,20 +110,24 @@ async fn given_a_cancelled_outstanding_open_when_resuming_should_record_it_withh
         () = world.crashed() => {}
     }
     drop(controller);
+    world.state().revision += 1;
     let mut resumed = controller_over(&world, directory.path());
     resumed.request_cancel().unwrap();
 
-    for _ in 0..3 {
-        let progress = resumed.drive(true).await.unwrap();
-        assert_eq!(progress, RollProgress::Cancelled);
-        let state = world.snapshot();
-        assert_eq!(
-            state.operations.len(),
-            0,
-            "a resume reopened a cancelled window"
-        );
-        assert_eq!(state.active, None);
-    }
+    let progress = resumed.drive(true).await.unwrap();
+
+    assert_eq!(progress, RollProgress::Cancelled);
+    let state = world.snapshot();
+    assert_eq!(
+        state.operations.len(),
+        0,
+        "a cancelled plan opened a window"
+    );
+    assert_eq!(
+        world.call_count(Call::Open),
+        1,
+        "the request went out again"
+    );
     assert!(matches!(
         open_outcomes(&resumed).last(),
         Some(StepOutcome::Withheld {
@@ -128,6 +135,39 @@ async fn given_a_cancelled_outstanding_open_when_resuming_should_record_it_withh
             ..
         })
     ));
+}
+
+/// The open timed out and the operator cancelled before the late copy landed.
+/// One empty lookup must not end the plan, because that copy could still open
+/// a window nobody closes. The request is settled and its window closed.
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_open_when_cancelled_before_a_late_copy_lands_should_not_end_on_one_empty_lookup()
+ {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    let active = controller.open_plan().unwrap();
+    world.state().cancellation =
+        Some((Call::Open, 1, directory.path().join(cancel_marker(&active))));
+    world.fault(Call::Open, 1, Fault::UncertainBefore);
+
+    let progress = controller.drive(false).await.unwrap();
+
+    assert_eq!(progress, RollProgress::Cancelled);
+    assert!(
+        !open_outcomes(&controller).iter().any(|outcome| matches!(
+            outcome,
+            StepOutcome::Withheld {
+                reason: WithheldReason::Cancelled,
+                ..
+            }
+        )),
+        "an open in doubt was withheld on one empty lookup"
+    );
+    let state = world.snapshot();
+    assert_eq!(state.operations.len(), 1);
+    assert_eq!(state.active, None, "the window stayed open");
+    assert_eq!(state.events, Vec::<Event>::new());
 }
 
 async fn cancel_window(world: &FakeWorld, operation: OperationId) {
@@ -210,4 +250,67 @@ async fn given_a_recorded_window_cancelled_by_an_operator_when_resuming_should_o
     }
     assert_rolled(&world, &default_order(3));
     assert_eq!(world.snapshot().operations.len(), 4);
+}
+
+/// The supervisor journaled the local close of a window cancelled outside the
+/// plan and died before it recorded the close withheld. That close names no
+/// revision, so a resume and a cancel must replay it instead of failing on it
+/// every time.
+#[tokio::test(start_paused = true)]
+async fn given_a_crash_after_journaling_the_close_of_a_cancelled_window_when_resuming_or_cancelling_should_replay_it()
+ {
+    for cancel in [false, true] {
+        let world = world(3);
+        let directory = TempDir::new().unwrap();
+        let mut controller = planned(&world, directory.path(), None).await;
+        world.state().blocker = Some(ServerBlocker {
+            kind: ClusterOperationBlocker::UniqueRepairSource,
+            group: Some(4),
+            node: Some(NodeSlot(3)),
+        });
+        let halted = controller.drive(false).await.unwrap();
+        assert!(matches!(halted, RollProgress::Halted(_)), "{halted:?}");
+        cancel_window(&world, OperationId(1)).await;
+        world.state().blocker = None;
+        let plan = controller.open_plan().unwrap();
+        let _: RecordSequence = controller
+            .journal
+            .append(JournalEntry::RecoveryCleared {
+                generation: plan.generation,
+            })
+            .unwrap();
+        let slot = default_order(3)[0];
+        let _forgotten: StepIntent = controller
+            .intend(
+                IntendedEffect::CloseMaintenance,
+                ExpectedPrior {
+                    operation: Some(OperationId(1)),
+                    ..ExpectedPrior::default()
+                },
+                StepTarget {
+                    slot,
+                    disk: planned_disk(&plan, slot).unwrap(),
+                    boot: Some(current_process(&plan, slot).unwrap().boot),
+                },
+            )
+            .unwrap();
+        drop(controller);
+        let mut resumed = controller_over(&world, directory.path());
+        if cancel {
+            resumed.request_cancel().unwrap();
+        }
+
+        let progress = resumed.drive(true).await.unwrap();
+
+        let expected = if cancel {
+            RollProgress::Cancelled
+        } else {
+            RollProgress::Completed
+        };
+        assert_eq!(progress, expected, "cancel {cancel}");
+        assert_eq!(world.snapshot().active, None, "cancel {cancel}");
+        if !cancel {
+            assert_rolled(&world, &default_order(3));
+        }
+    }
 }

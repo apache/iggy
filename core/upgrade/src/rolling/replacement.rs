@@ -21,9 +21,10 @@
 //! restored source while it closes a window, or a new plan can continue.
 
 use super::{
-    ClusterControl, ExecutorError, Gate, IntendedEffect, NodeSlot, PlanState, ProcessIdentity,
-    ProcessState, RecoveryCause, RecoveryChoice, RollingController, RollingError, RollingPlan,
-    SlotExecutor, StepIntent, StepOutcome, WithheldReason, current_process, pids,
+    ClusterControl, ExecutorError, Gate, IntendedEffect, MembersView, NodeHealth, NodeSlot,
+    PlanState, ProcessIdentity, ProcessState, RecoveryCause, RecoveryChoice, RollingController,
+    RollingError, RollingPlan, SlotExecutor, StepIntent, StepOutcome, WithheldReason,
+    closing_roster_gate, closing_unready_voter, current_process, disk_gate, pids,
 };
 use crate::journal::StepState;
 use tokio::time::Instant;
@@ -118,6 +119,64 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             detail,
         )?;
         Ok(true)
+    }
+}
+
+impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
+    /// The members once the source restored on `slot` is ready on the
+    /// metadata primary, or `None` after a halt. Closing its window ends the
+    /// protection of the restored slot, so every other current voter must be
+    /// ready first, as for a restart.
+    pub(super) async fn restored_members(
+        &mut self,
+        plan: &PlanState<RollingPlan>,
+        slot: NodeSlot,
+    ) -> Result<Option<MembersView>, RollingError> {
+        let deadline = Instant::now() + self.policy.rejoin_budget;
+        loop {
+            let Some(members) = self.verification_members(deadline, Some(slot)).await? else {
+                return Ok(None);
+            };
+            if let Some(Gate::Halt(cause, choice, detail)) =
+                closing_roster_gate(plan, &members).or_else(|| disk_gate(plan, &members, slot))
+            {
+                self.halt(Some(slot), cause, choice, detail)?;
+                return Ok(None);
+            }
+            let ready = members.primary
+                && members
+                    .member(slot)
+                    .is_some_and(|member| member.health == NodeHealth::Ready);
+            let lost = closing_unready_voter(plan, &members, Some(slot));
+            if ready && lost.is_none() {
+                return Ok(Some(members));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let (subject, cause, detail) = match lost {
+                    Some(lost) if ready => (
+                        lost,
+                        RecoveryCause::AnotherNodeLost,
+                        format!(
+                            "{lost} is not ready, so the window of the restored source on {slot} stays open"
+                        ),
+                    ),
+                    _ => (
+                        slot,
+                        RecoveryCause::NodeDidNotReturn,
+                        format!("restored source on {slot} did not become ready"),
+                    ),
+                };
+                self.halt(
+                    Some(subject),
+                    cause,
+                    RecoveryChoice::RestoreNodeThenResume,
+                    detail,
+                )?;
+                return Ok(None);
+            }
+            tokio::time::sleep(self.policy.poll_interval.min(remaining)).await;
+        }
     }
 }
 

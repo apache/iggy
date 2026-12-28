@@ -575,6 +575,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             IntendedEffect::StopProcess => self.settle_stop(intent, true).await,
             IntendedEffect::StartProcess { .. } => self.settle_start(intent, true).await,
             IntendedEffect::AwaitRejoin => self.settle_rejoin(intent).await,
+            IntendedEffect::CloseMaintenance if intent.expected.revision.is_none() => {
+                self.replay_forgotten_window(intent)
+            }
             IntendedEffect::CloseMaintenance => {
                 self.close_within(intent.target.slot, Some(intent)).await
             }
@@ -2234,35 +2237,8 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             self.supervisor_halt(slot, &error)?;
             return Ok(None);
         }
-        let deadline = Instant::now() + self.policy.rejoin_budget;
-        let members = loop {
-            let Some(members) = self.verification_members(deadline, Some(slot)).await? else {
-                return Ok(None);
-            };
-            if let Some(Gate::Halt(cause, choice, detail)) =
-                closing_roster_gate(plan, &members).or_else(|| disk_gate(plan, &members, slot))
-            {
-                self.halt(Some(slot), cause, choice, detail)?;
-                return Ok(None);
-            }
-            if members.primary
-                && members
-                    .member(slot)
-                    .is_some_and(|member| member.health == NodeHealth::Ready)
-            {
-                break members;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.halt(
-                    Some(slot),
-                    RecoveryCause::NodeDidNotReturn,
-                    RecoveryChoice::RestoreNodeThenResume,
-                    format!("restored source on {slot} did not become ready"),
-                )?;
-                return Ok(None);
-            }
-            tokio::time::sleep(self.policy.poll_interval.min(remaining)).await;
+        let Some(members) = self.restored_members(plan, slot).await? else {
+            return Ok(None);
         };
         if let Err(missing) = self.settled_evidence(plan, &members, replacement).await {
             self.halt_rejoin(slot, missing)?;
