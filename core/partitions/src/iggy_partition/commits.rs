@@ -1179,7 +1179,7 @@ where
         kinds: [bool; ConsumerKind::COUNT],
     ) -> [bool; ConsumerKind::COUNT] {
         let job = self.prepare_consumer_offset_directories(kinds);
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_directories(&result);
         result.failed
     }
