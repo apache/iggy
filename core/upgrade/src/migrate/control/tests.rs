@@ -908,6 +908,8 @@ struct Fake {
     source_only: bool,
     source_directories: Vec<PathBuf>,
     unreachable_destination: bool,
+    /// A file this double removes when it performs the effect.
+    remove_at: Option<(Effect, PathBuf)>,
 }
 
 impl Fake {
@@ -1007,6 +1009,11 @@ impl World for Fake {
         if self.fail == Some(intent.effect) {
             self.fail = None;
             return Err(MigrationError::Pending);
+        }
+        if let Some((effect, path)) = &self.remove_at
+            && *effect == intent.effect
+        {
+            fs::remove_file(path).expect("remove the file");
         }
         let digest = Digest::of(b"root");
         Ok(match intent.effect {
