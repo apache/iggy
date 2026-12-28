@@ -1502,8 +1502,9 @@ where
     }
 
     /// Answer every held send of `namespace` as not accepted: an earlier
-    /// send of the partition was, and its producer sends it again.
-    fn deny_delayed_fresh_sends(&self, namespace: IggyNamespace) {
+    /// send of the partition was, and its producer sends it again, or the
+    /// partition was dropped.
+    pub(crate) fn deny_delayed_fresh_sends(&self, namespace: IggyNamespace) {
         let denied = self.fresh_writes.delayed.borrow_mut().remove(&namespace);
         if let Some(denied) = denied {
             self.deny_delayed(denied);

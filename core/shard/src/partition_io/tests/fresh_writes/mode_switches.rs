@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::caps::{replace_partition, submit_send_of};
 use super::*;
 use crate::ConsumerAttachment;
 use consensus::build_reply_message_with;
@@ -526,6 +527,82 @@ async fn given_a_held_direct_send_when_the_backlog_passes_the_refusal_limit_shou
     .await;
 
     assert!(not_accepted(&held));
+}
+
+/// A send to a partition that does not place its batches waits here for the
+/// backlog, with no send waiting for its object, while the partition is
+/// deleted and created anew within one tick. The drop answers it as not
+/// accepted, so it does not reach the partition created in its place, whose
+/// first send commits.
+#[compio::test]
+async fn given_a_send_held_for_the_backlog_when_its_partition_is_replaced_within_a_tick_should_answer_it_at_once()
+ {
+    assert_replacement_answers_a_send_held_for_the_backlog(false).await;
+}
+
+/// The same for a partition that places its batches, whose send waits for
+/// the backlog among the delayed fresh sends.
+#[compio::test]
+async fn given_a_placed_send_delayed_for_the_backlog_when_its_partition_is_replaced_within_a_tick_should_answer_it_at_once()
+ {
+    assert_replacement_answers_a_send_held_for_the_backlog(true).await;
+}
+
+/// Hold a send of the partition [`namespace`] for its long-term backlog,
+/// with no send waiting for its object, then replace the partition.
+async fn assert_replacement_answers_a_send_held_for_the_backlog(places_batches: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+    if !places_batches {
+        give_publisher(&owner);
+        switch(&owner, false);
+    }
+
+    let replacing = pumped(&owner, async {
+        if !places_batches {
+            until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        }
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        assert_eq!(status(&first), 0);
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        let backlog = |owner: &IoTestShard| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+        };
+        until(&owner, |owner| backlog(owner).is_some()).await;
+        let backlog = backlog(&owner).unwrap();
+
+        // Near twice the limit, the send waits close to the longest delay.
+        owner.set_long_term_backlog_limit(backlog.div_ceil(2));
+        let held = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.metrics().long_term_backlog_value().1 == 1
+        })
+        .await;
+        let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
+        assert!(!held.is_empty(), "the drop answers the held send");
+        assert!(not_accepted(&held));
+
+        let replacing = submit_send_of(&owner, created_revision, 3, 100).await;
+        until(&owner, |_| !replacing.is_empty()).await;
+        replacing
+    })
+    .await;
+
+    assert_eq!(
+        status(&replacing),
+        0,
+        "the first send of the new partition commits"
+    );
 }
 
 /// [`placing_owner`] with an uploader and a rewrite that never ends, so a

@@ -808,7 +808,7 @@ async fn stored_index(uploader: &GatedUploader, attempt: usize) -> FreshIndex {
 ///
 /// Both land between two ticks of the shard, so no tick finds the namespace
 /// without a partition.
-async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
+pub(super) async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
     let partitions = owner.plane.partitions();
     let created_revision = partitions
         .get_by_ns(&namespace())
@@ -860,7 +860,7 @@ async fn replace_partition(owner: &IoTestShard, directory: &Path) -> u64 {
 
 /// [`submit_send_when_room`] to the incarnation of [`namespace`] created at
 /// `created_revision`.
-async fn submit_send_of(
+pub(super) async fn submit_send_of(
     owner: &IoTestShard,
     created_revision: u64,
     request: u64,
