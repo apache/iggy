@@ -180,7 +180,7 @@ async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_hist
         let log = config.get_messages_path(1, 1, 0, 0);
         let original = std::fs::read(&log).unwrap();
         let job = receiver.capture_segment_removal().unwrap();
-        let result = job.execute().await;
+        let result = job.execute(&receiver.storage()).await;
         assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
         std::fs::remove_dir(&chain).unwrap();
         std::fs::rename(saved_chain, &chain).unwrap();

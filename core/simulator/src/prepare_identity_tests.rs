@@ -83,13 +83,14 @@ fn given_a_request_projected_twice_at_one_op_and_timestamp_when_the_holder_of_th
     });
     let first_header = journaled(&sim, HOLDER, lost_op).expect("journaled above");
     sim.replica_crash(OLD_PRIMARY);
-    set_prepare_drops(&mut sim, false);
     isolate(&mut sim, HOLDER, true);
 
     step_until(&mut sim, "replicas 1 to 3 elected a view", |sim| {
         let (status, view, ..) = group_state(sim, INTERIM_PRIMARY, namespace);
         status == Status::Normal && view > 0
     });
+    // Filters run on delivery, even for prepares sent before the crash.
+    set_prepare_drops(&mut sim, false);
     for replica in [INTERIM_PRIMARY, SKIPPED[0], SKIPPED[1]] {
         assert!(
             journaled(&sim, replica, lost_op).is_none(),
@@ -106,8 +107,11 @@ fn given_a_request_projected_twice_at_one_op_and_timestamp_when_the_holder_of_th
         &mut sim,
         "the old primary rejoined without the first copy",
         |sim| {
-            let (status, view, ..) = group_state(sim, OLD_PRIMARY, namespace);
-            status == Status::Normal && view > 0 && journaled(sim, OLD_PRIMARY, lost_op).is_none()
+            let (status, view, applied, _) = group_state(sim, OLD_PRIMARY, namespace);
+            status == Status::Normal
+                && view > 0
+                && applied == committed
+                && journaled(sim, OLD_PRIMARY, lost_op).is_none()
         },
     );
     set_holder_link(&mut sim, false);

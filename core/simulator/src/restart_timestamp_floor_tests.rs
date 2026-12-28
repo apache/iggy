@@ -15,11 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A restarted primary never stamps a send below the log that it kept.
-//!
-//! The simulator rebuilds a partition from the log that its previous process
-//! retained instead of replaying the WAL, so it must lift the floor of prepare
-//! timestamps as a boot does.
+//! A restarted primary never stamps a send below the log it recovered from disk.
 
 use crate::Simulator;
 use crate::client::SimClient;
@@ -27,7 +23,7 @@ use crate::partition_repair_driver_tests::{sized_cluster, step_until_true};
 use crate::unservable_op_view_change_tests::namespace;
 use bytes::Bytes;
 use consensus::{PartitionsHandle, Status};
-use iggy_binary_protocol::Operation;
+use iggy_binary_protocol::{Operation, ReplyHeader};
 
 const SEED: u64 = 0x7153_F100;
 const SOLO: u8 = 0;
@@ -42,7 +38,7 @@ fn given_a_solo_partition_when_its_clock_steps_back_across_a_restart_should_stam
     let (mut sim, client) = sized_cluster(SEED, 1, 1);
     sim.init_partition(namespace);
     sim.register_client_with_primary(&client);
-    send(&mut sim, &client, "before");
+    let before = send(&mut sim, &client, "before");
 
     sim.replica_crash(SOLO);
     sim.set_clock_skew_micros(CLOCK_STEP_BACK_MICROS);
@@ -58,23 +54,22 @@ fn given_a_solo_partition_when_its_clock_steps_back_across_a_restart_should_stam
         }),
         "the partition never served again"
     );
-    send(&mut sim, &client, "after");
+    let after = send(&mut sim, &client, "after");
 
-    let stamps: Vec<u64> = sim
-        .partition_journaled_headers(usize::from(SOLO), namespace, 1..=u64::MAX)
-        .expect("the restarted replica hosts the partition")
-        .into_values()
-        .filter(|header| header.operation == Operation::SendMessages)
-        .map(|header| header.timestamp)
-        .collect();
-    assert_eq!(stamps.len(), 2, "both sends stay journaled: {stamps:?}");
+    assert_eq!(
+        after.op,
+        before.op + 1,
+        "the first send must survive the restart"
+    );
     assert!(
-        stamps[1] > stamps[0],
-        "the send after the restart went back in time: {stamps:?}"
+        after.timestamp > before.timestamp,
+        "the send after the restart went back in time: {} then {}",
+        before.timestamp,
+        after.timestamp
     );
 }
 
-fn send(sim: &mut Simulator, client: &SimClient, payload: &'static str) {
+fn send(sim: &mut Simulator, client: &SimClient, payload: &'static str) -> ReplyHeader {
     sim.discover_partition_contexts(client);
     let request = client.send_messages(namespace(), &[Bytes::from_static(payload.as_bytes())]);
     let reply = sim.await_setup_reply(
@@ -84,5 +79,10 @@ fn send(sim: &mut Simulator, client: &SimClient, payload: &'static str) {
         Operation::SendMessages,
         payload,
     );
-    assert_eq!(reply.header().status, 0, "{payload} was refused");
+    assert!(
+        reply.header().has_committed_result(),
+        "{payload} did not commit: {:?}",
+        reply.header()
+    );
+    *reply.header()
 }

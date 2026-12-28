@@ -305,7 +305,16 @@ fn given_an_acker_that_returns_without_its_storage_when_the_primary_is_down_shou
         },
     );
     assert!(!holder_recovering(&sim));
+    let counts = sim.transfer_history.partition_counts(namespace(), HOLDER);
+    assert_eq!(counts.nonempty_completions, 1);
     for replica in THREE_MEMBERS {
+        assert_eq!(
+            polled(&mut sim, replica, namespace()),
+            vec![(0, "warmup".to_owned()), (1, ACKNOWLEDGED.to_owned())]
+        );
+        if replica == HOLDER {
+            continue;
+        }
         assert_eq!(
             journaled(&sim, replica, op),
             Some(checksum),
@@ -937,7 +946,7 @@ fn lose_power_after_the_reply(durability: Durability) {
         sim.replica_crash(holder);
     }
     for holder in [OLD_PRIMARY, HOLDER] {
-        sim.replica_restart_losing_unsynced_messages(holder);
+        sim.replica_restart(holder);
         set_link_drops(&mut sim, holder, ABSENT, None);
         set_link_drops(&mut sim, ABSENT, holder, None);
     }

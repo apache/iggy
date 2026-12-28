@@ -35,6 +35,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::Instant;
@@ -47,26 +48,27 @@ use iggy_binary_protocol::{Command, Operation, PrepareHeader};
 use iggy_object_store::{
     FreshObjectId, FreshProofRow, ManifestSegment, ObjectPrefix, SegmentKey, SegmentObject,
 };
+use journal::durable_storage::{DurableStorage, OpenMode};
 use server_common::MESSAGE_ALIGN;
-use server_common::disk_io::{BytePermit, DataFile, DiskIo};
+use server_common::disk_io::{BytePermit, DiskIo};
 use server_common::iobuf::{Frozen, Owned};
 use server_common::send_messages::{
     decode_batch_slice, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
 };
 use tracing::{error, warn};
 
-use crate::RemoteSegments;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
 use crate::iggy_index_reader::IggyIndexReader;
 use crate::journal::MessageLookup;
 use crate::poll_plan::{
-    DiskFault, PartitionDirResolution, REPLY_TARGET, entry_names_batch, sooner,
+    DiskFault, LocalReads, PartitionDirResolution, REPLY_TARGET, entry_names_batch, sooner,
 };
 use crate::remote_blocks::{LocalFile, LocalSegment, NextSegment, PartitionReadSettings};
 use crate::remote_segments::{
     FRESH_READ_BYTES_MAX, FRESH_READ_GAP_BYTES, FreshReads, ReadPolicy, RemoteRange,
 };
 use crate::rewrite_share::RewriteShare;
+use crate::{RemoteSegments, WalFile, WalStorage};
 
 const PREPARE_HEADER_SIZE: usize = size_of::<PrepareHeader>();
 
@@ -173,7 +175,7 @@ impl LogBatch {
 /// What a poll of a placing partition reads, captured under the partition
 /// borrow so the read runs without it.
 pub struct PlacedReadPlan {
-    pub(crate) disk_io: DiskIo,
+    pub(crate) local: LocalReads,
     pub(crate) cache: Option<Rc<crate::ReadCache>>,
     pub(crate) partition_dir: PartitionDirResolution,
     /// Segments that hold a batch, in offset order.
@@ -514,8 +516,9 @@ impl PlacedReadPlan {
                 chunk_end += 1;
             }
             if open.as_ref().is_none_or(|(opened, _)| *opened != segment) {
-                let file =
-                    LocalFile::uncached(open_segment(directory, segment, self.disk_io).await?);
+                let file = LocalFile::uncached(
+                    open_segment(directory, segment, &self.local.storage).await?,
+                );
                 open = Some((segment, file));
             }
             let Some((_, file)) = &open else {
@@ -701,7 +704,7 @@ impl PlacedReadPlan {
     }
 
     fn local_readahead_target(&self, at: usize) -> Option<NextSegment<'_>> {
-        if self.disk_io != DiskIo::Direct || self.cache.is_none() {
+        if self.local.disk_io != DiskIo::Direct || self.cache.is_none() {
             return None;
         }
         let PartitionDirResolution::Resolved(directory) = &self.partition_dir else {
@@ -709,6 +712,7 @@ impl PlacedReadPlan {
         };
         let next = self.segments.get(at)?;
         Some(NextSegment::Local {
+            reads: &self.local,
             directory,
             start_offset: next.start_offset,
             segment: next.local,
@@ -737,7 +741,7 @@ impl PlacedReadPlan {
             ) {
                 continue;
             }
-            let file = open_segment(directory, segment.start_offset, self.disk_io).await?;
+            let file = open_segment(directory, segment.start_offset, &self.local.storage).await?;
             let next = self.local_readahead_target(at + 1);
             let file = if with_messages {
                 LocalFile::new(
@@ -746,12 +750,14 @@ impl PlacedReadPlan {
                     self.prefix,
                     segment.local,
                     self.read_settings.clone(),
+                    &self.local,
                 )
             } else {
                 LocalFile::uncached(file)
             };
             if !segment.holds_placed {
-                let start = local_index_entry(directory, segment, wanted).await;
+                let start =
+                    local_index_entry(directory, segment, wanted, &self.local.storage).await;
                 if with_messages {
                     walk_whole_segment(&file, segment, start, next, wanted, |header, prepare| {
                         taken.push(LogBatch::Whole { header, prepare });
@@ -828,7 +834,7 @@ impl PlacedReadPlan {
                 break;
             };
             let file = LocalFile::uncached(
-                open_segment(directory, segment.start_offset, self.disk_io).await?,
+                open_segment(directory, segment.start_offset, &self.local.storage).await?,
             );
             let count = segment.size / PLACED_BATCH_SIZE as u64;
             let mut index = first_reaching(&file, count, first).await?;
@@ -887,11 +893,12 @@ impl PlacedReadPlan {
                 break;
             };
             let file = LocalFile::uncached(
-                open_segment(directory, segment.start_offset, self.disk_io).await?,
+                open_segment(directory, segment.start_offset, &self.local.storage).await?,
             );
             if !segment.holds_placed {
                 let from_start = Wanted::reading_from(start, up_to);
-                let first_entry = local_index_entry(directory, segment, &from_start).await;
+                let first_entry =
+                    local_index_entry(directory, segment, &from_start, &self.local.storage).await;
                 walk_segment_headers(&file, segment, first_entry, |_, header| {
                     walked.pass(header);
                     Ok(header.base_offset <= up_to)
@@ -949,8 +956,9 @@ impl PlacedReadPlan {
         let Some(segment) = newest else {
             return Ok(0);
         };
-        let file =
-            LocalFile::uncached(open_segment(directory, segment.start_offset, self.disk_io).await?);
+        let file = LocalFile::uncached(
+            open_segment(directory, segment.start_offset, &self.local.storage).await?,
+        );
         let count = segment.size / PLACED_BATCH_SIZE as u64;
         let last = read_placed(&file, count.saturating_sub(1), 1).await?;
         Ok(last
@@ -973,10 +981,11 @@ impl PlacedReadPlan {
             .filter(|segment| segment.end_offset >= from && segment.start_offset <= up_to);
         for segment in segments {
             let file = LocalFile::uncached(
-                open_segment(directory, segment.start_offset, self.disk_io).await?,
+                open_segment(directory, segment.start_offset, &self.local.storage).await?,
             );
             if !segment.holds_placed {
-                let entry = local_index_entry(directory, segment, &start).await;
+                let entry =
+                    local_index_entry(directory, segment, &start, &self.local.storage).await;
                 walk_segment_headers(&file, segment, entry, |_, header| {
                     counted.take(header);
                     Ok(header.base_offset <= up_to)
@@ -1998,12 +2007,13 @@ async fn local_index_entry(
     directory: &str,
     segment: &PlacedSegment,
     wanted: &Wanted<'_>,
+    storage: &WalStorage,
 ) -> Option<IggyIndex> {
     let path = format!("{directory}/{:0>20}.index", segment.start_offset);
     let entry = match wanted.poll_offset() {
         Some(offset) if offset <= segment.start_offset => return None,
         Some(offset) => {
-            let reader = IggyIndexReader::new(&path).await.ok()?;
+            let reader = IggyIndexReader::open(storage, &path).await.ok()?;
             let entries = reader.entry_count().await.ok()?;
             reader.offset_lower_bound(entries, offset).await.ok()?
         }
@@ -2015,7 +2025,7 @@ async fn local_index_entry(
             // several batches can share a stamp: the walk starts at the
             // last entry stamped before it.
             let before = timestamp.checked_sub(1)?;
-            let reader = IggyIndexReader::new(&path).await.ok()?;
+            let reader = IggyIndexReader::open(storage, &path).await.ok()?;
             let entries = reader.entry_count().await.ok()?;
             reader.timestamp_lower_bound(entries, before).await.ok()?
         }
@@ -2026,10 +2036,10 @@ async fn local_index_entry(
 async fn open_segment(
     directory: &str,
     start_offset: u64,
-    disk_io: DiskIo,
-) -> Result<DataFile, DiskFault> {
+    storage: &WalStorage,
+) -> Result<WalFile, DiskFault> {
     let path = format!("{directory}/{start_offset:0>20}.log");
-    DataFile::open(&path, disk_io).await.map_err(|error| {
+    storage.open_data(Path::new(&path), OpenMode::Read).await.map_err(|error| {
         warn!(target: "iggy.partitions.diag", plane = "partitions", path, %error, "placed poll failed to open segment file");
         DiskFault::Retryable
     })

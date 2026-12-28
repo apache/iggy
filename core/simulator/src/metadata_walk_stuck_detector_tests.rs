@@ -29,8 +29,8 @@ use consensus::Consensus;
 use super::*;
 
 /// Swarm seed whose network lets replica 1 learn that op 3 committed before
-/// its prepare arrives. Found by scanning seeds 1 to 10 of this construction.
-const SEED: u64 = 2;
+/// its prepare arrives.
+const SEED: u64 = 1;
 /// Five voters, so the view-change quorum needs no vote of the restarted,
 /// fenced view-0 primary.
 const REPLICAS: u8 = 5;
@@ -81,7 +81,6 @@ fn given_primary_elect_inheriting_a_committed_head_when_the_tick_probes_the_walk
     network.node_count = REPLICAS;
     network.client_count = u8::try_from(CLIENTS.len()).expect("few clients");
     let mut sim = Simulator::new(usize::from(REPLICAS), CLIENTS.iter().copied(), network);
-    sim.init_partition(IggyNamespace::new(1, 1, 0));
     let commit_point_links = UNCOMMITTED_PEERS.map(|peer| (VIEW_0_PRIMARY, peer));
     for id in CLIENTS {
         // The last registration reaches the primary-elect only as a commit

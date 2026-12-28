@@ -25,6 +25,7 @@ use super::metadata_membership::{
 use super::placement_operations::{ClusterAction, assert_removed, run};
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
+use super::tiered_storage_fs::wait_for_identity_checks;
 use crate::server::geo_shadow_fs as shadow;
 use crate::server::http_client::{HttpClient, node_url};
 use crate::server::tiered_storage_fs::{
@@ -436,7 +437,7 @@ async fn given_a_geo_origin_partition_when_it_moves_should_keep_its_objects_and_
     let mut harness = cluster(envs);
     harness.start().await.expect("the cluster boots");
     let client = harness.tcp_root_client().await.expect("tcp root client");
-    let stored = seed_geo_origin(&client, GEO_STREAM, store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, GEO_STREAM, store.path()).await;
     let stream = Identifier::named(GEO_STREAM).expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
     move_geo_origin(&harness, &client, (&stream, &topic), store.path(), &stored).await;
@@ -462,7 +463,7 @@ async fn audit_fixed_count_origin_move() {
         origin.assert_running(node, slot);
     }
     let client = harness.tcp_root_client().await.expect("origin client");
-    let stored = seed_geo_origin(&client, "orders", store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, "orders", store.path()).await;
     let stream = Identifier::named("orders").expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
 
@@ -506,7 +507,13 @@ async fn audit_fixed_count_origin_move() {
     .await;
 }
 
-async fn seed_geo_origin(client: &IggyClient, stream_name: &str, store: &Path) -> Vec<String> {
+async fn seed_geo_origin(
+    harness: &TestHarness,
+    client: &IggyClient,
+    stream_name: &str,
+    store: &Path,
+) -> Vec<String> {
+    wait_for_identity_checks(harness, [true; NODES]).await;
     client
         .create_stream(stream_name, &StreamCreateOptions::default())
         .await

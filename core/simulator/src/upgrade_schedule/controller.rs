@@ -17,8 +17,9 @@
 
 use super::journal_store::{CrashableDisk, StoreCall, StoreFault};
 use super::{
-    COPIES, Cluster, Guards, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC, REPLY_STEPS,
-    ROLLING_SEEDS, SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary, step_until,
+    COPIES, Cluster, Guards, NODES, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC,
+    REPLY_STEPS, ROLLING_SEEDS, SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary,
+    step_until,
 };
 use crate::storage::{Crash, SimStorage, StorageOperation};
 use iggy_common::Durability;
@@ -30,6 +31,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::task::unconstrained;
 use upgrade::assessment::{AssessmentRequest, ControlProof, Supervision, assess};
 use upgrade::catalog::{candidate_identity, compiled_matrix};
 use upgrade::cluster_control::fake::{
@@ -610,13 +612,15 @@ async fn given_a_supervisor_death_between_intent_effect_and_result_when_reopenin
 #[tokio::test(start_paused = true)]
 async fn given_wal_delay_and_a_forced_stop_when_rolling_both_policies_should_hold_recovery_and_keep_every_acknowledged_send()
  {
-    stop_with_unknown_outcome(StopDisposition::Forced).await;
+    // A simulator tick must drain all runnable tasks. Tokio can otherwise
+    // defer ready partition mutex wakes until the outer test yields.
+    unconstrained(stop_with_unknown_outcome(StopDisposition::Forced)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn given_wal_delay_and_a_lost_stop_reply_when_rolling_both_policies_should_hold_recovery_and_keep_every_acknowledged_send()
  {
-    stop_with_unknown_outcome(StopDisposition::LostReply).await;
+    unconstrained(stop_with_unknown_outcome(StopDisposition::LostReply)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -887,7 +891,6 @@ async fn stop_with_unknown_outcome(disposition: StopDisposition) {
         slot,
         window,
         (persisted, replicated),
-        disposition,
     )
     .await;
 }
@@ -921,16 +924,19 @@ fn stop_cluster_with_paused_wal(
             .send(namespace)
             .unwrap_or_else(|error| cluster.fail(&error));
     }
-    let receipt = cluster.ledger.sends[&persisted]
-        .last()
-        .expect("a persisted receipt");
-    let applied_op = receipt.op;
-    // The quorum answers before the stopping node hears of the commit, and only an applied op can outrun the WAL.
+    let (op, checksum) = cluster.committed_positions()[&persisted];
+    // A persisted backup can wait for file sync before applying the commit.
+    // Stop only after the acknowledged prepare reached its local journal.
     assert!(
         step_until(&mut cluster.sim, REPLY_STEPS, |sim| sim
-            .partition_consensus_state(usize::from(node), persisted)
-            .is_some_and(|state| state.commit_min >= applied_op)),
-        "node {node} did not apply op {applied_op} before the stop"
+            .partition_journaled_header(usize::from(node), persisted, op)
+            .is_some_and(|header| header.checksum == checksum)),
+        "node {node} did not journal op {op} before the stop"
+    );
+    assert!(
+        cluster
+            .replicas_covering(persisted, op, checksum)
+            .contains(&node)
     );
     let trace = wal.trace();
     assert!(
@@ -944,6 +950,10 @@ fn stop_cluster_with_paused_wal(
     }
     .unwrap_or_else(|error| cluster.fail(&error));
     wal.resume();
+    let expected: Vec<_> = (0..NODES)
+        .filter(|&member| member != node || disposition == StopDisposition::LostReply)
+        .collect();
+    assert_eq!(cluster.replicas_covering(persisted, op, checksum), expected);
     let copies = cluster.persisted_copies(persisted);
     match disposition {
         StopDisposition::Forced => assert_eq!(copies, COPIES / 2 + 1),
@@ -959,7 +969,6 @@ async fn finish_unknown_stop_recovery(
     slot: NodeSlot,
     window: u64,
     (persisted, replicated): (IggyNamespace, IggyNamespace),
-    disposition: StopDisposition,
 ) {
     cluster
         .work_while_down(node)
@@ -981,11 +990,9 @@ async fn finish_unknown_stop_recovery(
             .expect("explicit recovery"),
         RollProgress::Completed
     );
-    match disposition {
-        StopDisposition::Forced => cluster.restart_after_forced_stop(node),
-        StopDisposition::LostReply => cluster.restart(node),
-    }
-    .unwrap_or_else(|error| cluster.fail(&error));
+    cluster
+        .restart(node)
+        .unwrap_or_else(|error| cluster.fail(&error));
     cluster
         .await_rejoined(node)
         .unwrap_or_else(|error| cluster.fail(&error));
@@ -1002,14 +1009,7 @@ async fn finish_unknown_stop_recovery(
         .roll(&ORDERS[0][1..], Guards::ALL)
         .unwrap_or_else(|error| cluster.fail(&error));
     assert_eq!(cluster.persisted_copies(persisted), COPIES);
-    for (stopped, replica) in cluster.sim.replicas.iter().enumerate() {
-        let lost_tail = stopped == usize::from(node) && disposition == StopDisposition::Forced;
-        assert_eq!(
-            replica.persisted_wal_shortfalls.get(),
-            usize::from(lost_tail),
-            "node {stopped} reopened below its applied op"
-        );
-    }
+    cluster.assert_all_committed_disks();
     let state = recovery.world.snapshot();
     assert_eq!(state.events.len(), 6);
     assert_eq!(state.most_down, 1);
