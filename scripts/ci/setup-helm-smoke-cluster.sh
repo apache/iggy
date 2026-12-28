@@ -90,7 +90,7 @@ nodes:
 EOF
 
 cluster_exists=false
-if kind get clusters | grep -Fxq "$HELM_SMOKE_KIND_NAME"; then
+if grep -Fxq "$HELM_SMOKE_KIND_NAME" < <(kind get clusters); then
   cluster_exists=true
 fi
 

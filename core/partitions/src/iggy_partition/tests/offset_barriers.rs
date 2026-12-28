@@ -32,6 +32,7 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
             partition.runtime_options.consumer_offset_durability =
                 iggy_common::Durability::Persisted;
             partition.stats.increment_messages_count(1);
+            partition.note_committed_seeded();
             partition.set_io_notifier(
                 Rc::new(|_, _| {}),
                 crate::largest_legal_job_charge().unwrap(),
@@ -354,6 +355,7 @@ async fn given_offset_phases_when_barrier_settles_should_publish_ordered_effects
                     if writes_offset {
                         written_offsets.push(
                             crate::offset_storage::read_offset_max(
+                                &partition.storage(),
                                 path.to_str().unwrap(),
                                 u64::MIN,
                             )

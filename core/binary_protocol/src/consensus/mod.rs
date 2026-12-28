@@ -43,6 +43,7 @@ mod consumer_session;
 mod error;
 mod header;
 mod operation;
+mod prepare_body;
 mod primary_rebalance;
 mod reply_result;
 mod request;
@@ -59,19 +60,20 @@ pub use consumer_session::{
 };
 pub use error::ConsensusError;
 pub use header::{
-    CHECKSUM_UNSEALED, CONFIGURATION_EPOCH_OFFSET, CommitHeader, CommitReplyHeader,
-    ConsensusHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader, EvictionReason,
-    ForwardCompletionHeader, ForwardLogoutHeader, ForwardLogoutOutcome, ForwardLogoutResultHeader,
-    ForwardRegisterHeader, ForwardRegisterOutcome, ForwardRegisterResultHeader, GenericHeader,
-    HEADER_SIZE, LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX,
-    PrepareHeader, PrepareOkHeader, PrepareProgressHeader, RESERVED_COMMAND_LEN,
-    RepairPrepareHeader, RepairRangeReplyHeader, ReplyHeader, RequestHeader, RequestPreparesHeader,
-    RequestStartViewHeader, RequestStateChunkHeader, RequestStateTransferHeader,
-    RoutedRequestHeader, SIZE_FIELD_OFFSET, StartViewChangeHeader, StartViewHeader,
-    StateChunkHeader, StateTransferTargetHeader, frame_body, frame_checksum_bytes,
-    prepare_identity_checksum_bytes, read_size_field,
+    AUTO_COMMIT_CLIENT_ID, CHECKSUM_UNSEALED, CONFIGURATION_EPOCH_OFFSET, CommitHeader,
+    CommitReplyHeader, ConsensusHeader, DVC_HEADERS_MAX, DoViewChangeHeader, EvictionHeader,
+    EvictionReason, ForwardCompletionHeader, ForwardLogoutHeader, ForwardLogoutOutcome,
+    ForwardLogoutResultHeader, ForwardRegisterHeader, ForwardRegisterOutcome,
+    ForwardRegisterResultHeader, GenericHeader, HEADER_SIZE, LIFECYCLE_BATCH_HEADER_SIZE,
+    LIFECYCLE_COMPLETION_SIZE, LIFECYCLE_COMPLETIONS_MAX, PrepareHeader, PrepareOkHeader,
+    PrepareProgressHeader, RESERVED_COMMAND_LEN, RepairPrepareHeader, RepairRangeReplyHeader,
+    ReplyHeader, RequestHeader, RequestPreparesHeader, RequestStartViewHeader,
+    RequestStateChunkHeader, RequestStateTransferHeader, RoutedRequestHeader, SIZE_FIELD_OFFSET,
+    StartViewChangeHeader, StartViewHeader, StateChunkHeader, StateTransferTargetHeader,
+    frame_body, frame_checksum_bytes, prepare_identity_checksum_bytes, read_size_field,
 };
 pub use operation::Operation;
+pub use prepare_body::{BodyChecksum, prepare_body_checksum};
 pub use primary_rebalance::{PrimaryRebalanceHeader, PrimaryRebalanceKind};
 pub use reply_result::{
     REJECTION_SECTION_LEN, RESULT_COUNT_LEN, RESULT_ENTRY_LEN, result_code, result_section_len,

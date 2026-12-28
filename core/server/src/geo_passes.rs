@@ -60,7 +60,7 @@ pub struct GeoPasses {
     /// Shard 0 only.
     link_positions: LinkPositionLister,
     /// When the next pass over the partitions of geo topics may be staged,
-    /// in microseconds since the Unix epoch.
+    /// on the bus's monotonic clock.
     next_topic_object_check_at: Cell<u64>,
 }
 
@@ -79,12 +79,14 @@ impl GeoPasses {
         }
     }
 
-    /// Run each pass that is due at `now`. A pass starts its work in a
-    /// detached task on the shard's bus.
+    /// Run each pass that is due at `monotonic_now`, stamping objects with
+    /// wall-clock `now`. A pass starts its work in a detached task on the
+    /// shard's bus.
     pub fn pass<B, MJ, S, SB>(
         &self,
         shard: &Rc<ShellShard<B, MJ, S, SB>>,
         now: IggyTimestamp,
+        monotonic_now: u64,
         place: NodePlace,
     ) where
         B: ShellBus + Unpin,
@@ -93,12 +95,12 @@ impl GeoPasses {
         S: 'static,
         SB: SuperblockStore + 'static,
     {
-        self.geo_topics.pass(shard, now);
-        self.shadow_topics.pass(shard, now);
-        self.peer_manifests.pass(shard, now, place);
-        self.peer_positions.pass(shard, now, place);
-        self.link_positions.pass(shard, now, place);
-        self.stage_topic_object_checks(shard, now);
+        self.geo_topics.pass(shard, now, monotonic_now);
+        self.shadow_topics.pass(shard, now, monotonic_now);
+        self.peer_manifests.pass(shard, now, monotonic_now, place);
+        self.peer_positions.pass(shard, monotonic_now, place);
+        self.link_positions.pass(shard, monotonic_now, place);
+        self.stage_topic_object_checks(shard, monotonic_now);
     }
 
     /// Cancel the tasks in flight and forget what the passes read.
@@ -125,17 +127,17 @@ impl GeoPasses {
     fn stage_topic_object_checks<B, MJ, S, SB>(
         &self,
         shard: &ShellShard<B, MJ, S, SB>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
     ) where
         B: ShellBus,
         SB: SuperblockStore,
     {
-        if now.as_micros() < self.next_topic_object_check_at.get() {
+        if monotonic_now < self.next_topic_object_check_at.get() {
             return;
         }
         let wait = u64::try_from(TOPIC_OBJECT_RETRY.as_micros()).unwrap_or(u64::MAX);
         self.next_topic_object_check_at
-            .set(now.as_micros().saturating_add(wait));
-        shard.request_check_topic_objects(now);
+            .set(monotonic_now.saturating_add(wait));
+        shard.request_check_topic_objects(monotonic_now);
     }
 }

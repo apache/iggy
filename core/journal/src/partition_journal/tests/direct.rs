@@ -147,6 +147,28 @@ async fn given_unaligned_inline_bodies_when_migrating_should_restore_the_tail_re
     assert!(metadata.blocks() * segment_durability::FILE_BLOCK_BYTES >= MAX_SIZE);
 }
 
+/// Hashing in turns needs no direct file, only the flag.
+#[compio::test]
+async fn given_a_batch_near_a_turn_boundary_when_read_buffered_or_direct_should_match_its_seal() {
+    for blob_len in [
+        DIRECT_BYTES_PER_TURN - 1,
+        DIRECT_BYTES_PER_TURN,
+        DIRECT_BYTES_PER_TURN + 1,
+        2 * DIRECT_BYTES_PER_TURN + 17,
+    ] {
+        let prepare = segment_prepare(1, 0, 0, BATCH_HEADER_SIZE + blob_len);
+        let header = *prepare.header();
+        for direct in [false, true] {
+            let checksum =
+                super::super::direct::body_checksum(&header, prepare.as_slice(), direct).await;
+            assert_eq!(
+                checksum, header.checksum_body,
+                "blob={blob_len} direct={direct}"
+            );
+        }
+    }
+}
+
 #[compio::test]
 async fn given_large_unaligned_bodies_when_reloading_direct_should_yield_and_check_the_last_byte() {
     const SIZE: usize = 2 * DIRECT_BYTES_PER_TURN + 17;

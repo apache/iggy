@@ -120,6 +120,7 @@ async fn given_paused_walk_with_resident_next_op_when_stall_rounds_pass_should_k
     primary.set_view(REPAIR_VIEW);
     primary.set_log_view(REPAIR_VIEW);
     primary.init();
+    primary.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         primary,
@@ -182,6 +183,7 @@ async fn given_held_suffix_head_above_commit_point_when_peer_stays_silent_should
     primary.set_view(REPAIR_VIEW);
     primary.set_log_view(REPAIR_VIEW);
     primary.init();
+    primary.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         primary,

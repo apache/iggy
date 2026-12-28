@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::replication::PrepareSource;
 use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
     committed_reply_body, segment_holding,
 };
 use crate::journal::MessageLookup;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
+use consensus::client_table::is_partition_receipt_operation;
 use consensus::{
     Consensus, LocalRequestOrder, PartitionDiagEvent, Pipeline, PlaneKind, ReplicaLogContext,
     RequestLogEvent, Sequencer, SimEventKind, build_reply_from_request, emit_partition_diag,
@@ -37,7 +39,7 @@ use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
-use server_common::send_messages::{ChecksumMode, convert_request_message};
+use server_common::send_messages::{ChecksumMode, convert_request_message, validated_request_size};
 use server_common::sharding::IggyNamespace;
 
 use std::ops::ControlFlow;
@@ -47,6 +49,7 @@ use tracing::warn;
 /// source the partition's log comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestSource {
+    ReceiptOnly,
     /// A client of this cluster.
     Client,
     /// The node's upload path, with a placed batch.
@@ -72,6 +75,13 @@ where
         match query {
             MessageLookup::Offset { offset, .. } => {
                 let segment_index = segment_holding(segments, *offset);
+                if let [previous, next, ..] = &segments[segment_index..]
+                    && *offset > previous.end_offset
+                    && next.starts_after_gap
+                {
+                    // The marked gap contains no messages. Its predecessor may be offline.
+                    return (segment_index + 1, 0, None);
+                }
                 let entry = self
                     .log
                     .segment_indexes(segment_index)
@@ -127,6 +137,24 @@ where
         self.release_send_space();
     }
 
+    /// Resolve a retry during an export without admitting a new write.
+    pub async fn migration_receipt(
+        &self,
+        message: Message<RoutedRequestHeader>,
+    ) -> Option<Message<ReplyHeader>> {
+        if !is_partition_receipt_operation(message.header().operation)
+            || is_auto_commit_client(message.header().client)
+        {
+            return None;
+        }
+        let (sender, receiver) = consensus::oneshot_channel();
+        drop(
+            self.request_disposition(message, &mut Some(sender), RequestSource::ReceiptOnly)
+                .await,
+        );
+        receiver.await.ok()
+    }
+
     /// [`Self::on_request`] for the `SendMessages` request of a client whose
     /// batch this node stored in the object store: the request carries the
     /// client's header and a placed batch in place of its messages.
@@ -170,6 +198,7 @@ where
             || consensus.is_follower()
             || !consensus.is_normal()
             || consensus.is_transferring()
+            || consensus.needs_superblock_persist()
     }
 
     /// Whether a send may go to the object store for this partition now: the
@@ -182,6 +211,10 @@ where
     /// it stores a send's messages, and again before it hands the request
     /// over.
     ///
+    /// A group with an [open cut](Self::open_cut), or one draining for one,
+    /// takes none: the object of a send staged before the cut would keep a
+    /// claim on offsets of the partition under a view the cut moved past.
+    ///
     /// It does not ask whether the partition places its next send: a send
     /// that was uploading when the partition stopped placing still commits
     /// as placed.
@@ -191,6 +224,8 @@ where
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
             && !self.holds_whole_batches_above_the_stored_floor()
+            && self.handover_drain.is_none()
+            && !self.has_open_cut()
     }
 
     /// Whether a send would go to the object store for this partition but
@@ -203,6 +238,8 @@ where
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
             && self.holds_whole_batches_above_the_stored_floor()
+            && self.handover_drain.is_none()
+            && !self.has_open_cut()
     }
 
     /// Whether this replica proves the placed batches its partition
@@ -296,7 +333,9 @@ where
         };
 
         match disposition {
-            Disposition::Replicate(prepare) => self.on_replicate(prepare).await,
+            Disposition::Replicate(prepare) => {
+                self.replicate(prepare, PrepareSource::Projected).await;
+            }
             Disposition::NoAck {
                 request_header,
                 kind,
@@ -339,11 +378,10 @@ where
             },
         );
 
-        let message = self.convert_admitted_request(namespace, message, source)?;
+        let (message, frame_bytes) = self.convert_admitted_request(namespace, message, source)?;
         self.refuse_unavailable_request(&message, reply, source)
             .await?;
 
-        let frame_bytes = Self::prepared_request_size(&message);
         self.refuse_unready_history(&message, reply).await?;
         self.refuse_owner_retirement(&message, reply).await?;
         self.admit_history_transition(&message, reply).await?;
@@ -375,6 +413,12 @@ where
         // and admits an unmarked id inside it instead of absorbing it.
         if !is_auto_commit_client(client_id) {
             self.refuse_duplicate_request(&message, reply, client_id, request)
+                .await?;
+            if source == RequestSource::ReceiptOnly {
+                return ControlFlow::Break(());
+            }
+            self.refuse_during_coordination(&message, reply).await?;
+            self.refuse_missing_retry_capacity(&message, reply, client_id)
                 .await?;
         }
 
@@ -408,15 +452,35 @@ where
         .await
     }
 
-    /// The admitted form of `message`: a wire-form `SendMessages` is converted,
+    /// The admitted form of `message` and its prepared frame size: a wire-form
+    /// `SendMessages` is converted (or validated in place for `ReceiptOnly`),
     /// and every other request is taken as it is.
     fn convert_admitted_request(
         &self,
         namespace: IggyNamespace,
         message: Message<RoutedRequestHeader>,
         source: RequestSource,
-    ) -> ControlFlow<(), Message<RoutedRequestHeader>> {
+    ) -> ControlFlow<(), (Message<RoutedRequestHeader>, usize)> {
         let consensus = self.consensus();
+        if source == RequestSource::ReceiptOnly
+            && message.header().operation == Operation::SendMessages
+        {
+            return match validated_request_size(namespace, &message) {
+                Ok(frame_bytes) => ControlFlow::Continue((message, frame_bytes)),
+                Err(error) => {
+                    emit_partition_diag(
+                        tracing::Level::WARN,
+                        &PartitionDiagEvent::new(
+                            ReplicaLogContext::from_consensus(consensus, PlaneKind::Partitions),
+                            "failed to convert send_messages request",
+                        )
+                        .with_operation(Operation::SendMessages)
+                        .with_error(error.to_string()),
+                    );
+                    ControlFlow::Break(())
+                }
+            };
+        }
         let message = if matches!(source, RequestSource::Placed | RequestSource::Linked) {
             message
         } else if message.header().operation == Operation::SendMessages {
@@ -444,7 +508,8 @@ where
         } else {
             message
         };
-        ControlFlow::Continue(message)
+        let frame_bytes = Self::prepared_request_size(&message);
+        ControlFlow::Continue((message, frame_bytes))
     }
 
     /// Deny a request that this replica cannot admit now: it is a backup, the
@@ -517,23 +582,8 @@ where
             .await;
             return ControlFlow::Break(());
         }
-        let coordination_refusal = self
-            .handover_refusal(message)
-            .map(|refusal| (IggyError::TransientNotAccepted, refusal))
-            .or_else(|| {
-                self.migration_seal_refusal(message)
-                    .map(|refusal| (IggyError::ClusterOperationActive, refusal))
-            });
-        if let Some((error, refusal)) = coordination_refusal {
-            Self::send_partition_deny_or_log(
-                consensus,
-                message.header(),
-                error.as_code(),
-                refusal,
-                reply.take(),
-            )
-            .await;
-            return ControlFlow::Break(());
+        if is_auto_commit_client(message.header().client) {
+            self.refuse_during_coordination(message, reply).await?;
         }
         // Behind a whole batch no stored manifest lists yet, a placed one
         // would be lost with it in an origin recovery. The rewrite
@@ -567,6 +617,32 @@ where
                 message.header(),
                 IggyError::TransientNotAccepted.as_code(),
                 "non-primary transient reply send failed",
+                reply.take(),
+            )
+            .await;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    async fn refuse_during_coordination(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) -> ControlFlow<()> {
+        let coordination_refusal = self
+            .handover_refusal(message)
+            .map(|refusal| (IggyError::TransientNotAccepted, refusal))
+            .or_else(|| {
+                self.migration_seal_refusal(message)
+                    .map(|refusal| (IggyError::ClusterOperationActive, refusal))
+            });
+        if let Some((error, refusal)) = coordination_refusal {
+            Self::send_partition_deny_or_log(
+                self.consensus(),
+                message.header(),
+                error.as_code(),
+                refusal,
                 reply.take(),
             )
             .await;
@@ -1026,8 +1102,8 @@ where
         ControlFlow::Continue(consumer_offset)
     }
 
-    /// Answer a request that is in flight or committed already from the
-    /// session's dedup slice, and deny one the slice has no room to protect.
+    /// Answer a request that is committed already or in flight from the
+    /// session's dedup slice.
     async fn refuse_duplicate_request(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -1036,6 +1112,8 @@ where
         request: u64,
     ) -> ControlFlow<()> {
         let consensus = self.consensus();
+        self.answer_dedup_status(message, reply, client_id, request)
+            .await?;
         if let Some((pending_session, pending_request, pending_operation)) =
             consensus.pending_request(client_id)
         {
@@ -1058,8 +1136,17 @@ where
             .await;
             return ControlFlow::Break(());
         }
-        self.answer_dedup_status(message, reply, client_id, request)
-            .await?;
+        ControlFlow::Continue(())
+    }
+
+    /// Deny a new request whose client has no room in the dedup retry table.
+    async fn refuse_missing_retry_capacity(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
+        client_id: u128,
+    ) -> ControlFlow<()> {
+        let consensus = self.consensus();
         if !consensus.has_retry_capacity(&self.dedup, client_id) {
             Self::send_partition_deny_or_log(
                 consensus,
@@ -1177,8 +1264,8 @@ where
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
-                "data disk is below its free-space reserve",
+                IggyError::FreeSpaceReserveReached.as_code(),
+                "the batch would take the data disk below its free-space reserve",
                 reply.take(),
             )
             .await;
@@ -1218,10 +1305,14 @@ where
     ) -> ControlFlow<(), Message<RoutedRequestHeader>> {
         let consensus = self.consensus();
         // A group's offsets wait for its installation, or they would land
-        // behind the install under the old owner token. The latch names only
-        // the last install, so after a view change every group waits for the
+        // behind the install under the old owner token. An external group has
+        // no owner token, but the install can be the fence of its deletion.
+        // The deletion removes the offsets of the group after that, and with
+        // them an acknowledged one behind the fence. The latch names only the
+        // last install, so after a view change every group waits for the
         // barrier.
-        if let Some((ConsumerKind::ConsumerGroup, consumer_id, _, _)) = consumer_offset
+        if let Some((ConsumerKind::ConsumerGroup | ConsumerKind::ExternalGroup, consumer_id, _, _)) =
+            consumer_offset
             && (self
                 .pending_owner_install
                 .get()
@@ -1536,6 +1627,7 @@ where
             if !self.consensus.is_primary()
                 || !self.consensus.is_normal()
                 || self.consensus.is_transferring()
+                || self.consensus.needs_superblock_persist()
                 || self.fatal.is_some()
             {
                 break;
@@ -1585,7 +1677,7 @@ where
             }
             let prepare = self.pipeline_local_request(request.message, reply_sender, order);
             promoted += 1;
-            self.on_replicate(prepare).await;
+            self.replicate(prepare, PrepareSource::Projected).await;
             self.release_send_space();
             drop(context);
         }
@@ -1718,8 +1810,8 @@ where
             return ControlFlow::Break(
                 self.deny_queued_request(
                     header,
-                    IggyError::TransientNotAccepted.as_code(),
-                    "data disk fell below its free-space reserve",
+                    IggyError::FreeSpaceReserveReached.as_code(),
+                    "the batch would now take the data disk below its free-space reserve",
                     reply_sender.take(),
                     consecutive_denials,
                 )
@@ -1873,6 +1965,7 @@ where
                 && self.consensus.is_primary()
                 && self.consensus.is_normal()
                 && !self.consensus.is_transferring()
+                && !self.consensus.needs_superblock_persist()
                 && !self.consensus.pipeline_is_full()
                 && self.consensus.with_pipeline(|pipeline| {
                     pipeline.request_head().is_some_and(|request| {

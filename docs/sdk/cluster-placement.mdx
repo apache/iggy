@@ -81,7 +81,9 @@ Redistribution onto bound learners first promotes them to metadata voters, then 
 
 ### Wait for a move to settle
 
-During `staging`, a bound learner can copy the source history. The source keeps serving writes until the target voters and their disks are eligible for the cut. The cut is the last operation the source accepts. The target starts from that history and commits a confirmation.
+During `staging`, a bound learner can copy the source history. The source keeps serving writes until the target voters and their disks are eligible for the cut. The cut is the last operation the source accepts. When some of the source voters stay, the move leaves `staging` only after a target node holds the cut on disk. The target starts from that history and commits a confirmation.
+
+From the cut until the target takes over, the partition refuses writes, polls and offset reads with `TransientNotAccepted`. Clients can retry them. A move that waits for a target node to hold the cut still shows `staging` and no cut, although the partition is already unavailable. If the wait passes 10 seconds, the source primary logs a warning that names the target nodes. Restore one of them to let the move continue. The partition serves again once a quorum of the target voters is up.
 
 A cancellation request can race the cut. Only one decision can commit in the source log. If cancellation wins, the move becomes `abandoned` and the source keeps serving. If the cut wins, the target must finish the handover. If the source loses quorum before either decision, restore its voters and query the same operation again. A timeout does not tell you which request won.
 
@@ -111,9 +113,9 @@ When a group's store prevents a move, `store_blocker` names the reporting node. 
 | --- | --- | --- |
 | `no_eligible_destination` | No node can take the group's copy under its factor and rack rules. | Add a node, or cancel. |
 | `failure_budget` | The step would leave the group below its margin. | Restore a node, wait, or cancel. |
-| `unavailable_voter` | A required voter is unreachable, unready or has an out-of-sync copy. | Check the named node and group, wait for recovery or cancel. |
+| `unavailable_voter` | A required voter is unreachable, unready or has an out-of-sync copy. Maintenance reports it for the current voters of a partition or of the metadata group when they cannot spare the node, and no voter change is involved. An operation that changes the metadata voters reports it with the metadata group when the next group cannot write and elect without the named node. That change has not reached its cut yet. | Check the named node and group, wait for recovery or cancel. |
 | `group_busy` | A move, create or delete holds the group, or the stop scan is incomplete or waiting for a current report. | Leave the node running. Wait for fresh evidence or cancel. |
-| `awaiting_metadata_membership` | The metadata voters have not reached the set the operation needs. | Wait, or cancel. |
+| `awaiting_metadata_membership` | A metadata voter change that the operation needs is authorized or running, and no voter is known to block it. Maintenance never reports it. | Wait, or cancel. |
 | `awaiting_moves` | Moves the operation started are still running. | Wait, or cancel. |
 | `primary_duties` | The node still leads partitions or the metadata group. | Wait, or cancel. |
 | `rack_loss` | Stopping the node leaves a group on one rack. | Restore a node, wait, or cancel. |

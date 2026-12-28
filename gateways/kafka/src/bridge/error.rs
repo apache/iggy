@@ -25,9 +25,10 @@ use crate::cluster_id::InvalidClusterId;
 use crate::protocol::api::{
     ERROR_COORDINATOR_LOAD_IN_PROGRESS, ERROR_INVALID_PARTITIONS, ERROR_INVALID_PRODUCER_EPOCH,
     ERROR_INVALID_REPLICATION_FACTOR, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION,
-    ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_OUT_OF_ORDER_SEQUENCE_NUMBER, ERROR_POLICY_VIOLATION,
-    ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_ALREADY_EXISTS, ERROR_TOPIC_AUTHORIZATION_FAILED,
-    ERROR_UNKNOWN_PRODUCER_ID, ERROR_UNKNOWN_SERVER_ERROR, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    ERROR_KAFKA_STORAGE_ERROR, ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_OUT_OF_ORDER_SEQUENCE_NUMBER,
+    ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_ALREADY_EXISTS,
+    ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_PRODUCER_ID, ERROR_UNKNOWN_SERVER_ERROR,
+    ERROR_UNKNOWN_TOPIC_OR_PARTITION,
 };
 
 /// Errors from the `IggyBridge`: connection lifecycle, config, and Iggy SDK calls.
@@ -55,9 +56,6 @@ pub enum BridgeError {
     /// call may still land: 7, like `IggyError::TransientNotCommitted`.
     #[error("bridge call timed out waiting for a reply from Iggy")]
     Timeout,
-    /// The connection broke during a send, and the SDK does not replay it. It may have landed.
-    #[error("Iggy connection lost during a send: {0}")]
-    SendLost(IggyError),
     /// `high_watermark` was asked about a partition index the topic doesn't have.
     #[error(
         "partition {partition} out of range for topic '{topic}' ({partitions_count} partitions)"
@@ -205,7 +203,7 @@ impl BridgeError {
     pub const fn to_kafka_error_code(&self) -> i16 {
         match self {
             Self::Iggy(err) => iggy_error_to_kafka_code(err),
-            Self::Timeout | Self::SendLost(_) => ERROR_REQUEST_TIMED_OUT,
+            Self::Timeout => ERROR_REQUEST_TIMED_OUT,
             Self::PartitionOutOfRange { .. } => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
             Self::PartitionLoading { .. } | Self::ShadowsLoading { .. } => {
                 ERROR_NOT_LEADER_OR_FOLLOWER
@@ -235,13 +233,17 @@ impl BridgeError {
     /// idempotent, so the unknown outcome behind 7 does no harm on a retry. Nor does
     /// `RequestTooOld`'s: the retry is a new request, which Iggy runs. `LifecycleBusy` ends when
     /// the delete of a group on the topic ends. `LaneBlocked` sent nothing: an earlier write of the
-    /// client is still in doubt, and a retry runs once it settles.
+    /// client is still in doubt, and a retry runs once it settles. `HistoryUnavailable` refuses a
+    /// call that names an older incarnation of the partition, and a retry names the present one.
     #[must_use]
     pub const fn to_offset_error_code(&self) -> i16 {
         if matches!(
             self,
             Self::Iggy(
-                IggyError::RequestTooOld | IggyError::LifecycleBusy | IggyError::LaneBlocked(_)
+                IggyError::RequestTooOld
+                    | IggyError::LifecycleBusy
+                    | IggyError::LaneBlocked(_)
+                    | IggyError::HistoryUnavailable
             )
         ) {
             return ERROR_COORDINATOR_LOAD_IN_PROGRESS;
@@ -272,7 +274,6 @@ impl BridgeError {
             Self::InvalidConfig(_)
             | Self::Iggy(_)
             | Self::Timeout
-            | Self::SendLost(_)
             | Self::PartitionOutOfRange { .. }
             | Self::PartitionLoading { .. }
             | Self::PartitionCountMismatch { .. }
@@ -302,7 +303,6 @@ impl BridgeError {
             Self::InvalidConfig(_)
             | Self::Iggy(_)
             | Self::Timeout
-            | Self::SendLost(_)
             | Self::PartitionOutOfRange { .. }
             | Self::PartitionLoading { .. }
             | Self::PartitionCountMismatch { .. }
@@ -317,8 +317,8 @@ impl BridgeError {
         }
     }
 
-    /// True when the same call can succeed later: Kafka clients retry its code, 6 or 7. A wrong
-    /// password, a missing permission or a bad configuration is not.
+    /// True when the same call can succeed later: Kafka clients retry its code, 6, 7 or 56. A
+    /// wrong password, a missing permission or a bad configuration is not.
     #[must_use]
     pub fn is_retriable(&self) -> bool {
         match self {
@@ -328,7 +328,6 @@ impl BridgeError {
             Self::InvalidConfig(_)
             | Self::Iggy(_)
             | Self::Timeout
-            | Self::SendLost(_)
             | Self::PartitionOutOfRange { .. }
             | Self::PartitionLoading { .. }
             | Self::PartitionCountMismatch { .. }
@@ -339,7 +338,7 @@ impl BridgeError {
             | Self::ShadowsLoading { .. }
             | Self::InvalidClusterId { .. } => matches!(
                 self.to_kafka_error_code(),
-                ERROR_NOT_LEADER_OR_FOLLOWER | ERROR_REQUEST_TIMED_OUT
+                ERROR_NOT_LEADER_OR_FOLLOWER | ERROR_REQUEST_TIMED_OUT | ERROR_KAFKA_STORAGE_ERROR
             ),
         }
     }
@@ -381,8 +380,8 @@ impl BridgeError {
 /// `NOT_LEADER_OR_FOLLOWER` - a caller must not treat it as an ordinary retriable failure and risk
 /// a duplicate write.
 ///
-/// 6 and 7 do not prove whether a send landed. For example, a reconnect that fails after a
-/// written send returns `CannotEstablishConnection` (6). Java retries both.
+/// A connection error (6) says that a write did not land. The SDK ends one that went out and got no
+/// answer as `OperationUncertain` (7), also after the connection broke. Java retries both.
 ///
 /// `Unauthorized` is the only one of the four credential-shaped variants that stays on
 /// `TOPIC_AUTHORIZATION_FAILED` (29): it means the authenticated user lacks a permission, which is
@@ -425,11 +424,17 @@ const fn iggy_error_to_kafka_code(err: &IggyError) -> i16 {
         | IggyError::CannotEstablishConnection
         | IggyError::TcpError
         | IggyError::TransientNotAccepted => ERROR_NOT_LEADER_OR_FOLLOWER,
-        // `OperationNotRetained` comes only from resolving the earlier operation that blocks a
-        // call. That call was not sent, so unlike `RequestTooOld` a retry cannot write it twice.
+        // `LaneBlocked` names an earlier operation in doubt that a call waits behind, and
+        // `OperationNotRetained` comes only from resolving such a one. The call itself was not
+        // sent, so unlike `RequestTooOld` a retry cannot write it twice.
         IggyError::TransientNotCommitted
         | IggyError::OperationUncertain(_)
+        | IggyError::LaneBlocked(_)
         | IggyError::OperationNotRetained(_) => ERROR_REQUEST_TIMED_OUT,
+        // The batch would take the free space on the data disk of the partition primary below the
+        // free-space reserve, so the partition committed nothing.
+        // Redpanda answers a full disk with the same retriable code.
+        IggyError::FreeSpaceReserveReached => ERROR_KAFKA_STORAGE_ERROR,
         // The outcome was forgotten; a retry after client eviction could duplicate the write.
         // UNKNOWN_SERVER_ERROR is non-retryable in the Kafka protocol.
         IggyError::RequestTooOld => ERROR_UNKNOWN_SERVER_ERROR,
@@ -764,20 +769,34 @@ mod tests {
     }
 
     #[test]
+    fn given_a_send_refused_below_the_free_space_reserve_should_answer_a_retriable_storage_error() {
+        let err = BridgeError::Iggy(IggyError::FreeSpaceReserveReached);
+        assert_eq!(err.to_kafka_error_code(), ERROR_KAFKA_STORAGE_ERROR);
+        assert_eq!(err.to_produce_error_code(), ERROR_KAFKA_STORAGE_ERROR);
+        assert!(err.is_retriable());
+    }
+
+    #[test]
     fn uncertain_operation_maps_to_request_timed_out() {
         let err = BridgeError::Iggy(IggyError::OperationUncertain(42));
         assert_eq!(err.to_kafka_error_code(), ERROR_REQUEST_TIMED_OUT);
     }
 
     #[test]
-    fn given_an_unretained_blocker_when_mapped_should_answer_a_retriable_timeout() {
-        let err = BridgeError::Iggy(IggyError::OperationNotRetained(42));
+    fn given_a_call_behind_an_earlier_one_when_mapped_should_answer_a_retriable_timeout() {
+        for blocked in [
+            IggyError::LaneBlocked(42),
+            IggyError::OperationNotRetained(42),
+        ] {
+            let err = BridgeError::Iggy(blocked);
 
-        assert_eq!(err.to_kafka_error_code(), ERROR_REQUEST_TIMED_OUT);
-        assert_eq!(
-            err.to_offset_error_code(),
-            ERROR_COORDINATOR_LOAD_IN_PROGRESS
-        );
+            assert_eq!(err.to_kafka_error_code(), ERROR_REQUEST_TIMED_OUT, "{err}");
+            assert_eq!(
+                err.to_offset_error_code(),
+                ERROR_COORDINATOR_LOAD_IN_PROGRESS,
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -886,13 +905,6 @@ mod tests {
         ] {
             assert_eq!(ours, theirs.code());
         }
-    }
-
-    #[test]
-    fn send_lost_maps_to_request_timed_out() {
-        // The SDK does not replay a send after a lost connection, so it may have landed.
-        let err = BridgeError::SendLost(IggyError::Disconnected);
-        assert_eq!(err.to_kafka_error_code(), ERROR_REQUEST_TIMED_OUT);
     }
 
     #[test]

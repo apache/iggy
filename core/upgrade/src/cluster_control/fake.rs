@@ -113,6 +113,9 @@ pub struct WorldState {
     pub start_exits: bool,
     pub drain_probes: u32,
     pub draining: Option<BootIdentity>,
+    pub empty_occupant_reads: u32,
+    pub uncertain_verifications: u32,
+    pub members_error: Option<ControlError>,
     pub foreign_holder: Option<NodeSlot>,
     pub events: Vec<Event>,
     pub most_down: usize,
@@ -179,6 +182,9 @@ impl FakeWorld {
             start_exits: false,
             drain_probes: 0,
             draining: None,
+            empty_occupant_reads: 0,
+            uncertain_verifications: 0,
+            members_error: None,
             foreign_holder: None,
             events: Vec::new(),
             most_down: 0,
@@ -227,6 +233,17 @@ impl FakeWorld {
 
     pub fn fault(&self, call: Call, nth: usize, fault: Fault) {
         self.state().faults.push((call, nth, fault));
+    }
+
+    pub fn fault_next(&self, call: Call, fault: Fault) {
+        let mut state = self.state();
+        let next = state.calls.get(&call).copied().unwrap_or_default() + 1;
+        state.faults.push((call, next, fault));
+    }
+
+    #[must_use]
+    pub fn call_count(&self, call: Call) -> usize {
+        self.state().calls.get(&call).copied().unwrap_or_default()
     }
 
     pub fn twist(&self, call: Call, nth: usize, twist: Twist) {
@@ -414,38 +431,57 @@ impl ClusterControl for FakeWorld {
     }
 
     async fn members(&self) -> Result<MembersView, ControlError> {
-        let _: Option<Fault> = self.enter(Call::Members);
-        let mut state = self.state();
-        if !state.primary_reachable() {
-            return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
-                state.primary,
-            )));
-        }
-        let members = state
-            .nodes
-            .iter()
-            .map(|(slot, node)| MemberView {
-                slot: *slot,
-                role: node.role,
-                disk: node.reported_disk.unwrap_or(node.disk),
-                health: node.health(),
-                rack: None,
-            })
-            .collect();
-        for node in state.nodes.values_mut() {
-            if node.process.is_some() && !node.lost {
-                node.catching_up = node.catching_up.saturating_sub(1);
+        let fault = self.enter(Call::Members);
+        match fault {
+            Some(Fault::CrashBefore) => self.crash().await,
+            Some(Fault::Refuse) => {
+                return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                    self.state().primary,
+                )));
             }
+            Some(Fault::LoseReply | Fault::CrashAfter) | None => {}
         }
-        Ok(MembersView {
-            configuration_epoch: 1,
-            revision: MembershipRevision(state.revision),
-            observer: state.primary,
-            primary: true,
-            metadata_view: state.view,
-            active_operation: state.active.map(OperationId),
-            members,
-        })
+        let view = {
+            let mut state = self.state();
+            if let Some(error) = &state.members_error {
+                return Err(error.clone());
+            }
+            if !state.primary_reachable() {
+                return Err(ControlError::NoPrimary(ControlFailure::Unavailable(
+                    state.primary,
+                )));
+            }
+            let members = state
+                .nodes
+                .iter()
+                .map(|(slot, node)| MemberView {
+                    slot: *slot,
+                    role: node.role,
+                    disk: node.reported_disk.unwrap_or(node.disk),
+                    health: node.health(),
+                    rack: None,
+                })
+                .collect();
+            for node in state.nodes.values_mut() {
+                if node.process.is_some() && !node.lost {
+                    node.catching_up = node.catching_up.saturating_sub(1);
+                }
+            }
+            MembersView {
+                configuration_epoch: 1,
+                revision: MembershipRevision(state.revision),
+                observer: state.primary,
+                primary: true,
+                metadata_view: state.view,
+                active_operation: state.active.map(OperationId),
+                members,
+            }
+        };
+        match fault {
+            Some(Fault::CrashAfter) => self.crash().await,
+            Some(Fault::LoseReply) => Err(ControlError::Uncertain(ControlFailure::Timeout)),
+            Some(Fault::CrashBefore | Fault::Refuse) | None => Ok(view),
+        }
     }
 
     async fn operation(&self, operation: OperationId) -> Result<OperationView, ControlError> {
@@ -723,14 +759,18 @@ impl SlotExecutor for FakeWorld {
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
-        if self.state().foreign_holder == Some(slot) {
+        let mut state = self.state();
+        if state.empty_occupant_reads > 0 {
+            state.empty_occupant_reads -= 1;
+            return Ok(Vec::new());
+        }
+        if state.foreign_holder == Some(slot) {
             return Err(ExecutorError::Refused {
                 kind: ExecutorRefusal::ForeignOccupant,
                 detail: "process 987 (tail)".into(),
             });
         }
-        Ok(self
-            .state()
+        Ok(state
             .nodes
             .get(&slot)
             .and_then(|node| node.process)
@@ -825,7 +865,11 @@ impl SlotExecutor for FakeWorld {
         process: &ProcessIdentity,
         disk: DiskIncarnation,
     ) -> Result<(), ExecutorError> {
-        let state = self.state();
+        let mut state = self.state();
+        if state.uncertain_verifications > 0 {
+            state.uncertain_verifications -= 1;
+            return Err(ExecutorError::Uncertain("lease unavailable".into()));
+        }
         if state.nodes[&process.slot].disk != disk {
             return Err(ExecutorError::Refused {
                 kind: ExecutorRefusal::WrongDisk,

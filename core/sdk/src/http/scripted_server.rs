@@ -77,7 +77,7 @@ pub struct Reply {
     body: String,
     /// Closes the connection after the head, so the body it announces never arrives.
     cut: bool,
-    /// Without a status, keeps the connection open instead of closing it.
+    /// Keeps the connection open instead of closing it, without a status or after a cut head.
     stall: bool,
 }
 
@@ -160,6 +160,15 @@ impl Reply {
     /// This answer with its body lost after the head.
     pub(super) fn cut(self) -> Self {
         Self { cut: true, ..self }
+    }
+
+    /// This answer with its body held back after the head, so the client waits for it.
+    pub(super) fn stalled_body(self) -> Self {
+        Self {
+            cut: true,
+            stall: true,
+            ..self
+        }
     }
 
     pub(super) fn stream() -> Self {
@@ -249,6 +258,8 @@ impl ScriptedServer {
                 stream.write_all(head.as_bytes()).await.unwrap();
                 if !reply.cut {
                     stream.write_all(reply.body.as_bytes()).await.unwrap();
+                } else if reply.stall {
+                    stalled.push(stream);
                 }
             }
         });

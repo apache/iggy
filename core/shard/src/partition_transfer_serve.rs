@@ -31,9 +31,9 @@ use iggy_binary_protocol::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::WalStorage;
 use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
 use partitions::{IggyPartition, PartitionsConfig};
-use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, PartitionLocation};
 use server_common::{Message, MessageBag};
 use std::rc::Rc;
@@ -237,13 +237,9 @@ where
     ) where
         B: MessageBus,
     {
-        let planes = self.plane.inner();
-        let config = planes.1.0.config().clone();
-        let Some(partition) = planes
-            .1
-            .0
-            .get_mut_by_ns(&IggyNamespace::from_raw(header.group))
-        else {
+        let partitions = self.plane.partitions();
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
             return;
         };
         if !self.partition_incarnation_matches(
@@ -258,10 +254,14 @@ where
         // full expiry.
         if !self.transfer_requester_is_known(
             partition.consensus(),
+            header.configuration_epoch,
             requester,
             "RequestStateTransfer",
         ) {
             return;
+        }
+        if let TransferPeer::Learner(node) = requester {
+            partition.retain_staged(|staged| staged != node);
         }
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
@@ -333,7 +333,7 @@ where
             None => {
                 self.build_partition_offer(
                     partition,
-                    &config,
+                    partitions.config(),
                     header,
                     requester,
                     waited_ticks,
@@ -451,6 +451,10 @@ where
                         .remove(&header.group);
                 }
                 let transient = reason.transient();
+                #[cfg(feature = "simulator")]
+                if let Some(history) = self.transfer_history.get() {
+                    history.refused(partition.consensus(), requester, header.nonce, &reason);
+                }
                 tracing::info!(
                     target: "shard",
                     shard = self.id,
@@ -542,11 +546,7 @@ where
                 TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
             )
             .await;
-        if offered {
-            if let TransferPeer::Learner(node) = requester {
-                partition.note_staged(node, offer.commit_op);
-            }
-        } else {
+        if !offered {
             // Nothing pulls an offer that went out as a refusal. Its entry
             // would hold an admission slot for as long as the requester asks,
             // its lease would keep later writes in repair memory until it
@@ -620,8 +620,12 @@ where
         ) {
             return;
         }
-        if !self.transfer_requester_is_known(partition.consensus(), requester, "RequestStateChunk")
-        {
+        if !self.transfer_requester_is_known(
+            partition.consensus(),
+            header.configuration_epoch,
+            requester,
+            "RequestStateChunk",
+        ) {
             return;
         }
         let serving = ChunkServing {
@@ -669,7 +673,7 @@ where
                                 entry,
                                 cache_whole,
                                 len,
-                                partition.disk_io(),
+                                partition.storage(),
                             ),
                         );
                         return;
@@ -782,9 +786,6 @@ where
         };
         if artifact == last_artifact && end >= artifact_bytes.len() && !served.fully_served {
             served.fully_served = true;
-            // Once per transfer, at the last byte of the last artifact.
-            // The descriptor log only proves a REQUEST arrived; this is
-            // the serving side's proof that the pull ran to completion.
             tracing::info!(
                 target: "shard",
                 shard = self.id,
@@ -961,6 +962,17 @@ where
         self.drop_served_state_for(namespace.inner());
     }
 
+    /// Removal and epoch entry both invalidate requester indices and learners.
+    pub(crate) fn drop_transfers_for(&self, namespace: u64) {
+        self.parked_partition_transfer_requests
+            .borrow_mut()
+            .retain(|(group, _), _| *group != namespace);
+        self.partition_transfer_waiters
+            .borrow_mut()
+            .retain(|(group, _)| *group != namespace);
+        self.drop_served_state_for(namespace);
+    }
+
     fn drop_served_state_for(&self, namespace: u64) {
         // Including the build slot: the bytes a partial checksum pass covered are
         // gone with the chain, so the slot behind it is no longer resumable
@@ -1014,14 +1026,18 @@ where
         false
     }
 
-    /// Whether `requester` is a voter index of `consensus` or one of its
-    /// registered learners, the only peers an offer may be keyed by.
+    /// Parked requests and detached reads bypass frame binding on resume.
+    /// An old voter index can name a different node in the new epoch.
     fn transfer_requester_is_known(
         &self,
         consensus: &VsrConsensus<B>,
+        configuration_epoch: u64,
         requester: TransferPeer,
         frame: &'static str,
     ) -> bool {
+        if configuration_epoch != consensus.configuration_epoch() {
+            return false;
+        }
         match requester {
             TransferPeer::Member(replica) => {
                 self.member_is_known(consensus.replica_count(), replica, frame)
@@ -1133,12 +1149,12 @@ async fn read_partition_chunk(
     entry: consensus::StateArtifact,
     cache_whole: bool,
     len: usize,
-    disk_io: DiskIo,
+    storage: WalStorage,
 ) -> LandedRead {
     let load = if cache_whole {
-        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, disk_io).await
+        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, storage).await
     } else {
-        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, disk_io).await
+        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, storage).await
     };
     LandedRead::Chunk {
         header,

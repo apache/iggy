@@ -22,7 +22,7 @@
 
 use std::sync::Arc;
 
-use consensus::{LocalPipeline, Sequencer, VsrConsensus, oneshot_channel};
+use consensus::{LocalPipeline, PlaneKind, Sequencer, VsrConsensus, oneshot_channel};
 use futures::FutureExt;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::partitions::{
@@ -99,6 +99,7 @@ pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_quorum_lease(&consensus);
     let mut partition = Box::new(IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,
@@ -116,6 +117,11 @@ pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
     assert_eq!(partition.offsets().commit_offset, payloads.len() as u64 - 1);
 
     (*partition, config)
+}
+
+/// Grant a fresh heartbeat quorum lease to a multi-voter primary fixture.
+pub(super) fn grant_quorum_lease<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    crate::test_support::grant_quorum_lease(consensus, PlaneKind::Partitions);
 }
 
 /// Replica 0 of three as the primary of a view whose superblock write has

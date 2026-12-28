@@ -23,6 +23,7 @@
 use bytes::Bytes;
 use kafka_protocol::messages::{HeartbeatRequest, HeartbeatResponse};
 
+use crate::auth::AuthenticatedPrincipal;
 use crate::error::Result;
 use crate::group::GroupMember;
 use crate::protocol::api::{
@@ -31,7 +32,7 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_heartbeat_shape;
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, respond_or_close, unsupported_version_response,
+    decode_guarded, encode_message, group_refusal, respond_or_close, unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -43,6 +44,7 @@ pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
 pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
+    principal: Option<&AuthenticatedPrincipal>,
     api_version: i16,
     body: Bytes,
 ) -> HandleOutcome {
@@ -63,6 +65,9 @@ pub(crate) async fn handle(
                 );
             }
         };
+    if let Some(code) = group_refusal(state, principal, "Heartbeat", &request.group_id.0) {
+        return respond_or_close(encode_error_response(api_version, code), "Heartbeat");
+    }
 
     let error_code = state
         .groups
