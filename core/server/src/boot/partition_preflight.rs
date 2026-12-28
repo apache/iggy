@@ -113,8 +113,10 @@ impl RecordedGroup {
     /// The log view that the WAL in `persistence` must certify. With a
     /// durable view of the group that boot restores, that is the log view
     /// boot restores the copy at. Without one, boot takes the log view from
-    /// the WAL, and `created_view` is only the lowest log view this check
-    /// accepts.
+    /// the WAL, but only up to the view that it starts the copy in, and
+    /// `created_view` is only the lowest log view this check accepts. A
+    /// record of an earlier epoch whose adopted log ends above the WAL
+    /// leaves the copy no log view at boot, so any certificate passes.
     fn required_log_view(
         &self,
         placement: &GroupPlacement,
@@ -123,7 +125,17 @@ impl RecordedGroup {
     ) -> u32 {
         let (_, durable_view) =
             placement.restored_group(self.resolved.clone(), persistence, self.state.as_ref());
-        durable_view.map_or(created_view, |(_, log_view)| log_view)
+        match durable_view {
+            Some((_, log_view)) => log_view,
+            None if self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.adopted_log_ends_above(persistence.head())) =>
+            {
+                0
+            }
+            None => created_view,
+        }
     }
 }
 
@@ -1413,8 +1425,8 @@ mod tests {
 
     /// The first view of the target group of [`retained_voter`].
     const TARGET_VIEW: u32 = 2;
-    /// The view of the source group of [`retained_voter`] at the cut, above
-    /// [`TARGET_VIEW`].
+    /// A view that the source group of [`retained_voter`] reached after the
+    /// cut, above [`TARGET_VIEW`].
     const SOURCE_VIEW: u32 = 4;
     /// The nodes of the cluster of [`retained_voter`].
     const NODES: u8 = 4;
@@ -1554,13 +1566,123 @@ mod tests {
         let source = source_superblock(topology.cluster_id);
         crash_entering_target(&path, &copy, &source, SOURCE_VIEW).await;
         mark_initialized(&preflight, &copy).await;
+        boot_twice_at(&preflight, &copy, (TARGET_VIEW, TARGET_VIEW)).await;
+        assert_eq!(certified_view(&path, &copy).await, Some(TARGET_VIEW));
+    }
+
+    /// A retained voter that adopted a log of the source group and crashed
+    /// entering the target before its WAL held all of that log. Its WAL may
+    /// end below the cut, so a log view claimed for it could rank it above
+    /// every complete log of the target in a view change.
+    #[compio::test]
+    async fn given_a_retained_voter_whose_wal_ends_below_the_log_it_adopted_in_the_source_when_booting_should_claim_no_log_view()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (config, copy, dates) = retained_voter(root.path()).await;
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            store: None,
+        };
+        let path = preflight.partition_directory(copy.namespace);
+        let source = adopted_beyond_the_wal(&copy, topology.cluster_id);
+        crash_entering_target(&path, &copy, &source, SOURCE_VIEW).await;
+        mark_initialized(&preflight, &copy).await;
+        boot_twice_at(&preflight, &copy, (TARGET_VIEW, 0)).await;
+        assert_eq!(certified_view(&path, &copy).await, Some(0));
+    }
+
+    /// As above, after a crash between the WAL that certified no log view
+    /// and the superblock of the target. The WAL certifies a view below the
+    /// creation view, which boot accepts, since it claims no log view for
+    /// the copy whatever its WAL certifies.
+    #[compio::test]
+    async fn given_a_retained_voter_whose_wal_certifies_no_view_below_the_log_it_adopted_when_checking_should_accept_the_wal()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut copy, dates) = retained_voter(root.path()).await;
+        copy.metadata.created_view = 1;
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            store: None,
+        };
+        let path = preflight.partition_directory(copy.namespace);
+        let source = adopted_beyond_the_wal(&copy, topology.cluster_id);
+        crash_entering_target(&path, &copy, &source, 0).await;
+        mark_initialized(&preflight, &copy).await;
+        boot_twice_at(&preflight, &copy, (TARGET_VIEW, 0)).await;
+    }
+
+    /// A retained voter without a superblock whose WAL certifies a view of
+    /// the source group above the target view. No record orders that view
+    /// against the target, so it must not restore it.
+    #[compio::test]
+    async fn given_a_retained_voter_without_a_superblock_whose_wal_certifies_a_source_view_when_booting_should_restore_the_target_view()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (config, copy, dates) = retained_voter(root.path()).await;
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            store: None,
+        };
+        let path = preflight.partition_directory(copy.namespace);
+        fs::create_dir_all(&path).unwrap();
+        certify_wal(&path, &copy, SOURCE_VIEW).await;
+        mark_initialized(&preflight, &copy).await;
+        boot_twice_at(&preflight, &copy, (TARGET_VIEW, TARGET_VIEW)).await;
+    }
+
+    /// A retained voter that recorded the target view while the log of that
+    /// view was unproven, so its WAL still certifies a view of the source
+    /// group above it. No prepare of the target reaches that view.
+    #[compio::test]
+    async fn given_a_target_record_below_a_source_view_of_the_wal_when_booting_should_restore_the_recorded_view()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (config, copy, dates) = retained_voter(root.path()).await;
+        let topology = resolve_tcp_topology(&config, Some(0), None).unwrap();
+        let preflight = Preflight {
+            config: &config,
+            topology: &topology,
+            dates,
+            store: None,
+        };
+        let path = preflight.partition_directory(copy.namespace);
+        let movement = copy.movement.as_ref().unwrap();
+        let target = VsrState {
+            view: TARGET_VIEW,
+            log_view: TARGET_VIEW,
+            configuration: Some(Box::new(RecordedConfiguration {
+                group: copy.namespace.inner(),
+                partition_incarnation: copy.metadata.created_revision,
+                configuration: GroupConfiguration::try_from(&movement.target).unwrap(),
+            })),
+            ..source_superblock(topology.cluster_id)
+        };
+        crash_entering_target(&path, &copy, &target, SOURCE_VIEW).await;
+        mark_initialized(&preflight, &copy).await;
+        boot_twice_at(&preflight, &copy, (TARGET_VIEW, TARGET_VIEW)).await;
+    }
+
+    /// Boot `copy` of node 0 of [`retained_voter`] twice, as
+    /// [`boot_retained_voter`] does, and expect each boot to restore
+    /// `(view, log_view)` and to persist its superblock.
+    async fn boot_twice_at(preflight: &Preflight<'_>, copy: &OwnedCopy, views: (u32, u32)) {
         let mut machines = builtin_state_machines().unwrap();
         for boot in 1..=2 {
-            let loaded = boot_retained_voter(&preflight, &copy, &mut machines, boot).await;
+            let loaded = boot_retained_voter(preflight, copy, &mut machines, boot).await;
             let consensus = loaded.consensus();
             assert_eq!(
                 (consensus.view(), consensus.log_view()),
-                (TARGET_VIEW, TARGET_VIEW),
+                views,
                 "boot {boot}"
             );
             let mut persisted = false;
@@ -1573,6 +1695,10 @@ mod tests {
             }
             assert!(persisted, "boot {boot}");
         }
+    }
+
+    /// The view that the WAL of `copy` in `path` certifies.
+    async fn certified_view(path: &Path, copy: &OwnedCopy) -> Option<u32> {
         let (wal, _) = PartitionPersistence::open(
             &path.join(format!("prepares-{}", copy.metadata.created_revision)),
             copy.namespace.inner(),
@@ -1580,7 +1706,24 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(wal.certified_log_view(), Some(TARGET_VIEW));
+        wal.certified_log_view()
+    }
+
+    /// The superblock of node 0 of [`retained_voter`] at [`SOURCE_VIEW`],
+    /// which adopted a log of the source group whose head op 1 lies above
+    /// the WAL that [`crash_entering_target`] leaves.
+    fn adopted_beyond_the_wal(copy: &OwnedCopy, cluster: u128) -> VsrState {
+        VsrState {
+            adopted_view: Some(AdoptedView {
+                view: SOURCE_VIEW,
+                group: copy.namespace.inner(),
+                partition_incarnation: copy.metadata.created_revision,
+                op_head: 1,
+                commit_max: 0,
+                headers: Vec::new(),
+            }),
+            ..source_superblock(cluster)
+        }
     }
 
     /// Node 0 of a cluster of [`NODES`], the copy of 1/1/0 that it keeps as a
@@ -1676,7 +1819,6 @@ mod tests {
         source: &VsrState,
         wal_view: u32,
     ) {
-        let created_revision = copy.metadata.created_revision;
         fs::create_dir_all(path).unwrap();
         PingPongSuperblock::open(path)
             .await
@@ -1684,6 +1826,12 @@ mod tests {
             .write(&source.to_bytes())
             .await
             .unwrap();
+        certify_wal(path, copy, wal_view).await;
+    }
+
+    /// Leave an empty WAL of `copy` in `path` that certifies `view`.
+    async fn certify_wal(path: &Path, copy: &OwnedCopy, view: u32) {
+        let created_revision = copy.metadata.created_revision;
         PartitionPrepareJournal::open(
             &path.join(format!("prepares-{created_revision}")),
             copy.namespace.inner(),
@@ -1691,7 +1839,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .certify_log_view(wal_view, 0, 0)
+        .certify_log_view(view, 0, 0)
         .await
         .unwrap();
     }

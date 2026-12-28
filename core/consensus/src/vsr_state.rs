@@ -432,6 +432,15 @@ impl VsrState {
             })
     }
 
+    /// Whether the log that this record adopted ends above `head`, so a WAL
+    /// whose last op is `head` holds only a prefix of it.
+    #[must_use]
+    pub fn adopted_log_ends_above(&self, head: u64) -> bool {
+        self.adopted_view
+            .as_ref()
+            .is_some_and(|adopted| adopted.op_head > head)
+    }
+
     /// METADATA plane: the history certificate this record carries, `None` for a
     /// record written before certificates existed.
     ///

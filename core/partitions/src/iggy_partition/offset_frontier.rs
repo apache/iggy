@@ -219,11 +219,7 @@ where
         let state = result.state;
         match result.outcome {
             Ok(()) => {
-                let epoch = state
-                    .configuration
-                    .as_ref()
-                    .map_or(0, |record| u64::from(record.configuration.epoch()));
-                if epoch != self.consensus.configuration_epoch() {
+                if u64::from(state.configuration_epoch()) != self.consensus.configuration_epoch() {
                     return false;
                 }
                 self.consensus
@@ -669,7 +665,14 @@ where
         } else if empty_wal {
             let _: bool = persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
-        self.restore_recovered_log_view(&persistence, !empty_wal);
+        let epoch = self.consensus.configuration_epoch();
+        let journal = &self.log.journal().inner;
+        let epoch_view = super::persistence_state::top_view_in_epoch(
+            (persistence.checkpoint_op().saturating_add(1)..=persistence.head())
+                .filter_map(|op| journal.header_by_op(op)),
+            epoch,
+        );
+        self.restore_recovered_log_view(&persistence, !empty_wal, epoch_view);
         if !self.materialization_missing && persistence.recovered_frontier() {
             self.consensus.set_recovery_election_allowed(true);
         }
