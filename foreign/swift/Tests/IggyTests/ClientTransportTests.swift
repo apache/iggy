@@ -2392,6 +2392,37 @@ struct ClientTransportTests {
         #expect(await server.requests.filter { $0.operation == .deleteStream }.count == 3)
     }
 
+    @Test func cancelledClusterSendBeforeWriteReleasesItsPartition() async throws {
+        let server = try await FakeVSRServer.started()
+        let backup = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await server.stop()
+                await backup.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([server.address, backup.address], leaderIndex: 0)
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute: return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
+            default: return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let connector = CancellingConnector()
+        let client = makeClient(server, heartbeat: .zero, connector: connector)
+        try await client.connect()
+        defer { Task { await client.shutdown() } }
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["warm"])
+        #expect(client.core.pollRouter.hasSeenCluster)
+        connector.cancel.withLock { $0 = .beforeWrite }
+        let unsent = Task { try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["unsent"]) }
+        await #expect(throws: CancellationError.self) { _ = try await unsent.value }
+        #expect(await requests(server, .sendMessages).count == 1)
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["after"])
+        #expect(await requests(server, .sendMessages).count == 2)
+    }
+
     /// A resolution runs until its own deadline, as in the Rust SDK, also
     /// past the request timeout of the client.
     @Test func aResolutionRunsUntilItsOwnDeadline() async throws {
@@ -3190,7 +3221,8 @@ struct ClientTransportTests {
     /// primary leaves the client there, dialed by the name. A send that the
     /// primary misses is still final, as on a client dialed at the address
     /// the roster lists for the primary.
-    @Test func aSendMissedByTheMetadataPrimaryReachedByNameIsFinal() async throws {
+    @Test(arguments: [CommandCode.getPartitionRoute, .sendMessages])
+    func aSendMissedByTheMetadataPrimaryReachedByNameIsFinal(miss: CommandCode) async throws {
         let primary = try await FakeVSRServer.started()
         let backup = try await FakeVSRServer.started()
         defer {
@@ -3203,7 +3235,9 @@ struct ClientTransportTests {
         await primary.respond { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .getClusterMetadata: return .ok(roster)
-            case .getPartitionRoute: return .status(IggyErrorCode.topicIdNotFound.rawValue)
+            case .getPartitionRoute where miss == .sendMessages:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
+            case .getPartitionRoute, .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
             default: return FakeVSRServer.defaultReply(request, address: primary.address)
             }
         }
@@ -3222,6 +3256,7 @@ struct ClientTransportTests {
         }
 
         #expect(await primary.requests.filter { $0.code == CommandCode.getPartitionRoute.rawValue }.count == 1)
+        #expect(await requests(primary, .sendMessages).count == (miss == .sendMessages ? 1 : 0))
         // The route came over the client's own connection, not over a second
         // one to the same node.
         #expect(await primary.connectionCount == 1)
@@ -3231,7 +3266,8 @@ struct ClientTransportTests {
     /// A roster can list the metadata primary by a host name, which no
     /// reached address spells. A client dialed at that name stands at the
     /// primary, so a route miss the primary answers is final.
-    @Test func aSendMissedByTheMetadataPrimaryListedByNameIsFinal() async throws {
+    @Test(arguments: [CommandCode.getPartitionRoute, .sendMessages])
+    func aSendMissedByTheMetadataPrimaryListedByNameIsFinal(miss: CommandCode) async throws {
         let primary = try await FakeVSRServer.started()
         let backup = try await FakeVSRServer.started()
         defer {
@@ -3247,7 +3283,9 @@ struct ClientTransportTests {
         await primary.respond { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .getClusterMetadata: return .ok(roster)
-            case .getPartitionRoute: return .status(IggyErrorCode.topicIdNotFound.rawValue)
+            case .getPartitionRoute where miss == .sendMessages:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
+            case .getPartitionRoute, .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
             default: return FakeVSRServer.defaultReply(request, address: primary.address)
             }
         }
@@ -3264,6 +3302,7 @@ struct ClientTransportTests {
         }
 
         #expect(await primary.requests.filter { $0.code == CommandCode.getPartitionRoute.rawValue }.count == 1)
+        #expect(await requests(primary, .sendMessages).count == (miss == .sendMessages ? 1 : 0))
         #expect(await primary.connectionCount == 1)
         await client.shutdown()
     }

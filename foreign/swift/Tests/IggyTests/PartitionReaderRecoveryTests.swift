@@ -337,7 +337,8 @@ struct PartitionReaderRecoveryTests {
     /// fetched batch whose trailing message is undecodable, the reader must
     /// deliver the valid prefix messages and report the undecodable tail as
     /// lost instead of silently dropping the whole batch.
-    @Test func aLeavingPartitionWithBadMessageDeliversValidPrefixAndReportsLostTail() async throws {
+    @Test(arguments: [false, true])
+    func aLeavingPartitionWithBadMessageDeliversValidPrefixAndReportsLostTail(maxOffset: Bool) async throws {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 3, 2: 3], assignment: [1])
         let fetch1Held = Locked(false)
@@ -352,7 +353,12 @@ struct PartitionReaderRecoveryTests {
             topic.store(2, for: 1)
             var section = FakeVSRServer.FetchedSection(
                 partitionID: 1, offsets: [0, 1, 2], nextOffset: 3, context: FakeVSRServer.routeContext)
-            section.records = sectionBytesWithTrailingCorruption(partitionID: 1, validOffsets: [0])
+            if maxOffset {
+                let first = FakeVSRServer.polledBody(partitionID: 1, offsets: [0]).dropFirst(FakeVSRServer.polledHeadSize)
+                section.records = Array(first) + sectionBytesWithTrailingCorruption(partitionID: 1, validOffsets: [.max])
+            } else {
+                section.records = sectionBytesWithTrailingCorruption(partitionID: 1, validOffsets: [0])
+            }
             return .ok(FakeVSRServer.fetchedBody([section]))
         }
         let client = try await signedInClient(server)

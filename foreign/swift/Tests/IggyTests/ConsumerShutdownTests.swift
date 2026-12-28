@@ -184,6 +184,44 @@ struct ConsumerShutdownTests {
         await server.stop()
     }
 
+    @Test func shutdownBoundsTheWaitForAStuckProcessingHandler() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 2])
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let timeout = Duration.milliseconds(250)
+        let consumer = try client.consumer(
+            name: "reader", streamID: 1, topicID: 2, partitions: [1],
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first,
+                pollOptions: PollOptions(count: 1, maxWait: .zero, commit: .auto(AutoCommit(interval: unendingCommitInterval, after: .processing))),
+                offsetDrainTimeout: timeout))
+        try await consumer.initialize()
+        let release = AsyncSemaphore(permits: 0)
+        defer { release.release(1) }
+        let consuming = Task {
+            try await consumer.consumeMessages { _ in
+                _ = try await release.acquire(1)
+            }
+        }
+        try #require(await eventually { release.hasWaiters })
+        let started = ContinuousClock.now
+        let finished = Locked(false)
+        let closing = Task {
+            await consumer.shutdown()
+            finished.withLock { $0 = true }
+        }
+        try #require(await eventually(timeout: .seconds(3)) { finished.withLock { $0 } })
+        #expect(ContinuousClock.now - started >= timeout)
+        #expect(release.hasWaiters)
+        release.release(1)
+        await closing.value
+        try await consuming.value
+        #expect(topic.stored[1] == nil)
+    }
+
     /// A handler that calls `shutdown()` on its own consumer must not deadlock.
     @Test func handlerCallingShutdownDoesNotDeadlock() async throws {
         let server = try await FakeVSRServer.started()
@@ -290,9 +328,10 @@ struct ConsumerShutdownTests {
         let local = try client.consumer(name: "reader", streamID: 1, topicID: 2, partitions: [0])
         let catalog = ClientGeoCatalog(client: client, local: local, configuration: ConsumerConfiguration())
         let log = try await catalog.openLocal()
+        let reader = try #require(await local.reader)
         await catalog.cancelInitWait()
         await log.shutdown()
-        #expect(await local.isShutDown)
+        #expect(await reader.isClosed)
     }
 
     @Test func shutdownDuringGroupLookupDoesNotCreateOrJoinTheGroup() async throws {

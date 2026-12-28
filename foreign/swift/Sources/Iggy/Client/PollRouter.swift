@@ -1144,6 +1144,7 @@ final class PollRouter: Sendable {
         if let expected = expectedPartitionsCount, route.floor.partitionsCount > 0, route.floor.partitionsCount != expected {
             throw PartitionCountChangedError()
         }
+        var source = MissSource.replica(identity: route.consumerSession, lineage: request.lineage, fence: route.fence)
         do {
             let primaryTarget = try await endpointWithSocket(
                 of: route.primaryReplica, lineage: request.lineage, coordinator: coordinator, deadline: request.deadline)
@@ -1152,6 +1153,7 @@ final class PollRouter: Sendable {
                 let signedIn = await coordinator.beginCoordinatorReuseWrite(
                     for: route.consumerSession, at: primaryEndpoint, socket: primaryTarget.socket)
             {
+                source = .coordinator(epoch: signedIn.epoch, lineage: request.lineage)
                 var holdingReuseSlot = true
                 do {
                     let reply = try await exchange(
@@ -1215,7 +1217,6 @@ final class PollRouter: Sendable {
                 throw error
             }
             dropRoutes([request.key])
-            let source = MissSource.replica(identity: route.consumerSession, lineage: request.lineage, fence: route.fence)
             if error.isNamespaceMiss, await !isMetadataPrimary(route.primaryReplica, answeredOn: source, coordinator: coordinator, deadline: request.deadline) {
                 throw IggyError(.transientNotAccepted, context: "replica \(route.primaryReplica) is not the metadata primary: \(error)")
             }
@@ -1534,12 +1535,12 @@ final class PollRouter: Sendable {
                     // As on the coordinator, a stale client eviction ends only
                     // the binding of the connection, so the request is lost with
                     // it and a new connection binds the same session again.
-                    await connection.close()
+                    await connection.retire()
                     throw IggyError(.disconnected, context: "\(refusal)")
                 }
                 if VSRFrame.peekCommand(frameBuf) == .eviction, ClientCore.endsSessionOfWrite(refusal, request.operation) {
                     // A write can commit before an eviction ends its session.
-                    await connection.close()
+                    await connection.retire()
                     throw IggyError(.transientNotCommitted, context: "\(refusal)")
                 }
                 answer = refusal

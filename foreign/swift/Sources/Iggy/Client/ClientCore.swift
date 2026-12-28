@@ -762,7 +762,7 @@ actor ClientCore {
             return
         }
         dropConnection(epoch: epoch)
-        await connection.close()
+        await connection.retire()
     }
 
     /// Drops the coordinator connection and session when a data connection
@@ -775,7 +775,7 @@ actor ClientCore {
         let old = connection
         dropConnection(epoch: connectionEpoch)
         resetSession(endDeferred: true)
-        await old?.close()
+        await old?.retire()
     }
 
     private func isBound(to identity: Responses.SessionIdentity) -> Bool {
@@ -1396,8 +1396,8 @@ actor ClientCore {
                 {
                     // Session-level eviction (such as SessionError on a lagging
                     // node) does not invalidate the credentials.
-                    await connection.close()
                     dropConnection(epoch: epoch)
+                    await connection.retire()
                     throw NonCredentialSignInError(error: answer)
                 }
                 if evicted, answer.code == .staleClient || Self.endsSessionOfWrite(answer, stamped.operation) {
@@ -1406,7 +1406,8 @@ actor ClientCore {
                     // new one, and a write can commit before an eviction ends
                     // its session. Either way the request is lost with the
                     // connection, not refused: only its own session replays it.
-                    await connection.close()
+                    dropConnection(epoch: epoch)
+                    await connection.retire()
                     return .failure(IggyError(.disconnected, context: "\(answer)"))
                 }
                 // After a stale client refusal or a session-ending eviction the
@@ -1444,8 +1445,8 @@ actor ClientCore {
                         // The connection goes as a lost one does: the next
                         // request or heartbeat dials again, then binds the
                         // session or signs in.
-                        await connection.close()
                         dropConnection(epoch: epoch)
+                        await connection.retire()
                     }
                     return .failure(error)
                 }

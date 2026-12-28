@@ -90,14 +90,19 @@ extension IggyClient {
     /// ``getTopic(streamID:topicID:)`` as a request of a call that started
     /// under `lineage`.
     func getTopic(streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> TopicDetails? {
-        let body = try await send(.getTopic, Requests.streamAndTopic(streamID, topicID), lineage: lineage)
+        let key = core.groupState.refreshKey(.init(stream: streamID, topic: topicID), lineage: lineage)
+        return try await getTopic(key)
+    }
+
+    func getTopic(_ key: ConsumerGroupState.RefreshKey) async throws -> TopicDetails? {
+        let body = try await send(.getTopic, Requests.streamAndTopic(key.topic.stream, key.topic.topic), lineage: key.lineage)
         guard !body.isEmpty else {
             return nil
         }
         let details = try Responses.topicDetails(body[...])
         // Client-side partitioning and the sends that follow read the count
         // and the partition contexts from here.
-        core.groupState.setTopicPartitions(.init(stream: streamID, topic: topicID), partitions: details.partitions)
+        core.groupState.setTopicPartitions(key.topic, partitions: details.partitions, generation: key.generation)
         return details
     }
 

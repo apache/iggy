@@ -91,8 +91,12 @@ struct ClientDataLinkTests {
         }
         let ended = await eventually(timeout: .seconds(2)) { await primary.openConnectionCount == 0 }
         #expect(ended)
-        await client.shutdown()
-        _ = await parked.result
+        if shutdown {
+            _ = await parked.result
+        } else {
+            await expectCode(.unauthenticated) { _ = try await parked.value }
+            await client.shutdown()
+        }
     }
 
     /// When a partition primary refuses `BindSession` with 40
@@ -181,6 +185,35 @@ struct ClientDataLinkTests {
             #expect(bindCount.withLock { $0 } == 2)
             #expect(await eventually { await primary.openConnectionCount == 0 })
         }
+    }
+
+    @Test func cancellationClosesAPendingTCPConnect() async throws {
+        final class PendingConnect: ChannelOutboundHandler, Sendable {
+            typealias OutboundIn = ByteBuffer
+            let started = AsyncSemaphore(permits: 0)
+            let closed = AsyncSemaphore(permits: 0)
+
+            func connect(context: ChannelHandlerContext, to address: SocketAddress, promise: EventLoopPromise<Void>?) {
+                context.channel.closeFuture.whenComplete { [closed] _ in
+                    closed.release(1)
+                    promise?.fail(ChannelError.ioOnClosedChannel)
+                }
+                started.release(1)
+            }
+        }
+
+        let pending = PendingConnect()
+        let endpoint = try Endpoint(parsing: "127.0.0.1:8090")
+        let dialing = Task {
+            try await TCPConnection.connect(to: endpoint, tls: nil, timeout: .seconds(30), noDelay: true) { channel in
+                try channel.pipeline.syncOperations.addHandler(pending)
+            }
+        }
+        defer { dialing.cancel() }
+        try #require(await pending.started.acquire(1, deadline: .now + .seconds(5)))
+        dialing.cancel()
+        try #require(await pending.closed.acquire(1, deadline: .now + .seconds(3)))
+        await #expect(throws: CancellationError.self) { _ = try await dialing.value }
     }
 
     /// Cancelling a TCP connection attempt or TLS handshake must

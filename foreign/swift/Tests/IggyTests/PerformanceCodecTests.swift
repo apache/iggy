@@ -104,7 +104,10 @@ struct PerformanceCodecTests {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         defer { Task { try? await group.shutdownGracefully() } }
 
-        let largeBody = (0..<(300 * 1024)).map { UInt8(($0 &* 13 &+ 7) & 0xFF) }
+        let size = 300 * 1024
+        let largeBody: [UInt8] = (0..<size).map { index in
+            UInt8(truncatingIfNeeded: index * 13 + 7)
+        }
         let smallBody: [UInt8] = [0xDE, 0xAD, 0xBE, 0xEF]
 
         func makeReplyFrame(requestID: UInt64, body: [UInt8]) -> [UInt8] {
@@ -177,16 +180,19 @@ struct PerformanceCodecTests {
             .get()
         defer { Task { try? await serverChannel.close().get() } }
 
-        let port = serverChannel.localAddress!.port!
-        let conn = try await TCPConnection.connect(to: try Endpoint(parsing: "127.0.0.1:\(port)"), tls: nil, timeout: .seconds(5), noDelay: true)
+        let port = try #require(serverChannel.localAddress?.port)
+        let endpoint = try Endpoint(parsing: "127.0.0.1:\(port)")
+        let timeout = Duration.seconds(5)
+        let conn = try await TCPConnection.connect(to: endpoint, tls: nil, timeout: timeout, noDelay: true)
         defer { Task { await conn.close() } }
 
         var session = ConsensusSession()
         try session.bind(1)
-        for expected in [smallBody, largeBody, []] {
+        let bodies: [[UInt8]] = [smallBody, largeBody, []]
+        for expected in bodies {
             let req = try VSRFrame.encodeRequest(session: &session, code: CommandCode.ping.rawValue, payload: [])
-            let raw = try await conn.exchange(
-                req.buffer, requestID: req.requestID, hasSession: true, isLogout: false, timeout: .seconds(5), cancellation: nil, beforeWrite: nil)
+            let raw: RawFrame = try await conn.exchange(
+                req.buffer, requestID: req.requestID, hasSession: true, isLogout: false, timeout: timeout, cancellation: nil, beforeWrite: nil)
             let decoded = try VSRFrame.decodeReply(raw)
             let bytes = decoded.getBytes(at: decoded.readerIndex, length: decoded.readableBytes) ?? []
             #expect(bytes == expected)

@@ -290,10 +290,6 @@ extension IggyClient {
                     let body = try await router.sendBuffer(
                         .fetchMessages, body: .deferred(deferred), key: routing, context: .empty, lineage: lineage, coordinator: core,
                         deadline: deferred.deadline)
-                    if let attempt, let ended = await core.lineageRefusal(lineage) {
-                        // The caller signed in or out meanwhile, so it never gets the batch the server stored.
-                        throw router.retainFetch(attempt, keys: progressKeys, cause: "\(ended)")
-                    }
                     var sections = try Responses.fetchSections(body)
                     let requested = Set(targets.map(\.partitionID))
                     let returned = Set(sections.map(\.partitionID))
@@ -301,10 +297,21 @@ extension IggyClient {
                         throw IggyError(.invalidCommand, context: "a fetch reply repeats or adds a partition")
                     }
                     if let attempt {
+                        let ended = await core.lineageRefusal(lineage)
                         let uncertain = Set(
-                            sections.compactMap { section in
-                                section.error.flatMap { CommitErrorScope.section.provesNothingStored($0.code) ? nil : section.partitionID }
+                            sections.compactMap { section -> UInt32? in
+                                if let error = section.error {
+                                    return CommitErrorScope.section.provesNothingStored(error.code) ? nil : section.partitionID
+                                }
+                                return ended != nil && section.messagesCount > 0 ? section.partitionID : nil
                             })
+                        if let ended {
+                            guard !uncertain.isEmpty else {
+                                attempt.refused()
+                                throw ended
+                            }
+                            throw router.retainFetch(attempt, keys: progressKeys.filter { uncertain.contains($0.partitionID) }, cause: "\(ended)")
+                        }
                         if !uncertain.isEmpty {
                             let retained = router.retainFetch(attempt, keys: progressKeys.filter { uncertain.contains($0.partitionID) })
                             for index in sections.indices where uncertain.contains(sections[index].partitionID) {
@@ -462,7 +469,6 @@ extension IggyClient {
                     batch = makeBatch(partitionID)
                 }
                 resolvedCount = resolved.partitionsCount
-                context = state.partitionContext(key, partitionID: partitionID)
             }
         }
     }
@@ -585,10 +591,7 @@ extension IggyClient {
             }
             count = cached.count
         } else {
-            count = try await state.withTopicRefresh(key, lineage: lineage) { [self] in
-                if let cached = state.partitionCount(key) { return cached }
-                return try await getTopic(streamID: streamID, topicID: topicID, lineage: lineage)?.partitionsCount ?? 0
-            }
+            count = try await refreshPartitionCount(state.refreshKey(key, lineage: lineage))
         }
         guard count > 0 else {
             throw IggyError(.topicIdNotFound, context: "topic \(topicID) in stream \(streamID)")
@@ -599,15 +602,18 @@ extension IggyClient {
     private func refreshPartitionCountInBackground(streamID: Identifier, topicID: Identifier, lineage: UInt64) {
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
         let state = core.groupState
-        guard state.beginBackgroundRefresh(key, lineage: lineage) else {
-            return
-        }
+        guard let refresh = state.beginBackgroundRefresh(key, lineage: lineage) else { return }
         Task { [self] in
-            defer { state.endBackgroundRefresh(key, lineage: lineage) }
-            _ = try? await state.withTopicRefresh(key, lineage: lineage) { [self] in
-                if let fresh = state.partitionCount(key) { return fresh }
-                return try await getTopic(streamID: streamID, topicID: topicID, lineage: lineage)?.partitionsCount ?? 0
-            }
+            defer { state.endBackgroundRefresh(refresh) }
+            _ = try? await refreshPartitionCount(refresh)
+        }
+    }
+
+    private func refreshPartitionCount(_ refresh: ConsumerGroupState.RefreshKey) async throws -> UInt32 {
+        let state = core.groupState
+        return try await state.withTopicRefresh(refresh) { [self] in
+            if let fresh = state.partitionCount(refresh.topic) { return fresh }
+            return try await getTopic(refresh)?.partitionsCount ?? 0
         }
     }
 
@@ -756,21 +762,23 @@ extension IggyClient {
     ) async throws
         -> ConsumerOffsetInfo?
     {
+        try await getConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID, context: nil)
+    }
+
+    func getConsumerOffset(
+        consumer: Consumer, streamID: Identifier, topicID: Identifier, partitionID: UInt32?, context: PartitionContext?
+    ) async throws -> ConsumerOffsetInfo? {
         let lineage = try await requireAuthenticated()
         let body = try await routedPartitionRequest(
             .getConsumerOffset, payload: Requests.getConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID),
-            context: nil, lineage: lineage)
+            context: context, lineage: lineage)
         return body.isEmpty ? nil : try Responses.consumerOffset(body[...])
     }
 
     func consumerOffsetNext(
         consumer: Consumer, streamID: Identifier, topicID: Identifier, partitionID: UInt32, context: PartitionContext
     ) async throws -> UInt64 {
-        let lineage = try await requireAuthenticated()
-        let body = try await routedPartitionRequest(
-            .getConsumerOffset, payload: Requests.getConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID),
-            context: context, lineage: lineage)
-        let offset = body.isEmpty ? nil : try Responses.consumerOffset(body[...])
+        let offset = try await getConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partitionID, context: context)
         return offset.map { $0.storedOffset == .max ? .max : $0.storedOffset + 1 } ?? 0
     }
 

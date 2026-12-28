@@ -117,6 +117,7 @@ protocol IggyConnection: AnyObject, Sendable {
     /// stores an offset while the connection goes on with other requests, and
     /// no deferred request goes out on the connection after.
     func endDeferredRequests(committing: Bool)
+    func retire() async
     func close() async
 }
 
@@ -142,6 +143,10 @@ struct DeferredCancellation: Sendable {
 }
 
 extension IggyConnection {
+    func retire() async {
+        await close()
+    }
+
     func exchange(_ frame: [UInt8], timeout: Duration) async throws -> RawFrame {
         try await exchange(frame, timeout: timeout, cancellation: nil)
     }
@@ -209,7 +214,10 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
         }
     }
 
-    static func connect(to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool) async throws -> TCPConnection {
+    static func connect(
+        to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool,
+        configureChannel: @escaping @Sendable (Channel) throws -> Void = { _ in }
+    ) async throws -> TCPConnection {
         let sslContext: NIOSSLContext?
         if let tls {
             sslContext = try tls.makeContext()
@@ -255,6 +263,7 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
                     }
                     try channel.pipeline.syncOperations.addHandler(ByteToMessageHandler(FrameDecoder()))
                     try channel.pipeline.syncOperations.addHandler(handler)
+                    try configureChannel(channel)
                 }
             }
         try Task.checkCancellation()
@@ -387,6 +396,12 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
         }
     }
 
+    func retire() async {
+        try? await channel.eventLoop.submit { [channel, handler] in
+            handler.retire(on: channel)
+        }.get()
+    }
+
     func close() async {
         channel.eventLoop.execute { [channel, handler] in
             handler.abort(with: IggyError(.disconnected, context: "the client closed the connection"), on: channel)
@@ -396,7 +411,7 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
 
     /// A client dropped without a shutdown must not leave its socket open.
     deinit {
-        channel.close(promise: nil)
+        if handler.isOpen { channel.close(promise: nil) }
     }
 
     /// Takes a permit of `semaphore`, waiting for it until `deadline`. A
@@ -510,6 +525,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
 
     /// The requests that are written and not answered, by request id.
     private var waiting: [UInt64: PendingRequest] = [:]
+    private var retiring = false
     private var highestRequestID: UInt64 = 0
     /// Counts the requests written.
     private var writes: UInt64 = 0
@@ -619,6 +635,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             cancelOnServer(request, on: channel)
         }
         request.end(with: .failure(error))
+        closeIfDrained(on: channel)
     }
 
     /// Tells the server once that nobody waits for a deferred request.
@@ -628,6 +645,19 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
         }
         request.isCancelledOnServer = true
         write(cancellation.frame, on: channel)
+    }
+
+    func retire(on channel: Channel) {
+        guard isOpen else { return }
+        retiring = true
+        closeError.withLockedValue { $0 = IggyError(.disconnected, context: "the session ended") }
+        endDeferredRequests(committing: false, on: channel)
+    }
+
+    private func closeIfDrained(on channel: Channel) {
+        if retiring && waiting.isEmpty {
+            channel.close(promise: nil)
+        }
     }
 
     /// See ``IggyConnection/endDeferredRequests(committing:)``.
@@ -644,6 +674,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
                 request.end(with: .failure(IggyError(.disconnected, context: "the session of the deferred request ended")))
             }
         }
+        closeIfDrained(on: channel)
     }
 
     /// Writes `frame` directly without copying into a second `ByteBuffer`.
@@ -724,6 +755,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             let requestID = VSRFrame.readReplyRequestID(buffer) ?? .max
             if let request = waiting.removeValue(forKey: requestID) {
                 request.end(with: .success(frame))
+                closeIfDrained(on: context.channel)
             } else if requestID > highestRequestID {
                 // Not the late reply of a request that ended without it.
                 abort(with: IggyError(.disconnected, context: "the peer answered request \(requestID), which was never sent"), on: context.channel)

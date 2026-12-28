@@ -97,6 +97,51 @@ struct ProducerLifecycleTests {
         await server.stop()
     }
 
+    @Test func shutdownLetsAnAlreadySentCreateStreamFinish() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let release = AsyncSemaphore(permits: 0)
+        defer { release.release(1) }
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getStream: return .ok([])
+            case .createStream:
+                _ = try? await release.acquire(1, deadline: .now + .seconds(10))
+                return .committed(GoldenFixture.shared.bytes("response.get_stream"), commit: 81)
+            default: return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let producer = try client.producer(streamID: "orders", topicID: "created")
+        let initializing = Task { try await producer.initialize() }
+        try #require(await eventually { release.hasWaiters })
+        await producer.shutdown()
+        #expect(client.core.currentMetadataWatermark < 81)
+        release.release(1)
+        await expectCode(.producerClosed) { try await initializing.value }
+        #expect(client.core.currentMetadataWatermark == 81)
+        #expect(await requests(server, .createStream).count == 1)
+        #expect(await requests(server, .getTopic).isEmpty)
+        #expect(await requests(server, .createTopic).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func configuredPartitionerOverridesAnInvalidPerCallKey(background: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let configuration = ProducerConfiguration(partitioner: { _, _, _ in 1 }, mode: background ? .background : .direct)
+        let producer = try client.producer(streamID: 1, topicID: 2, configuration: configuration)
+        try await producer.send(["one"], partitioning: .messagesKey([]))
+        await producer.shutdown()
+        let sends = await requests(server, .sendMessages)
+        #expect(sends.count == 1)
+        let request = try #require(sends.first)
+        #expect(try RawRequest.sendTarget(request.payload).partitionID == 1)
+    }
+
     /// Concurrent `initialize()` calls on the same producer must share one run
     /// so each lookup and create request goes out only once.
     @Test func concurrentInitializeCallsShareOneRun() async throws {

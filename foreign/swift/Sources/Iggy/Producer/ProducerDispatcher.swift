@@ -135,7 +135,6 @@ final class ProducerDispatcher: Sendable {
         guard state.withLockedValue({ $0.drain == nil }) else {
             throw IggyError(.producerClosed)
         }
-        try partitioning?.validate()
         let batch = QueuedBatch(streamID: streamID, topicID: topicID, messages: messages, partitioning: partitioning, lineage: lineage)
         try Batch.validateTimestampSpan(earliest: batch.earliestTimestamp, latest: batch.latestTimestamp)
         // A merged request is at most this large, so no single batch may be.

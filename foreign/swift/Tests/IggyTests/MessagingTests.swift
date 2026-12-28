@@ -2750,7 +2750,7 @@ struct MessagingTests {
         #expect(sends1.count == 16)
         #expect(sends0.allSatisfy { sentPartition($0) < 4 })
         #expect(sends1.allSatisfy { sentPartition($0) >= 4 })
-        #expect(await node0.connectionCount <= 2)
+        #expect(await node0.connectionCount == 1)
         #expect(await node1.connectionCount == 1)
         #expect(await node0.openConnectionCount == (await node0.connectionCount))
         #expect(await node1.openConnectionCount == 1)
@@ -3146,19 +3146,83 @@ struct MessagingTests {
         }
         let client = try await connectedClient(primary, heartbeat: .zero, requestTimeout: .seconds(3))
         defer { Task { await client.shutdown() } }
-        // Disable reconnection so cutting the socket would surface as operationUncertain.
         let sending = Task {
             try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["one"])
         }
         try #require(await sendEntered.acquire(1, deadline: .now + .seconds(3)))
-        let tearingDown = Task { await client.core.disconnectTransport() }
-        // Give teardown a chance to reach the reuse-write drain wait.
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(await primary.openConnectionCount == 1, "disconnectTransport closed the socket while a reuse write was in flight")
+        let finished = Locked(false)
+        let tearingDown = Task {
+            await client.core.disconnectTransport()
+            finished.withLock { $0 = true }
+        }
+        #expect(await eventually { await client.core.isCoordinatorReuseDraining || finished.withLock { $0 } })
+        #expect(!finished.withLock { $0 })
+        #expect(await primary.openConnectionCount == 1)
         releaseSend.release(1)
 
         _ = try await sending.value
         await tearingDown.value
+        #expect(await requests(primary, .sendMessages).count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func aSessionRefusalDrainsAnEarlierCoordinatorSend(refuseBind: Bool) async throws {
+        let primary = try await FakeVSRServer.started()
+        let other = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await primary.stop()
+                await other.stop()
+            }
+        }
+        let release = AsyncSemaphore(permits: 0)
+        let refused = Locked(false)
+        defer { release.release(1) }
+        let roster = FakeVSRServer.rosterBody([primary.address, other.address], leaderIndex: 0)
+        await primary.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute:
+                let partition = Self.routedPartition(request)
+                let context = PartitionContext(incarnation: UInt64(partition) + 1, ownerGeneration: 0, metadataOp: 5)
+                let replica: UInt8 = partition == 1 && refuseBind ? 1 : 0
+                return .ok(FakeVSRServer.partitionRouteBody(context, partitionsCount: 2, primaryReplica: replica))
+            case .sendMessages where sentPartition(request) == 0:
+                _ = try? await release.acquire(1, deadline: .now + .seconds(10))
+                return .committed([], commit: 1)
+            case .sendMessages where !refused.exchange(true): return .status(IggyErrorCode.unauthenticated.rawValue)
+            default: return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        await other.respond { request in
+            if request.code == CommandCode.bindSession.rawValue { return .status(IggyErrorCode.unauthenticated.rawValue) }
+            return FakeVSRServer.defaultReply(request, address: other.address)
+        }
+        let client = try await connectedClient(primary, heartbeat: .zero)
+        defer { Task { await client.shutdown() } }
+        let first = Task { try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["one"]) }
+        try #require(await eventually { release.hasWaiters })
+        if refuseBind {
+            await expectCode(.unauthenticated) {
+                try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["two"])
+            }
+        } else {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["two"])
+            #expect(refused.withLock { $0 })
+        }
+        #expect(release.hasWaiters)
+        let remaining = refuseBind ? 0 : 1
+        #expect(await primary.openConnectionCount == remaining + 1)
+        release.release(1)
+        _ = try await first.value
+        #expect(await eventually { await primary.openConnectionCount == remaining })
+        let writes = await requests(primary, .sendMessages)
+        #expect(writes.filter { sentPartition($0) == 0 }.count == 1)
+        if !refuseBind {
+            try #require(writes.count == 3)
+            #expect(writes[0].connection == writes[1].connection)
+            #expect(writes[1].connection != writes[2].connection)
+        }
     }
 
     /// A failed coordinator ping when the heartbeat window elapses must not
@@ -3193,6 +3257,139 @@ struct MessagingTests {
 
         try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["fresh"])
         #expect(await requests(primary, .sendMessages).count == 2)
+    }
+
+    @Test func aRecreatedTopicUsesTheRouteEvenWhenTopicDiscoveryLags() async throws {
+        let coordinator = try await FakeVSRServer.started()
+        let primary = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([coordinator.address, primary.address], leaderIndex: 0)
+        let old = FakeVSRServer.routeContext
+        let current = PartitionContext(incarnation: old.incarnation + 1, ownerGeneration: 0, metadataOp: old.metadataOp + 1)
+        await coordinator.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getTopic: return .ok(FakeVSRServer.topicBody(contexts: [old]))
+            case .getPartitionRoute: return .ok(FakeVSRServer.partitionRouteBody(current, partitionsCount: 1, primaryReplica: 1))
+            default: return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        await primary.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue, request.context.incarnation != current.incarnation {
+                return .status(IggyErrorCode.historyUnavailable.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await connectedClient(coordinator, heartbeat: .zero)
+        defer { Task { await client.shutdown() } }
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey("key"), messages: ["one"])
+        let sends = await requests(primary, .sendMessages)
+        #expect(sends.map { $0.context.incarnation } == [old.incarnation, current.incarnation])
+        #expect(await requests(coordinator, .getTopic).count == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func concurrentKeyedSendsShareMissingTopicDiscovery(invalidated: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let release = AsyncSemaphore(permits: 0)
+        defer {
+            release.release(8)
+            Task { await server.stop() }
+        }
+        await server.respond { request in
+            if request.code == CommandCode.getTopic.rawValue {
+                _ = try? await release.acquire(1, deadline: .now + .seconds(10))
+                return .ok(FakeVSRServer.topicBody(contexts: [FakeVSRServer.routeContext]))
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await connectedClient(server, heartbeat: .zero)
+        defer { Task { await client.shutdown() } }
+        if invalidated {
+            let key = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
+            let details = try Responses.topicDetails(FakeVSRServer.topicBody(contexts: [otherContext])[...])
+            client.core.groupState.setTopicPartitions(key, partitions: details.partitions)
+            client.core.groupState.invalidateTopic(key)
+        }
+        let started = AsyncSemaphore(permits: 0)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0..<8 {
+                group.addTask {
+                    started.release(1)
+                    try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .messagesKey("key-\(index)"), messages: ["one"])
+                }
+            }
+            try #require(await started.acquire(8, deadline: .now + .seconds(5)))
+            try #require(await eventually { release.hasWaiters })
+            #expect(await requests(server, .sendMessages).isEmpty)
+            release.release(8)
+            try await group.waitForAll()
+        }
+        #expect(await requests(server, .getTopic).count == 1)
+        #expect(await requests(server, .sendMessages).count == 8)
+    }
+
+    @Test func clusteredBalancedSendsShareOneBackgroundRefreshWhileSending() async throws {
+        let coordinator = try await FakeVSRServer.started()
+        let primary = try await FakeVSRServer.started()
+        let releaseLookup = AsyncSemaphore(permits: 0)
+        let releaseSends = AsyncSemaphore(permits: 0)
+        defer {
+            releaseLookup.release(8)
+            releaseSends.release(8)
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([coordinator.address, primary.address], leaderIndex: 0)
+        let contexts = [FakeVSRServer.routeContext, otherContext]
+        await coordinator.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getTopic:
+                _ = try? await releaseLookup.acquire(1, deadline: .now + .seconds(15))
+                return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            case .getPartitionRoute:
+                let context = contexts[Int(Self.routedPartition(request))]
+                return .ok(FakeVSRServer.partitionRouteBody(context, partitionsCount: 2, primaryReplica: 1))
+            default: return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        let client = try await connectedClient(coordinator, heartbeat: .zero)
+        defer { Task { await client.shutdown() } }
+        for partition: UInt32 in [0, 1] {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(partition), messages: ["warm"])
+        }
+        let key = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
+        let details = try Responses.topicDetails(FakeVSRServer.topicBody(contexts: contexts)[...])
+        client.core.groupState.setTopicPartitions(key, partitions: details.partitions, now: .now - .seconds(31))
+        await primary.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue {
+                _ = try? await releaseSends.acquire(1, deadline: .now + .seconds(10))
+            }
+            return FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .balanced, messages: ["one"])
+                }
+            }
+            try #require(await eventually { releaseLookup.hasWaiters && releaseSends.hasWaiters })
+            releaseSends.release(8)
+            try await group.waitForAll()
+        }
+        #expect(releaseLookup.hasWaiters)
+        #expect(await requests(primary, .sendMessages).count == 10)
+        releaseLookup.release(8)
+        #expect(await eventually { client.core.groupState.partitionCount(key) == 2 })
+        #expect(await requests(coordinator, .getTopic).count == 1)
     }
 
     /// When the 30-second partition count TTL expires, keyed and balanced sends

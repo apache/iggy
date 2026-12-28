@@ -763,6 +763,48 @@ struct DeferredRequestTests {
         await client.shutdown()
     }
 
+    @Test(arguments: [false, true])
+    func aLateCommittingFetchOnlyBlocksPartitionsThatCouldHaveAdvanced(stored: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let release = AsyncSemaphore(permits: 0)
+        defer {
+            release.release(1)
+            Task { await server.stop() }
+        }
+        await server.respond { request in
+            guard request.code == CommandCode.fetchMessages.rawValue else {
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+            _ = try? await release.acquire(1, deadline: .now + .seconds(10))
+            return .ok(
+                FakeVSRServer.fetchedBody([
+                    .init(partitionID: 1, status: IggyErrorCode.notPrimary.rawValue),
+                    .init(partitionID: 2, offsets: stored ? [0] : []),
+                    .init(partitionID: 3, status: IggyErrorCode.historyUnavailable.rawValue),
+                ]))
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let fetching = Task {
+            try await client.fetchMessages(
+                streamID: 1, topicID: 2, targets: [(1, .next), (2, .next), (3, .next)], count: 10, autoCommit: true, options: Self.parkingOptions)
+        }
+        try #require(await eventually { release.hasWaiters })
+        _ = try await client.login(username: "iggy", password: "iggy")
+        release.release(1)
+        let failure = try await reportedError { _ = try await fetching.value }
+        #expect(failure.code == (stored ? .fetchProgressUncertain : .unauthenticated))
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 1, offset: 1)
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 3, offset: 1)
+        if stored {
+            await expectCode(.partitionLaneBlocked) {
+                try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 1)
+            }
+        } else {
+            try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 1)
+        }
+    }
+
     /// A logout makes the server drop the reads that it holds on the
     /// connection. It answers only a committing one, as not accepted, so the
     /// client ends the others. Each ends as any call made before the logout.

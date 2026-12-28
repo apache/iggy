@@ -23,6 +23,82 @@ import Testing
 
 @Suite("Partition reader ownership, commits and seeks", .serialized, .timeLimit(.minutes(1)))
 struct PartitionReaderOwnershipTests {
+    @Test func ownershipLookupStopsAtARecreatedPartition() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        let recreated = Locked(false)
+        let old = FakeVSRServer.routeContext.incarnation
+        await serve(server, topic: topic) { request in
+            guard recreated.withLock({ $0 }) else { return nil }
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getPartitionRoute:
+                let next = PartitionContext(incarnation: old + 1, ownerGeneration: 0, metadataOp: sessionChangeOp)
+                return .ok(FakeVSRServer.partitionRouteBody(next))
+            case .getConsumerOffset where request.context.incarnation == old:
+                return .status(IggyErrorCode.historyUnavailable.rawValue)
+            default: return nil
+            }
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let reader = try await member(client, commit: .manual)
+        let batch = try #require(try await reader.next())
+        try await reader.commit(try #require(batch.checkpoint))
+        topic.deleteStored(for: 1)
+        recreated.withLock { $0 = true }
+        try await changeSession(of: client, topic, owner: 3)
+        let failure = try #require(await readError(reader))
+        #expect(failure.stopsPartition)
+        #expect(failure.error.code == .historyUnavailable)
+        let lookup = try #require(await requests(server, .getConsumerOffset).last)
+        #expect(lookup.context.incarnation == old)
+        #expect(lookup.context.ownerGeneration == 0)
+        try await reader.close()
+    }
+
+    @Test(arguments: [false, true])
+    func onReadSeekToNextProtectsTheHeldBatch(refused: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 12])
+        let release = AsyncSemaphore(permits: 0)
+        let intercepted = Locked(false)
+        defer { release.release(1) }
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.storeConsumerOffset.rawValue, !intercepted.exchange(true) {
+                _ = try? await release.acquire(1, deadline: .now + .seconds(10))
+                if refused { return .status(IggyErrorCode.invalidOffset.rawValue) }
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let reader = try await standalone(client, start: .first, count: 4, commit: .onRead)
+        let batch = try #require(try await reader.nextBatch())
+        let first = try #require(try await reader.takeFromHeldBatch(batch, at: 0, counting: .onNext))
+        #expect(first.offset == 0)
+        let seeking = Task { try await reader.seek(partitionID: 1, to: .next) }
+        try #require(await eventually { release.hasWaiters })
+        let second = try #require(batch.checkpoint(at: 1))
+        #expect(await !reader.handOver(second, endsBatch: false, counting: .onNext))
+        let taking = Task { try await reader.takeFromHeldBatch(batch, at: 1, counting: .onNext) }
+        release.release(1)
+        if refused {
+            await expectCode(.invalidOffset) { try await seeking.value }
+            #expect(try await taking.value?.offset == 1)
+        } else {
+            try await seeking.value
+            #expect(try await taking.value == nil)
+            let resumed = try #require(try await reader.nextBatch())
+            #expect(resumed.messages.first?.offset == 1)
+            _ = try await reader.takeFromHeldBatch(resumed, at: 0, counting: .onNext)
+        }
+        try await reader.close()
+        #expect(topic.stored[1] == 1)
+    }
+
     @Test func aFailedOffsetLookupKeepsStaleMessagesQueued() async throws {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
@@ -825,11 +901,16 @@ struct PartitionReaderOwnershipTests {
         let topic = FakeTopic(ends: Dictionary(uniqueKeysWithValues: parts.map { ($0, UInt64(6)) }), assignment: parts)
         topic.installOwner(1)
         let delayLookups = Locked(false)
+        let slowLookups = AsyncSemaphore(permits: 0)
+        let release = AsyncSemaphore(permits: 0)
+        defer { release.release(parts.count) }
         await serve(server, topic: topic) { request in
             if request.code == CommandCode.getConsumerOffset.rawValue, delayLookups.withLock({ $0 }) {
                 let target = try? RawRequest.consumerTarget(request.payload)
-                let delay: Duration = target?.partitionID == 1 ? .milliseconds(5) : .milliseconds(120)
-                try? await Task.sleep(for: delay)
+                if target?.partitionID != 1 {
+                    slowLookups.release(1)
+                    _ = try? await release.acquire(1, deadline: .now + .seconds(15))
+                }
             }
             return nil
         }
@@ -845,22 +926,19 @@ struct PartitionReaderOwnershipTests {
         delayLookups.withLock { $0 = true }
         try await changeSession(of: client, topic, owner: 3)
 
-        let started = ContinuousClock.now
-        let firstAfterReconnect = try #require(try await reader.next())
-        let firstElapsed = ContinuousClock.now - started
-        // Partition 1 has a 5ms lookup while others take 120ms; concurrent verification
-        // releases partition 1 without waiting for the slower lookups.
+        let reading = Task { try await reader.next() }
+        defer { reading.cancel() }
+        try #require(await slowLookups.acquire(parts.count - 1, deadline: .now + .seconds(5)))
+        let firstAfterReconnect = try #require(try await reading.value)
         #expect(firstAfterReconnect.partitionID == 1)
-        #expect(firstElapsed < .milliseconds(100), "fast partition waited \(firstElapsed) behind slower ownership lookups")
+        #expect(release.hasWaiters)
+        release.release(parts.count - 1)
 
         var seenAfter: Set<UInt32> = [firstAfterReconnect.partitionID]
         while seenAfter.count < parts.count {
             let batch = try #require(try await reader.next())
             seenAfter.insert(batch.partitionID)
         }
-        let totalElapsed = ContinuousClock.now - started
-        // Sequential 5 * 120ms would take >= 600ms; concurrent should finish well under 450ms.
-        #expect(totalElapsed < .milliseconds(450), "ownership verifications ran sequentially (\(totalElapsed))")
 
         try await reader.close()
         await client.shutdown()

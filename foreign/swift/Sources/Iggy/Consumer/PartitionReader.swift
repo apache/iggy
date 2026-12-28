@@ -864,8 +864,12 @@ public actor PartitionReader: AsyncSequence {
     /// on.
     public func next() async throws -> PolledMessages? {
         countUncounted()
-        guard let batch = try await nextBatch() else {
-            return nil
+        let batch: PolledMessages
+        while true {
+            guard let next = try await nextBatch() else { return nil }
+            if configuration.options.commitsOnRead, try await !holds(next) { continue }
+            batch = next
+            break
         }
         if let checkpoint = batch.checkpoint {
             deliver(checkpoint)
@@ -917,6 +921,12 @@ public actor PartitionReader: AsyncSequence {
 
     private var nextArrivalIndex: Int? {
         guard !arrivals.isEmpty else { return nil }
+        if !seeksInFlight.isEmpty {
+            return arrivals.firstIndex { arrival in
+                guard let partition = arrival.partitionID else { return true }
+                return seeksInFlight[partition] == nil
+            }
+        }
         guard isGroup, !configuration.options.commitsOnRead else { return 0 }
         let session = client.core.groupState.sessionScope
         var heldBack: Set<UInt32> = []
@@ -998,6 +1008,9 @@ public actor PartitionReader: AsyncSequence {
         guard let stamp = batch.stamp, stamp.reader == id else {
             return true
         }
+        if !seeksInFlight.isEmpty, seeksInFlight[batch.partitionID] != nil {
+            try await waitForEnds { seeksInFlight[batch.partitionID] == nil || isClosed }
+        }
         if isGroup, !configuration.options.commitsOnRead {
             let partition = batch.partitionID
             while !isClosed, !isStopping, keeps(partition, stamp.generation), needsVerification(partition) {
@@ -1054,7 +1067,7 @@ public actor PartitionReader: AsyncSequence {
     /// closed or the checkpoint's generation is no longer held, closing the
     /// shutdown hand-over race.
     func handOver(_ checkpoint: Checkpoint, endsBatch: Bool, counting: HandOverCounting) -> Bool {
-        guard !isClosed else {
+        guard !isClosed, seeksInFlight.isEmpty || seeksInFlight[checkpoint.partitionID] == nil else {
             return false
         }
         if let stamp = checkpoint.stamp, stamp.reader == id, !keeps(checkpoint.partitionID, stamp.generation) {
@@ -2254,7 +2267,7 @@ public actor PartitionReader: AsyncSequence {
     /// the remaining undecodable tail immediately behind the prefix batch.
     private func salvageLeavingSection(_ section: FetchSection, from first: UInt64? = nil, at index: Int = 0) -> PolledMessages? {
         var prefix = section.decodePrefixMessages()
-        if let first { prefix.removeAll { $0.offset < first } }
+        prefix.removeAll { $0.offset < (first ?? 0) || $0.offset >= section.nextOffset }
         let startLost = prefix.last.map { $0.offset + 1 } ?? first ?? section.firstOffset
         if let startLost, startLost < section.nextOffset {
             let lost = startLost...(section.nextOffset - 1)
@@ -3654,15 +3667,32 @@ public actor PartitionReader: AsyncSequence {
         guard assigned.contains(partition), let assignment else {
             return .assignmentEnded
         }
-        let current = try await client.getConsumerOffset(consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partition)?
-            .storedOffset
-        guard !Task.isCancelled, !checkOpen || !isClosed, assigned.contains(partition), assignedSince[partition] == assignment,
-            generations[partition] == generation, client.core.groupState.sessionScope == session
-        else {
-            return .assignmentEnded
+        func stillAssigned() -> Bool {
+            !Task.isCancelled && (!checkOpen || !isClosed) && assignedSince[partition] == assignment
+                && assigned.contains(partition) && generations[partition] == generation && client.core.groupState.sessionScope == session
         }
+        let position = startPoint(of: partition).context ?? stored[partition]?.context ?? delivered[partition]?.context
+        let history = installed ?? position ?? baselines[partition]?.context ?? rewindPoints[partition]?.context
+        let context = history.map { requestContext($0, of: partition) }
+        let current: UInt64?
+        do {
+            current = try await client.getConsumerOffset(
+                consumer: consumer, streamID: streamID, topicID: topicID, partitionID: partition, context: context)?.storedOffset
+        } catch let error as IggyError where error.code == .historyUnavailable && (context?.incarnation ?? 0) != 0 {
+            guard stillAssigned() else { return .assignmentEnded }
+            newGeneration(of: partition, seeking: true)
+            counted[partition] = nil
+            committed[partition] = nil
+            retiring.removeAll { $0.checkpoint.partitionID == partition }
+            verifiedSessions[partition] = session
+            stop(partition, with: error)
+            client.core.pollRouter.dropRoutes([.init(stream: streamID, topic: topicID, partitionID: partition)])
+            wakeWaiters()
+            throw error
+        }
+        guard stillAssigned() else { return .assignmentEnded }
         if let expectation = expectedServerOffsets[partition], !expectation.matches(current) {
-            adoptExternalProgress(of: partition, storedOffset: current, installed: installed, session: session)
+            adoptExternalProgress(of: partition, storedOffset: current, installed: context, session: session)
             return .externalProgress
         }
         recordInitialStoredOffset(current, of: partition)
@@ -3695,14 +3725,12 @@ public actor PartitionReader: AsyncSequence {
         if let installed {
             sawOwner(installed, of: partition, in: session)
         }
-        if configuration.options.commitsOnRead {
-            positions[partition] = .next
-        } else if let storedOffset {
+        if !configuration.options.commitsOnRead, let storedOffset, storedOffset < .max {
             let nextOffset = storedOffset + 1
             positions[partition] =
                 installed.map { .continuation(partitionID: partition, kind: .offset, value: nextOffset, context: $0) } ?? .offset(nextOffset)
         } else {
-            positions[partition] = .next
+            positions[partition] = installed.map { .continuation(partitionID: partition, kind: .next, value: 0, context: $0) } ?? .next
         }
     }
 

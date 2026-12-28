@@ -118,6 +118,9 @@ public final class IggyProducer: Sendable {
         // never has this send written under the new session.
         let lineage = await core.currentLineage()
         if let dispatcher {
+            if core.configuration.partitioner == nil {
+                try partitioning?.validate()
+            }
             try await dispatcher.dispatch(messages, streamID: streamID, topicID: topicID, partitioning: partitioning, lineage: lineage)
             return SendMessagesResponse()
         }
@@ -207,7 +210,7 @@ actor ProducerCore: ProducerCoreBackend {
     }
 
     private let client: IggyClient
-    private let configuration: ProducerConfiguration
+    fileprivate let configuration: ProducerConfiguration
     private let directOptions: DirectSendOptions?
     private let logger: Logger
     nonisolated let initializationFlight = SingleFlight<Void>()
