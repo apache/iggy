@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.tcp;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelOption;
 import org.apache.iggy.client.ConnectionInfo;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Request;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Response;
@@ -52,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
+import static org.apache.iggy.client.async.AsyncClientIntegrationTest.clientChannels;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.BIND_SESSION_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.CREATE_STREAM_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.GET_CLUSTER_METADATA_CODE;
@@ -59,6 +61,7 @@ import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailov
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_CREATE_STREAM;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_NON_REPLICATED;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.OPERATION_REGISTER;
+import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.POLL_CODE;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.bindBody;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.client;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.registerBody;
@@ -375,6 +378,9 @@ class AsyncIggyTcpClientLostLinkReplayTest {
             try {
                 client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 client.login().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                var channel = clientChannels(client).get(0);
+                assertThat(channel.config().setOption(ChannelOption.SO_SNDBUF, 4096))
+                        .isTrue();
                 // Warm route cache, then peer freezes and stops reading from socket.
                 client.messages()
                         .pollMessages(
@@ -385,14 +391,14 @@ class AsyncIggyTcpClientLostLinkReplayTest {
                                 org.apache.iggy.message.PollingStrategy.offset(java.math.BigInteger.ZERO),
                                 1L,
                                 false)
-                        .exceptionally(ignored -> null);
+                        .get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 freezePeer.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
                 // Queue pings to saturate the kernel TCP buffers while staying under Netty's 4 MiB high water mark so
                 // the committing poll is queued in the outbound buffer rather than held at the writability gate.
                 byte[] chunk = new byte[64 * 1024];
                 List<CompletableFuture<?>> pings = new ArrayList<>();
-                for (int i = 0; i < 40; i++) {
+                for (int i = 0; i < 8; i++) {
                     pings.add(client.sendBinaryRequest(PING_CODE, chunk));
                 }
                 long pollStartNanos = System.nanoTime();
@@ -405,6 +411,8 @@ class AsyncIggyTcpClientLostLinkReplayTest {
                                 org.apache.iggy.message.PollingStrategy.offset(java.math.BigInteger.ZERO),
                                 1L,
                                 true);
+
+                var sibling = client.system().getClusterMetadata();
 
                 // Do not call close(): the stalled write must settle on its own within ~2x requestTimeout.
                 assertThatThrownBy(() -> committingPoll.get(requestTimeout.toMillis() * 3, TimeUnit.MILLISECONDS))
@@ -424,27 +432,15 @@ class AsyncIggyTcpClientLostLinkReplayTest {
                 assertThat(undone)
                         .as("every queued call must settle after stall close")
                         .isZero();
-                boolean sawConnectionError =
-                        pings.stream().anyMatch(AsyncIggyTcpClientLostLinkReplayTest::failedByLink);
-                assertThat(sawConnectionError)
-                        .as(
-                                "closing the wedged channel must fail sibling pending requests with IggyConnectionException")
-                        .isTrue();
+                assertThatThrownBy(() -> sibling.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                        .as("closing the wedged channel must fail the pending metadata request")
+                        .hasCauseInstanceOf(IggyConnectionException.class);
+                assertThat(channel.isOpen()).isFalse();
             } finally {
                 releasePeer.complete(null);
                 client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 serverDone.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }
-        }
-    }
-
-    private static boolean failedByLink(CompletableFuture<?> call) {
-        try {
-            call.getNow(null);
-            return false;
-        } catch (RuntimeException err) {
-            Throwable cause = err.getCause() != null ? err.getCause() : err;
-            return cause instanceof IggyConnectionException;
         }
     }
 
@@ -470,7 +466,7 @@ class AsyncIggyTcpClientLostLinkReplayTest {
                         in.readNBytes(bodyLen);
                     }
                     writeFreezingReply(out, port, reqId, op, code);
-                    if (code == GET_PARTITION_ROUTE_CODE) {
+                    if (code == POLL_CODE) {
                         freezePeer.complete(null);
                         break;
                     }
@@ -490,12 +486,9 @@ class AsyncIggyTcpClientLostLinkReplayTest {
         } else if (code == GET_CLUSTER_METADATA_CODE) {
             replyBody = AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata(port);
         } else if (code == GET_PARTITION_ROUTE_CODE) {
-            replyBody = Unpooled.buffer(25)
-                    .writeLongLE(1L)
-                    .writeLongLE(1L)
-                    .writeIntLE(1)
-                    .writeIntLE(1)
-                    .writeByte(0);
+            replyBody = AsyncIggyTcpClientTransientFailoverTest.partitionRoute(Unpooled.buffer(), 1);
+        } else if (code == POLL_CODE) {
+            replyBody = AsyncIggyTcpClientTransientFailoverTest.emptyPoll(0);
         } else {
             replyBody = Unpooled.EMPTY_BUFFER;
         }

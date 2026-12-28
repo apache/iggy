@@ -297,6 +297,10 @@ final class IggyAuthenticator {
         if (callerState.signedOut()) {
             return CompletableFuture.failedFuture(callerState.lineageEnded(null));
         }
+        if (!channel.isActive()) {
+            return CompletableFuture.failedFuture(
+                    new IggyConnectionException("The server dropped the link during BindSession"));
+        }
         return connection
                 .authenticationSnapshot()
                 .map(current ->
