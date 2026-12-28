@@ -1603,10 +1603,11 @@ where
     /// complete when it is on already.
     ///
     /// The I/O lane creates the chain holding `prefix` when the directory has
-    /// none, which starts the hashing of the active segment on the commit
-    /// path. It then records the front that retention left, and hashes every
-    /// sealed segment without a record from its `.log`. Until the chain is
-    /// adopted the partition is not tiered, so it evicts nothing.
+    /// none, with the trim point of the front that retention left in its
+    /// first write, which starts the hashing of the active segment on the
+    /// commit path. It then hashes every sealed segment without a record from
+    /// its `.log`. Until the chain is adopted the partition is not tiered, so
+    /// it evicts nothing.
     pub fn enable_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
         self.request_tiering(prefix);
         self.notify_io();
