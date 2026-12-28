@@ -21,8 +21,8 @@
 
 use super::grants::CededView;
 use super::{
-    GRANT_TIMEOUT, LocalRebalance, MovePhase, PROBE_TIMEOUT, PendingMove, PrimaryRebalance,
-    consensus_ready, node_mask, partition_history_ready, partition_ready,
+    GRANT_TIMEOUT, LocalRebalance, MovePhase, PROBE_TIMEOUT, Peer, PendingMove, PrimaryRebalance,
+    consensus_ready, coordinator_ready, node_mask, partition_history_ready, partition_ready,
 };
 use crate::{
     IggyShard, RestorableMetadataStm, ShardsTable, dispatch_partition_journal_actions,
@@ -34,7 +34,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPrimaryTransfer;
-use partitions::PreparedPrimaryTransfer;
+use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::time::Instant;
@@ -54,8 +54,11 @@ where
         metadata.mux_stm.streams().with_committed_partition(
             IggyNamespace::from_raw(header.namespace),
             |partition| {
+                // A replica move drains and cuts the source group, so a primary
+                // transfer mid-move would send its staging back to the start.
                 if partition.created_revision != header.created_revision
                     || partition.configuration_epoch != header.configuration_epoch
+                    || partition.transition.is_some()
                 {
                     return None;
                 }
@@ -75,7 +78,7 @@ where
         header: PrimaryRebalanceHeader,
         now: Instant,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) {
+        if !coordinator_ready(consensus) {
             return;
         }
         let (target, probe, members, eligible) = {
@@ -132,7 +135,7 @@ where
         header: PrimaryRebalanceHeader,
         now: Instant,
     ) {
-        if !consensus.is_primary() || !consensus_ready(consensus) {
+        if !coordinator_ready(consensus) {
             return;
         }
         let outgoing = {
@@ -146,6 +149,14 @@ where
                 let _: Option<PendingMove> = state.pending.remove(&namespace);
                 return;
             };
+            // Read the source's readiness here, at the grant, by its live state:
+            // a later loss reads only `unready_at`, which a recovered source
+            // still carries, so it would read as shedding a primary it kept.
+            let source_shed = consensus
+                .members()
+                .member(source)
+                .and_then(|member| state.peers.get(usize::from(member)))
+                .is_some_and(Peer::answered_unready);
             let quorum = quorum_view_change(members.len());
             if members.member(header.replica).is_none()
                 || (header.replica != target
@@ -176,8 +187,11 @@ where
             pending.probe.target = pending.plan.target;
             pending.phase = MovePhase::Transfer;
             pending.since = now;
+            pending.source_unready = source_shed;
             let grant = pending.probe;
-            state.grants.record(CededView::from(&grant), now);
+            state
+                .grants
+                .record_grant(&grant, &members, now, source_shed);
             (source, grant)
         };
         let (source, grant) = outgoing;
@@ -190,7 +204,7 @@ where
 
     /// Whether the view that `plan` takes the primary from still runs, as far
     /// as reports show. A grant for a view that an election ended moves
-    /// nothing, and the watch of that move would blame its target.
+    /// nothing.
     fn planned_view_current(&self, plan: &PartitionPrimaryTransfer) -> bool {
         self.plane
             .metadata()
@@ -249,6 +263,7 @@ where
                     expected_view: header.partition_view,
                     target: header.target,
                     expires_at: now + GRANT_TIMEOUT,
+                    origin: PrimaryTransferOrigin::Coordinator,
                 },
             },
         );
@@ -270,7 +285,9 @@ where
                 header.ready = u8::from(partition.is_some_and(|partition| {
                     self.rebalance_incarnation_current(namespace, header.created_revision)
                         && if capture {
+                            // A partition that drains a transfer refuses another grant.
                             !self.is_leaving()
+                                && !partition.primary_transfer_pending()
                                 && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
@@ -293,13 +310,7 @@ where
                 }
             }
             LocalRebalance::Transfer { namespace, request } => {
-                if self.rebalance_incarnation_current(namespace, request.created_revision)
-                    && let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
-                {
-                    // A refused grant leaves the partition as it is, and the
-                    // coordinator's move expires after `TRANSFER_TIMEOUT`.
-                    let _: bool = partition.defer_primary_transfer(request);
-                }
+                self.on_granted_transfer(namespace, request);
             }
         }
     }
@@ -320,6 +331,8 @@ where
             || partition.requires_state_transfer()
             || partition.history_is_busy()
             || self.bus.monotonic_now() >= request.expires_at
+            // The link can drop after the last turn of the drain.
+            || !self.bus.replica_is_up(request.target)
         {
             return;
         }
@@ -330,12 +343,15 @@ where
             return;
         }
         tracing::info!(
+            target: "shard",
+            shard = self.id,
             namespace_raw = namespace.inner(),
             created_revision = request.created_revision,
             previous_view = request.expected_view,
             view = consensus.view(),
             target = request.target,
-            "rebalancing partition primary after target readiness confirmation"
+            origin = self.primary_transfer_origin(namespace, &request),
+            "moving a partition primary to its target"
         );
         partition
             .primary_tenure

@@ -46,10 +46,10 @@ use metadata::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
 use metadata::stm::stream::{Streams, StreamsInner};
 use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
-use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
-use server_common::MESSAGE_ALIGN;
+use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig, PrimaryTransferOrigin};
 use server_common::iobuf::Frozen;
 use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
+use server_common::{MESSAGE_ALIGN, MessageBag};
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
 use std::rc::Rc;
@@ -64,6 +64,7 @@ mod probes;
 mod reports;
 mod rounds;
 mod shedding;
+mod view_frames;
 
 /// How long one credit of fresh evidence keeps partition admission open.
 const FRESHNESS_WINDOW: Duration =
@@ -311,6 +312,7 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
                 probe,
                 phase,
                 since: Instant::now(),
+                source_unready: false,
             },
         )]),
         ..PrimaryRebalance::default()

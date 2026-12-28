@@ -237,6 +237,33 @@ fn a_reply_byte_limit_caps_the_first_read_but_not_the_run_in_front_of_it() {
     );
 }
 
+#[compio::test]
+async fn given_a_local_segment_when_opening_should_check_the_remote_fallback_only_if_missing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("segment.log");
+    let path = path.to_str().unwrap();
+    std::fs::write(path, []).unwrap();
+    let plan = sizing_plan(None, 0);
+    let checks = Cell::new(0);
+    let has_fallback = || {
+        checks.set(checks.get() + 1);
+        true
+    };
+
+    let file = plan
+        .open_segment_with_retry(path, has_fallback)
+        .await
+        .unwrap();
+    drop(file);
+    assert_eq!(checks.get(), 0);
+    std::fs::remove_file(path).unwrap();
+    assert!(matches!(
+        plan.open_segment_with_retry(path, has_fallback).await,
+        Err(std::io::ErrorKind::NotFound)
+    ));
+    assert_eq!(checks.get(), 1);
+}
+
 #[cfg(feature = "poll-diagnostics")]
 #[compio::test]
 async fn read_accounting_includes_failed_retry_attempts() {

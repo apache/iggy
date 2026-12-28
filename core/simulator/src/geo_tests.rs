@@ -624,3 +624,5 @@ fn given_a_login_to_one_cluster_when_it_waits_for_the_answer_should_keep_the_clo
         "a login steps every cluster, so clocks that agreed still agree"
     );
 }
+
+mod shadow_lifecycle;
