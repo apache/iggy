@@ -29,10 +29,9 @@ use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
-    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, frame_body,
+    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
 };
 use iggy_common::IggyTimestamp;
-use iggy_common::calculate_checksum;
 use message_bus::{ClientKind, IggyMessageBus, MessageBus};
 use server_common::Message;
 use server_common::poll::AutoCommitReservation;
@@ -2323,21 +2322,17 @@ pub struct FreshGroupStart {
     pub seed_view: Option<u32>,
 }
 
-/// Decide how a group being materialised should join, and the floor and seed
-/// it feeds into the [`VsrConsensus::restore_view`] ladder.
+/// Choose the join mode and supply the floor and seed for
+/// [`VsrConsensus::restore_view`].
 ///
-/// One function because there are two materialisation paths and they must not
-/// drift: `build_partition_fresh` on the server, and the simulator's
-/// `init_partition`, which cannot call it (that builder does real filesystem
-/// work, and the simulator runs on in-memory storage). Both previously decided
-/// this for themselves, which is how the simulator came to exercise neither
-/// the seed nor the split it closes.
+/// The server and simulator set `restarted` when a voter must probe as
+/// a backup. For a group with multiple replicas, the
+/// simulator's `PartitionMaterialisation::restored_consensus` sets it if
+/// the copy recovered its log, completed an earlier initialization or joins
+/// an existing history.
 ///
-/// `restarted` is the caller's own evidence of a prior life, since the two
-/// paths read it differently: a partition directory already on disk for the
-/// server, a retained in-memory log for the simulator. `created_view` is the
-/// view the metadata plane created the group in; see
-/// [`VsrRestore::seed_view`].
+/// `created_view` is the view in which the metadata plane created the
+/// group. See [`VsrRestore::seed_view`].
 #[must_use]
 pub const fn fresh_group_start(
     restarted: bool,
@@ -2411,49 +2406,14 @@ where
         // `VsrConsensus::next_monotonic_timestamp`.
         let timestamp = consensus.next_monotonic_timestamp();
 
-        // Seal the body integrity field over the payload past the 256-byte header
-        // (the client request bytes, carried through the transmute unchanged).
-        // Computed once by the primary and replicated verbatim, so every backup
-        // stores the same value and the scan verifies it after a crash. The body is
-        // never re-stamped (`restamp_prepare_view` patches only `view`), so this
-        // survives view-change retransmits. The header `checksum` and its `parent`
-        // chain are sealed too, for both planes, by `seal_prepare_checksum` below;
-        // they exclude `view`, which is what lets a restamp leave them valid.
-        //
-        // A partition produce prepare already carries a verified
-        // `batch_checksum` over the same bytes, so a second full-payload pass is pure
-        // cost on the produce path, and it would describe the WRONG bytes:
-        // `stamp_prepare_for_persistence` rewrites the command header INSIDE this
-        // sealed region before the entry is journaled. Leaving those prepares at `0`
-        // is the designed "nothing to verify" sentinel for produce. Offset and
-        // control bodies include their fencing identities in this checksum.
-        //
-        // TODO(consensus): a partition prepare's `checksum` covers its header alone,
-        // so two at one op with matching header fields are indistinguishable however
-        // far their batch bytes diverge. The merge then counts a divergent replica as
-        // holding a servable copy, and the partition repair ingest (no merged-log
-        // identity gate) short-circuits `verify_prepare_integrity`'s body branch on
-        // the zero. Two closures, both larger than they look:
-        //
-        // 1. The batch checksum, recomputed after `stamp_prepare_for_persistence`.
-        //    But stamping runs after this projection and folds `base_offset` in,
-        //    so identity would change at stamp time and the journaled entry would
-        //    no longer match the pipeline entry `handle_prepare_ok` compares.
-        // 2. The stamp-invariant cover: everything past the 256-byte command header,
-        //    which stamping never touches. Identical on every replica, safe to seal
-        //    here, but costs a produce-path pass and retires the "0 means nothing to
-        //    verify" sentinel that lets an existing WAL replay.
-        //
-        // Bounded by `size`, the range every verifier re-reads; the prepare
-        // inherits it verbatim below.
-        let checksum_body = if message.header().operation == Operation::SendMessages {
-            0
-        } else {
-            u128::from(calculate_checksum(frame_body(
-                message.as_slice(),
-                message.header().size,
-            )))
-        };
+        // Admission already checked each message. Bind its checksum into the
+        // identity before the primary stamps the local offsets and time.
+        let checksum_body = prepare_body_checksum(
+            message.header().operation,
+            message.header().client,
+            message.as_slice(),
+            message.header().size,
+        );
 
         let prepared = message.transmute_header(|old, new| {
             *new = PrepareHeader {

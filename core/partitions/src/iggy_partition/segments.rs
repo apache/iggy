@@ -42,7 +42,6 @@ use server_common::iobuf::Frozen;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 use consensus::Consensus;
@@ -310,7 +309,11 @@ where
         {
             debug_assert!(
                 matches!(
-                    crate::segment_anchor::read_anchor(&partition_dir, start_offset).await,
+                    crate::segment_anchor::read_anchor_with_storage(
+                        &self.storage(),
+                        &partition_dir,
+                        start_offset,
+                    ).await,
                     Ok(Some(anchor)) if anchor.covers(
                         start_offset,
                         self.log.active_segment().start_offset,
@@ -321,7 +324,7 @@ where
             );
         }
         let (target, job) = self.prepare_rotation(config, start_offset, false);
-        let installed = job.execute().await?;
+        let installed = job.execute_with_storage(&self.storage()).await?;
         self.accept_rotation(&target, installed)
     }
 
@@ -489,23 +492,18 @@ where
     /// the holder's identity. `None` when nothing has been committed, in which
     /// case there is no deletion barrier. External groups never hold retention.
     pub(crate) fn min_committed_offset(&self) -> Option<(u64, ConsumerKind, u32)> {
-        let consumer_guard = self.consumer_offsets.borrow();
-        let group_guard = self.consumer_group_offsets.borrow();
-        let consumers = consumer_guard.values().map(|offset| {
-            (
-                offset.offset.load(Ordering::Relaxed),
-                offset.kind,
-                offset.consumer_id,
-            )
-        });
-        let groups = group_guard.values().map(|offset| {
-            (
-                offset.offset.load(Ordering::Relaxed),
-                offset.kind,
-                offset.consumer_id,
-            )
-        });
-        consumers.chain(groups).min_by_key(|(offset, _, _)| *offset)
+        // A view change can roll back live poll progress before its auto-commit replicates.
+        let mut minimum = None;
+        for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+            self.durable_consumer_offsets.with_entries(kind, |entries| {
+                for (&id, state) in entries {
+                    if minimum.is_none_or(|(offset, _, _)| state.committed_offset < offset) {
+                        minimum = Some((state.committed_offset, kind, id));
+                    }
+                }
+            });
+        }
+        minimum
     }
 
     /// Time-expiry plus size-retention in one pass, for a partition that is not
@@ -1152,9 +1150,10 @@ where
     }
 
     fn start_inline_retention_io(&self, job: RetentionIoJob, kind: InlineRetentionKind) {
+        let storage = self.storage();
         self.io_active.start_inline(
             InlineIoKind::Retention(kind),
-            Box::pin(async move { PartitionIoResult::Retention(job.execute().await) }),
+            Box::pin(async move { PartitionIoResult::Retention(job.execute(&storage).await) }),
         );
     }
 
@@ -1543,7 +1542,10 @@ where
             let Some(job) = self.capture_segment_eviction() else {
                 break;
             };
-            if !matches!(self.accept_segment_eviction(job.execute().await), Ok(true)) {
+            let result = job
+                .execute_with_storage(&self.storage(), self.consensus().message_bus())
+                .await;
+            if !matches!(self.accept_segment_eviction(result), Ok(true)) {
                 break;
             }
             eviction.segments += 1;

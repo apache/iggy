@@ -565,7 +565,11 @@ async fn given_a_recovered_trim_with_its_log_when_retiring_after_the_sweep_shoul
     let (start, end) = SEALED[0];
     // Crash after the trim reached disk but before the log was unlinked.
     let job = partition.capture_segment_removal().unwrap();
-    job.trim.unwrap().execute().await.unwrap();
+    job.trim
+        .unwrap()
+        .execute(&partition.storage())
+        .await
+        .unwrap();
     drop(partition);
 
     let mut partition = Box::pin(reboot(&config)).await;

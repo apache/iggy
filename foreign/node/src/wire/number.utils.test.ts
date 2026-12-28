@@ -17,7 +17,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { u128ToBuf } from "./number.utils.js";
+import { u128LEBufToBigint, u128ToBuf } from "./number.utils.js";
 
 const MAX_U128 = (1n << 128n) - 1n;
 const hex = (v: bigint) => u128ToBuf(v).toString("hex");
@@ -63,5 +63,17 @@ describe("u128ToBuf", () => {
 
   it("throws for a negative value", () => {
     assert.throws(() => u128ToBuf(-1n));
+  });
+});
+
+describe("u128LEBufToBigint", () => {
+  it("decodes the same ID twice without changing the input", () => {
+    const input = Buffer.from("100f0e0d0c0b0a090807060504030201", "hex");
+    const before = Buffer.from(input);
+    const id = 0x0102030405060708090a0b0c0d0e0f10n;
+
+    assert.equal(u128LEBufToBigint(input), id);
+    assert.deepEqual(input, before);
+    assert.equal(u128LEBufToBigint(input), id);
   });
 });

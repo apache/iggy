@@ -20,6 +20,11 @@
 //! would otherwise refuse the view's next prepare and stop the node.
 
 use super::*;
+use crate::partition_repair_driver_tests::{
+    partition_copy, register_boot, step_until_true, wait_for_install_on,
+};
+use crate::stale_prepare_commit_tests::polled;
+use crate::workload::oracle::partition_view_is_settled;
 use bytes::Bytes;
 use consensus::{StateTransferStage, Status};
 use iggy_binary_protocol::{
@@ -33,7 +38,6 @@ const CLIENT_ID: u128 = 1;
 const DIVERGED: u8 = 1;
 /// One single-message send per op, so op `n` holds offset `n - 1`.
 const SENDS: u64 = 5;
-const SETTLE_STEPS: usize = 2_000;
 
 /// Every replica applied `SENDS` sends.
 fn applied_sends(namespace: IggyNamespace) -> Simulator {
@@ -49,22 +53,21 @@ fn applied_sends(namespace: IggyNamespace) -> Simulator {
         );
         assert_eq!(reply.header().status, 0);
     }
-    let applied = |sim: &Simulator| {
-        sim.replicas[usize::from(DIVERGED)]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .is_some_and(|partition| partition.consensus().commit_min() == SENDS)
-    };
-    assert!(
-        (0..SETTLE_STEPS).any(|_| {
-            sim.step();
-            applied(&sim)
-        }),
-        "replica {DIVERGED} never applied op {SENDS}"
-    );
+    wait_for_applied_sends(&mut sim, namespace);
     sim
+}
+
+fn wait_for_applied_sends(sim: &mut Simulator, namespace: IggyNamespace) {
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_view_is_settled(sim, namespace)
+                && (0..sim.replica_count).all(|replica| {
+                    sim.partition_consensus_state(usize::from(replica), namespace)
+                        .is_some_and(|state| state.commit_min == SENDS)
+                })
+        }),
+        "the group did not converge at op {SENDS}"
+    );
 }
 
 /// A history that leaves the cluster's at `from_op` and runs to `SENDS`,
@@ -129,9 +132,9 @@ fn offset_frontier(sim: &Simulator, namespace: IggyNamespace) -> u64 {
         .offset_frontier()
 }
 
-/// The partition is fenced for rebuild at `frontier`, the divergence is
-/// counted, and the next sweep reports no node fault.
-fn assert_resynced(sim: &Simulator, namespace: IggyNamespace, frontier: u64) {
+/// The fence retires just the diverged copy. Its replacement opens at the
+/// agreed frontier and must transfer even though the donor still has the WAL.
+fn assert_resynced(sim: &mut Simulator, namespace: IggyNamespace, frontier: u64) {
     let shard = sim.replicas[usize::from(DIVERGED)].partition_shard(namespace);
     let partitions = shard.plane.partitions();
     assert!(partitions.is_tombstoned(&namespace));
@@ -148,13 +151,41 @@ fn assert_resynced(sim: &Simulator, namespace: IggyNamespace, frontier: u64) {
         futures::executor::block_on(shard.tick_partitions(&mut namespace_scratch)).is_none(),
         "a diverged partition must not stop the node"
     );
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(DIVERGED), namespace)
+                .is_some()
+        }),
+        "the retired copy was never rebuilt"
+    );
+    let rebuilt = partition_copy(sim, DIVERGED, namespace);
+    assert!(rebuilt.requires_state_transfer());
+    assert_eq!(rebuilt.offset_frontier(), frontier);
+
+    let installed = wait_for_install_on(sim, namespace, DIVERGED);
+    assert_eq!(installed.applied_op, Some(SENDS));
+    assert_eq!(
+        installed.reused_bytes, 0,
+        "quarantined history cannot be reused"
+    );
+    wait_for_applied_sends(sim, namespace);
+    let expected: Vec<_> = (0..SENDS)
+        .map(|index| (index, format!("applied-{index}")))
+        .collect();
+    for replica in 0..sim.replica_count {
+        assert_eq!(
+            polled(sim, replica, namespace),
+            expected,
+            "replica {replica}"
+        );
+    }
 }
 
 #[test]
 fn given_start_view_contradicting_an_applied_op_when_offered_should_fence_the_partition_for_resync()
 {
     let namespace = IggyNamespace::new(1, 1, 0);
-    let sim = applied_sends(namespace);
+    let mut sim = applied_sends(namespace);
     let live_frontier = offset_frontier(&sim, namespace);
     let forged = forged_suffix(&sim, namespace, SENDS);
     let shard = sim.replicas[usize::from(DIVERGED)].partition_shard(namespace);
@@ -163,12 +194,12 @@ fn given_start_view_contradicting_an_applied_op_when_offered_should_fence_the_pa
         shard.on_message(MessageBag::StartView(start_view(&sim, namespace, &forged))),
     );
 
-    assert_resynced(&sim, namespace, live_frontier - 1);
     assert_eq!(
         sim.applied_log_contradictions(usize::from(DIVERGED)),
         1,
         "the fence must not hide the refusal from the simulator invariants"
     );
+    assert_resynced(&mut sim, namespace, live_frontier - 1);
 }
 
 /// Offers a view whose history leaves the cluster's at `diverged_op` and
@@ -176,7 +207,7 @@ fn given_start_view_contradicting_an_applied_op_when_offered_should_fence_the_pa
 /// ones, then checks the rebuild recorded `frontier`.
 fn offer_multi_op_divergence(diverged_op: u64, window: usize, agreed: &[u64], frontier: u64) {
     let namespace = IggyNamespace::new(1, 1, 0);
-    let sim = applied_sends(namespace);
+    let mut sim = applied_sends(namespace);
     let mut headers: Vec<PrepareHeader> = forged_suffix(&sim, namespace, diverged_op)
         .into_iter()
         .take(window)
@@ -192,7 +223,7 @@ fn offer_multi_op_divergence(diverged_op: u64, window: usize, agreed: &[u64], fr
         shard.on_message(MessageBag::StartView(start_view(&sim, namespace, &headers))),
     );
 
-    assert_resynced(&sim, namespace, frontier);
+    assert_resynced(&mut sim, namespace, frontier);
 }
 
 #[test]
@@ -223,7 +254,7 @@ fn given_contradicting_view_offered_while_transfer_fetching_when_transfer_refuse
  {
     const TRANSFER_NONCE: u128 = 0x4500;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let sim = applied_sends(namespace);
+    let mut sim = applied_sends(namespace);
     let live_frontier = offset_frontier(&sim, namespace);
     let forged = forged_suffix(&sim, namespace, SENDS);
     let incarnation = sim
@@ -269,7 +300,7 @@ fn given_contradicting_view_offered_while_transfer_fetching_when_transfer_refuse
         });
     futures::executor::block_on(shard.on_message(MessageBag::StateTransferTarget(refusal)));
 
-    assert_resynced(&sim, namespace, live_frontier - 1);
+    assert_resynced(&mut sim, namespace, live_frontier - 1);
 }
 
 #[test]
@@ -277,7 +308,7 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
  {
     const VIEW: u32 = 4;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let sim = applied_sends(namespace);
+    let mut sim = applied_sends(namespace);
     let live_frontier = offset_frontier(&sim, namespace);
     let forged = forged_suffix(&sim, namespace, SENDS)[0];
     let shard = sim.replicas[usize::from(DIVERGED)].partition_shard(namespace);
@@ -294,23 +325,10 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
     let incarnation = sim
         .partition_incarnation(usize::from(DIVERGED), namespace)
         .expect("the diverged replica hosts the partition");
-    let sender_partitions = sim.replicas[2]
-        .partition_shard(namespace)
-        .plane
-        .partitions();
-    let sender = sender_partitions
-        .get_by_ns(&namespace)
-        .expect("replica 2 hosts the partition")
-        .consensus();
-    super::partition_repair_driver_tests::register_boot(
-        shard
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .expect("the diverged replica hosts the partition")
-            .consensus(),
-        sender,
-    );
+    let sender = partition_copy(&sim, 2, namespace).consensus();
+    for replica in [0, DIVERGED] {
+        register_boot(partition_copy(&sim, replica, namespace).consensus(), sender);
+    }
     let sender_incarnation = sender.incarnation();
     let header_size = size_of::<DoViewChangeHeader>();
     let total_size = header_size + size_of::<PrepareHeader>();
@@ -336,6 +354,13 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
         header.seal();
     });
 
+    // DVC is broadcast. The old primary must also leave view 0 so it can
+    // help elect a successor while the candidate for view 4 is quarantined.
+    let old_primary = sim.replicas[0].partition_shard(namespace);
+    futures::executor::block_on(
+        old_primary.on_message(MessageBag::DoViewChange(do_view_change.clone())),
+    );
+    assert_eq!(partition_copy(&sim, 0, namespace).consensus().view(), VIEW);
     futures::executor::block_on(shard.on_message(MessageBag::DoViewChange(do_view_change)));
     let partition = shard.plane.partitions().get_by_ns(&namespace);
     assert!(
@@ -348,5 +373,5 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
     let mut namespace_scratch = Vec::new();
     assert!(futures::executor::block_on(shard.tick_partitions(&mut namespace_scratch)).is_none());
 
-    assert_resynced(&sim, namespace, live_frontier - 1);
+    assert_resynced(&mut sim, namespace, live_frontier - 1);
 }

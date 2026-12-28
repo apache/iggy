@@ -39,39 +39,23 @@ func (s *StoreConsumerOffsetRequest) Code() Code {
 	return StoreOffsetCode
 }
 
-func (s *StoreConsumerOffsetRequest) MarshalBinary() ([]byte, error) {
-	hasPartition := byte(0)
-	var partition uint32 = 0
+func (s *StoreConsumerOffsetRequest) AppendBinary(b []byte) ([]byte, error) {
+	b, err := appendPollTarget(b, s.Consumer, s.StreamId, s.TopicId)
+	if err != nil {
+		return nil, err
+	}
 	if s.PartitionId != nil {
-		hasPartition = 1
-		partition = *s.PartitionId
+		b = append(b, 1)
+		b = binary.LittleEndian.AppendUint32(b, *s.PartitionId)
+	} else {
+		b = append(b, 0, 0, 0, 0, 0)
 	}
-	consumerBytes, err := s.Consumer.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	streamIdBytes, err := s.StreamId.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	topicIdBytes, err := s.TopicId.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	// consumer + stream_id + topic_id + hasPartition(1) + partition(4) + offset(8) + ack(1)
-	bytes := make([]byte, len(consumerBytes)+len(streamIdBytes)+len(topicIdBytes)+14)
-	position := 0
-	copy(bytes[position:], consumerBytes)
-	position += len(consumerBytes)
-	copy(bytes[position:], streamIdBytes)
-	position += len(streamIdBytes)
-	copy(bytes[position:], topicIdBytes)
-	position += len(topicIdBytes)
-	bytes[position] = hasPartition
-	binary.LittleEndian.PutUint32(bytes[position+1:position+5], partition)
-	binary.LittleEndian.PutUint64(bytes[position+5:position+13], s.Offset)
-	bytes[position+13] = ackQuorum
-	return bytes, nil
+	b = binary.LittleEndian.AppendUint64(b, s.Offset)
+	return append(b, ackQuorum), nil
+}
+
+func (s *StoreConsumerOffsetRequest) MarshalBinary() ([]byte, error) {
+	return s.AppendBinary(nil)
 }
 
 type GetConsumerOffset struct {
@@ -85,37 +69,22 @@ func (g *GetConsumerOffset) Code() Code {
 	return GetOffsetCode
 }
 
-func (g *GetConsumerOffset) MarshalBinary() ([]byte, error) {
-	hasPartition := byte(0)
-	var partition uint32 = 0
+func (g *GetConsumerOffset) AppendBinary(b []byte) ([]byte, error) {
+	b, err := appendPollTarget(b, g.Consumer, g.StreamId, g.TopicId)
+	if err != nil {
+		return nil, err
+	}
 	if g.PartitionId != nil {
-		hasPartition = 1
-		partition = *g.PartitionId
+		b = append(b, 1)
+		b = binary.LittleEndian.AppendUint32(b, *g.PartitionId)
+	} else {
+		b = append(b, 0, 0, 0, 0, 0)
 	}
-	consumerBytes, err := g.Consumer.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	streamIdBytes, err := g.StreamId.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	topicIdBytes, err := g.TopicId.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	// consumer + stream_id + topic_id + hasPartition(1) + partition(4)
-	bytes := make([]byte, len(consumerBytes)+len(streamIdBytes)+len(topicIdBytes)+5)
-	position := 0
-	copy(bytes[position:], consumerBytes)
-	position += len(consumerBytes)
-	copy(bytes[position:], streamIdBytes)
-	position += len(streamIdBytes)
-	copy(bytes[position:], topicIdBytes)
-	position += len(topicIdBytes)
-	bytes[position] = hasPartition
-	binary.LittleEndian.PutUint32(bytes[position+1:position+5], partition)
-	return bytes, nil
+	return b, nil
+}
+
+func (g *GetConsumerOffset) MarshalBinary() ([]byte, error) {
+	return g.AppendBinary(nil)
 }
 
 type DeleteConsumerOffset struct {
@@ -129,36 +98,20 @@ func (d *DeleteConsumerOffset) Code() Code {
 	return DeleteConsumerOffsetCode
 }
 
-func (d *DeleteConsumerOffset) MarshalBinary() ([]byte, error) {
-	hasPartition := byte(0)
-	var partition uint32 = 0
+func (d *DeleteConsumerOffset) AppendBinary(b []byte) ([]byte, error) {
+	b, err := appendPollTarget(b, d.Consumer, d.StreamId, d.TopicId)
+	if err != nil {
+		return nil, err
+	}
 	if d.PartitionId != nil {
-		hasPartition = 1
-		partition = *d.PartitionId
+		b = append(b, 1)
+		b = binary.LittleEndian.AppendUint32(b, *d.PartitionId)
+	} else {
+		b = append(b, 0, 0, 0, 0, 0)
 	}
-	consumerBytes, err := d.Consumer.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	streamIdBytes, err := d.StreamId.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	topicIdBytes, err := d.TopicId.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	// consumer + stream_id + topic_id + hasPartition(1) + partition(4) + ack(1)
-	bytes := make([]byte, len(consumerBytes)+len(streamIdBytes)+len(topicIdBytes)+6)
-	position := 0
-	copy(bytes[position:], consumerBytes)
-	position += len(consumerBytes)
-	copy(bytes[position:], streamIdBytes)
-	position += len(streamIdBytes)
-	copy(bytes[position:], topicIdBytes)
-	position += len(topicIdBytes)
-	bytes[position] = hasPartition
-	binary.LittleEndian.PutUint32(bytes[position+1:position+5], partition)
-	bytes[position+5] = ackQuorum
-	return bytes, nil
+	return append(b, ackQuorum), nil
+}
+
+func (d *DeleteConsumerOffset) MarshalBinary() ([]byte, error) {
+	return d.AppendBinary(nil)
 }
