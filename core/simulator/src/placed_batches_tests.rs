@@ -38,6 +38,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use configs::tiered_storage::TieredStorageConfig;
 use consensus::{Consensus, MetadataHandle, PartitionsHandle, Sequencer};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -62,13 +63,16 @@ use crate::bucket::{BucketFaults, BucketHandle, ClusterId, SimBucket};
 use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
+use crate::geo::SimGeo;
 use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::step_until_true;
 use crate::partition_repair_driver_tests::wait_for_install_on;
 use crate::tests::wait_for_checkpoints;
+use crate::workload::state_checker::assert_applied_data_agrees;
 
 const REPLICAS: u8 = 3;
+const OWNER: ClusterId = ClusterId(0);
 /// Leads view 0.
 const PRIMARY: u8 = 0;
 const CLIENT_ID: u128 = 1;
@@ -100,7 +104,7 @@ impl TierExecutor for Shared {
 }
 
 fn layout() -> KeyLayout {
-    KeyLayout::new("simulated").expect("a valid root")
+    KeyLayout::new(TieredStorageConfig::default().prefix).expect("a valid root")
 }
 
 /// A partition that the second shard owns on a replica of two shards, so a
@@ -135,15 +139,14 @@ fn placing_cluster_of(
         size: iggy_common::IggyByteSize::from(0u64),
         bucket_capacity: 1,
     });
-    let owner = ClusterId(0);
-    let bucket = SimBucket::new(owner, network.seed, BucketFaults::default());
+    let bucket = SimBucket::new(OWNER, network.seed, BucketFaults::default());
     let mut sim = Simulator::with_shards(
         usize::from(REPLICAS),
         shards,
         std::iter::once(CLIENT_ID),
         network,
     );
-    let handle = bucket.handle(owner, sim.executor.timer());
+    let handle = bucket.handle(OWNER, sim.executor.timer());
     let store = Shared {
         executor: Rc::new(InlineTierExecutor::new(handle)),
         bucket,
@@ -376,7 +379,8 @@ fn given_placed_batches_when_a_backup_loses_its_files_should_install_placements_
  {
     const BACKUP: u8 = 2;
     const SENDS: usize = 3;
-    let (mut sim, client, store) = placing_cluster(0x504C_4144);
+    const SEED: u64 = 0x504C_4144;
+    let (mut sim, client, store) = placing_cluster(SEED);
     for index in 0..SENDS {
         send_until_committed(&mut sim, &client, index);
     }
@@ -407,6 +411,15 @@ fn given_placed_batches_when_a_backup_loses_its_files_should_install_placements_
             "a poll on the restored backup never read {expected}"
         );
     }
+
+    // Let readback inspect the fixture's bucket without a geo pass adding
+    // operations to the journal before the transfer.
+    sim.enable_geo(SimGeo::new("origin", OWNER, store.bucket.clone()));
+    assert_eq!(
+        assert_applied_data_agrees(&sim, &[namespace()], SEED).records,
+        SENDS
+    );
+    assert_eq!(store.bucket.accesses().len(), reads.len());
 }
 
 /// The primary stops with one send answered to nobody. A backup takes over

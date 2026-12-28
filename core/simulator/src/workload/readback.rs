@@ -29,11 +29,14 @@ use std::hash::{DefaultHasher, Hasher};
 
 use bytes::Buf;
 use consensus::PartitionsHandle;
+use iggy_binary_protocol::placement::PlacedBatch;
 use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessagesResponse};
 use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader, WireDecode};
 use partitions::IggyPartition;
 use server_common::Message;
-use server_common::send_messages::{BatchRef, decode_batch_slice, decode_prepare_slice};
+use server_common::send_messages::{
+    BatchRef, PREPARE_SPLIT_POINT, decode_batch_slice, decode_prepare_batch,
+};
 use server_common::sharding::IggyNamespace;
 
 use crate::Simulator;
@@ -446,13 +449,30 @@ impl CommittedLog {
             let Some(entry) = journal.repair_entry(op) else {
                 continue;
             };
-            let batch = decode_prepare_slice(entry.as_slice()).unwrap_or_else(|error| {
+            let batch = decode_prepare_batch(entry.as_slice()).unwrap_or_else(|error| {
                 panic!(
                     "replica {replica_idx} holds committed op {op} of {namespace:?} whose batch \
                      does not decode: {error:?} (seed={seed:#x})"
                 )
             });
-            log.record_batch(&batch, replica_idx, namespace, seed);
+            if let Some(placement) = batch.placement {
+                log.record_placed(
+                    sim,
+                    replica_idx,
+                    namespace,
+                    partition,
+                    &PlacedBatch::new(batch.header, placement),
+                    seed,
+                );
+            } else {
+                let blob = &entry.as_slice()[PREPARE_SPLIT_POINT..header.size as usize];
+                log.record_batch(
+                    &BatchRef::new(batch.header, blob),
+                    replica_idx,
+                    namespace,
+                    seed,
+                );
+            }
         }
         assert_eq!(
             log.end,

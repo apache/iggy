@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use consensus::PartitionsHandle;
+use iggy_binary_protocol::batch::{BatchRef, verify_and_recompute_batch_checksum};
+use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, is_placed};
 use iggy_common::ConsumerKind;
 use partitions::offset_storage::{OffsetRecord, decode_offset_record};
 use partitions::{PartitionsConfig, SegmentLocation};
@@ -160,26 +162,72 @@ impl CommittedLog {
             });
             let mut offset = segment.start_offset;
             while !remaining.is_empty() && offset < end {
-                let batch = decode_batch_slice(remaining).unwrap_or_else(|error| {
-                    panic!("replica {node} invalid segment {path} at offset {offset}: {error} (seed={seed:#x})")
-                });
+                let (header, length) = if is_placed(remaining) {
+                    let placed = PlacedBatch::decode(remaining).unwrap_or_else(|error| {
+                        panic!("replica {node} invalid placement in {path} at offset {offset}: {error} (seed={seed:#x})")
+                    });
+                    self.record_placed(sim, node, namespace, copy, &placed, seed);
+                    (placed.header, PLACED_BATCH_SIZE)
+                } else {
+                    let batch = decode_batch_slice(remaining).unwrap_or_else(|error| {
+                        panic!("replica {node} invalid segment {path} at offset {offset}: {error} (seed={seed:#x})")
+                    });
+                    self.record_batch(&batch, node, namespace, seed);
+                    (batch.header, batch.header.total_size())
+                };
                 assert_eq!(
-                    batch.header.base_offset, offset,
+                    header.base_offset, offset,
                     "gap or duplicate in {path} (seed={seed:#x})"
                 );
-                offset += u64::from(batch.message_count());
+                offset += u64::from(header.message_count);
                 assert!(
                     offset <= end,
                     "commit frontier splits a batch in {path} (seed={seed:#x})"
                 );
-                self.record_batch(&batch, node, namespace, seed);
-                remaining = &remaining[batch.header.total_size()..];
+                remaining = &remaining[length..];
             }
         }
         check_offsets(disk, config, copy, namespace, seed);
         copy.check_simulated_receipts(|path| disk.file_bytes(path)).unwrap_or_else(|error| {
             panic!("replica {node} invalid receipt checkpoint for {namespace:?}: {error} (seed={seed:#x})")
         });
+    }
+
+    pub(super) fn record_placed(
+        &mut self,
+        sim: &Simulator,
+        node: u8,
+        namespace: IggyNamespace,
+        copy: &SimPartition,
+        placed: &PlacedBatch,
+        seed: u64,
+    ) {
+        let (bucket, layout) = sim
+            .geo
+            .as_ref()
+            .and_then(|geo| geo.object_source(copy))
+            .unwrap_or_else(|| {
+                panic!("replica {node} missing bucket for {namespace:?} (seed={seed:#x})")
+            });
+        let placement = placed.placement;
+        let key = layout.fresh_key(placement.object_id);
+        let bytes = bucket.object(&key).unwrap_or_else(|| {
+            panic!("replica {node} missing fresh object {key} for {namespace:?} (seed={seed:#x})")
+        });
+        let start = usize::try_from(placement.position).expect("a placement position fits memory");
+        let end = usize::try_from(placement.position + placement.length)
+            .expect("a placement end fits memory");
+        let blob = bytes.get(start..end).filter(|blob| placement.matches(blob)).unwrap_or_else(|| {
+            panic!("replica {node} invalid blob in {key} at {start} for {namespace:?} (seed={seed:#x})")
+        });
+        let mut batch = BatchRef::new(placed.header, blob);
+        batch.header.batch_checksum =
+            verify_and_recompute_batch_checksum(&batch).unwrap_or_else(|error| {
+                panic!(
+                    "replica {node} invalid messages in {key} at {start}: {error} (seed={seed:#x})"
+                )
+            });
+        self.record_batch(&batch, node, namespace, seed);
     }
 }
 

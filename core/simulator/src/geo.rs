@@ -141,26 +141,37 @@ impl SimGeo {
         self
     }
 
+    pub(crate) fn object_source(
+        &self,
+        partition: &IggyPartition<SharedSimOutbox, SimSuperblock>,
+    ) -> Option<(&SimBucket, &KeyLayout)> {
+        let Some(log) = partition.peer_log() else {
+            return Some((&self.bucket, &self.layout));
+        };
+        let peer = self.peers.iter().find(|peer| peer.origin == log.origin())?;
+        Some((&peer.bucket, &self.layout))
+    }
+
     pub(crate) fn segment_source(
         &self,
         partition: &IggyPartition<SharedSimOutbox, SimSuperblock>,
         segment: &Segment,
     ) -> Option<(&SimBucket, String)> {
-        let (bucket, prefix, keyed_by_both_offsets) = if let Some(log) = partition.peer_log() {
-            let peer = self.peers.iter().find(|peer| peer.origin == log.origin())?;
-            (&peer.bucket, log.prefix(), log.keyed_by_both_offsets())
+        let (bucket, layout) = self.object_source(partition)?;
+        let (prefix, keyed_by_both_offsets) = if let Some(log) = partition.peer_log() {
+            (log.prefix(), log.keyed_by_both_offsets())
         } else {
-            (&self.bucket, partition.object_prefix()?, false)
+            (partition.object_prefix()?, false)
         };
         let key = if keyed_by_both_offsets {
-            self.layout.long_term_key(&LongTermKey {
+            layout.long_term_key(&LongTermKey {
                 prefix,
                 start_offset: segment.start_offset,
                 end_offset: segment.end_offset,
                 object: SegmentObject::Log,
             })
         } else {
-            self.layout.segment_key(&SegmentKey {
+            layout.segment_key(&SegmentKey {
                 prefix,
                 start_offset: segment.start_offset,
                 object: SegmentObject::Log,
