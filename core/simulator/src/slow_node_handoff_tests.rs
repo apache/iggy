@@ -293,10 +293,13 @@ impl Run {
     fn assert_commits(&mut self, group: usize) {
         let leader = self.led()[group].expect("the group has a primary");
         let before = self.commits(leader)[group];
-        self.ticks(PROGRESS_TICKS);
+        let committed = (0..MEASURE_TICKS).any(|_| {
+            self.tick();
+            self.commits(leader)[group] > before
+        });
         assert!(
-            self.commits(leader)[group] > before,
-            "group {group} committed nothing in the {PROGRESS_TICKS} ticks after replica \
+            committed,
+            "group {group} committed nothing in the {MEASURE_TICKS} ticks after replica \
              {leader} took it"
         );
     }
