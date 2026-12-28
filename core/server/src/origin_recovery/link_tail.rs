@@ -478,7 +478,7 @@ where
 /// what it read before such a batch, so the read that starts at it fails.
 /// That read may start inside the batch the pull holds back, so the copy is
 /// whole only up to the pages' end.
-fn refuses_for_good(error: &LinkError) -> bool {
+const fn refuses_for_good(error: &LinkError) -> bool {
     matches!(
         error,
         LinkError::Rejected(IggyError::CannotReadMessage | IggyError::TieredReadFailed)
