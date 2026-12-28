@@ -232,17 +232,20 @@ func DeserializeFetchSections(payload []byte) ([]iggcon.FetchMessagesSection, er
 	}
 	sections := make([]iggcon.FetchMessagesSection, 0, count)
 	for header := payload[fetchSectionsCountSize:records]; len(header) > 0; header = header[fetchSectionHeaderSize:] {
+		_ = header[fetchSectionHeaderSize-1]
 		section := iggcon.FetchMessagesSection{
-			PartitionId:   binary.LittleEndian.Uint32(header),
-			CurrentOffset: binary.LittleEndian.Uint64(header[sectionCurrentOffsetAt:]),
-			MessageCount:  binary.LittleEndian.Uint32(header[sectionMessageCountAt:]),
-			NextOffset:    binary.LittleEndian.Uint64(header[sectionNextOffsetAt:]),
+			PartitionId:   binary.LittleEndian.Uint32(header[0:4]),
+			CurrentOffset: binary.LittleEndian.Uint64(header[sectionCurrentOffsetAt : sectionCurrentOffsetAt+8]),
+			MessageCount:  binary.LittleEndian.Uint32(header[sectionMessageCountAt : sectionMessageCountAt+4]),
+			Context: iggcon.PartitionContext{
+				Incarnation:     binary.LittleEndian.Uint64(header[sectionContextAt : sectionContextAt+8]),
+				OwnerGeneration: binary.LittleEndian.Uint64(header[sectionContextAt+8 : sectionContextAt+16]),
+				MetadataOp:      binary.LittleEndian.Uint64(header[sectionContextAt+16 : sectionNextOffsetAt]),
+			},
+			NextOffset: binary.LittleEndian.Uint64(header[sectionNextOffsetAt : sectionNextOffsetAt+8]),
 		}
-		if err := section.Context.UnmarshalBinary(header[sectionContextAt:sectionNextOffsetAt]); err != nil {
-			return nil, err
-		}
-		length := binary.LittleEndian.Uint32(header[sectionRecordsLengthAt:])
-		if status := binary.LittleEndian.Uint32(header[sectionStatusAt:]); status != 0 {
+		length := binary.LittleEndian.Uint32(header[sectionRecordsLengthAt : sectionRecordsLengthAt+4])
+		if status := binary.LittleEndian.Uint32(header[sectionStatusAt : sectionStatusAt+4]); status != 0 {
 			if length != 0 {
 				return nil, fmt.Errorf("fetch response: refused partition %d carries %d record bytes", section.PartitionId, length)
 			}
@@ -295,52 +298,70 @@ func decodeRecords(reply string, records []byte, messagesCount uint32) ([]iggcon
 	messages := make([]iggcon.IggyMessage, 0, maxMessages)
 	position := 0
 	for position < length {
-		record, err := batch.DecodeHeader(records[position:])
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", reply, err)
+		if length-position < batch.HeaderSize {
+			return nil, fmt.Errorf("%s: batch header needs %d bytes, got %d", reply, batch.HeaderSize, length-position)
 		}
-		if record.BatchLength > uint64(length-position) {
+		hdr := records[position : position+batch.HeaderSize]
+		baseOffset := binary.LittleEndian.Uint64(hdr[8:16])
+		baseTimestamp := binary.LittleEndian.Uint64(hdr[16:24])
+		originTimestamp := binary.LittleEndian.Uint64(hdr[24:32])
+		batchLength := binary.LittleEndian.Uint64(hdr[32:40])
+		if batchLength < batch.HeaderSize {
 			return nil, fmt.Errorf(
-				"%s: batch record of %d bytes overruns the body", reply, record.BatchLength)
+				"%s: batch length %d does not cover the %d-byte batch header", reply, batchLength, batch.HeaderSize)
 		}
-		recordEnd := position + int(record.BatchLength)
+		if batchLength > uint64(length-position) {
+			return nil, fmt.Errorf(
+				"%s: batch record of %d bytes overruns the body", reply, batchLength)
+		}
+		recordEnd := position + int(batchLength)
 		cursor := position + batch.HeaderSize
 		for cursor < recordEnd {
-			frame, err := batch.DecodeMessageHeader(records[cursor:recordEnd])
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", reply, err)
+			if recordEnd-cursor < batch.MessageHeaderSize {
+				return nil, fmt.Errorf(
+					"%s: message frame header needs %d bytes, got %d", reply, batch.MessageHeaderSize, recordEnd-cursor)
 			}
+			mh := records[cursor : cursor+batch.MessageHeaderSize]
+			if binary.LittleEndian.Uint64(mh[40:48]) != 0 {
+				return nil, fmt.Errorf("%s: message frame reserved bytes must be zero", reply)
+			}
+			checksum := binary.LittleEndian.Uint64(mh[0:8])
+			offsetDelta := binary.LittleEndian.Uint32(mh[24:28])
+			timestampDelta := binary.LittleEndian.Uint32(mh[28:32])
+			userHeadersLength := binary.LittleEndian.Uint32(mh[32:36])
+			payloadLength := binary.LittleEndian.Uint32(mh[36:40])
+
 			payloadStart := cursor + batch.MessageHeaderSize
-			payloadEnd := payloadStart + int(frame.PayloadLength)
-			userHeadersEnd := payloadEnd + int(frame.UserHeadersLength)
+			payloadEnd := payloadStart + int(payloadLength)
+			userHeadersEnd := payloadEnd + int(userHeadersLength)
 			if userHeadersEnd > recordEnd {
 				return nil, fmt.Errorf(
 					"%s: message of %d payload and %d user-header bytes overruns the batch record",
-					reply, frame.PayloadLength, frame.UserHeadersLength)
+					reply, payloadLength, userHeadersLength)
 			}
 			// The slices end at their own length, so an append to one copies
 			// it instead of writing over the bytes that follow in the reply.
 			payload := records[payloadStart:payloadEnd:payloadEnd]
 			var userHeaders []byte
-			if frame.UserHeadersLength > 0 {
+			if userHeadersLength > 0 {
 				userHeaders = records[payloadEnd:userHeadersEnd:userHeadersEnd]
 			}
 			cursor = userHeadersEnd
 
 			messages = append(messages, iggcon.IggyMessage{
 				Header: iggcon.MessageHeader{
-					Checksum: frame.Checksum,
-					Id:       iggcon.MessageID(frame.Id),
+					Checksum: checksum,
+					Id:       iggcon.MessageID(mh[8:24]),
 					// A record may be a server-sliced view of a larger stored
 					// batch: BaseOffset stays put and the first frame's delta
 					// positions it, so the sum is the absolute offset either way.
-					Offset: record.BaseOffset + uint64(frame.OffsetDelta),
+					Offset: baseOffset + uint64(offsetDelta),
 					// Broker append time is stamped once per batch; the
 					// per-message delta applies to OriginTimestamp only.
-					Timestamp:        record.BaseTimestamp,
-					OriginTimestamp:  record.OriginTimestamp + uint64(frame.TimestampDelta),
-					UserHeaderLength: frame.UserHeadersLength,
-					PayloadLength:    frame.PayloadLength,
+					Timestamp:        baseTimestamp,
+					OriginTimestamp:  originTimestamp + uint64(timestampDelta),
+					UserHeaderLength: userHeadersLength,
+					PayloadLength:    payloadLength,
 				},
 				Payload:     payload,
 				UserHeaders: userHeaders,
