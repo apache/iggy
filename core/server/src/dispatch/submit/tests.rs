@@ -1195,7 +1195,7 @@ async fn given_a_retention_decision_when_this_node_leads_metadata_should_commit_
         shard::MetadataSubmit::RetentionTruncate {
             namespace,
             created_revision,
-            up_to_offset: DECIDED,
+            up_to_offset: Some(DECIDED),
         },
         &Rc::default(),
         SESSION_TIMEOUT,
@@ -1362,6 +1362,154 @@ async fn given_more_retention_starts_than_the_pipeline_holds_when_they_arrive_to
     );
 }
 
+/// A primary that has committed nothing in its view refuses a cluster
+/// transition report only for now. The retention start waits in the queue
+/// for the next tick instead of clearing the queue.
+#[compio::test]
+async fn given_a_primary_not_caught_up_when_a_retention_start_arrives_should_keep_it_queued() {
+    let bus = SpyBus::default();
+    bus.frozen_timers.set(true);
+    let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
+    let namespace = create_one_partition(&shard);
+    let (incarnation, _) = committed_truncation(&shard, namespace);
+    let report = retention_start(namespace, incarnation, 20);
+
+    hand_retention_start(&shard, report);
+    compio::time::sleep(Duration::from_millis(1)).await;
+
+    assert_eq!(*bus.sleeps.borrow(), [shard::CONSENSUS_TICK_INTERVAL]);
+    assert_eq!(shard.next_queued_retention_start(), Some(report));
+}
+
+#[compio::test]
+async fn given_a_full_metadata_pipeline_when_a_retention_start_arrives_should_keep_it_queued() {
+    let bus = SpyBus::default();
+    bus.frozen_timers.set(true);
+    let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
+    let namespace = create_one_partition(&shard);
+    let (incarnation, _) = committed_truncation(&shard, namespace);
+    for up_to_offset in (1..).take(PIPELINE_PREPARE_QUEUE_MAX) {
+        assert!(
+            commit_retention_truncate(&shard, namespace, incarnation, up_to_offset)
+                .now_or_never()
+                .is_none()
+        );
+    }
+    let report = retention_start(namespace, incarnation, 20);
+
+    hand_retention_start(&shard, report);
+    compio::time::sleep(Duration::from_millis(1)).await;
+
+    assert_eq!(shard.next_queued_retention_start(), Some(report));
+}
+
+/// A voter retracts the start it reported while the primary still submits
+/// that start. The applied record does not hold the start yet, so the
+/// retraction changes nothing there, but it must commit after the start.
+#[compio::test]
+async fn given_a_start_being_submitted_when_its_voter_retracts_it_should_queue_the_retraction_behind_it()
+ {
+    let bus = SpyBus::default();
+    bus.frozen_timers.set(true);
+    let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
+    let namespace = create_one_partition(&shard);
+    let (incarnation, _) = committed_truncation(&shard, namespace);
+    // A cluster transition report waits for the first op of the view.
+    assert!(
+        commit_retention_truncate(&shard, namespace, incarnation, 1)
+            .now_or_never()
+            .is_none()
+    );
+    let start = retention_start(namespace, incarnation, 20);
+    let retraction = retention_start(namespace, incarnation, 0);
+    hand_retention_start(&shard, start);
+    compio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(pipeline_len(&shard), 2, "the start waits for its commit");
+
+    hand_retention_start(&shard, retraction);
+    compio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(pipeline_len(&shard), 2, "one report of a voter at a time");
+    shard
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .expect("shard 0 holds the metadata consensus")
+        .clear_pipeline();
+    compio::time::sleep(Duration::from_millis(1)).await;
+
+    assert_eq!(
+        shard.next_queued_retention_start(),
+        Some(retraction),
+        "the start a view change dropped does not overtake the retraction"
+    );
+}
+
+/// The walk only names a floor. Shard 0 prepares nothing for a floor that
+/// its voters have not repeated since it became ready.
+#[compio::test]
+async fn given_a_floor_its_voters_did_not_repeat_when_shard_zero_is_asked_to_propose_it_should_prepare_nothing()
+ {
+    let bus = SpyBus::default();
+    let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
+    let namespace = create_one_partition(&shard);
+    let (incarnation, _) = committed_truncation(&shard, namespace);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    for (node, op) in (0..REPLICAS).zip(10..) {
+        streams.seed_cluster_report(
+            ReportClusterTransitionRequest::RetentionStart {
+                namespace: namespace.inner(),
+                incarnation,
+                configuration_epoch: 0,
+                node,
+                start_offset: 20,
+            },
+            op,
+        );
+    }
+
+    handle_metadata_submit(
+        Rc::clone(&shard),
+        shard::MetadataSubmit::RetentionTruncate {
+            namespace,
+            created_revision: incarnation,
+            up_to_offset: None,
+        },
+        &Rc::default(),
+        SESSION_TIMEOUT,
+        &relay_map(),
+    );
+    compio::time::sleep(Duration::from_millis(1)).await;
+
+    assert_eq!(pipeline_len(&shard), 0);
+}
+
+/// The retention start of `start_offset` that this node reports as a voter.
+fn retention_start(
+    namespace: IggyNamespace,
+    incarnation: u64,
+    start_offset: u64,
+) -> ReportClusterTransitionRequest {
+    ReportClusterTransitionRequest::RetentionStart {
+        namespace: namespace.inner(),
+        incarnation,
+        configuration_epoch: 0,
+        node: PRIMARY,
+        start_offset,
+    }
+}
+
+/// Hands shard 0 a retention start that its cleaner reported.
+fn hand_retention_start(shard: &Rc<TestShard>, report: ReportClusterTransitionRequest) {
+    handle_metadata_submit(
+        Rc::clone(shard),
+        shard::MetadataSubmit::ReportClusterTransition(report),
+        &Rc::default(),
+        SESSION_TIMEOUT,
+        &relay_map(),
+    );
+}
+
 #[compio::test]
 async fn given_a_retention_decision_when_this_node_is_a_metadata_backup_should_commit_nothing() {
     let bus = SpyBus::default();
@@ -1410,7 +1558,7 @@ async fn submit_retention_decision(
         shard::MetadataSubmit::RetentionTruncate {
             namespace,
             created_revision,
-            up_to_offset,
+            up_to_offset: Some(up_to_offset),
         },
         &Rc::default(),
         SESSION_TIMEOUT,

@@ -167,18 +167,77 @@ fn given_every_voter_reported_when_the_floor_commits_should_raise_it_and_forget_
     let floor = RetentionFloor {
         namespace: IggyNamespace::new(0, 0, 0),
         created_revision: incarnation,
+        configuration_epoch: 0,
+        members: ReplicaSet::all(NODES),
         up_to_offset: 19,
     };
-    assert_eq!(inner.ready_retention_floors(NODES), vec![floor]);
+    assert_eq!(ready_floors(&inner, NODES), vec![floor]);
 
     let applied = truncate(&mut inner, floor, 40);
     assert_eq!(applied.code, 0);
     assert_eq!(partition(&inner, 0).deleted_up_to_offset, 19);
     assert_eq!(partition(&inner, 0).migration_start_offset(), 20);
     assert_eq!(inner.retention_starts.reported_incarnations().count(), 0);
+    assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
+}
+
+/// The metadata primary reads a bounded part of the reported partitions on
+/// each tick and goes on where the part stopped.
+#[test]
+fn given_a_bounded_walk_when_reading_ready_floors_should_stop_at_the_limit_and_resume() {
+    let mut inner = learner_fixture();
+    let incarnation = partition(&inner, 0).created_revision;
+    for node in 0..NODES {
+        assert_eq!(
+            report(&mut inner, start_report(incarnation, 0, node, 20), 30).code,
+            0
+        );
+    }
+    let key = (IggyNamespace::new(0, 0, 0).inner(), incarnation);
+
+    let stopped = inner.ready_retention_floors(NODES, (0, 0), 0);
+    assert_eq!(stopped.floors, Vec::<RetentionFloor>::new());
+    assert_eq!(stopped.next, Some(key));
+
+    let resumed = inner.ready_retention_floors(NODES, key, 1);
+    assert_eq!(resumed.floors.len(), 1);
+    assert_eq!(resumed.next, None);
     assert_eq!(
-        inner.ready_retention_floors(NODES),
+        inner
+            .ready_retention_floors(NODES, (key.0, key.1 + 1), 1)
+            .floors,
         Vec::<RetentionFloor>::new()
+    );
+}
+
+/// The floor is read again just before its proposal, so a retraction that
+/// applied after the walk withdraws it.
+#[test]
+fn given_a_retraction_after_the_walk_when_reading_the_floor_again_should_withdraw_it() {
+    let mut inner = learner_fixture();
+    let incarnation = partition(&inner, 0).created_revision;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    for node in 0..NODES {
+        assert_eq!(
+            report(&mut inner, start_report(incarnation, 0, node, 20), 30).code,
+            0
+        );
+    }
+    assert_eq!(
+        inner
+            .ready_retention_floor(namespace, incarnation, NODES)
+            .map(|floor| floor.up_to_offset),
+        Some(19)
+    );
+
+    assert_eq!(
+        report(&mut inner, start_report(incarnation, 0, 1, 0), 31).code,
+        0
+    );
+
+    assert_eq!(
+        inner.ready_retention_floor(namespace, incarnation, NODES),
+        None
     );
 }
 
@@ -192,17 +251,14 @@ fn given_every_voter_dropped_only_offset_zero_when_the_floor_commits_should_star
             0
         );
     }
-    let floors = inner.ready_retention_floors(NODES);
+    let floors = ready_floors(&inner, NODES);
     assert_eq!(floors.len(), 1);
     assert_eq!(floors[0].up_to_offset, 0);
 
     assert_eq!(truncate(&mut inner, floors[0], 40).code, 0);
     assert_eq!(partition(&inner, 0).delete_watermark(), Some(0));
     assert_eq!(partition(&inner, 0).migration_start_offset(), 1);
-    assert_eq!(
-        inner.ready_retention_floors(NODES),
-        Vec::<RetentionFloor>::new()
-    );
+    assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
 }
 
 #[test]
@@ -285,10 +341,7 @@ fn given_a_recorded_start_when_the_voter_reports_one_at_the_floor_should_retract
             .recorded(namespace, incarnation, 0, 0),
         Some(20)
     );
-    assert_eq!(
-        inner.ready_retention_floors(NODES),
-        Vec::<RetentionFloor>::new()
-    );
+    assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
     assert!(!inner.retention_start_is_news(&retraction));
 }
 
@@ -338,10 +391,7 @@ fn given_a_pending_delete_when_reading_ready_floors_should_hold_the_floor() {
     };
     assert_eq!(apply_at(&mut inner, &delete, context).code, 0);
     assert_eq!(partition(&inner, 0).created_revision, incarnation);
-    assert_eq!(
-        inner.ready_retention_floors(NODES),
-        Vec::<RetentionFloor>::new()
-    );
+    assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
 }
 
 #[test]
@@ -368,7 +418,7 @@ fn given_a_reconfigured_partition_when_reading_ready_floors_should_wait_for_the_
     );
     assert_eq!(inner.retention_starts.reported_incarnations().count(), 0);
     assert_eq!(
-        inner.ready_retention_floors(NODES + 1),
+        ready_floors(&inner, NODES + 1),
         Vec::<RetentionFloor>::new()
     );
     // The voter the move replaced reports under its old configuration.
@@ -382,7 +432,14 @@ fn given_a_reconfigured_partition_when_reading_ready_floors_should_wait_for_the_
             0
         );
     }
-    assert_eq!(inner.ready_retention_floors(NODES + 1).len(), 1);
+    assert_eq!(ready_floors(&inner, NODES + 1).len(), 1);
+}
+
+/// Every ready floor, read in one walk.
+fn ready_floors(inner: &StreamsInner, nodes: u8) -> Vec<RetentionFloor> {
+    inner
+        .ready_retention_floors(nodes, (0, 0), usize::MAX)
+        .floors
 }
 
 fn start_report(

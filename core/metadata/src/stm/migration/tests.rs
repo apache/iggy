@@ -25,7 +25,7 @@ use crate::stm::cluster::tests::{
     resolved_request,
 };
 use crate::stm::consumer_group::ConsumerGroup;
-use crate::stm::retention_floor::RetentionFloor;
+use crate::stm::retention_floor::RetentionFloorWalk;
 use crate::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataSnapshot,
     Snapshot,
@@ -771,12 +771,21 @@ fn given_a_capturing_export_when_reading_ready_retention_floors_should_hold_ever
         };
         assert_eq!(report(&mut inner, start, op + u64::from(node)).code, 0);
     }
-    assert_eq!(inner.ready_retention_floors(3).len(), 1);
+    assert_eq!(
+        inner
+            .ready_retention_floors(3, (0, 0), usize::MAX)
+            .floors
+            .len(),
+        1
+    );
 
     let _export = begin(&mut inner, 1, 1, op + 3);
     assert_eq!(
-        inner.ready_retention_floors(3),
-        Vec::<RetentionFloor>::new()
+        inner.ready_retention_floors(3, (0, 0), usize::MAX),
+        RetentionFloorWalk {
+            floors: Vec::new(),
+            next: None,
+        }
     );
 }
 
