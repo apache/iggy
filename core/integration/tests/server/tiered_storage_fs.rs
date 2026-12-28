@@ -104,7 +104,7 @@ async fn given_an_evicted_segment_without_its_index_when_restarting_should_read_
     let client = harness.tcp_root_client().await.expect("tcp root client");
     let stream = Identifier::named(STREAM).expect("stream identifier");
     let topic = Identifier::named(TOPIC).expect("topic identifier");
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
 }
 
 /// The test's messages fit the read cache of a shard at its defaults.
