@@ -43,6 +43,7 @@ use iggy::prelude::{
     OpenImport, PageQuery, PrepareImport, SealMigration, StreamClient, SystemClient, TopicClient,
     TopicResolvedOptions, UserClient,
 };
+use iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST;
 use iggy_binary_protocol::requests::cluster::import_catalog::{
     MAX_IMPORT_SLOT_GAP, MAX_IMPORTED_CONSUMER_GROUPS,
 };
@@ -692,11 +693,7 @@ impl<'a> Deployments<'a> {
                     // the matching primary record can settle a conflicting retry.
                     Err(IggyError::ClusterRequestMismatch) => None,
                     Err(IggyError::ClusterMigrationUnsupportedProfile) => {
-                        // The refusal names no topic. The inventory check names
-                        // the first one outside the profile.
-                        if let Err(cause) = check_topics(client).await {
-                            tracing::error!(%cause, "The source refused the capture outside the supported profile");
-                        }
+                        log_unsupported_profile(check_topics(client).await);
                         return Err(MigrationError::from_capture(
                             IggyError::ClusterMigrationUnsupportedProfile,
                         ));
@@ -1661,6 +1658,20 @@ pub(super) const fn check_topic(
     Ok(())
 }
 
+/// Log the cause of a capture that the source refused with
+/// `ClusterMigrationUnsupportedProfile`. The refusal names no cause, and
+/// [`check_topics`], whose result is `checked`, covers only part of what the
+/// source checks.
+fn log_unsupported_profile(checked: Result<()>) {
+    if let Err(cause) = checked {
+        tracing::error!(%cause, "The source refused the capture outside the supported profile");
+    } else {
+        tracing::error!(
+            "The source refused the capture outside the supported profile, but every topic passes the supervisor's check. The source also refuses a user with stored options, an encrypted or shadow stream, a stream with more than {MAX_IMPORT_SLOT_GAP} vacant IDs below its ID, a shadow topic and a topic with more than {MAX_PARTITIONS_PER_REQUEST} partitions or {MAX_IMPORTED_CONSUMER_GROUPS} consumer groups"
+        );
+    }
+}
+
 async fn session<'a>(
     deployment: &Deployment,
     expected: &Inventory,
@@ -1964,6 +1975,56 @@ async fn phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged_errors(log: impl FnOnce()) -> String {
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, log);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn given_a_profile_refusal_when_every_topic_passes_should_log_the_causes_the_source_checks() {
+        let passed = logged_errors(|| log_unsupported_profile(Ok(())));
+        assert!(passed.contains("ERROR"), "{passed}");
+        assert!(passed.contains("encrypted or shadow stream"), "{passed}");
+        assert!(passed.contains("4096 consumer groups"), "{passed}");
+        assert!(passed.contains("1000 partitions"), "{passed}");
+
+        let refused = logged_errors(|| {
+            log_unsupported_profile(Err(MigrationError::Retention {
+                stream: 1,
+                topic: 2,
+            }));
+        });
+        assert!(refused.contains("ERROR"), "{refused}");
+        assert!(
+            refused.contains("topic 1/2 has expiry or a finite size limit"),
+            "{refused}"
+        );
+        assert!(!refused.contains("encrypted"), "{refused}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
