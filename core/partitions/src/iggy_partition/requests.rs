@@ -74,6 +74,13 @@ where
         match query {
             MessageLookup::Offset { offset, .. } => {
                 let segment_index = segment_holding(segments, *offset);
+                if let [previous, next, ..] = &segments[segment_index..]
+                    && *offset > previous.end_offset
+                    && next.starts_after_gap
+                {
+                    // The marked gap contains no messages. Its predecessor may be offline.
+                    return (segment_index + 1, 0, None);
+                }
                 let entry = self
                     .log
                     .segment_indexes(segment_index)
@@ -1295,10 +1302,14 @@ where
     ) -> ControlFlow<(), Message<RoutedRequestHeader>> {
         let consensus = self.consensus();
         // A group's offsets wait for its installation, or they would land
-        // behind the install under the old owner token. The latch names only
-        // the last install, so after a view change every group waits for the
+        // behind the install under the old owner token. An external group has
+        // no owner token, but the install can be the fence of its deletion.
+        // The deletion removes the offsets of the group after that, and with
+        // them an acknowledged one behind the fence. The latch names only the
+        // last install, so after a view change every group waits for the
         // barrier.
-        if let Some((ConsumerKind::ConsumerGroup, consumer_id, _, _)) = consumer_offset
+        if let Some((ConsumerKind::ConsumerGroup | ConsumerKind::ExternalGroup, consumer_id, _, _)) =
+            consumer_offset
             && (self
                 .pending_owner_install
                 .get()

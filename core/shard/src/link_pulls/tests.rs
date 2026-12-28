@@ -32,6 +32,7 @@ use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesRespon
 use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
 use iggy_common::{GeoMode, IggyError, ResourceOptions, calculate_checksum};
 use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
+use peer_link::testing::peer_session;
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
@@ -900,6 +901,39 @@ fn given_a_held_piece_when_the_link_fails_should_read_again_from_the_shadows_nex
     assert_eq!(follow.on_link_failed(), NextRead::AfterBackoff);
 
     assert_eq!(follow.fetch_from(10), 10);
+}
+
+#[test]
+fn given_a_proven_gap_when_the_link_fails_should_read_again_from_the_shadows_next_offset() {
+    let mut follow = PartitionFollow::new();
+    read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    assert_eq!(follow.fetch_from(50), 80);
+
+    follow.on_link_failed();
+
+    assert_eq!(
+        follow.fetch_from(50),
+        50,
+        "the origin that answers next may serve the offsets again"
+    );
+}
+
+#[test]
+fn given_a_proven_gap_when_the_link_session_changes_should_read_again_from_the_shadows_next_offset()
+{
+    let mut follow = PartitionFollow::new();
+    follow.on_session(peer_session(1, 1));
+    read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    follow.on_session(peer_session(1, 1));
+    assert_eq!(follow.fetch_from(50), 80, "the same session keeps the gap");
+
+    follow.on_session(peer_session(1, 2));
+
+    assert_eq!(
+        follow.fetch_from(50),
+        50,
+        "a restored origin may serve the offsets again"
+    );
 }
 
 #[test]

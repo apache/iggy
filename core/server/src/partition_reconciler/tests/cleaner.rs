@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use iggy_common::{GeoMode, TopicCreateOptions, TopicType};
+use partitions::LinkHoldCap;
+use shard::link_holds::LinkHoldSettings;
 
 /// A committed truncate reaches its partition through the change feed. The
 /// partition stays in the work set, with its trim requested on every pass,
@@ -36,10 +39,11 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
         while let Ok(frame) = lanes.main.try_recv() {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
             }) = frame
             {
-                trims.push((namespace, up_to_offset));
+                trims.push((namespace, created_revision, up_to_offset));
             }
         }
         trims
@@ -62,6 +66,7 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: WATERMARK,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))
@@ -69,7 +74,7 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
 
     for _ in 0..2 {
         reconcile_pass(&ctx).await;
-        assert_eq!(trims(), [(namespace, WATERMARK)]);
+        assert_eq!(trims(), [(namespace, created_revision, WATERMARK)]);
         assert!(ctx.pending.borrow().contains(&namespace));
     }
 }
@@ -98,10 +103,11 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
         while let Ok(frame) = lanes.main.try_recv() {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
             }) = frame
             {
-                trims.push((namespace, up_to_offset));
+                trims.push((namespace, created_revision, up_to_offset));
             }
         }
         trims
@@ -137,6 +143,7 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: watermark,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))
@@ -144,7 +151,7 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
 
     for _ in 0..2 {
         reconcile_pass(&ctx).await;
-        assert_eq!(trims(), [(namespace, watermark)]);
+        assert_eq!(trims(), [(namespace, created_revision, watermark)]);
         assert!(ctx.pending.borrow().contains(&namespace));
     }
 
@@ -164,6 +171,102 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
         "a log that starts above the watermark is trimmed"
     );
     assert!(!ctx.pending.borrow().contains(&namespace));
+}
+
+/// A primary that removed the front of a `geo_link` partition before link
+/// trims existed holds nothing at or below the watermark, yet its backups
+/// remove what they hold of that front only once its log commits a trim. So
+/// the partition stays in the work set, with its trim requested on every
+/// pass, while the committed trim trails the removed front.
+#[compio::test]
+async fn given_a_geo_link_partition_without_its_front_when_no_link_trim_committed_should_request_the_trim()
+ {
+    const WATERMARK: u64 = 10;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "linked-stream");
+    let options = TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..TopicCreateOptions::default()
+    };
+    mux.update(build_prepare(
+        2,
+        Operation::CreateTopicWithAssignments,
+        &CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+                name: WireName::new("linked-topic").unwrap(),
+                options: options.to_wire().unwrap(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![assignment(0, 1)],
+            initial_segments_count: 1,
+        },
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    shard.set_link_hold_settings(LinkHoldSettings {
+        peers: vec!["dc-b".to_owned()],
+        cap: LinkHoldCap::default(),
+    });
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let trims = || {
+        let mut trims = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
+                up_to_offset,
+                ..
+            }) = frame
+            {
+                trims.push(up_to_offset);
+            }
+        }
+        trims
+    };
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    {
+        let partitions = shard.plane.partitions();
+        let first = &mut partitions
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .log
+            .segments_mut()[0];
+        first.start_offset = WATERMARK + 1;
+        first.end_offset = WATERMARK + 1;
+    }
+    let stm = &shard.plane.metadata().mux_stm;
+    let created_revision = stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    stm.update(build_prepare(
+        3,
+        Operation::TruncatePartition,
+        &TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            up_to_offset: WATERMARK,
+            delete_first_offset: false,
+            expected_history: Some(created_revision),
+        },
+    ))
+    .expect("TruncatePartition apply succeeds");
+
+    for _ in 0..2 {
+        reconcile_pass(&ctx).await;
+        assert_eq!(
+            trims(),
+            [WATERMARK],
+            "the primary commits the trim that lets its backups remove the front"
+        );
+        assert!(ctx.pending.borrow().contains(&namespace));
+    }
 }
 
 /// A tiered topic gets no per-replica expiry. Its retention is a pass on
@@ -297,6 +400,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: WATERMARK,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))

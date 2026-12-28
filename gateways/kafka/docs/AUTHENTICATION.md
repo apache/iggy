@@ -86,7 +86,8 @@ That is a larger security surface than the one it removes.
 A Kafka principal is the SASL `authcid`. The gateway verifies the presented credentials by logging into
 Iggy with them. The gateway reaches Iggy over the binary TCP transport only, so there is no way to check a
 password without a full session. One verification costs one Argon2 verify on an Iggy shard thread, one
-replicated `Register` and one replicated `Logout`.
+replicated `Register` and one replicated `Logout`. In a cluster, a login that Iggy refuses costs one or two
+more Argon2 verifies, each on another node, see [Error mapping](#error-mapping).
 
 With a verification on every connection, the login rate follows the connection rate. A Kafka client opens
 several connections to each broker, and it opens new ones after a timeout. In one deployment, about 100
@@ -164,7 +165,8 @@ gateway, at most 4 dials run at once. Each dial keeps its place for 50 ms at lea
 stops waiting. So at most 80 dials start in a second. The bridge's clients sign in at their first call. At
 the start of the traffic, those calls come together. Iggy can see more sign-ins than the gate starts:
 
-- One dial can try several nodes, one after the other, until one answers.
+- One dial can try several nodes, one after the other, until one answers. The credential check asks a second
+  node when the first one refuses.
 - The SDK sends a sign-in again inside its dial when Iggy refused it for a transient reason, such as a full
   prepare queue. Before each attempt, it waits a random time between zero and a ceiling. The ceiling starts
   at 50 ms and doubles with each attempt, up to 1 s. So an attempt can follow the one before at once. Each
@@ -268,16 +270,84 @@ a transport failure, which is retriable, and still says nothing about whether th
 so the gateway must not reintroduce one by distinguishing unknown user from wrong password in the message
 or by returning early.
 
-### Planned: authorization errors
+In a cluster, one refusal is not enough for a 58. A node that is behind the others does not know a new user
+or a new password yet, and it refuses that login like a wrong password. So the credential check asks the
+other nodes of the roster in turn, until a second node refuses the login too. The first of them is the
+metadata primary, because it knows every user. If the primary itself refused, a second node still has to
+confirm it: the bridge reads the roster once a minute, so the primary of the last roster can be a node that
+lost this role and is now behind.
 
-Not implemented. Today `bridge/error.rs` picks the Kafka code from the Iggy error, and neither 30 nor 31
-is produced anywhere.
+| The other nodes | Answer to the client |
+| --------------- | -------------------- |
+| one accepts the login | the login succeeds |
+| one refuses the login too | 58 |
+| none of them accepts or refuses it | the connection closes without a body |
 
-After authentication, Iggy reports exactly one permission-denied code, `IggyError::Unauthorized` (41,
-`core/common/src/error/iggy_error.rs:97`), alongside `Unauthenticated` (40). Kafka distinguishes
-`TOPIC_AUTHORIZATION_FAILED` (29), `GROUP_AUTHORIZATION_FAILED` (30) and `CLUSTER_AUTHORIZATION_FAILED`
-(31). Once handlers act as the authenticated principal, the gateway will have to pick the Kafka code from
-the operation it was performing, not from the Iggy error, because the Iggy error cannot tell them apart.
+Each of these nodes gets the login once, and together they have 2 s to answer. A node that does not answer in
+its share of that time decides nothing. A node that cannot tell decides nothing either. That is the case for
+a node that cannot register a session at the moment, and for most nodes when Iggy uses an external
+authentication service: only the metadata primary asks that service about a user that Iggy does not know. So
+with such a service, a wrong password of that user gets no 58, and the client tries again.
+
+A load balancer, or another name of a node, can be the configured Iggy address. If the roster does not list
+that address, any node of the roster can be behind it. Then its refusal does not count, and two nodes of the
+roster have to refuse the login. If the gateway can dial fewer than two nodes of the roster, no login gets a
+58. In a cluster of one node, the first refusal decides.
+
+The limit for failed logins of an address comes before all these checks. A refusal that no second node
+confirms counts against this limit too. If it did not, a client could guess passwords without a delay while a
+node is down.
+
+### Permission checks
+
+Before these requests, the gateway checks what Iggy grants the principal of the connection:
+
+| Request | What the principal needs in Iggy | Refusal |
+| ------- | -------------------------------- | ------- |
+| `CreateTopics`, `DeleteTopics`, `CreatePartitions`, and a missing topic that a `Metadata` request asks for | a global `manage_topics` or `manage_streams` | 29 for each topic |
+| `AlterConfigs`, `IncrementalAlterConfigs` | the same | 29, 30 or 31, by the type of the resource ([`CONFIGS.md`](CONFIGS.md#authorization)) |
+| `DeleteGroups`, `OffsetDelete` | the same | 30 |
+| `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup` | a read or manage permission on topics or streams: global, on one stream or on one topic | 30 |
+| `OffsetCommit` | the same, and one that covers the topic of each partition | 30 for each partition |
+| `DescribeGroups` | the same as `JoinGroup`, or a global `read_servers` or `manage_servers` | 30 for each group |
+| `ListGroups` | the same as `DescribeGroups` | an empty list |
+| `DescribeLogDirs` | a global `read_servers` or `manage_servers` | no log directories, with 31 from version 3 |
+
+The codes are `TOPIC_AUTHORIZATION_FAILED` (29), `GROUP_AUTHORIZATION_FAILED` (30) and
+`CLUSTER_AUTHORIZATION_FAILED` (31). Kafka clients do not retry them.
+
+The gateway serves every other request without a check of the principal. `Produce`, `Fetch` and
+`OffsetFetch` are such requests, and run as the bridge's Iggy user
+([#4518](https://github.com/apache/iggy/issues/4518)).
+
+`ANONYMOUS` holds no permissions, so the gateway refuses it each request that needs `manage_topics` or
+`manage_streams`. It can use every consumer group, commit offsets and read the log directories. A gateway
+whose listeners all name nobody checks no request.
+
+If the gateway did not read the permissions at the login, it refuses the requests of the table too. Some
+answers differ, because a client gives up after a refusal:
+
+- `JoinGroup`, `Heartbeat`, `LeaveGroup`, `DescribeGroups`, `ListGroups` and `OffsetCommit` answer
+  `COORDINATOR_LOAD_IN_PROGRESS` (14) while the gateway follows Iggy's metadata change log. The log
+  shows the permissions within about a second.
+- `SyncGroup` answers `REBALANCE_IN_PROGRESS` (27) in the same case, and the member joins again. The
+  Java consumer throws an exception when `SyncGroup` answers 14.
+- A missing topic in `Metadata` answers `UNKNOWN_TOPIC_OR_PARTITION` (3).
+
+`DeleteGroups` and `OffsetDelete` need the global `manage_topics` or `manage_streams`, so they answer 30
+in this case too.
+
+A refusal of Iggy itself is another case. Iggy reports each missing permission as `IggyError::Unauthorized`
+(41). The calls of the gateway run as the bridge's user, so this error is about that user and not about the
+principal. `bridge/error.rs` maps it to 29, which `OffsetDelete` answers for each partition too. Two
+requests answer it in their own way:
+
+- `DeleteGroups` answers 30 for the group.
+- `DescribeLogDirs` leaves out a topic that the bridge user may not read. If Iggy refuses the list of
+  topics, it answers 56 for the log directory.
+
+Once requests run as the principal, the gateway must pick the code by the operation. The error of Iggy does
+not tell a topic, a group and the cluster apart.
 
 Iggy's data-plane permission checks read the local shard's view, so a permission revocation is visible on
 the control plane immediately and on the data plane only after that shard applies it. Say so in the README
@@ -356,18 +426,20 @@ first frame:
 With `requested`, a client that presents no certificate is Kafka's `ANONYMOUS` principal, which holds no
 permissions: `DescribeAcls` describes it as holding nothing, and `CreateTopics`, `DeleteTopics`,
 `CreatePartitions`, `AlterConfigs`, `IncrementalAlterConfigs`, `DeleteGroups`, `OffsetDelete` and the auto topic creation a `Metadata` request asks for, which need a global
-`manage_topics` or `manage_streams`, are refused. Everything else is served as the bridge's user. With
+`manage_topics` or `manage_streams`, are refused. The gateway serves its other requests, also those that
+need a read permission from a user that signed in ([Permission checks](#permission-checks)). With
 `required`, rustls fails the handshake instead.
 
 The same holds on every listener that names nobody once any listener names principals: a `PLAINTEXT`
-listener beside a `SASL_SSL` or mTLS one serves `ANONYMOUS`, so it cannot do what an authenticated user
-without `manage_topics` cannot. Only a gateway whose listeners all name nobody leaves those requests
-ungated.
+listener beside a `SASL_SSL` or mTLS one serves `ANONYMOUS`, so the requests that need `manage_topics` are
+refused there too. Only a gateway whose listeners all name nobody leaves those requests ungated.
 
 The principal a certificate yields is the same `AuthenticatedPrincipal` a SASL login yields, with its
 permissions read at admission. It is a snapshot. Unlike a SASL login, it is read again for each
-connection, because the credential cache answers SASL logins only. Nothing acts as it on the data plane
-yet ([#4518](https://github.com/apache/iggy/issues/4518)).
+connection, because the credential cache answers SASL logins only. The Iggy node that answers the read can
+be behind the others. So the connection compares the permissions with the metadata change log, once the
+gateway read that log after the lookup.
+Nothing acts as it on the data plane yet ([#4518](https://github.com/apache/iggy/issues/4518)).
 
 The snapshot follows Iggy's metadata change log when the bridge's Iggy user can read it, which needs root
 or the global `manage_servers` permission. A connection then takes each permission change of its user
@@ -393,9 +465,10 @@ has to resolve it first.
 - Presenting a client certificate to Iggy's own transports, which take none
   ([#3930](https://github.com/apache/iggy/issues/3930)); the gateway verifies it and looks the user up
   instead.
-- Authorization. No handler asks Iggy about permissions yet, since the verified identity is not carried
-  onto the data plane; SASL is an admission gate only. The `DescribeAcls` and `CreateAcls` API keys also
-  stay unimplemented.
+- Authorization of the data plane. `Produce`, `Fetch` and `OffsetFetch` run as the bridge's Iggy user, so
+  every client that signs in reads and writes what that user can.
+  [Permission checks](#permission-checks) lists the requests that the gateway does check.
+- `CreateAcls` and `DeleteAcls`. An operator changes the permissions in Iggy, and `DescribeAcls` shows them.
 - KIP-368 re-authentication.
 
 ## Open questions

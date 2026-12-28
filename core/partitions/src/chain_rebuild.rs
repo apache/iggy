@@ -119,11 +119,6 @@ pub enum ChainLostReason {
     /// The store holds no object that covers the range, and no anchor on
     /// disk makes it a gap.
     MissingObject,
-    /// The object of the segment starting at `start` has no `.index`.
-    MissingIndex {
-        /// The first offset of the segment.
-        start: u64,
-    },
     /// The `.index` of the segment starting at `start` is empty or not a
     /// whole number of entries.
     IndexSize {
@@ -211,9 +206,6 @@ impl fmt::Display for ChainLostReason {
             Self::NoLocalLog => f.write_str("no segment log is left on disk"),
             Self::MissingObject => {
                 f.write_str("the store holds no segment for them, and no anchor makes them a gap")
-            }
-            Self::MissingIndex { start } => {
-                write!(f, "the segment {start} in the store has no index")
             }
             Self::IndexSize { start, size } => write!(
                 f,
@@ -1099,8 +1091,8 @@ impl Walk<'_> {
     }
 
     /// The advance that confirms the local sealed segment from `start` to
-    /// `end` again, when the store holds its object as it ends and an index a
-    /// reader can use.
+    /// `end` again, when the store holds its recorded log and the sparse
+    /// index is usable or can be rebuilt.
     fn stored_end(&self, start: u64, end: u64) -> Option<AdvanceTieredFloor> {
         let listed = self.view.listed.get(&start)?;
         let Some(StoredLog::Found {
@@ -1151,13 +1143,12 @@ impl Walk<'_> {
 }
 
 /// Why the `.index` listed for the segment keyed `start` is of no use to a
-/// reader, `None` when it holds one or more whole entries.
+/// reader. A missing hint can be rebuilt when the verified log is read.
 const fn index_fault(start: u64, listed: &ListedSegment) -> Option<ChainLostReason> {
     match listed.index_size {
-        None => Some(ChainLostReason::MissingIndex { start }),
         Some(size) if size == 0 || size % IGGY_INDEX_SIZE as u64 != 0 => {
             Some(ChainLostReason::IndexSize { start, size })
         }
-        Some(_) => None,
+        Some(_) | None => None,
     }
 }

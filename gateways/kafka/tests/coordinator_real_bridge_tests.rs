@@ -48,10 +48,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use iggy::prelude::{
-    Consumer, ConsumerGroupClient, GlobalPermissions, Identifier, IggyMessage, MessageClient,
-    PartitionClient, Partitioning, Permissions, PollOptions, PollingStrategy, StreamClient,
-    StreamCreateOptions, TopicClient, TopicCreateOptions, UserClient, UserCreateOptions,
-    UserStatus,
+    Consumer, ConsumerGroupClient, Identifier, IggyMessage, MessageClient, PartitionClient,
+    Partitioning, PollOptions, PollingStrategy, StreamClient, StreamCreateOptions, TopicClient,
+    TopicCreateOptions,
 };
 use iggy_binary_protocol::codes::{
     GET_METADATA_CHANGES_CODE, GET_TOPIC_CODE, SYNC_CONSUMER_GROUP_CODE,
@@ -77,7 +76,6 @@ use kafka_protocol::messages::{
     OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
-use secrecy::SecretString;
 use serial_test::serial;
 use tokio::sync::broadcast;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -85,8 +83,8 @@ use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::auth::{AuthenticatedPrincipal, UserKey};
 use iggy_gateway_kafka::bridge::{
-    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, IggyBridgeConfig,
-    OffsetCalls, OffsetWrite, cluster_id_stream,
+    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, OffsetCalls,
+    OffsetWrite, cluster_id_stream,
 };
 use iggy_gateway_kafka::coordinator::record::{Announcement, Body, FORMAT_VERSION, Record};
 use iggy_gateway_kafka::coordinator::{
@@ -114,7 +112,7 @@ use gateways::{
     join_and_sync_for, join_and_sync_within, listed, named_controller, start_gateway,
     start_gateways,
 };
-use iggy_server::{TestServer, raw_client};
+use iggy_server::{TestServer, raw_client, without_manage_servers};
 use poll_relay::PollRelay;
 
 /// The longest session that the gateways of the expiry tests allow, and the one their members ask
@@ -1818,13 +1816,16 @@ async fn given_a_principal_without_a_read_permission_when_it_commits_should_log_
     let direct = Direct::start(&server, CoordinationConfig::default()).await;
     let poller = principal(false);
 
-    let refused = eventually(SETTLE, "a coordinator for the group", || async {
-        let code = commit_by(&direct.state, Some(&poller), "fresh", 7).await;
-        (code != ERROR_COORDINATOR_LOAD_IN_PROGRESS && code != ERROR_NOT_COORDINATOR)
-            .then_some(code)
+    let before = eventually(SETTLE, "a coordinator for the group", || async {
+        read_offset(&direct.state, "fresh").await.ok()
     })
     .await;
-    assert_eq!(refused, ERROR_GROUP_AUTHORIZATION_FAILED);
+    assert_eq!(before, -1);
+
+    assert_eq!(
+        commit_by(&direct.state, Some(&poller), "fresh", 7).await,
+        ERROR_GROUP_AUTHORIZATION_FAILED
+    );
     assert_eq!(
         committed(&direct.state, "fresh").await,
         -1,
@@ -2563,37 +2564,6 @@ async fn describe(addr: std::net::SocketAddr, group: &'static str) -> i16 {
     response.groups[0].error_code
 }
 
-/// A bridge config for a new Iggy user that may do all but read Iggy's metadata change log.
-async fn without_manage_servers(server: &TestServer) -> IggyBridgeConfig {
-    let username = "no-servers";
-    raw_client(server)
-        .await
-        .create_user(
-            username,
-            "no-servers-password",
-            UserStatus::Active,
-            Some(Permissions {
-                global: GlobalPermissions {
-                    manage_streams: true,
-                    read_streams: true,
-                    manage_topics: true,
-                    read_topics: true,
-                    poll_messages: true,
-                    send_messages: true,
-                    ..GlobalPermissions::default()
-                },
-                ..Permissions::default()
-            }),
-            &UserCreateOptions::default(),
-        )
-        .await
-        .expect("create the user");
-    let mut bridge = server.test_config();
-    bridge.username = username.to_string();
-    bridge.password = SecretString::from("no-servers-password");
-    bridge
-}
-
 /// A member joins `group` through `state`. Its code.
 async fn join(state: &GatewayState, group: &str) -> i16 {
     let request = JoinGroupRequest::default()
@@ -2698,6 +2668,13 @@ async fn commit_by(
 
 /// The committed offset of `group` for partition 0 of [`TOPIC`].
 async fn committed(state: &GatewayState, group: &str) -> i64 {
+    read_offset(state, group)
+        .await
+        .expect("a coordinator for the group")
+}
+
+/// [`committed`], or the code that refuses the read, as before this gateway serves the group.
+async fn read_offset(state: &GatewayState, group: &str) -> Result<i64, i16> {
     let request = OffsetFetchRequest::default()
         .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
         .with_topics(Some(vec![
@@ -2716,6 +2693,8 @@ async fn committed(state: &GatewayState, group: &str) -> i64 {
     .await
     .expect_response("OffsetFetch answers");
     let response: OffsetFetchResponse = wire::decode(body, 6);
-    assert_eq!(response.error_code, ERROR_NONE);
-    response.topics[0].partitions[0].committed_offset
+    match response.error_code {
+        ERROR_NONE => Ok(response.topics[0].partitions[0].committed_offset),
+        code => Err(code),
+    }
 }

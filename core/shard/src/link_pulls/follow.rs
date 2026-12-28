@@ -451,18 +451,24 @@ impl PartitionFollow {
     }
 
     /// An answer came in the link session `session`. A new session can
-    /// reach another node of the origin, whose log need not hold the rest of
-    /// a batch that the old one cut, so a piece held from another session
-    /// is dropped and the next read starts at the shadow's next offset.
+    /// reach another node of the origin, or an origin restored from a
+    /// backup, whose log need not hold the rest of a batch that the old one
+    /// cut and can hold offsets that the old one proved gone. So a piece
+    /// held and a gap proven in another session are dropped, and the next
+    /// read starts at the shadow's next offset.
     pub fn on_session(&mut self, session: PeerSession) {
         if self.session.replace(session) != Some(session) {
             let _: Option<FetchedBatch> = self.assembler.reset();
+            self.gap = None;
         }
     }
 
-    /// The whole fetch failed before any partition was read.
+    /// The whole fetch failed before any partition was read. The next
+    /// answer can come in another session, so the read after the backoff
+    /// starts at the shadow's next offset.
     pub fn on_link_failed(&mut self) -> NextRead {
         let _: Option<FetchedBatch> = self.assembler.reset();
+        self.gap = None;
         self.failures = self.failures.saturating_add(1);
         self.state = Some(PullState::WaitingForLink);
         NextRead::AfterBackoff
@@ -676,11 +682,11 @@ const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 /// When the link stores the shadow's committed offset on the origin: once
 /// per `interval` at most, one store at a time, and only when it moved or
-/// when [`POSITION_REFRESH`] passed since the last try. A shadow that
-/// committed nothing stores [`LINK_NOTHING_PULLED`], so the origin keeps
-/// what it did not pull yet from the start. After a store that the origin
-/// refused, the wait doubles with each refusal in a row, up to
-/// [`POSITION_REFRESH`].
+/// when [`POSITION_REFRESH`], or `interval` when that is longer, passed
+/// since the last try. A shadow that committed nothing stores
+/// [`LINK_NOTHING_PULLED`], so the origin keeps what it did not pull yet
+/// from the start. After a store that the origin refused, the wait doubles
+/// with each refusal in a row, up to the same limit.
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,

@@ -59,7 +59,7 @@ impl LinkHoldCap {
 
     /// The end that retention removes through once the holds pass the cap:
     /// the end that the topic's limits, widened by the cap, give.
-    fn capped_end(
+    pub(super) fn capped_end(
         self,
         segments: &[Segment],
         now: IggyTimestamp,
@@ -210,8 +210,19 @@ pub fn link_kept_from(
     cap: LinkHoldCap,
 ) -> Option<u64> {
     let lowest = lowest_kept(holds)?;
-    let capped = cap.capped_end(segments, now, expiry, max_bytes, None);
-    Some(capped.map_or(lowest, |capped| lowest.max(capped.saturating_add(1))))
+    Some(capped_kept_from(
+        lowest,
+        cap.capped_end(segments, now, expiry, max_bytes, None),
+    ))
+}
+
+/// The lowest offset that a removal keeps while the lowest position that
+/// holds it keeps `lowest_kept`: that offset, or past it the one after
+/// `capped_end`, the end that the topic's limits widened by the cap give.
+pub(super) fn capped_kept_from(lowest_kept: u64, capped_end: Option<u64>) -> u64 {
+    capped_end.map_or(lowest_kept, |capped| {
+        lowest_kept.max(capped.saturating_add(1))
+    })
 }
 
 /// The first offset that the stored position `position` of a peer keeps:
@@ -225,6 +236,8 @@ pub const fn kept_from(position: u64) -> u64 {
     }
 }
 
-fn lowest_kept(holds: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
+/// The lowest offset that any of the positions `holds` keeps, `None` when
+/// none holds.
+pub(super) fn lowest_kept(holds: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
     holds.into_iter().flatten().map(kept_from).min()
 }

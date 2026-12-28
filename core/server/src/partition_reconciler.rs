@@ -2029,7 +2029,7 @@ async fn reconcile_mounted(
         return convergence;
     }
     stage_topic_options(ctx, ns, epoch);
-    trim_to_watermark(ctx, ns, target.delete_watermark, counters)
+    trim_to_watermark(ctx, ns, epoch, target.delete_watermark, counters)
 }
 
 /// Builds or loads the partition of `ns`, which this shard owns and has not
@@ -2978,10 +2978,14 @@ fn stage_topic_options(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) {
 /// consumer barrier, by a rejoin whose offsets arrive via journal repair, or by
 /// the per-pass removal budget that keeps one trim from monopolising the pump,
 /// and no such unblocking commits anything, so the namespace stays in the work
-/// set until the layout converges.
+/// set until the layout converges. A `geo_link` partition also stays while
+/// the trim that its log commits trails the front this copy removed: its
+/// primary may have removed that front before link trims existed, and its
+/// backups remove what they hold of it only once that trim commits.
 fn trim_to_watermark(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
+    created_revision: u64,
     watermark: Option<u64>,
     counters: &mut PassCounters,
 ) -> Convergence {
@@ -2994,10 +2998,11 @@ fn trim_to_watermark(
         .partitions()
         .get_by_ns(&ns)
         .is_none_or(|partition| !trim_is_owed(partition.log.segments(), watermark));
-    if trimmed {
+    if trimmed && !ctx.shard.link_trim_owed(ns, watermark) {
         return Convergence::Converged;
     }
-    ctx.shard.request_truncate_partition(ns, watermark);
+    ctx.shard
+        .request_truncate_partition(ns, created_revision, watermark);
     counters.trims_pending += 1;
     Convergence::Pending
 }

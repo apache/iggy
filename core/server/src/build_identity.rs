@@ -63,8 +63,8 @@ pub struct BuildIdentity {
     pub checkpoint_written: u8,
     /// Partition checkpoint version written after activation.
     pub checkpoint_activated: u8,
-    /// Partition checkpoint version written while an external group's offset
-    /// holds a link generation.
+    /// Partition checkpoint version of a checkpoint that carries the link
+    /// generation of an external group's offset.
     pub checkpoint_linked: u8,
     /// Releases the compiled compatibility row allows this build to join.
     pub compatible_releases: &'static [&'static str],

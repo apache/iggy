@@ -31,12 +31,17 @@ use peer_link::{FetchStart, FetchedPartition, PeerSession};
 
 /// What came back for one read of the pipeline.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an answer comes back for every partition of every read, into the slot that the \
+              pipeline allocated for the read, so boxing it would allocate once per answer"
+)]
 pub enum Answer {
     /// `waited` says that the read waited out its wait, rather than
     /// returning with the messages of another partition. `session` is the
     /// link session that the answer came in.
     Fetched {
-        fetched: Box<FetchedPartition>,
+        fetched: FetchedPartition,
         waited: bool,
         session: PeerSession,
     },

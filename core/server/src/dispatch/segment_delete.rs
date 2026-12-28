@@ -40,7 +40,7 @@ pub(super) async fn resolve<B, MJ, S, SB>(
     count: u32,
     created_revision: u64,
     minimum_metadata_op: u64,
-) -> Result<u64, IggyError>
+) -> Result<Option<u64>, IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -109,10 +109,15 @@ where
             .recv()
             .await
             .map_err(|_| IggyError::TransientNotAccepted)?;
-        if resolved.kind != SegmentDeleteKind::Resolved {
-            return Err(IggyError::TransientNotAccepted);
+        match resolved.kind {
+            SegmentDeleteKind::FirstOffset => Ok(Some(0)),
+            SegmentDeleteKind::Resolved => {
+                Ok((resolved.up_to_offset != 0).then_some(resolved.up_to_offset))
+            }
+            SegmentDeleteKind::Retry | SegmentDeleteKind::Query => {
+                Err(IggyError::TransientNotAccepted)
+            }
         }
-        Ok(resolved.up_to_offset)
     })
     .await;
     shard.cancel_segment_delete_forward(nonce);
@@ -141,9 +146,10 @@ pub(super) async fn answer<B, MJ, S, SB>(
     )
     .await
     {
+        Some(Ok(Some(0))) => reply.kind = SegmentDeleteKind::FirstOffset,
         Some(Ok(offset)) => {
             reply.kind = SegmentDeleteKind::Resolved;
-            reply.up_to_offset = offset;
+            reply.up_to_offset = offset.unwrap_or(0);
         }
         _ => reply.kind = SegmentDeleteKind::Retry,
     }
@@ -159,7 +165,7 @@ pub(super) async fn answer<B, MJ, S, SB>(
 async fn resolve_local<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     query: &SegmentDeleteHeader,
-) -> Result<u64, IggyError>
+) -> Result<Option<u64>, IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -195,7 +201,7 @@ where
             up_to_offset,
             lagging: false,
             created_revision,
-        }) if created_revision == query.created_revision => Ok(up_to_offset.unwrap_or(0)),
+        }) if created_revision == query.created_revision => Ok(up_to_offset),
         _ => Err(IggyError::TransientNotAccepted),
     }
 }

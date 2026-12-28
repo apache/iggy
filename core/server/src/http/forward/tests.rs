@@ -664,6 +664,11 @@ fn read_request_head(socket: &mut std::net::TcpStream) -> String {
 
 /// A state whose metadata primary, replica 0, serves HTTP at `address`.
 fn state_with_metadata_primary_at(address: SocketAddr, hostname: Option<&str>) -> HttpState {
+    state_with_node_at(0, address, hostname)
+}
+
+/// A state of replica 0 whose roster names node `replica_id` at `address`.
+fn state_with_node_at(replica_id: u8, address: SocketAddr, hostname: Option<&str>) -> HttpState {
     let mut state = read_state_on(None, Some(KEY_MATERIAL));
     let roster = Rc::get_mut(&mut Rc::get_mut(&mut state).expect("one state owner").roster)
         .expect("one roster owner");
@@ -671,12 +676,12 @@ fn state_with_metadata_primary_at(address: SocketAddr, hostname: Option<&str>) -
     roster.nodes.push(
         ResolvedClusterNode::try_from(ClusterNodeConfig {
             rack: None,
-            name: "primary".to_owned(),
+            name: format!("node-{replica_id}"),
             ip: hostname.is_none().then(|| address.ip().to_string()),
             hostname: hostname.map(str::to_owned),
             advertised_address: None,
             advertised_addresses: Vec::new(),
-            replica_id: 0,
+            replica_id,
             ports: TransportPorts {
                 http: Some(address.port()),
                 ..TransportPorts::default()
@@ -1869,4 +1874,143 @@ async fn given_a_write_that_would_register_a_session_here_when_routing_should_lo
         );
         assert_eq!((attempts, probes), (1, 0), "{hop:?} serves first");
     }
+}
+
+const PEER: u8 = 1;
+
+fn text_reply(status: StatusCode, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn error_code_of(response: Response) -> String {
+    let body = to_bytes(response.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .expect("error body");
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("JSON error");
+    error["code"].as_str().expect("error code").to_owned()
+}
+
+#[compio::test]
+async fn given_metrics_of_a_named_node_when_relaying_should_answer_with_its_exposition() {
+    const EXPOSITION: &str = "# TYPE streams gauge\nstreams 4\n# EOF\n";
+    let (address, server) = answer_with(vec![text_reply(StatusCode::OK, EXPOSITION)]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(CONTENT_TYPE),
+        Some(&HeaderValue::from_static("text/plain; charset=utf-8"))
+    );
+    let body = to_bytes(response.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .expect("body");
+    assert_eq!(body, EXPOSITION);
+    assert_eq!(state.forward.in_flight.get(), 0);
+}
+
+#[compio::test]
+async fn given_a_node_that_refuses_the_bearer_when_relaying_metrics_should_not_answer_401() {
+    let (address, server) = answer_with(vec![text_reply(StatusCode::UNAUTHORIZED, "")]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_refused_credential");
+}
+
+#[compio::test]
+async fn given_a_node_that_is_down_when_relaying_metrics_should_answer_unreachable() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let address = listener.local_addr().expect("address");
+    drop(listener);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_unreachable");
+    assert_eq!(state.forward.in_flight.get(), 0);
+}
+
+#[compio::test]
+async fn given_a_relayed_scrape_when_it_names_another_node_should_not_relay_it_on() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let state = state_with_node_at(PEER, address, None);
+    let mut headers = HeaderMap::new();
+    headers.insert(FORWARDED_HEADER, FORWARDED_VALUE);
+
+    let response = relay_node_metrics(&state, &headers, PEER).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_mismatch");
+}
+
+/// A target with a stalled shard answers once its client count gave up on it.
+#[compio::test]
+async fn given_a_node_with_a_stalled_shard_when_relaying_metrics_should_wait_for_its_answer() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("client connection");
+        drop(read_request_head(&mut socket));
+        std::thread::sleep(LIST_CLIENTS_GATHER_TIMEOUT + Duration::from_millis(200));
+        socket
+            .write_all(text_reply(StatusCode::OK, "# EOF\n").as_bytes())
+            .expect("reply");
+    });
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[compio::test]
+async fn given_metrics_over_the_body_limit_when_relaying_should_name_the_limit() {
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        RESPONSE_BODY_LIMIT + 1
+    );
+    let (address, server) = answer_with(vec![reply]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code_of(response).await, "metrics_too_large");
+}
+
+#[compio::test]
+async fn given_no_shared_key_material_when_relaying_metrics_should_say_why() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let mut state = state_with_node_at(PEER, address, None);
+    Rc::get_mut(&mut state)
+        .expect("one state owner")
+        .forward
+        .relay_key = None;
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "relay_unavailable");
+}
+
+#[compio::test]
+async fn given_a_node_outside_the_roster_when_relaying_metrics_should_answer_not_found() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER + 1).await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

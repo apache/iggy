@@ -708,9 +708,13 @@ impl LinkOrigin {
     fn enforce_on_members(&mut self) {
         let up_to_offset = self.watermark().expect("a committed truncation");
         for member in self.members() {
-            self.sim.replicas[usize::from(member)]
-                .partition_shard(self.namespace)
-                .request_truncate_partition(self.namespace, up_to_offset);
+            let shard = self.sim.replicas[usize::from(member)].partition_shard(self.namespace);
+            let created_revision = shard
+                .plane
+                .partitions()
+                .with_partition(&self.namespace, IggyPartition::created_revision)
+                .expect("the member hosts the partition");
+            shard.request_truncate_partition(self.namespace, created_revision, up_to_offset);
         }
         for _ in 0..SETTLE_STEPS {
             self.sim.step();

@@ -1478,6 +1478,13 @@ where
                     committed_up_to,
                 );
             }
+            LifecycleFrame::ContinueObjectDelete {
+                namespace,
+                created_revision,
+                bound,
+            } => {
+                self.on_continue_object_delete(namespace, created_revision, bound);
+            }
             LifecycleFrame::ObjectDeleteFinished(finished) => {
                 self.on_object_delete_finished(*finished);
             }
@@ -1628,8 +1635,12 @@ where
             }
             LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
-            } => self.on_truncate_partition(namespace, up_to_offset).await,
+            } => {
+                self.on_truncate_partition(namespace, created_revision, up_to_offset)
+                    .await;
+            }
         }
     }
 
@@ -1903,15 +1914,10 @@ where
             let removal = partition
                 .clean_expired_segments(now, message_expiry, max_bytes)
                 .await;
-            if removal.segments > 0 {
-                // Any unlink invalidates what this shard is SERVING:
-                // the offer names files that are gone and the payload
-                // cache can answer from RAM without touching disk, so a
-                // puller would install deleted messages. Neither cache
-                // can notice on its own -- one is keyed on the
-                // partition's commit_op, which retention does not move,
-                // the other on a checksum over the deleted bytes.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
@@ -1964,8 +1970,12 @@ where
         self.on_verify_segments(namespace, created_revision, now);
     }
 
-    async fn on_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64)
-    where
+    async fn on_truncate_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        up_to_offset: u64,
+    ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -1977,7 +1987,9 @@ where
         // hold goes no further than the trim its own log committed, which
         // the primary sends on every pass until it reaches the watermark.
         let mut link_hold = None;
-        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
+            && partition.created_revision() == created_revision
+        {
             // A later pass enforces the watermark once the metadata here
             // names every group whose position the partition applied.
             if self.link_holders_pending(namespace, partition) {
@@ -2003,12 +2015,10 @@ where
                 }
                 (None, _) => partition.remove_sealed_segments_up_to(up_to_offset).await,
             };
-            if removal.segments > 0 {
-                // See `on_clean_partition`: a truncate commits on the
-                // METADATA plane, so this partition's commit_op never
-                // moves and the cached offer stays a hit over unlinked
-                // files.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),

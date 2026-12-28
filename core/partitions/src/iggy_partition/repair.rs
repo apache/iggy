@@ -377,11 +377,11 @@ where
             .checked_mul(size_of::<u32>() + size_of::<u8>())
     }
 
-    pub(crate) fn capture_offset_cleanup(
+    pub(crate) fn capture_offset_cleanup<Store>(
         &self,
         kind: ConsumerKind,
         retained: Vec<u32>,
-    ) -> Result<crate::PartitionIoJob<SB>, IggyError> {
+    ) -> Result<crate::PartitionIoJob<Store>, IggyError> {
         let mut known = HashSet::with_capacity(
             self.offset_cleanup_known_count(kind)
                 .ok_or(IggyError::CannotDeleteFile)?,
