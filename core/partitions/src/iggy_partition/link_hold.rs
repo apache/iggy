@@ -54,7 +54,7 @@ impl LinkHoldCap {
 
     /// The end that retention removes through once the holds pass the cap:
     /// the end that the topic's limits, widened by the cap, give.
-    fn capped_end(
+    pub(super) fn capped_end(
         self,
         segments: &[Segment],
         now: IggyTimestamp,
@@ -187,6 +187,15 @@ pub fn link_hold_limit(
     cap: LinkHoldCap,
 ) -> Option<u64> {
     let lowest_hold = holds.into_iter().flatten().min()?;
-    let capped = cap.capped_end(segments, now, expiry, max_bytes, None);
-    Some(capped.map_or(lowest_hold, |capped| capped.max(lowest_hold)))
+    Some(held_through(
+        lowest_hold,
+        cap.capped_end(segments, now, expiry, max_bytes, None),
+    ))
+}
+
+/// The highest offset that a removal may reach while the lowest position
+/// that holds it is `lowest_hold`: that position, or past it `capped_end`,
+/// the end that the topic's limits widened by the cap give.
+pub(super) fn held_through(lowest_hold: u64, capped_end: Option<u64>) -> u64 {
+    capped_end.map_or(lowest_hold, |capped| capped.max(lowest_hold))
 }

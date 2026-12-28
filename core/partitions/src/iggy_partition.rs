@@ -964,7 +964,7 @@ struct PendingPartitionMaintenance {
     checkpoint: Option<PendingCheckpoint>,
     retention: Option<u64>,
     /// What the peers of a `geo_link` topic hold of the queued removal.
-    retention_hold: Option<LinkHold>,
+    retention_hold: Option<QueuedHold>,
     removing: Option<PendingSegmentRemoval>,
     /// Outstanding sidecar cleanup, in retry order.
     removing_sidecars: VecDeque<PendingSidecarCleanup>,
@@ -978,6 +978,17 @@ struct PendingPartitionMaintenance {
     install_offset_origin: Option<usize>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
+}
+
+/// The hold of a queued removal, with the end that the topic's limits
+/// widened by the cap give, judged once when the removal was queued, since
+/// judging it sums the sizes of every segment. A removal from the front
+/// leaves that end where it is and an append only moves it later, so the
+/// removal never passes it. The positions are read again before each
+/// segment leaves.
+struct QueuedHold {
+    hold: LinkHold,
+    capped_end: Option<u64>,
 }
 
 struct PendingSegmentRemoval {

@@ -17,11 +17,11 @@
 
 #[cfg(any(test, feature = "simulator"))]
 use super::SegmentEviction;
-use super::link_hold::{held_retention, link_hold_limit};
+use super::link_hold::{held_retention, held_through, link_hold_limit};
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHold,
     LinkHoldCap, LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup, PendingTiering,
-    RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    QueuedHold, RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
     SidecarCleanupTarget, leading_expired_end, leading_oversized_end, peek_operation,
     retention_end, settle_cleaned_segment,
 };
@@ -938,9 +938,16 @@ where
         };
         // A held removal reaches no further than the trim point it was
         // given, which a removal queued before without a hold can pass.
-        if hold.is_some() {
+        if let Some(hold) = hold {
             self.maintenance.retention = None;
-            self.maintenance.retention_hold = hold;
+            let capped_end = hold.cap.capped_end(
+                self.log.segments(),
+                hold.now,
+                hold.message_expiry,
+                hold.max_bytes,
+                None,
+            );
+            self.maintenance.retention_hold = Some(QueuedHold { hold, capped_end });
         }
         self.remove_segments_for_retention(Some(up_to_offset)).await
     }
@@ -1149,10 +1156,9 @@ where
     /// How far the hold of the queued removal lets it reach now, `None` for
     /// no hold.
     fn link_held_through(&self) -> Option<u64> {
-        self.maintenance
-            .retention_hold
-            .as_ref()
-            .and_then(|hold| self.link_hold_limit(hold))
+        let queued = self.maintenance.retention_hold.as_ref()?;
+        let lowest_hold = self.link_hold_offsets(&queued.hold).flatten().min()?;
+        Some(held_through(lowest_hold, queued.capped_end))
     }
 
     /// Whether the hold of the queued removal keeps the oldest segment. A
@@ -1161,28 +1167,23 @@ where
         let Some(segment) = self.log.segments().first() else {
             return false;
         };
-        let Some(link_hold) = self.maintenance.retention_hold.as_ref() else {
+        let Some(queued) = self.maintenance.retention_hold.as_ref() else {
             return false;
         };
         // A later pass names a group newer than the hold, and until then
         // the group holds everything.
-        let limit = if self.stores_external_group_from(link_hold.group_ids_end) {
+        let limit = if self.stores_external_group_from(queued.hold.group_ids_end) {
             None
         } else {
-            // The cap only lets a removal past the lowest hold, so a segment
-            // that ends at or below it is never held.
-            if self
-                .link_hold_offsets(link_hold)
-                .flatten()
-                .min()
-                .is_none_or(|lowest_hold| segment.end_offset <= lowest_hold)
-            {
-                return false;
-            }
-            let Some(limit) = self.link_hold_limit(link_hold) else {
+            let Some(lowest_hold) = self.link_hold_offsets(&queued.hold).flatten().min() else {
                 return false;
             };
-            Some(limit)
+            // The cap only lets a removal past the lowest hold, so a segment
+            // that ends at or below it is never held.
+            if segment.end_offset <= lowest_hold {
+                return false;
+            }
+            Some(held_through(lowest_hold, queued.capped_end))
         };
         let held = limit.is_none_or(|limit| segment.end_offset > limit)
             && !self.holds_a_local_copy(segment);
