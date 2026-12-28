@@ -77,6 +77,53 @@ impl StreamsInner {
         Ok(())
     }
 
+    /// The abandoned move whose retained donors nothing can take over any more,
+    /// because its partition is gone.
+    pub(super) fn abandoned_donor_holder(&self) -> Option<u64> {
+        self.cluster
+            .moves
+            .values()
+            .find(|movement| self.strands_donors(movement))
+            .map(|movement| movement.operation_id)
+    }
+
+    fn strands_donors(&self, movement: &MoveRecord) -> bool {
+        movement.phase == MovePhase::Abandoned
+            && movement.holds_retained_donors()
+            && self
+                .committed_partition(IggyNamespace::from_raw(movement.namespace))
+                .is_none_or(|partition| {
+                    partition.created_revision != movement.partition_incarnation
+                })
+    }
+
+    /// Let go of the donors that abandoned move `operation_id` retains for a
+    /// partition that is gone.
+    pub(super) fn release_abandoned_donors(
+        &mut self,
+        operation_id: u64,
+        metadata_op: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        let movement = self
+            .cluster
+            .moves
+            .get(&operation_id)
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?;
+        if !self.strands_donors(movement) {
+            return Err(ReportClusterTransitionResult::TransitionOutOfOrder);
+        }
+        if let Some(record) = self.cluster.moves.get_mut(&operation_id) {
+            record.retained_donors.clear();
+            // A donor that released or was waived is no member any more.
+            let members = node_mask(&record.source.members) | node_mask(&record.target.members);
+            record.released_nodes &= members;
+            record.waived_nodes &= members;
+            record.updated_op = metadata_op;
+        }
+        self.cluster.revision = metadata_op;
+        Ok(())
+    }
+
     /// Legacy pre-revision-20 waiver rule kept strictly for deterministic WAL
     /// replay of already committed `WirePlacementStep::WaiveLeavingNode` entries.
     pub(crate) fn waive_leaving_node_legacy(
@@ -252,6 +299,26 @@ impl MoveRecord {
             .copied()
             .fold(0u32, |mask, node| mask | node_mask(&[node]));
         (node_mask(&self.source.members) | donors) & !node_mask(&self.target.members)
+    }
+
+    /// Whether no voter of the source stays in the target.
+    #[must_use]
+    pub fn replaces_every_voter(&self) -> bool {
+        self.leaving_voters() == self.source.members.len()
+    }
+
+    /// Whether the voters that leave can commit the cut while every voter
+    /// that stays misses it.
+    #[must_use]
+    pub fn cut_can_miss_retained_voters(&self) -> bool {
+        !self.replaces_every_voter()
+            && u8::try_from(self.source.members.len())
+                .is_ok_and(|count| self.leaving_voters() >= consensus::quorum_replication(count))
+    }
+
+    /// Older donors have no vote in this source.
+    fn leaving_voters(&self) -> usize {
+        (node_mask(&self.source.members) & !node_mask(&self.target.members)).count_ones() as usize
     }
 
     /// Whether this move still owns retained donor copies from an earlier

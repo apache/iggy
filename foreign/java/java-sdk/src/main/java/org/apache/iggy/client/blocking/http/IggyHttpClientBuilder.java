@@ -170,6 +170,10 @@ public final class IggyHttpClientBuilder {
     /**
      * Sets the request timeout.
      *
+     * <p>It also limits how long the client resends a send that the server refuses for its free-space
+     * reserve, with HTTP 507 and error 4109. Zero disables the timeout, and the resends then stop after
+     * 30 seconds, as when no timeout is set.
+     *
      * @param requestTimeout the request timeout duration
      * @return this builder
      */

@@ -358,9 +358,8 @@ impl partitions::ManifestPublisher for RefusingPublisher {
         let attempt = self.attempts.get();
         self.attempts.set(attempt + 1);
         if attempt < self.refused {
-            Box::pin(std::future::ready(Ok(Err(ObjectStoreError::Unavailable(
-                "503".to_owned(),
-            )))))
+            let refused = ObjectStoreError::Unavailable("503".to_owned());
+            Box::pin(std::future::ready(Ok(Err(refused.into()))))
         } else {
             self.publisher.publish(manifest, base, scope)
         }

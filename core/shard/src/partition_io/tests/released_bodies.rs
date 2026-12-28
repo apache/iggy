@@ -337,6 +337,41 @@ async fn given_a_landed_read_when_the_pump_has_not_taken_it_should_start_no_othe
     );
 }
 
+#[compio::test]
+async fn given_a_detached_repair_read_when_the_requester_index_changes_owner_should_send_no_reply()
+{
+    const INCOMING: u8 = 3;
+    const HEAD: u64 = 4;
+    let donor = Box::pin(SegmentDonor::new(HEAD)).await;
+    connect_replica_on(&donor.owner.bus, INCOMING, 1);
+    let partitions = donor.owner.plane.partitions();
+    let partition = partitions.get_by_ns(&donor.namespace).unwrap();
+    partition.consensus().restore_commit_state(HEAD, HEAD);
+    donor.sent.borrow_mut().clear();
+    donor
+        .owner
+        .on_request_prepares(&repair_request(donor.namespace, 1, donor.prepares.len()))
+        .await;
+    assert!(!donor.owner.served_reads.is_empty());
+
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::new(&[0, INCOMING, REPAIR_BACKUP]).unwrap(),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(target, REPAIR_VIEW)
+        .unwrap();
+    donor.owner.drop_transfers_for(donor.namespace.inner());
+    donor.owner.settle_served_reads().await;
+    assert!(
+        donor.sent.borrow().is_empty(),
+        "the incoming voter inherited a repair reply"
+    );
+}
+
 /// A replay to a backup reads no released body that the replication
 /// window refuses. A window with room for op 1 reads op 1 only, and a full
 /// window reads nothing. The body of op 2 is corrupt, so a read of it

@@ -150,9 +150,12 @@ pub struct CommittedOffset {
 /// reads to route `FindCoordinator` and to name partition leaders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Announcement {
-    pub(crate) partition: u32,
-    pub(crate) claim: u64,
-    pub(crate) node_id: u16,
+    /// The log partition.
+    pub partition: u32,
+    /// The claim that gave it to the gateway.
+    pub claim: u64,
+    /// The gateway.
+    pub node_id: u16,
 }
 
 /// Why a coordinator log record does not encode or decode. A `&'static str` names the field.
@@ -347,8 +350,9 @@ impl Body {
 }
 
 impl Announcement {
+    /// The record on the owner topic.
     #[must_use]
-    pub(crate) fn encode(&self) -> Bytes {
+    pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(1 + 1 + 4 + 8 + 2);
         buf.put_u8(FORMAT_VERSION);
         buf.put_u8(KIND_ANNOUNCEMENT);

@@ -225,6 +225,102 @@ pub(super) async fn sealed_owner(directory: &Path) -> IoTestShard {
     owner
 }
 
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_partial_retention_unlink_when_the_shard_ticks_should_retry_without_a_new_request()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let log = path.join("00000000000000000000.log");
+    let index = path.join("00000000000000000000.index");
+    let owner = tiered_owner(path).await;
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        let partitions = owner.plane.partitions();
+        let stats = partitions.get_by_ns(&namespace()).unwrap().stats.clone();
+        let initial_segments = stats.segments_count_inconsistent();
+        let initial_messages = stats.messages_count_inconsistent();
+        let initial_bytes = stats.size_bytes_inconsistent();
+        let bytes_after_removal = initial_bytes
+            - partitions.get_by_ns(&namespace()).unwrap().log.segments()[0]
+                .size
+                .as_bytes_u64();
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), 0);
+        until(&owner, |owner| {
+            let partition = partitions.get_by_ns(&namespace()).unwrap();
+            partition.log.segments()[0].start_offset == 1 && owner.partition_io.outstanding() == 0
+        })
+        .await;
+        let chain_before_retry = partitions::segment_chain::read_chain(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain_before_retry.trim_point(), Some(0));
+        assert_eq!(
+            partitions
+                .get_by_ns(&namespace())
+                .unwrap()
+                .chain_trim_point(),
+            Some(0)
+        );
+        assert!(!log.exists());
+        assert!(index.is_dir());
+        assert_eq!(stats.segments_count_inconsistent(), initial_segments);
+        assert_eq!(stats.messages_count_inconsistent(), initial_messages);
+        assert_eq!(stats.size_bytes_inconsistent(), initial_bytes);
+        assert!(
+            owner
+                .metrics
+                .scrape()
+                .lines()
+                .any(|line| line == "partition_retention_removals_total 1"),
+            "logical retirement is counted while file cleanup is still pending"
+        );
+
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        until(&owner, |owner| {
+            !index.exists() && owner.partition_io.outstanding() == 0
+        })
+        .await;
+        assert_eq!(stats.segments_count_inconsistent(), initial_segments - 1);
+        assert_eq!(stats.messages_count_inconsistent(), initial_messages - 1);
+        assert_eq!(stats.size_bytes_inconsistent(), bytes_after_removal);
+        assert!(
+            owner
+                .metrics
+                .scrape()
+                .lines()
+                .any(|line| line == "partition_retention_removals_total 1"),
+            "cleanup retries do not count the same retirement twice"
+        );
+        let chain_after_retry = partitions::segment_chain::read_chain(path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chain_after_retry, chain_before_retry);
+
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), 1);
+        until(&owner, |owner| {
+            let partition = partitions.get_by_ns(&namespace()).unwrap();
+            partition.log.segments()[0].start_offset == 2 && owner.partition_io.outstanding() == 0
+        })
+        .await;
+        assert!(
+            owner
+                .metrics
+                .scrape()
+                .lines()
+                .any(|line| line == "partition_retention_removals_total 2"),
+            "the next segment, with no cleanup failure, also counts once"
+        );
+    })
+    .await;
+}
+
 pub(super) fn floor(owner: &IoTestShard) -> Option<u64> {
     owner
         .plane
@@ -281,6 +377,34 @@ async fn finished_upload(owner: &IoTestShard) -> FinishedSegmentUpload {
         Ok(ShardFrame::Lifecycle(LifecycleFrame::SegmentUploadFinished(finished))) => *finished,
         _ => panic!("only the upload result is on its way"),
     }
+}
+
+#[compio::test]
+async fn given_a_trim_staged_for_another_incarnation_when_dispatched_should_keep_the_sealed_segments()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = tiered_owner(directory.path()).await;
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        let revision = staged_revision(&owner);
+        owner.request_truncate_partition(namespace(), revision + 1, 1);
+        // The next frame for this partition is processed after the stale trim.
+        owner.request_truncate_partition(namespace(), revision, 0);
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .chain_trim_point()
+                .is_some()
+        })
+        .await;
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        assert_eq!(partition.chain_trim_point(), Some(0));
+        assert_eq!(partition.log.segments()[0].start_offset, 1);
+    })
+    .await;
 }
 
 #[compio::test]

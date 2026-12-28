@@ -47,8 +47,8 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL};
 use metadata::stm::migration::{
-    AttestingNode, ExportPhase, FrozenGroup, FrozenMetadata, ImportPhase, MigrationDecision,
-    MigrationOperation, MigrationRequest,
+    AttestingNode, ExportPhase, FrozenGroup, FrozenMetadata, ImportPhase, MIGRATION_HISTORY,
+    MigrationDecision, MigrationOperation, MigrationRequest,
 };
 use partitions::migration_import::{
     ImportFenceTarget, ImportedMessage, StoredOffsets, imported_messages,
@@ -100,6 +100,37 @@ fn given_independent_clusters_when_grant_wins_should_open_once_after_two_attesta
 }
 
 #[test]
+fn given_a_sealed_export_when_retrying_a_committed_send_should_return_the_original_receipt() {
+    for topology in [Topology::Checkpointing, Topology::ClusterShell] {
+        replay_after_seal(topology);
+    }
+}
+
+fn replay_after_seal(topology: Topology) {
+    let mut world = Transfer::with_source(0x5EED_0961, topology);
+    world.copy();
+    let namespace = world.namespace;
+    let (request, body) = world.source.ledger.last_request[&namespace].clone();
+    let op = world.source.ledger.sends[&namespace]
+        .last()
+        .expect("send")
+        .op;
+    world.seal();
+    let reply = world
+        .source
+        .submit(Some(namespace), &request, "retry after seal")
+        .expect("reply");
+    assert_eq!(reply.header().status, 0);
+    assert!(reply.header().has_committed_result());
+    assert_eq!(reply.header().op, op);
+    assert_eq!(reply.body(), body);
+    assert!(
+        matches!(world.source.send(namespace), Err(Violation::Refused { code, .. }) if code == IggyError::ClusterOperationActive.as_code())
+    );
+    assert_eq!(world.source.read_messages(), world.target.read_messages());
+}
+
+#[test]
 fn given_independent_clusters_when_abort_wins_should_reject_a_delayed_grant() {
     let mut world = Transfer::new(0x5EED_0962);
     world.copy();
@@ -118,6 +149,97 @@ fn given_independent_clusters_when_abort_wins_should_reject_a_delayed_grant() {
         2
     );
     world.assert_authority(true, false);
+}
+
+#[test]
+fn given_an_evicted_abort_when_rebuilding_a_backup_should_repair_without_state_transfer() {
+    let mut world = Transfer::new(0x5EED_0963);
+    world.copy();
+    world.seal();
+    world.prepare();
+    world.decide(Winner::Abort);
+    let namespace = world.namespace;
+    let source = &mut world.source;
+    let operation = source.operation(world.export);
+    let (&key, group) = operation
+        .export()
+        .expect("export")
+        .groups
+        .first_key_value()
+        .expect("group");
+    let seal = group.seal.expect("seal");
+    let unseal_op = group.unsealed_op.expect("unseal");
+    let verifier = MigrationOpening::verification_key(&OPENING_SEED).expect("verifier");
+    let mut last = world.export;
+    for generation in 2..=MIGRATION_HISTORY as u64 + 1 {
+        last = source.begin_transfer(&WireClusterAction::BeginMigration {
+            verifier: Some(verifier.into()),
+            migration_id: MIGRATION + u128::from(generation),
+            generation,
+            target_cluster: operation.peer_cluster,
+        });
+        let request = source.request_id();
+        source
+            .manage(
+                request,
+                &WireClusterAction::DecideMigration {
+                    proof: None,
+                    operation_id: last,
+                    decision: WireMigrationDecision::Abort,
+                },
+                "abort",
+            )
+            .expect("later abort");
+        source.await_export(last, ExportPhase::Aborted);
+    }
+    let primary = live_partition_primary(&source.sim, namespace).expect("primary");
+    let backup = (primary + 1) % NODES;
+    let index = usize::from(backup);
+    assert!(
+        step_until(&mut source.sim, SETTLE_STEPS, |sim| {
+            sim.replicas[index].shards[0]
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .read(|state| {
+                    let migration = &state.cluster.migration;
+                    migration.operation(world.export).is_none()
+                        && !migration.issued_seal(world.export, key)
+                        && !migration.issued_unseal(world.export, key)
+                })
+        }),
+        "all participants acknowledged the evicted abort"
+    );
+    source.sim.replica_crash(backup);
+    source
+        .sim
+        .replica_restart_losing_partitions(backup, &[namespace]);
+    let mut repairing = false;
+    for _ in 0..SETTLE_STEPS {
+        source.sim.step();
+        let shard = source.sim.replicas[index].partition_shard(namespace);
+        let Some(partition) = shard.plane.partitions().get_by_ns(&namespace) else {
+            continue;
+        };
+        assert!(
+            partition.transfer().is_none(),
+            "repair escalated to a transfer"
+        );
+        repairing |= partition.repair().is_some();
+        if partition
+            .migration_unsealed()
+            .is_some_and(|record| record.operation_id == last)
+        {
+            assert!(repairing);
+            let journal = &partition.log.journal().inner;
+            assert!(journal.repair_entry(seal.op).is_some());
+            assert!(journal.repair_entry(unseal_op).is_some());
+            assert!(partition.migration_seal().is_none());
+            return;
+        }
+    }
+    panic!("backup did not repair the aborted export");
 }
 
 #[test]
@@ -226,8 +348,12 @@ fn message_step(messages: &[ImportedMessage]) -> MigrationImportStep {
 
 impl Transfer {
     fn new(seed: u64) -> Self {
-        let mut source = Cluster::activated(seed, 0);
-        let mut target = Cluster::activated(seed + 1, 51);
+        Self::with_source(seed, Topology::Checkpointing)
+    }
+
+    fn with_source(seed: u64, topology: Topology) -> Self {
+        let mut source = Cluster::activated(seed, 0, topology);
+        let mut target = Cluster::activated(seed + 1, 51, Topology::Checkpointing);
         let namespace = source.create_topic(STREAM, TOPIC, 1, Durability::Persisted);
         assert_eq!(namespace, IggyNamespace::new(0, 0, 0));
         source.send(namespace).expect("first send");
@@ -2150,8 +2276,8 @@ impl Cluster {
 }
 
 impl Cluster {
-    fn start_activation(seed: u64, start_ticks: usize) -> Self {
-        let mut cluster = Self::empty(seed, Patience::Settle, Topology::Checkpointing, start_ticks);
+    fn start_activation(seed: u64, start_ticks: usize, topology: Topology) -> Self {
+        let mut cluster = Self::empty(seed, Patience::Settle, topology, start_ticks);
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
                 .replicas
@@ -2179,8 +2305,8 @@ impl Cluster {
         cluster
     }
 
-    fn activated(seed: u64, start_ticks: usize) -> Self {
-        let mut cluster = Self::start_activation(seed, start_ticks);
+    fn activated(seed: u64, start_ticks: usize, topology: Topology) -> Self {
+        let mut cluster = Self::start_activation(seed, start_ticks, topology);
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
                 .replicas
@@ -2205,7 +2331,7 @@ impl Cluster {
 
 #[test]
 fn given_a_delayed_activation_frame_when_its_sender_restarts_should_ignore_the_old_link() {
-    let mut cluster = Cluster::start_activation(0x5EED_0963, 0);
+    let mut cluster = Cluster::start_activation(0x5EED_0963, 0, Topology::Checkpointing);
     let sim = &mut cluster.sim;
     let sender = metadata_primary(sim).expect("metadata primary");
     let receiver = (sender + 1) % NODES;
@@ -2273,7 +2399,7 @@ fn given_a_delayed_activation_frame_when_its_sender_restarts_should_ignore_the_o
 
 #[test]
 fn given_a_replaced_voter_disk_when_restarting_during_readiness_should_withhold_activation() {
-    let mut cluster = Cluster::start_activation(0x5EED_0963, 0);
+    let mut cluster = Cluster::start_activation(0x5EED_0963, 0, Topology::Checkpointing);
     let sim = &mut cluster.sim;
     let primary = metadata_primary(sim).expect("activation coordinator");
     let voter = (primary + 1) % NODES;

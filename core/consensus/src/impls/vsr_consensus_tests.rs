@@ -73,6 +73,10 @@ struct StageNoopBus;
     reason = "the stub accepts every send at once and never waits"
 )]
 impl MessageBus for StageNoopBus {
+    fn monotonic_micros(&self) -> u64 {
+        0
+    }
+
     async fn send_to_client(
         &self,
         _client_id: u128,

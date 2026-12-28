@@ -39,6 +39,8 @@ use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
+mod local_index;
+
 fn key(start_offset: u64, object: SegmentObject) -> String {
     layout().segment_key(&SegmentKey {
         prefix: PREFIX,
@@ -385,14 +387,35 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
     upload(&store, &next).await.unwrap();
     upload(&store, &next).await.unwrap();
 
-    // Another uploader's index only has to hold whole entries.
+    // Whole entries alone cannot identify the log behind a legacy hint.
     let store = MemoryStore::new();
     put(&store, &index_key, vec![0; IGGY_INDEX_SIZE * 3]).await;
     upload(&store, &next).await.unwrap();
+    let expected = std::fs::read(&next.index_path).unwrap();
+    assert_eq!(object(&store, &index_key).await, expected);
+    let hint = store.head(&index_key).await.unwrap();
     assert_eq!(
-        object(&store, &index_key).await,
-        vec![0; IGGY_INDEX_SIZE * 3]
+        SegmentMetadata::try_from(&hint.metadata).unwrap(),
+        SegmentMetadata::from(&next.record)
     );
+
+    // A replica may use a different index stride for the same log.
+    let sparse = expected[..IGGY_INDEX_SIZE].to_vec();
+    store
+        .put(
+            &index_key,
+            PutBody::from_bytes(sparse.clone()),
+            &PutOptions {
+                metadata: hint.metadata,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = store.head(&index_key).await.unwrap();
+    upload(&store, &next).await.unwrap();
+    assert_eq!(store.head(&index_key).await.unwrap(), before);
+    assert_eq!(object(&store, &index_key).await, sparse);
 
     let store = MemoryStore::new();
     put(&store, &index_key, vec![0; IGGY_INDEX_SIZE + 1]).await;

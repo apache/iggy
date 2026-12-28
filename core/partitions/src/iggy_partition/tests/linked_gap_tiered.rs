@@ -457,6 +457,8 @@ async fn given_a_removed_segment_below_a_gap_when_deletes_run_should_delete_its_
         pass(&mut partition, &deleter, later, committed).await,
         Some(ObjectDeleteWork::Delete {
             start_offsets: vec![100],
+            retry_etags: BTreeMap::new(),
+            bound: committed,
         })
     );
 
@@ -889,7 +891,7 @@ async fn given_a_gap_between_the_last_remote_and_the_first_local_segment_when_tr
 
 /// Stage every segment `offer` carries on `receiver`.
 async fn staged_segments<B: MessageBus>(
-    receiver: &IggyPartition<B>,
+    receiver: &mut IggyPartition<B>,
     offer: &PartitionStateTransferOffer,
 ) -> Vec<crate::state_transfer::StagedSegmentMeta> {
     let mut staged = Vec::with_capacity(offer.segments.len());
@@ -918,7 +920,7 @@ async fn given_a_receiver_whose_wal_owns_its_segments_when_a_linked_log_with_gap
     let remote_segments = || Rc::new(RemoteSegments::new(store.clone(), layout()));
     receiver.set_remote_segments(remote_segments());
 
-    let staged = Box::pin(staged_segments(&receiver, &offer)).await;
+    let staged = Box::pin(staged_segments(&mut receiver, &offer)).await;
     Box::pin(receiver.install_state_transfer_with_chain(
         &config,
         offer.commit_op,

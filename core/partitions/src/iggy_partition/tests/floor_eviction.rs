@@ -150,6 +150,38 @@ async fn given_no_envelope_when_an_advance_applies_should_confirm_and_wait_for_t
 }
 
 #[compio::test]
+async fn given_queued_evictions_when_the_local_envelope_widens_should_keep_the_newly_covered_logs()
+{
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let first = Box::pin(advance_over(directory.path(), SEALED[0])).await;
+    let second = Box::pin(advance_over(directory.path(), SEALED[1])).await;
+    Box::pin(apply(&mut partition, 100, first)).await;
+    Box::pin(apply(&mut partition, 101, second)).await;
+
+    let second_size = partition.log.segments()[1].size.as_bytes_u64();
+    let now = IggyTimestamp::now();
+    for (size, first_location) in [(None, LOCAL), (Some(second_size), REMOTE)] {
+        partition.set_local_envelope(Some(KEEP_NOTHING));
+        partition.stage_eviction(now);
+        assert_eq!(partition.maintenance.eviction, Some(second.up_to));
+
+        partition.set_local_envelope(Some(LocalEnvelope {
+            size,
+            ..KEEP_NOTHING
+        }));
+        partition.stage_eviction(now);
+        Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+
+        assert_eq!(locations(&partition), [first_location, LOCAL, LOCAL]);
+        for (start, expected) in [(first.start, first_location), (second.start, LOCAL)] {
+            let log = directory.path().join(format!("{start:020}.log"));
+            assert_eq!(log.is_file(), expected == LOCAL);
+        }
+    }
+}
+
+#[compio::test]
 async fn given_an_advance_that_contradicts_the_local_segment_when_it_applies_should_keep_the_segment_and_report_it()
  {
     let (directory, mut partition) =

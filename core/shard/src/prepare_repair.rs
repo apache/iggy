@@ -32,7 +32,7 @@ use iggy_binary_protocol::{
     RepairRangeReplyHeader, RequestPreparesHeader,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::{CommitWalkStop, IggyMetadata};
@@ -42,6 +42,7 @@ use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
 use server_common::{MESSAGE_ALIGN, Message};
 use std::io;
+use std::ops::RangeInclusive;
 
 /// A `RequestPrepares` frame for [`IggyShard::send_request_prepares`].
 pub struct PreparesRequest {
@@ -193,6 +194,7 @@ where
             return Some(header.from_op.saturating_sub(1));
         };
         let journal = journal.handle();
+        stop_on_poisoned_journal(journal);
         let cluster = consensus.cluster();
         let self_id = consensus.replica();
         let range_reply = |command, op| RepairRangeReply {
@@ -376,9 +378,6 @@ where
         if !live {
             partition.renew_transfer_tail_for_repair(peer, self.ticks());
         }
-        if let Some(learner) = learner {
-            partition.note_staged(learner, header.from_op.saturating_sub(1));
-        }
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
         let Some(taken) = take_partition_range(
@@ -411,7 +410,6 @@ where
             cluster,
             self_id,
             live,
-            learner,
         };
         self.send_partition_range(&header, partition, serve, taken, landed)
             .await
@@ -429,7 +427,6 @@ where
             cluster,
             self_id,
             live,
-            learner,
         }: PartitionServe,
         TakenRange {
             from_op,
@@ -529,11 +526,6 @@ where
                 "served partition repair range"
             );
         }
-        if let Some(learner) = learner
-            && !range_evicted
-        {
-            partition.note_staged(learner, served_through);
-        }
         Some(served_through)
     }
 
@@ -572,7 +564,8 @@ where
             header.partition_incarnation,
             Some(header.configuration_epoch),
             msg.body(),
-        ) {
+        ) && !self.admits_evicted_migration_repair(&msg)
+        {
             return;
         }
         let planes = self.plane.inner();
@@ -731,6 +724,7 @@ where
             return;
         };
         let journal = journal.handle();
+        stop_on_poisoned_journal(journal);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "`Journal::header` takes the op as a usize, which holds every op on the 64-bit \
@@ -1164,6 +1158,24 @@ where
             *self.metadata_repair.borrow_mut() = None;
             return;
         }
+        // Only a caught-up primary serves a transfer, so no peer can serve the
+        // primary itself. It leaves the view as after a lost heartbeat quorum,
+        // and the next primary holds the range or can fetch it.
+        if consensus.is_acting_primary() {
+            *self.metadata_repair.borrow_mut() = None;
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                peer = header.replica,
+                retained_from = header.op,
+                local_commit = consensus.commit_min(),
+                view = consensus.view(),
+                "metadata primary needs a state transfer that no backup can serve, \
+                 relinquishing leadership and probing the view"
+            );
+            consensus.begin_view_probe();
+            return;
+        }
         if consensus.state_transfer_stage() == consensus::StateTransferStage::Idle {
             *self.metadata_repair.borrow_mut() = None;
             consensus.begin_state_transfer_await();
@@ -1177,7 +1189,9 @@ where
                 attempts = self.metadata_transfer_attempts.get(),
                 "metadata repair floor evicted; converting to state transfer"
             );
-            self.arm_metadata_transfer(consensus, header.replica).await;
+            if let Some(node) = consensus.members().node(header.replica) {
+                self.arm_metadata_transfer(consensus, node).await;
+            }
         } else {
             tracing::debug!(
                 target: "shard",
@@ -1352,16 +1366,7 @@ where
                 request.to_op = missing;
             }
         }
-        self.send_exact_prepares_request(consensus, request).await;
-    }
-
-    /// The cut repair exchange binds each nonce to exactly one op. Ordinary
-    /// repair can expand its range to bridge holes before calling this.
-    #[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
-    pub(super) async fn send_exact_prepares_request<P>(
-        &self,
-        consensus: &VsrConsensus<B, P>,
-        PreparesRequest {
+        let PreparesRequest {
             target,
             nonce,
             from_op,
@@ -1369,34 +1374,18 @@ where
             namespace,
             partition_incarnation,
             ..
-        }: PreparesRequest,
-    ) where
-        B: MessageBus,
-        P: Pipeline<Entry = consensus::PipelineEntry>,
-    {
+        } = request;
         if from_op == 0 || from_op > to_op {
             return;
         }
-        let msg = Message::<RequestPreparesHeader>::new(size_of::<RequestPreparesHeader>())
-            .transmute_header(|_, h: &mut RequestPreparesHeader| {
-                h.command = Command::RequestPrepares;
-                h.cluster = consensus.cluster();
-                h.replica = consensus.replica();
-                h.view = consensus.view();
-                h.nonce = nonce;
-                h.from_op = from_op;
-                h.to_op = to_op;
-                h.group = namespace;
-                h.partition_incarnation = partition_incarnation;
-                h.configuration_epoch = consensus.configuration_epoch();
-                h.size = size_of::<RequestPreparesHeader>() as u32;
-                h.seal();
-            });
-        if consensus
-            .send_to_member(target, msg.into_generic().into_frozen())
-            .await
-            .is_err()
-        {
+        let message = prepares_request(
+            consensus,
+            nonce,
+            from_op..=to_op,
+            namespace,
+            partition_incarnation,
+        );
+        if consensus.send_to_member(target, message).await.is_err() {
             // The stall retry re-requests; without this line a dead peer
             // channel makes repair look like a silent server-side refusal.
             tracing::warn!(
@@ -1491,8 +1480,6 @@ struct PartitionServe {
     self_id: u8,
     /// A replay to a voter, not a pull repair.
     live: bool,
-    /// The requester when it is a learner.
-    learner: Option<u8>,
 }
 
 /// The prepares that [`take_partition_range`] took for one serve.
@@ -1508,6 +1495,38 @@ struct TakenRange {
     entries: Vec<Option<Frozen<MESSAGE_ALIGN>>>,
     /// The ops whose bodies must be read back from their segments.
     released: Vec<partitions::EvictedHeader>,
+}
+
+/// A `RequestPrepares` frame for `ops` under `nonce`.
+#[expect(clippy::cast_possible_truncation, reason = "the frame is one header")]
+pub fn prepares_request<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    nonce: u128,
+    ops: RangeInclusive<u64>,
+    namespace: u64,
+    partition_incarnation: u64,
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    Message::<RequestPreparesHeader>::new(size_of::<RequestPreparesHeader>())
+        .transmute_header(|_, h: &mut RequestPreparesHeader| {
+            h.command = Command::RequestPrepares;
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = consensus.view();
+            h.nonce = nonce;
+            h.from_op = *ops.start();
+            h.to_op = *ops.end();
+            h.group = namespace;
+            h.partition_incarnation = partition_incarnation;
+            h.configuration_epoch = consensus.configuration_epoch();
+            h.size = size_of::<RequestPreparesHeader>() as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
 }
 
 /// Check and take every prepare of one partition serve before its first

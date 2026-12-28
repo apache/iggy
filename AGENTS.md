@@ -187,7 +187,7 @@ explicit invocation. When a non-trivial change passes verification,
 suggest `/team-review <target>` in Claude Code or `$team-review <target>`
 in Codex.
 
-- [team-review](.claude/skills/team-review/SKILL.md) - four expert review of a PR, branch, or ref range
+- [team-review](.claude/skills/team-review/SKILL.md) - five experts review code and docs, then independent agents verify critical findings and warnings
 - [fix-review-comments](.claude/skills/fix-review-comments/SKILL.md) - walk through a PR's review comments one at a time, fixes run in background agents
 
 `team-review` reads its [execution instructions](.claude/skills/team-review/references/execution.md)

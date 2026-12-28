@@ -17,8 +17,8 @@
 
 use super::journal_store::{CrashableDisk, StoreCall, StoreFault};
 use super::{
-    COPIES, Cluster, Guards, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC, ROLLING_SEEDS,
-    SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary,
+    COPIES, Cluster, Guards, ORDERS, Patience, REPLICATED_STREAM, REPLICATED_TOPIC, REPLY_STEPS,
+    ROLLING_SEEDS, SENDS_PER_STOP, SETTLE_STEPS, Topology, metadata_primary, step_until,
 };
 use crate::storage::{Crash, SimStorage, StorageOperation};
 use iggy_common::Durability;
@@ -37,8 +37,8 @@ use upgrade::cluster_control::fake::{
 };
 use upgrade::ids::{Digest, NodeSlot};
 use upgrade::journal::{
-    ControlJournal, IntendedEffect, JournalEntry, JournalState, RecoveryCause, StepIntent,
-    StepOutcome,
+    ControlJournal, IntendedEffect, JournalEntry, JournalState, RecoveryCause, RecoveryChoice,
+    StepIntent, StepOutcome,
 };
 use upgrade::matrix::{DeploymentProfile, StepMode};
 use upgrade::release::ActivationLevel;
@@ -619,6 +619,83 @@ async fn given_wal_delay_and_a_lost_stop_reply_when_rolling_both_policies_should
     stop_with_unknown_outcome(StopDisposition::LostReply).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_crash_before_stop_dispatch_authorization_when_cancelled_should_withhold_and_keep_source()
+ {
+    for crash in [Crash::Process, Crash::PowerLoss] {
+        let mut roll = CrashableRoll::new(ORDERS[3]).await;
+        let slot = NodeSlot(ORDERS[3][0] + 1);
+        let original_boot = roll.world.snapshot().nodes[&slot]
+            .process
+            .expect("planned voter running")
+            .boot;
+        // Call::Members #1 is survey, #2 is open_gate, #3 is stop's stop_gate;
+        // #4 runs inside settle_stop after StopPrepared and before StopDispatchAuthorized.
+        roll.world.fault(Call::Members, 4, Fault::CrashBefore);
+        tokio::select! {
+            result = roll.controller.drive(false) => panic!("{crash:?}: missing crash: {result:?}"),
+            () = roll.world.crashed() => {}
+        }
+        let (mut resumed, recovered) = roll.reopen(crash);
+        let prepared = recovered
+            .open_plan()
+            .and_then(|plan| plan.steps.last())
+            .is_some_and(|step| step.stop_prepared);
+        assert!(
+            prepared,
+            "{crash:?}: stop must remain prepared before dispatch authorization"
+        );
+        resumed.controller.request_cancel().expect("cancel");
+        let progress = resumed.controller.drive(true).await.expect("resume cancel");
+        assert_eq!(progress, RollProgress::Cancelled, "{crash:?}");
+        let state = resumed.world.snapshot();
+        assert_eq!(state.active, None, "{crash:?}");
+        assert!(state.events.is_empty(), "{crash:?}: {:?}", state.events);
+        assert_eq!(
+            state.nodes[&slot].process.map(|process| process.boot),
+            Some(original_boot),
+            "{crash:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_restarted_slot_not_ready_when_another_voter_is_lost_should_halt_on_the_lost_voter()
+{
+    let mut roll = CrashableRoll::new(ORDERS[3]).await;
+    roll.world.state().rejoin_reads = u32::MAX;
+    roll.world.twist(Call::Start, 1, Twist::Lose(NodeSlot(3)));
+
+    let progress = roll.controller.drive(false).await.expect("drive");
+
+    let RollProgress::Halted(halt) = progress else {
+        panic!("expected halt on lost voter, got {progress:?}");
+    };
+    assert_eq!(halt.cause, RecoveryCause::AnotherNodeLost);
+    assert_eq!(halt.slot, Some(NodeSlot(3)));
+    assert_eq!(halt.choice, RecoveryChoice::RestoreNodeThenResume);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_no_primary_during_final_checks_when_driving_should_retry_and_complete() {
+    let mut roll = CrashableRoll::new(ORDERS[3]).await;
+    roll.world.fault(Call::Cancel, 3, Fault::CrashAfter);
+    tokio::select! {
+        result = roll.controller.drive(false) => panic!("missing crash after close: {result:?}"),
+        () = roll.world.crashed() => {}
+    }
+    let (mut resumed, _) = roll.reopen(Crash::Process);
+    resumed.world.fault_next(Call::Members, Fault::Refuse);
+
+    let progress = resumed
+        .controller
+        .drive(false)
+        .await
+        .expect("final checks must retry transient NoPrimary");
+
+    assert_eq!(progress, RollProgress::Completed);
+}
+
 /// How the supervisor learns that the first stop of a roll ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopDisposition {
@@ -844,6 +921,17 @@ fn stop_cluster_with_paused_wal(
             .send(namespace)
             .unwrap_or_else(|error| cluster.fail(&error));
     }
+    let receipt = cluster.ledger.sends[&persisted]
+        .last()
+        .expect("a persisted receipt");
+    let applied_op = receipt.op;
+    // The quorum answers before the stopping node hears of the commit, and only an applied op can outrun the WAL.
+    assert!(
+        step_until(&mut cluster.sim, REPLY_STEPS, |sim| sim
+            .partition_consensus_state(usize::from(node), persisted)
+            .is_some_and(|state| state.commit_min >= applied_op)),
+        "node {node} did not apply op {applied_op} before the stop"
+    );
     let trace = wal.trace();
     assert!(
         trace.contains(&StorageOperation::Write),
