@@ -674,6 +674,20 @@ impl KeyLayout {
         )
     }
 
+    /// The key of the summary that the recovery by `successor_cluster_uid`
+    /// stores before its record, under its own prefix, so a cluster that
+    /// loses the record race never replaces the winner's copy, and a retry of
+    /// the winner can publish its copy again under
+    /// [`Self::recovery_report_key`]. No plan key is `report.json`, since
+    /// plan keys join four hex ids with `-`.
+    #[must_use]
+    pub fn recovery_staged_report_key(&self, successor_cluster_uid: u128) -> String {
+        format!(
+            "{}{RECOVERY_REPORT}",
+            self.recovered_prefix(successor_cluster_uid)
+        )
+    }
+
     /// The key of the summary that the recovery of `retired_cluster_uid`
     /// wrote for operators.
     #[must_use]
@@ -1459,7 +1473,7 @@ mod tests {
         root
     }
 
-    fn widest_keys(layout: &KeyLayout) -> [String; 6] {
+    fn widest_keys(layout: &KeyLayout) -> [String; 7] {
         let index = layout.long_term_key(&LongTermKey {
             prefix: WIDEST,
             start_offset: u64::MAX,
@@ -1478,6 +1492,7 @@ mod tests {
             layout.recovery_plan_key(u128::MAX, &WIDEST),
             layout.recovery_tail_key(u128::MAX, u128::MAX, u32::MAX as usize),
             layout.recovery_report_key(u128::MAX),
+            layout.recovery_staged_report_key(u128::MAX),
         ]
     }
 

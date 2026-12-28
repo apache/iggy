@@ -20,12 +20,15 @@
 
 use super::*;
 use iggy_binary_protocol::placement;
+use iggy_object_store::{DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange};
 use iggy_object_store::{
     FreshBatch, FreshObjectHeader, FreshObjectId, FreshPartition, LongTermKey, ManifestSegment,
     ManifestWriter, MemoryStore, SEGMENT_HASH_LEN, SealedFreshObject, SegmentMetadata,
     SegmentObject,
 };
 use server_common::sharding::IggyNamespace;
+use std::cell::Cell;
+use std::ops::Range;
 use std::time::Duration;
 
 const RETIRED: u128 = 0x0a0a;
@@ -350,7 +353,8 @@ async fn objects(store: &MemoryStore) -> Vec<(String, Vec<u8>)> {
 
 /// An attempt won the record, then the retired cluster, which still runs,
 /// stored batches that a plan made again would adopt. The retry keeps the
-/// plans and the report that the record fences, and writes nothing.
+/// plans and the report that the record fences, changes no object, and
+/// returns that report, so replica 0 logs it once the store changes hands.
 #[compio::test]
 async fn given_a_won_record_when_the_retired_cluster_writes_before_the_retry_should_keep_the_stored_plans_and_report()
  {
@@ -397,5 +401,212 @@ async fn given_a_won_record_when_the_retired_cluster_writes_before_the_retry_sho
         .unwrap();
 
     assert_eq!(objects(&store).await, stored);
-    assert!(retry.is_none());
+    let json = |report: &RecoveryReport| serde_json::to_value(report).unwrap();
+    assert_eq!(
+        retry.as_ref().map(json),
+        first.as_ref().map(json),
+        "the retry returns the report of the attempt that won the record"
+    );
+}
+
+/// A store that refuses the first put under one key, as one whose write of
+/// the published report fails right after the record.
+struct RefusesOnePut {
+    inner: MemoryStore,
+    key: String,
+    refused: Cell<bool>,
+}
+
+impl ObjectStore for RefusesOnePut {
+    async fn put(
+        &self,
+        key: &str,
+        body: PutBody,
+        options: &PutOptions,
+    ) -> Result<PutOutcome, ObjectStoreError> {
+        if key == self.key && !self.refused.replace(true) {
+            return Err(ObjectStoreError::InvalidRequest("refused".to_owned()));
+        }
+        self.inner.put(key, body, options).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+    ) -> Result<ObjectRange, ObjectStoreError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+        self.inner.delete(keys).await
+    }
+
+    async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+        self.inner.list(request).await
+    }
+}
+
+/// The publish of the report fails after the record. The retry, which plans
+/// nothing again, publishes the copy that the first attempt staged before
+/// the record, so the store never changes hands without the report.
+#[compio::test]
+async fn given_a_report_publish_that_failed_after_the_record_when_retrying_should_publish_the_staged_report()
+ {
+    let topic = topic(TopicGeoMode::Geo);
+    let prefix = topic.key.partition_prefix(0);
+    let store = RefusesOnePut {
+        inner: retired_store(prefix, false).await,
+        key: layout().recovery_report_key(RETIRED),
+        refused: Cell::new(false),
+    };
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let topics = [topic];
+    let failed = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW),
+            None,
+            &topics,
+        )
+        .await;
+    assert!(failed.is_err(), "the publish fails after the record");
+    let won = recovery
+        .won_record(&store, &layout(), SUCCESSOR)
+        .await
+        .unwrap();
+    assert!(won.is_some(), "the failed attempt won the record");
+
+    let retry = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW + 1),
+            won.as_ref(),
+            &topics,
+        )
+        .await
+        .unwrap();
+
+    let report = retry.expect("the retry returns the staged report");
+    assert_eq!(report.successor_cluster_uid, format!("{SUCCESSOR:032x}"));
+    assert_eq!(report.recovered_at, NOW);
+    assert_eq!(report.partitions.len(), 1);
+    assert_eq!(
+        stored_report_successor(&store.inner).await,
+        format!("{SUCCESSOR:032x}")
+    );
+}
+
+/// A won record pins a topic that the retired cluster tombstoned since, and
+/// its sweep deleted one object of the stored plan before it stopped. The
+/// retry refuses to restore the topic, so the store never changes hands
+/// with a log that cannot read some of its entries.
+#[compio::test]
+async fn given_a_tombstoned_pinned_topic_with_an_object_of_its_plan_gone_when_reading_the_topics_should_refuse()
+ {
+    let topic = topic(TopicGeoMode::Geo);
+    let prefix = topic.key.partition_prefix(0);
+    let store = retired_store(prefix, false).await;
+    let manifest_segment = |object| {
+        layout().long_term_key(&LongTermKey {
+            prefix,
+            start_offset: 0,
+            end_offset: FLOOR,
+            object,
+        })
+    };
+    put(
+        &store,
+        &manifest_segment(SegmentObject::Log),
+        b"the batches of the listed segment".to_vec(),
+        UserMetadata::default(),
+    )
+    .await;
+    put(
+        &store,
+        &manifest_segment(SegmentObject::Index),
+        vec![0; INDEX_ENTRY_LEN],
+        UserMetadata::default(),
+    )
+    .await;
+    let object = TopicObject {
+        key: topic.key,
+        origin: "dc-a".to_owned(),
+        cluster_uid: RETIRED,
+        stream_name: topic.stream_name.clone(),
+        topic_name: topic.topic_name.clone(),
+        partition_count: 1,
+        compression: TopicCompression::None,
+        max_message_size: 1024,
+        message_expiry: u64::MAX,
+        max_topic_size: u64::MAX,
+        geo_mode: TopicGeoMode::Geo,
+        created_at: 1,
+        published_at: 2,
+        state: TopicState::Live,
+        tombstone_grace: 0,
+        read_cache_size: None,
+        read_ahead: None,
+    };
+    object.clone().put(&store, &layout()).await.unwrap();
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let first = recovery
+        .plan_and_fence(
+            (&store, &layout()),
+            &PeerLinks::default(),
+            SUCCESSOR,
+            IggyTimestamp::from(NOW),
+            None,
+            &[topic],
+        )
+        .await
+        .unwrap();
+    assert!(first.is_some(), "the first attempt reports what it took");
+    let won = recovery
+        .won_record(&store, &layout(), SUCCESSOR)
+        .await
+        .unwrap();
+    object
+        .into_tombstone(NOW + 5)
+        .put(&store, &layout())
+        .await
+        .unwrap();
+    let whole = recovery
+        .live_topics(&store, &layout(), won.as_ref())
+        .await
+        .unwrap();
+    let gone = manifest_segment(SegmentObject::Index);
+    let deleted = store.delete(std::slice::from_ref(&gone)).await.unwrap();
+    assert!(deleted.failed.is_empty());
+
+    let refused = recovery.live_topics(&store, &layout(), won.as_ref()).await;
+
+    assert_eq!(whole.len(), 1);
+    assert!(whole[0].deleted_at.is_some());
+    assert!(
+        matches!(
+            &refused,
+            Err(OriginRecoveryError::PinnedObjectGone { prefix: found, key })
+                if *found == prefix && *key == gone
+        ),
+        "{refused:?}"
+    );
 }

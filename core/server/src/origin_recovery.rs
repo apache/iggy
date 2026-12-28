@@ -57,11 +57,14 @@
 //! cluster, and a restore commits as a no-op. Once an attempt won the record,
 //! a retry plans and stores nothing again: it restores the topics the record
 //! pins, at its partition counts, and keeps the plans and the report that
-//! the record fences.
+//! the record fences. It publishes that report again, from the copy that
+//! attempt staged before the record, so the store does not change hands
+//! without it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
+use bytes::Bytes;
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::requests::partitions::{
@@ -76,10 +79,11 @@ use iggy_common::{
     IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
 };
 use iggy_object_store::{
-    KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome, RecoveredCutover, RecoveryRead,
-    RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
-    TopicObjectError, TopicRead, TopicState, UserMetadata,
+    KeyLayout, LongTermKey, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore,
+    ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome,
+    RecoveredCutover, RecoveryRead, RecoveryRecord, SegmentKey, SegmentObject, StoreIdentity,
+    TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicObjectError, TopicRead, TopicState,
+    UserMetadata,
 };
 use metadata::impls::metadata::{MetadataSubmitError, StreamsFrontend};
 use metadata::stm::shadow::{
@@ -91,7 +95,7 @@ use partitions::{
     SkipReason, StopReason, StoreWalk, StoredRecoveryPlan, TailPageWriter, list_topic_keys,
     plan_partition, read_claim, scan_fresh_objects, take_leftover_segments, walk_stored_segments,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shard::peer_links::PeerLinks;
 use tracing::{info, warn};
 
@@ -185,10 +189,18 @@ pub enum OriginRecoveryError {
          cluster still runs"
     )]
     PinnedTopicGone(TopicKey),
+    #[error(
+        "the object {key}, which the stored plan of the geo partition {prefix:?} reads, is gone \
+         from the store. The recovery record that this cluster won pins the partition, whose \
+         topic is tombstoned, so the recovery cannot restore it. The retired cluster's sweep \
+         deletes a tombstoned topic's objects once its grace ends, so a node of that cluster \
+         still runs"
+    )]
+    PinnedObjectGone { prefix: ObjectPrefix, key: String },
 }
 
 /// The machine-readable summary of one recovery, stored next to its record.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub retired_cluster_uid: String,
     pub successor_cluster_uid: String,
@@ -203,7 +215,7 @@ pub struct RecoveryReport {
 }
 
 /// What a recovery took of one partition of a `geo_link` topic.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkedPartitionReport {
     pub stream_id: u64,
     pub topic_id: u64,
@@ -229,7 +241,7 @@ pub struct LinkedPartitionReport {
     pub link_loss_accepted: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerReport {
     pub origin: String,
     /// One past the last offset the peer's shadow holds, `None` when it gave
@@ -259,14 +271,14 @@ struct LinkedRecovery {
     link_loss_accepted: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkippedReport {
     pub object_id: String,
     pub reason: String,
 }
 
 /// F, P and Q of one partition, each the last offset it covers.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionReport {
     pub stream_id: u64,
     pub topic_id: u64,
@@ -291,7 +303,7 @@ pub struct PartitionReport {
     /// objects are still in the store.
     pub segments_left: Vec<SegmentLeftReport>,
     /// `geo` or `geo_tiered`, as the topic object last named it.
-    pub geo_mode: &'static str,
+    pub geo_mode: String,
     /// The retired cluster may have committed messages past the cutover
     /// that never reached the store: whole batches it wrote in the
     /// `geo_tiered` mode and had not rewritten yet. Nothing in the store
@@ -307,16 +319,16 @@ pub struct PartitionReport {
     pub unuploaded_tail_lost: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DroppedReport {
     pub object_id: String,
     pub position: u64,
     pub first_offset: u64,
     pub last_offset: u64,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentLeftReport {
     pub first_offset: u64,
     pub last_offset: u64,
@@ -342,8 +354,9 @@ impl OriginRecovery {
 
     /// Recover the retired cluster's geo topics into this cluster,
     /// `successor_cluster_uid`, from `store`: see the module docs. Returns
-    /// what it took and dropped, `None` for a retry after an earlier attempt
-    /// won the record, which stored the report of what it took.
+    /// what it took and dropped. A retry after an earlier attempt won the
+    /// record returns the report that attempt stored, `None` when the store
+    /// holds no copy of it.
     ///
     /// # Errors
     /// See [`OriginRecoveryError`]. Nothing is written before every
@@ -387,10 +400,11 @@ impl OriginRecovery {
         if let Some(report) = &report {
             log_report(report, &report_key);
         } else {
-            info!(
+            warn!(
                 report = report_key,
-                "the recovery restored what the record it won pins; the report of what it took \
-                 is the one the attempt that won the record stored"
+                "the retired cluster's geo topics are recovered and this cluster owns the store; \
+                 the recovery restored what the record it won pins, and the store holds no \
+                 report of the attempt that won the record"
             );
         }
         Ok(report)
@@ -399,12 +413,13 @@ impl OriginRecovery {
     /// Plan every partition of `topics`, store the plans, then the record
     /// that retires the cluster and the report, and return the report.
     ///
-    /// `None`, and nothing read or written, when `won` is the record that an
-    /// earlier attempt of this successor won: it fences the plans and the
-    /// report that attempt stored. A retired cluster that still runs can
-    /// have changed the store since, so a plan made again could take other
+    /// When `won` is the record that an earlier attempt of this successor
+    /// won, nothing is planned again: it fences the plans and the report
+    /// that attempt stored. A retired cluster that still runs can have
+    /// changed the store since, so a plan made again could take other
     /// batches than the cutovers of the record allow, and its report would
-    /// contradict the record.
+    /// contradict the record. The retry publishes that attempt's report
+    /// again instead, see [`Self::publish_won_report`].
     async fn plan_and_fence<S: ObjectStore>(
         &self,
         (store, layout): (&S, &KeyLayout),
@@ -415,7 +430,9 @@ impl OriginRecovery {
         topics: &[RetiredTopic],
     ) -> Result<Option<RecoveryReport>, OriginRecoveryError> {
         if won.is_some() {
-            return Ok(None);
+            return self
+                .publish_won_report(store, layout, successor_cluster_uid)
+                .await;
         }
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, self.retired_cluster_uid).await?;
@@ -450,21 +467,7 @@ impl OriginRecovery {
                     .await?,
             );
         }
-        for recovery in &recoveries {
-            if recovery.plan.holds_anything() {
-                recovery
-                    .plan
-                    .store(store, layout, successor_cluster_uid)
-                    .await?;
-            } else {
-                // A retry before any attempt won the record can re-plan a
-                // partition down to nothing, for example when a late proof
-                // disputes its first batch and the cutover falls to the floor.
-                // Delete the plan an earlier attempt stored, so the reconciler
-                // installs no batches the record no longer fences.
-                delete_plan(store, layout, successor_cluster_uid, &recovery.plan.prefix).await?;
-            }
-        }
+        store_plans(store, layout, successor_cluster_uid, &recoveries).await?;
         let report = self.report(
             successor_cluster_uid,
             now,
@@ -553,15 +556,18 @@ impl OriginRecovery {
     /// ones left out. With one, it is exactly the topics the record pins, at
     /// the partition counts it names, so a retry keeps what the successor
     /// committed to even after the lost cluster tombstoned or resized a topic.
+    /// Every object that the stored plans of a tombstoned one read must still
+    /// be in the store, see [`Self::check_tombstoned_plans`].
     async fn live_topics<S: ObjectStore>(
         &self,
         store: &S,
         layout: &KeyLayout,
         won: Option<&RecoveryRecord>,
     ) -> Result<Vec<RetiredTopic>, OriginRecoveryError> {
+        let mut pinned = won.map(pinned_partition_counts).unwrap_or_default();
         let mut topics = Vec::new();
         for mut topic in read_retired_topics(store, layout, self.retired_cluster_uid).await? {
-            match won.and_then(|record| recorded_partition_count(record, &topic.key)) {
+            match pinned.remove(&topic.key) {
                 // The record pins the topic at the count it names.
                 Some(count) => topic.partition_count = count,
                 // Without a record, leave a tombstoned topic out. With one,
@@ -583,12 +589,12 @@ impl OriginRecovery {
         // its grace ends, which can fall between two attempts. The successor
         // committed to every topic the record pins, so a retry that went on
         // without one would finish the recovery without that topic.
-        if let Some(gone) = won
-            .into_iter()
-            .flat_map(pinned_topics)
-            .find(|key| !topics.iter().any(|topic| topic.key == *key))
-        {
+        if let Some((&gone, _)) = pinned.first_key_value() {
             return Err(OriginRecoveryError::PinnedTopicGone(gone));
+        }
+        if let Some(record) = won {
+            self.check_tombstoned_plans(store, layout, record.successor_cluster_uid, &topics)
+                .await?;
         }
         topics.sort_by_key(|topic| {
             (
@@ -598,6 +604,45 @@ impl OriginRecovery {
             )
         });
         Ok(topics)
+    }
+
+    /// Refuse a tombstoned topic of `topics` when an object that a stored
+    /// plan of one of its partitions reads is gone.
+    ///
+    /// A node of the retired cluster that still runs deletes a tombstoned
+    /// topic's objects once its grace ends, the tombstone last, so a sweep
+    /// that stopped part way leaves the tombstone with only some of them. Its
+    /// fresh sweep also deletes the fresh objects that no partition of it
+    /// reads any more. Restoring the topic would then install a log that
+    /// cannot read some of its entries, and the store would change hands
+    /// with it.
+    async fn check_tombstoned_plans<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        successor_cluster_uid: u128,
+        topics: &[RetiredTopic],
+    ) -> Result<(), OriginRecoveryError> {
+        let uids = (successor_cluster_uid, self.retired_cluster_uid);
+        for topic in topics.iter().filter(|topic| topic.deleted_at.is_some()) {
+            for partition_id in 0..u64::from(topic.partition_count) {
+                let prefix = topic.key.partition_prefix(partition_id);
+                let Some(plan) = StoredRecoveryPlan::read(store, layout, uids, &prefix).await?
+                else {
+                    continue;
+                };
+                for key in plan_object_keys(layout, &plan) {
+                    match store.head(&key).await {
+                        Ok(_) => {}
+                        Err(ObjectStoreError::NotFound { .. }) => {
+                            return Err(OriginRecoveryError::PinnedObjectGone { prefix, key });
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Store the record that retires the cluster, or find the one an
@@ -650,11 +695,15 @@ impl OriginRecovery {
         }
     }
 
-    /// Fence the retired cluster with the create-only record, then store the
-    /// report. The report comes after the record, under a key that names only
-    /// the retired cluster, so a cluster that loses the record race stops at
-    /// [`OriginRecoveryError::RecoveredByAnother`] and never replaces the
-    /// winner's report.
+    /// Stage the report under this successor's own prefix, fence the retired
+    /// cluster with the create-only record, then publish the report.
+    ///
+    /// The published copy comes after the record, under a key that names
+    /// only the retired cluster, so a cluster that loses the record race
+    /// stops at [`OriginRecoveryError::RecoveredByAnother`] and never
+    /// replaces the winner's report. The staged copy comes before the
+    /// record, so a publish that fails after the record leaves a copy that
+    /// the retry publishes before the store changes hands.
     async fn fence_and_report<S: ObjectStore>(
         &self,
         store: &S,
@@ -665,6 +714,16 @@ impl OriginRecovery {
         report: &RecoveryReport,
     ) -> Result<(), OriginRecoveryError> {
         let (recoveries, linked) = plans;
+        let bytes = Bytes::from(
+            serde_json::to_vec_pretty(report)
+                .map_err(|error| ObjectStoreError::InvalidRequest(error.to_string()))?,
+        );
+        put_report(
+            store,
+            &layout.recovery_staged_report_key(successor_cluster_uid),
+            bytes.clone(),
+        )
+        .await?;
         self.fence_record(
             store,
             layout,
@@ -674,7 +733,50 @@ impl OriginRecovery {
             linked,
         )
         .await?;
-        store_report(store, layout, self.retired_cluster_uid, report).await
+        put_report(
+            store,
+            &layout.recovery_report_key(self.retired_cluster_uid),
+            bytes,
+        )
+        .await
+    }
+
+    /// The report that the attempt that won the record stored, published
+    /// again under the report key before the store changes hands, since that
+    /// attempt can have failed after its record and before its publish.
+    ///
+    /// Reads the copy that attempt staged, and without one the published
+    /// copy, as a build that stages none leaves. `None` when neither is in
+    /// the store, or the copy does not decode, which a warning names.
+    async fn publish_won_report<S: ObjectStore>(
+        &self,
+        store: &S,
+        layout: &KeyLayout,
+        successor_cluster_uid: u128,
+    ) -> Result<Option<RecoveryReport>, OriginRecoveryError> {
+        let published = layout.recovery_report_key(self.retired_cluster_uid);
+        let staged = layout.recovery_staged_report_key(successor_cluster_uid);
+        let (key, bytes) = match read_object(store, &staged).await? {
+            Some(bytes) => {
+                put_report(store, &published, bytes.clone()).await?;
+                (staged, bytes)
+            }
+            None => match read_object(store, &published).await? {
+                Some(bytes) => (published, bytes),
+                None => return Ok(None),
+            },
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(report) => Ok(Some(report)),
+            Err(error) => {
+                warn!(
+                    report = key,
+                    %error,
+                    "the report of the attempt that won the recovery record does not decode"
+                );
+                Ok(None)
+            }
+        }
     }
 
     fn report(
@@ -905,8 +1007,43 @@ async fn stored_link_plan<S: ObjectStore>(
     }
 }
 
-/// Delete the plan that an earlier attempt stored for `prefix`, which this
-/// attempt takes nothing of.
+/// Store the plan of every partition of `recoveries` that takes anything,
+/// and delete the plans that earlier attempts stored for the others.
+///
+/// A retry before any attempt won the record can re-plan a partition down to
+/// nothing, for example when a late proof disputes its first batch and the
+/// cutover falls to the floor. Its stored plan goes, so the reconciler
+/// installs no batches the record no longer fences. Those deletes go out
+/// [`MAX_KEYS_PER_REQUEST`] keys at a time, since a recovery of many empty
+/// partitions would otherwise send one request for each.
+async fn store_plans<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    successor_cluster_uid: u128,
+    recoveries: &[PartitionRecovery],
+) -> Result<(), OriginRecoveryError> {
+    let mut empty = Vec::new();
+    for recovery in recoveries {
+        if recovery.plan.holds_anything() {
+            recovery
+                .plan
+                .store(store, layout, successor_cluster_uid)
+                .await?;
+        } else {
+            empty.push(layout.recovery_plan_key(successor_cluster_uid, &recovery.plan.prefix));
+        }
+    }
+    for keys in empty.chunks(MAX_KEYS_PER_REQUEST) {
+        let outcome = store.delete(keys).await?;
+        if let Some(failure) = outcome.failed.into_iter().next() {
+            return Err(failure.error.into());
+        }
+    }
+    Ok(())
+}
+
+/// Delete the `geo_link` plan that an earlier attempt stored for `prefix`,
+/// which this attempt takes nothing of.
 async fn delete_plan<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -1047,7 +1184,7 @@ impl PartitionReport {
                     position: dropped.position,
                     first_offset: dropped.offsets.start,
                     last_offset: dropped.offsets.end.saturating_sub(1),
-                    reason: drop_reason(dropped.reason),
+                    reason: drop_reason(dropped.reason).to_owned(),
                 })
                 .collect(),
             segments_taken_back: recovery.taken_back,
@@ -1064,7 +1201,8 @@ impl PartitionReport {
                 TopicGeoMode::Geo => "geo",
                 TopicGeoMode::GeoTiered => "geo_tiered",
                 TopicGeoMode::GeoLink => "geo_link",
-            },
+            }
+            .to_owned(),
             unuploaded_tail_lost: geo_mode == TopicGeoMode::GeoTiered
                 || plan
                     .manifest
@@ -1240,33 +1378,69 @@ fn streams_of(topics: &[RetiredTopic]) -> BTreeMap<u64, String> {
         .collect()
 }
 
-/// How many partitions the won record names for the topic `key`, `None` when
-/// it names none. The record lists one entry per partition, so the count is
-/// the partition count the record pinned for the topic.
-fn recorded_partition_count(record: &RecoveryRecord, key: &TopicKey) -> Option<u32> {
-    let count = record
-        .partitions
-        .iter()
-        .filter(|cutover| {
-            cutover.prefix.stream_id == key.stream_id
-                && cutover.prefix.topic_id == key.topic_id
-                && cutover.prefix.created_revision == key.created_revision
-        })
-        .count();
-    u32::try_from(count).ok().filter(|count| *count > 0)
-}
-
-/// The topics whose partitions the won record names, each once.
-fn pinned_topics(record: &RecoveryRecord) -> BTreeSet<TopicKey> {
-    record
-        .partitions
-        .iter()
-        .map(|cutover| TopicKey {
+/// How many partitions the won record names for each topic it pins. The
+/// record lists one entry per partition, so the count is the partition count
+/// the record pinned for the topic. One pass over the record, so a retry of
+/// a recovery with many topics does not walk every partition once per topic.
+fn pinned_partition_counts(record: &RecoveryRecord) -> BTreeMap<TopicKey, u32> {
+    let mut counts = BTreeMap::new();
+    for cutover in &record.partitions {
+        let key = TopicKey {
             stream_id: cutover.prefix.stream_id,
             topic_id: cutover.prefix.topic_id,
             created_revision: cutover.prefix.created_revision,
-        })
-        .collect()
+        };
+        *counts.entry(key).or_insert(0_u32) += 1;
+    }
+    counts
+}
+
+/// The keys of the retired cluster's objects that `plan` reads: the `.log`
+/// and the `.index` of each segment it lists, and each fresh object that holds
+/// one of its batches.
+fn plan_object_keys(layout: &KeyLayout, plan: &StoredRecoveryPlan) -> Vec<String> {
+    const OBJECTS: [SegmentObject; 2] = [SegmentObject::Log, SegmentObject::Index];
+    match plan {
+        StoredRecoveryPlan::Placed(plan) => {
+            let fresh: BTreeSet<u128> = plan
+                .batches
+                .iter()
+                .map(|batch| batch.placement.object_id)
+                .collect();
+            plan.manifest
+                .iter()
+                .flat_map(|manifest| &manifest.segments)
+                .flat_map(|segment| {
+                    OBJECTS.map(|object| {
+                        layout.long_term_key(&LongTermKey {
+                            prefix: plan.prefix,
+                            start_offset: segment.start_offset,
+                            end_offset: segment.end_offset,
+                            object,
+                        })
+                    })
+                })
+                .chain(
+                    fresh
+                        .into_iter()
+                        .map(|object_id| layout.fresh_key(object_id)),
+                )
+                .collect()
+        }
+        StoredRecoveryPlan::Linked(plan) => plan
+            .segments
+            .iter()
+            .flat_map(|segment| {
+                OBJECTS.map(|object| {
+                    layout.segment_key(&SegmentKey {
+                        prefix: plan.prefix,
+                        start_offset: segment.start_offset,
+                        object,
+                    })
+                })
+            })
+            .collect(),
+    }
 }
 
 /// The stream ids the won record restores, so the empty-store check knows a
@@ -1354,28 +1528,37 @@ async fn read_manifest<S: ObjectStore>(
         })
 }
 
-async fn store_report<S: ObjectStore>(
+/// Store the report `bytes` under `key`, replacing what is there.
+async fn put_report<S: ObjectStore>(
     store: &S,
-    layout: &KeyLayout,
-    retired_cluster_uid: u128,
-    report: &RecoveryReport,
+    key: &str,
+    bytes: Bytes,
 ) -> Result<(), OriginRecoveryError> {
-    let bytes = serde_json::to_vec_pretty(report)
-        .map_err(|error| ObjectStoreError::InvalidRequest(error.to_string()))?;
     let options = PutOptions {
         mode: PutMode::Overwrite,
         metadata: UserMetadata::default(),
         crc32c: None,
         ..PutOptions::default()
     };
-    let _: PutOutcome = store
-        .put(
-            &layout.recovery_report_key(retired_cluster_uid),
-            PutBody::from_bytes(bytes),
-            &options,
-        )
-        .await?;
+    let _: PutOutcome = store.put(key, PutBody::from_bytes(bytes), &options).await?;
     Ok(())
+}
+
+/// The bytes of the object under `key`, `None` when it is not in the store.
+async fn read_object<S: ObjectStore>(
+    store: &S,
+    key: &str,
+) -> Result<Option<Bytes>, OriginRecoveryError> {
+    let size = match store.head(key).await {
+        Ok(meta) => meta.size,
+        Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match store.get_range(key, 0..size).await {
+        Ok(read) => Ok(Some(read.bytes)),
+        Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Restore every stream, then every topic in the order of its revision, and
@@ -1591,7 +1774,7 @@ fn log_report(report: &RecoveryReport, key: &str) {
             adopted_batches = partition.adopted_batches,
             dropped_batches = partition.dropped.len(),
             segments_taken_back = partition.segments_taken_back,
-            geo_mode = partition.geo_mode,
+            geo_mode = partition.geo_mode.as_str(),
             "recovered a geo partition of the retired cluster"
         );
         if let Some(left) = partition.segments_left.first() {
@@ -1692,8 +1875,9 @@ mod tests {
     use crate::dispatch::test_support::assert_shadow_topic_at_frame_limit;
     use futures::executor::block_on;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_object_store::MemoryStore;
+    use iggy_object_store::{MemoryStore, RecordingStore, StoreCall};
     use metadata::stm::StateHandler;
+    use partitions::RecoveryPlan;
 
     const RETIRED: u128 = 0x0a0a;
 
@@ -1934,11 +2118,14 @@ mod tests {
             created_revision,
         };
 
-        assert_eq!(recorded_partition_count(&record, &key(1, 2, 7)), Some(2));
-        assert_eq!(recorded_partition_count(&record, &key(1, 3, 7)), Some(1));
+        let counts = pinned_partition_counts(&record);
+
+        assert_eq!(counts.get(&key(1, 2, 7)), Some(&2));
+        assert_eq!(counts.get(&key(1, 3, 7)), Some(&1));
         // A different revision under the same ids is another incarnation.
-        assert_eq!(recorded_partition_count(&record, &key(1, 2, 8)), None);
-        assert_eq!(recorded_partition_count(&record, &key(9, 9, 7)), None);
+        assert_eq!(counts.get(&key(1, 2, 8)), None);
+        assert_eq!(counts.get(&key(9, 9, 7)), None);
+        assert_eq!(counts.len(), 2);
     }
 
     /// The retired cluster's sweep deleted the object of a topic that the won
@@ -1984,6 +2171,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, 1)]
         );
+    }
+
+    /// A retry that re-plans more partitions down to nothing than one request
+    /// can name deletes their stored plans a batch at a time, not with one
+    /// request for each partition.
+    #[test]
+    fn given_more_empty_plans_than_one_request_names_when_storing_the_plans_should_delete_them_in_batches()
+     {
+        let layout = KeyLayout::new("iggy").unwrap();
+        let store = RecordingStore::new(MemoryStore::new());
+        let calls = store.calls();
+        let empty = |partition_id| PartitionRecovery {
+            plan: RecoveryPlan {
+                retired_cluster_uid: RETIRED,
+                prefix: ObjectPrefix {
+                    stream_id: 1,
+                    topic_id: 2,
+                    partition_id,
+                    created_revision: 7,
+                },
+                manifest: None,
+                proven_end: 0,
+                batches: Vec::new(),
+            },
+            dropped: Vec::new(),
+            conflict_at: None,
+            taken_back: 0,
+            left: Vec::new(),
+        };
+        let partitions = u64::try_from(MAX_KEYS_PER_REQUEST).unwrap() + 1;
+        let recoveries: Vec<_> = (0..partitions).map(empty).collect();
+
+        block_on(store_plans(&store, &layout, 0x0b0b, &recoveries)).unwrap();
+
+        let batches: Vec<_> = calls
+            .all()
+            .into_iter()
+            .map(|call| match call {
+                StoreCall::Delete { keys } => keys.len(),
+                other => panic!("only deletes reach the store, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(batches, [MAX_KEYS_PER_REQUEST, 1]);
     }
 
     #[test]
@@ -2105,7 +2335,7 @@ mod tests {
             .map(|partition| {
                 (
                     partition.stream_id,
-                    partition.geo_mode,
+                    partition.geo_mode.as_str(),
                     partition.unuploaded_tail_lost,
                 )
             })

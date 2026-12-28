@@ -2186,8 +2186,13 @@ A recovery that fails logs the reason and runs again at the next check, 5 second
 attempt finds what an earlier one stored and goes on. Once an attempt stored the record that
 names the rebuilt cluster, a later attempt plans nothing again: it restores the topics and
 partition counts that the record names, and keeps the plans and the report that attempt stored.
-If one of those topics no longer has its object in the bucket, as after a node of the lost
-cluster that still runs deleted a tombstoned topic, the recovery stops and names the topic. It
+It publishes that report again before it claims the bucket, so the report is there even when the
+attempt that stored the record stopped before it published the report, and replica 0 logs it once
+the recovery is done. If one of those topics no longer has its object in the bucket, as after a
+node of the lost cluster that still runs deleted a tombstoned topic, the recovery stops and names
+the topic. It stops the same way, naming the partition and the object, when one of those topics
+is tombstoned and an object that its plans read is gone, as after such a node deleted only some
+of the topic's objects. It
 refuses a topic of another `[geo] origin`, a cluster that already holds streams, and a bucket
 that another cluster recovered already. It also refuses a bucket with a topic object that this
 build cannot read, damaged or in a format it does not know, so that it never recovers only some
@@ -2205,6 +2210,7 @@ one never write the same object:
 | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its long-term segments and the batches taken above them, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex. |
 | `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex.            |
+| `report.json`                                     | The report, stored before the record. A later attempt publishes it under the key below when the attempt that stored the record did not.                                                                                                                               |
 
 Then under `<prefix>/meta/recovery/<cluster_uid>/`, where `<cluster_uid>` is the lost
 cluster's:
