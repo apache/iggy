@@ -127,7 +127,9 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 24 adds transfer of an empty reserved tail. Revision 25 transfers its sealed predecessor and verifies the learner's gap before a singleton cut. Revision 26 distinguishes a sealed first offset from an empty truncate. Revision 27 carries the verified anchor across later transfers after the reserved segment receives data. Revision 28 preserves local expiry through idle singleton moves, including a move before the next append reservation. Revision 29 combines the replicated first-offset truncate with the gap proofs and local expiry transfer. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-29).
+Revision 24 adds transfer of an empty reserved tail. Revision 25 transfers its sealed predecessor and verifies the learner's gap before a singleton cut. Revision 26 distinguishes a sealed first offset from an empty truncate.
+Revision 27 carries the verified anchor across later transfers after the reserved segment receives data. Revision 28 preserves local expiry through idle singleton moves, including a move before the next append reservation.
+Revision 29 combines the replicated first-offset truncate with the gap proofs and local expiry transfer. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-29).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
