@@ -191,4 +191,52 @@ class VsrFrameDecoderTest {
             tightenedChannel.finishAndReleaseAll();
         }
     }
+
+    @Test
+    void shouldAccumulateLargeMultiChunkFrameAndFollowingFrameWithoutRepeatedLimitChecks() {
+        int largeSize = 200 * 1024;
+        int smallSize = VsrHeaders.HEADER_SIZE + 16;
+        AtomicInteger limitCalls = new AtomicInteger();
+        EmbeddedChannel chunked =
+                new EmbeddedChannel(new VsrFrameDecoder(VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE, request -> {
+                    limitCalls.incrementAndGet();
+                    return VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE;
+                }));
+        ByteBuf wire = Unpooled.buffer(largeSize + smallSize);
+        wire.writeZero(largeSize);
+        wire.setIntLE(VsrHeaders.SIZE_OFFSET, largeSize);
+        wire.setLongLE(VsrHeaders.REPLY_REQUEST_OFFSET, 7L);
+        wire.setLongLE(largeSize - Long.BYTES, 0x1122334455667788L);
+        int secondStart = wire.writerIndex();
+        wire.writeZero(smallSize);
+        wire.setIntLE(secondStart + VsrHeaders.SIZE_OFFSET, smallSize);
+        wire.setLongLE(secondStart + VsrHeaders.REPLY_REQUEST_OFFSET, 8L);
+        wire.setLongLE(secondStart + VsrHeaders.HEADER_SIZE, 0xCAFEBABEL);
+        try {
+            int step = 17 * 1024;
+            for (int offset = 0; offset < wire.readableBytes(); offset += step) {
+                int len = Math.min(step, wire.readableBytes() - offset);
+                chunked.writeInbound(wire.retainedSlice(offset, len));
+            }
+            ByteBuf first = chunked.readInbound();
+            ByteBuf second = chunked.readInbound();
+            try {
+                assertThat(first.readableBytes()).isEqualTo(largeSize);
+                assertThat(first.getLongLE(largeSize - Long.BYTES)).isEqualTo(0x1122334455667788L);
+                assertThat(second.readableBytes()).isEqualTo(smallSize);
+                assertThat(second.getLongLE(VsrHeaders.HEADER_SIZE)).isEqualTo(0xCAFEBABEL);
+                assertThat(limitCalls).hasValue(2);
+            } finally {
+                if (first != null) {
+                    first.release();
+                }
+                if (second != null) {
+                    second.release();
+                }
+            }
+        } finally {
+            wire.release();
+            chunked.finishAndReleaseAll();
+        }
+    }
 }

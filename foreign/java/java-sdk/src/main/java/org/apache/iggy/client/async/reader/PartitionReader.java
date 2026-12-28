@@ -31,6 +31,7 @@ import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.PollOptions;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingKind;
@@ -164,6 +165,7 @@ public final class PartitionReader implements AutoCloseable {
     private final boolean onRead;
     private final Optional<AutoCommit> autoCommit;
     private final ScheduledThreadPoolExecutor loop;
+    private volatile Thread loopThread;
     // The reader is the caller of a seek write and of an automatic store, so the close ends the read of their owner.
     // It ends that read for a commit too, so no write of a commit starts after the close started.
     private final BooleanSupplier untilClose;
@@ -193,7 +195,7 @@ public final class PartitionReader implements AutoCloseable {
     // The partition of the last gap read or check. The next turn starts after it, so the limit does not favor low ids.
     private long aloneCursor = Long.MIN_VALUE;
     // The committing requests of the reads in flight, which the close cancels with them.
-    private final Set<CompletableFuture<List<FetchedMessages>>> sends = new HashSet<>();
+    private final Set<CompletableFuture<List<ReaderTransport.DecodedSection>>> sends = new HashSet<>();
     // The committing reads of each partition, of any generation, until the client released them. A seek waits for them.
     private final Map<Long, Integer> unreleased = new HashMap<>();
     private List<List<Long>> groups = List.of();
@@ -236,6 +238,7 @@ public final class PartitionReader implements AutoCloseable {
         this.loop = new ScheduledThreadPoolExecutor(1, runnable -> {
             Thread thread = new Thread(runnable, "iggy-partition-reader-" + READERS.incrementAndGet());
             thread.setDaemon(true);
+            loopThread = thread;
             return thread;
         });
         this.loop.setRemoveOnCancelPolicy(true);
@@ -992,7 +995,7 @@ public final class PartitionReader implements AutoCloseable {
         return ready;
     }
 
-    private CompletableFuture<List<FetchedMessages>> read(
+    private CompletableFuture<List<ReaderTransport.DecodedSection>> read(
             Map<Long, PollingStrategy> targets, long count, boolean commit, boolean parked) {
         Map<Long, Long> generations = new HashMap<>();
         // A partition that leaves and comes back gets a new state, which another read may hold.
@@ -1004,43 +1007,54 @@ public final class PartitionReader implements AutoCloseable {
             generations.put(id, partition.generation);
             held.add(partition);
         });
-        CompletableFuture<List<FetchedMessages>> read;
+        CompletableFuture<List<ReaderTransport.DecodedSection>> read;
         try {
             read = commit
                     ? prepareRead(targets, generations, count)
-                    : transport.read(
+                    : transport.readDecoded(
                             targets,
                             count,
                             false,
                             options.withMinCount(Math.min(count, options.minCount()))
-                                    .deferredOptions());
+                                    .deferredOptions(),
+                            loop);
         } catch (RuntimeException refused) {
             read = CompletableFuture.failedFuture(refused);
         }
         reads.add(read);
-        CompletableFuture<List<FetchedMessages>> sent = read;
-        read.whenCompleteAsync(
-                (sections, error) -> {
-                    reads.remove(sent);
-                    aloneReads.remove(sent);
-                    if (closed != null) {
-                        return;
-                    }
-                    held.forEach(partition -> partition.inFlight = false);
-                    if (error == null) {
-                        accept(targets, generations, commit, sections);
-                    } else {
-                        refuse(generations, error);
-                    }
-                    applyPendingSeeks(held);
-                    handOver();
-                    pump();
-                },
-                loop);
+        CompletableFuture<List<ReaderTransport.DecodedSection>> sent = read;
+        read.whenComplete((sections, error) -> runOnLoop(() -> {
+            reads.remove(sent);
+            aloneReads.remove(sent);
+            if (closed != null) {
+                return;
+            }
+            held.forEach(partition -> partition.inFlight = false);
+            if (error == null) {
+                accept(targets, generations, commit, sections);
+            } else {
+                refuse(generations, error);
+            }
+            applyPendingSeeks(held);
+            handOver();
+            pump();
+        }));
         return sent;
     }
 
-    private CompletableFuture<List<FetchedMessages>> prepareRead(
+    private void runOnLoop(Runnable task) {
+        if (Thread.currentThread() == loopThread) {
+            task.run();
+        } else {
+            try {
+                loop.execute(task);
+            } catch (RejectedExecutionException ignored) {
+                // The reader closed and shut down its loop.
+            }
+        }
+    }
+
+    private CompletableFuture<List<ReaderTransport.DecodedSection>> prepareRead(
             Map<Long, PollingStrategy> targets, Map<Long, Long> generations, long count) {
         List<CompletableFuture<Void>> probes = new ArrayList<>();
         targets.forEach((id, strategy) -> {
@@ -1160,7 +1174,7 @@ public final class PartitionReader implements AutoCloseable {
         }
     }
 
-    private CompletableFuture<List<FetchedMessages>> commitPrepared(
+    private CompletableFuture<List<ReaderTransport.DecodedSection>> commitPrepared(
             Map<Long, PollingStrategy> targets, Map<Long, Long> generations, long count) {
         if (closed != null || !demanded()) {
             return CompletableFuture.completedFuture(List.of());
@@ -1175,16 +1189,14 @@ public final class PartitionReader implements AutoCloseable {
         if (prepared.isEmpty()) {
             return CompletableFuture.completedFuture(List.of());
         }
-        CompletableFuture<List<FetchedMessages>> sent =
-                transport.read(prepared, count, true, options.deferredOptions());
+        CompletableFuture<List<ReaderTransport.DecodedSection>> sent =
+                transport.readDecoded(prepared, count, true, options.deferredOptions(), loop);
         sends.add(sent);
         prepared.keySet().forEach(id -> unreleased.merge(id, 1, Integer::sum));
-        sent.whenCompleteAsync(
-                (sections, error) -> {
-                    sends.remove(sent);
-                    release(prepared.keySet(), sections, error);
-                },
-                loop);
+        sent.whenComplete((sections, error) -> runOnLoop(() -> {
+            sends.remove(sent);
+            release(prepared.keySet(), sections, error);
+        }));
         return sent;
     }
 
@@ -1192,7 +1204,7 @@ public final class PartitionReader implements AutoCloseable {
      * Ends a committing read of {@code ids} once the client released it. A lost read blocks its partitions on the
      * client until abandoned, also after a seek or a revoke, so it ends with its abandon.
      */
-    private void release(Set<Long> ids, List<FetchedMessages> sections, Throwable error) {
+    private void release(Set<Long> ids, List<ReaderTransport.DecodedSection> sections, Throwable error) {
         Map<Long, Long> lost = new HashMap<>();
         if (unwrap(error) instanceof IggyOperationException operation
                 && operation.getErrorCode() == IggyErrorCode.FETCH_PROGRESS_UNCERTAIN) {
@@ -1244,10 +1256,10 @@ public final class PartitionReader implements AutoCloseable {
             Map<Long, PollingStrategy> targets,
             Map<Long, Long> generations,
             boolean commit,
-            List<FetchedMessages> sections) {
+            List<ReaderTransport.DecodedSection> sections) {
         Set<Long> answered = new HashSet<>();
         long now = System.nanoTime();
-        for (FetchedMessages section : sections) {
+        for (ReaderTransport.DecodedSection section : sections) {
             Partition partition = partitions.get(section.partitionId());
             answered.add(section.partitionId());
             Long generation = generations.get(section.partitionId());
@@ -1287,8 +1299,13 @@ public final class PartitionReader implements AutoCloseable {
         }
     }
 
+    private static List<Message> messagesFor(FetchedMessages section) {
+        int capacity = (int) Math.min(Math.max(0, section.count()), section.records().length / MessageHeader.SIZE);
+        return new ArrayList<>(capacity);
+    }
+
     private void captureBaseline(Partition partition, FetchedMessages section, long now) {
-        List<Message> messages = new ArrayList<>();
+        List<Message> messages = messagesFor(section);
         Optional<DecodeFailure> malformed =
                 BytesDeserializer.readMessagesUntilMalformed(Unpooled.wrappedBuffer(section.records()), messages);
         if (malformed.isPresent()) {
@@ -1309,10 +1326,14 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
-    private void receive(Partition partition, FetchedMessages section, boolean commit, PollingStrategy from, long now) {
-        List<Message> messages = new ArrayList<>();
-        Optional<DecodeFailure> malformed =
-                BytesDeserializer.readMessagesUntilMalformed(Unpooled.wrappedBuffer(section.records()), messages);
+    private void receive(
+            Partition partition,
+            ReaderTransport.DecodedSection section,
+            boolean commit,
+            PollingStrategy from,
+            long now) {
+        List<Message> messages = section.messages();
+        Optional<DecodeFailure> malformed = section.decodeFailure();
         // A read that ends before the head returns at once. An empty partition reports the head 0.
         partition.backlogged = section.nextOffset().compareTo(section.currentOffset()) <= 0
                 && (section.count() > 0 || section.currentOffset().signum() > 0);
@@ -1387,13 +1408,12 @@ public final class PartitionReader implements AutoCloseable {
     }
 
     /** Queues the messages of a stored read of a partition that left the assignment. */
-    private void receiveStored(FetchedMessages section, long generation) {
+    private void receiveStored(ReaderTransport.DecodedSection section, long generation) {
         if (section.status() != FetchedMessages.STATUS_OK
                 || section.recoveryError().isPresent()) {
             return;
         }
-        List<Message> messages = new ArrayList<>();
-        BytesDeserializer.readMessagesUntilMalformed(Unpooled.wrappedBuffer(section.records()), messages);
+        List<Message> messages = section.messages();
         if (!messages.isEmpty()) {
             PolledMessages batch = new PolledMessages(
                     section.partitionId(),

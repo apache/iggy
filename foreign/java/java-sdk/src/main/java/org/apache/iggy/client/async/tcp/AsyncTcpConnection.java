@@ -561,28 +561,27 @@ public class AsyncTcpConnection {
     }
 
     void acquireForCall(Call call, ByteBuf payload, long requiredSessionGeneration) {
-        if (!isLoginCode(call.commandCode()) || !eventLoop.inEventLoop()) {
-            acquireChannel(call, payload, requiredSessionGeneration);
+        if (!eventLoop.inEventLoop() || isLoginCode(call.commandCode())) {
+            try {
+                eventLoop.execute(() -> acquireChannel(call, payload, requiredSessionGeneration));
+            } catch (RejectedExecutionException loopGone) {
+                payload.release();
+                call.fail(loopGone);
+            }
             return;
         }
-        // An off-loop discardAuthentication queues the close of the channels it abandons. A Register that a loop
-        // callback starts would take such a channel before that close runs, and the close would fail it. A new loop
-        // task runs after the close, like the acquire that the pool queues for a Register from another thread.
-        try {
-            eventLoop.execute(() -> acquireChannel(call, payload, requiredSessionGeneration));
-        } catch (RejectedExecutionException loopGone) {
-            payload.release();
-            call.fail(loopGone);
-        }
+        acquireChannel(call, payload, requiredSessionGeneration);
     }
 
-    @SuppressWarnings("checkstyle:CyclomaticComplexity")
     private void acquireChannel(Call call, ByteBuf payload, long requiredSessionGeneration) {
         TransientFailoverState failoverState = call.state();
         failoverState.linkFailed = false;
         failoverState.detachedSession = false;
         var acquiring = channelPool.acquire();
-        // The timer and the acquire listener can race, and only the first of them ends the attempt.
+        if (acquiring.isDone()) {
+            finishChannelAcquire(acquiring, true, call, payload, requiredSessionGeneration);
+            return;
+        }
         AtomicBoolean acquireSettled = new AtomicBoolean();
         io.netty.util.concurrent.ScheduledFuture<?> acquisitionTimeout;
         try {
@@ -615,23 +614,28 @@ public class AsyncTcpConnection {
         });
         acquiring.addListener((FutureListener<Channel>) f -> {
             acquisitionTimeout.cancel(false);
-            boolean settles = acquireSettled.compareAndSet(false, true);
-            if (!f.isSuccess()) {
-                payload.release();
-                notifyConnectionFailure(f.cause());
-                if (settles) {
-                    completeFailedRequest(call, mapAcquireException(f.cause()));
-                }
-            } else if (!settles || call.callerFuture().isDone()) {
-                payload.release();
-                releaseChannel(f.getNow());
-                if (settles) {
-                    call.fail(responseTimeout(call.commandCode()));
-                }
-            } else {
-                dispatchAcquiredChannel(f.getNow(), call, payload, requiredSessionGeneration);
-            }
+            finishChannelAcquire(
+                    f, acquireSettled.compareAndSet(false, true), call, payload, requiredSessionGeneration);
         });
+    }
+
+    private void finishChannelAcquire(
+            Future<Channel> f, boolean settles, Call call, ByteBuf payload, long requiredSessionGeneration) {
+        if (!f.isSuccess()) {
+            payload.release();
+            notifyConnectionFailure(f.cause());
+            if (settles) {
+                completeFailedRequest(call, mapAcquireException(f.cause()));
+            }
+        } else if (!settles || call.callerFuture().isDone()) {
+            payload.release();
+            releaseChannel(f.getNow());
+            if (settles) {
+                call.fail(responseTimeout(call.commandCode()));
+            }
+        } else {
+            dispatchAcquiredChannel(f.getNow(), call, payload, requiredSessionGeneration);
+        }
     }
 
     CompletableFuture<ByteBuf> sendRouted(

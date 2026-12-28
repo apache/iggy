@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.tcp;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.client.async.tcp.vsr.ConsensusSession;
 import org.apache.iggy.client.async.tcp.vsr.VsrHeaders;
 import org.apache.iggy.client.async.tcp.vsr.VsrResponseHandler;
@@ -44,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -107,6 +110,86 @@ final class FetchMessages {
         });
     }
 
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    static CompletableFuture<List<ReaderTransport.DecodedSection>> startDecoded(
+            PollRouter router,
+            byte[] consumer,
+            byte[] topic,
+            Map<Long, PollingStrategy> targets,
+            long count,
+            boolean autoCommit,
+            DeferredPollOptions options,
+            long deadline,
+            AsyncTcpConnection.TransientFailoverState state,
+            Executor decodeExecutor) {
+        List<Long> partitions = List.copyOf(targets.keySet());
+        ByteBuf payload = payload(consumer, topic, targets, count, autoCommit, options);
+        CompletableFuture<ByteBuf> reply = send(router, payload, topic, partitions, deadline, state);
+        CompletableFuture<List<ReaderTransport.DecodedSection>> result = new CompletableFuture<>();
+        result.whenComplete((sections, error) -> {
+            if (result.isCancelled()) {
+                reply.cancel(false);
+            }
+        });
+        reply.whenComplete(
+                (body, error) -> dispatchDecodedReply(router, topic, state, decodeExecutor, result, body, error));
+        return result;
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private static void dispatchDecodedReply(
+            PollRouter router,
+            byte[] topic,
+            AsyncTcpConnection.TransientFailoverState state,
+            Executor decodeExecutor,
+            CompletableFuture<List<ReaderTransport.DecodedSection>> result,
+            ByteBuf body,
+            Throwable error) {
+        if (error != null) {
+            try {
+                decodeExecutor.execute(() -> result.completeExceptionally(error));
+            } catch (RejectedExecutionException rejected) {
+                result.completeExceptionally(error);
+            }
+            return;
+        }
+        if (result.isDone()) {
+            body.release();
+            return;
+        }
+        Runnable decodeTask = () -> decodeFetchedBody(router, topic, state, result, body);
+        try {
+            decodeExecutor.execute(decodeTask);
+        } catch (RejectedExecutionException rejected) {
+            body.release();
+            result.completeExceptionally(rejected);
+        }
+    }
+
+    private static void decodeFetchedBody(
+            PollRouter router,
+            byte[] topic,
+            AsyncTcpConnection.TransientFailoverState state,
+            CompletableFuture<List<ReaderTransport.DecodedSection>> result,
+            ByteBuf body) {
+        try {
+            if (result.isDone()) {
+                return;
+            }
+            OptionalLong recoveryOp = state.ticket() != null && state.ticket().commitsOnRead()
+                    ? OptionalLong.of(state.ticket().operationId())
+                    : OptionalLong.empty();
+            List<ReaderTransport.DecodedSection> sections =
+                    BytesDeserializer.readDecodedFetchedMessages(body, recoveryOp);
+            markMovedDecoded(router, topic, sections);
+            result.complete(sections);
+        } catch (RuntimeException | Error decodeError) {
+            result.completeExceptionally(decodeError);
+        } finally {
+            body.release();
+        }
+    }
+
     /**
      * Settles an attempt of a poll or fetch that stores the offsets that it reads. A refusal that proves nothing stored
      * frees its partitions, any other failure retains them blocked until an abandon, and a fetch reply retains the
@@ -142,11 +225,12 @@ final class FetchMessages {
     }
 
     static void classifyReply(AsyncTcpConnection.TransientFailoverState state, ByteBuf body) {
-        List<FetchedMessages> sections = BytesDeserializer.readFetchedMessages(body.duplicate());
+        List<BytesDeserializer.FetchSectionStatus> sections =
+                BytesDeserializer.readFetchSectionStatuses(body.duplicate());
         var requested = new HashSet<Long>();
         state.lanes().forEach(lane -> requested.add(lane.partition()));
         List<Long> uncertain = new ArrayList<>();
-        for (FetchedMessages section : sections) {
+        for (BytesDeserializer.FetchSectionStatus section : sections) {
             if (!requested.remove(section.partitionId())) {
                 throw new IggyInvalidArgumentException("Fetch reply contains an unexpected or duplicate partition");
             }
@@ -332,11 +416,32 @@ final class FetchMessages {
 
     /** Marks the routes of the partitions with a NOT_PRIMARY section moved. */
     static void markMoved(PollRouter router, byte[] topic, List<FetchedMessages> sections) {
-        List<Long> moved = sections.stream()
-                .filter(section -> section.status() == AsyncTcpConnection.NOT_PRIMARY)
-                .map(FetchedMessages::partitionId)
-                .toList();
-        if (!moved.isEmpty()) {
+        List<Long> moved = null;
+        for (FetchedMessages section : sections) {
+            if (section.status() == AsyncTcpConnection.NOT_PRIMARY) {
+                if (moved == null) {
+                    moved = new ArrayList<>();
+                }
+                moved.add(section.partitionId());
+            }
+        }
+        if (moved != null) {
+            router.mayHaveMoved(topic, moved);
+        }
+    }
+
+    private static void markMovedDecoded(
+            PollRouter router, byte[] topic, List<ReaderTransport.DecodedSection> sections) {
+        List<Long> moved = null;
+        for (ReaderTransport.DecodedSection section : sections) {
+            if (section.status() == AsyncTcpConnection.NOT_PRIMARY) {
+                if (moved == null) {
+                    moved = new ArrayList<>();
+                }
+                moved.add(section.partitionId());
+            }
+        }
+        if (moved != null) {
             router.mayHaveMoved(topic, moved);
         }
     }

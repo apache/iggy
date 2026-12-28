@@ -350,6 +350,47 @@ class VsrRequestEncoderTest {
         }
     }
 
+    @Test
+    void shouldComposeDirectBodyWithoutCopyingAndPreserveWireLayout() {
+        session.bind(42);
+        int bodySize = 4096;
+        ByteBuf directPayload = alloc.directBuffer(bodySize);
+        ByteBuf heapPayload = Unpooled.buffer(bodySize);
+        for (int index = 0; index < bodySize; index++) {
+            byte value = (byte) (index * 31 + 7);
+            directPayload.writeByte(value);
+            heapPayload.writeByte(value);
+        }
+        ByteBuf directFrame = encoder.encode(alloc, SEND_MESSAGES_CODE, directPayload, PartitionContext.EMPTY, 99L);
+        ByteBuf heapFrame = encoder.encode(alloc, SEND_MESSAGES_CODE, heapPayload, PartitionContext.EMPTY, 99L);
+        try {
+            assertThat(directFrame.readableBytes()).isEqualTo(VsrHeaders.HEADER_SIZE + bodySize);
+            byte[] directBytes = new byte[directFrame.readableBytes()];
+            byte[] heapBytes = new byte[heapFrame.readableBytes()];
+            directFrame.getBytes(directFrame.readerIndex(), directBytes);
+            heapFrame.getBytes(heapFrame.readerIndex(), heapBytes);
+            assertThat(directBytes).isEqualTo(heapBytes);
+
+            directFrame.setLongLE(directFrame.readerIndex() + VsrHeaders.REQUEST_ID_OFFSET, 100L);
+            assertThat(directFrame.getLongLE(directFrame.readerIndex() + VsrHeaders.REQUEST_ID_OFFSET))
+                    .isEqualTo(100L);
+            ByteBuf bodySlice = directFrame.slice(
+                    directFrame.readerIndex() + VsrHeaders.HEADER_SIZE,
+                    directFrame.readableBytes() - VsrHeaders.HEADER_SIZE);
+            byte[] slicedBytes = new byte[bodySize];
+            bodySlice.getBytes(bodySlice.readerIndex(), slicedBytes);
+            byte[] expectedBody = new byte[bodySize];
+            heapPayload.getBytes(heapPayload.readerIndex(), expectedBody);
+            assertThat(slicedBytes).isEqualTo(expectedBody);
+        } finally {
+            directFrame.release();
+            heapFrame.release();
+            directPayload.release();
+            heapPayload.release();
+        }
+        assertThat(directPayload.refCnt()).isZero();
+    }
+
     private static ByteBuf loginUserPayload() {
         ByteBuf payload = Unpooled.buffer();
         payload.writeByte(4);

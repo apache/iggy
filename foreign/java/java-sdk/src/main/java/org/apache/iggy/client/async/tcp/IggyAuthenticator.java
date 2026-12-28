@@ -157,6 +157,14 @@ final class IggyAuthenticator {
             state.markLocalNoSession();
             return CompletableFuture.failedFuture(notSignedIn(connection));
         }
+        if (connection.isAuthenticated()) {
+            Long channelGeneration = channel.attr(AUTH_GENERATION_KEY).get();
+            if (channelGeneration != null
+                    && channelGeneration
+                            == connection.authenticationGeneration().get()) {
+                return CompletableFuture.completedFuture(null);
+            }
+        }
         var authentication = connection.authenticationSnapshot();
         if (authentication.isEmpty()) {
             if (state.isKeepingLineage() && !connection.consensusSession().isBound()) {

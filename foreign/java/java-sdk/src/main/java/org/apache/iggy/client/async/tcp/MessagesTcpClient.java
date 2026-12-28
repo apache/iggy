@@ -20,8 +20,11 @@
 package org.apache.iggy.client.async.tcp;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.client.async.MessagesClient;
+import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
@@ -34,6 +37,7 @@ import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PartitioningKind;
 import org.apache.iggy.message.PollOptions;
@@ -55,6 +59,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -405,6 +410,37 @@ public class MessagesTcpClient implements MessagesClient {
                 state));
     }
 
+    /** {@link #fetchMessages}, decoding sections directly on {@code decodeExecutor} without copying record bytes. */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    CompletableFuture<List<ReaderTransport.DecodedSection>> fetchMessagesDecoded(
+            StreamId streamId,
+            TopicId topicId,
+            Map<Long, PollingStrategy> targets,
+            Consumer consumer,
+            Long count,
+            boolean autoCommit,
+            DeferredPollOptions options,
+            AsyncTcpConnection.TransientFailoverState state,
+            Executor decodeExecutor) {
+        consumer.requirePollable();
+        requireWirePartitionIds(targets.keySet(), FETCH);
+        FetchMessages.validate(targets, count, options);
+        long deadline = System.nanoTime() + options.requestTimeout().toNanos();
+        ByteBuf topic = toBytes(streamId);
+        writeAndRelease(topic, toBytes(topicId));
+        return FetchMessages.startDecoded(
+                pollRouter,
+                PollRouter.takeBytes(toBytes(consumer)),
+                PollRouter.takeBytes(topic),
+                new LinkedHashMap<>(targets),
+                count,
+                autoCommit,
+                options,
+                deadline,
+                state,
+                decodeExecutor);
+    }
+
     AsyncTcpConnection.TransientFailoverState startCall() {
         return pollRouter.startCall();
     }
@@ -414,17 +450,23 @@ public class MessagesTcpClient implements MessagesClient {
             StreamId streamId, TopicId topicId, Partitioning partitioning, List<Message> messages) {
         long deadline = pollRouter.operationDeadline();
         var state = pollRouter.startCall();
-        byte[] batch = freezeMessages(messages);
-        Partitioning frozenPartitioning =
-                new Partitioning(partitioning.kind(), partitioning.value().clone());
         if (partitioning.kind() == PartitioningKind.PartitionId) {
             return pollRouter.onClientLoop(
-                    sendToPartition(streamId, topicId, frozenPartitioning, batch, deadline, state));
+                    sendDirectToPartition(streamId, topicId, partitioning, messages, deadline, state));
         }
+        Partitioning frozenPartitioning =
+                new Partitioning(partitioning.kind(), partitioning.value().clone());
+        ByteBuf batch = freezeMessages(messages);
         CallCancellation cancellation = new CallCancellation();
-        CompletableFuture<SendMessagesResponse> result =
-                sendResolved(streamId, topicId, frozenPartitioning, batch, deadline, false, cancellation, state);
+        CompletableFuture<SendMessagesResponse> result;
+        try {
+            result = sendResolved(streamId, topicId, frozenPartitioning, batch, deadline, false, cancellation, state);
+        } catch (RuntimeException | Error error) {
+            batch.release();
+            throw error;
+        }
         result.whenComplete((response, error) -> {
+            batch.release();
             if (result.isCancelled()) {
                 cancellation.cancel();
             }
@@ -437,7 +479,7 @@ public class MessagesTcpClient implements MessagesClient {
             StreamId streamId,
             TopicId topicId,
             Partitioning partitioning,
-            byte[] batch,
+            ByteBuf batch,
             long deadline,
             boolean refreshed,
             CallCancellation cancellation,
@@ -465,33 +507,81 @@ public class MessagesTcpClient implements MessagesClient {
                 });
     }
 
-    private CompletableFuture<SendMessagesResponse> sendToPartition(
+    private CompletableFuture<SendMessagesResponse> sendDirectToPartition(
             StreamId streamId,
             TopicId topicId,
             Partitioning partitioning,
-            byte[] batch,
+            List<Message> messages,
             long deadline,
             AsyncTcpConnection.TransientFailoverState state) {
-
-        var metadataLength = streamId.getSize() + topicId.getSize() + partitioning.getSize() + 4;
-        var payload = Unpooled.buffer(metadataLength + batch.length);
-
+        byte[] partitionValue = partitioning.value().clone();
+        int identifiersLength = streamId.getSize() + topicId.getSize();
+        int metadataLength = identifiersLength + 2 + partitionValue.length + Integer.BYTES;
+        int estimatedBatch = estimateBatchBytes(messages);
+        ByteBuf payload = ByteBufAllocator.DEFAULT.directBuffer(metadataLength + Integer.BYTES + estimatedBatch);
+        ByteBuf contextPayload = null;
         CompletableFuture<ByteBuf> sent;
         try {
             payload.writeIntLE(metadataLength);
             writeAndRelease(payload, toBytes(streamId));
             writeAndRelease(payload, toBytes(topicId));
-            writeAndRelease(payload, toBytes(partitioning));
-            payload.writeBytes(batch);
-            var contextPayload = Unpooled.buffer();
-            writeAndRelease(contextPayload, toBytes(streamId));
-            writeAndRelease(contextPayload, toBytes(topicId));
-            contextPayload.writeBytes(partitioning.value());
+            payload.writeByte(partitioning.kind().asCode());
+            payload.writeByte(partitionValue.length);
+            payload.writeBytes(partitionValue);
+            payload.writeIntLE(messages.size());
+            encodeMessagesBatchInto(payload, messages);
+            contextPayload = Unpooled.buffer(identifiersLength + partitionValue.length);
+            contextPayload.writeBytes(payload, Integer.BYTES, identifiersLength);
+            contextPayload.writeBytes(partitionValue);
             sent = pollRouter.sendMessages(payload, contextPayload, deadline, state.nextHistory());
         } catch (RuntimeException | Error error) {
+            if (contextPayload != null && contextPayload.refCnt() > 0) {
+                contextPayload.release();
+            }
             payload.release();
             throw error;
         }
+        return mapSendResponse(sent);
+    }
+
+    private CompletableFuture<SendMessagesResponse> sendToPartition(
+            StreamId streamId,
+            TopicId topicId,
+            Partitioning partitioning,
+            ByteBuf batch,
+            long deadline,
+            AsyncTcpConnection.TransientFailoverState state) {
+
+        int identifiersLength = streamId.getSize() + topicId.getSize();
+        int metadataLength = identifiersLength + partitioning.getSize() + Integer.BYTES;
+        ByteBuf metadata = ByteBufAllocator.DEFAULT.directBuffer(metadataLength, metadataLength);
+        ByteBuf payload = metadata;
+        ByteBuf contextPayload = null;
+
+        CompletableFuture<ByteBuf> sent;
+        try {
+            metadata.writeIntLE(metadataLength);
+            writeAndRelease(metadata, toBytes(streamId));
+            writeAndRelease(metadata, toBytes(topicId));
+            writeAndRelease(metadata, toBytes(partitioning));
+            contextPayload = Unpooled.buffer(identifiersLength + partitioning.value().length);
+            contextPayload.writeBytes(metadata, Integer.BYTES, identifiersLength);
+            contextPayload.writeBytes(partitioning.value());
+            CompositeByteBuf combined = ByteBufAllocator.DEFAULT.compositeDirectBuffer(2);
+            combined.addComponents(true, metadata, batch.retainedSlice());
+            payload = combined;
+            sent = pollRouter.sendMessages(payload, contextPayload, deadline, state.nextHistory());
+        } catch (RuntimeException | Error error) {
+            if (contextPayload != null && contextPayload.refCnt() > 0) {
+                contextPayload.release();
+            }
+            payload.release();
+            throw error;
+        }
+        return mapSendResponse(sent);
+    }
+
+    private static CompletableFuture<SendMessagesResponse> mapSendResponse(CompletableFuture<ByteBuf> sent) {
         return AsyncTcpConnection.mapResponse(sent, response -> {
             try {
                 return BytesDeserializer.readSendMessagesResponse(response);
@@ -507,17 +597,27 @@ public class MessagesTcpClient implements MessagesClient {
         });
     }
 
-    private static byte[] freezeMessages(List<Message> messages) {
-        var batch = Unpooled.buffer();
+    private static ByteBuf freezeMessages(List<Message> messages) {
+        ByteBuf batch = ByteBufAllocator.DEFAULT.directBuffer(Integer.BYTES + estimateBatchBytes(messages));
         try {
             batch.writeIntLE(messages.size());
             encodeMessagesBatchInto(batch, messages);
-            byte[] frozen = new byte[batch.readableBytes()];
-            batch.readBytes(frozen);
-            return frozen;
-        } finally {
+            return batch;
+        } catch (RuntimeException | Error error) {
             batch.release();
+            throw error;
         }
+    }
+
+    private static int estimateBatchBytes(List<Message> messages) {
+        long estimate = 256L + (long) messages.size() * MessageHeader.SIZE;
+        for (int index = 0, size = messages.size(); index < size; index++) {
+            Message message = messages.get(index);
+            if (message != null && message.payload() != null) {
+                estimate += message.payload().length;
+            }
+        }
+        return (int) Math.min(estimate, Integer.MAX_VALUE - 64);
     }
 
     private static void writeAndRelease(ByteBuf destination, ByteBuf source) {

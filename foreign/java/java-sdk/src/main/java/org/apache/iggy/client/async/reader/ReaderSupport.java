@@ -65,9 +65,18 @@ final class ReaderSupport {
 
     /** The first message that does not decode. Malformed framing isolates none, so it follows the healthy prefix. */
     static BigInteger undecoded(FetchedMessages section, DecodeFailure failure, List<Message> messages) {
+        return undecoded(section.nextOffset(), section.count(), failure, messages);
+    }
+
+    static BigInteger undecoded(ReaderTransport.DecodedSection section, DecodeFailure failure, List<Message> messages) {
+        return undecoded(section.nextOffset(), section.count(), failure, messages);
+    }
+
+    private static BigInteger undecoded(
+            BigInteger nextOffset, long count, DecodeFailure failure, List<Message> messages) {
         return failure.offset()
                 .orElseGet(() -> messages.isEmpty()
-                        ? section.nextOffset().subtract(BigInteger.valueOf(section.count()))
+                        ? nextOffset.subtract(BigInteger.valueOf(count))
                         : messages.get(messages.size() - 1).header().offset().add(BigInteger.ONE));
     }
 
@@ -95,6 +104,10 @@ final class ReaderSupport {
      * context, so it says nothing about the history of the partition, and the reader reads the same range again.
      */
     static boolean unserved(FetchedMessages section) {
+        return section.context().equals(PartitionContext.EMPTY);
+    }
+
+    static boolean unserved(ReaderTransport.DecodedSection section) {
         return section.context().equals(PartitionContext.EMPTY);
     }
 

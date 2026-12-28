@@ -513,6 +513,7 @@ public final class ConsensusSession {
         return acquire(lanes, mutation, frameBytes, deadline, executor, false);
     }
 
+    @SuppressWarnings("checkstyle:CyclomaticComplexity")
     public CompletableFuture<Ticket> acquire(
             List<LaneKey> lanes,
             boolean mutation,
@@ -523,6 +524,27 @@ public final class ConsensusSession {
         ConsensusSession owner = owner();
         if (owner != this) {
             return owner.acquire(lanes, mutation, frameBytes, deadline, executor, inspect);
+        }
+        if (lanes.size() == 1 && !(mutation && lanes.get(0).progress())) {
+            LaneKey lane = lanes.get(0);
+            synchronized (this) {
+                if ((inspect || !blockedFetchLanes.containsKey(lane))
+                        && !this.lanes.containsKey(lane)
+                        && !laneAdmissions.containsKey(lane)
+                        && (!mutation
+                                || (frameBytes <= maxPendingBytes
+                                        && pendingOperations < maxPendingOperations
+                                        && frameBytes <= maxPendingBytes - pendingBytes))
+                        && deadline - System.nanoTime() > 0) {
+                    Ticket admitted = new Ticket(this, List.of(lane), mutation, frameBytes, generation);
+                    this.lanes.put(lane, admitted);
+                    if (mutation) {
+                        pendingOperations++;
+                        pendingBytes += frameBytes;
+                    }
+                    return CompletableFuture.completedFuture(admitted);
+                }
+            }
         }
         CompletableFuture<Ticket> result = new CompletableFuture<>();
         List<LaneKey> order = admissionOrder(lanes, mutation);
