@@ -17,7 +17,9 @@
 
 //! Offset and high-watermark lookups.
 
-use iggy::prelude::{IggyMessage, IggyTimestamp, Partition, PollOptions, PollingStrategy};
+use iggy::prelude::{
+    IggyError, IggyMessage, IggyTimestamp, Partition, PollOptions, PollingStrategy,
+};
 use tokio::time::Instant;
 
 use super::IggyBridge;
@@ -66,6 +68,40 @@ impl From<&IggyMessage> for LocatedRecord {
             timestamp,
             appended_at,
         }
+    }
+}
+
+/// Where a partition ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartitionEnd {
+    /// The offset after the last record, kept or not. 0 when the partition never held one.
+    pub offset: u64,
+    /// The history of the partition that ends there. See [`PartitionProbe::incarnation`].
+    pub incarnation: u64,
+}
+
+impl PartitionEnd {
+    /// Whether this end of a probe proves a record in the history `polled`, which a poll after the
+    /// probe read.
+    const fn proves_a_record(self, polled: u64) -> bool {
+        let made_again = self.incarnation != 0 && polled > self.incarnation;
+        self.offset > 0 && !made_again
+    }
+
+    /// The end to answer, from this one of a probe and `polled`, which a poll read after it.
+    /// `None` if the poll read an older history than the probe: its node still serves a topic that
+    /// was deleted and made again since.
+    ///
+    /// In one history the higher end counts. A node that just took the partition over can commit
+    /// the last records of the node before it only after it starts to answer.
+    pub fn newest(self, polled: Self) -> Option<u64> {
+        // A history of 0 is unknown.
+        let unknown = self.incarnation == 0 || polled.incarnation == 0;
+        if unknown || polled.incarnation == self.incarnation {
+            return Some(self.offset.max(polled.offset));
+        }
+        // Iggy numbers histories in the order it makes them.
+        (polled.incarnation > self.incarnation).then_some(polled.offset)
     }
 }
 
@@ -155,15 +191,92 @@ impl IggyBridge {
             }
             RecordLookup::Last => PollingStrategy::last(),
         };
-        let options = PollOptions {
-            count: 1,
-            max_bytes: ONE_MESSAGE_MAX_BYTES,
-            ..PollOptions::default()
-        };
+        let options = one_message();
         let polled = self
             .poll_in(client, kafka_topic, partition, strategy, options, deadline)
             .await?;
         Ok(polled.messages.first().map(LocatedRecord::from))
+    }
+
+    /// The end of `partition` from the node that takes its writes, with `client`, a Fetch read
+    /// slot's.
+    ///
+    /// The node that answers a probe knows the end of a partition that it does not store only from
+    /// reports, about one a second, and knows none before the first. So a probe can end below
+    /// records that Fetch already served.
+    ///
+    /// The poll starts past every offset, so it returns no record. Its reply names the last
+    /// committed offset. That is 0 for one record and for none. If the `probed` end does not prove
+    /// a record, [`Self::written_end`] then tells them apart. If that end is 0, only this read goes
+    /// out, because its answer names the end too.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::locate_record`].
+    pub(crate) async fn partition_end(
+        &self,
+        client: &FetchClient,
+        kafka_topic: &str,
+        partition: u32,
+        probed: PartitionEnd,
+        deadline: Instant,
+    ) -> Result<PartitionEnd, BridgeError> {
+        if probed.offset == 0 {
+            let written = self
+                .written_end(client, kafka_topic, partition, deadline)
+                .await?;
+            return Ok(written.unwrap_or(probed));
+        }
+        let past_all = PollingStrategy::offset(u64::MAX);
+        let options = one_message();
+        let polled = self
+            .poll_in(client, kafka_topic, partition, past_all, options, deadline)
+            .await?;
+        let incarnation = polled.context().incarnation;
+        if polled.current_offset > 0 || probed.proves_a_record(incarnation) {
+            return Ok(PartitionEnd {
+                offset: polled.current_offset.saturating_add(1),
+                incarnation,
+            });
+        }
+        match self
+            .written_end(client, kafka_topic, partition, deadline)
+            .await
+        {
+            Ok(written) => Ok(written.unwrap_or(PartitionEnd {
+                offset: 0,
+                incarnation,
+            })),
+            // The node answered the poll, so it is too slow for both, but it does not stall.
+            Err(BridgeError::Timeout) => Err(BridgeError::Iggy(IggyError::TransientNotAccepted)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The end of `partition`, which reads as empty, if it ever held a record, with `client`, a
+    /// Fetch read slot's. `None` if Iggy shows none.
+    ///
+    /// The counters of a partition whose only record expired read as those of one that never held a
+    /// record: no message, and 0 as the last committed offset. A read of the first offset tells
+    /// them apart. See [`Self::read_committed`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::read_committed`].
+    pub(crate) async fn written_end(
+        &self,
+        client: &FetchClient,
+        kafka_topic: &str,
+        partition: u32,
+        deadline: Instant,
+    ) -> Result<Option<PartitionEnd>, BridgeError> {
+        let first = self
+            .read_committed(client, kafka_topic, partition, 0, deadline)
+            .await?;
+        Ok(first.map(|section| PartitionEnd {
+            offset: section.current_offset.saturating_add(1),
+            incarnation: section.context.incarnation,
+        }))
     }
 
     /// [`Self::high_watermarks`] for one partition.
@@ -200,6 +313,15 @@ impl IggyBridge {
     }
 }
 
+/// The options of a poll for at most one message.
+fn one_message() -> PollOptions {
+    PollOptions {
+        count: 1,
+        max_bytes: ONE_MESSAGE_MAX_BYTES,
+        ..PollOptions::default()
+    }
+}
+
 /// A time before the epoch matches from the first record, as it does on a Kafka broker, and one
 /// past what Iggy's microseconds can hold matches nothing.
 fn kafka_millis_to_micros(millis: i64) -> u64 {
@@ -208,16 +330,61 @@ fn kafka_millis_to_micros(millis: i64) -> u64 {
 
 /// One past the last committed offset of `partition`, or 0 when it is empty.
 ///
-/// Fetch and `ListOffsets` both use this, so a consumer that seeks to LATEST fetches in range.
+/// Fetch and `ListOffsets` both start from this.
 ///
 /// - Empty needs both counters: retention lowers `messages_count`, never `current_offset`.
-/// - Known gap: `(0, 0)` also comes back when the only message, at 0, expired, or when the server
-///   has no stats for the partition yet.
+/// - `(0, 0)` also comes back when the only message, at 0, expired, or when the server has no stats
+///   for the partition yet. So a 0 proves nothing. See [`IggyBridge::written_end`].
 /// - Not the offset of the next write: the server can reserve offsets past it.
 pub(super) const fn high_watermark(partition: &Partition) -> u64 {
     if partition.messages_count == 0 && partition.current_offset == 0 {
         0
     } else {
         partition.current_offset.saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn end(offset: u64, incarnation: u64) -> PartitionEnd {
+        PartitionEnd {
+            offset,
+            incarnation,
+        }
+    }
+
+    #[test]
+    fn given_a_probed_end_when_the_polled_history_is_not_newer_should_prove_a_record() {
+        assert!(end(1, 7).proves_a_record(7));
+        assert!(end(1, 0).proves_a_record(7), "the probe names no history");
+        assert!(end(1, 7).proves_a_record(0), "the poll names no history");
+        assert!(!end(1, 7).proves_a_record(9), "the topic was made again");
+        assert!(!end(0, 7).proves_a_record(7), "the probe saw no record");
+    }
+
+    #[test]
+    fn given_one_history_when_the_ends_differ_should_take_the_higher_one() {
+        // The probe can predate the last records, and a new primary can lag them.
+        assert_eq!(end(3, 7).newest(end(5, 7)), Some(5));
+        assert_eq!(end(5, 7).newest(end(3, 7)), Some(5));
+        assert_eq!(end(0, 7).newest(end(0, 7)), Some(0));
+    }
+
+    #[test]
+    fn given_an_unknown_history_when_the_ends_differ_should_take_the_higher_one() {
+        assert_eq!(end(3, 0).newest(end(5, 7)), Some(5));
+        assert_eq!(end(5, 7).newest(end(3, 0)), Some(5));
+    }
+
+    #[test]
+    fn given_a_topic_made_again_after_the_probe_should_take_the_end_of_the_new_one() {
+        assert_eq!(end(42, 7).newest(end(1, 9)), Some(1));
+    }
+
+    #[test]
+    fn given_a_node_that_still_serves_the_old_topic_should_take_no_end() {
+        assert_eq!(end(1, 9).newest(end(42, 7)), None);
     }
 }

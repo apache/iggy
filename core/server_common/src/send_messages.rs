@@ -716,18 +716,12 @@ pub fn decode_prepare_slice(bytes: &[u8]) -> Result<BatchRef<'_>, IggyError> {
 /// Like [`decode_prepare_slice`] but skips the per-message checksum
 /// verification and batch-checksum recompute.
 ///
-/// It extracts only the header meta. Every cheap structural check (length, 16-byte alignment, `size` bounds, and
-/// `size` describing the batch exactly) is still enforced.
+/// It checks alignment, header fields and lengths without walking the frames.
 ///
-/// INVARIANT: `bytes` MUST be node-local self-stamped -
-/// [`stamp_prepare_for_persistence`] recomputed the batch checksum over the
-/// exact blob on the local node - or already integrity-checked at network
-/// ingress. The partition `PrepareHeader` identity covers only the header; its
-/// body checksum is zero. Replicated and repaired message batches are
-/// validated via [`decode_prepare_slice`] before the bytes reach any trusted
-/// decode. Calling this on unvalidated network bytes would let a corrupted blob
-/// pass undetected. The full-body per-message checksum pass dominates
-/// produce-path CPU, so trusted call sites that only read header meta skip it.
+/// Use only on batches this node admitted and stamped or already validated.
+/// The revision 27 prepare seal binds the stored message checksums. A
+/// receiver must also check those checksums against the payloads and verify
+/// the stamped batch before using this path, even for a sealed prepare.
 ///
 /// # Errors
 ///
@@ -1014,7 +1008,9 @@ mod tests {
     use super::*;
     use bytes::BufMut;
     use iggy_binary_protocol::requests::messages::{RawMessage, SendMessagesEncoder};
-    use iggy_binary_protocol::{Command, Operation, WireEncode, WireIdentifier, WirePartitioning};
+    use iggy_binary_protocol::{
+        Command, Operation, WireEncode, WireIdentifier, WirePartitioning, prepare_body_checksum,
+    };
     use iggy_common::Aes256GcmEncryptor;
     use std::hash::Hasher;
 
@@ -1742,6 +1738,37 @@ mod tests {
         assert_eq!(after.header.batch_length, before.header.batch_length);
         // Nothing that expects the blob after the header takes it for a batch.
         assert!(decode_prepare_slice(stamped.as_slice()).is_err());
+    }
+
+    #[test]
+    fn given_a_projected_send_when_its_primary_stamps_it_should_keep_its_body_checksum() {
+        let whole = prepare_with_messages(&sample_messages());
+        let placed = placed_prepare(&whole);
+        let whole = Message::try_from(whole).expect("prepare");
+        for projected in [whole, placed] {
+            let sealed = body_checksum(&projected);
+            let before = projected.as_slice().to_vec();
+
+            let (stamped, ..) =
+                stamp_prepare_for_persistence(projected, 900, 1_700_000_000_000_000)
+                    .expect("stamp");
+
+            assert_ne!(
+                stamped.as_slice(),
+                before.as_slice(),
+                "the stamp wrote nothing"
+            );
+            assert_eq!(body_checksum(&stamped), sealed);
+        }
+    }
+
+    fn body_checksum(prepare: &Message<PrepareHeader>) -> u128 {
+        prepare_body_checksum(
+            Operation::SendMessages,
+            prepare.header().client,
+            prepare.as_slice(),
+            prepare.header().size,
+        )
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub use traits::binary_transport::BinaryTransport;
 pub use traits::binary_transport::{
     BINARY_OPERATION_TIMEOUT, BinaryOperationLineage, IdleRoute, RoutedCount,
     binary_deadline_in_force, binary_operation_deadline, binary_operation_lineage,
-    with_binary_deadline, with_binary_lineage,
+    transient_retries_off, with_binary_deadline, with_binary_lineage, without_transient_retries,
 };
 pub use traits::binary_transport::{VsrSessionControl, VsrSessionSealed, decode_session_binding};
 pub use traits::client::Client;

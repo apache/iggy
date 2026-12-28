@@ -191,7 +191,7 @@ fn register_reply(client: u128, session: u64) -> Message<ReplyHeader> {
 
 /// No-op bus: `prepare_request` builds a prepare without ever sending, so
 /// every method is an unused stub.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct NoopBus;
 
 #[expect(

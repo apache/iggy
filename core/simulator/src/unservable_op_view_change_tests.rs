@@ -242,6 +242,10 @@ fn commit_two_sends(namespace: IggyNamespace) -> (Simulator, SimClient, u32, u64
     step_until(&mut sim, "a replica never applied both sends", |sim| {
         every_group(sim, |group| group.commit_min == committed_op)
     });
+    // Only the next prepare is lost. The first two reached the device before the crash.
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
     (sim, client, first_view, committed_op)
 }
 
@@ -485,6 +489,10 @@ fn given_a_backup_that_knows_a_lost_commit_when_the_group_restarts_should_commit
     });
     let first_view = group(&sim, PRIMARY).unwrap().view;
 
+    // The empty WAL and its directory predate the unsynced send.
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
     // The prepare reaches the acker only. The commit heartbeat reaches both.
     for holder in [PRIMARY, ACKER] {
         set_link_drops(&mut sim, holder, KNOWER, Some(is_group_prepare));
@@ -508,7 +516,7 @@ fn given_a_backup_that_knows_a_lost_commit_when_the_group_restarts_should_commit
         sim.replica_crash(holder);
     }
     for holder in [PRIMARY, ACKER] {
-        sim.replica_restart_losing_unsynced_messages(holder);
+        sim.replica_restart(holder);
         set_link_drops(&mut sim, holder, KNOWER, None);
         set_link_drops(&mut sim, KNOWER, holder, None);
     }

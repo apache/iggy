@@ -79,6 +79,7 @@ where
             let _: Option<StagedSegmentMeta> = memo.adopted.remove(&entry.frontier);
         }
         Ok(SegmentSpillJob {
+            storage: self.storage(),
             disk_io: self.disk_io(),
             placed: self.keeps_long_term_log(),
             partition_dir,
@@ -89,11 +90,13 @@ where
     }
 
     pub(crate) async fn spill_transfer_segment(
-        &self,
+        &mut self,
         entry: &consensus::StateArtifact,
         bytes: Vec<u8>,
         prefix: Option<SeededPrefix>,
     ) -> Result<StagedSegmentMeta, SpillError> {
+        // A cancelled install can still consume or sweep these staging names.
+        self.settle_inline_install_io().await;
         let spilled = self
             .plan_segment_spill(entry, bytes, prefix)?
             .run(&Cell::new(false))
@@ -173,7 +176,7 @@ where
             .map(|(entry, index)| (index, *entry, self.held_segment(entry)))
             .collect();
         Some(ReuseScanJob {
-            disk_io: self.disk_io(),
+            storage: self.storage(),
             placed: self.keeps_long_term_log(),
             partition_dir,
             namespace_raw: self.consensus().group(),
@@ -305,10 +308,10 @@ where
                     return false;
                 };
                 let placed = self.keeps_long_term_log();
-                let disk_io = self.disk_io();
+                let storage = self.storage();
                 let read =
                     self.spawn_local_work(prefix_read_stopped, move |cancelled| async move {
-                        read_segment_prefix(&log_path, entry, len, placed, &cancelled, disk_io)
+                        read_segment_prefix(&log_path, entry, len, placed, &cancelled, storage)
                             .await
                     });
                 if let Some(session) = self.transfer_mut() {
@@ -362,6 +365,12 @@ where
         stopped: fn() -> T,
         work: impl FnOnce(Rc<Cell<bool>>) -> F + 'static,
     ) -> LocalWork<T> {
+        if self.inline_install_io_pending() {
+            let local = LocalWork::default();
+            *local.result.borrow_mut() = Some(stopped());
+            self.notify_io();
+            return local;
+        }
         let (ended, receiver) = futures::channel::oneshot::channel::<()>();
         let previous = self.staging_work_ended.replace(receiver);
         let slot = self.transfer().map(|session| session.slot.clone());

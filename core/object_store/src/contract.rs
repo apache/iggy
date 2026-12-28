@@ -180,6 +180,7 @@ macro_rules! if_match_contract_cases {
     ($callback:ident) => {
         $callback! {
             given_a_stale_etag_when_putting_if_match_should_refuse_and_keep_object,
+            given_a_replaced_object_when_deleting_if_match_should_keep_the_new_version,
             given_racing_puts_when_putting_if_match_should_let_one_win,
             given_the_etag_a_put_returned_when_putting_if_match_should_replace_the_object,
         }
@@ -1182,6 +1183,47 @@ async fn race_puts(store: &impl ObjectStore, key: &str, condition: PutOptions) {
         _ => panic!("one put must win and the other must fail as PreconditionFailed: {results:?}"),
     };
     assert_eq!(read_all(store, key).await, winner);
+}
+
+/// A delayed delete must leave the replacement in place, even after a retry.
+pub async fn given_a_replaced_object_when_deleting_if_match_should_keep_the_new_version(
+    store: &impl ObjectStore,
+    root: &str,
+) {
+    let key = format!("{root}/retired");
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"old"),
+        &PutOptions::default(),
+    )
+    .await;
+    let old = store.head(&key).await.expect("old head").etag;
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"new bytes"),
+        &PutOptions::default(),
+    )
+    .await;
+    assert!(matches!(
+        store.delete_if_match(&key, &old).await,
+        Err(ObjectStoreError::PreconditionFailed { .. })
+    ));
+    let current = store.get_range(&key, 0..9).await.expect("replacement");
+    assert_eq!(&current.bytes[..], b"new bytes");
+    store
+        .delete_if_match(&key, &current.etag)
+        .await
+        .expect("matching delete");
+    assert!(matches!(
+        store.head(&key).await,
+        Err(ObjectStoreError::NotFound { .. })
+    ));
+    store
+        .delete_if_match(&key, &current.etag)
+        .await
+        .expect("repeated delete");
 }
 
 /// An `IfMatch` put replaces only the object of its etag, as a range read
