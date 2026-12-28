@@ -646,10 +646,12 @@ counters `remote_read_block_hits_total`, `remote_read_block_misses_total`,
 segment's `.index`, that left because their partition was over its limit, and the gauges `remote_read_cache_bytes` and
 `remote_read_held_bytes`, show what the cache of each shard does.
 
-A replica rebuilt by state transfer gets only the records of the segments
-that the store holds, and reads those segments from the store. A replica that
-cannot read its store waits for it before it rebuilds a tiered partition, and
-stays behind its group until then.
+During state transfer, only the contiguous prefix of stored segments can travel
+as chain records alone. That prefix includes segments already evicted from the
+donor and segments still on disk whose remote log and index pass the final
+version check. At the first failed check, the donor sends the available local
+log bytes for that segment and the segments after it. The receiver needs the
+object store to read segments transferred as records alone.
 
 Each partition of a tiered topic also has a manifest object,
 `<prefix>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`.
