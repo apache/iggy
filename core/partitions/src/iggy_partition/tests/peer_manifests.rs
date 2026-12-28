@@ -885,6 +885,61 @@ async fn given_a_successor_that_merged_across_the_committed_trim_point_when_rewi
     assert_eq!(partition.committed_peer_manifest(), Some(&passed));
 }
 
+/// The retired writer merged two segments that the successor took as they
+/// were, and the successor merged its first two segments across the
+/// shadow's trim point. The retired writer's merged segment ends past the
+/// successor's, so the rewind drops it too: kept, it would refuse the
+/// successor's manifests after the successor trims its merged segment.
+#[compio::test]
+async fn given_a_retired_merge_past_a_successor_merge_across_the_trim_point_when_rewinding_should_drop_it_and_follow_the_successors_trim()
+ {
+    let keyed = |mut manifest: PartitionManifest| {
+        manifest.segments_keyed_by_both_offsets = true;
+        manifest
+    };
+    let retired = written_by(
+        RETIRED_WRITER,
+        keyed(manifest_of(Some(9), &[(10, 29), (30, 39)])),
+    );
+    let (_directory, mut partition) = committed_follower(&retired);
+    let merged = written_by(
+        SUCCESSOR_WRITER,
+        keyed(manifest_of(None, &[(0, 19), (20, 29), (30, 34)])),
+    );
+
+    let rewind = partition
+        .peer_rewind_requests(&merged, 30, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rewind.dropped, 2,
+        "the merged segment ends past the successor's"
+    );
+    assert_eq!(rewind.requests.len(), 1, "the rewind alone");
+    assert!(matches!(
+        rewind.refused,
+        Some(PeerManifestCommitError::Refused(PeerManifestRefusal::Gap {
+            start_offset: 0
+        }))
+    ));
+    commit_requests(&mut partition, 10, &rewind.requests);
+    assert_eq!(
+        partition.committed_peer_manifest(),
+        Some(&written_by(
+            SUCCESSOR_WRITER,
+            keyed(manifest_of(Some(9), &[]))
+        ))
+    );
+
+    let passed = written_by(
+        SUCCESSOR_WRITER,
+        keyed(manifest_of(Some(19), &[(20, 29), (30, 34)])),
+    );
+    let requests = partition.peer_manifest_requests(&passed, 2).unwrap();
+    commit_requests(&mut partition, 11, &requests);
+    assert_eq!(partition.committed_peer_manifest(), Some(&passed));
+}
+
 /// A rewind that the primary proposed twice commits once: the second finds
 /// the log of the writer it hands the log to, and keeps the successor's
 /// segments. A rewind that lists or changes segments is no rewind.

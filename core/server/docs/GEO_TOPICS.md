@@ -2239,7 +2239,9 @@ while the manifest that the shadow committed differs from the one in the bucket,
 of the shadow does not read what the rebuilt cluster lists at or below the shadow's trim point.
 Once the rebuilt cluster trims as far, the two agree again. A segment that the rebuilt cluster
 merged across the shadow's trim point would bring trimmed offsets back, so the shadow commits no
-manifest that lists it, and follows the rebuilt cluster again once it trims that segment.
+manifest that lists it, and follows the rebuilt cluster again once it trims that segment. If the
+shadow drops the lost cluster's segments in the meantime, it keeps only those that the rebuilt
+cluster trims or lists as they are once it trims that segment.
 
 A peer follows the recovery record from the lost cluster to its successor. It skips this lookup if the bucket identity already matches the cluster that its shadow streams follow. If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
 

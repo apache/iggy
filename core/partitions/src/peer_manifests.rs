@@ -50,7 +50,11 @@
 //! successor still lists. Until the successor trims as far, the primary
 //! commits the successor's manifest without the segments that end at or
 //! below the committed trim point, so the committed manifest differs from
-//! the fetched one for that while.
+//! the fetched one for that while. A segment that the successor merged
+//! across the committed trim point keeps the primary from committing the
+//! successor's manifests until the successor trims it, so a rewind then
+//! keeps only the segments that the successor lists as they are once it
+//! does.
 //!
 //! The machine holds the last applied manifest whole. The partition's peer
 //! log follows it after every change, and again whenever the partition
@@ -362,12 +366,21 @@ pub(crate) fn deltas(
 
 /// The rewind of `applied` toward `fetched`, a manifest of the successor of
 /// the writer that an origin recovery retired, and the manifest it leaves:
-/// it keeps the segments that end below `keep_below`. The retired writer can
-/// have merged segments below `keep_below` after the successor read the
-/// store, which the successor lists as they were, so when those kept
-/// segments do not take `fetched`, it keeps only the ones that `fetched`
-/// trims or lists as they are, if that log takes it. `None` when it keeps
-/// every segment.
+/// it keeps the segments that end below `keep_below`, when that log takes
+/// `fetched`. The retired writer can have merged segments below
+/// `keep_below` after the successor read the store, which the successor
+/// lists as they were, so otherwise it keeps only the ones that `fetched`
+/// trims or lists as they are.
+///
+/// No log takes a `fetched` whose first segment crosses its trim point,
+/// see [`trimmed_as_committed`], until the successor trims that segment.
+/// The rewind then keeps only the segments that the successor's manifest
+/// after that trim trims or lists as they are. A kept segment that ends
+/// past the crossing one and that the successor lists otherwise, as one
+/// that the retired writer merged across its end, would refuse the
+/// successor's manifests until the successor trims past it too.
+///
+/// `None` when it keeps every segment.
 fn rewind_toward(
     applied: &PartitionManifest,
     fetched: &PartitionManifest,
@@ -378,16 +391,34 @@ fn rewind_toward(
         .iter()
         .take_while(|segment| segment.end_offset < keep_below)
         .count();
-    let shared = below.min(shared_prefix(applied, fetched));
-    let bounded = rewind_keeping(applied, below, fetched.writer.cluster_uid)?;
-    let (rewind, rewound) = if shared < below && !takes(&bounded.1, fetched) {
-        rewind_keeping(applied, shared, fetched.writer.cluster_uid)
-            .filter(|(_, rewound)| takes(rewound, fetched))
-            .unwrap_or(bounded)
-    } else {
+    let writer = fetched.writer.cluster_uid;
+    let bounded = rewind_keeping(applied, below, writer)?;
+    let (rewind, rewound) = if takes(&bounded.1, fetched) {
         bounded
+    } else {
+        let settled = past_crossing_segment(fetched);
+        let shared = below.min(shared_prefix(applied, settled.as_ref().unwrap_or(fetched)));
+        rewind_keeping(applied, shared, writer)?
     };
     (rewound.segments.len() < applied.segments.len()).then_some((rewind, rewound))
+}
+
+/// What `manifest` lists once its first segment, which crosses its trim
+/// point, is trimmed: the trim point moves to the end of that segment.
+/// `None` when no segment crosses the trim point, as in every manifest but
+/// one that [`trimmed_as_committed`] trimmed.
+fn past_crossing_segment(manifest: &PartitionManifest) -> Option<PartitionManifest> {
+    let crossing = manifest
+        .segments
+        .first()
+        .filter(|segment| Some(segment.start_offset) <= manifest.trim_point)?;
+    let trim_point = Some(crossing.end_offset);
+    Some(PartitionManifest {
+        floor: manifest.floor.max(trim_point),
+        trim_point,
+        segments: manifest.segments[1..].to_vec(),
+        ..manifest.clone()
+    })
 }
 
 /// The rewind of `applied` that keeps its first `kept` segments and hands
@@ -665,12 +696,17 @@ where
     /// rewound log takes it, numbered from `first_request`. When the kept
     /// segments do not take `fetched`, as after the retired writer merged
     /// some of them, the rewind drops every segment from the first one that
-    /// `fetched` lists otherwise, if the log that leaves takes it. The rewind
-    /// keeps the committed trim point, and while it is above the one of
-    /// `fetched`, the requests commit `fetched` trimmed up to it, see
-    /// [`Self::peer_manifest_trimmed_as_committed`]. `None` when the rewind
-    /// would drop no segment, and when `fetched` names no writer or the one
-    /// of the committed manifest, whose rewind the machine refuses.
+    /// `fetched` lists otherwise. The rewind keeps the committed trim point,
+    /// and while it is above the one of `fetched`, the requests commit
+    /// `fetched` trimmed up to it, see
+    /// [`Self::peer_manifest_trimmed_as_committed`]. A segment that the
+    /// successor merged across that trim point keeps the rewound log from
+    /// taking it, and the rewind then drops every segment from the first one
+    /// that the successor lists otherwise once it trims that segment, so the
+    /// log takes the successor's manifests from that trim on. `None` when
+    /// the rewind would drop no segment, and when `fetched` names no writer
+    /// or the one of the committed manifest, whose rewind the machine
+    /// refuses.
     ///
     /// The caller passes a `keep_below` only for a committed manifest of a
     /// writer that an origin recovery retired, and a `fetched` of its
