@@ -617,6 +617,11 @@ fn given_four_voters_with_one_down_and_one_drained_when_shedding_should_count_th
         let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
         let namespace = IggyNamespace::new(1, 1, 0);
         insert_led_partition(&shard, namespace);
+        shard.plane.metadata().mux_stm.streams().seed_maintenance(
+            SOURCE,
+            (1 << VOTERS) - 1,
+            MAINTENANCE_OP,
+        );
         shard.bus.links_down.set(1 << OFFLINE);
         set_overloaded(&shard, true);
         shard.tick_primary_shedding();
@@ -628,6 +633,9 @@ fn given_four_voters_with_one_down_and_one_drained_when_shedding_should_count_th
             expected,
             "drained answer {drained_answer:#04x}"
         );
+        if expected == 1 {
+            assert_eq!(handed_off_transfer(&shard).target, TARGET);
+        }
     }
 }
 
@@ -999,4 +1007,273 @@ fn given_a_forced_handoff_when_the_credit_returns_should_forget_it_while_the_nod
 
     assert_eq!(shard.forced_handoffs.borrow().len(), 0);
     assert!(shedding(&shard), "the overload keeps the pass");
+}
+
+/// A forced handoff must pick only a member that answered this pass with a
+/// healthy voting copy, never a silent peer that still sits in the consensus
+/// quorum window or an unavailable or drained peer.
+#[test]
+fn given_a_lapsed_primary_with_a_silent_peer_when_forcing_a_handoff_should_pick_only_a_voter_that_answered()
+ {
+    // Silent election-next peer (`SOURCE`) with healthy declining `TARGET`.
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    lapse_admission(&shard);
+    pass_with_declines(&shard, namespace, &[TARGET]);
+    assert_eq!(handed_off_transfer(&shard).target, TARGET);
+
+    // Unavailable peer (`SOURCE`) with healthy declining `TARGET`.
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    grant_quorum_lease(
+        partitions.get_by_ns(&namespace).unwrap().consensus(),
+        PlaneKind::Partitions,
+    );
+    lapse_admission(&shard);
+    shard.tick_primary_shedding();
+    answer_heartbeats(
+        &shard,
+        &[SOURCE],
+        CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING,
+    );
+    answer_heartbeats(&shard, &[TARGET], CommitReplyEntry::LEAVING);
+    for _ in 0..=heartbeat_answer_wait(&shard, namespace) {
+        shard.tick_primary_handoff();
+        partitions.tick_clock().advance();
+    }
+    assert_eq!(handed_off_transfer(&shard).target, TARGET);
+
+    // Drained `SOURCE` supplies quorum while `TARGET` is silent: force none.
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, namespace);
+    shard.plane.metadata().mux_stm.streams().seed_maintenance(
+        SOURCE,
+        STATIC_ROSTER,
+        MAINTENANCE_OP,
+    );
+    lapse_admission(&shard);
+    pass_with_declines(&shard, namespace, &[SOURCE]);
+    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
+}
+
+/// Another shard can clear overload between `tick_primary_shedding` and
+/// `tick_primary_handoff` on the same tick. Once neither overload nor a full
+/// admission lapse holds, the handoff step must start no transfer and spend
+/// no forced-handoff allowance.
+#[test]
+fn given_an_overloaded_node_that_recovers_mid_tick_when_ticking_handoff_should_start_no_transfer() {
+    for (sub_lapse, reply_flags) in [(false, 0), (true, CommitReplyEntry::LEAVING)] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        let partitions = shard.plane.partitions();
+        grant_quorum_lease(
+            partitions.get_by_ns(&namespace).unwrap().consensus(),
+            PlaneKind::Partitions,
+        );
+        credit_admission(&shard);
+        if sub_lapse {
+            let short_lapse =
+                shard.bus.monotonic_now() + FRESHNESS_WINDOW + ADMISSION_LAPSE_HANDOFF_AFTER / 2;
+            shard.bus.now.set(Some(short_lapse));
+        }
+        set_overloaded(&shard, true);
+        shard.tick_primary_shedding();
+        answer_heartbeats(&shard, &[SOURCE, TARGET], reply_flags);
+        for _ in 0..=heartbeat_answer_wait(&shard, namespace) {
+            partitions.tick_clock().advance();
+        }
+
+        // Sibling shard clears overload before `tick_primary_handoff` runs.
+        set_overloaded(&shard, false);
+        shard.tick_primary_handoff();
+
+        assert_eq!(
+            transfers_pending(&shard, &[namespace]),
+            0,
+            "sub_lapse={sub_lapse}"
+        );
+        assert_eq!(
+            shard.forced_handoffs.borrow().len(),
+            0,
+            "sub_lapse={sub_lapse}"
+        );
+    }
+}
+
+/// Reopening admission out of a sustained lapse via a held probe, or while the
+/// not-ready metadata reply fails to leave, must still report not ready once
+/// on the next metadata probe so the coordinator does not ban the node.
+#[compio::test]
+async fn given_a_lapsed_credit_reopened_without_sending_not_ready_when_probed_again_should_still_answer_not_ready()
+ {
+    // Subcase 1: admission reopens from `credit_held_probe` while lapsed.
+    let (peer, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = peer.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    let answer = async |peer: &TestShard, probe| {
+        peer.on_primary_rebalance(probe, Vec::new()).await;
+        peer.bus.sent.borrow().last().unwrap().1.ready
+    };
+    assert_eq!(answer(&peer, probe).await, 1);
+    probe.nonce += 1;
+    assert_eq!(answer(&peer, probe).await, 1);
+    assert!(peer.partition_admission_open());
+
+    // Refresh `received_probe` near the end of the credit window with an
+    // unapplied commit so `held_probe` carries fresh evidence into the lapse.
+    let base = peer.bus.monotonic_now();
+    peer.bus.now.set(Some(
+        base + FRESHNESS_WINDOW.saturating_sub(Duration::from_secs(2)),
+    ));
+    probe.nonce += 1;
+    probe.commit = 1;
+    assert_eq!(answer(&peer, probe).await, 1);
+
+    let before_handoff = base + FRESHNESS_WINDOW + Duration::from_secs(1);
+    peer.bus.now.set(Some(before_handoff));
+    probe.nonce += 1;
+    assert_eq!(answer(&peer, probe).await, 1);
+    assert!(!peer.partition_admission_open());
+
+    // Cross the lapse threshold, apply commit 1, and let `credit_held_probe`
+    // reopen credit without sending any `MetadataReply`.
+    peer.bus.now.set(Some(
+        base + FRESHNESS_WINDOW + ADMISSION_LAPSE_HANDOFF_AFTER,
+    ));
+    peer.plane.metadata().applied_frontier().advance(1);
+    peer.tick_primary_rebalance().await;
+    assert!(peer.partition_admission_open());
+
+    probe.nonce += 1;
+    assert_eq!(
+        answer(&peer, probe).await,
+        0,
+        "first probe after held-probe reopen must still report not ready"
+    );
+    probe.nonce += 1;
+    assert_eq!(answer(&peer, probe).await, 1);
+
+    // Subcase 2: `send_rebalance` fails on the reply that reopened credit.
+    let (peer, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = peer.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    assert_eq!(answer(&peer, probe).await, 1);
+    probe.nonce += 1;
+    assert_eq!(answer(&peer, probe).await, 1);
+
+    peer.bus.now.set(Some(
+        peer.bus.monotonic_now() + FRESHNESS_WINDOW + ADMISSION_LAPSE_HANDOFF_AFTER,
+    ));
+    probe.nonce += 1;
+    assert_eq!(answer(&peer, probe).await, 0);
+
+    peer.bus.disconnected.set(true);
+    let sent_before = peer.bus.sent.borrow().len();
+    probe.nonce += 1;
+    peer.on_primary_rebalance(probe, Vec::new()).await;
+    assert_eq!(peer.bus.sent.borrow().len(), sent_before);
+    assert!(peer.partition_admission_open());
+
+    peer.bus.disconnected.set(false);
+    probe.nonce += 1;
+    assert_eq!(
+        answer(&peer, probe).await,
+        0,
+        "next probe after failed not-ready send must still report not ready"
+    );
+    probe.nonce += 1;
+    assert_eq!(answer(&peer, probe).await, 1);
+}
+
+/// Delete and recreate `namespace` on `shard` as a fresh primary incarnation
+/// at view 0, returning its new `created_revision`.
+fn recreate_led_partition(shard: &TestShard, namespace: IggyNamespace) -> u64 {
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_delete_topic(namespace);
+    insert_led_partition(shard, namespace);
+    shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision()
+}
+
+/// Deleting and recreating a partition at the same `IggyNamespace` starts a
+/// new incarnation. Handoff waits, expired-drain probes, and forced-handoff
+/// allowances of the old incarnation must never act on the new one.
+#[test]
+fn given_a_recreated_partition_when_old_handoff_settles_or_lapse_forces_should_isolate_incarnations()
+ {
+    let namespace = IggyNamespace::new(1, 1, 0);
+
+    // Unexpired handoff on R1 replaced by R2 must end without requeuing R2.
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, namespace);
+    let r1 = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    set_overloaded(&shard, true);
+    shard.tick_primary_shedding();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    assert_eq!(transfers_pending(&shard, &[namespace]), 1);
+
+    let r2 = recreate_led_partition(&shard, namespace);
+    assert_ne!(r2, r1);
+    shard.tick_primary_handoff();
+    assert_eq!(transfers_pending(&shard, &[namespace]), 0);
+    assert!(!shedding(&shard));
+
+    // Expired handoff on R1 replaced by R2 while lapsed must not probe R2.
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, namespace);
+    lapse_admission(&shard);
+    shard.tick_primary_shedding();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    let request = handed_off_transfer(&shard);
+
+    let r2 = recreate_led_partition(&shard, namespace);
+    assert_ne!(r2, request.created_revision);
+    shard.bus.now.set(Some(request.expires_at));
+    shard.tick_primary_handoff();
+    let consensus = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus();
+    assert_eq!(consensus.status(), Status::Normal);
+
+    // R2 still gets its own forced handoff within the same lapse after R1 used its allowance.
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, namespace);
+    let r1 = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    lapse_admission(&shard);
+    pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+    assert_eq!(handed_off_transfer(&shard).created_revision, r1);
+
+    let r2 = recreate_led_partition(&shard, namespace);
+    assert_ne!(r2, r1);
+    shard.tick_primary_handoff();
+    assert!(!shedding(&shard));
+    await_next_pass(&shard);
+    pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+    assert_eq!(handed_off_transfer(&shard).created_revision, r2);
 }

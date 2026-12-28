@@ -487,18 +487,19 @@ impl AppliedFrontier {
     /// ran out, in nanoseconds. `None` while the storage is unverified and no
     /// credit came since.
     fn partition_freshness_ran_out_ns(&self, freshness: &PartitionFreshness) -> Option<u64> {
+        if !self.storage_verified() {
+            return None;
+        }
         let until = freshness.until_ns.load(Ordering::Acquire);
         if until != 0 {
             Some(until)
-        } else if self.storage_verified() {
+        } else {
             Some(
                 freshness
                     .awaited_since_ns
                     .load(Ordering::Acquire)
                     .saturating_add(duration_ns(freshness.window)),
             )
-        } else {
-            None
         }
     }
 }
@@ -967,6 +968,24 @@ mod tests {
             "the next credit opens the closed admission again"
         );
         assert!(frontier.partition_requests_allowed(now));
+    }
+
+    #[test]
+    fn given_credited_frontier_when_storage_becomes_unverified_should_report_no_lapse() {
+        let epoch = Instant::now();
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        assert!(frontier.credit_partition_freshness(epoch, Duration::ZERO));
+        let past_expiry = epoch + Duration::from_secs(10);
+        assert!(
+            frontier
+                .partition_freshness_lapsed_for(past_expiry)
+                .is_some()
+        );
+
+        frontier.begin_storage_verification();
+        assert_eq!(frontier.partition_freshness_lapsed_for(past_expiry), None);
+        assert_eq!(frontier.partition_freshness_ran_out_at(past_expiry), None);
     }
 
     /// Stands in for a woken reader: waking takes the frontier's waiter lock,
