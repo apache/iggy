@@ -1,9 +1,9 @@
 ---
 title: External Authentication
-description: "Delegate logins with unknown usernames or personal access tokens to an HTTP service that maps callers to existing Iggy accounts."
+description: "Delegate logins with unknown usernames or personal access tokens to an HTTP service that maps callers to existing Apache Iggy accounts."
 ---
 
-An external authentication callout delegates a login decision to an HTTP service. Iggy calls it only when the submitted credential is not valid locally: a username that does not exist locally, or a personal access token that does not validate locally. `credential_types` selects which of the two the service gets. That covers unknown, expired and deleted tokens. An empty token does not go to the service. A wrong password for a local user never falls back to the service. Unknown and expired tokens both go to the service, so the response time does not tell them apart.
+An external authentication callout delegates a login decision to an HTTP service. Apache Iggy calls it only when the submitted credential is not valid locally: a username that does not exist locally, or a personal access token that does not validate locally. `credential_types` selects which of the two the service gets. That covers unknown, expired and deleted tokens. An empty token does not go to the service. A wrong password for a local user never falls back to the service. Unknown and expired tokens both go to the service, so the response time does not tell them apart.
 
 An Iggy token that expired or was deleted reaches the service in cleartext, like an unknown one. This includes a token that you revoked because it leaked, and every token of a deactivated or deleted user, because deactivation and deletion remove the tokens of the user. The service must not accept tokens that Iggy issued, or such a token can sign in again.
 

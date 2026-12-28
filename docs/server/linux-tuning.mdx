@@ -1,6 +1,6 @@
 ---
 title: Linux tuning
-description: "Prepare Linux hosts and cloud VMs for Iggy: the build, the allocator and huge pages, writeback, storage, network and CPU placement, with measured results and experiments."
+description: "Prepare Linux hosts and cloud VMs for Apache Iggy: the build, the allocator and huge pages, writeback, storage, network and CPU placement, with measured results and experiments."
 ---
 
 Host settings affect production latency and benchmark results. The tables identify what changed in recorded runs, including the host and workload where known. Treat other tuning suggestions as experiments. Start from the distribution defaults, change one setting at a time and keep it only if your measurements support it.
@@ -71,7 +71,7 @@ The shell's limits are not necessarily the service's limits. For a running proce
 
 ## Build for the host CPU
 
-Measure and deploy a release build. Use the same build profile for every run you compare. The release profile of the Iggy workspace sets `lto = true` and `codegen-units = 1`.
+Measure and deploy a release build. Use the same build profile for every run you compare. The release profile of the Apache Iggy workspace sets `lto = true` and `codegen-units = 1`.
 
 `-C target-cpu` instructs rustc to generate code specifically for a particular processor, and `native` selects the processor of the build host. `rustc --print target-cpus` lists the valid names and the default CPU of the current target. The Iggy repository's standard performance suite builds the server with `RUSTFLAGS="-C target-cpu=native"`:
 

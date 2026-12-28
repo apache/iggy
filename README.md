@@ -64,7 +64,7 @@
 
 ## What is Apache Iggy?
 
-**Iggy** is a persistent message streaming platform written in Rust, supporting QUIC, WebSocket, TCP (custom binary specification) and HTTP (regular REST API) transport protocols, **capable of processing millions of messages per second at ultra-low latency**.
+**Apache Iggy™** is a persistent message streaming platform written in Rust, supporting QUIC, WebSocket, TCP (custom binary specification) and HTTP (regular REST API) transport protocols, **capable of processing millions of messages per second at ultra-low latency**.
 
 Iggy provides **exceptionally high throughput and performance** while utilizing minimal computing resources.
 
@@ -621,3 +621,7 @@ Use the [benchmark host checklist](core/bench/README.md#host-preparation) for pr
 ## Contributing
 
 Please see [Contributing](CONTRIBUTING.md)
+
+## Trademarks
+
+Apache Iggy, Iggy, Apache, the Apache feather logo, and the Apache Iggy logo are trademarks or registered trademarks of The Apache Software Foundation in the United States and other countries. All other marks mentioned may be trademarks or registered trademarks of their respective owners.

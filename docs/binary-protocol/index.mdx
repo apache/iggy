@@ -3,7 +3,7 @@ title: Binary Protocol
 description: "Binary protocol 0.12.2: one wire format across TCP, QUIC and WebSocket, covering both the client and replica planes."
 ---
 
-Iggy speaks one binary protocol over its three binary transports: TCP, QUIC, and WebSocket. Commands, responses, data models, and status codes are the same on all of them. The HTTP transport is separate: it exposes JSON REST endpoints for a subset of these operations, listed in [server.http](https://github.com/apache/iggy/blob/server-0.10.0/core/server/server.http).
+Apache Iggy speaks one binary protocol over its three binary transports: TCP, QUIC, and WebSocket. Commands, responses, data models, and status codes are the same on all of them. The HTTP transport is separate: it exposes JSON REST endpoints for a subset of these operations, listed in [server.http](https://github.com/apache/iggy/blob/server-0.10.0/core/server/server.http).
 
 Server 0.10.0 accepts client protocol 0.12.2. Clients send the packed protocol version during login. The server checks it against the accepted range before verifying credentials. See [Connection lifecycle](/docs/binary-protocol/connection-lifecycle).
 

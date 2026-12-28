@@ -6,7 +6,7 @@
   </picture>
 </div>
 
-# Go SDK for Iggy
+# Go SDK for Apache Iggy
 
 Official Go client SDK for [Apache Iggy](https://iggy.apache.org) message streaming.
 

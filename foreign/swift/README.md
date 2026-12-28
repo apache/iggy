@@ -6,7 +6,7 @@
   </picture>
 </div>
 
-# Swift SDK for Iggy
+# Swift SDK for Apache Iggy
 
 [apache/iggy-swift-sdk](https://github.com/apache/iggy-swift-sdk) is a mirror of
 [apache/iggy/foreign/swift](https://github.com/apache/iggy/tree/master/foreign/swift).
