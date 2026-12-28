@@ -25,8 +25,8 @@
 //! manual WebSocket frame parser with the compio-native stack:
 //!
 //! 1. TCP accept (already done by listener) gives us a `TcpStream`.
-//! 2. `compio_tls::TlsAcceptor::accept` (server) or `TlsConnector::connect`
-//!    (client) drives the rustls handshake.
+//! 2. `compio_tls::TlsAcceptor::accept_compat` (server) or
+//!    `TlsConnector::connect_compat` (client) drives the rustls handshake.
 //! 3. `compio_ws::accept_async` (server) or `compio_ws::client_async`
 //!    (client) runs the WebSocket HTTP-Upgrade exchange over the
 //!    encrypted channel. No subprotocol negotiation: the bus accepts any
@@ -39,15 +39,12 @@
 //!
 //! # Cancel safety
 //!
-//! Same `compio_ws` 0.3.1 narrow hazard as `super::ws`:
-//! `WebSocketStream::read` awaits on `fill_read_buf` (cancel-safe; bytes
-//! survive in the underlying compio-tls `AsyncStream`'s read buffer and
-//! tungstenite's parser state) or on `flush` after a successful sync
-//! decode (drops drop the just-decoded `Message`, parser has advanced).
-//! Pure consensus traffic on a healthy connection has an empty write
-//! buffer and `flush` resolves synchronously. See `super::ws` for the
-//! full analysis and the `compio_ws` 0.4 fix path. See `super::tcp_tls`
-//! for the TLS-layer rationale.
+//! The pump drops a `ws.read()` that loses its `select!`. As in
+//! `super::ws`, that loses no message: `compio_ws` 0.4 keeps a decoded
+//! `Message` in the stream until a read returns it. A canceled TLS read
+//! loses no bytes either: `futures-rustls` copies plaintext out only on
+//! the poll that returns `Ready`, and `tests/tls_cancel_safe.rs` pins
+//! that.
 //!
 //! Sends are run to completion outside any `select!`. The token signals
 //! the *start* of close, never cancels an in-flight send.
@@ -60,7 +57,7 @@
 //! two structural copies on the WSS plane (the same as the prior
 //! hand-rolled implementation).
 
-use super::tls::TlsRole;
+use super::tls::{TlsRole, with_tls_buffers};
 use super::ws::decode_consensus_frame;
 use super::{ActorContext, TransportConn};
 use crate::lifecycle::BusMessage;
@@ -258,13 +255,19 @@ impl TransportConn for WssTransportConn {
 /// encrypted [`TlsStream`].
 async fn tls_handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
     match role {
-        TlsRole::Server(cfg) => TlsAcceptor::from(cfg).accept(stream).await,
+        TlsRole::Server(cfg) => {
+            TlsAcceptor::from(cfg)
+                .accept_compat(with_tls_buffers(stream))
+                .await
+        }
         TlsRole::Client {
             config,
             server_name,
         } => {
             let domain = server_name.to_str();
-            TlsConnector::from(config).connect(&domain, stream).await
+            TlsConnector::from(config)
+                .connect_compat(&domain, with_tls_buffers(stream))
+                .await
         }
     }
 }
