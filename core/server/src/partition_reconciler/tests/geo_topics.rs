@@ -668,6 +668,35 @@ async fn given_link_groups_of_peers_on_a_geo_link_topic_when_the_metadata_primar
     );
 }
 
+/// A metadata primary can lead for months while topics come and go, so it
+/// remembers only what it stored of topics and groups that metadata holds.
+#[compio::test]
+async fn given_a_geo_link_topic_with_a_puller_when_the_topic_is_deleted_should_forget_its_object_and_its_puller()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = geo_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "orders");
+    seed_geo_link_topic(&mux, 2, 0, "payments");
+    seed_create_consumer_group(&mux, 3, 0, 0, &link_group_name("dc-c"));
+    let shard = build_metadata_primary_shard(&config, mux);
+    seed_cluster_uid(&shard, OWN_CLUSTER_UID);
+    let objects = install_memory_topic_objects(&shard);
+    let key = topic_key(&shard, IggyNamespace::new(0, 0, 0));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let start = IggyTimestamp::now();
+
+    geo_topics_pass(&ctx, start).await;
+
+    assert_eq!(recorded_pullers(&objects, key), vec!["dc-c".to_owned()]);
+    assert_eq!(ctx.geo.geo_topics.remembered(), (1, 1));
+
+    seed_delete_topic(&shard.plane.metadata().mux_stm, 4, 0, 0);
+    geo_topics_pass(&ctx, after(start, Duration::from_secs(2))).await;
+
+    assert_eq!(ctx.geo.geo_topics.remembered(), (0, 0));
+}
+
 #[compio::test]
 async fn given_a_deposed_metadata_primary_when_its_sweep_runs_after_a_mode_and_cache_update_should_not_revert_the_object()
  {

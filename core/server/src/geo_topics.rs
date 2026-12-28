@@ -190,6 +190,14 @@ impl GeoTopics {
                 metadata_revision,
             )
         });
+        // Topics and groups come and go for as long as this node leads
+        // metadata, so it forgets those that committed metadata left.
+        state
+            .stored
+            .retain(|key, _| committed.objects.contains_key(key));
+        state
+            .recorded
+            .retain(|puller| committed.pullers.contains(puller));
         let puts: Vec<TopicObject> = committed
             .objects
             .values()
@@ -248,6 +256,13 @@ impl GeoTopics {
     #[cfg(test)]
     pub fn running(&self) -> bool {
         self.state.borrow().running.is_some()
+    }
+
+    /// How many topic objects and pullers this node remembers it stored.
+    #[cfg(test)]
+    pub fn remembered(&self) -> (usize, usize) {
+        let state = self.state.borrow();
+        (state.stored.len(), state.recorded.len())
     }
 }
 
