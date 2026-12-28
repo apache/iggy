@@ -652,3 +652,158 @@ async fn install_unassigned_owner(primary: &mut Primary, group_id: u32) {
     primary.partition.on_request(request, None).await;
     primary.commit().await;
 }
+
+#[compio::test]
+async fn given_busy_readers_when_folding_should_prepare_only_stable_rows_ahead_of_queued_stores() {
+    let mut primary = Primary::of(3);
+    primary.partition.set_places_batches(true);
+    let kind = ConsumerKind::Consumer;
+    primary.store(kind, CONSUMER, 5).await;
+    primary.commit().await;
+    primary.store(kind, CONSUMER + 1, 10).await;
+    primary.commit().await;
+    let stale = primary.partition.geo_notes(&[]);
+    let depth = consensus::PIPELINE_PREPARE_QUEUE_MAX;
+    for client in 1..=depth {
+        let id = CONSUMER + u32::try_from(client).unwrap();
+        let request = store_offset_request(100 + client as u128, 1, kind, id, 15, AckLevel::Quorum);
+        primary.partition.on_request(request, None).await;
+    }
+    assert_eq!(primary.partition.geo_notes(&[]).len(), 1);
+    let before = primary.last_op();
+    primary
+        .propose(NOTE_GEO_POSITIONS, encode_notes(&stale))
+        .await;
+    assert_eq!(primary.last_op(), before + 1);
+    primary.commit().await;
+    assert_eq!(
+        primary.position(&PositionHolder::Consumer(CONSUMER)),
+        offset(0, 5)
+    );
+    assert!(!primary.partition.geo_folded(kind, CONSUMER + 1));
+    primary.commit().await;
+    primary.fold(&[]).await;
+    primary.commit().await;
+    assert_eq!(
+        primary.position(&PositionHolder::Consumer(CONSUMER + 1)),
+        offset(0, 15)
+    );
+}
+
+#[compio::test]
+async fn given_a_stale_adoption_row_when_preparing_should_keep_the_other_reader() {
+    let mut primary = Primary::of(3);
+    primary.store(ConsumerKind::Consumer, CONSUMER, 5).await;
+    let busy = PositionHolder::Consumer(CONSUMER);
+    let ready = PositionHolder::Consumer(CONSUMER + 1);
+    primary
+        .adopt(&[
+            (busy.clone(), offset(0, 50)),
+            (ready.clone(), offset(0, 30)),
+        ])
+        .await;
+    primary.commit().await;
+    assert!(
+        primary
+            .partition
+            .geo_positions()
+            .unwrap()
+            .get(&busy)
+            .is_none()
+    );
+    assert_eq!(primary.position(&ready), offset(0, 30));
+}
+
+#[compio::test]
+async fn given_legacy_offset_prepares_when_replayed_should_leave_geo_positions_unchanged() {
+    let kind = ConsumerKind::Consumer;
+    let holder = PositionHolder::Consumer(CONSUMER);
+    let mut primary = Primary::of(3);
+    primary.store(kind, CONSUMER, 10).await;
+    primary.commit().await;
+    primary.fold(&[]).await;
+    primary.commit().await;
+    primary.adopt(&[(holder.clone(), offset(1, 20))]).await;
+    primary.commit().await;
+    for operation in [
+        Operation::StoreConsumerOffset,
+        Operation::DeleteConsumerOffset,
+    ] {
+        if operation == Operation::StoreConsumerOffset {
+            primary.store(kind, CONSUMER, 10).await;
+        } else {
+            primary.delete(kind, CONSUMER).await;
+        }
+        let op = primary.last_op();
+        let entry = primary
+            .partition
+            .log
+            .journal()
+            .inner
+            .repair_entry(op)
+            .unwrap();
+        let (header, bytes) = entry.as_slice().split_at(size_of::<PrepareHeader>());
+        let header = bytemuck::checked::from_bytes::<PrepareHeader>(header);
+        assert_eq!(header.operation, operation);
+        let marked = &bytes[..header.size as usize - size_of::<PrepareHeader>()];
+        assert!(
+            PendingConsumerOffsetCommit::decode(header, marked)
+                .unwrap()
+                .geo_effects
+        );
+        let legacy = PendingConsumerOffsetCommit::decode(header, &marked[1..]).unwrap();
+        assert!(!legacy.geo_effects);
+        primary
+            .partition
+            .pending_consumer_offset_commits
+            .insert(op, legacy);
+        primary.commit().await;
+        let entry = primary
+            .partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder)
+            .unwrap();
+        assert_eq!(entry.base, Some(10));
+        assert_eq!(entry.position, offset(1, 20));
+    }
+}
+
+#[compio::test]
+async fn given_a_later_recovered_file_when_replaying_an_auto_commit_should_use_the_requested_offset()
+ {
+    let kind = ConsumerKind::Consumer;
+    let holder = PositionHolder::Consumer(CONSUMER);
+    let mut primary = Primary::of(3);
+    primary.store(kind, CONSUMER, 10).await;
+    primary.commit().await;
+    primary.fold(&[]).await;
+    primary.commit().await;
+    primary.adopt(&[(holder.clone(), offset(1, 20))]).await;
+    primary.commit().await;
+    primary
+        .partition
+        .seed_recovered_consumer_offset(kind, CONSUMER, 30, 30);
+    let request = store_offset_request(
+        AUTO_COMMIT_CLIENT_ID,
+        1,
+        kind,
+        CONSUMER,
+        10,
+        AckLevel::Quorum,
+    );
+    let request = primary.owned(request, kind, CONSUMER);
+    primary.partition.on_request(request, None).await;
+    primary.commit().await;
+    assert_eq!(primary.partition.committed_offset(kind, CONSUMER), Some(30));
+    assert_eq!(
+        primary
+            .partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder)
+            .unwrap()
+            .base,
+        None
+    );
+}

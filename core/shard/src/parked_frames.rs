@@ -868,7 +868,7 @@ where
     /// producer once it commits.
     pub(crate) async fn submit_direct_send(
         &self,
-        request: Message<RoutedRequestHeader>,
+        mut request: Message<RoutedRequestHeader>,
         reply: Sender<Option<Message<GenericHeader>>>,
     ) where
         B: MessageBus + 'static,
@@ -878,16 +878,17 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        if let Some(error) = self.geo_unbound_write_refusal(&request) {
-            let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
-            return;
-        }
-        if let Some(error) = self.geo_adoption_submit_refusal(&request) {
+        if let Some(error) = self.geo_adoption_submit_refusal(&mut request) {
             let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
             return;
         }
         let hold = match self.geo_commit_hold(&request) {
-            Some(hold) => match self.reserve_geo_position_slot(
+            Err(error) => {
+                let _: bool =
+                    Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                return;
+            }
+            Ok(Some(hold)) => match self.reserve_geo_position_slot(
                 hold.namespace(),
                 hold.reader().kind,
                 hold.reader().id,
@@ -901,7 +902,7 @@ where
                     return;
                 }
             },
-            None => None,
+            Ok(None) => None,
         };
         let sends = request.header().operation == Operation::SendMessages;
         // Counted until its reply settles, so that the shard's rewrites keep

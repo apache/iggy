@@ -19,6 +19,8 @@
 //! share on the primary, apply at commit on every replica, and the snapshot
 //! that checkpoints and state transfer carry.
 
+use std::collections::BTreeSet;
+
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
@@ -171,16 +173,15 @@ where
     /// Why the primary refuses a command request, if it does.
     pub(crate) fn command_refusal(
         &self,
-        header: &RoutedRequestHeader,
-        body: &[u8],
+        request: &mut Message<RoutedRequestHeader>,
     ) -> Option<(IggyError, &'static str)> {
-        if !is_auto_commit_client(header.client) {
+        if !is_auto_commit_client(request.header().client) {
             return Some((
                 IggyError::InvalidCommand,
                 "state-machine commands are server-originated",
             ));
         }
-        let Ok(command) = MachineCommand::decode(body) else {
+        let Ok(command) = MachineCommand::decode(request.body()) else {
             return Some((IggyError::InvalidCommand, "malformed state-machine command"));
         };
         if !self.state_machines.owns(command.kind) {
@@ -227,15 +228,18 @@ where
                 return Some((IggyError::InvalidCommand, refusal));
             }
         }
-        if command.kind == NOTE_GEO_POSITIONS
-            && let Some(refusal) = self.note_refusal(command.payload)
+        if matches!(command.kind, NOTE_GEO_POSITIONS | ADOPT_GEO_POSITIONS)
+            && (self.consensus().pipeline_is_full()
+                || if command.kind == NOTE_GEO_POSITIONS {
+                    !self.retain_geo_notes(request)
+                } else {
+                    !self.retain_geo_adoptions(request, |_| None, &BTreeSet::new())
+                })
         {
-            return Some((IggyError::TransientNotAccepted, refusal));
-        }
-        if command.kind == ADOPT_GEO_POSITIONS
-            && let Some(refusal) = self.adoption_refusal(command.payload)
-        {
-            return Some((IggyError::TransientNotAccepted, refusal));
+            return Some((
+                IggyError::TransientNotAccepted,
+                "no geo positions can be prepared now",
+            ));
         }
         if !self.state_machines_current() {
             return Some((

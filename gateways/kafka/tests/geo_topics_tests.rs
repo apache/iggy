@@ -835,7 +835,7 @@ async fn commit_offset(gateway: SocketAddr, group: &str, topic: &str, offset: i6
     response.topics[0].partitions[0].error_code
 }
 
-async fn delete_offset(gateway: SocketAddr, group: &str, topic: &str) -> (i16, i16) {
+async fn delete_offset(gateway: SocketAddr, group: &str, topic: &str) -> Result<i16, i16> {
     let request = OffsetDeleteRequest::default()
         .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
         .with_topics(vec![
@@ -846,12 +846,22 @@ async fn delete_offset(gateway: SocketAddr, group: &str, topic: &str) -> (i16, i
                 ]),
         ]);
     let response: OffsetDeleteResponse = call(gateway, API_KEY_OFFSET_DELETE, 0, &request).await;
+    if response.error_code != ERROR_NONE {
+        return Err(response.error_code);
+    }
     let partition_code = response
         .topics
-        .first()
-        .and_then(|t| t.partitions.first())
-        .map_or(ERROR_NONE, |p| p.error_code);
-    (response.error_code, partition_code)
+        .iter()
+        .find(|response_topic| response_topic.name == name(topic))
+        .and_then(|response_topic| {
+            response_topic
+                .partitions
+                .iter()
+                .find(|partition| partition.partition_index == 0)
+        })
+        .expect("OffsetDelete must return the requested topic and partition")
+        .error_code;
+    Ok(partition_code)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -883,9 +893,10 @@ async fn given_a_group_committed_in_one_datacenter_when_offset_deleted_in_the_ot
     // newly created local group binds to the adopted entry.
     eventually(SETTLE, "OffsetDelete succeeds in dc-b", || async {
         match delete_offset(dcs.b.addr(), GROUP, SHADOW_OF_A).await {
-            (ERROR_NONE, ERROR_NONE) => Some(()),
-            (ERROR_NONE, ERROR_COORDINATOR_LOAD_IN_PROGRESS)
-            | (ERROR_COORDINATOR_LOAD_IN_PROGRESS, _) => None,
+            Ok(ERROR_NONE) => Some(()),
+            Ok(ERROR_COORDINATOR_LOAD_IN_PROGRESS) | Err(ERROR_COORDINATOR_LOAD_IN_PROGRESS) => {
+                None
+            }
             other => panic!("unexpected OffsetDelete result in dc-b: {other:?}"),
         }
     })

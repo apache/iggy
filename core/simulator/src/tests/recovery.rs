@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::partition_repair_driver_tests::{step_until_committed, wait_for_install_on};
+use crate::stale_prepare_commit_tests::polled;
 
 /// Crashing the primary in a 5-node cluster: 4 survivors detect via
 /// heartbeat timeout and elect a new primary via view change.
@@ -194,24 +196,8 @@ fn given_a_chosen_creation_view_when_a_group_materialises_should_seed_that_view(
 /// collect a nack quorum, wedging the group for good.
 #[test]
 fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_creation_view() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
-    let replica_count: u8 = 3;
-    let client_id: u128 = 1;
-    let network_opts = packet::PacketSimulatorOptions {
-        node_count: replica_count,
-        client_count: 1,
-        ..packet::PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::new(
-        replica_count as usize,
-        std::iter::once(client_id),
-        network_opts,
-    );
+    let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
+    let replica_count = sim.replica_count;
 
     // Replica 0 is down while the group is created, at a metadata view its
     // crash moved off 0.
@@ -230,14 +216,14 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
     );
 
     // Commit a write, so the group holds history a wrong seed could outrank.
-    let client = SimClient::new(client_id);
     sim.register_client_with_primary(&client);
     let primary = sim
         .primary_index(namespace)
         .expect("a live replica hosts the group");
     let request = client.send_messages(namespace, &[Bytes::from_static(b"before")]);
-    sim.submit_request(client_id, primary, request.into_generic());
-    reply_within(&mut sim, 200).expect("the write commits on the fresh group");
+    sim.submit_request(client.client_id(), primary, request.into_generic());
+    let before = reply_within(&mut sim, 200).expect("the write commits on the fresh group");
+    assert_eq!(before.header().status, 0);
 
     // Replica 0 returns without the group, then the metadata plane elects
     // again, so its live view now exceeds the view the group was created in.
@@ -269,12 +255,7 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
          view {moved_view}: above the group's real view its empty log wins the next merge"
     );
 
-    let late = sim.replicas[0]
-        .partition_shard(namespace)
-        .plane
-        .partitions()
-        .peek_by_ns(&namespace)
-        .expect("late partition");
+    let late = partition_copy(&sim, 0, namespace);
     assert!(late.consensus().awaits_recovery_view());
     assert!(late.requires_state_transfer());
     sim.replica_restart(metadata_primary);
@@ -296,10 +277,28 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
             )
         });
     let request = client.send_messages(namespace, &[Bytes::from_static(b"after")]);
-    sim.submit_request(client_id, settled_primary, request.into_generic());
-    reply_within(&mut sim, 400).expect(
+    sim.submit_request(client.client_id(), settled_primary, request.into_generic());
+    let after = reply_within(&mut sim, 400).expect(
         "a write must commit after the late materialiser joined; a wedged merge \
          answers nothing",
+    );
+    assert_eq!(after.header().status, 0);
+    let installed = wait_for_install_on(&mut sim, namespace, 0);
+    assert!(
+        installed
+            .applied_op
+            .is_some_and(|op| op >= before.header().op)
+    );
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        namespace,
+        after.header().op,
+        SETUP_TOTAL_STEPS
+    ));
+    assert_eq!(
+        polled(&mut sim, 0, namespace),
+        [(0, "before".to_owned()), (1, "after".to_owned())]
     );
 }
 
@@ -401,7 +400,7 @@ fn given_committed_unmaterialized_groups_when_restarted_should_complete_their_fi
 }
 
 #[test]
-fn given_initialized_groups_when_retained_history_is_erased_should_remain_nonvoting() {
+fn given_initialized_groups_when_all_partition_files_are_lost_should_remain_nonvoting() {
     const PROGRESS_STEPS: usize = 2_000;
     let (mut sim, client) = cluster(0x4552_4153);
     let namespace = IggyNamespace::new(0, 0, 0);
@@ -425,15 +424,9 @@ fn given_initialized_groups_when_retained_history_is_erased_should_remain_nonvot
                 .borrow()
                 .contains_key(&namespace)
         );
-        replica
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .remove(&namespace);
-        replica.partition_logs.borrow_mut().remove(&namespace);
     }
     for replica in 0..sim.replica_count {
-        sim.replica_restart(replica);
+        sim.replica_restart_losing_partitions(replica, &[namespace]);
     }
     for _ in 0..PROGRESS_STEPS {
         sim.step();
@@ -445,8 +438,9 @@ fn given_initialized_groups_when_retained_history_is_erased_should_remain_nonvot
             .expect("an initialized group's surviving store is reopened");
         assert!(
             !partition.consensus().recovery_election_allowed(),
-            "missing retained history must not count as first initialization"
+            "losing partition files must not count as first initialization"
         );
+        assert!(partition.requires_state_transfer());
         assert_eq!(partition.consensus().status(), Status::Recovering);
         assert_eq!(partition.consensus().commit_min(), 0);
     }

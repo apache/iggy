@@ -657,6 +657,23 @@ impl PacketSimulator {
         !self.links[idx].filter.is_empty()
     }
 
+    /// Check the routes a pull needs without drawing loss or evaluating packet predicates.
+    pub(crate) fn transfer_route_open(&self, receiver: u8, donor: u8) -> bool {
+        let receiver = ProcessId::Replica(receiver);
+        let donor = ProcessId::Replica(donor);
+        let requests = &self.links[self.link_index(receiver, donor)];
+        let replies = &self.links[self.link_index(donor, receiver)];
+        self.is_process_up(receiver)
+            && self.is_process_up(donor)
+            && self.options.packet_loss_probability < 1.0
+            && requests.clogged_till <= self.current_tick
+            && replies.clogged_till <= self.current_tick
+            && requests.filter.contains(Command::RequestStateTransfer)
+            && requests.filter.contains(Command::RequestStateChunk)
+            && replies.filter.contains(Command::StateTransferTarget)
+            && replies.filter.contains(Command::StateChunk)
+    }
+
     /// Clear all pending packets on a specific link.
     pub fn link_clear(&mut self, from: ProcessId, to: ProcessId) {
         let idx = self.link_index(from, to);

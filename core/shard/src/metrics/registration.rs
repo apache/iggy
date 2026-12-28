@@ -1045,7 +1045,7 @@ impl ShardMetrics {
         );
         registry.register(
             "geo_positions_commits_confirmed",
-            "Offset stores of consumer groups on geo and shadow partitions answered once the node's store held their positions",
+            "Successful explicit offset stores on geo and shadow partitions, normally after upload or without an upload if the group disappeared or the shadow detached",
             self.geo_positions_commits_confirmed_total.clone(),
         );
         registry.register(
@@ -1055,7 +1055,7 @@ impl ShardMetrics {
         );
         registry.register(
             "geo_positions_commits_refused",
-            "Offset stores of consumers on geo and shadow partitions refused, the position tables of their partitions full",
+            "Offset stores refused with 3024 because the geo position table was full, including reservation failures before a reply is held",
             self.geo_positions_commits_refused_total.clone(),
         );
         registry.register(

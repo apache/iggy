@@ -167,19 +167,19 @@ fn store(kind: ConsumerKind, id: WireIdentifier, ack: AckLevel) -> Message<Route
 fn given_a_detached_shadow_topic_when_a_group_stores_its_offset_should_not_hold_the_reply() {
     let mut owner = shadow_owner();
     assert!(
-        owner.geo_commit_hold(&group_store()).is_some(),
+        owner.geo_commit_hold(&group_store()).unwrap().is_some(),
         "a round stores the positions of a shadow topic its origin holds"
     );
 
     owner.plane.inner_mut().0 = shadow_metadata(Some(DELETED_AT));
 
-    assert!(owner.geo_commit_hold(&group_store()).is_none());
+    assert!(owner.geo_commit_hold(&group_store()).unwrap().is_none());
 }
 
 #[test]
 fn given_a_held_store_when_its_shadow_topic_detaches_should_answer_it_as_committed() {
     let mut owner = shadow_owner();
-    let hold = owner.geo_commit_hold(&group_store()).unwrap();
+    let hold = owner.geo_commit_hold(&group_store()).unwrap().unwrap();
     let committed = build_reply_message_with(
         &PrepareHeader {
             operation: Operation::StoreConsumerOffset,
@@ -236,11 +236,13 @@ fn given_an_external_group_or_a_plain_consumer_when_it_stores_its_offset_should_
     ] {
         let hold = owner
             .geo_commit_hold(&store(kind, id.clone(), AckLevel::Quorum))
+            .unwrap()
             .unwrap_or_else(|| panic!("a store of {kind:?} {id:?} waits for its position"));
         assert_eq!(hold.reader(), HeldReader { kind, id: held });
         assert!(
             owner
                 .geo_commit_hold(&store(kind, id, AckLevel::NoAck))
+                .unwrap()
                 .is_none(),
             "only a quorum ack waits"
         );
@@ -257,6 +259,7 @@ fn given_a_held_store_of_a_plain_consumer_when_no_group_has_its_id_should_keep_w
             WireIdentifier::Numeric(77),
             AckLevel::Quorum,
         ))
+        .unwrap()
         .unwrap();
     let committed = build_reply_message_with(
         &PrepareHeader {

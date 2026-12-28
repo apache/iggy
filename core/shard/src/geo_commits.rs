@@ -56,14 +56,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use consensus::{MetadataHandle, PartitionsHandle, build_deny_reply_from_request_header};
-use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
-use iggy_binary_protocol::{
-    AckLevel, GenericHeader, Operation, ReplyHeader, RoutedRequestHeader, WireDecode,
-};
+use iggy_binary_protocol::{AckLevel, GenericHeader, ReplyHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, GeoTopicDurations, IggyError};
 use iggy_object_store::GeoLog;
 use journal::superblock::SuperblockStore;
-use message_bus::{MessageBus, is_auto_commit_client};
+use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::TopicObjects;
 use server_common::Message;
@@ -699,18 +696,34 @@ where
     pub(crate) fn geo_commit_hold(
         &self,
         request: &Message<RoutedRequestHeader>,
+    ) -> Result<Option<GeoCommitHold>, IggyError>
+    where
+        M: StreamsFrontend,
+    {
+        let Some((reader, ack)) = self.geo_offset_write(request) else {
+            return Ok(None);
+        };
+        let header = request.header();
+        let namespace = IggyNamespace::from_raw(header.group);
+        if let Some(error) = self.geo_unbound_write_refusal(namespace, reader, header.operation) {
+            return Err(error);
+        }
+        if ack != Some(AckLevel::Quorum) {
+            return Ok(None);
+        }
+        Ok(self.hold_geo_store(header, namespace, reader))
+    }
+
+    fn hold_geo_store(
+        &self,
+        header: &RoutedRequestHeader,
+        namespace: IggyNamespace,
+        reader: HeldReader,
     ) -> Option<GeoCommitHold>
     where
         M: StreamsFrontend,
     {
-        let header = request.header();
-        if header.operation != Operation::StoreConsumerOffset
-            || is_auto_commit_client(header.client)
-        {
-            return None;
-        }
         let settings = self.geo_settings()?;
-        let namespace = IggyNamespace::from_raw(header.group);
         // The topic's own interval wins over the node's, and zero holds none.
         match self
             .geo_durations(namespace)
@@ -723,15 +736,6 @@ where
             }
         }
         let _: Rc<dyn TopicObjects> = self.topic_objects()?;
-        let store = StoreConsumerOffsetRequest::decode_from(request.body()).ok()?;
-        if store.ack != AckLevel::Quorum {
-            return None;
-        }
-        // The server gave a group's store the group's numeric id. A plain
-        // consumer keeps its own, and a name stands for its hash.
-        let (kind, id) =
-            crate::geo_positions::resolve_wire_consumer(store.consumer.kind, &store.consumer.id)?;
-        let reader = HeldReader { kind, id };
         let _: GeoLog = self
             .plane
             .metadata()
@@ -880,6 +884,7 @@ where
         let answers = {
             let partitions = self.plane.partitions();
             let mut led = BTreeMap::new();
+            let mut refused = BTreeMap::new();
             let mut readers = BTreeMap::new();
             self.geo_commits.held.borrow_mut().expire(
                 now,
@@ -903,7 +908,11 @@ where
                         ))
                         .or_insert_with(|| self.geo_commit_check(namespace, reader, origin));
                     if check == CommitCheck::Waiting
-                        && self.geo_table_refuses(namespace, reader.kind, reader.id)
+                        && refused
+                            .entry(namespace)
+                            .or_insert_with(|| self.geo_refused_kinds(namespace))
+                            [reader.kind.index()]
+                        && self.geo_holder_missing(namespace, reader.kind, reader.id)
                     {
                         return CommitCheck::NoRoom;
                     }

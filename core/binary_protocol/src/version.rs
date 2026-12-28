@@ -303,19 +303,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// stamps on local sends. Earlier replicas write a zero body seal for message
 /// batches and cannot replay the new sealed entries.
 ///
-/// Revision 28 adds `GeoNote::Forget` to `NOTE_GEO_POSITIONS` for dropping
-/// confirmed dead entries in crowded geo position tables while retaining
-/// bounded forgotten-holder confirmation records (`GeoPositions` snapshot
-/// version 3, `IGGYPOS3` positions objects, and `GetGeoPositions` forgotten
-/// kinds 3 and 4), versions `ADOPT_GEO_POSITIONS` journal entries so new
-/// entries refuse new holders when a table kind is full instead of evicting a
-/// tombstone while legacy entries replay under their original rules, changes
-/// `GeoPositions::note_local` merge rules on first bind after a peer reset,
-/// resets adopted positions in `GeoPositions` directly when committing
-/// `DeleteConsumerOffset`, and writes origin recovery plans with consumer
-/// positions under `IGGYRPL2`. An earlier replica refuses `FORGET` as a no-op,
-/// cannot decode versioned adoption entries, `IGGYRPL2`, `IGGYPOS3`, or
-/// forgotten link entries, and diverges on full-table and direct-delete rules.
+/// Revision 28 marks `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS` with bit 15 of the row count. Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is full. New notes preserve peer resets on first bind and support `GeoNote::Forget`. New adoptions refuse new holders at capacity. Replicas prefix offset prepares with `0xff` so only new stores clear stale bases and only new deletes reset adopted positions at commit. Unmarked operations replay under their original rules.
+///
+/// Forgotten records use `GeoPositions` snapshot version 3, `IGGYPOS3` objects and `GetGeoPositions` kinds 3 and 4. Origin recovery plans with positions use `IGGYRPL2`.
 pub const REPLICA_WIRE_REVISION: u32 = 28;
 
 /// The highest mutually supported client version with epoch routing when available.

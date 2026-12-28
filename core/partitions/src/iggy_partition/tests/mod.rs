@@ -1313,8 +1313,8 @@ pub(super) fn recording_partition_at(
 
 /// The offer `partition` serves once the store answered its check and the I/O
 /// turn pinned its plan.
-async fn serve_offer(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn serve_offer<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
 ) -> Rc<crate::state_transfer::PartitionStateTransferOffer> {
     let config = repair_config();
     let first = after_store_check(partition, &config).await;
@@ -1327,8 +1327,8 @@ async fn serve_offer(
 }
 
 /// The first offer round of `partition` that does not wait for the store.
-async fn after_store_check(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn after_store_check<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
     config: &PartitionsConfig,
 ) -> Result<Rc<crate::state_transfer::PartitionStateTransferOffer>, PartitionTransferUnavailable> {
     const ROUNDS_MAX: usize = 100;
@@ -1962,8 +1962,8 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
     panic!("install did not finish in {STEPS_MAX} steps");
 }
 
-/// [`DiskStorage`] whose read-only opens and link-following existence
-/// checks of one path fail with `EIO`.
+/// [`DiskStorage`] whose read-only opens, directory syncs and link-following
+/// existence checks of one path fail with `EIO`.
 struct FailingPathStorage(std::path::PathBuf);
 
 impl FailingPathStorage {
@@ -1992,6 +1992,7 @@ impl DurableStorage for FailingPathStorage {
     }
 
     async fn sync_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.check(path)?;
         DiskStorage::default().sync_directory(path).await
     }
 

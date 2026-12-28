@@ -33,7 +33,8 @@ use consensus::{
 };
 use iggy_binary_protocol::placement::Placement;
 use iggy_binary_protocol::requests::consumer_offsets::{
-    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest, split_prepared_offset,
+    DeleteConsumerOffsetRequest, PREPARED_OFFSET_TAG, StoreConsumerOffsetRequest,
+    split_prepared_offset,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{
@@ -899,20 +900,22 @@ where
                 return false;
             }
             self.publish_poll_visibility();
-        } else if header.operation == Operation::DeleteConsumerOffset
-            && let Some((_, effect)) = offset_effects.iter().find(|(op, _)| *op == header.op)
+        } else if matches!(
+            header.operation,
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+        ) && let Some((_, effect)) =
+            offset_effects.iter().find(|(op, _)| *op == header.op)
+            && effect.pending.geo_effects
         {
-            self.apply_geo_delete(header.op, effect.pending.kind, effect.pending.consumer_id);
-        } else if header.operation == Operation::StoreConsumerOffset
-            && let Some((_, effect)) = offset_effects.iter().find(|(op, _)| *op == header.op)
-            && let Some(state) = effect.state
-        {
-            self.apply_geo_store(
-                header.op,
-                effect.pending.kind,
-                effect.pending.consumer_id,
-                state.committed_offset,
-            );
+            let pending = effect.pending;
+            match pending.mutation {
+                PendingConsumerOffsetMutation::Upsert(offset) => {
+                    self.apply_geo_store(header.op, pending.kind, pending.consumer_id, offset);
+                }
+                PendingConsumerOffsetMutation::Delete => {
+                    self.apply_geo_delete(header.op, pending.kind, pending.consumer_id);
+                }
+            }
         }
         true
     }
@@ -1205,7 +1208,7 @@ where
         kinds: [bool; ConsumerKind::COUNT],
     ) -> [bool; ConsumerKind::COUNT] {
         let job = self.prepare_consumer_offset_directories(kinds);
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_directories(&result);
         result.failed
     }
@@ -1556,6 +1559,7 @@ impl PendingConsumerOffsetCommit {
             _ => return Err(IggyError::InvalidCommand),
         };
         pending.owner_generation = owner_generation;
+        pending.geo_effects = body.first() == Some(&PREPARED_OFFSET_TAG);
         Ok(pending)
     }
 

@@ -25,7 +25,7 @@ use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 use super::*;
 use crate::geo_positions::{
     ADOPT_GEO_POSITIONS, GEO_POSITIONS_CROWDED, GEO_POSITIONS_PER_KIND_MAX, GeoNote, GeoPeerView,
-    LocalGroup, NOTE_GEO_POSITIONS, encode_adoptions, encode_notes,
+    LocalGroup, NOTE_GEO_POSITIONS, encode_adoptions, encode_notes, encode_returns,
 };
 use crate::state_machine::{CommandKind, MachineCommand};
 
@@ -282,9 +282,17 @@ fn given_a_dropped_consumer_when_it_stores_again_should_win_over_the_end_that_a_
 
     assert_eq!(returns, [(holder.clone(), DELETED_GROUP)]);
     assert_eq!(notes, [], "the fold waits for the reset");
-    let reset = encode_adoptions(&returns);
-    assert_eq!(table.partition.adoption_refusal(&reset[0]), None);
-    table.adopt(&returns.into_iter().collect());
+    let reset = encode_returns(&returns);
+    let mut request = table
+        .partition
+        .command_request(ADOPT_GEO_POSITIONS, &reset[0], 1)
+        .unwrap();
+    assert!(
+        table
+            .partition
+            .retain_geo_adoptions(&mut request, |_| None, &BTreeSet::new())
+    );
+    table.apply(ADOPT_GEO_POSITIONS, &encode_returns(&returns));
     table.fold();
     assert_eq!(table.position(&holder), Some(at(1, 5)));
     assert_eq!(
@@ -429,7 +437,7 @@ fn given_a_returning_consumer_whose_reset_was_adopted_when_making_room_should_no
     let returns = table
         .partition
         .geo_returns(&mut notes, &[&table.view(&peer)]);
-    table.adopt(&returns.into_iter().collect());
+    table.apply(ADOPT_GEO_POSITIONS, &encode_returns(&returns));
     // A peer listing arrives before the next fold and sees the tombstone as
     // confirmed by the peer's remembered end.
     let view = table.view(&peer);
@@ -494,11 +502,19 @@ fn given_an_unbound_group_store_and_reserved_slot_when_checking_adoption_should_
         80,
     );
     let payload = encode_adoptions(&[(group("billing"), at(1, 5))]);
+    let mut request = table
+        .partition
+        .command_request(ADOPT_GEO_POSITIONS, &payload[0], 1)
+        .unwrap();
     assert!(
-        table
-            .partition
-            .adoption_refusal_with(&payload[0], &groups, &BTreeSet::new())
-            .is_some(),
+        !table.partition.retain_geo_adoptions(
+            &mut request,
+            |name| groups
+                .iter()
+                .find(|group| group.name == name)
+                .map(|group| group.group_id),
+            &BTreeSet::new()
+        ),
         "adoption must see an unfolded store for a group without an entry yet"
     );
 
@@ -513,11 +529,75 @@ fn given_an_unbound_group_store_and_reserved_slot_when_checking_adoption_should_
     assert_eq!(planned.rows, []);
     assert!(planned.held_back);
     let peer_payload = encode_adoptions(&[(group("peer-new"), at(0, 12))]);
+    let mut request = crowded
+        .partition
+        .command_request(ADOPT_GEO_POSITIONS, &peer_payload[0], 2)
+        .unwrap();
     assert!(
-        crowded
+        !crowded
             .partition
-            .adoption_refusal_with(&peer_payload[0], &[], &reserved)
-            .is_some(),
+            .retain_geo_adoptions(&mut request, |_| None, &reserved),
         "admission must not let an adoption steal a reserved last slot"
+    );
+}
+
+#[test]
+fn given_bound_and_unbound_offsets_when_membership_changes_should_only_count_unbound_durable_keys()
+{
+    let mut table = Table::new();
+    let kind = ConsumerKind::Consumer;
+    table.commit(1, Some(10));
+    assert_eq!(table.partition.unbound_durable_count(kind), 1);
+    table.fold();
+    assert_eq!(table.partition.unbound_durable_count(kind), 0);
+    table.commit(2, Some(5));
+    assert_eq!(table.partition.unbound_durable_count(kind), 1);
+    table.commit(1, None);
+    assert_eq!(table.partition.unbound_durable_count(kind), 1);
+    table.fold();
+    assert_eq!(table.partition.unbound_durable_count(kind), 0);
+    table.commit(3, Some(20));
+    assert_eq!(table.partition.unbound_durable_count(kind), 1);
+    table.commit(3, None);
+    assert_eq!(table.partition.unbound_durable_count(kind), 0);
+}
+
+#[test]
+fn given_full_forgotten_records_when_a_consumer_returns_should_take_the_peer_reset_without_eviction()
+ {
+    let mut table = Table::new();
+    let crowded = u32::try_from(GEO_POSITIONS_CROWDED).unwrap();
+    table.adopt(
+        &(0..crowded)
+            .map(|id| (PositionHolder::Consumer(id), at(0, 1)))
+            .collect(),
+    );
+    let limit = u32::try_from(crate::geo_positions::GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX).unwrap();
+    table.adopt(
+        &(crowded..crowded + limit)
+            .map(|id| (PositionHolder::Consumer(id), DELETED_OFFSET))
+            .collect(),
+    );
+    let before = table
+        .partition
+        .geo_positions()
+        .unwrap()
+        .forgotten_positions();
+    assert_eq!(before.len(), limit as usize);
+    let holder = PositionHolder::Consumer(CONSUMER);
+    let view = table.view(&Published::from([(holder.clone(), DELETED_OFFSET)]));
+    table.commit(CONSUMER, Some(5));
+    let mut notes = table.partition.geo_notes(&[]);
+    let returns = table.partition.geo_returns(&mut notes, &[&view]);
+    table.apply(ADOPT_GEO_POSITIONS, &encode_returns(&returns));
+    table.fold();
+    assert_eq!(table.position(&holder), Some(at(1, 5)));
+    assert_eq!(
+        table
+            .partition
+            .geo_positions()
+            .unwrap()
+            .forgotten_positions(),
+        before
     );
 }

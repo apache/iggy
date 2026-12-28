@@ -65,7 +65,6 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::geo_positions::{
     GeoPositionSettings, LocalLog, PeerPositions, PeerPositionsSource, local_logs,
-    outdated_with_forgotten,
 };
 use shard::metrics::ShardMetrics;
 use shard::peers::{IdentityBracket, SharedPeerStatus};
@@ -181,7 +180,7 @@ impl PeerPositionLister {
             )
         });
         let own_topic_objects = shell.topic_objects();
-        let any_crowded = shell.any_geo_partition_crowded();
+        let any_crowded = !shell.crowded_geo_partitions().is_empty();
         let need_backup_own =
             own_topic_objects.is_some() && (!lister_state.own_seeded || any_crowded);
         if !leads && !need_backup_own {
@@ -314,6 +313,7 @@ where
         place,
     } = context;
     let (failed, read) = read_peers(reads, shard.metrics()).await;
+    let crowded = shard.crowded_geo_partitions();
     let (logs, placement) = shard.plane.metadata().mux_stm.streams().read(|inner| {
         let logs = local_logs(inner, &origin);
         let placement = own_placement(inner, &logs, place);
@@ -333,6 +333,7 @@ where
                     &objects,
                     complete,
                     &logs,
+                    &crowded,
                     None,
                     &BTreeSet::new(),
                     place.partition_shards,
@@ -341,9 +342,18 @@ where
             let _: Option<Objects> = state_ref.objects.insert(peer_origin, objects);
         }
     }
-    let any_crowded = shard.any_geo_partition_crowded();
+    let crowded_logs: BTreeSet<_> = logs
+        .iter()
+        .filter(|local| {
+            local
+                .partitions
+                .iter()
+                .any(|(_, namespace, _)| crowded.contains(namespace))
+        })
+        .map(|local| &local.log)
+        .collect();
     let placement_changed = leads && placement.active_replicas != last_active_replicas;
-    let need_own = !own_seeded || any_crowded || placement_changed;
+    let need_own = !own_seeded || !crowded_logs.is_empty() || placement_changed;
     let (own_objects, own_result) = match (need_own, own_topic_objects) {
         (true, Some(objects)) => {
             let own_read = read_own_store(
@@ -357,7 +367,8 @@ where
                     })
                 },
                 place.self_replica_id,
-                any_crowded,
+                &crowded_logs,
+                !own_seeded,
             )
             .await;
             (own_read.objects, Some(own_read.summary))
@@ -373,7 +384,7 @@ where
             &mut state_ref,
             &origin,
             leads,
-            any_crowded,
+            &crowded,
             &logs,
             &placement,
             &own_objects,
@@ -423,7 +434,7 @@ fn finish_own_store<B, MJ, S, SB>(
     state: &mut State,
     origin: &str,
     leads: bool,
-    any_crowded: bool,
+    crowded: &BTreeSet<IggyNamespace>,
     logs: &[LocalLog],
     placement: &OwnPlacement,
     own_objects: &Objects,
@@ -442,7 +453,7 @@ fn finish_own_store<B, MJ, S, SB>(
             .map(|(etag, object)| (etag.as_str(), object)),
     );
     state.own_seeded |= summary.self_complete;
-    if any_crowded {
+    if !crowded.is_empty() {
         let invalid_namespaces: BTreeSet<IggyNamespace> = logs
             .iter()
             .filter(|local| summary.delete_failed_logs.contains(&local.log))
@@ -455,6 +466,7 @@ fn finish_own_store<B, MJ, S, SB>(
             own_objects,
             summary.all_complete,
             logs,
+            crowded,
             Some(&summary.placement.partition_replicas),
             &invalid_namespaces,
             partition_shards,
@@ -798,17 +810,15 @@ fn is_departed_object(
             .is_none_or(|replicas| !replicas.contains(&expected.replica))
 }
 
-/// List and read the positions objects in this cluster's own store, reusing
-/// cached objects whose etag did not change, loading only this node's own
-/// objects when `load_all_replicas` is false, and conditionally deleting keys
-/// left behind by departed replicas after rechecking placement.
+/// Seed this node's objects and compare all replicas only for logs with crowded partitions.
 async fn read_own_store(
     topic_objects: Rc<dyn TopicObjects>,
     token: TierScopeToken,
     mut objects: Objects,
     fresh_placement: impl Fn() -> OwnPlacement,
     self_replica_id: u8,
-    load_all_replicas: bool,
+    crowded_logs: &BTreeSet<&GeoLog>,
+    seed: bool,
 ) -> OwnStoreRead {
     let keys = match topic_objects.list_positions(token.clone()).await {
         Ok(Ok(keys)) => keys,
@@ -825,10 +835,10 @@ async fn read_own_store(
         &topic_objects,
         &token,
         keys,
-        &mut objects,
         &placement,
         self_replica_id,
-        load_all_replicas,
+        crowded_logs,
+        seed,
     )
     .await;
     let changed = keys_to_load.len() != objects.len()
@@ -886,10 +896,10 @@ async fn partition_and_delete_departed(
     topic_objects: &Rc<dyn TopicObjects>,
     token: &TierScopeToken,
     keys: Vec<(String, String, PositionsKey)>,
-    objects: &mut Objects,
     placement: &OwnPlacement,
     self_replica_id: u8,
-    load_all_replicas: bool,
+    crowded_logs: &BTreeSet<&GeoLog>,
+    seed: bool,
 ) -> (Vec<(String, String, PositionsKey)>, BTreeSet<GeoLog>) {
     let mut departed_logs = Vec::new();
     let mut departed_deletes = Vec::new();
@@ -897,7 +907,6 @@ async fn partition_and_delete_departed(
     let mut keys_to_load = Vec::with_capacity(keys.len());
     for (key, etag, expected) in keys {
         if is_departed_object(&expected, placement, self_replica_id) {
-            let _: Option<(String, PositionsObject)> = objects.remove(&key);
             if etag.is_empty() {
                 let _: bool = delete_failed_logs.insert(expected.log);
             } else {
@@ -910,7 +919,7 @@ async fn partition_and_delete_departed(
             }
             continue;
         }
-        if load_all_replicas || expected.replica == self_replica_id {
+        if crowded_logs.contains(&expected.log) || (seed && expected.replica == self_replica_id) {
             keys_to_load.push((key, etag, expected));
         }
     }
@@ -1001,7 +1010,7 @@ async fn fetch_changed_own_objects(
 /// Compare only a single partition's active and forgotten entries across
 /// eligible replica objects, returning the lowest position of every holder
 /// that disagrees across replicas.
-fn outdated_partition<'a>(
+pub fn outdated_partition<'a>(
     published: impl Iterator<
         Item = (
             Option<&'a PartitionPositions>,
@@ -1009,7 +1018,7 @@ fn outdated_partition<'a>(
         ),
     >,
 ) -> PartitionPositions {
-    let mut lowest = PartitionPositions::new();
+    let mut lowest = BTreeMap::new();
     let mut outdated = PartitionPositions::new();
     for (active, forgotten) in published {
         for (holder, position) in active
@@ -1017,7 +1026,7 @@ fn outdated_partition<'a>(
             .flatten()
             .chain(forgotten.into_iter().flatten())
         {
-            let held = lowest.entry(holder.clone()).or_insert(*position);
+            let held = lowest.entry(holder).or_insert(*position);
             if held != position {
                 *held = (*held).min(*position);
                 let _: Option<GeoPosition> = outdated.insert(holder.clone(), *held);
@@ -1028,37 +1037,28 @@ fn outdated_partition<'a>(
 }
 
 /// The lowest position of each holder that the nodes of a peer publish at
-/// several, by the partition here, see [`outdated_with_forgotten`].
+/// several, by crowded partition.
 fn outdated_here(
     objects: &Objects,
     logs: &[LocalLog],
+    crowded: &BTreeSet<IggyNamespace>,
     partition_replicas: Option<&BTreeMap<IggyNamespace, BTreeSet<u8>>>,
 ) -> BTreeMap<IggyNamespace, PartitionPositions> {
+    if crowded.is_empty() {
+        return BTreeMap::new();
+    }
     let mut by_log: HashMap<&GeoLog, Vec<&PositionsObject>> = HashMap::new();
     for (_, object) in objects.values() {
         by_log.entry(&object.key.log).or_default().push(object);
     }
     let mut result = BTreeMap::new();
     for local in logs {
-        let Some(group) = by_log.get(&local.log) else {
-            continue;
-        };
-        if partition_replicas.is_none() {
-            let mut lowest = outdated_with_forgotten(
-                group
-                    .iter()
-                    .map(|object| (&object.partitions, &object.forgotten)),
-            );
-            for (partition_id, namespace, _) in &local.partitions {
-                if let Some(positions) = lowest.remove(partition_id) {
-                    let _: Option<PartitionPositions> = result.insert(*namespace, positions);
-                }
-            }
-            continue;
-        }
-        let replicas_map = partition_replicas;
+        let group = by_log.get(&local.log).map_or(&[][..], Vec::as_slice);
         for (partition_id, namespace, _) in &local.partitions {
-            let allowed = replicas_map.and_then(|map| map.get(namespace));
+            if !crowded.contains(namespace) {
+                continue;
+            }
+            let allowed = partition_replicas.and_then(|map| map.get(namespace));
             let positions = outdated_partition(
                 group
                     .iter()
@@ -1072,9 +1072,7 @@ fn outdated_here(
                         )
                     }),
             );
-            if !positions.is_empty() {
-                let _: Option<PartitionPositions> = result.insert(*namespace, positions);
-            }
+            let _: Option<PartitionPositions> = result.insert(*namespace, positions);
         }
     }
     result
@@ -1093,6 +1091,7 @@ fn hand_out<B, MJ, S, SB>(
     objects: &Objects,
     complete: bool,
     logs: &[LocalLog],
+    crowded: &BTreeSet<IggyNamespace>,
     partition_replicas: Option<&BTreeMap<IggyNamespace, BTreeSet<u8>>>,
     invalid_namespaces: &BTreeSet<IggyNamespace>,
     partition_shards: PartitionShards,
@@ -1103,7 +1102,7 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let mut outdated = outdated_here(objects, logs, partition_replicas);
+    let mut outdated = outdated_here(objects, logs, crowded, partition_replicas);
     let (shards, mut forgotten) =
         by_shard_and_forgotten_filtered(objects, logs, partition_replicas, partition_shards);
     for (owner, partitions) in shards.into_iter().enumerate() {
@@ -1114,9 +1113,10 @@ fn hand_out<B, MJ, S, SB>(
             .iter()
             .filter_map(|(namespace, _, _)| Some((*namespace, forgotten.remove(namespace)?)))
             .collect();
-        let outdated = partitions
+        let outdated = crowded
             .iter()
-            .filter_map(|(namespace, _, _)| Some((*namespace, outdated.remove(namespace)?)))
+            .filter(|ns| partition_shards.shard_for(ns) == owner)
+            .filter_map(|namespace| Some((*namespace, outdated.remove(namespace)?)))
             .collect();
         let invalidate_views = invalid_namespaces
             .iter()
@@ -1187,10 +1187,17 @@ fn by_shard_and_forgotten_filtered(
         let active_partitions = merged_active.get(&local.log);
         let forgotten_partitions = merged_forgotten.get(&local.log);
         for (partition_id, namespace, created_revision) in &local.partitions {
-            if let Some(positions) = active_partitions.and_then(|parts| parts.get(partition_id)) {
+            let positions = active_partitions.and_then(|parts| parts.get(partition_id));
+            if positions.is_some()
+                || forgotten_partitions.is_some_and(|parts| parts.contains_key(partition_id))
+            {
                 let owner = partition_shards.shard_for(namespace);
                 if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
-                    owned.push((*namespace, *created_revision, positions.clone()));
+                    owned.push((
+                        *namespace,
+                        *created_revision,
+                        positions.cloned().unwrap_or_default(),
+                    ));
                 }
             }
             if let Some(holders) = forgotten_partitions.and_then(|parts| parts.get(partition_id))
@@ -1539,6 +1546,34 @@ mod tests {
             "the object keeps the positions of the partitions not handed out"
         );
         assert_eq!(handed_partitions(&objects, 4), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn given_a_crowded_partition_when_comparing_copies_should_only_confirm_inspected_partitions() {
+        let objects = Objects::from([
+            (
+                "a".to_owned(),
+                ("1".to_owned(), led_object(0, &[(0, 10, 0), (1, 15, 0)])),
+            ),
+            (
+                "b".to_owned(),
+                ("2".to_owned(), led_object(1, &[(0, 20, 1), (1, 18, 1)])),
+            ),
+        ]);
+        let log = local_log(3);
+        let first = log.partitions[0].1;
+        let second = log.partitions[1].1;
+        let empty = log.partitions[2].1;
+        let crowded = BTreeSet::from([first, empty]);
+        let logs = [log];
+        let lowest = outdated_here(&objects, &logs, &crowded, None);
+        assert_eq!(lowest[&first], objects["a"].1.partitions[&0]);
+        assert!(!lowest.contains_key(&second));
+        assert!(lowest[&empty].is_empty());
+        let replicas = BTreeMap::from([(first, BTreeSet::from([1]))]);
+        let own = outdated_here(&objects, &logs, &crowded, Some(&replicas));
+        assert!(own[&first].is_empty());
+        assert!(!own.contains_key(&second));
     }
 
     #[test]

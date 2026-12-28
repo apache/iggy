@@ -53,9 +53,10 @@
 //! dropped holder returns while another datacenter still remembers the end,
 //! the primary first takes that reset, see [`IggyPartition::geo_returns`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader};
+use iggy_binary_protocol::{Operation, RoutedRequestHeader};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
 use iggy_object_store::{
     FORGOTTEN_PER_KIND_MAX, GeoPosition, MAX_GROUP_NAME_LEN, POSITIONS_PER_KIND_MAX,
@@ -117,6 +118,16 @@ const FORGET: u8 = 1 << 2;
 /// unflagged legacy entries replay under their original eviction and merge
 /// rules.
 const VERSIONED_PAYLOAD: u16 = 1 << 15;
+const RETURNING_HOLDERS: u16 = 1 << 14;
+const ADOPTION_COUNT: u16 = RETURNING_HOLDERS - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adoption {
+    Legacy,
+    Peer,
+    Returning,
+}
+
 /// A holder's byte, a name's length byte and its longest bytes, then the
 /// widest fields of a note or an adoption.
 const ROW_BYTES_MAX: usize = 1 + 1 + MAX_GROUP_NAME_LEN + 1 + 8 + 8 + 4;
@@ -207,6 +218,7 @@ pub struct GeoPositions {
     /// The holder of the entry bound to each local reader, by the kind of
     /// its offsets and its id.
     bound: HashMap<(ConsumerKind, u32), PositionHolder>,
+    bound_counts: [Cell<Option<(u64, usize)>>; ConsumerKind::COUNT],
     /// Entry counts per [`ConsumerKind`], kept in step with `entries` so
     /// capacity checks avoid scanning every key.
     counts: [usize; ConsumerKind::COUNT],
@@ -214,8 +226,7 @@ pub struct GeoPositions {
     /// active entries so whichever datacenter forgets first still confirms the
     /// drop at the other.
     forgotten: BTreeMap<PositionHolder, ForgottenEntry>,
-    /// Forgotten record counts per [`ConsumerKind`].
-    forgotten_counts: [usize; ConsumerKind::COUNT],
+    forgotten_order: [BTreeMap<u64, PositionHolder>; ConsumerKind::COUNT],
     /// Monotonic sequence number for deterministic FIFO eviction per kind.
     next_forgotten_seq: u64,
     /// Monotonic epoch incremented only when a reset advances or an entry is
@@ -293,7 +304,7 @@ impl GeoPositions {
                     self.refresh_epoch = self.refresh_epoch.saturating_add(1);
                 }
                 entry.base = None;
-                let _: Option<PositionHolder> = self.bound.remove(&(offset_kind(holder), id));
+                self.unbind(offset_kind(holder), id);
                 true
             }
             GeoNote::Local { id, committed } => self.note_local(holder, id, committed),
@@ -312,7 +323,7 @@ impl GeoPositions {
         };
         let _: Option<GeoEntry> = self.entries.remove(holder);
         if let Some(id) = bound {
-            let _: Option<PositionHolder> = self.bound.remove(&(offset_kind(holder), id));
+            self.unbind(offset_kind(holder), id);
         }
         let index = offset_kind(holder).index();
         self.counts[index] = self.counts[index].saturating_sub(1);
@@ -322,31 +333,30 @@ impl GeoPositions {
     }
 
     fn record_forgotten(&mut self, holder: &PositionHolder, position: GeoPosition) {
-        let kind = offset_kind(holder);
-        let index = kind.index();
-        let seq = self.next_forgotten_seq;
-        self.next_forgotten_seq = self.next_forgotten_seq.saturating_add(1);
-        if self.forgotten_counts[index] >= GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX
-            && let Some(oldest) = self
-                .forgotten
-                .iter()
-                .filter(|(candidate, _)| offset_kind(candidate) == kind)
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(candidate, _)| candidate.clone())
+        let order = &mut self.forgotten_order[offset_kind(holder).index()];
+        if order.len() == GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX
+            && let Some((_, oldest)) = order.pop_first()
         {
             let _: Option<ForgottenEntry> = self.forgotten.remove(&oldest);
-            self.forgotten_counts[index] = self.forgotten_counts[index].saturating_sub(1);
         }
+        let seq = self.next_forgotten_seq;
+        self.next_forgotten_seq = self.next_forgotten_seq.saturating_add(1);
+        let _: Option<PositionHolder> = order.insert(seq, holder.clone());
         let _: Option<ForgottenEntry> = self
             .forgotten
             .insert(holder.clone(), ForgottenEntry { position, seq });
-        self.forgotten_counts[index] += 1;
+    }
+
+    fn can_echo(&self, holder: &PositionHolder) -> bool {
+        self.forgotten_order[offset_kind(holder).index()].len()
+            < GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX
+            || self.forgotten.contains_key(holder)
     }
 
     fn take_forgotten(&mut self, holder: &PositionHolder) -> Option<GeoPosition> {
         let removed = self.forgotten.remove(holder)?;
-        let index = offset_kind(holder).index();
-        self.forgotten_counts[index] = self.forgotten_counts[index].saturating_sub(1);
+        let _: Option<PositionHolder> =
+            self.forgotten_order[offset_kind(holder).index()].remove(&removed.seq);
         if self.forgotten.is_empty() {
             self.next_forgotten_seq = 0;
         }
@@ -395,7 +405,7 @@ impl GeoPositions {
         }
         entry.bound = Some(id);
         entry.base = None;
-        let _: Option<PositionHolder> = self.bound.insert((kind, id), holder);
+        self.bind(kind, id, holder);
         true
     }
 
@@ -452,6 +462,7 @@ impl GeoPositions {
             }
             Some(old) => {
                 // The group of the name was deleted and created again.
+                self.bound_counts[kind.index()].set(None);
                 let _: Option<PositionHolder> = self.bound.remove(&(kind, old));
                 let before = entry.position.reset;
                 entry.position = tombstone_after(entry.position);
@@ -474,7 +485,7 @@ impl GeoPositions {
         }
         entry.bound = Some(id);
         entry.base = committed;
-        let _: Option<PositionHolder> = self.bound.insert((kind, id), holder.clone());
+        self.bind(kind, id, holder.clone());
         true
     }
 
@@ -535,6 +546,7 @@ impl GeoPositions {
                 };
             }
             Some(old) => {
+                self.bound_counts[kind.index()].set(None);
                 let _: Option<PositionHolder> = self.bound.remove(&(kind, old));
                 let before = entry.position.reset;
                 entry.position = tombstone_after(entry.position);
@@ -552,7 +564,7 @@ impl GeoPositions {
         }
         entry.bound = Some(id);
         entry.base = committed;
-        let _: Option<PositionHolder> = self.bound.insert((kind, id), holder.clone());
+        self.bind(kind, id, holder.clone());
         true
     }
 
@@ -615,14 +627,34 @@ impl GeoPositions {
     #[must_use]
     pub(crate) fn unbound(positions: &BTreeMap<PositionHolder, GeoPosition>) -> Self {
         let mut machine = Self::default();
-        for (holder, position) in positions {
-            let _: bool = machine.adopt(holder, *position);
+        for (holder, &position) in positions {
+            machine.counts[offset_kind(holder).index()] += 1;
+            let _: Option<GeoEntry> = machine.entries.insert(
+                holder.clone(),
+                GeoEntry {
+                    position,
+                    bound: None,
+                    base: None,
+                },
+            );
         }
         machine
     }
 
     /// Take `position` for `holder` when it is higher than the entry's.
     pub fn adopt(&mut self, holder: &PositionHolder, position: GeoPosition) -> bool {
+        self.apply_adoption(holder, position, Adoption::Peer)
+    }
+
+    fn apply_adoption(
+        &mut self,
+        holder: &PositionHolder,
+        position: GeoPosition,
+        source: Adoption,
+    ) -> bool {
+        if source == Adoption::Legacy {
+            return self.adopt_legacy(holder, position);
+        }
         if let Some(entry) = self.entries.get_mut(holder) {
             if position <= entry.position {
                 return false;
@@ -641,7 +673,13 @@ impl GeoPositions {
             return false;
         }
         let kind = offset_kind(holder);
-        if self.count(kind) >= GEO_POSITIONS_CROWDED && has_ended(holder, position) {
+        if source == Adoption::Peer
+            && self.count(kind) >= GEO_POSITIONS_CROWDED
+            && has_ended(holder, position)
+        {
+            if !self.can_echo(holder) {
+                return false;
+            }
             let _: Option<GeoPosition> = self.take_forgotten(holder);
             self.record_forgotten(holder, position);
             self.refresh_epoch = self.refresh_epoch.saturating_add(1);
@@ -723,10 +761,22 @@ impl GeoPositions {
         }
     }
 
+    fn bind(&mut self, kind: ConsumerKind, id: u32, holder: PositionHolder) {
+        if self.bound.insert((kind, id), holder).is_none() {
+            self.bound_counts[kind.index()].set(None);
+        }
+    }
+
+    fn unbind(&mut self, kind: ConsumerKind, id: u32) {
+        let _: Option<PositionHolder> = self.bound.remove(&(kind, id));
+        self.bound_counts[kind.index()].set(None);
+    }
+
     fn rebuild_indexes(&mut self) {
         self.counts = [0; ConsumerKind::COUNT];
-        self.forgotten_counts = [0; ConsumerKind::COUNT];
+        self.forgotten_order = Default::default();
         self.bound.clear();
+        self.bound_counts = Default::default();
         for (holder, entry) in &self.entries {
             let kind = offset_kind(holder);
             self.counts[kind.index()] += 1;
@@ -734,8 +784,9 @@ impl GeoPositions {
                 let _: Option<PositionHolder> = self.bound.insert((kind, id), holder.clone());
             }
         }
-        for holder in self.forgotten.keys() {
-            self.forgotten_counts[offset_kind(holder).index()] += 1;
+        for (holder, entry) in &self.forgotten {
+            let _: Option<PositionHolder> =
+                self.forgotten_order[offset_kind(holder).index()].insert(entry.seq, holder.clone());
         }
     }
 }
@@ -791,20 +842,14 @@ impl PartitionStateMachine for GeoPositions {
                     applied | changed
                 })
             }),
-            ADOPT_GEO_POSITIONS => {
-                decode_adoptions(command.payload).map(|(versioned, adoptions)| {
-                    adoptions
-                        .into_iter()
-                        .fold(false, |changed, (holder, position)| {
-                            let applied = if versioned {
-                                self.adopt(&holder, position)
-                            } else {
-                                self.adopt_legacy(&holder, position)
-                            };
-                            applied | changed
-                        })
-                })
-            }
+            ADOPT_GEO_POSITIONS => decode_adoptions(command.payload).map(|(source, adoptions)| {
+                adoptions
+                    .into_iter()
+                    .fold(false, |changed, (holder, position)| {
+                        let applied = self.apply_adoption(&holder, position, source);
+                        applied | changed
+                    })
+            }),
             _ => None,
         };
         match changed {
@@ -919,11 +964,14 @@ impl PartitionStateMachine for GeoPositions {
                 return Err(refused);
             }
             let mut kind_counts = [0_usize; ConsumerKind::COUNT];
+            let mut sequences = BTreeSet::new();
             for _ in 0..forgotten_count {
                 let holder = reader.holder().ok_or(refused)?;
                 let position = reader.position().ok_or(refused)?;
                 let seq = reader.u64().ok_or(refused)?;
-                if matches!(position.value, PositionValue::Offset(_))
+                if seq >= next_forgotten_seq
+                    || !sequences.insert(seq)
+                    || matches!(position.value, PositionValue::Offset(_))
                     || entries.contains_key(&holder)
                     || forgotten
                         .last_key_value()
@@ -954,9 +1002,10 @@ impl PartitionStateMachine for GeoPositions {
     fn reset(&mut self) {
         self.entries.clear();
         self.bound.clear();
+        self.bound_counts = Default::default();
         self.counts = [0; ConsumerKind::COUNT];
         self.forgotten.clear();
-        self.forgotten_counts = [0; ConsumerKind::COUNT];
+        self.forgotten_order = Default::default();
         self.next_forgotten_seq = 0;
         self.refresh_epoch = self.refresh_epoch.saturating_add(1);
     }
@@ -966,7 +1015,7 @@ impl PartitionStateMachine for GeoPositions {
 /// one command.
 #[must_use]
 pub fn encode_notes(notes: &[(PositionHolder, GeoNote)]) -> Vec<Vec<u8>> {
-    pack(notes, |out, (holder, note)| {
+    pack(notes, VERSIONED_PAYLOAD, |out, (holder, note)| {
         put_holder(out, holder);
         let (flags, id, number) = match *note {
             GeoNote::Gone => (0, 0, 0),
@@ -993,26 +1042,41 @@ pub fn encode_notes(notes: &[(PositionHolder, GeoNote)]) -> Vec<Vec<u8>> {
 /// size of one command.
 #[must_use]
 pub fn encode_adoptions(adoptions: &[(PositionHolder, GeoPosition)]) -> Vec<Vec<u8>> {
-    pack(adoptions, |out, (holder, position)| {
+    pack_adoptions(adoptions, Adoption::Peer)
+}
+
+/// Encode resets for returning local holders, which need active slots even when the forgotten list is full.
+#[must_use]
+pub fn encode_returns(returns: &[(PositionHolder, GeoPosition)]) -> Vec<Vec<u8>> {
+    pack_adoptions(returns, Adoption::Returning)
+}
+
+fn pack_adoptions(adoptions: &[(PositionHolder, GeoPosition)], source: Adoption) -> Vec<Vec<u8>> {
+    let flags = match source {
+        Adoption::Legacy => 0,
+        Adoption::Peer => VERSIONED_PAYLOAD,
+        Adoption::Returning => VERSIONED_PAYLOAD | RETURNING_HOLDERS,
+    };
+    pack(adoptions, flags, |out, (holder, position)| {
         put_holder(out, holder);
         put_position(out, *position);
     })
 }
 
-fn pack<T>(rows: &[T], mut put: impl FnMut(&mut Vec<u8>, &T)) -> Vec<Vec<u8>> {
+fn pack<T>(rows: &[T], flags: u16, mut put: impl FnMut(&mut Vec<u8>, &T)) -> Vec<Vec<u8>> {
     let mut payloads = Vec::new();
     let mut rows = rows.iter().peekable();
     while rows.peek().is_some() {
         let mut payload = vec![0; COUNT_BYTES];
         let mut count: u16 = 0;
-        while payload.len() + ROW_BYTES_MAX <= PAYLOAD_BYTES_MAX && count < VERSIONED_PAYLOAD - 1 {
+        while payload.len() + ROW_BYTES_MAX <= PAYLOAD_BYTES_MAX && count < ADOPTION_COUNT {
             let Some(row) = rows.next() else {
                 break;
             };
             put(&mut payload, row);
             count += 1;
         }
-        payload[..COUNT_BYTES].copy_from_slice(&(count | VERSIONED_PAYLOAD).to_le_bytes());
+        payload[..COUNT_BYTES].copy_from_slice(&(count | flags).to_le_bytes());
         payloads.push(payload);
     }
     payloads
@@ -1064,91 +1128,52 @@ fn decode_notes(payload: &[u8]) -> Option<(bool, Vec<(PositionHolder, GeoNote)>)
     reader.0.is_empty().then_some((versioned, notes))
 }
 
-fn decode_adoptions(payload: &[u8]) -> Option<(bool, Vec<(PositionHolder, GeoPosition)>)> {
+fn decode_adoptions(payload: &[u8]) -> Option<(Adoption, Vec<(PositionHolder, GeoPosition)>)> {
     let mut reader = Reader(payload);
     let raw_count = reader.u16()?;
-    let versioned = raw_count & VERSIONED_PAYLOAD != 0;
-    let count = raw_count & !VERSIONED_PAYLOAD;
+    let source = match raw_count & !ADOPTION_COUNT {
+        0 => Adoption::Legacy,
+        VERSIONED_PAYLOAD => Adoption::Peer,
+        RETURNING_HOLDERS => return None,
+        _ => Adoption::Returning,
+    };
+    let count = raw_count & ADOPTION_COUNT;
     let mut adoptions = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let holder = reader.holder()?;
-        adoptions.push((holder, reader.position()?));
+        let position = reader.position()?;
+        if source == Adoption::Returning && position.value != PositionValue::Deleted {
+            return None;
+        }
+        adoptions.push((holder, position));
     }
-    reader.0.is_empty().then_some((versioned, adoptions))
+    reader.0.is_empty().then_some((source, adoptions))
 }
 
-/// Scan an `ADOPT_GEO_POSITIONS` payload without allocating, stopping at the
-/// first row that names `(kind_tag, target_name)`.
-fn payload_adopts_named(payload: &[u8], kind_tag: u8, target_name: &str) -> bool {
-    let mut reader = Reader(payload);
-    let Some(raw_count) = reader.u16() else {
-        return false;
-    };
-    let count = raw_count & !VERSIONED_PAYLOAD;
-    for _ in 0..count {
-        let Some(tag) = reader.u8() else {
-            return false;
-        };
-        let matched = match tag {
-            HOLDER_GROUP | HOLDER_EXTERNAL_GROUP => {
-                let Some(name) = reader.name_bytes() else {
-                    return false;
-                };
-                tag == kind_tag && name == target_name.as_bytes()
-            }
-            HOLDER_CONSUMER => {
-                if reader.u32().is_none() {
-                    return false;
-                }
-                false
-            }
-            _ => return false,
-        };
-        if reader.position().is_none() {
-            return false;
-        }
-        if matched {
-            return true;
-        }
-    }
-    false
+#[derive(PartialEq, Eq)]
+enum BorrowedHolder<'a> {
+    Named(u8, &'a [u8]),
+    Consumer(u32),
 }
 
-/// Scan an `ADOPT_GEO_POSITIONS` payload without allocating, stopping at the
-/// first row that names plain consumer `consumer_id`.
-fn payload_adopts_consumer(payload: &[u8], consumer_id: u32) -> bool {
+fn payload_adopts(payload: &[u8], target: &BorrowedHolder<'_>) -> Option<bool> {
     let mut reader = Reader(payload);
-    let Some(raw_count) = reader.u16() else {
-        return false;
-    };
-    let count = raw_count & !VERSIONED_PAYLOAD;
+    let count = reader.u16()? & ADOPTION_COUNT;
     for _ in 0..count {
-        let Some(tag) = reader.u8() else {
-            return false;
-        };
-        let matched = match tag {
-            HOLDER_GROUP | HOLDER_EXTERNAL_GROUP => {
-                if reader.name_bytes().is_none() {
-                    return false;
-                }
-                false
+        let holder = match reader.u8()? {
+            tag @ (HOLDER_GROUP | HOLDER_EXTERNAL_GROUP) => {
+                BorrowedHolder::Named(tag, reader.name_bytes()?)
             }
-            HOLDER_CONSUMER => {
-                let Some(id) = reader.u32() else {
-                    return false;
-                };
-                id == consumer_id
-            }
-            _ => return false,
+            HOLDER_CONSUMER => BorrowedHolder::Consumer(reader.u32()?),
+            _ => return None,
         };
-        if reader.position().is_none() {
-            return false;
-        }
+        let matched = &holder == target;
+        let _: GeoPosition = reader.position()?;
         if matched {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// Callers keep group names within [`MAX_GROUP_NAME_LEN`] bytes.
@@ -1263,6 +1288,31 @@ where
         self.state_machine::<GeoPositions>(GEO_POSITIONS_MACHINE)
     }
 
+    /// Count durable keys that have no matching binding in the position table.
+    #[must_use]
+    pub fn unbound_durable_count(&self, kind: ConsumerKind) -> usize {
+        let durable = &self.durable_consumer_offsets;
+        let Some(positions) = self.geo_positions() else {
+            return durable.count(kind);
+        };
+        let epoch = durable.membership_epoch();
+        let cache = &positions.bound_counts[kind.index()];
+        let bound = match cache.get() {
+            Some((cached, count)) if cached == epoch => count,
+            _ => {
+                let count = durable.with_entries(kind, |entries| {
+                    entries
+                        .keys()
+                        .filter(|&&id| positions.bound.contains_key(&(kind, id)))
+                        .count()
+                });
+                cache.set(Some((epoch, count)));
+                count
+            }
+        };
+        durable.count(kind).saturating_sub(bound)
+    }
+
     /// The offset of the local reader `id` of `kind` as the replicas
     /// committed it.
     #[must_use]
@@ -1341,7 +1391,10 @@ where
             let current = positions
                 .get(&holder)
                 .is_some_and(|entry| entry.bound == Some(id) && entry.base == committed);
-            if !current && !positions.refuses(&holder) {
+            if !current
+                && !positions.refuses(&holder)
+                && !self.consumer_offset_is_blocked(offset_kind(&holder), id, None, true)
+            {
                 notes.push((holder, GeoNote::Local { id, committed }));
             }
         };
@@ -1476,6 +1529,7 @@ where
                         .forgotten
                         .get(holder)
                         .is_some_and(|forgotten| *position <= forgotten.position))
+                || (crowded_forgotten && !positions.can_echo(holder))
                 || (!crowded_forgotten && positions.refuses(holder))
             {
                 continue;
@@ -1639,41 +1693,41 @@ where
     /// that can still publish positions.
     #[must_use]
     pub fn geo_forgets(&self, peers: &[&GeoPeerView]) -> Vec<(PositionHolder, GeoNote)> {
-        let Some(positions) = self.geo_positions() else {
-            return Vec::new();
-        };
-        let mut forgets = Vec::new();
-        for kind in positions.kinds_from(GEO_POSITIONS_CROWDED) {
-            let surplus = positions.count(kind) - GEO_POSITIONS_CROWDED;
-            forgets.extend(
-                positions
-                    .entries()
-                    .iter()
-                    .filter(|(holder, entry)| {
-                        let has_local_offset = entry.bound.is_some_and(|id| {
-                            self.committed_offset(offset_kind(holder), id).is_some()
-                        }) || matches!(
-                            holder,
-                            PositionHolder::Consumer(id)
-                                if self.committed_offset(ConsumerKind::Consumer, *id).is_some()
-                        );
-                        offset_kind(holder) == kind
-                            && entry.is_dead(holder)
-                            && !has_local_offset
-                            && peers
-                                .iter()
-                                .all(|peer| peer.confirmed.get(*holder) == Some(&entry.position))
-                    })
-                    .take(surplus)
-                    .map(|(holder, entry)| {
-                        let forget = GeoNote::Forget {
-                            position: entry.position,
-                        };
-                        (holder.clone(), forget)
-                    }),
-            );
-        }
-        forgets
+        ConsumerKind::ALL
+            .into_iter()
+            .flat_map(|kind| self.forgettable(kind, peers))
+            .map(|(holder, entry)| {
+                (
+                    holder.clone(),
+                    GeoNote::Forget {
+                        position: entry.position,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Count confirmed ended entries that a crowded kind can release.
+    #[must_use]
+    pub fn geo_forgettable_count(&self, kind: ConsumerKind, peers: &[&GeoPeerView]) -> usize {
+        self.forgettable(kind, peers).count()
+    }
+
+    fn forgettable<'a>(
+        &'a self,
+        kind: ConsumerKind,
+        peers: &'a [&GeoPeerView],
+    ) -> impl Iterator<Item = (&'a PositionHolder, &'a GeoEntry)> {
+        let positions = self.geo_positions();
+        let surplus = positions.map_or(0, |table| {
+            table.count(kind).saturating_sub(GEO_POSITIONS_CROWDED)
+        });
+        positions.into_iter().flat_map(GeoPositions::entries).filter(move |(holder, entry)| {
+            offset_kind(holder) == kind && entry.is_dead(holder)
+                && entry.bound.is_none_or(|id| self.committed_offset(kind, id).is_none())
+                && !matches!(holder, PositionHolder::Consumer(id) if self.committed_offset(kind, *id).is_some())
+                && peers.iter().all(|peer| peer.confirmed.get(*holder) == Some(&entry.position))
+        }).take(surplus)
     }
 
     /// Take from `notes` the holders without an entry here whose ended
@@ -1762,101 +1816,68 @@ where
                 .is_some_and(|owner| !owner.is_unassigned())
     }
 
-    /// Why the primary refuses to prepare the notes in `payload` now, if it
-    /// does. A queued `GeoNote::Local` could commit after a delete or newer
-    /// store and restore the old offset under a higher reset.
-    pub(crate) fn note_refusal(&self, payload: &[u8]) -> Option<&'static str> {
-        if self.local_request_must_queue() {
-            return Some("a position note cannot wait in the request queue");
-        }
-        let (_, notes) = decode_notes(payload)?;
-        for (holder, note) in notes {
-            match note {
+    pub(crate) fn retain_geo_notes(&self, request: &mut Message<RoutedRequestHeader>) -> bool {
+        let Ok(command) = MachineCommand::decode(request.body()) else {
+            return false;
+        };
+        let Some((true, mut notes)) = decode_notes(command.payload) else {
+            return false;
+        };
+        let original = notes.len();
+        notes.retain(|(holder, note)| {
+            let kind = offset_kind(holder);
+            match *note {
                 GeoNote::Local { id, committed } => {
-                    let kind = offset_kind(&holder);
-                    if self.consumer_offset_is_blocked(kind, id, None, true) {
-                        return Some("an offset change of a noted position's reader is pending");
-                    }
-                    if self.committed_offset(kind, id) != committed {
-                        return Some("a noted position's committed offset changed");
-                    }
+                    !self.consumer_offset_is_blocked(kind, id, None, true)
+                        && self.committed_offset(kind, id) == committed
                 }
                 GeoNote::Forget { .. } => {
-                    let kind = offset_kind(&holder);
                     let id = match holder {
-                        PositionHolder::Consumer(id) => Some(id),
+                        PositionHolder::Consumer(id) => Some(*id),
                         PositionHolder::Group(_) | PositionHolder::ExternalGroup(_) => self
                             .geo_positions()
-                            .and_then(|positions| positions.get(&holder))
+                            .and_then(|positions| positions.get(holder))
                             .and_then(|entry| entry.bound),
                     };
-                    if let Some(id) = id
-                        && (self.consumer_offset_is_blocked(kind, id, None, true)
-                            || self.committed_offset(kind, id).is_some())
-                    {
-                        return Some("a forgotten holder has a local offset");
-                    }
+                    id.is_none_or(|id| {
+                        !self.consumer_offset_is_blocked(kind, id, None, true)
+                            && self.committed_offset(kind, id).is_none()
+                    })
                 }
-                GeoNote::Gone => {}
+                GeoNote::Gone => true,
             }
-        }
-        None
+        });
+        !notes.is_empty()
+            && (notes.len() == original
+                || self.replace_geo_rows(request, NOTE_GEO_POSITIONS, &encode_notes(&notes)))
     }
 
-    /// Why the primary refuses to prepare the adoptions in `payload` now, if
-    /// it does. The rows were built from what the primary held then, so a
-    /// reader's change that was prepared since must fold first.
-    pub(crate) fn adoption_refusal(&self, payload: &[u8]) -> Option<&'static str> {
-        self.adoption_refusal_with_lookup(payload, |_| None, &BTreeSet::new())
-    }
-
-    /// Why the primary refuses to prepare the adoptions in `payload` now,
-    /// using local metadata `groups` (so a group whose store was admitted
-    /// before its entry exists is resolved by name) and shard-level `reserved`
-    /// new holders (so an adoption cannot claim a reserved last slot).
-    #[must_use]
-    pub fn adoption_refusal_with(
+    /// Keep only adoptions whose readers and available slots still match at admission.
+    pub fn retain_geo_adoptions(
         &self,
-        payload: &[u8],
-        groups: &[LocalGroup],
-        reserved: &BTreeSet<PositionHolder>,
-    ) -> Option<&'static str> {
-        self.adoption_refusal_with_lookup(
-            payload,
-            |name| {
-                groups
-                    .iter()
-                    .find(|group| group.name == name)
-                    .map(|group| group.group_id)
-            },
-            reserved,
-        )
-    }
-
-    /// [`Self::adoption_refusal_with`] resolving local group names on demand
-    /// via `group_id` so callers with a name index avoid copying every group on
-    /// the topic.
-    #[must_use]
-    pub fn adoption_refusal_with_lookup(
-        &self,
-        payload: &[u8],
+        request: &mut Message<RoutedRequestHeader>,
         mut group_id: impl FnMut(&str) -> Option<u32>,
         reserved: &BTreeSet<PositionHolder>,
-    ) -> Option<&'static str> {
-        // Queue promotion cannot check the rows again.
-        if self.local_request_must_queue() {
-            return Some("a position adoption cannot wait in the request queue");
-        }
-        let positions = self.geo_positions()?;
-        let (_, rows) = decode_adoptions(payload)?;
-        let mut reserved_new = [0_usize; ConsumerKind::COUNT];
+    ) -> bool {
+        let Some(positions) = self.geo_positions() else {
+            return false;
+        };
+        let Ok(command) = MachineCommand::decode(request.body()) else {
+            return false;
+        };
+        let Some((source @ (Adoption::Returning | Adoption::Peer), mut rows)) =
+            decode_adoptions(command.payload)
+        else {
+            return false;
+        };
+        let original = rows.len();
+        let mut occupied = positions.counts;
         for holder in reserved {
             if positions.get(holder).is_none() {
-                reserved_new[offset_kind(holder).index()] += 1;
+                occupied[offset_kind(holder).index()] += 1;
             }
         }
-        let mut incoming_new = [0_usize; ConsumerKind::COUNT];
-        for (holder, position) in &rows {
+        rows.retain(|(holder, position)| {
             let entry = positions.get(holder);
             let kind = offset_kind(holder);
             let reader = match holder {
@@ -1866,24 +1887,73 @@ where
                 }
             };
             if reader.is_some_and(|id| !self.adoption_follows_fold(entry, *position, kind, id)) {
-                return Some("an offset change of an adopted position's reader is not folded");
+                return false;
             }
-            let crowded_forgotten = entry.is_none()
+            if entry.is_some() || reserved.contains(holder) {
+                return true;
+            }
+            if source == Adoption::Peer
                 && positions.count(kind) >= GEO_POSITIONS_CROWDED
-                && has_ended(holder, *position);
-            if entry.is_none() && !crowded_forgotten && !reserved.contains(holder) {
-                incoming_new[kind.index()] += 1;
-                if positions
-                    .count(kind)
-                    .saturating_add(reserved_new[kind.index()])
-                    .saturating_add(incoming_new[kind.index()])
-                    > GEO_POSITIONS_PER_KIND_MAX
-                {
-                    return Some("reserved slots leave no room for a position adoption");
-                }
+                && has_ended(holder, *position)
+            {
+                return positions.can_echo(holder);
             }
-        }
-        None
+            let count = &mut occupied[kind.index()];
+            if *count >= GEO_POSITIONS_PER_KIND_MAX {
+                return false;
+            }
+            *count += 1;
+            true
+        });
+        !rows.is_empty()
+            && (rows.len() == original
+                || self.replace_geo_rows(
+                    request,
+                    ADOPT_GEO_POSITIONS,
+                    &pack_adoptions(&rows, source),
+                ))
+    }
+
+    fn replace_geo_rows(
+        &self,
+        request: &mut Message<RoutedRequestHeader>,
+        kind: CommandKind,
+        payloads: &[Vec<u8>],
+    ) -> bool {
+        let [payload] = payloads else {
+            return false;
+        };
+        let header = *request.header();
+        let Ok(filtered) = self.command_request(kind, payload, header.request) else {
+            return false;
+        };
+        *request = filtered.transmute_header(|filtered, next: &mut RoutedRequestHeader| {
+            *next = RoutedRequestHeader {
+                size: filtered.size,
+                ..header
+            };
+        });
+        true
+    }
+
+    pub(crate) fn is_geo_command(message: &Message<RoutedRequestHeader>) -> bool {
+        message.header().operation == Operation::StateMachineCommand
+            && MachineCommand::decode(message.body()).is_ok_and(|command| {
+                matches!(command.kind, NOTE_GEO_POSITIONS | ADOPT_GEO_POSITIONS)
+            })
+    }
+
+    /// Upper bound on the number of slots pending adoptions can consume.
+    #[must_use]
+    pub fn pending_geo_adoption_count(&self) -> usize {
+        let mut count = 0_usize;
+        let _: bool = self.any_in_flight_adoption(|payload| {
+            if let Some(rows) = Reader(payload).u16() {
+                count += usize::from(rows & ADOPTION_COUNT);
+            }
+            false
+        });
+        count
     }
 
     /// The holders that adoptions in flight on this partition name. A new
@@ -1891,62 +1961,47 @@ where
     /// waits, or the adoption moves its position between two of its reads.
     #[must_use]
     pub fn geo_adoptions_in_flight(&self) -> BTreeSet<PositionHolder> {
-        let journal = &self.log.journal().inner;
-        journal
-            .command_ops_in(self.consensus().commit_min().saturating_add(1)..)
-            .into_iter()
-            .filter_map(|op| {
-                let prepare = journal.repair_entry(op)?;
-                let body = prepare.as_slice().get(HEADER_SIZE..)?;
-                let command = MachineCommand::decode(body).ok()?;
-                (command.kind == ADOPT_GEO_POSITIONS)
-                    .then(|| decode_adoptions(command.payload).map(|(_, rows)| rows))
-                    .flatten()
-            })
-            .flatten()
-            .map(|(holder, _)| holder)
-            .collect()
+        let mut holders = BTreeSet::new();
+        let _: bool = self.any_in_flight_adoption(|payload| {
+            if let Some((_, rows)) = decode_adoptions(payload) {
+                holders.extend(rows.into_iter().map(|(holder, _)| holder));
+            }
+            false
+        });
+        holders
     }
 
     /// Whether an uncommitted `ADOPT_GEO_POSITIONS` in the journal names
     /// `holder`, stopping at the first match without collecting every row.
     #[must_use]
     pub fn geo_adoption_in_flight_for(&self, holder: &PositionHolder) -> bool {
-        self.any_in_flight_adoption(|payload| match holder {
-            PositionHolder::Group(name) => payload_adopts_named(payload, HOLDER_GROUP, name),
+        let target = match holder {
+            PositionHolder::Group(name) => BorrowedHolder::Named(HOLDER_GROUP, name.as_bytes()),
             PositionHolder::ExternalGroup(name) => {
-                payload_adopts_named(payload, HOLDER_EXTERNAL_GROUP, name)
+                BorrowedHolder::Named(HOLDER_EXTERNAL_GROUP, name.as_bytes())
             }
-            PositionHolder::Consumer(id) => payload_adopts_consumer(payload, *id),
-        })
+            PositionHolder::Consumer(id) => BorrowedHolder::Consumer(*id),
+        };
+        self.any_in_flight_adoption(|payload| payload_adopts(payload, &target) == Some(true))
     }
 
     /// Whether an uncommitted `ADOPT_GEO_POSITIONS` in the journal names the
     /// external group `name`, without allocating a `PositionHolder`.
     #[must_use]
     pub fn geo_adoption_in_flight_for_external_group(&self, name: &str) -> bool {
-        self.any_in_flight_adoption(|payload| {
-            payload_adopts_named(payload, HOLDER_EXTERNAL_GROUP, name)
-        })
+        let target = BorrowedHolder::Named(HOLDER_EXTERNAL_GROUP, name.as_bytes());
+        self.any_in_flight_adoption(|payload| payload_adopts(payload, &target) == Some(true))
     }
 
     fn any_in_flight_adoption(&self, mut matches: impl FnMut(&[u8]) -> bool) -> bool {
-        let journal = &self.log.journal().inner;
-        for op in journal.command_ops_in(self.consensus().commit_min().saturating_add(1)..) {
-            let Some(prepare) = journal.repair_entry(op) else {
-                continue;
-            };
-            let Some(body) = prepare.as_slice().get(HEADER_SIZE..) else {
-                continue;
-            };
-            let Ok(command) = MachineCommand::decode(body) else {
-                continue;
-            };
-            if command.kind == ADOPT_GEO_POSITIONS && matches(command.payload) {
-                return true;
-            }
-        }
-        false
+        self.log.journal().inner.any_command(
+            self.consensus().commit_min().saturating_add(1),
+            |body| {
+                MachineCommand::decode(body).is_ok_and(|command| {
+                    command.kind == ADOPT_GEO_POSITIONS && matches(command.payload)
+                })
+            },
+        )
     }
 
     /// Whether the local reader `id` of `kind` has an adopted offset in
@@ -2600,6 +2655,56 @@ mod tests {
     }
 
     #[test]
+    fn given_more_peer_tombstones_than_room_when_repeated_should_preserve_local_forgets_and_converge()
+     {
+        let mut machine = GeoPositions::default();
+        let local = g("local");
+        machine.adopt(&local, TOMBSTONE);
+        machine.note(
+            &local,
+            GeoNote::Forget {
+                position: TOMBSTONE,
+            },
+        );
+        for id in 0..GEO_POSITIONS_CROWDED {
+            machine.adopt(&g(&format!("live-{id}")), offset(0, 5));
+        }
+        let peer: Vec<_> = (0..=GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX)
+            .map(|id| g(&format!("peer-{id}")))
+            .collect();
+        for holder in &peer {
+            machine.adopt(holder, TOMBSTONE);
+        }
+        let epoch = machine.refresh_epoch();
+        for holder in &peer {
+            assert!(!machine.adopt(holder, TOMBSTONE));
+        }
+        assert_eq!(machine.refresh_epoch(), epoch);
+        assert!(machine.forgotten.contains_key(&local));
+        assert_eq!(
+            machine.forgotten.len(),
+            GEO_POSITIONS_FORGOTTEN_PER_KIND_MAX
+        );
+        let mut snapshot = Vec::new();
+        machine.snapshot_into(&mut snapshot);
+        let mut restored = GeoPositions::default();
+        restored.restore(&snapshot).unwrap();
+        for state in [&mut machine, &mut restored] {
+            let another = g("another");
+            state.adopt(&another, offset(0, 5));
+            state.adopt(&another, TOMBSTONE);
+            assert!(state.note(
+                &another,
+                GeoNote::Forget {
+                    position: TOMBSTONE
+                }
+            ));
+            assert!(!state.forgotten.contains_key(&local));
+            assert!(state.forgotten.contains_key(&another));
+        }
+    }
+
+    #[test]
     fn given_restore_reset_and_emptied_forgotten_when_advancing_should_bump_epoch_and_reset_seq() {
         let mut machine = GeoPositions::default();
         machine.note(&g("billing"), group(1, Some(5)));
@@ -2635,9 +2740,10 @@ mod tests {
             let mut copy = Self {
                 entries: self.entries.clone(),
                 bound: self.bound.clone(),
+                bound_counts: self.bound_counts.clone(),
                 counts: self.counts,
                 forgotten: self.forgotten.clone(),
-                forgotten_counts: self.forgotten_counts,
+                forgotten_order: self.forgotten_order.clone(),
                 next_forgotten_seq: self.next_forgotten_seq,
                 refresh_epoch: self.refresh_epoch,
             };

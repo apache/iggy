@@ -62,9 +62,7 @@ use shard::geo_link_positions::{
     LinkLocalLog, LinkLog, LinkLogSnapshot, LinkPositions, from_wire_snapshot, link_logs,
     topic_link_log,
 };
-use shard::geo_positions::{
-    LogPositions, PeerPositions, PeerPositionsSource, outdated_with_forgotten,
-};
+use shard::geo_positions::{LogPositions, PeerPositions, PeerPositionsSource};
 use shard::peer_links::{LinkUnusable, VerifiedLink};
 use shard::shards_table::PartitionShards;
 use tracing::{debug, info, warn};
@@ -832,8 +830,16 @@ fn hand_out<B, MJ, S, SB>(
     let shards = usize::from(partition_shards.shard_count());
     let mut fresh: Vec<HandOutBatch> = (0..shards).map(|_| HandOutBatch::default()).collect();
     let mut stale: Vec<HandOutBatch> = (0..shards).map(|_| HandOutBatch::default()).collect();
+    let crowded = shard.crowded_geo_partitions();
     for linked in logs {
-        collect_linked_log(linked, pass, partition_shards, &mut fresh, &mut stale);
+        collect_linked_log(
+            linked,
+            pass,
+            partition_shards,
+            &crowded,
+            &mut fresh,
+            &mut stale,
+        );
     }
     send_batches(shard, origin, fresh, true);
     send_batches(shard, origin, stale, false);
@@ -843,6 +849,7 @@ fn collect_linked_log(
     linked: &LinkLocalLog,
     pass: &PeerPass,
     partition_shards: PartitionShards,
+    crowded: &BTreeSet<IggyNamespace>,
     fresh: &mut [HandOutBatch],
     stale: &mut [HandOutBatch],
 ) {
@@ -855,13 +862,6 @@ fn collect_linked_log(
             }
         }
         return;
-    };
-    let mut outdated = if is_fresh {
-        let answers = answers_of(&pass.answers, &linked.link)
-            .map(|(_, (_, answer))| (&answer.positions, &answer.forgotten));
-        outdated_with_forgotten(answers)
-    } else {
-        LogPositions::new()
     };
     let target = if is_fresh { fresh } else { stale };
     for (partition_id, namespace, created_revision) in &linked.local.partitions {
@@ -883,7 +883,14 @@ fn collect_linked_log(
             let _: Option<BTreeMap<_, _>> = batch.forgotten.insert(*namespace, dropped.clone());
         }
         if is_fresh {
-            if let Some(lowest) = outdated.remove(partition_id) {
+            if crowded.contains(namespace) {
+                let answers = answers_of(&pass.answers, &linked.link).map(|(_, (_, answer))| {
+                    (
+                        answer.positions.get(partition_id),
+                        answer.forgotten.get(partition_id),
+                    )
+                });
+                let lowest = crate::peer_positions::outdated_partition(answers);
                 let _: Option<BTreeMap<_, _>> = batch.outdated.insert(*namespace, lowest);
             }
         } else {

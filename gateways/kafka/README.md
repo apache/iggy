@@ -1269,14 +1269,9 @@ an operator has to.
 | All user headers of one message | 100 KB | fixed, `MAX_USER_HEADERS_SIZE` |
 | Message payload | 64 MB | fixed, `MAX_PAYLOAD_SIZE` |
 
-Only the first and third limits are configurable. A Kafka consumer group commits one offset key
-per partition it holds, so `partition.consumer_offsets_max` bounds local offset keys on ordinary
-topics. On geo and shadow partitions, external consumer groups also share a fixed 4,096-position
-table per partition; commits that wait for bucket upload can therefore be rejected with
-`TooManyConsumerOffsets` (3024) once 4,096 external group positions are occupied even if
-`partition.consumer_offsets_max` is higher. `TooManyConsumerOffsets` (3024) reaches the client as
-`UNKNOWN_SERVER_ERROR` because Kafka has no code for the condition. The gateway logs the real
-Iggy error, so the server log is where an operator diagnoses it.
+The rows with a config key are configurable. Each Kafka consumer group uses one local offset key per partition. On geo and shadow partitions, external groups also share a fixed table of 4,096 positions per partition. Raising `partition.consumer_offsets_max` does not raise this limit.
+
+A commit waiting for bucket upload can return `TooManyConsumerOffsets` (3024) before admission or after a local commit if the table fills before publication. Kafka clients see `UNKNOWN_SERVER_ERROR` in both cases. Check `OffsetFetch` for the local offset. The gateway logs the Iggy error and keeps the topic for `DeleteGroups` because the commit may have landed.
 
 A `CreateTopics` or `CreatePartitions` that would take the node past `metadata.partitions_max`
 returns `PartitionsLimitReached` (2022), which reaches the client as `POLICY_VIOLATION` (44). The

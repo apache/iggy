@@ -35,11 +35,7 @@
 //! offset, and the group gets the code of the log. The Java admin client then asks the new
 //! coordinator.
 //!
-//! A group with no members here exists while it holds offsets. Unless the last scan of the groups
-//! that hold offsets found it (`IggyBridge::offset_groups`), the gateway asks each requested topic
-//! whether it holds the group. That also finds a group that another gateway committed for since
-//! the scan. Only a group that no requested topic holds waits for a scan, which tells whether it
-//! holds offsets on another topic.
+//! A group with no members here exists while it holds offsets. The gateway checks the requested partitions for adopted offsets on geo and shadow topics. Both `OffsetDelete` and a negative `OffsetCommit` can create the local Iggy group to reset an adopted offset. The group remains empty after its last offset is deleted. If the requested topics hold no offsets, the group listing covers the other topics.
 //!
 //! While the deletion runs, the group takes no join and no commit: both get 14, which clients
 //! retry. So no member subscribes to a topic between the check and the deletions, and a commit

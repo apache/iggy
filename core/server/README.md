@@ -129,7 +129,7 @@ Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates
 
 Revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revisions 13 through 23 and revision 26 reject partition write-ahead logs (WALs) that contain these sealed batches. To roll back, [restore the coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
 
-Revision 28 adds `GeoNote::Forget`, versioned geo adoption entries, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and direct `DeleteConsumerOffset` resets in `GeoPositions`. Earlier builds cannot replay those entries or converge on full-table and delete rules. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
+Revision 28 adds `GeoNote::Forget`, versioned geo notes and adoptions, replica markers for stores that clear stale bases and deletes that reset adopted positions, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and forgotten positions on geo links. Earlier builds cannot apply the new journal entries. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -904,11 +904,10 @@ manifest or a positions object, is sent
 again at the transport layer only when its request never left the node, for example when the
 connection was refused or the name lookup or TLS handshake failed. An attempt
 that may have reached the store can land after a later put of the same
-key and roll it back, so any other failure goes to the caller. Positions
-objects upload with `IfAbsent` when no etag is known yet and `IfMatch` over
-the last stored etag otherwise; after a failed condition, the publisher runs a
-separate read of the object, merges any partitions the node does not lead in
-this round, and retries the conditional put up to three attempts.
+key and roll it back, so any other failure goes to the caller.
+
+Positions objects use `IfAbsent` when the node has no ETag and `IfMatch` with the last stored ETag otherwise. After a failed condition, the publisher reads the object separately and merges hosted partitions that it neither leads nor refreshes in this round. Full rounds drop unhosted partitions. The publisher makes at most three conditional put attempts.
+
 Every attempt of one put carries the same `put-id` entry in the object's user
 metadata. An attempt at a create-only put,
 a fresh object or a long-term segment, is given up when the store takes no
@@ -1434,8 +1433,8 @@ streams and topics of a retired peer. See
 The primary of each partition of a geo topic publishes a manifest of the
 partition's segments in its cluster's store, under
 `<prefix>/meta/<stream_id>/<topic_id>/<partition_id>/<created_revision>/manifest.bin`.
-A shadow partition serves the segments that the last manifest it committed
-lists, at the peer's offsets.
+A shadow partition serves the segments in its last applied manifest at
+the peer's offsets.
 
 Every `[geo] manifest_poll_interval` (5 seconds by default), shard 0 of each
 node lists `<prefix>/meta/<stream_id>/` of each peer stream that a shadow
@@ -1445,14 +1444,17 @@ manifest differs from the one that the shadow partition committed, the shard
 that owns the partition reads the manifest. The partition's primary checks the manifest
 against what the partition holds and commits it through the partition's
 consensus. A command lists only the segments that changed, and a large
-catch-up takes several commands. Every replica applies the same commands, so
-every replica serves the same range, and a restart does not go back.
+catch-up takes several commands. A replica records an advancing manifest
+floor in its partition superblock before exposing the new range. Pending
+advances can share a write. After a restart, the replica can refuse polls
+with `TransientNotAccepted` until replay restores the manifest covering
+the recorded offset.
 
 The manifests are all that a node reads of a peer's partitions, apart from
 the segments that polls read: it reads none of the peer's fresh objects. A
-message reaches a shadow topic once the peer's rewrite put it in a long-term
-segment and stored the manifest, and this cluster listed and committed that
-manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
+message reaches a shadow topic after the peer publishes its segment and
+this cluster commits the manifest and records the new offset. See the
+[delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
@@ -1584,12 +1586,10 @@ Each shard exports:
 - `geo_positions_stored_total` and `geo_positions_store_failures_total` count
   the objects of positions that the node stored and the ones its store
   refused.
-- `geo_positions_commits_confirmed_total` and
-  `geo_positions_commits_uncertain_total` count the group offset stores
-  answered once their positions were stored, and the ones answered with 57.
-- `geo_positions_commits_refused_total` counts the ones answered with
-  `TooManyConsumerOffsets` (3024), because their partition holds as many
-  positions as it can.
+- `geo_positions_commits_confirmed_total` counts explicit offset stores that receive a successful reply, normally after upload or without an upload if the group disappeared or the shadow detached.
+- `geo_positions_commits_uncertain_total` counts held offset stores answered with `TransientNotCommitted` (57) after timing out or losing leadership.
+- `geo_positions_commits_refused_total` counts stores refused with `TooManyConsumerOffsets` (3024) for lack of geo position slots, including reservation failures before a reply is held.
+- `geo_positions_crowded_wait_timeouts_total` counts times a crowded partition stopped waiting for missing peer views after `positions_resume_timeout` and proceeded with unknown holders.
 - `geo_positions_resume_waiting` is 1 while group polls on the shard wait for
   the peers' positions after a start.
 
@@ -1888,10 +1888,10 @@ cargo test -p integration -- cluster::partition_state_transfer::disk_io
 
 Deterministic simulator evidence applies to its recorded head, seed, plane,
 fault settings and enabled oracles. A run that never exercises an acceptance
-condition does not prove that condition. In-memory simulator partitions do not
-serve file-based partition state transfer; that path requires separate storage
-and integration coverage. Simulator convergence alone does not establish
-production disk, network or performance behavior.
+condition does not prove that condition. A partition transfer run needs an
+observed nonempty install and verification of the recovered data. Simulator
+convergence alone does not establish production disk, network or performance
+behavior.
 
 ## Systemd integration
 

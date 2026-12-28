@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::storage::Inode;
 use journal::partition_journal::DirectIoStats;
 use partitions::WalStorage;
 use rand::RngExt;
@@ -219,14 +220,14 @@ fn given_failed_cached_writeback_when_switching_to_direct_should_durably_rewrite
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].as_slice(), first.as_slice());
         assert_eq!(device.read(0, body.len()).await.unwrap(), body);
-        assert!(
-            storage
-                .state
-                .borrow()
-                .unwritten
-                .values()
-                .all(BTreeSet::is_empty)
-        );
+        for (inode, entry) in &storage.state.borrow().inodes {
+            if let Inode::File(file) = entry {
+                assert!(
+                    file.unwritten.is_empty(),
+                    "inode {inode} still has cached pages"
+                );
+            }
+        }
         drop(writer);
         storage.crash(Crash::PowerLoss);
         let (_, durable) = PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, storage)

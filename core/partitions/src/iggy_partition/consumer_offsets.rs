@@ -234,7 +234,7 @@ where
             false,
             OffsetOpenHint::OpenFirst,
         );
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_write(result).map(|_| ())
     }
 
@@ -252,7 +252,7 @@ where
             true,
             OffsetOpenHint::OpenFirst,
         );
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_write(result)
             .map(|value| (value.offset, value.written))
     }
@@ -383,7 +383,10 @@ where
             return Ok(effect);
         }
         let job = self.capture_consumer_offset_effect(&plan)?;
-        self.accept_consumer_offset_effect(plan, job.execute().await)
+        let result = job
+            .execute_with_storage(&self.storage(), self.consensus().message_bus())
+            .await;
+        self.accept_consumer_offset_effect(plan, result)
     }
 
     /// `table_emptied_at` is the emptied-at op of the table this effect lands in.

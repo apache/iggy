@@ -625,18 +625,24 @@ fn drive_post_cut<B: MessageBus + Clone, SB: SuperblockStore>(
     (cut_op, cut_checksum, target_view): (u64, u128, u32),
     now: Instant,
 ) -> HandoverAction {
-    if installed == record.source.epoch {
-        if !record
+    if (installed != record.source.epoch && installed != record.target.epoch)
+        || !record
             .target
             .members
             .contains(&partition.consensus().node_id())
-            || !partition.commit_through_cut(cut_op, cut_checksum)
-        {
-            return HandoverAction::Idle;
-        }
-        if partition.consensus().commit_min() < cut_op {
-            return HandoverAction::Repair(namespace);
-        }
+    {
+        return HandoverAction::Idle;
+    }
+    // A restarted target can replay the cut prepare without the heartbeat
+    // that committed it. Metadata proves the same cut in either epoch.
+    if partition.consensus().commit_min() < cut_op {
+        return if partition.commit_through_cut(cut_op, cut_checksum) {
+            HandoverAction::Repair(namespace)
+        } else {
+            HandoverAction::Idle
+        };
+    }
+    if installed == record.source.epoch {
         if partition.consensus().is_learner() && partition.durable_applied_op() != Some(cut_op) {
             return HandoverAction::Idle;
         }
@@ -652,9 +658,6 @@ fn drive_post_cut<B: MessageBus + Clone, SB: SuperblockStore>(
                 target_view,
             );
         }
-        return HandoverAction::Idle;
-    }
-    if installed != record.target.epoch {
         return HandoverAction::Idle;
     }
     if let Some(witness) = witness_report(record, partition) {

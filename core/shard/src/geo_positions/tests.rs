@@ -414,3 +414,23 @@ fn given_a_higher_forgotten_reset_from_the_same_peer_when_computing_effective_po
 
     assert_eq!(effective.get(&holder), Some(&higher_forgotten));
 }
+
+#[test]
+fn given_a_recreated_partition_when_the_old_guard_drops_should_keep_the_new_reservation() {
+    let namespace = IggyNamespace::new(1, 2, 3);
+    let kind = ConsumerKind::Consumer.index();
+    let holder = PositionHolder::Consumer(7);
+    let reservations = Arc::new(Mutex::new(SlotReservationMap::new()));
+    let old = GeoSlotReservation {
+        reservations: Arc::clone(&reservations),
+        key: (namespace, 11, kind),
+        holder: holder.clone(),
+    };
+    let new_key = (namespace, 12, kind);
+    let _: Option<_> = reservations
+        .lock()
+        .unwrap()
+        .insert(new_key, BTreeMap::from([(holder.clone(), 1)]));
+    drop(old);
+    assert_eq!(reservations.lock().unwrap()[&new_key][&holder], 1);
+}

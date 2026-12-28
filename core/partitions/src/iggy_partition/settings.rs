@@ -48,6 +48,23 @@ where
         self.log.journal().inner.disk_io()
     }
 
+    /// The WAL and every file of an install must share one filesystem.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "simulator"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "The simulator shares the WAL's injected storage."
+        )
+    )]
+    pub fn storage(&self) -> crate::WalStorage {
+        #[cfg(feature = "simulator")]
+        if let Some(persistence) = &self.persistence {
+            return persistence.storage().clone();
+        }
+        crate::WalStorage::new(self.disk_io())
+    }
+
     /// Direct partitions must never open a buffered segment writer, even
     /// before the WAL attaches during recovery.
     pub(crate) fn uses_segment_bodies(&self) -> bool {

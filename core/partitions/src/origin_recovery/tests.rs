@@ -746,6 +746,29 @@ fn given_more_positions_than_one_table_holds_when_taking_them_should_keep_live_c
 }
 
 #[test]
+fn given_a_full_recovery_plan_when_round_tripping_should_keep_ended_holders_at_the_tail() {
+    let mut plan = recovered().plan;
+    let last = u32::try_from(GEO_POSITIONS_PER_KIND_MAX).unwrap();
+    let ended = GeoPosition {
+        reset: 2,
+        value: PositionValue::Unset,
+    };
+    plan.positions = (1..=last)
+        .map(|id| {
+            let position = if id > last - 64 { ended } else { offset(0, 9) };
+            (PositionHolder::Consumer(id), position)
+        })
+        .collect();
+    let restored = RecoveryPlan::decode(&plan.encode().unwrap()).unwrap();
+    assert_eq!(restored.positions.len(), GEO_POSITIONS_PER_KIND_MAX);
+    let mut machine = GeoPositions::unbound(&restored.positions);
+    let tail = PositionHolder::Consumer(last);
+    assert!(!machine.adopt(&tail, offset(1, 10)));
+    assert_eq!(machine.get(&tail).unwrap().position, ended);
+    assert_eq!(restored, plan);
+}
+
+#[test]
 fn given_a_kafka_group_at_cutover_or_zero_on_empty_log_when_taking_positions_should_keep_it() {
     let mut recovery = recovered();
     let cutover = recovery.plan.cutover();
