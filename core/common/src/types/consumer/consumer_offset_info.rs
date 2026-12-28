@@ -35,10 +35,11 @@ pub struct ConsumerOffsetInfo {
 
 /// The position after one delivered message.
 ///
-/// A commit stores its offset, so it covers all earlier messages of the partition. A checkpoint retains the partition incarnation and owner
-/// that delivered the message, so a commit after a change of the partition history fails. It
-/// serializes for logs but never deserializes: only the reader that delivered the message can
-/// commit it, so a stored checkpoint could never be committed. Store its offset instead.
+/// A commit covers all earlier messages of the partition. The checkpoint retains the partition
+/// incarnation and owner that delivered the message. A recreated partition rejects it. If the
+/// owner changes, the reader checks the stored offset against its known and possible progress
+/// before retrying under the installed owner. Only the reader that delivered the message can
+/// commit its checkpoint. Serialize it for logs and persist the offset for recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Checkpoint {
     partition_id: u32,

@@ -212,7 +212,9 @@ public class IggyPublisherConfig
     public TimeSpan BackgroundFlushInterval { get; set; } = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
-    ///     Gets or sets the timeout to wait for the background processor to complete during disposal.
+    ///     Gets or sets the graceful timeout to wait for the background processor to finish queued sends during
+    ///     disposal. If a send is still in flight when this timeout expires, disposal cancels it and waits up to
+    ///     five additional seconds so an interrupted send can still report its outcome.
     ///     Only used when <see cref="EnableBackgroundSending" /> is true.
     ///     Default is 5 seconds.
     /// </summary>
@@ -226,7 +228,8 @@ public class IggyPublisherConfig
     public bool EnableRetry { get; set; } = true;
 
     /// <summary>
-    ///     Gets or sets the total send attempts, including the first send.
+    ///     Gets or sets the total send attempts, including the first send. Must be greater than 0 when
+    ///     <see cref="EnableRetry" /> is true.
     ///     After this many failed attempts, the operation will fail permanently.
     ///     Only used when <see cref="EnableRetry" /> is true.
     ///     Default is 3 attempts.
@@ -234,7 +237,8 @@ public class IggyPublisherConfig
     public int MaxRetryAttempts { get; set; } = 3;
 
     /// <summary>
-    ///     Gets or sets the initial delay before the first retry.
+    ///     Gets or sets the initial delay before the first retry. Must be greater than zero and less than or equal
+    ///     to <see cref="MaxRetryDelay" /> when <see cref="EnableRetry" /> is true.
     ///     Subsequent retries use exponential backoff based on <see cref="RetryBackoffMultiplier" />.
     ///     Only used when <see cref="EnableRetry" /> is true.
     ///     Default is 100 milliseconds.
@@ -242,7 +246,8 @@ public class IggyPublisherConfig
     public TimeSpan InitialRetryDelay { get; set; } = TimeSpan.FromMilliseconds(100);
 
     /// <summary>
-    ///     Gets or sets the maximum delay between retries.
+    ///     Gets or sets the maximum delay between retries and the upper bound on pausing between retry attempts
+    ///     while disconnected. Must be greater than zero when <see cref="EnableRetry" /> is true.
     ///     Prevents exponential backoff from growing indefinitely.
     ///     Only used when <see cref="EnableRetry" /> is true.
     ///     Default is 10 seconds.
@@ -250,7 +255,8 @@ public class IggyPublisherConfig
     public TimeSpan MaxRetryDelay { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    ///     Gets or sets the multiplier for exponential backoff retry delays.
+    ///     Gets or sets the multiplier for exponential backoff retry delays. Must be greater than or equal to 0
+    ///     when <see cref="EnableRetry" /> is true.
     ///     Each retry delay is calculated as: min(InitialRetryDelay * (multiplier ^ attempt), MaxRetryDelay).
     ///     Only used when <see cref="EnableRetry" /> is true.
     ///     Default is 2.0 (doubles the delay each time).
@@ -270,4 +276,41 @@ public class IggyPublisherConfig
     ///     See <see cref="IggyClientConfigurator.HeartbeatInterval" />.
     /// </summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    internal void ValidateRetrySettings()
+    {
+        if (!EnableRetry)
+        {
+            return;
+        }
+
+        if (MaxRetryAttempts <= 0)
+        {
+            throw new InvalidOperationException(
+                "MaxRetryAttempts must be greater than 0 when EnableRetry is true.");
+        }
+
+        if (InitialRetryDelay <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException(
+                "InitialRetryDelay must be greater than zero when EnableRetry is true.");
+        }
+
+        if (MaxRetryDelay <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException(
+                "MaxRetryDelay must be greater than zero when EnableRetry is true.");
+        }
+
+        if (InitialRetryDelay > MaxRetryDelay)
+        {
+            throw new InvalidOperationException("InitialRetryDelay must be less than or equal to MaxRetryDelay.");
+        }
+
+        if (RetryBackoffMultiplier < 0)
+        {
+            throw new InvalidOperationException(
+                "RetryBackoffMultiplier must be greater than or equal to 0 when EnableRetry is true.");
+        }
+    }
 }

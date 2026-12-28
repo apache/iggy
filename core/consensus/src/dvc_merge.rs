@@ -244,6 +244,10 @@ fn canonical_header_at<'a>(canonical_senders: &[&'a StoredDvc], op: u64) -> Cano
     let mut abstained = false;
     for dvc in canonical_senders {
         let Some(index) = dvc.suffix.index_of(dvc.op, op) else {
+            // A log that reaches the op through a suffix that leaves it out says
+            // nothing about it, as in `tally_op`. Only a log that stops below the
+            // op shows that the view dropped it.
+            abstained |= dvc.op >= op;
             continue;
         };
         let Some(candidate) = dvc.suffix.valid_header_at(index) else {
@@ -1103,6 +1107,37 @@ mod tests {
         assert!(
             matches!(outcome, MergeOutcome::AwaitingRepair { undecided_op: 5 }),
             "op 5 waits for a replica that can describe it, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn given_an_empty_canonical_suffix_when_lower_senders_hold_the_op_should_not_count_them_as_nacks()
+     {
+        // Replica 0 alone is at the newest log_view. Its log reaches op 1, but
+        // its suffix leaves op 1 out, as a vote sent before the shard rebuilt
+        // the suffix does. Replicas 1 and 2 hold op 1 with a body, so their
+        // copies are not what remains of an op the view dropped.
+        let mut quorum = dvc_quorum_array_empty();
+        dvc_record(&mut quorum, dvc(0, 2, 1, 0, DvcSuffix::empty()));
+        for replica in [1, 2] {
+            dvc_record(
+                &mut quorum,
+                dvc(
+                    replica,
+                    1,
+                    1,
+                    0,
+                    suffix_all_present(suffix_headers(1, 1, 1)),
+                ),
+            );
+        }
+
+        // Every replica reported, so the merge refuses the view instead of
+        // dropping op 1. A later vote with a full suffix decides it.
+        assert_eq!(
+            merge_dvc_quorum(&quorum, quorums_r3()),
+            MergeOutcome::Deadlocked { undecided_op: 1 },
+            "two copies of op 1 must not read as nacks"
         );
     }
 

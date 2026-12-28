@@ -193,6 +193,77 @@ async fn given_messages_key_partitioning_when_sending_should_confirm_a_partition
     client.logout_user().await.unwrap();
 }
 
+#[iggy_harness(test_client_transport = [Tcp, WebSocket, Quic])]
+async fn given_a_cached_key_when_another_client_recreates_the_topic_should_remap_the_first_send(
+    harness: &TestHarness,
+) {
+    let admin = harness.tcp_root_client().await.unwrap();
+    let client = harness.new_client().await.unwrap();
+    client
+        .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
+        .await
+        .unwrap();
+    create_stream_and_topic(&admin, 4).await;
+    let stream = Identifier::named(STREAM_NAME).unwrap();
+    let topic = Identifier::named(TOPIC_NAME).unwrap();
+    let key = Partitioning::messages_key_str("abc").unwrap();
+    let send = async || {
+        let response = client
+            .send_messages(&stream, &topic, &key, &mut batch(1))
+            .await
+            .unwrap();
+        sole_confirmation(&response).partition_id
+    };
+
+    let before = send().await;
+    recreate_topic(&admin, &stream, &topic, 8).await;
+
+    assert_eq!([before, send().await, send().await], [3, 7, 7]);
+}
+
+#[iggy_harness]
+async fn given_two_cached_routes_when_a_balanced_send_moves_should_use_the_recreated_history(
+    harness: &TestHarness,
+) {
+    let admin = harness.tcp_root_client().await.unwrap();
+    let client = harness.tcp_root_client().await.unwrap();
+    create_stream_and_topic(&admin, 2).await;
+    let stream = Identifier::named(STREAM_NAME).unwrap();
+    let topic = Identifier::named(TOPIC_NAME).unwrap();
+    let send = async || {
+        let response = client
+            .send_messages(&stream, &topic, &Partitioning::balanced(), &mut batch(1))
+            .await
+            .unwrap();
+        sole_confirmation(&response).partition_id
+    };
+
+    assert_eq!([send().await, send().await], [0, 1]);
+    recreate_topic(&admin, &stream, &topic, 2).await;
+
+    assert_eq!(send().await, 1);
+}
+
+async fn recreate_topic(
+    admin: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    partitions_count: u32,
+) {
+    admin.delete_topic(stream, topic).await.unwrap();
+    admin
+        .create_topic(
+            stream,
+            TOPIC_NAME,
+            &TopicCreateOptions {
+                partitions_count: Some(partitions_count),
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
 #[iggy_harness]
 async fn given_direct_producer_when_send_splits_into_chunks_should_confirm_every_chunk(
     harness: &TestHarness,
