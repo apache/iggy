@@ -21,6 +21,7 @@ use super::handoffs::{
 };
 use super::*;
 use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
+use server_common::tracing_capture::logged_events_while;
 
 /// Mark the pump of this shard overloaded, or recovered.
 pub(super) fn set_overloaded(shard: &TestShard, overloaded: bool) {
@@ -464,6 +465,32 @@ async fn apply(
         .unwrap()
         .consensus()
         .status()
+}
+
+/// A source that keeps its partition names the origin of the transfer as
+/// the log of a started move does.
+#[compio::test]
+async fn given_a_grant_when_the_source_keeps_its_partition_should_log_its_origin_in_lowercase() {
+    for (shedding, origin) in [(true, "overload"), (false, "coordinator")] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        if shedding {
+            set_overloaded(&shard, true);
+            shard.tick_primary_shedding();
+        }
+        // No answer confirms the target, so the source keeps the partition.
+        let request = grant(&shard, namespace, SOURCE, shedding);
+
+        let ((), events) =
+            logged_events_while(shard.apply_primary_transfer(namespace, request)).await;
+
+        let logged: Vec<_> = events
+            .iter()
+            .filter_map(|event| event.field("origin"))
+            .collect();
+        assert_eq!(logged, [origin]);
+    }
 }
 
 /// A shed grant belongs to the pass that made it. After the node recovered
