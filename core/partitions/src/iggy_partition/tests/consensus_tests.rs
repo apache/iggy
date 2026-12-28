@@ -939,6 +939,65 @@ async fn given_a_committed_send_the_wal_has_not_synced_when_reporting_replicatio
 }
 
 #[compio::test]
+async fn given_a_duplicate_of_a_synced_prepare_when_reporting_replication_progress_should_keep_later_unsynced_ops_unreceived()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.runtime_options.durability = iggy_common::Durability::Persisted;
+    backup.open_persistence().await.unwrap();
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    let first = checksummed_segment_prepare(1, 0, 0, b"synced");
+    let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"unsynced");
+    backup
+        .consensus()
+        .sequencer()
+        .set_sequence(first.header().op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(first.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(
+        backup.submit_prepare_persistence(first.clone().into_frozen(), Operation::SendMessages)
+    );
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(persistence.is_durable(first.header()));
+    let op = second.header().op;
+    backup.consensus().sequencer().set_sequence(op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(second.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(backup.submit_prepare_persistence(second.into_frozen(), Operation::SendMessages));
+    backup.consensus().advance_commit_max(op);
+    backup.consensus().advance_commit_min(first.header().op);
+    backup.consensus().advance_commit_min(op);
+    let expected = Some(consensus::BackupPrefix {
+        held_op: op,
+        received_op: first.header().op,
+    });
+    assert_eq!(backup.replication_progress(), expected);
+
+    assert!(backup.submit_prepare_persistence(first.into_frozen(), Operation::SendMessages));
+
+    assert_eq!(persistence.durable_op(), 1);
+    assert_eq!(
+        backup.replication_progress(),
+        expected,
+        "a retransmitted prepare the WAL already held cannot count a later unsynced op received"
+    );
+}
+
+#[compio::test]
 async fn given_unacked_repair_above_a_wal_hole_when_installing_should_allow_recovery() {
     let directory = tempfile::tempdir().unwrap();
     let (mut backup, _) = recording_partition_at(1, 3);
