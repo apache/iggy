@@ -46,7 +46,7 @@ async fn given_an_uncertain_join_when_building_again_should_abandon_it_and_join_
         JOIN_CONSUMER_GROUP_CODE,
         [Answer::Silence, Answer::Commit(COMMIT_OP)],
     );
-    let client = IggyRwLock::new(ClientWrapper::Tcp(client));
+    let client = Arc::new(ClientWrapper::Tcp(client));
     let reader = || {
         ReaderBuilder::new(
             client.clone(),
@@ -61,7 +61,7 @@ async fn given_an_uncertain_join_when_building_again_should_abandon_it_and_join_
     let op = cluster.received(JOIN_CONSUMER_GROUP_CODE)[0].header.request;
     assert_eq!(lost, Some(IggyError::OperationUncertain(op)));
     assert!(
-        !client.read().await.retains_operation(op).await,
+        !client.retains_operation(op),
         "the failed build abandons its join"
     );
 
@@ -201,7 +201,7 @@ async fn given_a_leave_with_an_unknown_outcome_when_the_client_writes_metadata_a
         LEAVE_CONSUMER_GROUP_CODE,
         [Answer::Silence],
     );
-    let client = IggyRwLock::new(ClientWrapper::Tcp(client));
+    let client = Arc::new(ClientWrapper::Tcp(client));
     let reader = ReaderBuilder::new(
         client.clone(),
         identifier(STREAM_ID),
@@ -215,8 +215,6 @@ async fn given_a_leave_with_an_unknown_outcome_when_the_client_writes_metadata_a
 
     let closed = reader.close().await;
     let joined = client
-        .read()
-        .await
         .join_consumer_group(
             &identifier(STREAM_ID),
             &identifier(TOPIC_ID),
@@ -514,13 +512,7 @@ async fn given_an_uncertain_group_mutation_when_the_refresh_joins_again_should_a
             "the next join replays nothing, mutation {mutation}"
         );
         assert!(
-            !reader
-                .config
-                .client
-                .read()
-                .await
-                .retains_operation(op)
-                .await,
+            !reader.config.client.retains_operation(op),
             "mutation {mutation}"
         );
     }

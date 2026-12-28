@@ -21,7 +21,6 @@ use crate::clients::reader_builder::{
     DEFAULT_MAX_WAIT, DEFAULT_PREFETCH_BYTES, DEFAULT_PREFETCH_MESSAGES,
 };
 use crate::prelude::IggyConsumer;
-use iggy_common::locking::IggyRwLock;
 use iggy_common::{
     CommitPolicy, Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration,
     NonZeroIggyDuration, PollOptions, PollingStrategy,
@@ -37,7 +36,7 @@ const DEFAULT_OFFSET_DRAIN_TIMEOUT_SECS: u64 = 5;
 /// [`IggyClient::consumer_group`]: crate::prelude::IggyClient::consumer_group
 #[derive(Debug, Clone)]
 pub struct IggyConsumerBuilder {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     consumer_name: String,
     consumer: Consumer,
     stream: Identifier,
@@ -58,7 +57,7 @@ pub struct IggyConsumerBuilder {
 
 impl IggyConsumerBuilder {
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         consumer_name: String,
         consumer: Consumer,
         stream_id: Identifier,
@@ -247,7 +246,7 @@ impl IggyConsumerBuilder {
         IggyGeoConsumerBuilder::new(self)
     }
 
-    pub(crate) fn client(&self) -> IggyRwLock<ClientWrapper> {
+    pub(crate) fn client(&self) -> Arc<ClientWrapper> {
         self.client.clone()
     }
 

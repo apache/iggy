@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     Client, CommitPolicy, Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration,
     IggyError, PollOptions, PollingKind, PollingStrategy, group_cache_key,
@@ -43,7 +42,7 @@ const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Builds a [`PartitionReader`]. Get one from [`IggyClient::reader`](crate::prelude::IggyClient::reader).
 pub struct ReaderBuilder {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     stream: Identifier,
     topic: Identifier,
     consumer: Consumer,
@@ -77,7 +76,7 @@ impl Debug for ReaderBuilder {
 
 impl ReaderBuilder {
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         stream: Identifier,
         topic: Identifier,
         consumer: Consumer,
@@ -203,19 +202,16 @@ impl ReaderBuilder {
     ///   joins again. A join that landed keeps the member in the group until its session ends.
     pub async fn build(self) -> Result<PartitionReader, IggyError> {
         let (config, mut shared) = self.into_parts()?;
-        let events = {
-            let client = config.client.read().await;
-            // A transport without group state must fail before the join, or the member
-            // would hold partitions that it never reads.
-            if config.is_group() {
-                let state = client.deferred_group_state().await?;
-                let key = group_cache_key(&config.stream, &config.topic, &config.consumer.id);
-                shared.assignment_state = Some((state, key));
-            }
-            // A clone of the client's receiver holds every event published since the client
-            // started, and the worker would act on that history as if it were live.
-            client.subscribe_events().await.new_receiver()
-        };
+        // A transport without group state must fail before the join, or the member
+        // would hold partitions that it never reads.
+        if config.is_group() {
+            let state = config.client.deferred_group_state()?;
+            let key = group_cache_key(&config.stream, &config.topic, &config.consumer.id);
+            shared.assignment_state = Some((state, key));
+        }
+        // A clone of the client's receiver holds every event published since the client
+        // started, and the worker would act on that history as if it were live.
+        let events = config.client.subscribe_events().await.new_receiver();
         if let Some(membership) = &shared.membership {
             membership.join().await?;
         }

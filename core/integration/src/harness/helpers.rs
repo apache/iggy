@@ -29,7 +29,6 @@ use iggy_binary_protocol::requests::messages::GetPartitionRouteRequest;
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
 use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
 use iggy_binary_protocol::{WireDecode, WireEncode};
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::wire_conversions::identifier_to_wire;
 use iggy_common::{FetchedSection, fetch_binary_messages};
 use std::collections::HashSet;
@@ -229,9 +228,7 @@ pub async fn fetch_sections(
     options: PollOptions,
 ) -> Result<Vec<FetchedSection>, IggyError> {
     let auto_commit = options.commit == CommitPolicy::OnRead;
-    let transport = client.client();
-    let transport = transport.read().await;
-    match &*transport {
+    match &*client.client() {
         ClientWrapper::Tcp(inner) => {
             fetch_binary_messages(
                 inner,

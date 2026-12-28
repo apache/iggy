@@ -39,7 +39,6 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     Aes256GcmEncryptor, AutoCommit, Checkpoint, Client, CommitAfter, CommitEvery, CommitPolicy,
     Consumer, ConsumerGroupClient, ConsumerOffsetClient, EncryptorKind, IggyError, MessageClient,
@@ -320,8 +319,6 @@ async fn given_auto_commit_when_the_final_store_has_an_unknown_outcome_should_fa
 
     let closed = fed.reader.close().await;
     let later = client
-        .read()
-        .await
         .store_consumer_offset(
             &consumer(),
             &identifier(STREAM_ID),
@@ -365,8 +362,6 @@ async fn given_auto_commit_when_a_retired_store_has_an_unknown_outcome_should_fa
         .reader
         .config
         .client
-        .read()
-        .await
         .store_consumer_offset(
             &consumer(),
             &identifier(STREAM_ID),
@@ -513,8 +508,6 @@ async fn given_a_dropped_commit_when_its_blocker_is_rejected_should_store_the_ne
         .reader
         .config
         .client
-        .read()
-        .await
         .resolve_operation(old, (Instant::now() + OPERATION_TIMEOUT).into_std())
         .await;
     assert_eq!(resolved, Err(IggyError::HistoryUnavailable));
@@ -728,14 +721,7 @@ async fn given_an_abandoned_block_when_closing_should_lift_it_and_rewind_its_par
     fed.progress()
         .record_commit(fed.checkpoint(PARTITION, DELIVERED_OFFSET + 1, CONTEXT));
     fed.send(Ok(vec![fed.batch(PARTITION, BATCH, CONTEXT)]));
-    let abandoned = fed
-        .reader
-        .config
-        .client
-        .read()
-        .await
-        .abandon_operation(operation)
-        .await;
+    let abandoned = fed.reader.config.client.abandon_operation(operation).await;
 
     let closed = fed.reader.close().await;
 
@@ -2290,7 +2276,6 @@ fn consumer() -> Consumer {
     Consumer::new(identifier(CONSUMER_ID))
 }
 
-/// A standalone reader of `partitions` on a client that never connects.
 /// `CommitPolicy::Auto` that stores on `every` and at the close, never on an interval.
 fn auto(every: Option<CommitEvery>, after: CommitAfter) -> PollOptions {
     let interval = (every.is_none()).then_some(NonZeroIggyDuration::new(NEVER).unwrap());
@@ -2304,8 +2289,10 @@ fn auto(every: Option<CommitEvery>, after: CommitAfter) -> PollOptions {
     }
 }
 
+/// A standalone reader of `partitions` on a client that never connects, so each request
+/// fails at once.
 fn standalone(partitions: impl IntoIterator<Item = u32>) -> ReaderBuilder {
-    builder_for(consumer()).partitions(partitions)
+    standalone_on(TcpClient::default(), partitions)
 }
 
 fn standalone_on(client: TcpClient, partitions: impl IntoIterator<Item = u32>) -> ReaderBuilder {
@@ -2319,7 +2306,7 @@ fn builder_with(
     encryptor: Option<Arc<EncryptorKind>>,
 ) -> ReaderBuilder {
     ReaderBuilder::new(
-        IggyRwLock::new(client),
+        Arc::new(client),
         identifier(STREAM_ID),
         identifier(TOPIC_ID),
         consumer,
@@ -2338,8 +2325,6 @@ async fn lose_committing_poll(fed: &FedReader, cluster: &FakeCluster, partition:
     let config = &fed.reader.config;
     let lost = config
         .client
-        .read()
-        .await
         .poll_messages(
             &config.stream,
             &config.topic,

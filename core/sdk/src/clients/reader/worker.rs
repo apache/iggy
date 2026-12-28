@@ -24,7 +24,6 @@ use async_broadcast::Receiver;
 use futures_util::StreamExt;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::responses::messages::FetchMessagesResponse;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
     AssignmentVersion, Checkpoint, Client, CommitPolicy, DecodeError, DeferredPollOptions,
     DiagnosticEvent, EncryptorKind, FetchedSection, IggyDuration, IggyError,
@@ -33,7 +32,7 @@ use iggy_common::{
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, Interval, MissedTickBehavior, timeout_at};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{error, warn};
 
 use super::progress::{OwnerVerifyResult, PendingCommit, same_incarnation_and_owner};
@@ -372,15 +371,7 @@ impl Worker {
 
     pub(super) async fn run(mut self) {
         if self.events.is_none() {
-            self.events = Some(
-                self.config
-                    .client
-                    .read()
-                    .await
-                    .subscribe_events()
-                    .await
-                    .new_receiver(),
-            );
+            self.events = Some(self.config.client.subscribe_events().await.new_receiver());
         }
         let mut refresh = tokio::time::interval(ASSIGNMENT_REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -403,11 +394,10 @@ impl Worker {
                 refresh.reset_immediately();
             }
             self.abandon_lost().await;
-            self.shared.progress.unblock_abandoned().await;
+            self.shared.progress.unblock_abandoned();
             self.report_pending_blocks();
             self.answer_holds();
-            let enabled = self.shared.can_poll.load(ORDERING)
-                || !self.config.client.read().await.can_recover().await;
+            let enabled = self.shared.can_poll.load(ORDERING) || !self.config.client.can_recover();
             self.flush_errors();
             let checked = self
                 .shared
@@ -565,7 +555,7 @@ impl Worker {
         }
         // Links publish from several tasks, so an event can arrive after one that reports a
         // later state. The state of the client decides instead.
-        let authenticated = self.config.client.read().await.is_authenticated().await;
+        let authenticated = self.config.client.is_authenticated().await;
         self.shared.can_poll.store(authenticated, ORDERING);
         let _: u64 = self.shared.epoch.fetch_add(1, ORDERING);
     }
@@ -736,8 +726,6 @@ impl Worker {
             let (assignment, mut partitions) = if config.is_group() {
                 config
                     .client
-                    .read()
-                    .await
                     .deferred_poll_partitions(&config.stream, &config.topic, &config.consumer.id)
                     .await?
             } else {
@@ -749,8 +737,6 @@ impl Worker {
             } else {
                 match config
                     .client
-                    .read()
-                    .await
                     .readiness_groups(&config.stream, &config.topic, &partitions)
                     .await
                 {
@@ -1490,10 +1476,6 @@ impl Worker {
         self.config.options.request_timeout().get_duration()
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the guard covers the request and the check of its reply, which does no I/O"
-    )]
     fn spawn_fetch(&mut self, partitions: Vec<u32>, kind: FetchKind, capacity: Arc<FetchCapacity>) {
         let targets = self.fetch_targets(partitions);
         let wire_targets: Vec<(u32, PollingStrategy)> = targets
@@ -1519,15 +1501,11 @@ impl Worker {
         let task = self.tasks.spawn(DEFERRED_CONSUMER_CAPACITY.scope(
             Arc::clone(&self.request_capacity),
             CANCEL_COMMITTING.scope(cancelled, async move {
-                let started = Instant::now();
-                let deadline = started + options.request_timeout.get_duration();
-                // Only the lock wait has a limit here: the driver ends the fetch by the same
-                // deadline, and a committing fetch must never be dropped once sent.
+                // No timeout here: the driver ends the fetch by its request timeout, and a
+                // committing fetch must never be dropped once sent.
                 let result = async {
-                    let client = timeout_at(deadline, config.client.read())
-                        .await
-                        .map_err(|_| IggyError::TransientNotAccepted)?;
-                    let sections = client
+                    let sections = config
+                        .client
                         .fetch_messages(
                             &config.stream,
                             &config.topic,
@@ -1535,7 +1513,7 @@ impl Worker {
                             &config.consumer,
                             count,
                             on_read,
-                            options.remaining(started.elapsed())?,
+                            options,
                         )
                         .await?;
                     let messages: u64 = sections
@@ -1588,10 +1566,6 @@ impl Worker {
             .collect()
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the guard covers the request and the check of its reply, which does no I/O"
-    )]
     fn spawn_poll(&mut self, partition: u32, kind: FetchKind, capacity: Arc<FetchCapacity>) {
         let config = Arc::clone(&self.config);
         let strategy = self.position(partition);
@@ -1615,20 +1589,11 @@ impl Worker {
         let task = self.tasks.spawn(DEFERRED_CONSUMER_CAPACITY.scope(
             Arc::clone(&self.request_capacity),
             CANCEL_COMMITTING.scope(cancelled, async move {
-                let started = Instant::now();
-                let deadline = started + options.request_timeout().get_duration();
-                // As in `spawn_fetch`, only the lock wait has a limit here.
+                // No timeout here, as in `spawn_fetch`: the client ends the poll by its request
+                // timeout.
                 let result = async {
-                    let client =
-                        timeout_at(deadline, config.client.read())
-                            .await
-                            .map_err(|_| {
-                                DecodeError::without_record(IggyError::TransientNotAccepted)
-                            })?;
-                    let remaining = DeferredPollOptions::from(options)
-                        .remaining(started.elapsed())
-                        .map_err(DecodeError::without_record)?;
-                    let polled = client
+                    let polled = config
+                        .client
                         .poll_messages_raw(
                             &config.stream,
                             &config.topic,
@@ -1636,7 +1601,6 @@ impl Worker {
                             &config.consumer,
                             &strategy,
                             PollOptions {
-                                max_wait: remaining.max_wait,
                                 commit: policy,
                                 ..options
                             },
@@ -2464,19 +2428,13 @@ impl Worker {
 
     /// Abandons the operations of lost committing reads, so their progress blocks go. The next
     /// `Next` read of each partition finds what they committed.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lineage check and the abandons that depend on it go through one client guard"
-    )]
     async fn abandon_lost(&mut self) {
         if self.abandoning.is_empty() {
             return;
         }
         let mut operations = std::mem::take(&mut self.abandoning);
         operations.sort_unstable_by_key(|(operation, _)| *operation);
-        let client = self.config.client.clone();
-        let client = client.read().await;
-        if client.operation_lineage().await.is_none() {
+        if self.config.client.operation_lineage().is_none() {
             for (operation, partitions) in operations {
                 for partition in partitions {
                     self.block(partition, operation);
@@ -2497,7 +2455,7 @@ impl Worker {
         operations.dedup_by_key(|(operation, _)| *operation);
         for (operation, _) in operations {
             // An operation that the client no longer retains is already free.
-            let _: Option<()> = client.abandon_operation(operation).await.ok();
+            let _: Option<()> = self.config.client.abandon_operation(operation).await.ok();
         }
     }
 

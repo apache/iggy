@@ -18,7 +18,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
     Checkpoint, FetchedSection, IggyError, PartitionContext, PolledMessages, PollingKind,
     PollingStrategy,
@@ -674,8 +673,6 @@ impl Worker {
             let probe = async {
                 self.config
                     .client
-                    .read()
-                    .await
                     .poll_context(
                         &self.config.stream,
                         &self.config.topic,

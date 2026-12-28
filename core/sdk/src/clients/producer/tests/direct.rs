@@ -43,7 +43,7 @@ async fn given_an_encrypting_inner_client_when_a_multi_chunk_direct_send_fails_s
             .with_encryptor(Arc::clone(&encryptor))
             .build()
             .unwrap();
-        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Iggy(inner)), 1);
+        let producer = producer_batching(Arc::new(ClientWrapper::Iggy(inner)), 1);
         cluster.script(
             &endpoint(0),
             SEND_MESSAGES_CODE,
@@ -360,7 +360,7 @@ async fn given_a_direct_http_send_when_created_has_unreadable_confirmations_shou
         Reply::text(201, "{}").stalled_body(),
     ] {
         let server = ScriptedServer::start(vec![reply]).await;
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = producer_on(Arc::new(ClientWrapper::Http(server.client())));
         let result = tokio::time::timeout(
             OPERATION_TIMEOUT * 2,
             producer.send_with_partitioning(
@@ -385,7 +385,7 @@ async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncer
         Reply::text(204, ""),
     ] {
         let server = ScriptedServer::start(vec![reply]).await;
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = producer_on(Arc::new(ClientWrapper::Http(server.client())));
         let result = producer
             .send_with_partitioning(
                 vec![message(b"unknown")],
@@ -419,7 +419,7 @@ async fn given_a_multi_chunk_http_send_when_a_chunk_loses_its_confirmation_body_
         let server =
             ScriptedServer::start(vec![Reply::text(201, "invalid json"), confirmed_reply(10)])
                 .await;
-        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Http(server.client())), 1);
+        let producer = producer_batching(Arc::new(ClientWrapper::Http(server.client())), 1);
         let response = producer
             .send_with_partitioning(
                 vec![message(b"c0"), message(b"c1")],
@@ -440,7 +440,7 @@ async fn given_a_multi_chunk_http_send_when_a_chunk_loses_its_confirmation_body_
             Reply::text(401, r#"{"code":"unauthorized","reason":"denied"}"#),
         ])
         .await;
-        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Http(server.client())), 1);
+        let producer = producer_batching(Arc::new(ClientWrapper::Http(server.client())), 1);
         let Err(IggyError::ProducerSendFailed {
             committed, failed, ..
         }) = producer

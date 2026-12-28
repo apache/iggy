@@ -592,8 +592,6 @@ async fn given_a_close_rewind_with_an_unknown_outcome_when_closing_should_fail_a
 
     let closed = reader.close().await;
     let later = client
-        .read()
-        .await
         .store_consumer_offset(
             &Consumer::new(identifier(CONSUMER_ID)),
             &identifier(STREAM_ID),

@@ -129,7 +129,7 @@ async fn given_a_lookup_or_check_in_flight_when_a_lost_seek_write_pins_the_posit
 async fn given_http_when_a_lookup_ends_while_a_seek_holds_its_partition_should_drop_it() {
     const START: u64 = 5;
     let builder = ReaderBuilder::new(
-        IggyRwLock::new(ClientWrapper::Http(HttpClient::default())),
+        Arc::new(ClientWrapper::Http(HttpClient::default())),
         Identifier::numeric(1).unwrap(),
         Identifier::numeric(1).unwrap(),
         Consumer::default(),
@@ -247,8 +247,6 @@ async fn given_a_seek_after_a_fetch_started_when_the_whole_fetch_is_refused_shou
     const SEEK_POINT: u64 = 7;
     let (mut worker, _receiver) = worker_of(builder_for(group()));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.schedule();
     let refused = failure_of(&worker, 0, IggyError::ConsumerGroupPartitionNotOwned(0, 0));
     worker
@@ -359,8 +357,6 @@ async fn given_a_fetch_that_a_seek_cancelled_when_the_cancel_wins_should_fetch_i
  {
     const START: u64 = 5;
     let (mut worker, _receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     for partition in [0, 1] {
         worker
@@ -394,8 +390,6 @@ async fn given_a_poll_that_a_failing_store_cancelled_when_the_cancel_wins_should
  {
     const START: u64 = 5;
     let (mut worker, _receiver) = worker_of(committing(standalone([0])));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [0])));
     worker.positions.insert(0, next_at(0, START));
     worker.shared.demand.store(true, ORDERING);
@@ -441,7 +435,7 @@ async fn given_a_poll_that_a_failing_store_cancelled_when_the_cancel_wins_should
 async fn given_http_when_a_seek_store_may_have_landed_should_read_on_by_offset() {
     const NEXT: u64 = 15;
     let builder = ReaderBuilder::new(
-        IggyRwLock::new(ClientWrapper::Http(HttpClient::default())),
+        Arc::new(ClientWrapper::Http(HttpClient::default())),
         Identifier::numeric(1).unwrap(),
         Identifier::numeric(1).unwrap(),
         Consumer::default(),
@@ -560,8 +554,6 @@ async fn given_a_seek_of_one_target_when_a_fetch_of_two_is_refused_as_not_owned_
     worker
         .positions
         .insert(1, PollingStrategy::offset(POSITION));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.schedule();
     let refused = failure_of(&worker, 0, IggyError::ConsumerGroupPartitionNotOwned(0, 0));
     worker

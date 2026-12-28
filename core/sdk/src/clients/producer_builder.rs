@@ -18,7 +18,6 @@
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
 use crate::prelude::IggyProducer;
-use iggy_common::locking::IggyRwLock;
 use iggy_common::{
     Durability, EncryptorKind, Identifier, IggyExpiry, MaxTopicSize, Partitioner, Partitioning,
 };
@@ -41,7 +40,7 @@ impl Default for SendMode {
 /// Builds an [`IggyProducer`]. Get one from
 /// [`IggyClient::producer`](crate::prelude::IggyClient::producer).
 pub struct IggyProducerBuilder {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     stream: Identifier,
     stream_name: String,
     topic: Identifier,
@@ -61,7 +60,7 @@ pub struct IggyProducerBuilder {
 
 impl IggyProducerBuilder {
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         stream: Identifier,
         stream_name: String,
         topic: Identifier,

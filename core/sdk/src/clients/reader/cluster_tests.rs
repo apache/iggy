@@ -53,7 +53,6 @@ use iggy_binary_protocol::responses::messages::{
     FetchMessagesResponse, PartitionEpochRouteResponse,
 };
 use iggy_binary_protocol::{WireDecode, WireEncode, WireName};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     BinaryTransport, CommitPolicy, Consumer, ConsumerGroupClient, ConsumerOffsetClient,
     DiagnosticEvent, Identifier, IggyDuration, IggyError, IggyTimestamp, PollOptions,

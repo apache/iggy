@@ -32,7 +32,6 @@ use iggy_binary_protocol::responses::messages::{
     PartitionEpochRouteResponse, PollMessagesResponseHeader,
 };
 use iggy_binary_protocol::{WireDecode, WireEncode};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     CommitPolicy, Consumer, FetchedSection, Identifier, IggyDuration, IggyError, IggyMessage,
     PollOptions, PolledMessages,
@@ -40,7 +39,7 @@ use iggy_common::{
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::reader_builder::{DEFAULT_MAX_WAIT, ReaderBuilder};
-use crate::links::fake_cluster::{Answer, FakeCluster, connected};
+use crate::links::fake_cluster::{Answer, FakeCluster, connected, stalled_client};
 use crate::tcp::tcp_client::TcpClient;
 
 pub(super) const STREAM_ID: u32 = 1;
@@ -63,14 +62,14 @@ pub const CONTEXT: PartitionContext = PartitionContext {
 /// A section as the server writes it: its table entry and its records.
 pub type Section = (FetchMessagesSectionHeader, Vec<u8>);
 
-/// A reader on a client that never connects.
+/// A reader on a client whose requests wait until their deadline and are never sent.
 pub(super) fn builder_for(consumer: Consumer) -> ReaderBuilder {
-    builder_on(TcpClient::default(), consumer)
+    builder_on(stalled_client(&FakeCluster::new(REPLICAS)), consumer)
 }
 
 pub(super) fn builder_on(client: TcpClient, consumer: Consumer) -> ReaderBuilder {
     ReaderBuilder::new(
-        IggyRwLock::new(ClientWrapper::Tcp(client)),
+        Arc::new(ClientWrapper::Tcp(client)),
         identifier(STREAM_ID),
         identifier(TOPIC_ID),
         consumer,

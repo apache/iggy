@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::future::join_all;
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::{
     Client, Consumer, IggyClient, IggyDuration, IggyError, MIN_DEFERRED_POLL_MAX_BYTES,
     MessageClient, Partition, PollOptions, PolledMessages, PollingStrategy, TopicClient,
@@ -583,9 +582,8 @@ impl IggyBridge {
         let reply_room = Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US);
         let sections = ended_in_sdk(deadline, reply_room, async {
             let connected = client.0.connected(&self.config).await?;
-            let transport = connected.client();
-            let transport = transport.read().await;
-            transport
+            connected
+                .client()
                 .fetch_messages(
                     &target.stream_id,
                     &target.topic_id,

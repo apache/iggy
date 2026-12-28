@@ -32,6 +32,7 @@ use super::test_support::{
 };
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
+use crate::tcp::tcp_client::TcpClient;
 use futures::FutureExt;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE,
@@ -52,7 +53,9 @@ use iggy_binary_protocol::responses::system::{ClusterMetadataResponse, ClusterNo
 use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionResponse};
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{PartitionContext, WireDecode, WireEncode, WireName, WireOptions};
-use iggy_common::{AutoLogin, ClusterNodeRole, ClusterNodeStatus, Credentials, IggyError};
+use iggy_common::{
+    AutoLogin, ClientState, ClusterNodeRole, ClusterNodeStatus, Credentials, IggyError,
+};
 use secrecy::SecretString;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -96,6 +99,8 @@ pub enum Answer {
     /// The reply of a committed metadata request at this commit.
     Commit(u64),
     CommitBody(u64, Vec<u8>),
+    /// As `CommitBody`, sent this long after the request arrives.
+    LateCommitBody(Duration, u64, Vec<u8>),
     CommitRejected(u64, IggyError),
     /// A refusal with `StaleClient` from a replica that replaced its client
     /// table. The session stays.
@@ -390,6 +395,14 @@ impl FakeCluster {
                     Answer::Detached => refusal(request.request, &IggyError::StaleClient),
                     Answer::Commit(commit) => committed(&request, commit, None, &[]),
                     Answer::CommitBody(commit, body) => committed(&request, commit, None, &body),
+                    Answer::LateCommitBody(delay, commit, body) => {
+                        let replies = replies.clone();
+                        tokio::spawn(async move {
+                            sleep(delay).await;
+                            let _ = replies.send(committed(&request, commit, None, &body));
+                        });
+                        continue;
+                    }
                     Answer::CommitRejected(commit, error) => {
                         committed(&request, commit, Some(&error), &[])
                     }
@@ -721,6 +734,18 @@ pub fn links(
     let credentials = Credentials::UsernamePassword("iggy".to_owned(), SecretString::from("iggy"));
     let session = Arc::new(SessionOwner::new(AutoLogin::Enabled(credentials)));
     ReplicaLinks::new(cluster.dialer(), configured.to_owned(), policy, session)
+}
+
+/// A client that never connects but owes a sign-in, so each request waits for a session until its
+/// deadline and sends nothing.
+pub fn stalled_client(cluster: &Arc<FakeCluster>) -> TcpClient {
+    let client = TcpClient::from_links(links(cluster, &endpoint(0), policy()));
+    let session = client.driver.session();
+    session.reset_if_fence(session.fence(), true).unwrap();
+    // A disconnected client refuses `Authenticated` until a connect starts.
+    client.driver.links().set_state(ClientState::Connecting);
+    client.driver.links().set_state(ClientState::Authenticated);
+    client
 }
 
 /// Connects, and waits until `count` slots serve the session.

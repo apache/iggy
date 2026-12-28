@@ -51,7 +51,7 @@ pub trait BenchmarkInit: Send + Sync {
     /// link. Without the link it returns at once. An actor asks after each measured batch and
     /// out of its latency, so that a run stops before it reports TCP as shared memory. `actor`
     /// and `actor_id` name the client in the log.
-    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError>;
+    fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError>;
 }
 
 pub trait ApiLabel {

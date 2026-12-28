@@ -23,10 +23,10 @@
 //! closes uses TCP until it moves again, and so does the connection to a
 //! replica that the client finds later.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bench_report::actor_kind::ActorKind;
-use iggy::prelude::locking::{IggyRwLock, IggyRwLockFn};
 use iggy::prelude::{ClientWrapper, IggyClient, IggyError};
 use tokio::time::{Instant, sleep};
 use tracing::error;
@@ -43,7 +43,7 @@ const IPC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The shared memory link of one bench client, from the end of its wait on.
 pub struct IpcMonitor {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     /// The TCP start counter when the wait ended.
     starts: u64,
 }
@@ -71,8 +71,8 @@ impl IpcMonitor {
     ///
     /// # Errors
     /// [`IggyError::CannotEstablishConnection`] when the batch may include TCP work.
-    pub async fn check(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
-        if tcp_link_starts(&self.client).await == Some(self.starts) {
+    pub fn check(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        if tcp_link_starts(&self.client) == Some(self.starts) {
             return Ok(());
         }
         error!(
@@ -86,8 +86,8 @@ impl IpcMonitor {
 /// memory link now. The count comes before the look
 /// at the connections, so every start after a wait that ends here shows in a
 /// later count.
-async fn tcp_link_starts(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
-    match &*client.read().await {
+fn tcp_link_starts(client: &ClientWrapper) -> Option<u64> {
+    match client {
         ClientWrapper::Tcp(tcp) => {
             let starts = tcp.tcp_link_starts();
             tcp.uses_ipc().then_some(starts)
@@ -101,18 +101,14 @@ async fn tcp_link_starts(client: &IggyRwLock<ClientWrapper>) -> Option<u64> {
 
 /// Asks `tcp_link_starts` every [`IPC_POLL_INTERVAL`] until it answers or
 /// `deadline` passes, and returns the answer.
-async fn wait_until<F, Fut>(
+async fn wait_until(
     deadline: Instant,
     actor: ActorKind,
     actor_id: u32,
-    mut tcp_link_starts: F,
-) -> Result<u64, IggyError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Option<u64>>,
-{
+    mut tcp_link_starts: impl FnMut() -> Option<u64>,
+) -> Result<u64, IggyError> {
     loop {
-        if let Some(starts) = tcp_link_starts().await {
+        if let Some(starts) = tcp_link_starts() {
             return Ok(starts);
         }
         if Instant::now() >= deadline {
@@ -128,7 +124,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::future::ready;
 
     use super::*;
 
@@ -148,7 +143,7 @@ mod tests {
             ACTOR_ID,
             || {
                 looks.set(looks.get() + 1);
-                ready((looks.get() == LOOKS_UNTIL_MOVED).then_some(STARTS_BEFORE_THE_MOVE))
+                (looks.get() == LOOKS_UNTIL_MOVED).then_some(STARTS_BEFORE_THE_MOVE)
             },
         )
         .await;
@@ -172,7 +167,7 @@ mod tests {
             started + IPC_MOVE_TIMEOUT,
             ActorKind::Consumer,
             ACTOR_ID,
-            || ready(None),
+            || None,
         )
         .await;
 

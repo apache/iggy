@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::*;
 use iggy_common::{MAX_METADATA_CHANGES_LIMIT, VsrSessionControl};
 use integration::harness::{TestHarness, disk};
@@ -232,8 +231,7 @@ async fn given_checkpointed_token_sessions_when_the_primary_changes_should_revok
             .await
             .expect("token login");
         let identity = {
-            let handle = client.client();
-            let transport = handle.read().await;
+            let transport = client.client();
             let ClientWrapper::Tcp(tcp) = &*transport else {
                 panic!("expected TCP");
             };

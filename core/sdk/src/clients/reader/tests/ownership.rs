@@ -816,7 +816,6 @@ async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expi
         standalone_on(client, [PARTITION])
             .options(auto(Some(CommitEvery::Message), CommitAfter::Delivery)),
     );
-    let client_lock = fed.reader.config.client.clone();
     // Prime the partition route so the first store attempt goes out immediately, then stall the
     // retry lookup triggered after the store becomes uncertain and hits `NotPrimary`.
     let _: Option<u64> = fed.progress().stored_offset(PARTITION).await.unwrap();
@@ -850,7 +849,7 @@ async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expi
         );
     assert_eq!(result, Err(IggyError::OperationUncertain(op)));
     assert!(
-        !client_lock.read().await.retains_operation(op).await,
+        !fed.reader.config.client.retains_operation(op),
         "expired retry lookup must return OperationUncertain so abandon_unknown frees the lane"
     );
     cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
@@ -986,17 +985,14 @@ async fn given_zero_offset_drain_timeout_when_unsent_store_waits_for_partition_l
         standalone_on(client, [PARTITION])
             .options(auto(Some(CommitEvery::Message), CommitAfter::Delivery)),
     );
-    let client_lock = fed.reader.config.client.clone();
     // Warm route so the blocking write and the committer store both target the same partition lane.
     let _: Option<u64> = fed.progress().stored_offset(PARTITION).await.unwrap();
     cluster.hold(STORE_CONSUMER_OFFSET_CODE);
 
     let blocker = tokio::spawn({
-        let client_lock = client_lock.clone();
+        let client = fed.reader.config.client.clone();
         async move {
-            let _: Option<()> = client_lock
-                .read()
-                .await
+            let _: Option<()> = client
                 .store_consumer_offset(
                     &Consumer::default(),
                     &identifier(STREAM_ID),

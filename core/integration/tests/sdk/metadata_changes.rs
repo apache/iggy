@@ -18,7 +18,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::GET_METADATA_CHANGES_CODE;
@@ -1475,8 +1474,7 @@ async fn assert_binary_refused(client: &IggyClient, request: GetMetadataChangesR
 }
 
 async fn session_identity(client: &IggyClient) -> SessionIdentity {
-    let handle = client.client();
-    let transport = handle.read().await;
+    let transport = client.client();
     let ClientWrapper::Tcp(tcp) = &*transport else {
         panic!("the writer uses the TCP transport");
     };

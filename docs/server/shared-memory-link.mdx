@@ -151,10 +151,9 @@ To check in code that the client uses the link, call `uses_ipc()` on the TCP cli
 
 ```rust
 use iggy::prelude::*;
-use iggy::prelude::locking::IggyRwLockFn;
 
 let wrapper = client.client();
-if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
+if let ClientWrapper::Tcp(tcp) = &*wrapper {
     println!("The client uses the link: {}", tcp.uses_ipc());
 }
 ```

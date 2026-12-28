@@ -24,11 +24,9 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream::FuturesUnordered;
 use futures::task::{ArcWake, AtomicWaker, waker};
 use futures::{FutureExt, Stream, StreamExt};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    Checkpoint, ConsumerGroupClientState, IdKind, Identifier, IggyError, IggyMessage,
-    IggyTimestamp, NamedPageQuery, PageQuery, PollingStrategy, StreamClient, StreamDetails,
-    TopicClient, TopicType,
+    Checkpoint, IdKind, Identifier, IggyError, IggyMessage, IggyTimestamp, NamedPageQuery,
+    PageQuery, PollingStrategy, StreamClient, StreamDetails, TopicClient, TopicType,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
@@ -1377,7 +1375,7 @@ pub(crate) trait LogCatalog: Send + Sync {
     /// Refuses a configuration that cannot run, before anything is sent.
     fn validate(&self) -> Result<(), IggyError>;
     /// Refuses a transport that cannot join a consumer group.
-    fn check_transport(&self) -> BoxFuture<'static, Result<(), IggyError>>;
+    fn check_transport(&self) -> Result<(), IggyError>;
     /// Looks up the stream and the topic in this cluster, with the init retries of the
     /// builder.
     fn find_local(&self) -> BoxFuture<'static, Result<LocalTopic, IggyError>>;
@@ -1477,14 +1475,8 @@ impl LogCatalog for ClientCatalog {
         self.consumer.clone().build().validate()
     }
 
-    fn check_transport(&self) -> BoxFuture<'static, Result<(), IggyError>> {
-        let client = self.consumer.client();
-        async move {
-            let _: Arc<ConsumerGroupClientState> =
-                client.read().await.deferred_group_state().await?;
-            Ok(())
-        }
-        .boxed()
+    fn check_transport(&self) -> Result<(), IggyError> {
+        self.consumer.client().deferred_group_state().map(drop)
     }
 
     fn find_local(&self) -> BoxFuture<'static, Result<LocalTopic, IggyError>> {
@@ -1521,8 +1513,6 @@ impl LogCatalog for ClientCatalog {
                 IdKind::String => stream.get_string_value()?,
                 IdKind::Numeric => {
                     client
-                        .read()
-                        .await
                         .get_stream(&stream)
                         .await?
                         .ok_or_else(|| {
@@ -1535,8 +1525,6 @@ impl LogCatalog for ClientCatalog {
                 IdKind::String => topic.get_string_value()?,
                 IdKind::Numeric => {
                     client
-                        .read()
-                        .await
                         .get_topic(&stream, &topic)
                         .await?
                         .ok_or_else(|| {
@@ -1562,7 +1550,7 @@ impl LogCatalog for ClientCatalog {
         let max_age = self.listing_max_age;
         async move {
             // Looked up on each search, because a login as another user takes another cache.
-            let cache = ListingCache::of(&client).await;
+            let cache = ListingCache::of(&client);
             *listings.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cache));
             cache.shadow_streams(max_age).await
         }
@@ -1632,7 +1620,7 @@ impl LogCatalog for ClientCatalog {
 }
 
 async fn find_shadow_topic(
-    client: &IggyRwLock<ClientWrapper>,
+    client: &Arc<ClientWrapper>,
     shadow: &ShadowStream,
     topic: &str,
 ) -> Result<Option<ShadowTopic>, IggyError> {
@@ -1641,11 +1629,11 @@ async fn find_shadow_topic(
 }
 
 async fn get_shadow_stream(
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     id: u32,
 ) -> Result<Option<Arc<StreamDetails>>, IggyError> {
     let stream_id = Identifier::numeric(id)?;
-    let stream = client.read().await.get_stream(&stream_id).await?;
+    let stream = client.get_stream(&stream_id).await?;
     Ok(stream.map(Arc::new))
 }
 
@@ -1671,7 +1659,7 @@ fn shadow_topic_in(
 
 /// Refuses as a missing topic when `shadow` no longer holds `found` under the name `topic`.
 async fn check_found(
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     shadow: ShadowStream,
     topic: String,
     found: ShadowTopic,
@@ -1701,7 +1689,7 @@ struct ListingKey {
 /// The latest listing of the shadow streams through one signed-in session of one client, which
 /// each geo consumer of the client reuses while it is young enough.
 struct ListingCache {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     /// The latest listing, with the time it started.
     latest: Mutex<Option<(Instant, SharedListing)>>,
     /// The `GetStream` of each shadow stream that runs for the periodic checks, which the geo
@@ -1712,8 +1700,8 @@ struct ListingCache {
 impl ListingCache {
     /// The cache of the current sign-in of `client`. A client without a session, on HTTP, gets
     /// a cache of its own.
-    async fn of(client: &IggyRwLock<ClientWrapper>) -> Arc<Self> {
-        match client.read().await.session_lineage().await {
+    fn of(client: &Arc<ClientWrapper>) -> Arc<Self> {
+        match client.session_lineage() {
             Some((session, lineage)) => Self::shared(&session, lineage, client),
             None => Arc::new(Self::new(client)),
         }
@@ -1721,11 +1709,7 @@ impl ListingCache {
 
     /// The cache of `lineage` of `session`, which the geo consumers of each clone of the
     /// client share. Keys whose session or cache is gone are dropped.
-    fn shared(
-        session: &Arc<SessionOwner>,
-        lineage: u64,
-        client: &IggyRwLock<ClientWrapper>,
-    ) -> Arc<Self> {
+    fn shared(session: &Arc<SessionOwner>, lineage: u64, client: &Arc<ClientWrapper>) -> Arc<Self> {
         let mut keys = LISTING_CACHES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1747,7 +1731,7 @@ impl ListingCache {
         cache
     }
 
-    fn new(client: &IggyRwLock<ClientWrapper>) -> Self {
+    fn new(client: &Arc<ClientWrapper>) -> Self {
         Self {
             client: client.clone(),
             latest: Mutex::new(None),
@@ -1790,15 +1774,7 @@ impl ListingCache {
 
 /// Lists every stream whose name starts as a shadow stream's does, and keeps the ones that the
 /// server marks as shadow streams.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "every page of the listing reads through this client guard, and a read guard \
-              blocks only a caller that takes the write side of the shared client lock"
-)]
-async fn list_shadow_streams(
-    client: IggyRwLock<ClientWrapper>,
-) -> Result<Vec<ShadowStream>, IggyError> {
-    let client = client.read().await;
+async fn list_shadow_streams(client: Arc<ClientWrapper>) -> Result<Vec<ShadowStream>, IggyError> {
     let mut query = NamedPageQuery {
         page: PageQuery::whole_list(),
         name: Some(SHADOW_STREAM_PREFIX.to_owned()),
@@ -1825,7 +1801,7 @@ async fn list_shadow_streams(
 /// cluster, it also checks that topic and opens its consumer, so a failure leaves no consumer
 /// open.
 async fn start(catalog: Arc<dyn LogCatalog>, sources: GeoSources) -> Result<Started, IggyError> {
-    catalog.check_transport().await?;
+    catalog.check_transport()?;
     if !sources.reads_local() {
         let names = catalog.names().await?;
         return Ok(Started { local: None, names });

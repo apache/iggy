@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::*;
 use iggy_common::VsrSessionControl;
 use integration::harness::TestHarness;
@@ -303,9 +302,7 @@ async fn given_sessions_on_other_nodes_when_the_password_changes_should_end_them
 }
 
 async fn binary_session(client: &IggyClient) -> Option<(u128, u64)> {
-    let handle = client.client();
-    let transport = handle.read().await;
-    let identity = match &*transport {
+    let identity = match &*client.client() {
         ClientWrapper::Tcp(tcp) => tcp.session_identity().await,
         ClientWrapper::Quic(quic) => quic.session_identity().await,
         ClientWrapper::WebSocket(websocket) => websocket.session_identity().await,

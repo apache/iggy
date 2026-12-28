@@ -98,8 +98,7 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
                 continue;
             };
             self.client
-                .ensure_uses_ipc(ActorKind::Consumer, self.config.consumer_id)
-                .await?;
+                .ensure_uses_ipc(ActorKind::Consumer, self.config.consumer_id)?;
 
             messages_processed += u64::from(batch.messages);
             batches_processed += 1;

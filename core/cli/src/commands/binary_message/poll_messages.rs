@@ -220,7 +220,7 @@ impl PollMessagesCmd {
             let received = match received {
                 Ok(received) => received,
                 Err(error) => {
-                    if consumer.read_error_ends_consumption(&error).await {
+                    if consumer.read_error_ends_consumption(&error) {
                         return Err(error)
                             .with_context(|| format!("Problem polling consumer group: {group}"));
                     }

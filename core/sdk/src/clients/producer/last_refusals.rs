@@ -75,7 +75,7 @@ impl ProducerCore {
                 .await;
             if took_a_deadline(&sent)
                 && self.retries_ended()
-                && let Ok(refusable) = self.refusable_topic(stream, topic).await
+                && let Ok(refusable) = self.refusable_topic(stream, topic)
             {
                 let selected = (partitioning.kind == PartitioningKind::PartitionId)
                     .then(|| explicit_partition(partitioning))
@@ -85,7 +85,7 @@ impl ProducerCore {
             return sent;
         }
         with_binary_deadline(binary_operation_deadline(), async {
-            let refusable = self.refusable_topic(stream, topic).await?;
+            let refusable = self.refusable_topic(stream, topic)?;
             let placed_until = (partitioning.kind != PartitioningKind::PartitionId)
                 .then(|| self.last_refusals.holds_from(&refusable, None))
                 .flatten();
@@ -108,14 +108,8 @@ impl ProducerCore {
         .await
     }
 
-    async fn refusable_topic(
-        &self,
-        stream: &Identifier,
-        topic: &Identifier,
-    ) -> Result<Topic, IggyError> {
-        let name = self
-            .requested_topic(&Arc::new(stream.clone()), &Arc::new(topic.clone()))
-            .await?;
+    fn refusable_topic(&self, stream: &Identifier, topic: &Identifier) -> Result<Topic, IggyError> {
+        let name = self.requested_topic(&Arc::new(stream.clone()), &Arc::new(topic.clone()))?;
         let order = self.topic_orders.live_order(&name);
         Ok(Topic {
             name: order.as_deref().cloned().unwrap_or(name),

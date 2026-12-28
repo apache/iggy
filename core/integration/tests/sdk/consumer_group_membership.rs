@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::*;
 use iggy_common::{BinaryTransport, ConsumerGroupClientState, sync_group_assignment};
 use integration::harness::{fetch_sections, wait_for_consumer_group_assignment};
@@ -486,7 +485,7 @@ async fn given_group_member_when_session_reset_should_forget_membership(harness:
     wait_for_assignment(&client, 1).await;
     sync_assignment(&client).await;
 
-    let state = consumer_group_state(&client).await;
+    let state = consumer_group_state(&client);
     // The key the join and the sync build from the same identifiers.
     let key = format!("{stream_id}|{topic_id}|{group_id}");
     assert!(
@@ -502,7 +501,7 @@ async fn given_group_member_when_session_reset_should_forget_membership(harness:
     // Reconnects through the transport rather than `IggyClient::connect`: the
     // heartbeat the latter spawns re-syncs every registered group on its own,
     // and this asserts on the reset alone.
-    client.client().read().await.connect().await.unwrap();
+    client.client().connect().await.unwrap();
     client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
         .await
@@ -586,7 +585,7 @@ async fn given_stale_assignment_when_fetching_should_refuse_then_resync_owned_pa
 
     let consumer = Consumer::group(group_id.clone());
     sync_assignment(&member).await;
-    let state = consumer_group_state(&member).await;
+    let state = consumer_group_state(&member);
     let key = format!("{stream_id}|{topic_id}|{group_id}");
     let (version, mut owned) = state.assignment_snapshot(&key);
     owned.sort_unstable();
@@ -925,7 +924,7 @@ async fn sync_assignment(client: &IggyClient) {
     let stream_id = Identifier::named(STREAM_NAME).unwrap();
     let topic_id = Identifier::named(TOPIC_NAME).unwrap();
     let group_id = Identifier::named(CONSUMER_GROUP_NAME).unwrap();
-    match &*client.client().read().await {
+    match &*client.client() {
         ClientWrapper::Tcp(client) => {
             sync_group_assignment(client, &stream_id, &topic_id, &group_id).await
         }
@@ -943,8 +942,8 @@ async fn sync_assignment(client: &IggyClient) {
 }
 
 /// The consumer-group cache lives on the transport `IggyClient` wraps.
-async fn consumer_group_state(client: &IggyClient) -> Arc<ConsumerGroupClientState> {
-    match &*client.client().read().await {
+fn consumer_group_state(client: &IggyClient) -> Arc<ConsumerGroupClientState> {
+    match &*client.client() {
         ClientWrapper::Tcp(client) => client.consumer_group_state(),
         ClientWrapper::Quic(client) => client.consumer_group_state(),
         ClientWrapper::WebSocket(client) => client.consumer_group_state(),

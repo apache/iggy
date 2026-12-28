@@ -164,7 +164,7 @@ where
 
             // Like the pacing below, the checks run after the reply, out of the latency.
             if !require_reply || !awaiting_reply {
-                self.ensure_uses_ipc().await?;
+                self.ensure_uses_ipc()?;
             }
 
             // Wait after the reply so pacing does not enter the latency measurement.
@@ -188,17 +188,15 @@ where
         self.poll_finish_condition.total() > 0
     }
 
-    async fn ensure_uses_ipc(&self) -> Result<(), IggyError> {
+    fn ensure_uses_ipc(&self) -> Result<(), IggyError> {
         let actor_id = self.producer_config.producer_id;
         if self.produces() {
             self.producer
-                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
-                .await?;
+                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)?;
         }
         if self.consumes() {
             self.consumer
-                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
-                .await?;
+                .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)?;
         }
         Ok(())
     }

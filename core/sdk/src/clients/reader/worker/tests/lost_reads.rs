@@ -721,8 +721,6 @@ async fn given_a_standalone_reader_without_readiness_groups_when_scheduled_shoul
         ),
     ] {
         let (mut worker, _receiver) = worker_with_slots(builder, polled_partitions.len());
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         assert_eq!(
             worker.config.slots.min(PARTITIONS.len()),
             polled_partitions.len()
@@ -785,8 +783,6 @@ async fn given_a_fetch_section_refused_for_its_byte_limit_when_scheduled_should_
     for builder in [builder_for(group()), committing(builder_for(group()))] {
         let (mut worker, mut receiver) = worker_of(builder);
         let on_read = worker.config.on_read();
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
         worker.shared.demand.store(true, ORDERING);
         if worker.config.on_read() {
@@ -1055,8 +1051,6 @@ async fn given_an_explicit_group_start_when_missed_rebalance_advances_offset_sho
     let (mut worker, mut receiver) =
         worker_of(builder_on(client, group()).start(PollingStrategy::offset(START)));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
-    let client = worker.config.client.clone();
-    let blocked = client.write().await;
     worker.schedule();
     assert_eq!(
         worker.active[&0].kind,
@@ -1077,7 +1071,6 @@ async fn given_an_explicit_group_start_when_missed_rebalance_advances_offset_sho
         Ok(sections(&[section])),
     ));
     worker.tasks.abort_all();
-    drop(blocked);
     let checkpoint = next_batches(&mut receiver)[0].checkpoint().unwrap();
 
     cluster.install_owner(NEW_OWNER);

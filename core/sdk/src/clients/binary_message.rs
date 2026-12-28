@@ -18,7 +18,6 @@
 use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use bytes::Bytes;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
     BatchProducer, CommitPolicy, Consumer, DecodeError, Identifier, IggyError, IggyMessage,
     Partitioning, PollOptions, PolledMessages, PollingStrategy, SendMessagesResponse,
@@ -72,21 +71,17 @@ impl MessageClient for IggyClient {
             .checked_add(options.request_timeout().get_duration())
             .ok_or(IggyError::InvalidCommand)
             .map_err(DecodeError::without_record)?;
-        let mut polled_messages = with_binary_deadline(deadline, async {
-            let client = tokio::time::timeout_at(deadline, self.client.read())
-                .await
-                .map_err(|_| DecodeError::without_record(IggyError::TransientNotAccepted))?;
-            client
-                .poll_messages_raw(
-                    stream_id,
-                    topic_id,
-                    partition_id,
-                    consumer,
-                    strategy,
-                    options,
-                )
-                .await
-        })
+        let mut polled_messages = with_binary_deadline(
+            deadline,
+            self.client.poll_messages_raw(
+                stream_id,
+                topic_id,
+                partition_id,
+                consumer,
+                strategy,
+                options,
+            ),
+        )
         .await?;
 
         if let Some(ref encryptor) = self.encryptor {
@@ -179,7 +174,7 @@ impl IggyClient {
     }
 
     /// [`Self::send_messages_with_partitioning`] without the send.
-    pub(crate) async fn transform_messages(
+    pub(crate) fn transform_messages(
         &self,
         partitioning: &mut BinarySendPartitioning<'_>,
         messages: &mut [IggyMessage],
@@ -188,7 +183,7 @@ impl IggyClient {
             partitioning.transformed_layer();
             self.encrypt_messages(messages)?;
         }
-        super::with_client!(self, client => client.transform_messages(partitioning, messages).await)
+        self.client.transform_messages(partitioning, messages)
     }
 
     fn encrypt_messages(&self, messages: &mut [IggyMessage]) -> Result<(), IggyError> {

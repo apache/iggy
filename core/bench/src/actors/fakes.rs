@@ -105,12 +105,8 @@ impl BenchmarkInit for FakeConsumer {
         ready(Ok(()))
     }
 
-    fn ensure_uses_ipc(
-        &self,
-        _actor: ActorKind,
-        _actor_id: u32,
-    ) -> impl Future<Output = Result<(), IggyError>> {
-        ready(Ok(()))
+    fn ensure_uses_ipc(&self, _actor: ActorKind, _actor_id: u32) -> Result<(), IggyError> {
+        Ok(())
     }
 }
 
@@ -148,12 +144,8 @@ impl BenchmarkInit for FakeLateConsumer {
         ready(Ok(()))
     }
 
-    fn ensure_uses_ipc(
-        &self,
-        _actor: ActorKind,
-        _actor_id: u32,
-    ) -> impl Future<Output = Result<(), IggyError>> {
-        ready(Ok(()))
+    fn ensure_uses_ipc(&self, _actor: ActorKind, _actor_id: u32) -> Result<(), IggyError> {
+        Ok(())
     }
 }
 
@@ -185,12 +177,8 @@ impl BenchmarkInit for FakeProducer {
         ready(Ok(()))
     }
 
-    fn ensure_uses_ipc(
-        &self,
-        _actor: ActorKind,
-        _actor_id: u32,
-    ) -> impl Future<Output = Result<(), IggyError>> {
-        ready(Ok(()))
+    fn ensure_uses_ipc(&self, _actor: ActorKind, _actor_id: u32) -> Result<(), IggyError> {
+        Ok(())
     }
 }
 
@@ -232,12 +220,8 @@ impl BenchmarkInit for FakeTcpClient {
         ready(Err(IggyError::CannotEstablishConnection))
     }
 
-    fn ensure_uses_ipc(
-        &self,
-        _actor: ActorKind,
-        _actor_id: u32,
-    ) -> impl Future<Output = Result<(), IggyError>> {
-        ready(Err(IggyError::CannotEstablishConnection))
+    fn ensure_uses_ipc(&self, _actor: ActorKind, _actor_id: u32) -> Result<(), IggyError> {
+        Err(IggyError::CannotEstablishConnection)
     }
 }
 
@@ -283,15 +267,11 @@ impl BenchmarkInit for FakeFallbackClient {
         ready(Ok(()))
     }
 
-    fn ensure_uses_ipc(
-        &self,
-        _actor: ActorKind,
-        _actor_id: u32,
-    ) -> impl Future<Output = Result<(), IggyError>> {
+    fn ensure_uses_ipc(&self, _actor: ActorKind, _actor_id: u32) -> Result<(), IggyError> {
         if self.batches.load(Ordering::Relaxed) < FALLBACK_BATCH {
-            return ready(Ok(()));
+            return Ok(());
         }
-        ready(Err(IggyError::CannotEstablishConnection))
+        Err(IggyError::CannotEstablishConnection)
     }
 }
 

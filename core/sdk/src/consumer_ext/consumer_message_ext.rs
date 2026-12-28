@@ -227,8 +227,7 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
                             }
                         }
                         Some(Err(err)) => {
-                            let ends = self.read_error_ends_consumption(&err).await;
-                            if ends {
+                            if self.read_error_ends_consumption(&err) {
                                 error!("Client error: {err} for consumer: {name} on topic: {topic} and stream: {stream}",
                                     name = self.name(), topic = self.topic(), stream = self.stream());
                                 return Err(err);
