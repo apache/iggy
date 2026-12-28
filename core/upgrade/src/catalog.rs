@@ -120,6 +120,8 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
     let v0_12_3 = pack_protocol_version(0, 12, 3);
     let v0_12_4 = pack_protocol_version(0, 12, 4);
     let v0_12_5 = pack_protocol_version(0, 12, 5);
+    let v0_12_6 = pack_protocol_version(0, 12, 6);
+    let v0_12_7 = pack_protocol_version(0, 12, 7);
     let historical = |server: &str, wire, maximum, written, activated, level| {
         Ok(ReleaseIdentity {
             key: ReleaseKey::parse(server, wire)?,
@@ -173,62 +175,13 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         historical("0.10.1-edge.9", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.10", 17, v0_12_5, 25, 26, 2),
         historical("0.10.1-edge.11", 18, v0_12_5, 25, 26, 2),
-        historical(
-            "0.10.1-edge.12",
-            18,
-            pack_protocol_version(0, 12, 6),
-            25,
-            26,
-            2,
-        ),
-        migrating(
-            "0.10.1-edge.13",
-            19,
-            pack_protocol_version(0, 12, 6),
-            26,
-            27,
-            10,
-        ),
-        migrating(
-            "0.10.1-edge.14",
-            20,
-            pack_protocol_version(0, 12, 7),
-            29,
-            30,
-            12,
-        ),
-        migrating(
-            "0.10.1-edge.15",
-            21,
-            pack_protocol_version(0, 12, 7),
-            29,
-            30,
-            12,
-        ),
-        migrating(
-            EDGE_16_SERVER_RELEASE,
-            22,
-            pack_protocol_version(0, 12, 7),
-            29,
-            30,
-            12,
-        ),
-        migrating(
-            EDGE_16_SERVER_RELEASE,
-            23,
-            pack_protocol_version(0, 12, 7),
-            29,
-            30,
-            12,
-        ),
-        migrating(
-            EDGE_16_SERVER_RELEASE,
-            26,
-            pack_protocol_version(0, 12, 7),
-            29,
-            30,
-            12,
-        ),
+        historical("0.10.1-edge.12", 18, v0_12_6, 25, 26, 2),
+        migrating("0.10.1-edge.13", 19, v0_12_6, 26, 27, 10),
+        migrating("0.10.1-edge.14", 20, v0_12_7, 29, 30, 12),
+        migrating("0.10.1-edge.15", 21, v0_12_7, 29, 30, 12),
+        migrating(EDGE_16_SERVER_RELEASE, 22, v0_12_7, 29, 30, 12),
+        migrating(EDGE_16_SERVER_RELEASE, 23, v0_12_7, 29, 30, 12),
+        migrating(EDGE_16_SERVER_RELEASE, 26, v0_12_7, 29, 30, 12),
     ]
     .into_iter()
     .collect()

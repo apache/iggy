@@ -1571,12 +1571,12 @@ mod tests {
         let before = follow
             .refused
             .as_ref()
-            .is_some_and(|refused| refused.still_applies("e1", Some(FOLLOWED)));
+            .is_some_and(|kept| kept.still_applies("e1", Some(FOLLOWED)));
         follow.observe_rewind(&manifest_of(FOLLOWED));
         let after = follow
             .refused
             .as_ref()
-            .is_some_and(|refused| refused.still_applies("e1", Some(FOLLOWED)));
+            .is_some_and(|kept| kept.still_applies("e1", Some(FOLLOWED)));
 
         assert!(
             !before,

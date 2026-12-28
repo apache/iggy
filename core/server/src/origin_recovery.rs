@@ -566,7 +566,7 @@ impl OriginRecovery {
         layout: &KeyLayout,
         won: Option<&RecoveryRecord>,
     ) -> Result<Vec<RetiredTopic>, OriginRecoveryError> {
-        let mut pinned = won.map(pinned_partition_counts).unwrap_or_default();
+        let mut pinned = won.map_or_else(BTreeMap::new, pinned_partition_counts);
         let mut topics = Vec::new();
         for mut topic in read_retired_topics(store, layout, self.retired_cluster_uid).await? {
             match pinned.remove(&topic.key) {
@@ -1811,9 +1811,8 @@ fn log_report(report: &RecoveryReport, key: &str) {
                 topic_id = partition.topic_id,
                 partition_id = partition.partition_id,
                 conflict_at,
-                "two proofs of the retired cluster bind one offset to different batches, or one \
-                 proof crosses the published floor; the partition is recovered below the \
-                 disputed offset and nothing after it is adopted"
+                "two proofs bind one offset to different batches, or a proof crosses the floor; \
+                 the partition is recovered below conflict_at and nothing after it is adopted"
             );
         }
     }
@@ -2211,11 +2210,15 @@ mod tests {
         let batches: Vec<_> = calls
             .all()
             .into_iter()
-            .map(|call| match call {
-                StoreCall::Delete { keys } => keys.len(),
-                other => panic!("only deletes reach the store, got {other:?}"),
+            .filter_map(|call| {
+                if let StoreCall::Delete { keys } = call {
+                    Some(keys.len())
+                } else {
+                    None
+                }
             })
             .collect();
+        assert_eq!(calls.all().len(), 2, "only deletes reach the store");
         assert_eq!(batches, [MAX_KEYS_PER_REQUEST, 1]);
     }
 
