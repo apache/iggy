@@ -2029,7 +2029,7 @@ async fn reconcile_mounted(
         return convergence;
     }
     stage_topic_options(ctx, ns, epoch);
-    trim_to_watermark(ctx, ns, target.delete_watermark, counters)
+    trim_to_watermark(ctx, ns, epoch, target.delete_watermark, counters)
 }
 
 /// Builds or loads the partition of `ns`, which this shard owns and has not
@@ -2983,6 +2983,7 @@ fn stage_topic_options(ctx: &ReconcilerCtx, ns: IggyNamespace, epoch: u64) {
 fn trim_to_watermark(
     ctx: &ReconcilerCtx,
     ns: IggyNamespace,
+    created_revision: u64,
     watermark: Option<u64>,
     counters: &mut PassCounters,
 ) -> Convergence {
@@ -2998,7 +2999,8 @@ fn trim_to_watermark(
     if trimmed {
         return Convergence::Converged;
     }
-    ctx.shard.request_truncate_partition(ns, watermark);
+    ctx.shard
+        .request_truncate_partition(ns, created_revision, watermark);
     counters.trims_pending += 1;
     Convergence::Pending
 }

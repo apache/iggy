@@ -2253,6 +2253,7 @@ where
             self.applied_frontier
                 .record_recovery_revision(self.mux_stm.streams().read(|inner| inner.revision));
             self.advance_applied_frontier(consensus.commit_min());
+            self.refresh_applied_settled_primary_hint();
         }
     }
 }
@@ -3412,6 +3413,7 @@ pub fn build_truncate_partition_client_message_with_identifiers(
             topic_id,
             partition_id,
             up_to_offset,
+            delete_first_offset: false,
             expected_history: None,
         },
     )

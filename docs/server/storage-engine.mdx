@@ -110,6 +110,8 @@ Each segment has an accompanying `.index` file holding a **sparse index**: one 2
 
 Little-endian, no header, no padding. To serve a poll, the server binary-searches the index for the closest entry at or below the target offset (or timestamp), seeks to its `position`, and walks batch records from there. Because the index is a sparse hint, a lookup below the indexed range falls back to the segment start rather than failing.
 
+For an evicted segment keyed by its start offset alone, the first poll that needs a missing local index checks the remote hint. If the hint is missing or belongs to an earlier log at that offset, the server scans the remote log to rebuild the index on disk. For long-term segments keyed by both offsets, the server fetches the index named by that range. Concurrent polls share the fetch or rebuild. If the index fetch observes a change of object version, it returns a retryable error.
+
 There is no index caching configuration: the in-memory index cache is an internal per-segment structure the server manages itself.
 
 ## Write pipeline
@@ -166,7 +168,9 @@ Disk reads are verified before they reach a consumer:
 validate_checksum = true
 ```
 
-With `validate_checksum = true` (the default), every batch a disk poll reads is re-hashed and compared against its stored checksum. A mismatch stops the disk walk and logs an error on the server. The consumer receives any valid prefix already read. If none was read, the poll fails with `CannotReadMessage` (4011) and stores no offset, and a retry fails the same way. A poll also fails with it if the index entry that it starts from, in a sealed segment, does not match the batch at its position. Setting `validate_checksum` to `false` skips the re-hash and serves whatever decodes, which can hand a consumer bytes provably not the ones written. Only disable it with a corruption guard elsewhere in the stack.
+With `validate_checksum = true` (the default), every batch read from local disk is re-hashed and compared against its stored checksum. A mismatch stops the disk walk and logs an error on the server. The consumer receives any valid prefix already read. If none was read, the poll fails with `CannotReadMessage` (4011) and stores no offset, and a retry fails the same way. A poll also fails with it if the index entry that it starts from, in a sealed segment, does not match the batch at its position. Setting `validate_checksum` to `false` skips the re-hash and serves whatever decodes, which can hand a consumer bytes provably not the ones written. Only disable it with a corruption guard elsewhere in the stack.
+
+Remote log reads always verify batch checksums. A damaged remote batch stops the walk with `TieredReadFailed` if there is no valid prefix to return. For an evicted segment of an ordinary tiered topic, a mismatch between a retained local index entry and the remote batch first returns `TransientNotAccepted` (58). The retry fetches or rebuilds the index. A fetched entry that still disagrees with the batch returns `CannotReadMessage`.
 
 Binary polls reuse the stored batch layout. A reply may slice a larger stored batch and rewrite its header, and at-rest encryption requires decryption before the reply. HTTP additionally serializes the result as JSON.
 

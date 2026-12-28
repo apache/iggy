@@ -122,6 +122,15 @@ impl ObjectStore for Backend {
         }
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        match self {
+            Self::Fs(store) => store.delete_if_match(key, etag).await,
+            Self::S3(store) => store.delete_if_match(key, etag).await,
+            Self::Gcs(store) => store.delete_if_match(key, etag).await,
+            Self::MockS3(store) => store.delete_if_match(key, etag).await,
+        }
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         match self {
             Self::Fs(store) => store.delete(keys).await,

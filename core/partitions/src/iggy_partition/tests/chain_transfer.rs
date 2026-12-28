@@ -970,7 +970,7 @@ async fn given_a_cancelled_isolated_remote_check_when_retrying_should_finish_wit
                 release: RefCell::new(Some(gate)),
             }),
         );
-        let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+        let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
         match compio::time::timeout(
             Duration::from_secs(3),
             futures::future::select(
@@ -1005,7 +1005,7 @@ async fn given_a_cancelled_isolated_remote_check_when_retrying_should_finish_wit
             lose(&store, 0, SegmentObject::Index).await;
         }
         let _ = release.send(());
-        let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+        let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
         let outcome = Box::pin(receiver.install_state_transfer_with_chain(
             &config,
             offer.commit_op,
@@ -1043,7 +1043,7 @@ async fn given_a_cancelled_isolated_remote_check_when_retrying_should_finish_wit
 }
 
 async fn stage_install_logs<B: MessageBus>(
-    receiver: &IggyPartition<B>,
+    receiver: &mut IggyPartition<B>,
     offer: &PartitionStateTransferOffer,
 ) -> Vec<crate::state_transfer::StagedSegmentMeta> {
     let mut staged = Vec::with_capacity(offer.segments.len());
@@ -1074,7 +1074,7 @@ async fn given_a_cancelled_install_during_wal_drain_when_retrying_should_release
     // Keep the queued sync from running until the first install is cancelled.
     assert!(wal.start());
     let writer = Rc::clone(&wal).run();
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     {
         let mut install = Box::pin(receiver.install_state_transfer_with_chain(
             &config,
@@ -1113,7 +1113,7 @@ async fn given_a_cancelled_install_during_wal_reset_when_retrying_should_finish_
         Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
     attach(&mut receiver, store);
     let wal = receiver.persistence.as_ref().unwrap().clone();
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     {
         let mut install = Box::pin(receiver.install_state_transfer_with_chain(
             &config,
@@ -1142,7 +1142,7 @@ async fn given_a_cancelled_install_during_wal_reset_when_retrying_should_finish_
     let backup = directory.join(".install-backup");
     assert!(backup.exists());
     assert!(!wal.has_capacity(1_024));
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     let retry = Box::pin(receiver.install_state_transfer_with_chain(
         &config,
         offer.commit_op,
@@ -1210,6 +1210,16 @@ async fn cancel_after_unlink(install: impl std::future::Future, path: &Path) {
 /// restores the backup.
 #[compio::test]
 async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recovery() {
+    Box::pin(retry_remote_after_cancelled_install(true)).await;
+}
+
+#[compio::test]
+async fn given_a_cancelled_local_wal_install_when_a_remote_offer_arrives_should_preserve_the_original_backup()
+ {
+    Box::pin(retry_remote_after_cancelled_install(false)).await;
+}
+
+async fn retry_remote_after_cancelled_install(first_is_remote: bool) {
     let (_origin, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
     let offer = Box::pin(serve_offer(&mut origin)).await;
     let chain = &offer.chain.as_ref().unwrap().1;
@@ -1223,14 +1233,29 @@ async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recover
     let backup = directory.join(".install-backup");
     let original = config.get_messages_path(1, 1, 0, 0);
     let old_bytes = std::fs::read(&original).unwrap();
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let receipt_path = receiver.retry_checkpoint_path(3).unwrap();
+    let receipt = std::fs::read(&receipt_path).unwrap();
+    let old_checksum = wal.checksum(3).unwrap();
+    let original_poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(0), 3)).await;
+    let donor_root = tempfile::tempdir().unwrap();
+    let local_offer = if first_is_remote {
+        None
+    } else {
+        let (_, mut donor) =
+            Box::pin(receiver_with_wal(donor_root.path(), &segment_records(5))).await;
+        let offer = Box::pin(serve_offer(&mut donor)).await;
+        assert!(offer.chain.is_none());
+        Some(offer)
+    };
+    let first = local_offer.as_ref().unwrap_or(&offer);
+    let staged = Box::pin(stage_install_logs(&mut receiver, first)).await;
     Box::pin(cancel_after_unlink(
         receiver.install_state_transfer_with_chain(
             &config,
-            offer.commit_op,
+            first.commit_op,
             staged,
-            &offer.offsets.1,
-            Some(chain),
+            &first.offsets.1,
+            first.chain.as_ref().map(|chain| chain.1.as_slice()),
         ),
         Path::new(&original),
     ))
@@ -1242,7 +1267,7 @@ async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recover
     );
     assert!(!wal.has_capacity(1_024));
 
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     let retry = Box::pin(receiver.install_state_transfer_with_chain(
         &config,
         offer.commit_op,
@@ -1267,13 +1292,19 @@ async fn given_a_cancelled_segment_removal_when_retrying_should_wait_for_recover
 
     crate::install_backup::recover(&directory).await.unwrap();
     assert_eq!(std::fs::read(&original).unwrap(), old_bytes);
+    assert_eq!(std::fs::read(receipt_path).unwrap(), receipt);
     let mut recovered = Box::pin(super::linked_gap_files::reboot_with(&config, |_| {})).await;
     assert_eq!(recovered.persistence.as_ref().unwrap().checkpoint_op(), 3);
     assert_eq!(recovered.consensus().commit_min(), 3);
+    assert_eq!(
+        recovered.persistence.as_ref().unwrap().checksum(3),
+        Some(old_checksum)
+    );
     let poll = Box::pin(polled(&mut recovered, PollingStrategy::offset(0), 3)).await;
     assert_eq!((poll.0, poll.1), (Some(2), 3));
+    assert_eq!(poll, original_poll);
     attach(&mut recovered, store);
-    let staged = Box::pin(stage_install_logs(&recovered, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut recovered, &offer)).await;
     let retried = Box::pin(recovered.install_state_transfer_with_chain(
         &config,
         offer.commit_op,
@@ -1352,7 +1383,7 @@ async fn given_a_cancelled_offset_swap_when_recovery_sweeps_staging_should_requi
     let (config, mut receiver, incoming) = Box::pin(cancelled_offset_swap(root.path())).await;
     let (_donor, mut donor) = Box::pin(partition_with_sealed_segments(&segment_records(2))).await;
     let offer = Box::pin(serve_offer(&mut donor)).await;
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     let path = staged[0].log_staging.clone();
     assert!(path.is_file());
     let error = Box::pin(receiver.install_state_transfer(
@@ -1371,7 +1402,7 @@ async fn given_a_cancelled_offset_swap_when_recovery_sweeps_staging_should_requi
     assert!(receiver.log.has_segments());
 
     std::fs::remove_dir(incoming).unwrap();
-    let fresh = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let fresh = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     let retry = Box::pin(receiver.install_state_transfer(
         &config,
         offer.commit_op,
@@ -1846,7 +1877,7 @@ async fn given_a_stored_segment_missing_from_the_store_when_offering_should_send
     let mut origin = Box::new(origin);
     confirm(&mut origin, &ORIGIN_SEALED);
     let store = Box::pin(store_sealed(&mut origin, directory.path())).await;
-    lose(&store, 2, SegmentObject::Index).await;
+    lose(&store, 2, SegmentObject::Log).await;
 
     let offer = Box::pin(serve_offer(&mut origin)).await;
 
@@ -1968,11 +1999,28 @@ async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_ob
     assert!(copy.handover_scans_evicted_files());
     assert!(copy.handover_store_probe().requires_fresh_check());
     let fs_root = tempfile::tempdir().unwrap();
-    attach(
-        &mut copy,
-        Rc::new(copy_store_to_filesystem(&store, fs_root.path()).await),
-    );
+    let fs = Rc::new(copy_store_to_filesystem(&store, fs_root.path()).await);
+    attach(&mut copy, fs.clone());
     assert!(copy.handover_scans_evicted_files());
+    let probe = copy.handover_store_probe();
+    let mut versions = crate::handover::HandoverVersions::default();
+    assert_eq!(probe.check(&mut versions).await, Ok(()));
+    let index = object_key(0, SegmentObject::Index);
+    assert!(fs.delete(&[index]).await.unwrap().is_complete());
+    assert_eq!(probe.check(&mut versions).await, Ok(()));
+    assert!(
+        probe
+            .check_for_cut(&mut versions, std::time::Instant::now)
+            .await
+            .is_ok()
+    );
+    replace_with_bad_object(fs_root.path());
+    assert_eq!(
+        probe.check(&mut versions).await,
+        Err(PartitionStoreBlocker::UnreadableSegment { start_offset: 0 })
+    );
+    attach(&mut copy, store.clone());
+    lose(&store, 0, SegmentObject::Index).await;
     assert_eq!(copy.handover_store_check().await, Ok(()));
     attach(&mut copy, Rc::new(Unreachable));
     assert_eq!(
@@ -2003,6 +2051,19 @@ async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_ob
         .await
         .expect("restore log");
     assert_eq!(copy.handover_store_check().await, Ok(()));
+}
+
+#[compio::test]
+async fn given_only_the_index_is_missing_when_publishing_an_offer_should_recheck_the_canonical_log()
+{
+    let (_root, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    lose(&store, 4, SegmentObject::Index).await;
+    let offered_from_log = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offered(&offered_from_log), [6]);
+    lose(&store, 4, SegmentObject::Log).await;
+    origin.clear_state_transfer_offer_cache();
+    let offered_from_disk = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offered(&offered_from_disk), [4, 6]);
 }
 
 /// Each offer build asks the store again: an earlier answer does not outlive

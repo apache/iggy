@@ -152,6 +152,206 @@ fn assert_empty_offer_keeps_wal(
 }
 
 #[compio::test]
+async fn given_cancelled_singleton_expiry_when_cleanup_recovers_should_transfer_the_proof_and_append()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let mut donor = Box::pin(reserved_origin(&config)).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    let log = Path::new(&directory).join("00000000000000000000.log");
+    let index = log.with_extension("index");
+    let proof = LocalExpiry {
+        group: donor.namespace().inner(),
+        incarnation: donor.created_revision(),
+        through: 0,
+    };
+
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    let (started, release, finished) =
+        crate::io::test_file_op::hold(index.to_str().unwrap().to_owned(), 0);
+    let mut cleaner = Box::pin(donor.remove_sealed_segments_up_to(0));
+    assert!(matches!(
+        futures::future::select(started, cleaner.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    drop(cleaner);
+    assert!(!log.exists());
+    assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(proof));
+    release.send(()).unwrap();
+    finished.await.unwrap();
+    donor.settle_inline_retention_io().await.unwrap();
+    assert!(donor.fatal().is_none());
+    assert!(!donor.serves_state_transfer());
+    assert!(!donor.handover_drained());
+    assert_eq!(
+        (
+            donor.migration_start_offset(),
+            donor.offset_frontier(),
+            donor.mint_frontier()
+        ),
+        (0, 1, 100)
+    );
+
+    std::fs::remove_dir(&index).unwrap();
+    let removed = Box::pin(donor.remove_sealed_segments_up_to(0)).await;
+    assert_eq!((removed.segments, removed.messages), (1, 1));
+    assert_eq!(donor.stats.messages_count_inconsistent(), 0);
+    assert!(!index.exists());
+    assert_eq!(donor.migration_start_offset(), 1);
+    let offer = Box::pin(donor.state_transfer_offer(&config)).await.unwrap();
+    assert!(offer.segments.is_empty());
+    let receiver_root = tempfile::tempdir().unwrap();
+    let receiver_config = offsets_config(&receiver_root);
+    let mut learner = learner_of(&donor, 1);
+    Box::pin(open_disk_partition(&mut learner, &receiver_config)).await;
+    Box::pin(install_offer(
+        &mut learner,
+        &receiver_config,
+        &offer,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    let receiver_dir = receiver_config.get_partition_path(1, 1, 0);
+    assert_eq!(LocalExpiry::read(&receiver_dir).await.unwrap(), Some(proof));
+    assert_eq!(learner.handover_append_reservation(), Some(100));
+
+    Box::pin(append_one(&mut donor, &config, 2)).await;
+    assert_eq!(donor.offset_frontier(), 101);
+    let logs = segment_file_bytes(Path::new(&directory));
+    assert_eq!(logs.len(), 1);
+    let header = decode_batch_slice(&logs[0]).unwrap().header;
+    assert_eq!((header.base_offset, header.message_count), (100, 1));
+    assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(proof));
+}
+
+#[compio::test]
+async fn given_expiry_cleanup_pending_at_restart_should_finish_the_old_sidecars_before_opening() {
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let mut donor = Box::pin(reserved_origin(&config)).await;
+    let namespace = donor.namespace();
+    let revision = donor.created_revision();
+    let runtime = donor.runtime_options();
+    let directory = config.get_partition_path(1, 1, 0);
+    let index = Path::new(&directory).join("00000000000000000000.index");
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    assert_eq!(
+        Box::pin(donor.remove_sealed_segments_up_to(0))
+            .await
+            .segments,
+        0
+    );
+    let frontier = donor.offset_frontier();
+    let proof = LocalExpiry {
+        group: namespace.inner(),
+        incarnation: revision,
+        through: frontier - 1,
+    };
+    assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(proof));
+    drop(donor);
+
+    let (mut wal, _) = PartitionPersistence::open(
+        &Path::new(&directory).join(format!("prepares-{revision}")),
+        namespace.inner(),
+        revision,
+    )
+    .await
+    .unwrap();
+    for recovered in [false, true] {
+        if recovered {
+            std::fs::remove_dir(&index).unwrap();
+            std::fs::write(&index, b"orphan").unwrap();
+        }
+        let evidence = crate::WalRecoveryEvidence::read(
+            &directory,
+            namespace,
+            revision,
+            frontier,
+            config.disk_io,
+        )
+        .await
+        .unwrap();
+        let layout = Box::pin(crate::load_wal_segments(
+            &config,
+            namespace,
+            runtime,
+            &PartitionStats::default(),
+            Rc::get_mut(&mut wal).unwrap(),
+            evidence,
+            None,
+        ))
+        .await;
+        if recovered {
+            assert_eq!(layout.unwrap().first_start, Some(100));
+            assert!(!index.exists());
+        } else {
+            assert!(matches!(
+                layout,
+                Err(crate::PartitionRecoveryError::Iggy(
+                    IggyError::CannotDeleteFile
+                ))
+            ));
+            assert!(index.is_dir());
+        }
+        assert!(!index.with_extension("log").exists());
+        assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(proof));
+        assert_eq!(wal.segment_checkpoint().unwrap().next_offset, 100);
+    }
+}
+
+#[compio::test]
+async fn given_pending_local_expiry_when_install_reuses_the_front_should_keep_the_installed_files()
+{
+    let origin_root = tempfile::tempdir().unwrap();
+    let origin_config = offsets_config(&origin_root);
+    let mut origin = Box::pin(reserved_origin(&origin_config)).await;
+    let offer = Box::pin(origin.state_transfer_offer(&origin_config))
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let mut learner = learner_of(&origin, 1);
+    Box::pin(open_disk_partition(&mut learner, &config)).await;
+    Box::pin(install_offer(
+        &mut learner,
+        &config,
+        &offer,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    let directory = config.get_partition_path(1, 1, 0);
+    let log = Path::new(&directory).join("00000000000000000000.log");
+    let index = log.with_extension("index");
+    let original = std::fs::read(&log).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    let removed = Box::pin(learner.remove_sealed_segments_up_to(0)).await;
+    assert_eq!(removed.segments, 0);
+    assert!(learner.local_expiry_pending());
+    assert!(!log.exists());
+
+    std::fs::remove_dir(&index).unwrap();
+    Box::pin(install_offer(
+        &mut learner,
+        &config,
+        &offer,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+    assert!(!learner.local_expiry_pending());
+    assert_eq!(learner.retention_retry_deadline(), None);
+    assert_eq!(LocalExpiry::read(&directory).await.unwrap(), None);
+    Box::pin(settle_partition_io(&mut learner, &config)).await;
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert!(std::fs::metadata(&index).unwrap().len() > 0);
+}
+
+#[compio::test]
 async fn given_a_reserved_tail_when_two_learners_install_should_preserve_offsets_and_the_gap() {
     let origin_root = tempfile::tempdir().unwrap();
     let origin_config = offsets_config(&origin_root);

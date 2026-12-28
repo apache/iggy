@@ -451,8 +451,23 @@ impl RingCharge {
     }
 
     /// The install replaces this journal, so the two floors share room.
-    /// Cancellation returns it even if the install never reaches its swap.
-    pub(crate) fn reserve_install(self: &Rc<Self>, bytes: usize) -> Option<InstallFloor> {
+    /// A retry can replace its previous reservation without releasing it first.
+    pub(crate) fn reserve_install(
+        self: &Rc<Self>,
+        bytes: usize,
+        previous: Option<&mut Option<InstallFloor>>,
+    ) -> Option<InstallFloor> {
+        if let Some(previous) = previous
+            && previous
+                .as_ref()
+                .is_some_and(|floor| Rc::ptr_eq(&floor.0, self))
+        {
+            return if self.resize_floor(self.reserved.get(), bytes) {
+                previous.take()
+            } else {
+                None
+            };
+        }
         if self.installing.get() != 0 || !self.resize_floor(self.reserved.get(), bytes) {
             return None;
         }
@@ -770,6 +785,36 @@ mod tests {
             ring: bytes,
             ..JournalBytes::default()
         }
+    }
+
+    #[test]
+    fn install_floor_handoff_keeps_the_old_reservation_until_a_resize_fits() {
+        let budget = Rc::new(RepairRingBudget::new(128));
+        let charge = Rc::new(RingCharge::new(
+            Rc::clone(&budget),
+            IggyNamespace::new(1, 1, 0),
+        ));
+        let other = Rc::new(RingCharge::new(
+            Rc::clone(&budget),
+            IggyNamespace::new(1, 1, 1),
+        ));
+        let _other = other.reserve_install(32, None).unwrap();
+        let mut previous = charge.reserve_install(64, None);
+        assert!(previous.is_some());
+
+        assert!(charge.reserve_install(97, Some(&mut previous)).is_none());
+        assert!(previous.is_some());
+        assert_eq!(charge.installing.get(), 64);
+        assert_eq!(budget.reserved_floor.get(), 96);
+
+        let mut grown = charge.reserve_install(96, Some(&mut previous));
+        assert!(previous.is_none());
+        assert_eq!(budget.reserved_floor.get(), 128);
+        let shrunk = charge.reserve_install(48, Some(&mut grown)).unwrap();
+        assert!(grown.is_none());
+        assert_eq!(budget.reserved_floor.get(), 80);
+        drop(shrunk);
+        assert_eq!(budget.reserved_floor.get(), 32);
     }
 
     #[test]

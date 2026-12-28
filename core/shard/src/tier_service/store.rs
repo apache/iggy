@@ -914,6 +914,12 @@ where
         .await
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        let _mutation = self.admit_mutation()?;
+        self.retried("DELETE", key, || self.provider.delete_if_match(key, etag))
+            .await
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         let _mutation = self.admit_mutation()?;
         let first = keys.first().map_or("", String::as_str);

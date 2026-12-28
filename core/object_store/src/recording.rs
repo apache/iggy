@@ -209,6 +209,13 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
             .await
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        self.calls.push(StoreCall::Delete {
+            keys: vec![key.to_owned()],
+        });
+        self.inner.delete_if_match(key, etag).await
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         self.calls.push(StoreCall::Delete {
             keys: keys.to_vec(),

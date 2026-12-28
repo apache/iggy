@@ -32,6 +32,7 @@ async fn queued_delete_observes_held_no_ack_store_success_and_failures() {
             partition.runtime_options.consumer_offset_durability =
                 iggy_common::Durability::Persisted;
             partition.stats.increment_messages_count(1);
+            partition.note_committed_seeded();
             partition.set_io_notifier(
                 Rc::new(|_, _| {}),
                 crate::largest_legal_job_charge().unwrap(),

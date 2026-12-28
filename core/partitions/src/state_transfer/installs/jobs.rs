@@ -34,10 +34,10 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    pub(crate) fn capture_install_io<T>(
+    pub(crate) fn capture_install_io<Store>(
         &mut self,
         config: &PartitionsConfig,
-    ) -> Result<Option<crate::PartitionIoJob<T>>, iggy_common::IggyError> {
+    ) -> Result<Option<crate::PartitionIoJob<Store>>, iggy_common::IggyError> {
         if self.refuse_backup_retirement() {
             return Ok(None);
         }
@@ -126,10 +126,10 @@ where
         Ok(Some(job))
     }
 
-    fn capture_retry_checkpoint<T>(
+    fn capture_retry_checkpoint<Store>(
         &mut self,
         commit_op: u64,
-    ) -> Result<crate::PartitionIoJob<T>, iggy_common::IggyError> {
+    ) -> Result<crate::PartitionIoJob<Store>, iggy_common::IggyError> {
         let path = self
             .retry_checkpoint_path(commit_op)
             .map_err(|_| iggy_common::IggyError::CannotWriteToFile)?;
@@ -147,10 +147,10 @@ where
         })
     }
 
-    fn offset_writes_job<T>(
+    fn offset_writes_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let end = (cursor + OFFSET_PERSIST_CONCURRENCY).min(install.planned_offsets.len());
         let writes = install.planned_offsets[cursor..end].to_vec();
         if matches!(install.phase, InstallPhase::StageOffsets(_)) {
@@ -166,34 +166,23 @@ where
         }
     }
 
-    fn remove_segment_job<T>(
+    fn remove_segment_job<Store>(
         &mut self,
-    ) -> Result<(crate::PartitionIoJob<T>, InstallFilePhase), iggy_common::IggyError> {
-        let (segment, storage) = self
-            .log
-            .retire_front()
-            .ok_or(iggy_common::IggyError::CannotDeleteFile)?;
-        let (messages, index) = storage.segment_and_index_paths();
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
+        let log = self.capture_install_log_removal()?;
         Ok((
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
-                paths: [
-                    messages,
-                    index,
-                    self.anchor_cleanup_path(segment.start_offset),
-                ],
-                strict: true,
-                trim: None,
-                expiry: None,
+                log,
             },
             InstallFilePhase::RemoveSegment,
         ))
     }
 
-    fn sweep_job<T>(
+    fn sweep_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         (
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::Sweep {
                 directory: install.partition_dir.clone(),
@@ -202,7 +191,9 @@ where
                     .iter()
                     .flat_map(|meta| [meta.log_staging.clone(), meta.index_staging.clone()])
                     .collect(),
-                bodies: self.persistence.is_some(),
+                untracked_logs: install.sweep_untracked_logs,
+                sidecar_targets: install.sidecar_targets(),
+                sidecars: self.install_sidecar_sweep(),
                 proofs: crate::io::InstallProofs {
                     anchors: install.proofs.anchors.clone(),
                     local_expiry: match install.proofs.local_expiry {
@@ -233,10 +224,10 @@ where
         )
     }
 
-    fn rename_index_job<T>(
+    fn rename_index_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let meta = &install.staged[cursor];
         let (_, to) = final_paths(&install.partition_dir, meta.start_offset);
         (
@@ -249,10 +240,10 @@ where
         )
     }
 
-    fn rename_log_job<T>(
+    fn rename_log_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let meta = &install.staged[cursor];
         let (to, _) = final_paths(&install.partition_dir, meta.start_offset);
         (
@@ -265,12 +256,12 @@ where
         )
     }
 
-    fn open_segment_job<T>(
+    fn open_segment_job<Store>(
         &self,
         config: &PartitionsConfig,
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let job = if cursor == install.staged.len() {
             crate::PartitionIoJob::EmptySegment(
                 self.prepare_empty_segment(config, install.append_start()),
@@ -289,11 +280,11 @@ where
         (job, InstallFilePhase::OpenSegment(cursor))
     }
 
-    fn old_offsets_job<T>(
+    fn old_offsets_job<Store>(
         &self,
         install: &PendingInstall,
         consumer_kind: ConsumerKind,
-    ) -> Result<(crate::PartitionIoJob<T>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         // Replacements atomically overwrite their old files, so only keys
         // absent from the plan are unlinked.
         let mut retained: Vec<u32> = install
@@ -309,10 +300,10 @@ where
         ))
     }
 
-    fn emptied_marker_job<T>(
+    fn emptied_marker_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> Result<(crate::PartitionIoJob<T>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         Ok((
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::EmptiedMarker {
                 path: self
@@ -324,10 +315,10 @@ where
         ))
     }
 
-    fn commit_offsets_job<T>(
+    fn commit_offsets_job<Store>(
         install: &PendingInstall,
         cursor: usize,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         let end = (cursor + OFFSET_PERSIST_CONCURRENCY).min(install.planned_offsets.len());
         (
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::CommitOffsets(
@@ -343,10 +334,10 @@ where
     /// The parent syncs after every kind: a kind directory created since
     /// its last sync is not durable until `offsets/` is, and once the WAL
     /// restarts at this install nothing replays the files inside it.
-    fn offset_directories_job<T>(
+    fn offset_directories_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> Result<(crate::PartitionIoJob<T>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         let paths = ConsumerKind::ALL.map(|kind| {
             install.offset_dirs_changed[kind.index()]
                 .then(|| self.consumer_offsets_dir(kind).map(str::to_owned))
@@ -370,10 +361,10 @@ where
         ))
     }
 
-    fn reclaim_retry_job<T>(
+    fn reclaim_retry_job<Store>(
         &self,
         install: &PendingInstall,
-    ) -> Result<(crate::PartitionIoJob<T>, InstallFilePhase), iggy_common::IggyError> {
+    ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         Ok((
             crate::PartitionIoJob::ReclaimRetryCheckpoints {
                 current: self
@@ -385,24 +376,28 @@ where
         ))
     }
 
-    fn converge_job<T>(
+    fn converge_job<Store>(
         &self,
         config: &PartitionsConfig,
         install: &PendingInstall,
-    ) -> (crate::PartitionIoJob<T>, InstallFilePhase) {
+    ) -> (crate::PartitionIoJob<Store>, InstallFilePhase) {
         (
             crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::Converge {
                 directory: install.partition_dir.clone(),
                 offset_directories: ConsumerKind::ALL
                     .map(|kind| self.consumer_offsets_dir(kind).map(str::to_owned)),
                 emptied_marker: self.emptied_marker_path(),
-                stranded_offsets: Box::new(ConsumerKind::ALL.map(|kind| {
-                    let capacity = self.consumer_offset_capacity_for(kind);
-                    let mut known = HashSet::with_capacity(capacity.stranded_count());
-                    capacity.extend_stranded_ids(&mut known);
-                    known
-                })),
-                segment: self.prepare_empty_segment(config, install.offsets_wire.next_offset),
+                files: Box::new(crate::io::ConvergenceFiles {
+                    stranded_offsets: ConsumerKind::ALL.map(|kind| {
+                        let capacity = self.consumer_offset_capacity_for(kind);
+                        let mut known = HashSet::with_capacity(capacity.stranded_count());
+                        capacity.extend_stranded_ids(&mut known);
+                        known
+                    }),
+                    sidecars: self.install_sidecar_sweep(),
+                }),
+                segment: self
+                    .prepare_empty_segment(config, install.recovery.established.next_offset),
             }),
             InstallFilePhase::Converge,
         )

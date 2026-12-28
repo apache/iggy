@@ -1,0 +1,271 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use iggy_common::IggyError;
+use server_common::fatal::NoteDescriptorExhaustion;
+use server_common::fs_utils::run_blocking;
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+use std::sync::Arc;
+use tracing::warn;
+
+use super::{RetentionIoResult, remove_if_present};
+use crate::state_transfer::LocalExpiry;
+
+/// The sealed segment whose removal may extend a singleton's durable local expiry.
+#[derive(Clone)]
+pub struct ExpiringSegment {
+    pub(crate) directory: String,
+    pub(crate) start_offset: u64,
+    pub(crate) size: u64,
+    pub(crate) prefix: LocalExpiry,
+    pub(crate) cleanup: Option<ExpiryCleanup>,
+}
+
+/// First operation still owed under the durable expiry decision.
+#[derive(Clone)]
+pub enum ExpiryCleanup {
+    /// The marker rename is visible but its directory barrier must still succeed.
+    Marker(Option<Arc<same_file::Handle>>),
+    /// The open descriptor pins the authorized inode across backoff and cancellation.
+    Log(Arc<same_file::Handle>),
+    /// The index, then the anchor and directory sync.
+    Index,
+    /// The anchor and directory sync.
+    Anchor,
+    /// Only the final directory sync.
+    Directory,
+}
+
+impl ExpiringSegment {
+    pub(crate) async fn remove(
+        mut self,
+        paths: &[Option<String>; 3],
+        mut sync_directory: impl AsyncFnMut(&str) -> io::Result<()>,
+    ) -> RetentionIoResult {
+        let Some(log) = paths[0].as_deref() else {
+            return RetentionIoResult::ExpiryRemovalFailed(IggyError::CannotReadFile);
+        };
+        let (mut stage, covered) = if let Some(stage) = self.cleanup.take() {
+            match self.authorizes(log, &stage).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(%log, "local expiry cleanup lost its proof or the log name changed");
+                    return RetentionIoResult::ExpiryRemovalFailed(IggyError::CannotReadFile);
+                }
+                Err(error) => {
+                    warn!(%log, %error, "cannot recheck local expiry cleanup yet");
+                    return RetentionIoResult::ExpiryCleanupPending(stage);
+                }
+            }
+            (stage, true)
+        } else {
+            match self.prepare(log).await {
+                Ok(prepared) => prepared,
+                Err(result) => return result,
+            }
+        };
+
+        loop {
+            let (operation, next) = match stage {
+                ExpiryCleanup::Marker(ref file) => {
+                    if let Err(error) = sync_directory(&self.directory).await {
+                        warn!(directory = self.directory, %error, "cannot sync local expiry before segment removal");
+                        return self
+                            .cleanup_failure(log, true, stage, IggyError::CannotSyncFile)
+                            .await;
+                    }
+                    match self.log_matches(log, &stage).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return RetentionIoResult::ExpiryRemovalFailed(
+                                IggyError::CannotReadFile,
+                            );
+                        }
+                        Err(_) => return RetentionIoResult::ExpiryCleanupPending(stage),
+                    }
+                    stage = file
+                        .clone()
+                        .map_or(ExpiryCleanup::Index, ExpiryCleanup::Log);
+                    continue;
+                }
+                ExpiryCleanup::Log(_) => (Some(log), ExpiryCleanup::Index),
+                ExpiryCleanup::Index => (paths[1].as_deref(), ExpiryCleanup::Anchor),
+                ExpiryCleanup::Anchor => (paths[2].as_deref(), ExpiryCleanup::Directory),
+                ExpiryCleanup::Directory => {
+                    return match sync_directory(&self.directory).await {
+                        Ok(()) => RetentionIoResult::Cleaned,
+                        Err(error) => {
+                            warn!(directory = self.directory, %error, "cannot sync expired segment removal");
+                            self.cleanup_failure(log, covered, stage, IggyError::CannotSyncFile)
+                                .await
+                        }
+                    };
+                }
+            };
+            if let Some(path) = operation {
+                let outcome = if !covered && matches!(stage, ExpiryCleanup::Log(_)) {
+                    compio::fs::remove_file(path).await
+                } else {
+                    remove_if_present(path).await
+                };
+                if let Err(error) = outcome {
+                    warn!(%path, %error, "cannot unlink expired segment file");
+                    return self
+                        .cleanup_failure(log, covered, stage, IggyError::CannotDeleteFile)
+                        .await;
+                }
+            }
+            stage = next;
+        }
+    }
+
+    async fn prepare(&self, log: &str) -> Result<(ExpiryCleanup, bool), RetentionIoResult> {
+        // Capture the readable body before publishing the decision. Holding the
+        // descriptor also prevents an unlinked inode number from being recycled.
+        let file = match open_log(log, self.size).await {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(RetentionIoResult::ExpiryRemovalFailed(
+                    IggyError::CannotReadFile,
+                ));
+            }
+            Err(error) => {
+                warn!(%log, %error, "cannot open sealed log before expiry");
+                return Err(RetentionIoResult::ExpiryFailed(IggyError::CannotReadFile));
+            }
+        };
+        let covered = match self
+            .prefix
+            .advance(&self.directory, self.start_offset, file.is_some())
+            .await
+        {
+            Ok(covered) => covered,
+            Err(error) if error.is_data_loss() => {
+                warn!(%log, %error, "sealed segment is damaged before local expiry");
+                return Err(RetentionIoResult::ExpiryRemovalFailed(
+                    IggyError::CannotReadFile,
+                ));
+            }
+            Err(error) => {
+                warn!(%log, %error, "cannot prepare local expiry before segment removal");
+                return Err(RetentionIoResult::ExpiryFailed(
+                    IggyError::CannotWriteToFile,
+                ));
+            }
+        };
+        if covered {
+            return Ok((ExpiryCleanup::Marker(file), true));
+        }
+        let stage = file.map_or(ExpiryCleanup::Index, ExpiryCleanup::Log);
+        match self.log_matches(log, &stage).await {
+            Ok(true) => Ok((stage, false)),
+            Ok(false) => Err(RetentionIoResult::ExpiryRemovalFailed(
+                IggyError::CannotReadFile,
+            )),
+            Err(_) => Err(RetentionIoResult::ExpiryFailed(IggyError::CannotReadFile)),
+        }
+    }
+
+    async fn cleanup_failure(
+        &self,
+        log: &str,
+        covered: bool,
+        stage: ExpiryCleanup,
+        error: IggyError,
+    ) -> RetentionIoResult {
+        if covered && !matches!(self.authorizes(log, &stage).await, Ok(false)) {
+            // A read error leaves the decision unknown. Retry revalidates it
+            // before submitting any unlink.
+            RetentionIoResult::ExpiryCleanupPending(stage)
+        } else {
+            RetentionIoResult::ExpiryRemovalFailed(error)
+        }
+    }
+
+    async fn authorizes(&self, log: &str, stage: &ExpiryCleanup) -> io::Result<bool> {
+        if LocalExpiry::read(&self.directory).await? != Some(self.prefix) {
+            return Ok(false);
+        }
+        self.log_matches(log, stage).await
+    }
+
+    async fn log_matches(&self, path: &str, stage: &ExpiryCleanup) -> io::Result<bool> {
+        match stage {
+            ExpiryCleanup::Marker(Some(file)) | ExpiryCleanup::Log(file) => {
+                match open_log(path, self.size).await {
+                    Ok(current) => Ok(current == *file),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            ExpiryCleanup::Marker(None)
+            | ExpiryCleanup::Index
+            | ExpiryCleanup::Anchor
+            | ExpiryCleanup::Directory => match compio::fs::symlink_metadata(path).await {
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
+async fn open_log(path: &str, size: u64) -> io::Result<Arc<same_file::Handle>> {
+    let path = path.to_owned();
+    run_blocking("open sealed log", move || {
+        let mut options = std::fs::OpenOptions::new();
+        let _: &mut std::fs::OpenOptions = options.read(true);
+        #[cfg(unix)]
+        let _: &mut std::fs::OpenOptions = options
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+        // FILE_FLAG_OPEN_REPARSE_POINT opens the link itself on Windows.
+        #[cfg(windows)]
+        let _: &mut std::fs::OpenOptions = options.custom_flags(0x0020_0000);
+        let opened = options
+            .open(&path)
+            .note_descriptor_exhaustion(|| format!("opening {path}"));
+        #[cfg(unix)]
+        if matches!(&opened, Err(error) if error.raw_os_error() == Some(nix::libc::ELOOP)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed log is a symlink",
+            ));
+        }
+        let file = opened?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() < size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a complete regular sealed log",
+            ));
+        }
+        same_file::Handle::from_file(file).map(Arc::new)
+    })
+    .await
+}

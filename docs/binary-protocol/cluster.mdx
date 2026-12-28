@@ -261,7 +261,7 @@ A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk kno
 
 A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags`, `incarnation` and `retired_nodes` are zero in kinds 0 and 1. In a recovery frame `retired_nodes` is a bitmask of node ids: in a metadata probe the nodes it asks the receiver to retire as lost, in a reply the nodes its sender retired.
 
-In revisions 24, 25, 27 and 28, kinds 4 and 5 check a singleton partition learner before cut. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. Revisions 25, 27 and 28 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
+In revisions 24, 25 and 27 through 29, kinds 4 and 5 check a singleton partition learner before cut. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. Revisions 25 and 27 through 29 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
 
 ### StartViewChangeHeader
 
@@ -432,9 +432,9 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 25, 27 and 28. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 28 uses the formats below. Revision 26 belongs to a separate development line.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 29 combines the revision 26 replicated first-offset truncate with the revision 27 gap proofs and revision 28 local expiry transfer. It uses the formats below and requires a [coordinated restart](/docs/server/upgrading#upgrade-to-replica-wire-revision-29).
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -444,6 +444,19 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, 13 for a reserved tail without retained history, 14 for a reserved tail after a sealed predecessor, and 15 when the transfer includes explicit predecessor anchors between populated segments. Version 16 carries local expiry for an empty non-tiered singleton with or without a reserved tail. Readers accept 8 through 16 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the records needed for the offered history. A local seal is included only if its end offset is below the offered `next_offset`. The artifact frontier is the offer's `commit_op` |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
+
+Revision 26 branches from revision 23. A `SegmentDelete` reply of kind 3 identifies a sealed segment ending at zero. A `Resolved` reply with offset zero still identifies an empty result.
+
+A replicated `TruncatePartition` body has four valid suffix encodings after its offset.
+
+| Suffix length | Encoding | Apply behavior |
+| --- | --- | --- |
+| 0 | No suffix | Existing unguarded request |
+| 1 | Marker byte `1` | Rejected because the history guard is absent |
+| 8 | Little-endian 64-bit history guard | Existing guarded request |
+| 9 | History guard followed by byte `1` | Requires offset zero and the matching partition history |
+
+Unmarked client truncates at zero replay as no-ops. A guarded retention truncate at zero still covers the first offset. Other suffix lengths or marker values fail decoding. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-26).
 
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
 

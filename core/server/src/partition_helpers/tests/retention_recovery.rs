@@ -424,6 +424,110 @@ async fn reopen_copy(
 }
 
 #[compio::test]
+async fn given_a_reserved_tail_when_deleting_its_sealed_first_offset_should_transfer_the_trim() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    Box::pin(prepare_reserved_history(&config, false)).await;
+    let mut source = Box::pin(load_trimmed_empty_partition(&config))
+        .await
+        .unwrap();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    Box::pin(source.open_segment_chain(partitions::object_prefix(namespace, 0)))
+        .await
+        .unwrap();
+    let first = source.nth_oldest_sealed_end_offset(1);
+    assert_eq!(first, Some(0));
+    assert_eq!(
+        source.handover_append_witness().unwrap().sealed_start,
+        Some(0)
+    );
+    let seed = metadata::stm::stream::Streams::default();
+    seed.seed_namespace(namespace, namespace.inner(), 0);
+    let mut state = seed.read(Clone::clone);
+    let revision = source.created_revision();
+    state
+        .items
+        .make_mut(1, 0)
+        .unwrap()
+        .topics
+        .get_mut(1)
+        .unwrap()
+        .partitions[0]
+        .created_revision = revision;
+    let streams = metadata::stm::stream::Streams::from(state);
+    let truncate = metadata::stm::stream::TruncatePartitionRequest {
+        stream_id: iggy_binary_protocol::WireIdentifier::numeric(1),
+        topic_id: iggy_binary_protocol::WireIdentifier::numeric(1),
+        partition_id: 0,
+        up_to_offset: first.unwrap(),
+        delete_first_offset: true,
+        expected_history: Some(revision),
+    };
+    let prepare = crate::dispatch::test_support::prepare_message(
+        Operation::TruncatePartition,
+        1,
+        1,
+        &truncate.to_bytes(),
+    );
+    let reply = metadata::stm::State::apply(&streams, prepare).unwrap();
+    assert!(matches!(reply, iggy_common::Either::Left(result) if result.code == 0));
+    let watermark = streams.read(|state| {
+        state
+            .committed_partition(namespace)
+            .unwrap()
+            .delete_watermark()
+    });
+    assert_eq!(watermark, Some(0));
+    let removed = Box::pin(source.remove_sealed_segments_up_to(watermark.unwrap())).await;
+    assert_eq!((removed.segments, removed.messages), (1, 1));
+    assert!(removed.invalidates_transfer);
+    assert_eq!(source.nth_oldest_sealed_end_offset(1), None);
+    assert_eq!(source.chain_trim_point(), Some(RESERVED_START - 1));
+    drop(source);
+
+    let mut source = Box::pin(load_trimmed_empty_partition(&config))
+        .await
+        .unwrap();
+    let witness = AppendReservation {
+        offset: RESERVED_START,
+        sealed_start: None,
+    };
+    assert_eq!(source.handover_append_witness(), Some(witness));
+    let offer = Box::pin(source.state_transfer_offer(&solo_partitions_config(&config)))
+        .await
+        .unwrap();
+    assert_eq!(offer.commit_op, 1);
+    assert_eq!(offer.offsets.1[4], 13);
+    assert!(offer.segments.is_empty());
+
+    let target_root = tempfile::tempdir().unwrap();
+    let target = solo_config(&target_root);
+    let (dates, placement) = learner_placement();
+    let mut learner = Box::pin(fresh_copy(
+        &target,
+        dates,
+        &placement,
+        1,
+        trimmed_empty_runtime(&target),
+    ))
+    .await;
+    Box::pin(learner.install_state_transfer_with_chain(
+        &solo_partitions_config(&target),
+        offer.commit_op,
+        Vec::new(),
+        &offer.offsets.1,
+        Some(&offer.chain.as_ref().unwrap().1),
+    ))
+    .await
+    .unwrap();
+    drop(learner);
+    let learner = Box::pin(reopen_learner(&target, dates, &placement)).await;
+    assert_eq!(learner.handover_append_witness(), Some(witness));
+    assert_eq!(learner.offset_frontier(), 1);
+    assert_eq!(learner.nth_oldest_sealed_end_offset(1), None);
+}
+
+#[compio::test]
 async fn transferring_a_reserved_empty_tail_preserves_both_frontiers_after_reopen() {
     let source_root = tempfile::tempdir().unwrap();
     let source_config = solo_config(&source_root);

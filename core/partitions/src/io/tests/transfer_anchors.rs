@@ -47,6 +47,8 @@ async fn sweep(
         directory.to_owned(),
         vec![],
         false,
+        Vec::new(),
+        crate::state_transfer::InstallSidecarSweep::default(),
         Some(NEW_CHAIN.to_vec()),
         crate::io::InstallProofs {
             anchors: anchors.to_vec(),
@@ -55,10 +57,10 @@ async fn sweep(
         sync_directory,
     )
     .await;
-    let TransferFileResult::Finished(outcome) = result else {
+    let TransferFileResult::Swept(outcome) = result else {
         panic!("expected a finished sweep");
     };
-    outcome
+    outcome.map(|_| ())
 }
 
 async fn assert_anchors(directory: &str, anchors: &[SegmentAnchor]) {

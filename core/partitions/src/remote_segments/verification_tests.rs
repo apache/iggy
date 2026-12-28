@@ -31,7 +31,7 @@ async fn store_segment(
     start_offset: u64,
 ) -> (SegmentRecord, [String; 2]) {
     let body = Bytes::from(crate::iggy_partition::tests::build_segment_record(
-        IggyNamespace::new(1, 1, 0),
+        IggyNamespace::new(1, 2, 3),
         start_offset,
     ));
     let record = SegmentRecord {
@@ -552,6 +552,71 @@ async fn given_either_remote_object_replaced_before_cut_should_require_a_new_pro
             Ok(())
         );
     }
+}
+
+#[compio::test]
+async fn given_a_missing_index_when_checking_a_cut_should_defer_the_version_recheck() {
+    let store = Rc::new(RecordingStore::new(MemoryStore::new()));
+    let calls = store.calls();
+    let layout = KeyLayout::new("iggy").unwrap();
+    let (record, [log_key, index_key]) = store_segment(&*store, &layout, START_OFFSET).await;
+    assert!(
+        store
+            .delete(std::slice::from_ref(&index_key))
+            .await
+            .unwrap()
+            .is_complete()
+    );
+    let remote = RemoteSegments::new(store.clone(), layout);
+    let prefix = log().key.prefix;
+    let mut versions = HandoverVersions::default();
+    let before = calls.all().len();
+    assert_eq!(
+        remote
+            .check_handover(prefix, &[record], &mut versions, true)
+            .await,
+        None
+    );
+    assert_eq!(
+        &calls.all()[before..],
+        [
+            StoreCall::Head {
+                key: log_key.clone()
+            },
+            StoreCall::Head {
+                key: index_key.clone()
+            },
+            StoreCall::Head {
+                key: log_key.clone()
+            },
+            StoreCall::GetRange {
+                key: log_key,
+                range: 0..record.size
+            },
+        ]
+    );
+    let budget = Duration::from_secs(5);
+    assert_eq!(
+        remote
+            .recheck_handover(prefix, &[record], &mut versions, budget)
+            .await,
+        Ok(())
+    );
+    store
+        .put(
+            &index_key,
+            PutBody::from_bytes(entries(&[[START_OFFSET, 0, 0]])),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        remote
+            .recheck_handover(prefix, &[record], &mut versions, budget)
+            .await,
+        Err(HandoverCutError::Retry)
+    );
+    assert!(versions.segments.is_empty());
 }
 
 #[compio::test]

@@ -215,7 +215,11 @@ where
     evicted_copies: Option<Box<EvictedCopies>>,
     /// The upload in flight: its attempt, and the scope whose end stops the
     /// job.
-    segment_upload: Option<(crate::SegmentUploadAttempt, iggy_object_store::TierScope)>,
+    segment_upload: Option<(
+        crate::SegmentUploadAttempt,
+        iggy_object_store::TierScope,
+        u64,
+    )>,
     /// Attempts started so far, so that no two share a number.
     segment_upload_attempts: u64,
     /// The offset after the last segment this primary stored, when uploads
@@ -489,8 +493,9 @@ where
     /// in-memory / simulated partitions, where the persist gate is a no-op
     /// and views stay process-lifetime only. Behind `Rc` because the boot
     /// path opens the store once and hands the same instance here:
-    /// re-opening would fork the ping-pong sequence counter.
-    superblock: Option<Rc<SB>>,
+    /// re-opening would fork the ping-pong sequence counter. The attachment
+    /// is boxed to keep the install callback off the idle partition.
+    superblock: Option<Box<PartitionSuperblock<SB>>>,
     /// Serializes this partition's superblock writes so at most one is in
     /// flight: `PingPongSuperblock::write` picks its slot before it awaits,
     /// so two overlapping writers would target the same slot and could tear
@@ -933,10 +938,33 @@ struct PendingMaterializationSave {
     written: u64,
 }
 
-enum PendingSegmentRemoval {
+enum RemovingSegment {
     Retired(Segment),
-    /// The segment stays in the log until its local expiry is durable.
-    LocalExpiry(u64),
+    /// This front remains live until its log unlink and directory sync are accepted.
+    LocalExpiry(crate::io::ExpiringSegment),
+}
+
+impl RemovingSegment {
+    const fn start_offset(&self) -> u64 {
+        match self {
+            Self::Retired(segment) => segment.start_offset,
+            Self::LocalExpiry(expiry) => expiry.start_offset,
+        }
+    }
+}
+
+/// Local policy stops at a mode change. Truncation watermarks already committed
+/// by metadata remain binding after the chain opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RetentionCutoffs {
+    local: Option<u64>,
+    committed: Option<u64>,
+}
+
+impl RetentionCutoffs {
+    fn through(self) -> Option<u64> {
+        self.local.max(self.committed)
+    }
 }
 
 struct PendingPartitionMaintenance {
@@ -950,12 +978,47 @@ struct PendingPartitionMaintenance {
     shutdown: Option<PartitionShutdownPhase>,
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
-    retention: Option<u64>,
+    retention: RetentionCutoffs,
     removing: Option<PendingSegmentRemoval>,
-    /// The trim point the removal appends before it unlinks.
-    removal_trim: Option<u64>,
+    /// Outstanding sidecar cleanup, in retry order.
+    removing_sidecars: VecDeque<PendingSidecarCleanup>,
+    sidecar_schedule: SidecarSchedule,
+    install_removals: VecDeque<Arc<str>>,
+    /// Protected local history discarded by an install that has not succeeded.
+    /// Keep it beyond the install transition, but off the idle partition.
+    discarded_install_op_floor: u64,
+    /// Durable offsets preceding an unpublished install, including failed convergence.
+    install_offset_origin: Option<usize>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
+}
+
+struct PendingSegmentRemoval {
+    segment: RemovingSegment,
+    paths: Arc<[Option<String>; 3]>,
+    /// The trim point until its durable completion is accepted.
+    trim: Option<u64>,
+    /// Zero until the first accepted cleanup leaves the local log pending.
+    retry_at: u64,
+}
+
+/// Alternates log and sidecar cleanup, yielding the lane after sidecar work.
+struct SidecarSchedule {
+    next: bool,
+    yielding: bool,
+}
+
+struct PendingSidecarCleanup {
+    target: SidecarCleanupTarget,
+    paths: Arc<[Option<String>; 3]>,
+    retry_at: u64,
+}
+
+enum SidecarCleanupTarget {
+    Retired(Segment),
+    /// Offset naming files from a previous history. Their deletion has no
+    /// effect on the replacement partition's counts.
+    Replaced(u64),
 }
 
 impl PendingPartitionMaintenance {
@@ -968,16 +1031,37 @@ impl PendingPartitionMaintenance {
         shutdown: None,
         shutdown_drain: None,
         checkpoint: None,
-        retention: None,
+        retention: RetentionCutoffs {
+            local: None,
+            committed: None,
+        },
         removing: None,
-        removal_trim: None,
+        removing_sidecars: VecDeque::new(),
+        sidecar_schedule: SidecarSchedule {
+            next: false,
+            yielding: false,
+        },
+        install_removals: VecDeque::new(),
+        discarded_install_op_floor: 0,
+        install_offset_origin: None,
         eviction: None,
         tiering: None,
     };
 
+    fn is_idle(&self) -> bool {
+        self.retention.through().is_none()
+            && self.eviction.is_none()
+            && self.removing.is_none()
+            && self.removing_sidecars.is_empty()
+            && self.install_removals.is_empty()
+            && self.discarded_install_op_floor == 0
+            && self.tiering.is_none()
+            && self.is_idle_except_segment_maintenance()
+    }
+
     /// Destructured, so a new field fails to compile here instead of being
     /// freed while it still holds work.
-    const fn is_idle(&self) -> bool {
+    const fn is_idle_except_segment_maintenance(&self) -> bool {
         let Self {
             flush_through,
             flush_after_checkpoint,
@@ -987,11 +1071,15 @@ impl PendingPartitionMaintenance {
             shutdown,
             shutdown_drain,
             checkpoint,
-            retention,
-            removing,
-            removal_trim,
-            eviction,
-            tiering,
+            retention: _,
+            removing: _,
+            removing_sidecars: _,
+            sidecar_schedule: _,
+            install_removals: _,
+            discarded_install_op_floor: _,
+            install_offset_origin,
+            eviction: _,
+            tiering: _,
         } = self;
         flush_through.is_none()
             && flush_after_checkpoint.is_none()
@@ -1001,11 +1089,7 @@ impl PendingPartitionMaintenance {
             && shutdown.is_none()
             && shutdown_drain.is_none()
             && checkpoint.is_none()
-            && retention.is_none()
-            && removing.is_none()
-            && removal_trim.is_none()
-            && eviction.is_none()
-            && tiering.is_none()
+            && install_offset_origin.is_none()
     }
 }
 
@@ -1147,6 +1231,13 @@ pub enum SuperblockIntent {
     Quarantine(u64),
     /// After a successful shutdown flush, retain only the consumed reservation.
     Collapse { frontier: u64, reserved: u64 },
+}
+
+struct PartitionSuperblock<SB> {
+    store: Rc<SB>,
+    // Type erasure at attachment lets the inline job outlive its caller.
+    start_install:
+        fn(Rc<SB>, Rc<LocalGate>, consensus::VsrState) -> crate::state_transfer::InlineInstallJob,
 }
 
 impl SuperblockIntent {
@@ -1702,6 +1793,9 @@ fn accumulate_committed_info(
 /// it -- only a backlog does, and that one drains over several passes.
 const SEGMENT_REMOVAL_BUDGET_PER_PASS: usize = 16;
 
+/// At saturation the next log stays live until a slot opens for its sidecars.
+const RETENTION_SIDECAR_RETRIES_MAX: usize = 32;
+
 /// Consecutive denials that end one promotion drain. Denials free no slot, so
 /// without this bound a single commit turn could answer every queued request,
 /// each with an awaited reply send.
@@ -1758,7 +1852,10 @@ enum RunningObjectDelete {
     /// A sweep, with the truncation watermark its pass came with.
     Sweep { committed_up_to: Option<u64> },
     /// A delete of these segments, as they were queued when it started.
-    Delete(Vec<(u64, RetiredSegment)>),
+    Delete {
+        sent: Box<[(u64, RetiredSegment)]>,
+        bound: u64,
+    },
 }
 
 /// What one call to [`IggyPartition::remove_sealed_segments_up_to`] reclaimed.
@@ -1775,6 +1872,8 @@ pub struct SegmentRemoval {
     pub segments: u64,
     /// Messages in the removed segments.
     pub messages: u64,
+    /// The pass retired a segment or retried a trim not yet accepted by the owner.
+    pub invalidates_transfer: bool,
     /// The pass stopped on its budget with segments left to remove.
     pub budget_spent: bool,
 }

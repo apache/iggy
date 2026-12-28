@@ -219,6 +219,25 @@ pub trait ObjectStore {
         keys: &[String],
     ) -> impl Future<Output = Result<DeleteOutcome, ObjectStoreError>>;
 
+    /// Delete the object only if it still has the etag returned by HEAD.
+    /// A missing object counts as deleted. A store without an atomic
+    /// conditional delete must leave the object in place.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::PreconditionFailed`] for a different etag,
+    /// [`ObjectStoreError::Unsupported`] without this capability, or a store error.
+    fn delete_if_match(
+        &self,
+        key: &str,
+        _etag: &str,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        std::future::ready(validate_key(key).and_then(|()| {
+            Err(ObjectStoreError::Unsupported(
+                "conditional delete".to_owned(),
+            ))
+        }))
+    }
+
     /// Lists one page of the objects whose keys start with the request's
     /// prefix, in the byte order of their keys.
     ///
@@ -879,8 +898,8 @@ pub trait IndexedLogCheck {
     /// entry points here, check that it names this batch.
     fn batch_len(&self, header: &[u8], entry: Option<&[u8]>) -> Option<u64>;
 
-    /// Upper bound on index bytes: at most one entry per header-sized
-    /// portion of the body. Use this also to budget the combined read.
+    /// Maximum index bytes to accept and budget for a verified read.
+    /// The default allows one entry per header-sized portion of the log.
     fn index_read_bound(&self, log_size: u64) -> u64 {
         (log_size / self.header_len().max(1) as u64).saturating_mul(self.entry_len() as u64)
     }

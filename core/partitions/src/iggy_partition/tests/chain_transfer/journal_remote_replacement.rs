@@ -767,6 +767,119 @@ async fn receiver_with_resident_prepares(
 }
 
 #[compio::test]
+async fn given_a_short_local_log_when_installing_a_verified_remote_copy_should_restore_its_bytes() {
+    let (_root, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    let chain = &offer.chain.as_ref().unwrap().1;
+
+    let expected = Box::pin(polled(&mut origin, PollingStrategy::offset(0), 2)).await;
+    assert_eq!((expected.0, expected.1), (Some(1), 2));
+
+    for inline in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut receiver) =
+            Box::pin(receiver_with_wal(root.path(), &segment_records(3))).await;
+        let log = config.get_messages_path(1, 1, 0, 0);
+        std::fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+
+        attach(&mut receiver, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+        let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
+        let outcome = if inline {
+            Box::pin(receiver.install_state_transfer_with_chain(
+                &config,
+                offer.commit_op,
+                staged,
+                &offer.offsets.1,
+                Some(chain),
+            ))
+            .await
+        } else {
+            receiver
+                .queue_state_transfer_install_with_chain(
+                    offer.commit_op,
+                    staged,
+                    &offer.offsets.1,
+                    Some(chain),
+                    0,
+                )
+                .unwrap();
+            Box::pin(finish_install_io(&mut receiver)).await
+        };
+        assert_eq!(outcome.unwrap().applied_commit_op, offer.commit_op);
+        drop(receiver);
+
+        let mut reopened =
+            Box::pin(super::super::linked_gap_files::reboot_with(&config, |_| {})).await;
+        assert_eq!(locations(&reopened)[0], SegmentLocation::Remote);
+        attach(&mut reopened, Rc::clone(&store) as Rc<dyn RemoteObjects>);
+        assert_eq!(
+            Box::pin(polled(&mut reopened, PollingStrategy::offset(0), 2)).await,
+            expected
+        );
+    }
+}
+
+#[compio::test]
+async fn given_an_unaccepted_trim_when_its_only_replacement_is_missing_should_keep_the_retired_log()
+{
+    let records = segment_records(ORIGIN_OPS);
+    let (origin_dir, mut origin) = Box::pin(tiered_partition(&records, 0)).await;
+    confirm(&mut origin, &ORIGIN_SEALED);
+    let store = Box::pin(store_sealed(&mut origin, origin_dir.path())).await;
+    Box::pin(evict(&mut origin, 1, KEEP_NOTHING)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    lose(&store, 0, SegmentObject::Log).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    receiver.open_segment_chain(PREFIX).await.unwrap();
+    Box::pin(commit_records(&mut receiver, 1, &records[..2])).await;
+    Box::pin(receiver.rotate_segment(&config)).await.unwrap();
+    drop(receiver);
+
+    // Reopen from disk so the journal cannot supply another copy of the retired bytes.
+    let mut receiver = Box::pin(reboot(&config)).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    set_offset_dirs_under(&mut receiver, Path::new(&directory));
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    assert_ne!(original, [] as [u8; 0]);
+
+    // Lose the failed completion: the retired log still needs a proven replacement.
+    let chain = chain_path(&directory);
+    let saved = root.path().join("saved-chain");
+    std::fs::rename(&chain, &saved).unwrap();
+    let result = receiver.capture_segment_removal().unwrap().execute().await;
+    assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
+    std::fs::rename(saved, chain).unwrap();
+    assert!(receiver.retention_trim_pending());
+    assert!(receiver.fatal().is_none());
+    assert_eq!(receiver.chain_trim_point(), None);
+    assert_eq!(receiver.untrimmed_local_segment_range(), Some((0, 1)));
+    assert_eq!(extents(&receiver), [(2, 2, 0)]);
+    assert_eq!(receiver.log.journal().inner.oldest_resident_offset(), None);
+    assert!(receiver.persistence.is_none());
+
+    attach(&mut receiver, store);
+    Box::pin(queue_offer(&mut receiver, &offer)).await;
+    let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(PartitionInstallError::UnconfirmedRemoteReplacement { start_offset: 0 })
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert_eq!(receiver.untrimmed_local_segment_range(), Some((0, 1)));
+}
+
+#[compio::test]
 async fn given_a_missing_remote_replacement_when_installing_should_keep_unflushed_committed_bytes()
 {
     let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
@@ -818,7 +931,7 @@ async fn given_an_inflight_commit_when_installing_should_check_its_remote_replac
     let offer = Box::pin(serve_offer(&mut origin)).await;
     let root = tempfile::tempdir().unwrap();
     let (config, mut receiver) = Box::pin(receiver_with_resident_prepares(root.path(), 3)).await;
-    let staged = Box::pin(stage_install_logs(&receiver, &offer)).await;
+    let staged = Box::pin(stage_install_logs(&mut receiver, &offer)).await;
     lose(&store, 2, SegmentObject::Log).await;
     attach(&mut receiver, store);
 
@@ -923,4 +1036,43 @@ async fn given_an_unacked_prepare_above_the_cut_when_installing_should_leave_it_
         let outcome = Box::pin(finish_install_io(&mut receiver)).await.unwrap();
         assert_eq!(outcome.applied_commit_op, offer.commit_op);
     }
+}
+
+#[compio::test]
+async fn given_a_cancelled_local_wal_drain_when_retry_is_invalid_should_release_the_drain() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    receiver.open_persistence().await.unwrap();
+    let wal = Rc::clone(receiver.persistence.as_ref().unwrap());
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: receiver.dedup().capacity(),
+        prepare_checksum: Some(0),
+        ..Default::default()
+    }
+    .encode();
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+    let writer = hold_wal_writer(&wal);
+    let mut install = Box::pin(receiver.install_state_transfer(&config, 0, Vec::new(), &offsets));
+    assert!(futures::poll!(install.as_mut()).is_pending());
+    drop(install);
+    assert!(!wal.has_capacity(1_024));
+    writer.await;
+
+    let rejected = Box::pin(receiver.install_state_transfer(&config, 0, Vec::new(), &[])).await;
+    assert!(
+        matches!(rejected, Err(PartitionInstallError::Offsets(_))),
+        "{rejected:?}"
+    );
+    assert!(wal.has_capacity(1_024));
+    assert!(receiver.transition.is_none());
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert!(receiver.fatal().is_none());
+
+    receiver
+        .queue_state_transfer_install(0, Vec::new(), &offsets, 0)
+        .unwrap();
+    let outcome = Box::pin(finish_install_io(&mut receiver)).await.unwrap();
+    assert_eq!(outcome.applied_commit_op, 0);
+    assert!(wal.has_capacity(1_024));
 }

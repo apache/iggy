@@ -61,7 +61,10 @@ impl RemoteSegments {
             if let Some((checked, version)) = versions.segments.get(&record.start_offset)
                 && (!self.scans_log_locally()
                     || (version.log.filesystem_revision.is_some()
-                        && version.index.filesystem_revision.is_some()))
+                        && version
+                            .index
+                            .as_ref()
+                            .is_none_or(|index| index.filesystem_revision.is_some())))
                 && checked == record
             {
                 // Cut must check these same versions in its final pass.
@@ -91,7 +94,10 @@ impl RemoteSegments {
             if for_cut
                 || !self.scans_log_locally()
                 || (version.log.filesystem_revision.is_some()
-                    && version.index.filesystem_revision.is_some())
+                    && version
+                        .index
+                        .as_ref()
+                        .is_none_or(|index| index.filesystem_revision.is_some()))
             {
                 let _old = versions
                     .segments

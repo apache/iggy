@@ -175,23 +175,24 @@ where
     ) -> std::io::Result<ReceiptFrontier> {
         // Only an install at op 0 writes a checkpoint there, as a recovery
         // from the object store does: no op carries what it installed.
-        let installed_at_zero = through_op == 0
-            && match self.retry_checkpoint_path(0) {
-                Ok(path) => compio::fs::metadata(&path).await.is_ok(),
-                Err(_) => false,
-            };
-        if through_op == 0 && !installed_at_zero {
-            self.restore_machines(None, through_op)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            if self.partition_dir.is_some()
-                && let Err(error) = self.reclaim_retry_checkpoints(through_op).await
-            {
-                tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
+        let opened = match self.retry_checkpoint_path(through_op) {
+            Ok(path) => compio::fs::File::open(&path).await,
+            Err(error) => Err(error),
+        };
+        let file = match opened {
+            Ok(file) => file,
+            Err(missing) if through_op == 0 && missing.kind() == std::io::ErrorKind::NotFound => {
+                self.restore_machines(None, through_op)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                if self.partition_dir.is_some()
+                    && let Err(error) = self.reclaim_retry_checkpoints(through_op).await
+                {
+                    tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
+                }
+                return Ok(ReceiptFrontier::default());
             }
-            return Ok(ReceiptFrontier::default());
-        }
-        let path = self.retry_checkpoint_path(through_op)?;
-        let file = compio::fs::File::open(&path).await?;
+            Err(error) => return Err(error),
+        };
         let length = file.metadata().await?.len();
         if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
             return Err(std::io::Error::new(

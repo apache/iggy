@@ -691,7 +691,7 @@ async fn settle_partition_io<B: MessageBus, SB: SuperblockStore>(
 ) {
     const STEPS_MAX: usize = 64;
     for _ in 0..STEPS_MAX {
-        match partition.resume_io(config).await {
+        match Box::pin(partition.resume_io(config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, config, plan).await;
             }
@@ -717,7 +717,7 @@ async fn execute_partition_io_plan<B: MessageBus, SB: SuperblockStore>(
     plan: crate::PartitionIoPlan,
 ) {
     let captured = partition.capture_io(plan, config).unwrap().unwrap();
-    let result = captured.job.execute().await;
+    let result = Box::pin(captured.job.execute()).await;
     partition.accept_io(captured.identity, result).unwrap();
     if let Some(gate) = captured.gate {
         gate.release();
@@ -1920,7 +1920,7 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
     let config = repair_config();
     for _ in 0..STEPS_MAX {
         let _ = partition.persist_superblock_if_needed().await;
-        match partition.resume_io(&config).await {
+        match Box::pin(partition.resume_io(&config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, &config, plan).await;
             }

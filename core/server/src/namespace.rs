@@ -55,16 +55,27 @@ pub fn resolve_offset_group_id(
 ) -> Result<u64, IggyError> {
     streams
         .resolve_consumer_group_id(stream_id, topic_id, group)
-        .ok_or_else(|| {
-            if streams
-                .topic_partitions_count(stream_id, topic_id)
-                .is_some()
-            {
-                missing_consumer_group_error(group, topic_id)
-            } else {
-                IggyError::ResourceNotFound(String::new())
-            }
-        })
+        .ok_or_else(|| unresolved_group_error(streams, stream_id, topic_id, group))
+}
+
+/// [`resolve_offset_group_id`] for a write of an offset. A group takes none
+/// while its delete is pending: the delete removes the offsets of the group
+/// last, and with them one that was acknowledged after the delete began.
+///
+/// A delete that begins after this check leaves no gap. The write carries a
+/// metadata watermark from before that delete, and a partition refuses such a
+/// write once it admitted the fence of the delete.
+pub fn resolve_offset_write_group_id(
+    streams: &Streams,
+    stream_id: &WireIdentifier,
+    topic_id: &WireIdentifier,
+    group: &WireIdentifier,
+) -> Result<u64, IggyError> {
+    match streams.resolve_group_and_deletion(stream_id, topic_id, group) {
+        Some((_, true)) => Err(IggyError::TransientNotAccepted),
+        Some((group_id, false)) => Ok(group_id),
+        None => Err(unresolved_group_error(streams, stream_id, topic_id, group)),
+    }
 }
 
 /// Fence a consumer-group offset op then resolve its target partition
@@ -374,7 +385,8 @@ pub fn resolve_topic(
 /// touch the offset of a partition it currently owns. `Ok` for individual
 /// consumers (no fence) and for owned group partitions; `Err` otherwise so a
 /// stale client re-syncs instead of corrupting the shared group offset. An
-/// external group has no members here, so it needs only an existing group.
+/// external group has no members here, so it needs only an existing group
+/// without a pending delete.
 fn fence_group_offset<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     consumer: &WireConsumer,
@@ -395,7 +407,7 @@ where
         KIND_CONSUMER_GROUP => {}
         KIND_EXTERNAL_GROUP => {
             let _: u32 = partition_id.ok_or(IggyError::InvalidIdentifier)?;
-            let _: u64 = resolve_offset_group_id(streams, stream_id, topic_id, &consumer.id)?;
+            let _: u64 = resolve_offset_write_group_id(streams, stream_id, topic_id, &consumer.id)?;
             return Ok(());
         }
         _ => return Ok(()),
@@ -420,6 +432,23 @@ where
         ));
     };
     Ok(())
+}
+
+/// Names the level that `group` misses at: its topic, or the group itself.
+fn unresolved_group_error(
+    streams: &Streams,
+    stream_id: &WireIdentifier,
+    topic_id: &WireIdentifier,
+    group: &WireIdentifier,
+) -> IggyError {
+    if streams
+        .topic_partitions_count(stream_id, topic_id)
+        .is_some()
+    {
+        missing_consumer_group_error(group, topic_id)
+    } else {
+        IggyError::ResourceNotFound(String::new())
+    }
 }
 
 fn missing_consumer_group_error(group: &WireIdentifier, topic: &WireIdentifier) -> IggyError {

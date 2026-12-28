@@ -653,6 +653,8 @@ where
         let persistence = self.persistence.as_ref()?;
         let through_op = self.consensus.commit_min();
         (self.fatal.is_none()
+            // A local expiry can have unlinked a dirty front that is still live in memory.
+            && !self.local_expiry_pending()
             && (self.maintenance.shutdown.is_none() || self.holds_shutdown_for_checkpoint())
             && self.maintenance.checkpoint.is_none()
             && !self.checkpoint_waits_for_commit()
@@ -967,7 +969,7 @@ where
 
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
-        self.maintenance.retention = None;
+        self.maintenance.retention = super::RetentionCutoffs::default();
         self.stop_eviction();
         self.maintenance.flush_after_checkpoint = None;
     }
@@ -1483,11 +1485,17 @@ where
     /// fence lower it, which is the whole defect the field exists to prevent.
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
-    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
+    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>)
+    where
+        SB: 'static,
+    {
         self.recovered_log_view = recovered.map(|state| state.log_view);
         self.consensus
             .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
-        self.superblock = Some(superblock);
+        self.superblock = Some(Box::new(super::PartitionSuperblock {
+            store: superblock,
+            start_install: super::offset_frontier::start_install_superblock,
+        }));
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));
         self.durable_offset_reserved

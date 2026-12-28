@@ -31,10 +31,12 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 
-use bytes::Bytes;
-use futures::future::LocalBoxFuture;
-use futures::{FutureExt, Stream};
+use bytes::{Buf, Bytes};
+use futures::future::{LocalBoxFuture, poll_fn, ready};
+use futures::stream;
+use futures::{FutureExt, Stream, StreamExt};
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
+use iggy_common::MAX_TOPIC_SEGMENT_SIZE;
 use iggy_object_store::{
     ErrorClass, KeyLayout, ObjectMeta, ObjectPrefix, ObjectStore, ObjectStoreError, PutBody,
     PutMode, PutOptions, PutParts, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
@@ -44,15 +46,21 @@ use iggy_object_store::{
 use server_common::disk_io::{DataFile, DiskIo};
 use server_common::send_messages::decode_batch_slice;
 
-use crate::iggy_index::IGGY_INDEX_SIZE;
-use crate::remote_segments::{IndexCheck, SegmentIndexCheck};
+use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
+use crate::remote_segments::SegmentIndexCheck;
 use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
 use crate::segment_verify::log_divergence;
-use crate::state_transfer::{ChunkHasher, hash_segment_range};
+use crate::state_transfer::ChunkHasher;
 
 /// Bytes of a file that one piece of a put body holds.
 const UPLOAD_PIECE_LEN: usize = 1 << 20;
+
+/// Budget for a hint as dense as one entry per batch of the largest legal segment.
+/// Historical hints can repeat entries, so their count need not track their own log's size.
+pub const MAX_SPARSE_INDEX_BYTES: u64 = (MAX_TOPIC_SEGMENT_SIZE + MAX_RECOVERABLE_BATCH_BYTES)
+    / BATCH_HEADER_SIZE as u64
+    * IGGY_INDEX_SIZE as u64;
 
 /// Bytes of a body held in memory that one piece holds.
 ///
@@ -233,6 +241,7 @@ async fn upload_segment_at<S: ObjectStore>(
         upload,
         key(SegmentObject::Log),
         &key(SegmentObject::Index),
+        IndexKeyKind::Start,
         pace,
     )
     .await
@@ -242,9 +251,8 @@ async fn upload_segment_at<S: ObjectStore>(
 /// `.index` under `index_key`.
 ///
 /// An object that is there already counts as stored when it is the same one:
-/// the `.log` must match the record, and an existing sparse `.index` must
-/// point to matching batch headers in that log. Another primary may have
-/// indexed a different subset of its batches.
+/// the log must match the record and a bound index must point to its batch
+/// headers. A checked upload replaces legacy hints and hints bound to an older log.
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -255,54 +263,74 @@ pub async fn upload_segment_under<S: ObjectStore>(
     upload: &SegmentUpload,
     log_key: String,
     index_key: &str,
+    key_kind: IndexKeyKind,
     pace: Option<Rc<dyn UploadPace>>,
 ) -> Result<(), UploadError> {
     let record = &upload.record;
-    let index_len = compio::fs::metadata(&upload.index_path).await?.len();
-    let mut index = IndexFileCheck::new(record);
-    hash_segment_range(
-        &upload.index_path,
-        0,
-        index_len,
-        &mut index,
-        None,
-        DiskIo::Buffered,
-    )
-    .await?;
-    if index_len == 0 || !index.is_whole() {
-        return Err(UploadError::MediaFault {
-            start_offset: record.start_offset,
-            reason: "its index does not describe it",
-        });
-    }
-    let failure = BodyFailure::default();
-    let stored = store_segment(
+    let index = DataFile::open(&upload.index_path, DiskIo::Buffered).await?;
+    let index_len = index.length().await?;
+    let cursor = IndexCursor::open(index.clone(), index_len, record).await?;
+    let log = DataFile::open(&upload.log_path, upload.disk_io).await?;
+    let verdict = Rc::new(RefCell::new(None));
+    let scan = checked_log_pieces(log, *record, cursor, pace, Rc::clone(&verdict));
+    let scan = Rc::new(RefCell::new(Box::pin(scan.fuse())));
+    let for_put = Rc::clone(&scan);
+    let body = PutBody::from_stream(
+        record.size,
+        stream::poll_fn(move |cx| for_put.borrow_mut().as_mut().poll_next(cx)),
+    );
+    let stored = store_with_index(
         store,
         record,
         LogPut {
             key: log_key,
-            body: checked_log_body(upload, pace, Rc::clone(&failure)),
-            // A body streamed from a file cannot be sent again, so it never
-            // goes up in parts.
+            key_kind,
+            body: ready(Ok(body)),
             parts: PutParts::Whole,
         },
         index_key,
-        file_body(&upload.index_path, index_len, DiskIo::Buffered),
-        index.crc32c,
+        async {
+            // A provider may return 412 before consuming any or all of the log.
+            // Finish the same scan before publishing an index for the existing log.
+            while verdict.borrow().is_none() {
+                if !matches!(
+                    poll_fn(|cx| scan.borrow_mut().as_mut().poll_next(cx)).await,
+                    Some(Ok(_))
+                ) {
+                    break;
+                }
+            }
+            let crc = verdict
+                .take()
+                .ok_or_else(|| io::Error::other("missing index verification"))??;
+            Ok((
+                PutBody::from_stream(index_len, pieces(index, index_len)),
+                crc,
+            ))
+        },
     )
     .await;
-    // What a provider reports for a put whose body failed is its own choice.
-    let failed = failure.borrow_mut().take();
-    match (stored, failed) {
-        (Err(_), Some(failed)) => Err(failed),
-        (stored, _) => stored,
+    // A provider chooses its own error for a failed request body.
+    if let Some(Err(failure)) = verdict.take() {
+        return Err(failure);
     }
+    stored
+}
+
+/// Which segment bounds identify the paired log and sparse index in the bucket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IndexKeyKind {
+    /// An old index can survive reuse of this start by a wider segment.
+    Start,
+    /// A long-term key includes both the first and the last offsets.
+    StartAndEnd,
 }
 
 /// The `.log` of a segment for [`store_segment`]: its key, its body, asked
 /// for when its put starts, and whether its put may go up in parts.
 pub struct LogPut<F> {
     pub key: String,
+    pub key_kind: IndexKeyKind,
     pub body: F,
     pub parts: PutParts,
 }
@@ -321,8 +349,22 @@ pub async fn store_segment<S: ObjectStore>(
     index: impl Future<Output = Result<PutBody, ObjectStoreError>>,
     index_crc32c: u32,
 ) -> Result<(), UploadError> {
+    store_with_index(store, record, log, index_key, async {
+        Ok((index.await.map_err(UploadError::Store)?, index_crc32c))
+    })
+    .await
+}
+
+async fn store_with_index<S: ObjectStore>(
+    store: &S,
+    record: &SegmentRecord,
+    log: LogPut<impl Future<Output = Result<PutBody, ObjectStoreError>>>,
+    index_key: &str,
+    index: impl Future<Output = Result<(PutBody, u32), UploadError>>,
+) -> Result<(), UploadError> {
     let LogPut {
         key: log_key,
+        key_kind,
         body: log,
         parts: log_parts,
     } = log;
@@ -330,30 +372,24 @@ pub async fn store_segment<S: ObjectStore>(
         start_offset: record.start_offset,
         reason,
     };
-    let metadata = UserMetadata::from(&SegmentMetadata {
-        start_offset: record.start_offset,
-        end_offset: record.end_offset,
-        start_timestamp: record.start_timestamp,
-        end_timestamp: record.end_timestamp,
-        max_timestamp: record.max_timestamp,
-        size: record.size,
-        hash: record.hash,
-        starts_after_gap: record.starts_after_gap,
-    });
+    let segment = SegmentMetadata::from(record);
     let log_options = PutOptions {
         mode: PutMode::IfAbsent,
-        metadata,
+        metadata: UserMetadata::from(&segment),
         crc32c: Some(record.crc32c),
         parts: log_parts,
     };
-    let log_stored = put_if_absent(store, &log_key, log, &log_options).await;
+    let log_stored = store
+        .put(
+            &log_key,
+            log.await.map_err(UploadError::Store)?,
+            &log_options,
+        )
+        .await;
     match log_stored {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            let held = store.head(&log_key).await?;
-            if log_divergence(&held, record).is_some() {
-                return Err(UploadError::Diverged { key: log_key });
-            }
+            confirm_log(store, &log_key, record).await?;
         }
         // The bytes changed after they were checked.
         Err(ObjectStoreError::ChecksumMismatch { .. }) => {
@@ -362,16 +398,70 @@ pub async fn store_segment<S: ObjectStore>(
         Err(error) => return Err(UploadError::Store(error)),
     }
 
-    let index_options = PutOptions {
-        mode: PutMode::IfAbsent,
-        crc32c: Some(index_crc32c),
-        ..PutOptions::default()
+    // Indexes predate the log binding. Even a correctly sized legacy index
+    // may name different batches after this start offset is reused.
+    let mode = match store.head(index_key).await {
+        Ok(held) if !is_whole_index(&held) => {
+            return Err(UploadError::Diverged {
+                key: index_key.to_owned(),
+            });
+        }
+        Ok(held)
+            if key_kind == IndexKeyKind::StartAndEnd
+                || (held.size <= MAX_SPARSE_INDEX_BYTES
+                    && SegmentMetadata::try_from(&held.metadata) == Ok(segment)) =>
+        {
+            verify_existing_index(store, record, &log_key, index_key, key_kind).await?;
+            None
+        }
+        Ok(held) => Some(PutMode::IfMatch(held.etag)),
+        // S3 can hide a missing key behind 403 without ListBucket permission.
+        // Conditional creation still protects an existing, unreadable index.
+        Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::Auth(_)) => {
+            Some(PutMode::IfAbsent)
+        }
+        Err(error) => return Err(UploadError::Store(error)),
     };
-    let stored = put_if_absent(store, index_key, index, &index_options).await;
-    match stored {
-        Ok(()) => Ok(()),
-        Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            verify_existing_index(store, record, &log_key, index_key).await
+    if let Some(mode) = mode {
+        let (body, index_crc32c) = index.await?;
+        let options = PutOptions {
+            mode,
+            metadata: UserMetadata::from(&segment),
+            crc32c: Some(index_crc32c),
+            ..PutOptions::default()
+        };
+        match store.put(index_key, body, &options).await {
+            Ok(_) => {}
+            Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                // Restart from the log. The winner may be an upload for a
+                // different segment, even if both indexes have the same size.
+                return Err(UploadError::Store(ObjectStoreError::Contended {
+                    key: index_key.to_owned(),
+                }));
+            }
+            Err(error) => return Err(UploadError::Store(error)),
+        }
+    }
+
+    // A delayed index put can commit after retention deleted its log. It
+    // leaves a hint that a later uploader can replace, but earns no advance.
+    confirm_log(store, &log_key, record).await
+}
+
+async fn confirm_log<S: ObjectStore>(
+    store: &S,
+    key: &str,
+    record: &SegmentRecord,
+) -> Result<(), UploadError> {
+    match store.head(key).await {
+        Ok(held) if log_divergence(&held, record).is_none() => Ok(()),
+        Ok(_) => Err(UploadError::Diverged {
+            key: key.to_owned(),
+        }),
+        Err(ObjectStoreError::NotFound { .. }) => {
+            Err(UploadError::Store(ObjectStoreError::Contended {
+                key: key.to_owned(),
+            }))
         }
         Err(error) => Err(UploadError::Store(error)),
     }
@@ -382,6 +472,7 @@ async fn verify_existing_index<S: ObjectStore>(
     record: &SegmentRecord,
     log_key: &str,
     index_key: &str,
+    key_kind: IndexKeyKind,
 ) -> Result<(), UploadError> {
     let check = SegmentIndexCheck::from(record);
     let heads = || futures::future::try_join(store.head(log_key), store.head(index_key));
@@ -406,6 +497,14 @@ async fn verify_existing_index<S: ObjectStore>(
         return Err(UploadError::Diverged {
             key: log_key.to_owned(),
         });
+    }
+    if key_kind == IndexKeyKind::Start
+        && SegmentMetadata::try_from(&index.metadata) != Ok(SegmentMetadata::from(record))
+    {
+        return Err(ObjectStoreError::Contended {
+            key: index_key.to_owned(),
+        }
+        .into());
     }
     if !is_whole_index(&index) {
         return Err(UploadError::Diverged {
@@ -459,78 +558,40 @@ pub const fn is_whole_index(held: &ObjectMeta) -> bool {
     held.size != 0 && held.size.is_multiple_of(IGGY_INDEX_SIZE as u64)
 }
 
-/// Put `body` under `key` with the create-only `options`, unless an object
-/// is there already.
-async fn put_if_absent<S: ObjectStore>(
-    store: &S,
-    key: &str,
-    body: impl Future<Output = Result<PutBody, ObjectStoreError>>,
-    options: &PutOptions,
-) -> Result<(), ObjectStoreError> {
-    store.put(key, body.await?, options).await.map(drop)
-}
+/// The index checksum becomes usable only when the log and every index entry match.
+type IndexVerdict = Rc<RefCell<Option<Result<u32, UploadError>>>>;
 
-/// Why the body of a `.log` ended early, kept for the upload that sent it.
-type BodyFailure = Rc<RefCell<Option<UploadError>>>;
-
-/// The `.log` of `upload` as a put body that reads at `pace` and checks the
-/// bytes it hands over. It ends in an error, after leaving the reason in
-/// `failure`, unless they are the ones its record describes.
-async fn checked_log_body(
-    upload: &SegmentUpload,
+fn checked_log_pieces(
+    file: DataFile,
+    record: SegmentRecord,
+    index: IndexCursor,
     pace: Option<Rc<dyn UploadPace>>,
-    failure: BodyFailure,
-) -> Result<PutBody, ObjectStoreError> {
-    let file = DataFile::open(&upload.log_path, upload.disk_io)
-        .await
-        .map_err(|error| {
-            let kind = error.kind();
-            *failure.borrow_mut() = Some(UploadError::Io(error));
-            ObjectStoreError::Body(kind.into())
-        })?;
-    let record = upload.record;
-    let check = LogCheck::new(record.size);
-    let pieces =
-        futures::stream::try_unfold((file, 0_u64, check), move |(file, position, mut check)| {
-            let pace = pace.clone();
-            let failure = Rc::clone(&failure);
-            async move {
-                let next = async {
-                    if position >= record.size {
-                        check.matches(&record)?;
-                        return Ok(None);
-                    }
-                    let want = piece_len(record.size - position);
-                    if let Some(pace) = pace {
-                        pace.admit(want as u64).await;
-                    }
-                    let piece = read_piece(&file, position, want).await?;
-                    check.update(&piece);
-                    check.so_far(&record)?;
-                    Ok(Some(piece))
+    verdict: IndexVerdict,
+) -> impl Stream<Item = io::Result<Bytes>> + 'static {
+    let check = LogCheck {
+        record,
+        index,
+        hasher: SegmentHasher::default(),
+        partial: Vec::new(),
+        position: 0,
+    };
+    stream::try_unfold((file, check), move |(file, mut check)| {
+        let pace = pace.clone();
+        let verdict = Rc::clone(&verdict);
+        async move {
+            match check.next_piece(&file, pace.as_deref()).await {
+                Ok(Some(bytes)) => Ok(Some((bytes, (file, check)))),
+                Ok(None) => {
+                    *verdict.borrow_mut() = Some(Ok(check.index.crc32c));
+                    Ok(None)
                 }
-                .await;
-                match next {
-                    Ok(piece) => Ok(piece.map(|piece| {
-                        let position = position + piece.len() as u64;
-                        (piece, (file, position, check))
-                    })),
-                    Err(error) => {
-                        *failure.borrow_mut() = Some(error);
-                        Err(io::Error::other("the segment cannot be sent"))
-                    }
+                Err(error) => {
+                    *verdict.borrow_mut() = Some(Err(error));
+                    Err(io::Error::other("the segment cannot be sent"))
                 }
             }
-        });
-    Ok(PutBody::from_stream(record.size, pieces))
-}
-
-/// The first `len` bytes of the file at `path` as a put body.
-async fn file_body(path: &str, len: u64, disk_io: DiskIo) -> Result<PutBody, ObjectStoreError> {
-    let file = DataFile::open(path, disk_io)
-        .await
-        .map_err(ObjectStoreError::Body)?;
-    Ok(PutBody::from_stream(len, pieces(file, len)))
+        }
+    })
 }
 
 /// `bytes` as a put body that hands them over a piece at a time, so a
@@ -561,122 +622,151 @@ async fn read_piece(file: &DataFile, position: u64, len: usize) -> io::Result<By
     Ok(Bytes::from_owner(file.read_range(position, len).await?))
 }
 
-/// Takes a `.log` in order: its hashes, and every batch against its own
-/// checksum.
+/// Verify batch checksums and sparse entries during the upload's single log read.
 struct LogCheck {
+    record: SegmentRecord,
+    index: IndexCursor,
     hasher: SegmentHasher,
-    /// The bytes of the batch that the chunks so far have not completed.
     partial: Vec<u8>,
-    /// The bytes of the segment after the batches checked so far.
-    unchecked: u64,
-    fault: Option<&'static str>,
+    /// Byte position of the first batch that has not been checked.
+    position: u64,
 }
 
 impl LogCheck {
-    /// A check of a segment of `size` bytes.
-    fn new(size: u64) -> Self {
-        Self {
-            hasher: SegmentHasher::default(),
-            partial: Vec::new(),
-            unchecked: size,
-            fault: None,
+    async fn next_piece(
+        &mut self,
+        file: &DataFile,
+        pace: Option<&dyn UploadPace>,
+    ) -> Result<Option<Bytes>, UploadError> {
+        let read = self.position + self.partial.len() as u64;
+        if read == self.record.size {
+            self.finish()?;
+            return Ok(None);
         }
-    }
-
-    /// Fails when a batch taken so far is not a whole, checksummed batch of
-    /// the segment of `record`.
-    fn so_far(&self, record: &SegmentRecord) -> Result<(), UploadError> {
-        self.fault.map_or(Ok(()), |reason| {
-            Err(UploadError::MediaFault {
-                start_offset: record.start_offset,
-                reason,
-            })
-        })
-    }
-
-    /// Fails unless the bytes taken are the whole segment of `record`.
-    fn matches(&self, record: &SegmentRecord) -> Result<(), UploadError> {
-        self.so_far(record)?;
-        let hashes = self.hasher.finalize();
-        let reason = if !self.partial.is_empty() {
-            "it ends inside a batch"
-        } else if (hashes.blake3, hashes.crc32c) != (record.hash, record.crc32c) {
-            "its bytes hash to something else"
-        } else {
-            return Ok(());
-        };
-        Err(UploadError::MediaFault {
-            start_offset: record.start_offset,
-            reason,
-        })
-    }
-
-    fn fail(&mut self, fault: &'static str) {
-        self.fault = Some(fault);
-        self.partial = Vec::new();
-    }
-}
-
-impl ChunkHasher for LogCheck {
-    fn update(&mut self, bytes: &[u8]) {
-        self.hasher.update(bytes);
-        if self.fault.is_some() {
-            return;
+        let want = piece_len(self.record.size - read);
+        if let Some(pace) = pace {
+            pace.admit(want as u64).await;
         }
-        self.partial.extend_from_slice(bytes);
+        let piece = read_piece(file, read, want).await?;
+        self.hasher.update(&piece);
+        self.partial.extend_from_slice(&piece);
         let mut at = 0;
-        while let Some(header) = self.partial.get(at..at + BATCH_HEADER_SIZE) {
-            let Ok(header) = BatchHeader::decode(header) else {
-                return self.fail("a batch does not match its checksum");
-            };
-            // Checked before the batch is waited for: a length that no batch
-            // has would otherwise keep every byte up to it in memory.
-            if header.batch_length > self.unchecked.min(MAX_RECOVERABLE_BATCH_BYTES) {
-                return self.fail("a batch is longer than a batch can be");
+        while let Some(bytes) = self.partial.get(at..at + BATCH_HEADER_SIZE) {
+            let header = BatchHeader::decode(bytes)
+                .map_err(|_| self.fault("a batch does not match its checksum"))?;
+            if header.batch_length
+                > (self.record.size - self.position).min(MAX_RECOVERABLE_BATCH_BYTES)
+            {
+                return Err(self.fault("a batch is longer than a batch can be"));
             }
             let Some(batch) = self.partial.get(at..at + header.total_size()) else {
                 break;
             };
-            if decode_batch_slice(batch).is_err() {
-                return self.fail("a batch does not match its checksum");
+            let checked = decode_batch_slice(batch)
+                .map_err(|_| self.fault("a batch does not match its checksum"))?;
+            if !self.index.matches(&checked.header, self.position).await? {
+                return Err(self.fault("its index does not describe it"));
             }
             at += header.total_size();
-            self.unchecked -= header.batch_length;
+            self.position += header.batch_length;
         }
         let _: std::vec::Drain<'_, u8> = self.partial.drain(..at);
+        Ok(Some(piece))
     }
-}
 
-/// Takes an `.index` in order: its CRC32C, and whether its entries ascend
-/// inside the segment, as a reader of the object checks them.
-struct IndexFileCheck {
-    check: IndexCheck,
-    crc32c: u32,
-    partial: Vec<u8>,
-    valid: bool,
-}
+    fn finish(&self) -> Result<(), UploadError> {
+        let hashes = self.hasher.finalize();
+        if !self.partial.is_empty() {
+            return Err(self.fault("it ends inside a batch"));
+        }
+        if (hashes.blake3, hashes.crc32c) != (self.record.hash, self.record.crc32c) {
+            return Err(self.fault("its bytes hash to something else"));
+        }
+        if self.index.next.is_some() {
+            return Err(self.fault("its index does not describe it"));
+        }
+        Ok(())
+    }
 
-impl IndexFileCheck {
-    const fn new(record: &SegmentRecord) -> Self {
-        Self {
-            check: IndexCheck::new(record.start_offset, record.size),
-            crc32c: 0,
-            partial: Vec::new(),
-            valid: true,
+    const fn fault(&self, reason: &'static str) -> UploadError {
+        UploadError::MediaFault {
+            start_offset: self.record.start_offset,
+            reason,
         }
     }
-
-    const fn is_whole(&self) -> bool {
-        self.valid && self.partial.is_empty()
-    }
 }
 
-impl ChunkHasher for IndexFileCheck {
-    fn update(&mut self, bytes: &[u8]) {
-        self.crc32c = crc32c::crc32c_append(self.crc32c, bytes);
-        self.partial.extend_from_slice(bytes);
-        let whole = self.partial.len() - self.partial.len() % IGGY_INDEX_SIZE;
-        self.valid &= self.check.accept(&self.partial[..whole]);
-        let _: std::vec::Drain<'_, u8> = self.partial.drain(..whole);
+/// Read ahead a bounded number of sparse entries, regardless of the writer's stride.
+struct IndexCursor {
+    file: DataFile,
+    len: u64,
+    read: u64,
+    window: Bytes,
+    next: Option<IggyIndex>,
+    crc32c: u32,
+}
+
+impl IndexCursor {
+    async fn open(file: DataFile, len: u64, record: &SegmentRecord) -> Result<Self, UploadError> {
+        let fault = UploadError::MediaFault {
+            start_offset: record.start_offset,
+            reason: "its index does not describe it",
+        };
+        if len == 0 || !len.is_multiple_of(IGGY_INDEX_SIZE as u64) || len > MAX_SPARSE_INDEX_BYTES {
+            return Err(fault);
+        }
+        let mut cursor = Self {
+            file,
+            len,
+            read: 0,
+            window: Bytes::new(),
+            next: None,
+            crc32c: 0,
+        };
+        cursor.advance().await?;
+        if cursor
+            .next
+            .is_some_and(|entry| entry.offset < record.start_offset)
+        {
+            return Err(fault);
+        }
+        Ok(cursor)
+    }
+
+    async fn matches(&mut self, header: &BatchHeader, position: u64) -> io::Result<bool> {
+        let Some(entry) = self.next else {
+            return Ok(true);
+        };
+        if entry.position >= position + header.batch_length {
+            return Ok(true);
+        }
+        if entry != IggyIndex::new(header.base_offset, header.base_timestamp, position) {
+            return Ok(false);
+        }
+        // Some sparse hints repeat the same entry, including across read windows.
+        while self.next == Some(entry) {
+            self.advance().await?;
+        }
+        Ok(self
+            .next
+            .is_none_or(|next| next.position > position && next.offset > entry.offset))
+    }
+
+    async fn advance(&mut self) -> io::Result<()> {
+        const WINDOW: usize = 1024 * IGGY_INDEX_SIZE;
+        if self.window.is_empty() && self.read < self.len {
+            let want = usize::try_from((self.len - self.read).min(WINDOW as u64)).unwrap_or(WINDOW);
+            self.window = read_piece(&self.file, self.read, want).await?;
+            self.read += want as u64;
+            self.crc32c = crc32c::crc32c_append(self.crc32c, &self.window);
+        }
+        self.next = (!self.window.is_empty()).then(|| {
+            IggyIndex::new(
+                self.window.get_u64_le(),
+                self.window.get_u64_le(),
+                self.window.get_u64_le(),
+            )
+        });
+        Ok(())
     }
 }

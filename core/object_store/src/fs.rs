@@ -24,9 +24,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::mem;
-use std::ops::{Deref, Range};
+use std::ops::{ControlFlow, Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
@@ -34,6 +34,7 @@ use compio::buf::{self, IntoInner};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use futures::channel::oneshot;
+use futures::future::select_all;
 use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
 
@@ -66,6 +67,13 @@ const WRITE_LEN: usize = 1024 * 1024;
 /// cleanup slot forever if its filesystem hangs.
 const VERIFICATION_BYTES_PER_SECOND: u64 = 64 * 1024 * 1024;
 
+type Mutation = Box<dyn FnOnce() + Send>;
+type MutationWorker = Mutex<Option<mpsc::SyncSender<Mutation>>>;
+
+// Shared across stores and shards, including retries that reopen the store.
+static MUTATION_WORKERS: [MutationWorker; 4] = [const { Mutex::new(None) }; 4];
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
 // A scratch name adds two dots and the 32 hex digits of an etag to the last
 // segment of a key, and a file name holds 255 bytes.
 const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
@@ -78,13 +86,10 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - A put writes a scratch file, a dot-name next to the object, and syncs
 ///   it. Then it renames it over the object, or links it for
 ///   [`PutMode::IfAbsent`]. A crash never leaves a torn object.
-/// - A [`PutMode::IfMatch`] put compares the etag and renames while it holds
-///   an exclusive `flock` of the lock file of its key, `.{name}.lock` next
-///   to the object, on a thread of its own. Every such put of the key takes
-///   the same lock, in any process, and NFS takes the lock at its server, so
-///   of two puts that read the same object, one replaces it and the other
-///   fails. An overwrite or a delete of the key takes no lock, so it is not
-///   ordered against one. The lock file stays after its object goes.
+/// - Replaces and deletes take an exclusive file lock in the object's
+///   directory, so checking an etag and mutating the key is atomic across
+///   processes. Create-only puts link into an absent name atomically.
+///   A directory holds one lock file regardless of how many keys it retires.
 /// - A head or a read of a file without a valid header fails with
 ///   [`ObjectStoreError::Malformed`]. Reads do not check the body, so a
 ///   damaged body reads back as it is. A head gives the CRC32C of the put.
@@ -99,8 +104,9 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - `root` must be the mounted store itself. A failed mount leaves an empty
 ///   mountpoint that looks like an empty bucket: puts land on the local
 ///   disk, and reads find nothing.
-/// - Calls go through `io_uring` and never block the shard. A listing reads
-///   directories on a thread of its own, one listing at a time.
+/// - Locked mutations share up to four worker threads across all stores.
+///   Listings read directories on their own threads, one listing per store
+///   at a time. Other file operations use `io_uring` on Linux.
 /// - Calls run on a compio runtime, and panic outside one.
 #[derive(Debug)]
 pub struct FsStore {
@@ -570,6 +576,38 @@ impl ObjectStore for FsStore {
         result
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        let path = self.root.join(key);
+        let expected = etag.to_owned();
+        let removed = locked(&path, move |path| {
+            if let Some(held) = object_etag(path)? {
+                if held != expected {
+                    return Ok(false);
+                }
+                std::fs::remove_file(path)?;
+            }
+            Ok(true)
+        })
+        .await;
+        match removed {
+            Ok(true) => sync_dir(self.directory_of(&path))
+                .await
+                .map_err(|error| unavailable(key, "syncing the directory of", &error)),
+            Ok(false) => Err(ObjectStoreError::PreconditionFailed {
+                key: key.to_owned(),
+            }),
+            Err(error) if is_missing(&error) => {
+                if self.root_is_missing().await {
+                    Err(bucket_not_found(&self.root))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(io_error(key, "deleting", &error)),
+        }
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         self.clean_up();
@@ -889,29 +927,85 @@ fn coalesced(
     }))
 }
 
-// Keep the key locked through the mutation even if the submitting task is cancelled.
+/// Only the worker releases its slot, even if the caller drops an in-flight
+/// mutation. A contended lock returns the unstarted work to the caller.
 async fn locked<T: Send + 'static>(
     target: &Path,
-    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+    mut work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let path = target.to_owned();
-    on_thread(move || {
-        let directory = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing parent directory"))?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("missing file name"))?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(format!(".{}.lock", name.to_string_lossy())))?;
-        lock.lock()?;
-        work(&path)
-    })
-    .await?
+    let mut path = target.to_owned();
+    loop {
+        let (mut slot, _, _) = select_all(MUTATION_WORKERS.iter().map(Mutex::lock)).await;
+        let worker = match slot.take() {
+            Some(worker) => worker,
+            None => start_mutation_worker()?,
+        };
+        let dispatch = worker.clone();
+        let (sender, receiver) = oneshot::channel();
+        dispatch
+            .try_send(Box::new(move || {
+                let result = try_mutate(path, || sender.is_canceled(), work);
+                *slot = Some(worker);
+                drop(slot);
+                drop(sender.send(result));
+            }))
+            .map_err(|_| io::Error::other("mutation worker stopped"))?;
+        match receiver
+            .await
+            .map_err(|_| io::Error::other("mutation worker stopped"))??
+        {
+            ControlFlow::Break(value) => return Ok(value),
+            ControlFlow::Continue(retry) => (path, work) = retry,
+        }
+        compio::time::sleep(LOCK_RETRY_INTERVAL).await;
+    }
+}
+
+fn start_mutation_worker() -> io::Result<mpsc::SyncSender<Mutation>> {
+    let (sender, jobs) = mpsc::sync_channel::<Mutation>(1);
+    drop(
+        std::thread::Builder::new()
+            .name("iggy-fs-mutation".to_owned())
+            .spawn(move || {
+                for job in jobs {
+                    job();
+                }
+            })?,
+    );
+    Ok(sender)
+}
+
+fn try_mutate<T, F>(
+    path: PathBuf,
+    canceled: impl Fn() -> bool,
+    work: F,
+) -> io::Result<ControlFlow<T, (PathBuf, F)>>
+where
+    F: FnOnce(&Path) -> io::Result<T>,
+{
+    let canceled_error = || io::Error::new(io::ErrorKind::Interrupted, "mutation canceled");
+    if canceled() {
+        return Err(canceled_error());
+    }
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent directory"))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".iggy-mutations.lock"))?;
+    match lock.try_lock() {
+        Ok(()) if canceled() => Err(canceled_error()),
+        Ok(()) => work(&path).map(ControlFlow::Break),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            tests::note_lock_wait(&path);
+            Ok(ControlFlow::Continue((path, work)))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 async fn replace(
@@ -920,31 +1014,21 @@ async fn replace(
     target: &Path,
     mode: &PutMode,
 ) -> Result<(), ObjectStoreError> {
-    let replaced = match mode {
-        PutMode::IfMatch(expected) => {
-            let (scratch, expected) = (scratch.to_owned(), expected.clone());
-            locked(target, move |path| {
-                let file = match std::fs::File::open(path) {
-                    Ok(file) => file,
-                    Err(error) if is_missing(&error) => return Ok(false),
-                    Err(error) => return Err(error),
-                };
-                let mut prefix = Vec::new();
-                let _: usize = file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
-                let header = Header::try_from(prefix.as_slice())
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                if header.etag.to_string() != expected {
-                    return Ok(false);
-                }
-                std::fs::rename(scratch, path)?;
-                Ok(true)
-            })
-            .await
+    let expected = match mode {
+        PutMode::IfMatch(expected) => Some(expected.clone()),
+        PutMode::Overwrite | PutMode::IfAbsent => None,
+    };
+    let scratch = scratch.to_owned();
+    let replaced = locked(target, move |path| {
+        if let Some(expected) = expected
+            && object_etag(path)?.as_ref() != Some(&expected)
+        {
+            return Ok(false);
         }
-        PutMode::Overwrite | PutMode::IfAbsent => {
-            compio::fs::rename(scratch, target).await.map(|()| true)
-        }
-    }
+        std::fs::rename(scratch, path)?;
+        Ok(true)
+    })
+    .await
     .map_err(|error| {
         if matches!(
             error.kind(),
@@ -964,10 +1048,22 @@ async fn replace(
     Ok(())
 }
 
-/// Unlinks the object file at `path`. Returns `false` when nothing, or only a
-/// directory, is under the key.
+fn object_etag(path: &Path) -> io::Result<Option<String>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut prefix = Vec::new();
+    let _: usize = file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
+    let header = Header::try_from(prefix.as_slice())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some(header.etag.to_string()))
+}
+
+/// Unlinks the object under the same lock as conditional deletes and replaces.
 async fn remove_object(path: &Path) -> io::Result<bool> {
-    match compio::fs::remove_file(path).await {
+    match locked(path, |path| std::fs::remove_file(path)).await {
         Ok(()) => {
             note(|| format!("remove {}", path.display()));
             Ok(true)
@@ -975,7 +1071,6 @@ async fn remove_object(path: &Path) -> io::Result<bool> {
         Err(error) if is_missing(&error) || error.kind() == io::ErrorKind::IsADirectory => {
             Ok(false)
         }
-        // macOS refuses to unlink a directory with EPERM.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             match compio::fs::symlink_metadata(path).await {
                 Ok(metadata) if metadata.is_dir() => Ok(false),

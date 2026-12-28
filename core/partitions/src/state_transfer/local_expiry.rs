@@ -45,10 +45,6 @@ pub struct LocalExpiry {
 pub enum ExpiryAdvanceError {
     #[error("sealed log is missing")]
     MissingLog,
-    #[error("sealed log is not a regular file")]
-    NotRegular,
-    #[error("sealed log has {actual} bytes, expected at least {expected}")]
-    ShortLog { actual: u64, expected: u64 },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -90,12 +86,12 @@ impl LocalExpiry {
 
     /// Returns whether a prefix covers this removal. A missing older prefix leaves
     /// retention free to remove the segment, but cannot authorize a later transfer.
+    /// The caller pins and validates any present log before extending the prefix.
     pub(crate) async fn advance(
         self,
         directory: &str,
         start_offset: u64,
-        log: &str,
-        size: u64,
+        log_present: bool,
     ) -> Result<bool, ExpiryAdvanceError> {
         let previous = Self::read(directory).await?.filter(|previous| {
             previous.group == self.group && previous.incarnation == self.incarnation
@@ -106,21 +102,8 @@ impl LocalExpiry {
         }
         // A missing body with no prior decision is data loss, even if the
         // in-memory range still looks like the next segment to expire.
-        let metadata = match compio::fs::symlink_metadata(log).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ExpiryAdvanceError::MissingLog);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() {
-            return Err(ExpiryAdvanceError::NotRegular);
-        }
-        if metadata.len() < size {
-            return Err(ExpiryAdvanceError::ShortLog {
-                actual: metadata.len(),
-                expected: size,
-            });
+        if !log_present {
+            return Err(ExpiryAdvanceError::MissingLog);
         }
         if start_offset != 0 {
             let Some(previous) = previous else {

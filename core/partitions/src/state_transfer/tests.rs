@@ -126,7 +126,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             geo_positions[0],
         ),
         (
-            28,
+            29,
             *b"ICO1",
             8,
             9,

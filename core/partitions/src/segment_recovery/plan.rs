@@ -17,11 +17,12 @@
 
 //! Recovery layout shared by writable boot and stopped-disk inspection.
 
+use super::directory::{SweptDirectory, sweep_scratch_files_and_collect_offsets};
 use super::trimmed::{verify_trimmed_front, verify_trimmed_prefix, verify_trimmed_records};
 use super::{
     PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
-    ScanScratch, SegmentFiles, SweptDirectory, WalRecoveryEvidence, ensure_contiguous_chain,
-    file_len, plan_local_segment, sweep_scratch_files_and_collect_offsets, tiered_prefix,
+    ScanScratch, SegmentFiles, WalRecoveryEvidence, ensure_contiguous_chain, file_len,
+    plan_local_segment, tiered_prefix,
 };
 use crate::segment_chain::{Chain, ChainRecord, SegmentRecord};
 use crate::{PartitionPersistence, PartitionsConfig};
@@ -63,21 +64,15 @@ pub(super) async fn plan_segments<S: DurableStorage>(
     if let (true, Some(trim_point)) = (tiered_logs, trim_point) {
         verify_trimmed_records(load, trim_point, live)?;
     }
-    let keep_front_stems = tiered_logs && evidence.chain.is_none();
-    // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
-    // orphan `.index` files, never a `.log`, so the log stems it already
-    // collects ARE the post-sweep start-offset set. Note the error policy is
-    // the collect side's (NotFound => empty, anything else => refuse boot); the
-    // sweep's silent return would swallow an EACCES that must not be ignored.
     let SweptDirectory {
         mut start_offsets,
         stems_without_log,
         swept,
-    } = sweep_scratch_files_and_collect_offsets(
-        identity.partition_path,
-        live,
-        keep_front_stems,
-        load.overlay,
+    } = collect_segment_files(
+        files,
+        load,
+        evidence,
+        wal.is_some() && replicated_prepares.is_none(),
     )
     .await?;
     start_offsets.sort_unstable();
@@ -168,6 +163,30 @@ pub(super) async fn plan_segments<S: DurableStorage>(
         },
         scratch,
     })
+}
+
+async fn collect_segment_files(
+    files: SegmentFiles,
+    load: &SegmentLoad<'_>,
+    evidence: &WalRecoveryEvidence,
+    local_wal: bool,
+) -> Result<SweptDirectory, PartitionRecoveryError> {
+    let keep_front_stems = files == SegmentFiles::TieredLogs && evidence.chain.is_none();
+    let expiry = if files == SegmentFiles::Logs && local_wal && evidence.chain.is_none() {
+        evidence.local_expiry_through(load.identity).await?
+    } else {
+        None
+    };
+    // The sweep and the segment plan use the same directory listing. An unreadable
+    // partition directory must stop recovery before either uses an incomplete set.
+    sweep_scratch_files_and_collect_offsets(
+        load.identity.partition_path,
+        &evidence.live,
+        keep_front_stems,
+        expiry,
+        load.overlay,
+    )
+    .await
 }
 
 /// Seals can reach disk before the WAL checkpoints the batches that produced them.

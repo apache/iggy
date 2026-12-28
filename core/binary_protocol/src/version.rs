@@ -300,7 +300,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 25 binds a reserved append position to its preceding sealed segment
 /// in partition offsets artifact version 14 and in the learner's cut proof.
 ///
-/// Revision 26 is allocated to a separate replica protocol change.
+/// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
+/// segment delete reply and in the replicated truncate. Unmarked entries replay
+/// with the original zero-watermark rules.
+///
 /// Revision 27 transfers verified gaps between populated partition segments in
 /// offsets artifact version 15. Earlier receivers cannot install that artifact.
 ///
@@ -308,7 +311,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// non-tiered singleton, with or without an append reservation. Its record binds
 /// the last expired offset to the partition group and creation revision.
 /// Revision 27 cannot read this artifact.
-pub const REPLICA_WIRE_REVISION: u32 = 28;
+///
+/// Revision 29 combines revision 26's replicated first-offset truncate with
+/// revision 27's populated gap proofs and revision 28's local expiry transfer.
+pub const REPLICA_WIRE_REVISION: u32 = 29;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

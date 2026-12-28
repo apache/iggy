@@ -39,6 +39,8 @@ use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
+mod local_index;
+
 fn key(start_offset: u64, object: SegmentObject) -> String {
     layout().segment_key(&SegmentKey {
         prefix: PREFIX,
@@ -385,6 +387,36 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
     upload(&store, &next).await.unwrap();
     upload(&store, &next).await.unwrap();
 
+    // Whole entries alone cannot identify the log behind a legacy hint.
+    let store = MemoryStore::new();
+    put(&store, &index_key, vec![0; IGGY_INDEX_SIZE * 3]).await;
+    upload(&store, &next).await.unwrap();
+    let expected = std::fs::read(&next.index_path).unwrap();
+    assert_eq!(object(&store, &index_key).await, expected);
+    let hint = store.head(&index_key).await.unwrap();
+    assert_eq!(
+        SegmentMetadata::try_from(&hint.metadata).unwrap(),
+        SegmentMetadata::from(&next.record)
+    );
+
+    // A replica may use a different index stride for the same log.
+    let sparse = expected[..IGGY_INDEX_SIZE].to_vec();
+    store
+        .put(
+            &index_key,
+            PutBody::from_bytes(sparse.clone()),
+            &PutOptions {
+                metadata: hint.metadata,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = store.head(&index_key).await.unwrap();
+    upload(&store, &next).await.unwrap();
+    assert_eq!(store.head(&index_key).await.unwrap(), before);
+    assert_eq!(object(&store, &index_key).await, sparse);
+
     let store = MemoryStore::new();
     put(&store, &index_key, vec![0; IGGY_INDEX_SIZE + 1]).await;
     assert!(matches!(
@@ -411,7 +443,8 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
 }
 
 #[compio::test]
-async fn given_a_fresh_upload_when_storing_both_objects_should_only_put_them() {
+async fn given_a_fresh_upload_when_storing_both_objects_should_confirm_the_log_after_publishing_its_hint()
+ {
     let (_directory, partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let next = partition.next_segment_upload().unwrap();
@@ -419,9 +452,12 @@ async fn given_a_fresh_upload_when_storing_both_objects_should_only_put_them() {
 
     upload_segment(&store, &layout(), &next).await.unwrap();
 
+    let log = key(0, SegmentObject::Log);
+    let index = key(0, SegmentObject::Index);
     assert!(matches!(store.calls().all().as_slice(), [
-        StoreCall::Put { key: log, .. }, StoreCall::Put { key: index, .. }
-    ] if *log == key(0, SegmentObject::Log) && *index == key(0, SegmentObject::Index)));
+        StoreCall::Put { key: put_log, .. }, StoreCall::Head { key: head_index },
+        StoreCall::Put { key: put_index, .. }, StoreCall::Head { key: head_log },
+    ] if [put_log, head_log] == [&log; 2] && [head_index, put_index] == [&index; 2]));
 }
 
 #[compio::test]
@@ -446,7 +482,18 @@ async fn given_an_existing_sparse_index_when_uploading_should_advance_only_for_m
 
     let uploader = uploader(RecordingStore::new(MemoryStore::new()));
     let store = uploader.executor().store();
-    put(store, &index_key, index_at(second.base_timestamp ^ 1)).await;
+    let binding = PutOptions {
+        metadata: iggy_object_store::UserMetadata::from(&SegmentMetadata::from(&next.record)),
+        ..PutOptions::default()
+    };
+    store
+        .put(
+            &index_key,
+            PutBody::from_bytes(index_at(second.base_timestamp ^ 1)),
+            &binding,
+        )
+        .await
+        .unwrap();
     let outcome = uploader.upload(next.clone(), scope).await;
 
     assert!(matches!(&outcome, Ok(Err(_))), "{outcome:?}");
@@ -456,7 +503,10 @@ async fn given_an_existing_sparse_index_when_uploading_should_advance_only_for_m
     );
     assert_eq!(local_starts(&partition), [0, 2]);
 
-    put(store, &index_key, sparse.clone()).await;
+    store
+        .put(&index_key, PutBody::from_bytes(sparse.clone()), &binding)
+        .await
+        .unwrap();
     let (retry, scope, attempt) = partition.begin_segment_upload().unwrap();
     let outcome = uploader.upload(retry.clone(), scope).await;
     let advance = partition
@@ -470,12 +520,14 @@ async fn given_an_existing_sparse_index_when_uploading_should_advance_only_for_m
         .next()
         .unwrap();
     assert!(matches!(verification, [
+        StoreCall::Head { key: initial_log }, StoreCall::Head { key: binding_index },
         StoreCall::Head { key: first_log }, StoreCall::Head { key: first_index },
         StoreCall::GetRange { key: read_log, range: log_range },
         StoreCall::GetRange { key: read_index, range: index_range },
         StoreCall::Head { key: final_log }, StoreCall::Head { key: final_index },
-    ] if [first_log, read_log, final_log] == [&log_key; 3]
-        && [first_index, read_index, final_index] == [&index_key; 3]
+        StoreCall::Head { key: confirmed_log }
+    ] if [initial_log, first_log, read_log, final_log, confirmed_log] == [&log_key; 5]
+        && [binding_index, first_index, read_index, final_index] == [&index_key; 4]
         && *log_range == (0..retry.record.size) && *index_range == (0..sparse.len() as u64)));
     assert_eq!(
         store

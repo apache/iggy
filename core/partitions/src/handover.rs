@@ -1045,6 +1045,7 @@ where
         consensus.commit_min() == consensus.sequencer().current_sequence()
             && consensus.with_pipeline(LocalPipeline::is_empty)
             && !self.history_is_busy()
+            && !self.local_expiry_pending()
     }
 
     /// A request committing `cut`, for the drained primary's `on_request`.

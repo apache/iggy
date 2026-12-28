@@ -100,7 +100,7 @@ impl Transfer {
         }
     }
 
-    async fn stage_tail(&self) -> Vec<StagedSegmentMeta> {
+    async fn stage_tail(&mut self) -> Vec<StagedSegmentMeta> {
         let source = &self.offer.segments[0];
         let bytes = offered_segment_bytes(&self.offer).pop().unwrap();
         vec![
@@ -124,7 +124,7 @@ impl Transfer {
         Ok(self.receiver.accept_transfer_segment_spill(spilled))
     }
 
-    async fn stage_seeded_tail(&self, seal: SegmentRecord) -> Vec<StagedSegmentMeta> {
+    async fn stage_seeded_tail(&mut self, seal: SegmentRecord) -> Vec<StagedSegmentMeta> {
         let source = &self.offer.segments[0];
         let all = offered_segment_bytes(&self.offer).pop().unwrap();
         let first_batch = decode_batch_slice(&all).unwrap();
@@ -256,7 +256,7 @@ fn crosses_trim(error: &PartitionInstallError) -> bool {
 #[compio::test]
 async fn given_a_local_seal_crossing_trim_when_installing_should_leave_the_receiver_unchanged() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
     let mut chain = offered_chain(&transfer.offer);
     chain.records[0] = ChainRecord::TrimPoint(7);
     let staged = Box::pin(transfer.stage_tail()).await;
@@ -281,7 +281,7 @@ async fn given_a_remote_seal_crossing_trim_when_installing_should_leave_the_rece
 #[compio::test]
 async fn given_a_trim_crossing_unsealed_log_when_installing_should_leave_the_receiver_unchanged() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), false)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), false)).await;
     let mut chain = offered_chain(&transfer.offer);
     chain.records[0] = ChainRecord::TrimPoint(7);
     let staged = Box::pin(transfer.stage_tail()).await;
@@ -293,7 +293,7 @@ async fn given_a_trim_crossing_unsealed_log_when_installing_should_leave_the_rec
 #[compio::test]
 async fn given_an_unsealed_tail_behind_the_frontier_when_installing_should_refuse_it() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), false)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), false)).await;
     let chain = offered_chain(&transfer.offer);
     let staged = Box::pin(transfer.stage_tail()).await;
     let mut offsets = ConsumerOffsetsWire::decode(&transfer.offer.offsets.1).unwrap();
@@ -316,7 +316,7 @@ async fn given_an_unsealed_tail_behind_the_frontier_when_installing_should_refus
 #[compio::test]
 async fn given_a_chainless_tail_ahead_of_the_frontier_when_installing_should_refuse_it() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), false)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), false)).await;
     let staged = Box::pin(transfer.stage_tail()).await;
     let mut offsets = ConsumerOffsetsWire::decode(&transfer.offer.offsets.1).unwrap();
     offsets.next_offset = 8;
@@ -338,7 +338,7 @@ async fn given_a_chainless_tail_ahead_of_the_frontier_when_installing_should_ref
 #[compio::test]
 async fn given_a_seal_without_a_staged_log_when_installing_should_leave_the_receiver_unchanged() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
     let mut chain = offered_chain(&transfer.offer);
     let seal = *chain.records[1].segment().unwrap();
     chain.records.push(ChainRecord::Sealed(SegmentRecord {
@@ -362,7 +362,7 @@ async fn given_a_seal_without_a_staged_log_when_installing_should_leave_the_rece
 #[compio::test]
 async fn given_a_same_size_seal_for_other_bytes_when_installing_should_refuse_it() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
     let mut chain = offered_chain(&transfer.offer);
     let seal = *chain.records[1].segment().unwrap();
     let bytes = different_segment_bytes(seal);
@@ -397,7 +397,7 @@ async fn given_a_same_size_seal_for_other_bytes_when_installing_should_refuse_it
 #[compio::test]
 async fn given_a_seal_with_the_wrong_size_when_installing_should_refuse_it() {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
     let mut chain = offered_chain(&transfer.offer);
     let seal = *chain.records[1].segment().unwrap();
     chain.records[1] = ChainRecord::Sealed(SegmentRecord {
@@ -601,7 +601,7 @@ async fn given_local_and_remote_segments_whose_total_size_overflows_when_queuing
 
 async fn assert_size_overflow(remote_only: bool) {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), true)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), true)).await;
     let mut chain = offered_chain(&transfer.offer);
     let seal = *chain.records[1].segment().unwrap();
     chain.records[0] = ChainRecord::TrimPoint(0);
@@ -690,7 +690,7 @@ async fn given_a_seal_beyond_the_empty_tail_frontier_when_installing_should_refu
 
 async fn assert_future_seal(sealed: bool, start_offset: u64) {
     let root = tempfile::tempdir().unwrap();
-    let transfer = Box::pin(Transfer::new(root.path(), sealed)).await;
+    let mut transfer = Box::pin(Transfer::new(root.path(), sealed)).await;
     let mut chain = offered_chain(&transfer.offer);
     let sealed_offer = Box::pin(Transfer::new(&root.path().join("sealed"), true)).await;
     let seal = *offered_chain(&sealed_offer.offer).records[1]

@@ -46,6 +46,7 @@ pub const BINARY_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 tokio::task_local! {
     static OPERATION_DEADLINE: Instant;
     static OPERATION_LINEAGE: Option<BinaryOperationLineage>;
+    static TRANSIENT_RETRIES_OFF: ();
 }
 
 /// The caller sign-in shared by every request of one public operation.
@@ -170,6 +171,21 @@ pub fn binary_operation_deadline() -> Instant {
 #[must_use]
 pub fn binary_deadline_in_force() -> Option<Instant> {
     OPERATION_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// Runs `future` without the retries of a request that the server refused for a transient reason.
+/// The caller gets the first such refusal, instead of the last one at the deadline.
+#[doc(hidden)]
+pub fn without_transient_retries<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    TRANSIENT_RETRIES_OFF.scope((), future)
+}
+
+/// Whether the caller runs in a [`without_transient_retries`] scope. A task that the caller spawns
+/// runs outside that scope.
+#[doc(hidden)]
+#[must_use]
+pub fn transient_retries_off() -> bool {
+    TRANSIENT_RETRIES_OFF.try_with(|()| ()).is_ok()
 }
 
 /// A connection that carries binary protocol commands, such as TCP, QUIC or

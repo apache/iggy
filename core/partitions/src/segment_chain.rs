@@ -1515,6 +1515,9 @@ where
     /// Returns an error when the partition has no directory, the chain cannot
     /// be created or read, or it records another prefix.
     pub async fn open_segment_chain(&mut self, prefix: ObjectPrefix) -> Result<(), ChainError> {
+        if self.local_expiry_pending() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
         let directory = self.partition_dir.clone().ok_or(ChainError::NoDirectory)?;
         let chain = open(&directory, prefix).await?;
         self.adopt_segment_chain(&chain)
@@ -1532,6 +1535,9 @@ where
 
     /// [`Self::adopt_segment_chain`] of a chain already reduced.
     pub(crate) fn adopt_live_chain(&mut self, chain: LiveChain) -> Result<(), ChainError> {
+        if self.local_expiry_pending() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
         let directory = self
             .partition_dir
             .as_deref()
@@ -1541,12 +1547,11 @@ where
                 recorded: chain.prefix,
             });
         }
-        let active = self.log.segments().last();
-        self.segment_chain = Some(Box::new(SegmentChain::load(
-            chain_path(directory),
-            chain,
-            active,
-        )));
+        let live = SegmentChain::load(chain_path(directory), chain, self.log.segments().last());
+        if self.segment_chain.is_none() {
+            self.discard_local_retention_cutoff();
+        }
+        self.segment_chain = Some(Box::new(live));
         Ok(())
     }
 

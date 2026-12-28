@@ -2285,6 +2285,7 @@ version = "0.1.0"
 dependencies = [
  "configs_derive",
  "cpu_allocation",
+ "enumset",
  "err_trail",
  "figment",
  "iggy_common",
@@ -4017,6 +4018,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e6bd2d7c76d078cd7a460fa169f778c42c026fe16d90e37d7a45d37181bdce5"
 dependencies = [
  "enumset_derive",
+ "serde",
 ]
 
 [[package]]
@@ -5985,7 +5987,7 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "iggy"
-version = "0.12.1-edge.10"
+version = "0.12.1-edge.11"
 dependencies = [
  "async-broadcast",
  "async-dropper",
@@ -6572,6 +6574,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.13.5",
  "rmcp",
+ "rustls",
  "secrecy",
  "serde",
  "serde_json",
@@ -6582,6 +6585,7 @@ dependencies = [
  "test-case",
  "testcontainers",
  "tokio",
+ "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
@@ -7496,6 +7500,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -8309,6 +8314,7 @@ dependencies = [
  "journal",
  "message_bus",
  "nix",
+ "same-file",
  "server_common",
  "smallvec",
  "tempfile",

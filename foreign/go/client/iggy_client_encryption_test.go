@@ -33,7 +33,6 @@ import (
 	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
-	"github.com/klauspost/compress/s2"
 )
 
 // messageTransport records the messages sent and returns polled as the reply of each poll.
@@ -282,17 +281,8 @@ type epochKey struct{}
 // started before starts in the current sign-in.
 type sessionTransport struct {
 	messageTransport
-	epoch       int
-	sends       int
-	compression iggcon.IggyMessageCompression
-}
-
-func (s *sessionTransport) PayloadCompression() iggcon.IggyMessageCompression { return s.compression }
-
-func (s *sessionTransport) SendCompressedMessages(ctx context.Context, streamId, topicId iggcon.Identifier,
-	partitioning iggcon.Partitioning, messages []iggcon.IggyMessage,
-) (*iggcon.SendMessagesResponse, error) {
-	return s.SendMessages(ctx, streamId, topicId, partitioning, messages)
+	epoch int
+	sends int
 }
 
 func (s *sessionTransport) DeferredContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -393,61 +383,6 @@ func TestEncryptorSendEndsWithItsSignIn(t *testing.T) {
 				t.Fatalf("Encrypt ran %d times with %d sends, want %d and 0", encryptor.calls, transport.sends, test.endAt)
 			}
 		})
-	}
-}
-
-func TestEncryptorSendCompressesEachEncryptedPayloadOnce(t *testing.T) {
-	for _, compression := range []iggcon.IggyMessageCompression{
-		iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST,
-	} {
-		t.Run(string(compression), func(t *testing.T) {
-			transport := &sessionTransport{compression: compression}
-			encryptor := testEncryptor(t, 1)
-			messages := []iggcon.IggyMessage{{}, testMessage(t, "first", true), testMessage(t, strings.Repeat("second", 100), false)}
-
-			send(t, newIggyClient(transport, encryptor), messages)
-
-			for i, sent := range transport.sent {
-				ciphertext, err := s2.Decode(nil, sent.Payload)
-				if err != nil {
-					t.Fatalf("payload %d is not S2: %v", i, err)
-				}
-				payload, err := encryptor.Decrypt(ciphertext)
-				if err != nil || !bytes.Equal(payload, messages[i].Payload) {
-					t.Fatalf("payload %d decrypts to %q, %v; want %q", i, payload, err, messages[i].Payload)
-				}
-				if sent.Header.PayloadLength != uint32(len(sent.Payload)) {
-					t.Fatalf("payload %d has the header length %d, want %d", i, sent.Header.PayloadLength, len(sent.Payload))
-				}
-			}
-		})
-	}
-}
-
-// The output of a custom encryptor can compress well. The batch then keeps
-// only the compressed bytes and not the longer buffer that S2 writes to.
-func TestEncryptorSendKeepsOnlyTheCompressedBytes(t *testing.T) {
-	const length = 1 << 20
-	transport := &sessionTransport{compression: iggcon.MESSAGE_COMPRESSION_S2}
-	client := newIggyClient(transport, &reusingEncryptor{})
-	messages := []iggcon.IggyMessage{{Payload: make([]byte, length)}, {}, {Payload: bytes.Repeat([]byte{1}, length)}}
-
-	send(t, client, messages)
-
-	for i, sent := range transport.sent {
-		if len(messages[i].Payload) == 0 {
-			if len(sent.Payload) != 0 {
-				t.Fatalf("the empty payload %d was sent as %d bytes", i, len(sent.Payload))
-			}
-			continue
-		}
-		payload, err := s2.Decode(nil, sent.Payload)
-		if err != nil || !bytes.Equal(payload, messages[i].Payload) {
-			t.Fatalf("payload %d decodes to %d bytes, %v", i, len(payload), err)
-		}
-		if cap(sent.Payload) > length/4 {
-			t.Fatalf("payload %d of %d bytes holds %d", i, len(sent.Payload), cap(sent.Payload))
-		}
 	}
 }
 
@@ -964,25 +899,18 @@ func TestEncryptorRefusesABatchAboveTheRequestLimitBeforeEncryptingIt(t *testing
 	metadata := slices.Repeat([]iggcon.IggyMessage{{Payload: make([]byte, 33_554_100)}}, 2)
 
 	for _, test := range []struct {
-		name        string
-		messages    []iggcon.IggyMessage
-		compression iggcon.IggyMessageCompression
-		custom      bool
+		name     string
+		messages []iggcon.IggyMessage
+		custom   bool
 		// calls is how often a custom encryptor runs before the size shows.
 		calls        int
 		maxAllocated uint64
 	}{
-		{"payloads", sharedPayload, iggcon.MESSAGE_COMPRESSION_NONE, false, 0, mib},
-		{"user headers", sharedHeaders, iggcon.MESSAGE_COMPRESSION_NONE, false, 0, mib},
-		{"user headers with S2", sharedHeaders, iggcon.MESSAGE_COMPRESSION_S2, false, 0, mib},
-		{"payloads with S2", sharedPayload, iggcon.MESSAGE_COMPRESSION_S2, false, 0, 256 * mib},
-		{"payloads with better S2", sharedPayload, iggcon.MESSAGE_COMPRESSION_S2_BETTER, false, 0, 256 * mib},
-		{"payloads with best S2", sharedPayload, iggcon.MESSAGE_COMPRESSION_S2_BEST, false, 0, 256 * mib},
-		{"request metadata", metadata, iggcon.MESSAGE_COMPRESSION_NONE, false, 0, mib},
-		{"payloads through a wrapper", sharedPayload, iggcon.MESSAGE_COMPRESSION_NONE, true, 64, 256 * mib},
-		{"payloads with S2 through a wrapper", sharedPayload, iggcon.MESSAGE_COMPRESSION_S2, true, 64, 384 * mib},
-		{"user headers with S2 through a wrapper", sharedHeaders, iggcon.MESSAGE_COMPRESSION_S2, true, 2 * 1023, 256 * mib},
-		{"request metadata through a wrapper", metadata, iggcon.MESSAGE_COMPRESSION_NONE, true, 2, 256 * mib},
+		{"payloads", sharedPayload, false, 0, mib},
+		{"user headers", sharedHeaders, false, 0, mib},
+		{"request metadata", metadata, false, 0, mib},
+		{"payloads through a wrapper", sharedPayload, true, 64, 256 * mib},
+		{"request metadata through a wrapper", metadata, true, 2, 256 * mib},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			builtIn := testEncryptor(t, 1)
@@ -996,7 +924,6 @@ func TestEncryptorRefusesABatchAboveTheRequestLimitBeforeEncryptingIt(t *testing
 				t.Fatal(err)
 			}
 			client := built.(*IggyClient)
-			client.Client.(*tcp.IggyTcpClient).MessageCompression = test.compression
 
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)

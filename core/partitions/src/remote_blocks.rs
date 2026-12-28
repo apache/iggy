@@ -220,7 +220,7 @@ pub struct RemoteReadMetrics {
     pub local_demand_bytes_in_flight: u64,
     /// Aligned buffers for local readahead in progress.
     pub local_ahead_bytes_in_flight: u64,
-    /// Reservations for reads holding cached or newly fetched blocks.
+    /// Reservations for index rebuilds and reads holding cached or newly fetched blocks.
     pub block_bytes_in_flight: u64,
     /// Blocks that reads took from the cache.
     pub block_hits: u64,
@@ -360,6 +360,18 @@ impl ReadCache {
             held: RefCell::default(),
             carried: RefCell::default(),
         })
+    }
+
+    /// Index rebuilds and reads that hold blocks across waits share the shard's
+    /// retained-byte budget. Stores without a cache share one on their shard thread.
+    pub(crate) fn rebuild_budget(cache: Option<&Self>) -> ByteBudget {
+        thread_local! {
+            static FALLBACK: ByteBudget = ByteBudget::new(DEFAULT_DEMAND_BYTES);
+        }
+        cache.map_or_else(
+            || FALLBACK.with(Clone::clone),
+            |cache| cache.retained.clone(),
+        )
     }
 
     /// Whether it keeps what reads fetch from the store.
