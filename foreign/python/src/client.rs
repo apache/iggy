@@ -3107,8 +3107,10 @@ impl IggyClient {
     /// polls that commit offsets and offset writes on this partition. Reads from an explicit
     /// offset without auto-commit still work. A definitive late binary reply or
     /// `abandon_operation()` releases the block. Cancelling an `OnRead` poll after sending
-    /// its request blocks the same operations,
-    /// so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
+    /// its request blocks the same operations while the outcome stays unknown. If the server
+    /// committed the batch before cancellation took effect or a late reply settles the
+    /// request, the block clears with no further error, so a later `Next` poll can skip that
+    /// batch. `CommitPolicy.Auto` raises `IggyError`
     /// with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
     ///
     /// To read on, pass `polled.continuation()` as the next `polling_strategy`. The poll is

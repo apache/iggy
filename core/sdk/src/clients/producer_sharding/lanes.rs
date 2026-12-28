@@ -645,6 +645,7 @@ async fn report_failure(
 ) {
     if let IggyError::ProducerSendFailed {
         failed,
+        uncertain,
         committed,
         cause,
         stream_name,
@@ -660,6 +661,7 @@ async fn report_failure(
             topic_name: topic_name.to_string(),
             partitioning: batch.partitioning.clone(),
             messages: failed.clone(),
+            uncertain: *uncertain,
             committed: committed.clone(),
         };
         // A send fails only when the error task is gone, and then no callback is left to

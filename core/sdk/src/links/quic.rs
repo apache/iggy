@@ -30,8 +30,11 @@ use iggy_common::IggyError;
 use quinn::{
     Connection, ConnectionError, ReadToEndError, RecvStream, SendStream, VarInt, WriteError,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error};
 
@@ -48,6 +51,9 @@ pub struct QuicLink {
     /// Captured at link startup so `ReplyStream::drop` can spawn cancel and
     /// late settlement even when dropped outside a Tokio runtime.
     runtime: tokio::runtime::Handle,
+    /// In-flight late-reply tasks keyed by request id so abandoning an
+    /// operation cancels its task and releases its QUIC stream and buffer.
+    cancelled: Arc<Mutex<HashMap<u64, AbortHandle>>>,
 }
 
 impl QuicLink {
@@ -65,6 +71,20 @@ impl QuicLink {
             no_session_eviction: AtomicBool::new(false),
             response_buffer_size,
             runtime: tokio::runtime::Handle::current(),
+            cancelled: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Cancels the late-reply task for an abandoned committing request so its
+    /// QUIC stream and partial receive buffer are released immediately.
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        let handle = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&request);
+        if let Some(handle) = handle {
+            handle.abort();
         }
     }
 
@@ -103,6 +123,7 @@ impl QuicLink {
         let mut reading = ReplyStream {
             connection: self.connection.clone(),
             runtime: self.runtime.clone(),
+            cancelled: Arc::clone(&self.cancelled),
             request,
             reply: Some(Box::pin(async move {
                 recv_stream.read_to_end(response_limit).await
@@ -262,10 +283,26 @@ impl QuicLink {
 struct ReplyStream {
     connection: Connection,
     runtime: tokio::runtime::Handle,
+    cancelled: Arc<Mutex<HashMap<u64, AbortHandle>>>,
     request: u64,
     reply: Option<BoxFuture<'static, Result<Vec<u8>, ReadToEndError>>>,
     cancel: Option<RequestHeader>,
     late: Option<LateReply>,
+}
+
+struct CancelledCleanup {
+    cancelled: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+    request: u64,
+}
+
+impl Drop for CancelledCleanup {
+    fn drop(&mut self) {
+        let _: Option<AbortHandle> = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.request);
+    }
 }
 
 impl Drop for ReplyStream {
@@ -276,7 +313,16 @@ impl Drop for ReplyStream {
         let connection = self.connection.clone();
         let request = self.request;
         let cancel = self.cancel.take();
-        drop(self.runtime.spawn(async move {
+        let cleanup = CancelledCleanup {
+            cancelled: Arc::clone(&self.cancelled),
+            request,
+        };
+        let mut cancelled = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let handle = self.runtime.spawn(async move {
+            let _cleanup = cleanup;
             if let Some(cancel) = cancel
                 && let Err(error) = send_cancel(&connection, &cancel).await
             {
@@ -290,7 +336,9 @@ impl Drop for ReplyStream {
                 |bytes| late_reply(request, bytes),
             );
             late(reply);
-        }));
+        });
+        let _: Option<AbortHandle> = cancelled.insert(request, handle.abort_handle());
+        drop(cancelled);
     }
 }
 
@@ -713,6 +761,50 @@ mod tests {
                 .await
                 .unwrap_err(),
             IggyError::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_abandoned_committing_poll_when_forgotten_should_cancel_the_reply_task_and_stop_the_stream()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, mut late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut left = false;
+        let stream = {
+            let sent =
+                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late));
+            tokio::pin!(sent);
+            let mut stream = tokio::select! {
+                result = &mut sent => panic!("no reply was sent: {result:?}"),
+                (stream, _) = peer.read_request() => stream,
+            };
+            stream.write_all(&reply(1, b"partial")).await.unwrap();
+            assert!(timeout(LOST_REPLY_BUDGET, &mut sent).await.is_err());
+            stream
+        };
+
+        let (_, cancel) = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
+
+        link.forget_cancelled(1);
+
+        let stopped = timeout(TEST_BUDGET, stream.stopped()).await.unwrap();
+        assert!(
+            stopped.is_ok(),
+            "peer send stream must observe STOP_SENDING after abandonment: {stopped:?}"
+        );
+        assert!(
+            matches!(
+                late_reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "abandoned late-reply callback must be dropped without settling"
         );
     }
 }

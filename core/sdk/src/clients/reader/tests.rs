@@ -1246,11 +1246,18 @@ async fn given_a_session_change_when_closing_with_an_undecoded_start_without_a_h
     fed.assign(&[PARTITION]);
     fed.progress().see_owner(PARTITION, REPLACED_OWNER);
     fed.progress().lose_owners();
+    fed.progress()
+        .record_uncertain_read(PARTITION, SEEK_OFFSET..=SEEK_OFFSET + 1);
     fed.progress().remember_undecoded(Checkpoint::new(
         PARTITION,
         SEEK_OFFSET,
         PartitionContext::default(),
     ));
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], INSTALLED_OWNER)],
+    );
     cluster.script(
         &endpoint(PRIMARY),
         GET_CONSUMER_OFFSET_CODE,
@@ -1267,7 +1274,10 @@ async fn given_a_session_change_when_closing_with_an_undecoded_start_without_a_h
             stores[0].header.owner_generation,
             stores[0].header.minimum_metadata_op
         ),
-        (0, INSTALLED_OWNER.metadata_op)
+        (
+            INSTALLED_OWNER.owner_generation,
+            INSTALLED_OWNER.metadata_op
+        )
     );
 }
 

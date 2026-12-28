@@ -182,7 +182,7 @@ The default automatic policy stores every 10,000 messages or five seconds, after
 
 `CommitPolicy::OnRead` submits offsets with the read and can advance them before processing. The consumer refuses this policy with a client-side encryptor because decryption can fail after the store. Use manual or automatic commits instead.
 
-Always await `consumer.shutdown()` before dropping it. With `Auto`, shutdown returns an error if an offset store fails or the drain exceeds `offset_drain_timeout`. A zero timeout skips the wait. With `OnRead`, shutdown rewinds to the last delivered message. The consumer still leaves the group if a store fails. See [Deferred polling](/docs/sdk/deferred-polling) for the shared contract.
+Always await `consumer.shutdown()` before dropping it. With `Auto`, shutdown returns an error if an offset store fails or the drain exceeds `offset_drain_timeout`. A zero timeout skips the wait. With `OnRead`, shutdown rewinds to the last delivered message. Shutdown still tries to leave the group if a store fails and logs any leave error. See [Deferred polling](/docs/sdk/deferred-polling) for the shared contract.
 
 ### Read errors
 

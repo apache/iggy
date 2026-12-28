@@ -65,7 +65,8 @@ tokio::task_local! {
 }
 
 /// Runs an HTTP message write under `deadline`, tracking whether the request body has left the
-/// client. A 2xx response confirms the write even if reading or decoding the confirmations fails.
+/// client. A 201 Created response confirms the write even if reading or decoding the
+/// confirmations fails.
 pub(crate) async fn track_http_write(
     send: impl Future<Output = Result<SendMessagesResponse, IggyError>>,
     deadline: impl Future<Output = ()>,
@@ -875,15 +876,12 @@ impl HttpClient {
                 )
             };
             let result = request.send().await;
-            let is_507 = result
-                .as_ref()
-                .is_ok_and(|response| response.status() == StatusCode::INSUFFICIENT_STORAGE);
-            if result
-                .as_ref()
-                .is_ok_and(|response| response.status().is_success())
-            {
+            let status = result.as_ref().ok().map(Response::status);
+            let is_507 = status == Some(StatusCode::INSUFFICIENT_STORAGE);
+            let is_other_2xx = status.is_some_and(|s| s.is_success() && s != StatusCode::CREATED);
+            if status == Some(StatusCode::CREATED) {
                 *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
-            } else if !is_507 && !may_have_committed(&result) {
+            } else if !is_507 && !is_other_2xx && !may_have_committed(&result) {
                 *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
             }
             if !matches!(strategy.handle(&result), Some(Retryable::Transient)) {

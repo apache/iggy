@@ -114,6 +114,12 @@ impl Entry {
     }
 }
 
+/// Whether two identifiers could refer to the same stream or topic (either identical, or one
+/// numeric and one named). Two distinct numeric IDs or two distinct names cannot alias.
+fn may_alias_id(left: &Identifier, right: &Identifier) -> bool {
+    left == right || left.kind != right.kind
+}
+
 /// The routes of one topic as its caller spelled it, by partition.
 type TopicRoutes = HashMap<u32, Entry>;
 
@@ -165,6 +171,13 @@ impl RouteCache {
                 }
             }
         }
+        let max_metadata_op = details
+            .partitions
+            .iter()
+            .map(|partition| partition.context.metadata_op)
+            .max()
+            .unwrap_or(0);
+        let mut verified_aliases = Vec::new();
         for partition in &details.partitions {
             let context = partition.context;
             let Some(aliases) = self.incarnation_spellings.get(&context.incarnation) else {
@@ -174,25 +187,42 @@ impl RouteCache {
                 if stream == stream_id && topic == topic_id {
                     continue;
                 }
-                if let Some(entry) = self
-                    .streams
-                    .get_mut(stream)
-                    .and_then(|topics| topics.get_mut(topic))
-                    .and_then(|routes| routes.get_mut(&partition.id))
-                    && entry.cached.route.incarnation == context.incarnation
-                    && entry.cached.route.metadata_op <= context.metadata_op
-                    && entry.cached.route.partitions_count != details.partitions_count
+                if !verified_aliases
+                    .iter()
+                    .any(|(s, t)| s == stream && t == topic)
+                    && self
+                        .streams
+                        .get(stream)
+                        .and_then(|topics| topics.get(topic))
+                        .and_then(|routes| routes.get(&partition.id))
+                        .is_some_and(|entry| entry.cached.route.incarnation == context.incarnation)
                 {
-                    entry.stale = true;
+                    verified_aliases.push((stream.clone(), topic.clone()));
+                }
+            }
+        }
+        for (stream, topic) in verified_aliases {
+            if let Some(routes) = self
+                .streams
+                .get_mut(&stream)
+                .and_then(|topics| topics.get_mut(&topic))
+            {
+                for entry in routes.values_mut() {
+                    if entry.cached.route.metadata_op <= max_metadata_op
+                        && entry.cached.route.partitions_count != details.partitions_count
+                    {
+                        entry.stale = true;
+                    }
                 }
             }
         }
     }
 
     /// The partition count that the newest usable route of a topic names, unless all usable
-    /// routes of the topic are idle for longer than [`ROUTE_IDLE_MAX`]. The topic can grow
-    /// meanwhile, and the write that looks its idle route up would learn it only after its key
-    /// was mapped with the old count.
+    /// routes of the topic are idle for longer than [`ROUTE_IDLE_MAX`]. Shares counts across
+    /// spellings verified to refer to the same topic through a common partition incarnation, and
+    /// returns `None` to trigger a refresh when an unmatched spelling that could alias this topic
+    /// holds a newer differing count.
     pub(crate) fn partition_count(
         &self,
         stream_id: &Identifier,
@@ -200,41 +230,77 @@ impl RouteCache {
         fence: u64,
         watermark: u64,
     ) -> Option<u32> {
-        let usable = self
-            .topic(stream_id, topic_id)?
+        let own_routes = self.topic(stream_id, topic_id)?;
+        let usable = own_routes
             .values()
             .filter(|entry| entry.is_usable(fence, watermark));
         if !usable.clone().any(|entry| self.confirmed(entry)) {
             return None;
         }
         let newest = usable.max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))?;
-        let incarnation = newest.cached.route.incarnation;
         let mut best = (
             newest.cached.route.metadata_op,
             newest.lookup,
             newest.cached.route.partitions_count,
         );
-        if let Some(spellings) = self.incarnation_spellings.get(&incarnation) {
-            for (alias_stream, alias_topic) in spellings {
-                if alias_stream == stream_id && alias_topic == topic_id {
+        let mut unmatched_newer = Vec::new();
+        for (other_stream, topics) in &self.streams {
+            if !may_alias_id(stream_id, other_stream) {
+                continue;
+            }
+            for (other_topic, other_routes) in topics {
+                if (other_stream == stream_id && other_topic == topic_id)
+                    || !may_alias_id(topic_id, other_topic)
+                {
                     continue;
                 }
-                let Some(routes) = self.topic(alias_stream, alias_topic) else {
-                    continue;
-                };
-                for entry in routes.values() {
-                    if entry.is_usable(fence, watermark)
-                        && entry.cached.route.incarnation == incarnation
-                        && (entry.cached.route.metadata_op, entry.lookup) > (best.0, best.1)
+                let mut matched = false;
+                let mut conflict = false;
+                let mut other_best: Option<(u64, u64, u32)> = None;
+                for (&partition_id, entry) in other_routes {
+                    if !entry.is_usable(fence, watermark) {
+                        continue;
+                    }
+                    let candidate = (
+                        entry.cached.route.metadata_op,
+                        entry.lookup,
+                        entry.cached.route.partitions_count,
+                    );
+                    if other_best
+                        .is_none_or(|current| (candidate.0, candidate.1) > (current.0, current.1))
                     {
-                        best = (
-                            entry.cached.route.metadata_op,
-                            entry.lookup,
-                            entry.cached.route.partitions_count,
-                        );
+                        other_best = Some(candidate);
+                    }
+                    if let Some(ours) = own_routes
+                        .get(&partition_id)
+                        .filter(|own_entry| own_entry.is_usable(fence, watermark))
+                    {
+                        if ours.cached.route.incarnation != 0
+                            && ours.cached.route.incarnation == entry.cached.route.incarnation
+                        {
+                            matched = true;
+                        } else {
+                            conflict = true;
+                        }
                     }
                 }
+                let Some(other_best) = other_best else {
+                    continue;
+                };
+                if matched && !conflict {
+                    if (other_best.0, other_best.1) > (best.0, best.1) {
+                        best = other_best;
+                    }
+                } else if !conflict {
+                    unmatched_newer.push((other_best.0, other_best.2));
+                }
             }
+        }
+        if unmatched_newer
+            .into_iter()
+            .any(|(metadata_op, count)| metadata_op > best.0 && count != best.2)
+        {
+            return None;
         }
         Some(best.2)
     }
@@ -1370,5 +1436,82 @@ mod tests {
         assert_eq!(topics.len(), 1);
         assert!(cache.usable(&key(0), FENCE, METADATA_OP).is_some());
         assert_eq!(cached_routes(&cache), MAX_CACHED_ROUTES);
+    }
+
+    #[test]
+    fn given_a_grown_topic_when_aliases_share_a_partition_incarnation_should_share_the_newer_count()
+    {
+        let mut cache = RouteCache::default();
+        let by_id = key(0);
+        let by_name = PartitionKey {
+            topic_id: Identifier::named("events").unwrap(),
+            ..key(0)
+        };
+        let initial = PartitionEpochRouteResponse {
+            partitions_count: 2,
+            ..answer(INCARNATION, METADATA_OP, 1, 0)
+        };
+        cache.merge(&by_id, initial, FENCE).unwrap();
+        cache.merge(&by_name, initial, FENCE).unwrap();
+
+        let added_partition = PartitionKey {
+            partition_id: 2,
+            ..by_name.clone()
+        };
+        let grown = PartitionEpochRouteResponse {
+            incarnation: INCARNATION + 10,
+            metadata_op: METADATA_OP + 5,
+            partitions_count: 4,
+            ..initial
+        };
+        cache.merge(&added_partition, grown, FENCE).unwrap();
+
+        assert_eq!(
+            cache.partition_count(&by_id.stream_id, &by_id.topic_id, FENCE, METADATA_OP),
+            Some(4),
+            "verified alias sharing partition 0 incarnation must see the grown partition count"
+        );
+        assert_eq!(
+            cache.partition_count(&by_name.stream_id, &by_name.topic_id, FENCE, METADATA_OP),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn given_a_grown_topic_when_aliases_have_disjoint_partitions_should_refresh_the_older_count() {
+        let mut cache = RouteCache::default();
+        let by_id = key(0);
+        let by_name_other_partition = PartitionKey {
+            topic_id: Identifier::named("events").unwrap(),
+            partition_id: 1,
+            ..key(0)
+        };
+        let initial = PartitionEpochRouteResponse {
+            partitions_count: 2,
+            ..answer(INCARNATION, METADATA_OP, 1, 0)
+        };
+        cache.merge(&by_id, initial, FENCE).unwrap();
+        let grown = PartitionEpochRouteResponse {
+            incarnation: INCARNATION + 10,
+            metadata_op: METADATA_OP + 5,
+            partitions_count: 4,
+            ..initial
+        };
+        cache.merge(&by_name_other_partition, grown, FENCE).unwrap();
+
+        assert_eq!(
+            cache.partition_count(&by_id.stream_id, &by_id.topic_id, FENCE, METADATA_OP),
+            None,
+            "disjoint potential alias with a newer count must force a refresh of the older count"
+        );
+        assert_eq!(
+            cache.partition_count(
+                &by_name_other_partition.stream_id,
+                &by_name_other_partition.topic_id,
+                FENCE,
+                METADATA_OP
+            ),
+            Some(4)
+        );
     }
 }

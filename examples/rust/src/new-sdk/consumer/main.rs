@@ -130,7 +130,7 @@ async fn resume_partition(
     client: &IggyClient,
     consumer: &mut IggyConsumer,
     error: ReadError,
-) -> Result<(), IggyError> {
+) -> Result<(), Box<dyn Error>> {
     let Some(partition_id) = error.partition_id else {
         return Ok(());
     };
@@ -139,7 +139,14 @@ async fn resume_partition(
         return Ok(());
     }
     if error.is_lasting_refusal() {
-        return Err(error.error);
+        return Err(error.error.into());
+    }
+    if let Some(first_missing) = error.first_missing {
+        return Err(format!(
+            "partition {partition_id} stopped with potentially missing messages starting at offset {first_missing}: {}",
+            error.error
+        )
+        .into());
     }
     let start = match (error.error, error.skip) {
         (
@@ -150,7 +157,7 @@ async fn resume_partition(
             match client.abandon_operation(operation).await {
                 // A lost fetch stops each of its partitions, and the first abandon frees them all.
                 Ok(()) | Err(IggyError::OperationNotRetained(_)) => {}
-                Err(abandon_error) => return Err(abandon_error),
+                Err(abandon_error) => return Err(abandon_error.into()),
             }
             PollingStrategy::next()
         }
@@ -158,7 +165,8 @@ async fn resume_partition(
         (IggyError::HistoryUnavailable, None) => PollingStrategy::next(),
         _ => return Ok(()),
     };
-    consumer.seek(partition_id, start).await
+    consumer.seek(partition_id, start).await?;
+    Ok(())
 }
 
 fn handle_message(message: &ReceivedMessage) -> anyhow::Result<(), Box<dyn Error>> {

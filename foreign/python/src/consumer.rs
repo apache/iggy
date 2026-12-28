@@ -137,9 +137,12 @@ impl IggyConsumer {
     /// Stores the offset of a checkpoint that this consumer yielded, taken from
     /// `ReceiveMessage.checkpoint()`, which covers every earlier message of its partition.
     /// The write keeps the partition history that delivered the message, so it fails with
-    /// `HistoryUnavailable` (87) after the partition was deleted and created again, and
-    /// with `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner
-    /// changed, instead of committing the offset to the new partition.
+    /// `HistoryUnavailable` (87) after the partition was deleted and created again.
+    /// If the consumer group owner changes while the partition stays assigned, the consumer
+    /// checks the server's stored offset against its starting position, confirmed progress,
+    /// and writes or reads that may have committed. If the offset is consistent, it retries
+    /// under the installed owner; otherwise, conflicting progress ends the assignment and
+    /// fails with `ConsumerGroupPartitionNotOwned` (5009).
     /// A checkpoint of an older generation of its partition, after `seek()` or a new
     /// assignment, or at or below the last commit of its generation, stores nothing.
     /// Raises `IggyError` with `InvalidCommand` (3) under `CommitPolicy.OnRead()` and for a

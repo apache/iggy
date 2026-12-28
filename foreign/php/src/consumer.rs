@@ -113,8 +113,12 @@ impl IggyConsumer {
     /// Pass $`message->checkpoint()` to commit a message after later polls or a rebalance. A
     /// checkpoint of an older generation of its partition, after `seek()` or a new assignment, or
     /// at or below the last commit of its generation, stores nothing. One from a deleted or
-    /// recreated partition fails with `HistoryUnavailable` (87), and one from a previous owner
-    /// fails with `ConsumerGroupPartitionNotOwned` (5009). A checkpoint that this consumer did not
+    /// recreated partition fails with `HistoryUnavailable` (87). If the consumer group owner
+    /// changes while the partition stays assigned, the consumer checks the server's stored offset
+    /// against its starting position, confirmed progress, and writes or reads that may have
+    /// committed. If the offset is consistent, it retries under the installed owner; otherwise,
+    /// conflicting progress ends the assignment and fails with `ConsumerGroupPartitionNotOwned`
+    /// (5009). A checkpoint that this consumer did not
     /// deliver, and every commit under `CommitPolicy::onRead()`, fail with `InvalidCommand` (3).
     /// The call ends at a deadline 10 s after its start, as `PartitionReader::commit()` does.
     pub fn commit(&self, checkpoint: &Checkpoint) -> PhpResult {

@@ -531,7 +531,14 @@ normal reply when the store won. That answer proves the outcome and lifts the bl
 
 `client.abandon_operation(op)` frees the partition without stopping the request or proving what it stored. If a definitive late binary reply already released the block, the call returns `OperationNotRetained(op)`. While a read is retained, `resolve_operation(op)` returns `FetchProgressUncertain` without I/O. `PartitionLaneBlocked` can also name an offset store or delete with an unknown outcome. `resolve_operation` can prove that outcome (see [mutation recovery](#mutation-recovery)).
 
-`PartitionReader` and `IggyConsumer` abandon a lost read and use the next read to check its outcome. They read skipped messages again by offset without committing and hand them over first, unless a different owner now holds the partition and stored progress moved past the lost read's range. A later `Next` read at the expected offset ends recovery because its store fences out the lost read. Without a lost read, the reader accepts a jump in the stored offset.
+On TCP, QUIC and WebSocket, `PartitionReader` and `IggyConsumer` abandon their own lost `OnRead`
+read and use the next read to check its outcome. They read skipped messages again by offset without
+committing and hand them over first, unless a different owner now holds the partition and stored
+progress moved past the lost read's range. A later `Next` read at the expected offset ends recovery
+because its store fences out the lost read. Without a lost read, the reader accepts a jump in the
+stored offset. Over HTTP, a lost `OnRead` reply stops the partition with
+`FetchProgressUncertain(op)` (with `first_missing` when known), and the caller must call
+`abandon_operation(op)` before seeking.
 
 With `OnRead`, `IggyConsumer::store_offset` holds the partition like a seek and moves the reader to the message after the stored offset. Once `shutdown()` starts, new stores fail with `InvalidConfiguration`. Shutdown waits for a store that already started.
 

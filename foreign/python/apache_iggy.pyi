@@ -440,8 +440,11 @@ class Checkpoint:
 
     Get it from `ReceiveMessage.checkpoint()` or `PolledMessages.checkpoint()`, and commit it
     with `PartitionReader.commit()` or `IggyConsumer.commit()`. A commit after the partition was
-    deleted and created again, or after its consumer group owner changed, is refused instead of
-    landing on the new partition.
+    deleted and created again is refused instead of landing on the new partition. If the consumer
+    group owner changed while the partition stayed assigned, the reader or consumer checks the
+    server's stored offset against its own progress and retries under the installed owner only
+    when the offset is consistent; conflicting progress ends the assignment and fails with
+    `ConsumerGroupPartitionNotOwned` (5009).
     """
     @property
     def partition_id(self) -> builtins.int:
@@ -4263,8 +4266,10 @@ class IggyClient:
         polls that commit offsets and offset writes on this partition. Reads from an explicit
         offset without auto-commit still work. A definitive late binary reply or
         `abandon_operation()` releases the block. Cancelling an `OnRead` poll after sending
-        its request blocks the same operations,
-        so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
+        its request blocks the same operations while the outcome stays unknown. If the server
+        committed the batch before cancellation took effect or a late reply settles the
+        request, the block clears with no further error, so a later `Next` poll can skip that
+        batch. `CommitPolicy.Auto` raises `IggyError`
         with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
 
         To read on, pass `polled.continuation()` as the next `polling_strategy`. The poll is
@@ -4598,9 +4603,12 @@ class IggyConsumer:
         Stores the offset of a checkpoint that this consumer yielded, taken from
         `ReceiveMessage.checkpoint()`, which covers every earlier message of its partition.
         The write keeps the partition history that delivered the message, so it fails with
-        `HistoryUnavailable` (87) after the partition was deleted and created again, and
-        with `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner
-        changed, instead of committing the offset to the new partition.
+        `HistoryUnavailable` (87) after the partition was deleted and created again.
+        If the consumer group owner changes while the partition stays assigned, the consumer
+        checks the server's stored offset against its starting position, confirmed progress,
+        and writes or reads that may have committed. If the offset is consistent, it retries
+        under the installed owner; otherwise, conflicting progress ends the assignment and
+        fails with `ConsumerGroupPartitionNotOwned` (5009).
         A checkpoint of an older generation of its partition, after `seek()` or a new
         assignment, or at or below the last commit of its generation, stores nothing.
         Raises `IggyError` with `InvalidCommand` (3) under `CommitPolicy.OnRead()` and for a

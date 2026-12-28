@@ -7725,8 +7725,12 @@ class PollOptions final {
  *        to the partition history that delivered it.
  *
  * Only a polled batch makes one. A commit of it after the partition was deleted
- * and created again, or after its consumer group owner changed, is refused
- * instead of landing on the new partition.
+ * and created again is refused instead of landing on the new partition. If the
+ * consumer group owner changed while the partition stayed assigned, a reader or
+ * consumer commit checks the server's stored offset against its own progress and
+ * retries under the installed owner only when the offset is consistent;
+ * conflicting progress ends the assignment and fails with
+ * ConsumerGroupPartitionNotOwned (5009).
  */
 class Checkpoint final {
   public:

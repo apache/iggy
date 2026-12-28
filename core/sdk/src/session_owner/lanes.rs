@@ -480,9 +480,8 @@ impl SessionOwner {
         });
         if let Some(block) = abandoned_fetch {
             drop(lanes);
-            let link = block.link.get().and_then(Weak::upgrade);
-            if let Some(Link::Mux(mux)) = link.as_deref() {
-                mux.forget_cancelled(op);
+            if let Some(link) = block.link.get().and_then(Weak::upgrade) {
+                link.forget_cancelled(op);
             }
             return Ok(());
         }
@@ -554,14 +553,17 @@ impl LaneTicket {
 
     /// Whether this ticket already holds the exact mutation and progress lanes
     /// required by `key` and `progress`.
-    pub(crate) fn matches_lanes(&self, key: Option<LaneKey>, progress: &[LaneKey]) -> bool {
+    pub(crate) fn matches_lanes(
+        &self,
+        key: Option<LaneKey>,
+        progress: impl IntoIterator<Item = LaneKey>,
+    ) -> bool {
         self.key == key
-            && self.progress.len() == progress.len()
             && self
                 .progress
                 .iter()
-                .zip(progress)
-                .all(|(ticket, expected)| ticket.key == Some(*expected))
+                .map(|ticket| ticket.key)
+                .eq(progress.into_iter().map(Some))
     }
 
     /// Reserves client-wide capacity before allocating a request id. Reads and

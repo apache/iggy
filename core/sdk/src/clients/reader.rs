@@ -480,8 +480,10 @@ impl PartitionReader {
         }
         let start = self.timestamp_as_offset(partition, start).await?;
         if start.kind != PollingKind::Offset {
-            let _: Option<u64> = progress.seek(partition, start);
-            return Ok(());
+            return progress
+                .seek_in(partition, start, hold.assignment())
+                .map(drop)
+                .ok_or(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
         }
         // A seek to offset 0 deletes the stored offset, and a seek above 0 stores the offset
         // before it. Both carry the history of a continuation, else that of the last message

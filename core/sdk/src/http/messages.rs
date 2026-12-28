@@ -31,7 +31,7 @@ use iggy_common::PollOptions;
 use iggy_common::SendMessagesConfirmations;
 use iggy_common::Sizeable;
 use iggy_common::binary_deadline_in_force;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use tokio::time::{Instant, timeout_at};
 
 #[async_trait]
@@ -196,7 +196,9 @@ impl HttpClient {
                         return Err(IggyError::HistoryUnavailable);
                     }
                 }
-                result => return result,
+                Ok(response) if response.status() == StatusCode::CREATED => return Ok(response),
+                Ok(_) => return Err(IggyError::TransientNotCommitted),
+                Err(error) => return Err(error),
             }
         }
     }

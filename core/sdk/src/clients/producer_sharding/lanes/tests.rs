@@ -257,6 +257,28 @@ fn given_a_blocked_resend_when_the_first_attempt_is_uncertain_should_hold_later_
     );
 }
 
+#[tokio::test]
+async fn given_lane_blocked_failures_when_reporting_to_callback_should_preserve_uncertain_count_and_blocker_id()
+ {
+    let (err_tx, err_rx) = flume::unbounded();
+    let msg = batch(Identifier::numeric(1).unwrap(), "a", None);
+    let mut uncertain_error = send_failed(IggyError::LaneBlocked(7));
+    if let IggyError::ProducerSendFailed { uncertain, .. } = &mut uncertain_error {
+        *uncertain = 1;
+    }
+    let (unsent_error, _) = super::next_failure(&uncertain_error).unwrap();
+
+    super::report_failure(uncertain_error, &msg, &err_tx).await;
+    super::report_failure(unsent_error, &msg, &err_tx).await;
+
+    let first = err_rx.recv_async().await.unwrap();
+    let second = err_rx.recv_async().await.unwrap();
+    assert_eq!(*first.cause, IggyError::LaneBlocked(7));
+    assert_eq!(first.uncertain, 1);
+    assert_eq!(*second.cause, IggyError::LaneBlocked(7));
+    assert_eq!(second.uncertain, 0);
+}
+
 fn missing_partition(partition_id: u32) -> IggyError {
     IggyError::PartitionNotFound(
         partition_id as usize,

@@ -401,3 +401,28 @@ async fn given_a_direct_http_send_when_created_has_unreadable_confirmations_shou
         assert_eq!(result.unwrap().confirmations, []);
     }
 }
+
+#[tokio::test]
+async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncertain_send() {
+    for reply in [
+        Reply::text(200, "<html>proxy</html>"),
+        Reply::text(202, r#"{"confirmations":[]}"#),
+        Reply::text(204, ""),
+    ] {
+        let server = ScriptedServer::start(vec![reply]).await;
+        let producer = producer_on(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let result = producer
+            .send_with_partitioning(
+                vec![message(b"unknown")],
+                Some(Arc::new(Partitioning::balanced())),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(IggyError::ProducerSendFailed {
+            ref cause, uncertain: 1, ..
+        }) if **cause == IggyError::TransientNotCommitted),
+            "{result:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}

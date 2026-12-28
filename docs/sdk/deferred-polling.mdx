@@ -39,7 +39,7 @@ A one-shot poll rejects an automatic policy because it has no continuing process
 
 The Rust automatic policy defaults to every 10,000 messages or five seconds, whichever happens first, after processing. It also stores progress on close, shutdown and partition revocation. Processing counts when the application requests the next item, a handler succeeds, or the reader closes. Marked progress supports applications that finish work concurrently. Do not close a reader as if processing succeeded after a failed handler.
 
-With automatic commits, Python and PHP `shutdown()` and C++ `Close()` raise an exception if the final offset store fails or exceeds the drain timeout. The consumer still leaves the group. A zero drain timeout skips the final flush.
+With automatic commits, Python and PHP `shutdown()` and C++ `Close()` raise an exception if the final offset store fails or exceeds the drain timeout. Shutdown still tries to leave the group and logs any leave error. A zero drain timeout skips the final flush.
 
 ## Cancellation and uncertain results
 

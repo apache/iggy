@@ -299,7 +299,7 @@ impl Worker {
         let mut undecoded = Vec::with_capacity(kept.len());
         for (sent, generation, section) in kept {
             let Some(encryptor) = self.config.encryptor.clone() else {
-                let moved = self.advance(sent, &section);
+                let moved = self.advance(sent, generation, &section);
                 undecoded.push((moved, generation, section));
                 continue;
             };
@@ -314,7 +314,7 @@ impl Worker {
             };
             match decrypt_messages(&encryptor, &mut polled) {
                 Ok(()) => {
-                    let _: bool = self.advance(sent, &section);
+                    let _: bool = self.advance(sent, generation, &section);
                 }
                 Err((index, failed, error)) => {
                     let rewind = sent == self.position(partition);

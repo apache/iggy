@@ -20,6 +20,7 @@
 use super::super::progress::OwnerVerifyResult;
 use super::*;
 use crate::http::scripted_server::{Reply as HttpReply, ScriptedServer};
+use iggy_binary_protocol::codes::GET_PARTITION_EPOCH_ROUTE_CODE;
 
 #[tokio::test]
 async fn given_a_lost_read_when_a_later_commit_rules_it_out_should_not_accept_its_old_range() {
@@ -654,4 +655,197 @@ async fn given_a_lost_seek_reply_when_the_assignment_has_returned_should_not_cre
         progress.verify_owner_offset(PARTITION, generation, token, Some(SEEK_OFFSET - 1)),
         OwnerVerifyResult::Ended(_)
     ));
+}
+
+#[tokio::test]
+async fn given_two_owner_changes_when_committing_a_lower_checkpoint_should_keep_the_higher_offset()
+{
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    let progress = fed.progress();
+    progress.see_owner(PARTITION, REPLACED_OWNER);
+    progress.observe_initial_stored(PARTITION, None);
+    let high = fed.checkpoint(PARTITION, STORED_OFFSET, REPLACED_OWNER);
+    let low = fed.checkpoint(PARTITION, LOWER_OFFSET, REPLACED_OWNER);
+    for (owner, stored, checkpoint) in [
+        (NEW_OWNER, None, high),
+        (CURRENT_OWNER, Some(STORED_OFFSET), low),
+    ] {
+        progress.lose_owners();
+        cluster.install_owner(owner);
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(PARTITION, &[], owner)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(PARTITION, stored)],
+        );
+        progress.commit(checkpoint).await.unwrap();
+    }
+    assert_eq!(stored_offsets(&cluster), [STORED_OFFSET]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_empty_timestamp_probe_when_the_partition_returns_should_reject_the_stale_seek() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(committing(builder_on(client, group())));
+    fed.assign(&[PARTITION]);
+    let shared = Arc::clone(&fed.reader.shared);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], REPLACED_OWNER)],
+    );
+    cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+    let reassign = async {
+        eventually("timestamp probe sent", || {
+            cluster.count(POLL_MESSAGES_DEFERRED_CODE) == 1
+        })
+        .await;
+        shared.progress.assign(&[], &[]);
+        shared.progress.assign(&[PARTITION], &[]);
+        cluster.release(POLL_MESSAGES_DEFERRED_CODE);
+    };
+    let start = PollingStrategy::timestamp(iggy_common::IggyTimestamp::from(42_u64));
+    let (result, ()) = tokio::join!(fed.reader.seek(PARTITION, start), reassign);
+    assert!(matches!(
+        result,
+        Err(IggyError::ConsumerGroupPartitionNotOwned(..))
+    ));
+    assert_eq!(fed.progress().take_seeks(), []);
+}
+
+#[tokio::test]
+async fn given_a_lost_first_explicit_on_read_when_another_member_advanced_should_not_rewind_on_close()
+ {
+    const EXPLICIT_START: u64 = 10;
+    const OTHER_MEMBER_OFFSET: u64 = 50;
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(builder_on(client, group())));
+    fed.assign(&[PARTITION]);
+    fed.progress()
+        .record_uncertain_read(PARTITION, EXPLICIT_START..=EXPLICIT_START + 1);
+    fed.progress().remember_undecoded(Checkpoint::new(
+        PARTITION,
+        EXPLICIT_START,
+        PartitionContext::default(),
+    ));
+    cluster.install_owner(CURRENT_OWNER);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(PARTITION, Some(OTHER_MEMBER_OFFSET))],
+    );
+
+    fed.reader.close().await.unwrap();
+
+    assert!(
+        stored_offsets(&cluster).is_empty(),
+        "close must not rewind past a lost explicit read when another member moved the offset"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_lost_seek_reply_before_delivery_when_another_member_advanced_should_not_restore_on_close()
+ {
+    const BEFORE: u64 = 5;
+    const TARGET: u64 = 20;
+    const OTHER_MEMBER_OFFSET: u64 = 50;
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(committing(builder_on(client, group())));
+    fed.assign(&[PARTITION]);
+    cluster.install_owner(REPLACED_OWNER);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [
+            polled_answer_in(PARTITION, &[], REPLACED_OWNER),
+            polled_answer_in(PARTITION, &[], CURRENT_OWNER),
+        ],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [
+            lookup_answer(PARTITION, Some(BEFORE)),
+            lookup_answer(PARTITION, Some(OTHER_MEMBER_OFFSET)),
+        ],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        STORE_CONSUMER_OFFSET_CODE,
+        [Answer::Silence],
+    );
+
+    let sought = fed
+        .reader
+        .seek(PARTITION, PollingStrategy::offset(TARGET))
+        .await;
+    assert!(matches!(sought, Err(IggyError::OperationUncertain(_))));
+
+    cluster.install_owner(CURRENT_OWNER);
+    fed.reader.close().await.unwrap();
+
+    assert_eq!(
+        stored_offsets(&cluster),
+        [TARGET - 1],
+        "only the lost seek store may have been sent; close must not restore over another member"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expires_should_abandon_it()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(
+        standalone_on(client, [PARTITION])
+            .options(auto(Some(CommitEvery::Message), CommitAfter::Delivery)),
+    );
+    let client_lock = fed.reader.config.client.clone();
+    // Prime the partition route so the first store attempt goes out immediately, then stall the
+    // retry lookup triggered after the store becomes uncertain and hits `NotPrimary`.
+    let _: Option<u64> = fed.progress().stored_offset(PARTITION).await.unwrap();
+    let initial_lookups = cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
+    cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
+    cluster.script(
+        &endpoint(PRIMARY),
+        STORE_CONSUMER_OFFSET_CODE,
+        [
+            Answer::Refuse(IggyError::TransientNotCommitted),
+            Answer::Refuse(IggyError::NotPrimary),
+        ],
+    );
+    fed.reader.count(
+        fed.checkpoint(PARTITION, DELIVERED_OFFSET, CONTEXT),
+        1,
+        true,
+    );
+    eventually("retry lookup started", || {
+        cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) > initial_lookups
+    })
+    .await;
+    let op = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
+        .header
+        .request;
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let result = timeout(Duration::from_secs(2), fed.reader.flush_until(deadline))
+        .await
+        .expect(
+            "flush_until must finish by the drain deadline without waiting for the stalled lookup",
+        );
+    assert_eq!(result, Err(IggyError::OperationUncertain(op)));
+    assert!(
+        !client_lock.read().await.retains_operation(op).await,
+        "expired retry lookup must return OperationUncertain so abandon_unknown frees the lane"
+    );
+    cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
 }

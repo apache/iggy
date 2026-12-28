@@ -518,16 +518,19 @@ impl Progress {
         (activity.active == 0).then_some(activity.seq)
     }
 
-    fn begin_store_activity(&self, partition: u32) -> StoreActivityGuard<'_> {
+    fn begin_store_activity(&self, partition: u32) -> Option<StoreActivityGuard<'_>> {
+        if self.consumer.kind != ConsumerKind::ConsumerGroup {
+            return None;
+        }
         let mut generations = self.generations();
         let entry = generations.store_activity.entry(partition).or_default();
         entry.active = entry.active.saturating_add(1);
         entry.seq = entry.seq.wrapping_add(1);
         drop(generations);
-        StoreActivityGuard {
+        Some(StoreActivityGuard {
             progress: self,
             partition,
-        }
+        })
     }
 
     /// Checks a stored offset lookup run by the worker after an ownership change. Drops the
@@ -1117,7 +1120,7 @@ impl Progress {
                 counted.checkpoint = checkpoint;
                 counted.since_store = 0;
             } else if generation(&checkpoint) == generation(&previous)
-                && (!same_incarnation_and_owner(previous.context(), checkpoint.context())
+                && (previous.context().incarnation != checkpoint.context().incarnation
                     || checkpoint.offset() > previous.offset())
             {
                 counted.checkpoint = checkpoint;
@@ -1486,32 +1489,8 @@ impl Progress {
                 let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
-        let restores = std::mem::take(&mut self.generations().restores);
-        for (&partition_id, &before) in &restores {
-            // A known batch or a delivered message names the rewind.
-            if self.blocked.contains_key(&partition_id)
-                || owned.is_some_and(|owned| !owned.contains(&partition_id))
-                || rewound_partitions.contains(&partition_id)
-                || self.delivered_here(partition_id).is_some()
-            {
-                continue;
-            }
-            // An offset at or past the start of a lost read shows that the read stored, so the
-            // offset moves before that start.
-            let start = self
-                .undecoded
-                .get(&partition_id)
-                .map(|start| *start)
-                .filter(|start| before.is_some_and(|before| before >= start.offset()))
-                .unwrap_or_else(|| {
-                    let resume = before.map_or(0, |before| before.saturating_add(1));
-                    Checkpoint::new(partition_id, resume, PartitionContext::default())
-                });
-            if let Err(error) = self.abandon_unknown(self.rewind_before(start).await).await {
-                error!(partition_id, ?before, %error, "Failed to restore the offset from before a seek write");
-                let _: &mut IggyError = failure.get_or_insert(error);
-            }
-        }
+        let (restored, restore_failure) = self.rewind_restores(owned, &rewound_partitions).await;
+        failure = failure.or(restore_failure);
         let undecoded: Vec<_> = self.undecoded.iter().map(|entry| *entry.value()).collect();
         for start in undecoded {
             let partition_id = start.partition_id();
@@ -1519,7 +1498,7 @@ impl Progress {
             // A known batch or a delivered message names the rewind of a start without a history.
             if self.blocked.contains_key(&partition_id)
                 || owned.is_some_and(|owned| !owned.contains(&partition_id))
-                || restores.contains_key(&partition_id)
+                || restored.contains(&partition_id)
                 || (without_history && rewound_partitions.contains(&partition_id))
                 || self.delivered_here(partition_id).is_some_and(|delivered| {
                     without_history
@@ -1549,6 +1528,51 @@ impl Progress {
         }
         let store_failure = self.store_unstored_delivered(owned).await;
         failure.or(store_failure).map_or(Ok(()), Err)
+    }
+
+    async fn rewind_restores(
+        &self,
+        owned: Option<&[u32]>,
+        rewound_partitions: &BTreeSet<u32>,
+    ) -> (BTreeSet<u32>, Option<IggyError>) {
+        let mut failure = None;
+        let restores = std::mem::take(&mut self.generations().restores);
+        for (&partition_id, &before) in &restores {
+            // A known batch or a delivered message names the rewind.
+            if self.blocked.contains_key(&partition_id)
+                || owned.is_some_and(|owned| !owned.contains(&partition_id))
+                || rewound_partitions.contains(&partition_id)
+                || self.delivered_here(partition_id).is_some()
+            {
+                continue;
+            }
+            // An offset at or past the start of a lost read shows that the read stored, so the
+            // offset moves before that start.
+            let start = self
+                .undecoded
+                .get(&partition_id)
+                .map(|start| *start)
+                .filter(|start| before.is_some_and(|before| before >= start.offset()))
+                .unwrap_or_else(|| {
+                    let resume = before.map_or(0, |before| before.saturating_add(1));
+                    Checkpoint::new(partition_id, resume, PartitionContext::default())
+                });
+            let assignment = self.assignment(partition_id, start.stamp());
+            let result = if self.consumer.kind == ConsumerKind::ConsumerGroup
+                && start.context() == PartitionContext::default()
+            {
+                self.rewind_group_restore(start).await
+            } else {
+                self.rewind_before(start).await
+            };
+            if let Err(error) = self.abandon_unknown(result).await
+                && !self.ended_by_other_member(partition_id, assignment, &error)
+            {
+                error!(partition_id, ?before, %error, "Failed to restore the offset from before a seek write");
+                let _: &mut IggyError = failure.get_or_insert(error);
+            }
+        }
+        (restores.into_keys().collect(), failure)
     }
 
     /// The last step of [`Self::rewind`]: stores each delivered position that no commit covers.
@@ -1672,7 +1696,7 @@ impl Progress {
     /// Deletes the stored offset of `partition_id`. For `None` the server resolves the
     /// partition, so every commit record goes.
     pub(crate) async fn delete_offset(&self, partition_id: Option<u32>) -> Result<(), IggyError> {
-        let _activity = partition_id.map(|partition| self.begin_store_activity(partition));
+        let _activity = partition_id.and_then(|partition| self.begin_store_activity(partition));
         // Cancellation can hide a committed delete, so a later store must reach the server.
         match partition_id {
             Some(partition_id) => {
@@ -1791,25 +1815,146 @@ impl Progress {
     }
 
     fn commit_covers(&self, checkpoint: &Checkpoint) -> bool {
-        self.last_committed(checkpoint.partition_id())
-            .is_some_and(|committed| {
-                committed.stamp() == checkpoint.stamp()
-                    && same_incarnation_and_owner(committed.context(), checkpoint.context())
-                    && checkpoint.offset() <= committed.offset()
-            })
+        let partition = checkpoint.partition_id();
+        self.last_committed(partition).is_some_and(|committed| {
+            committed.stamp().is_some()
+                && committed.stamp() == checkpoint.stamp()
+                && committed.context().incarnation == checkpoint.context().incarnation
+                && checkpoint.offset() <= committed.offset()
+                && (committed.context().owner_generation == checkpoint.context().owner_generation
+                    || (committed.context().owner_generation > 0
+                        && checkpoint.context().owner_generation > 0
+                        && !self.is_stale(partition, checkpoint.context())
+                        && !self.needs_owner_verification(partition)))
+        })
     }
 
     /// A start without a history names no known message: a read from past the end of the
     /// partition stores nothing, and the server refuses a store past its last message. So the
     /// offset moves back only when the stored offset shows that the read stored.
     async fn rewind_undecoded(&self, start: Checkpoint) -> Result<(), IggyError> {
-        if start.context() == PartitionContext::default() && start.offset() > 0 {
-            let stored = self.stored_offset(start.partition_id()).await?;
-            if stored.is_none_or(|stored| stored < start.offset()) {
-                return Ok(());
+        let partition_id = start.partition_id();
+        if start.context() == PartitionContext::default() {
+            if self.consumer.kind == ConsumerKind::ConsumerGroup {
+                return self.rewind_group_undecoded(start).await;
+            }
+            if start.offset() > 0 {
+                let stored = self.stored_offset(partition_id).await?;
+                if stored.is_none_or(|stored| stored < start.offset()) {
+                    return Ok(());
+                }
             }
         }
         self.rewind_before(start).await
+    }
+
+    /// Verifies the current group owner before rewinding a lost explicit-offset `OnRead` read
+    /// that has no captured history, requiring the server's stored offset to fall within that
+    /// lost read's range so another member's progress is never overwritten.
+    async fn rewind_group_undecoded(&self, start: Checkpoint) -> Result<(), IggyError> {
+        let partition = start.partition_id();
+        let assignment = self.assignment(partition, start.stamp());
+        let (installed, stored) = self
+            .verify_group_rewind(partition, assignment, start.offset())
+            .await?;
+        let Some(stored_offset) = stored.filter(|offset| *offset >= start.offset()) else {
+            return Ok(());
+        };
+        let in_lost_range = {
+            let generations = self.generations();
+            generations.joined.get(&partition).copied() == assignment
+                && generations
+                    .ownership
+                    .get(&partition)
+                    .and_then(|record| record.uncertain_read.as_ref())
+                    .is_some_and(|range| range.contains(&stored_offset))
+        };
+        if !in_lost_range {
+            let _: Option<u64> = self.end_assignment(
+                partition,
+                assignment,
+                Some(stored_offset),
+                Some(PollingStrategy::next()),
+            );
+            return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
+        }
+        self.apply_verified_rewind(partition, start.offset(), installed, Some(stored_offset))
+            .await
+    }
+
+    /// Verifies the current group owner before restoring the pre-seek offset after a lost seek
+    /// write, requiring the server's stored offset to match a possible outcome of this assignment
+    /// so another member's progress is never overwritten.
+    async fn rewind_group_restore(&self, start: Checkpoint) -> Result<(), IggyError> {
+        let partition = start.partition_id();
+        let assignment = self.assignment(partition, start.stamp());
+        let probe_offset = start.offset().saturating_sub(1);
+        let (installed, stored) = self
+            .verify_group_rewind(partition, assignment, probe_offset)
+            .await?;
+        let matches = {
+            let generations = self.generations();
+            generations.joined.get(&partition).copied() == assignment
+                && generations
+                    .ownership
+                    .get(&partition)
+                    .is_some_and(|record| record.allows(stored))
+        };
+        if !matches {
+            let _: Option<u64> =
+                self.end_assignment(partition, assignment, stored, Some(PollingStrategy::next()));
+            return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
+        }
+        self.apply_verified_rewind(partition, start.offset(), installed, stored)
+            .await
+    }
+
+    async fn verify_group_rewind(
+        &self,
+        partition: u32,
+        assignment: Option<u64>,
+        probe_offset: u64,
+    ) -> Result<(PartitionContext, Option<u64>), IggyError> {
+        let lost = IggyError::ConsumerGroupPartitionNotOwned(0, partition);
+        if assignment.is_none() || self.assignment(partition, None) != assignment {
+            return Err(lost);
+        }
+        self.request_refresh();
+        let strategy = PollingStrategy::offset(probe_offset);
+        let installed = tokio::select! {
+            biased;
+            () = self.cancelled() => Err(IggyError::TransientNotAccepted),
+            installed = self.installed_context(partition, &strategy) => installed,
+        }?;
+        if self.assignment(partition, None) != assignment {
+            return Err(lost);
+        }
+        let stored = tokio::select! {
+            biased;
+            () = self.cancelled() => Err(IggyError::TransientNotAccepted),
+            stored = self.stored_offset(partition) => stored,
+        }?;
+        if self.assignment(partition, None) != assignment {
+            return Err(lost);
+        }
+        Ok((installed, stored))
+    }
+
+    async fn apply_verified_rewind(
+        &self,
+        partition: u32,
+        start_offset: u64,
+        installed: PartitionContext,
+        stored: Option<u64>,
+    ) -> Result<(), IggyError> {
+        self.see_verified_owner(partition, installed);
+        if let Some(before) = start_offset.checked_sub(1) {
+            self.store(Checkpoint::new(partition, before, installed))
+                .await
+        } else {
+            self.delete_if_stored(partition, stored, Some(installed), WriteKind::Reposition)
+                .await
+        }
     }
 
     async fn rewind_before(&self, start: Checkpoint) -> Result<(), IggyError> {
@@ -2278,6 +2423,10 @@ pub struct SeekHold {
 }
 
 impl SeekHold {
+    pub(crate) const fn assignment(&self) -> Option<u64> {
+        self.assignment
+    }
+
     async fn target(
         &mut self,
         context: Option<PartitionContext>,
@@ -2313,6 +2462,7 @@ impl SeekHold {
             OwnerResolution::Ready(OffsetMutation::StorePosition(target), stored)
                 if target.context().owner_generation != 0 =>
             {
+                self.progress.observe_initial_stored(partition, stored);
                 self.before = Some(stored);
                 Ok((Some(target.context()), WriteKind::Held(assignment)))
             }
@@ -2358,9 +2508,12 @@ impl SeekHold {
         let assignment = self.assignment;
         let (context, kind) = self.target(context, 0).await?;
         let progress = Arc::clone(&self.progress);
-        let stored = match self.before {
-            Some(stored) => stored,
-            None => progress.stored_offset(partition).await?,
+        let stored = if let Some(stored) = self.before {
+            stored
+        } else {
+            let stored = progress.stored_offset(partition).await?;
+            progress.observe_initial_stored(partition, stored);
+            stored
         };
         self.keep_before(stored);
         self.finish(async move {
@@ -2379,7 +2532,9 @@ impl SeekHold {
     /// it back while nothing was delivered.
     pub(crate) async fn look_up_before(&mut self) -> Result<(), IggyError> {
         if self.before.is_none() && self.needs_before() {
-            self.before = Some(self.progress.stored_offset(self.partition).await?);
+            let stored = self.progress.stored_offset(self.partition).await?;
+            self.progress.observe_initial_stored(self.partition, stored);
+            self.before = Some(stored);
         }
         Ok(())
     }

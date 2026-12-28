@@ -1049,9 +1049,6 @@ impl OperationDriver {
         deadline: Instant,
         is_store: bool,
     ) -> Option<Result<Reply, IggyError>> {
-        if is_store {
-            return Box::pin(self.reply_or_move_store(send, watched, lineage, deadline)).await;
-        }
         let has_watch = watched.is_some();
         let watch = async {
             if let Some((key, route)) = watched {
@@ -1061,26 +1058,7 @@ impl OperationDriver {
         tokio::select! {
             result = send => Some(result),
             () = watch, if has_watch => None,
-        }
-    }
-
-    async fn reply_or_move_store(
-        &self,
-        send: impl Future<Output = Result<Reply, IggyError>>,
-        watched: Option<(&PartitionKey, PartitionEpochRouteResponse)>,
-        lineage: u64,
-        deadline: Instant,
-    ) -> Option<Result<Reply, IggyError>> {
-        let has_watch = watched.is_some();
-        let watch = async {
-            if let Some((key, route)) = watched {
-                self.watch_route(key, route, lineage, deadline).await;
-            }
-        };
-        tokio::select! {
-            result = send => Some(result),
-            () = watch, if has_watch => None,
-            () = Self::store_deadline_reached() => None,
+            () = Self::store_deadline_reached(), if is_store => None,
         }
     }
 
@@ -1299,7 +1277,16 @@ impl OperationDriver {
         let Some(partition) = &call.partition else {
             return Ok(None);
         };
-        match self.route(&partition.key, lineage, call.deadline).await {
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        let looked_up = tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                return Err(Next::Again);
+            }
+            result = self.route(&partition.key, lineage, call.deadline) => result,
+        };
+        match looked_up {
             Ok(route) => Ok(Some(route)),
             Err(error) => Err(call.lookup_failed(error)),
         }
@@ -1406,7 +1393,7 @@ impl OperationDriver {
             // its own, so a committing poll enters its lane as a fetch
             // target does. A fetch that commits nothing guards only the
             // stored offsets that its `Next` targets read.
-            let partitions: Vec<_> = call.fetch.as_ref().map_or_else(
+            let mut partitions: Vec<_> = call.fetch.as_ref().map_or_else(
                 || vec![(call.partition_id(), context.incarnation)],
                 |request| {
                     request
@@ -1420,17 +1407,16 @@ impl OperationDriver {
                         .collect()
                 },
             );
+            partitions.sort_unstable();
             if let Some(ticket) = call.ticket.take() {
-                let mut sorted = partitions.clone();
-                sorted.sort_unstable();
-                let expected_progress: Vec<LaneKey> = sorted
-                    .into_iter()
-                    .map(|(partition_id, incarnation)| LaneKey::Progress {
-                        incarnation,
-                        partition_id,
-                    })
-                    .collect();
-                if ticket.matches_lanes(None, &expected_progress) {
+                let expected =
+                    partitions
+                        .iter()
+                        .map(|&(partition_id, incarnation)| LaneKey::Progress {
+                            incarnation,
+                            partition_id,
+                        });
+                if ticket.matches_lanes(None, expected) {
                     return Ok(ticket);
                 }
                 drop(ticket);
@@ -1448,7 +1434,7 @@ impl OperationDriver {
                 partition_id: call.partition_id(),
             };
             if let Some(ticket) = call.ticket.take() {
-                if ticket.matches_lanes(Some(progress), &[]) {
+                if ticket.matches_lanes(Some(progress), []) {
                     return Ok(ticket);
                 }
                 drop(ticket);
@@ -1471,8 +1457,8 @@ impl OperationDriver {
             };
             if let Some(ticket) = call.ticket.take() {
                 if match key {
-                    Some(_) => ticket.matches_lanes(key, &[progress]),
-                    None => ticket.matches_lanes(Some(progress), &[]),
+                    Some(_) => ticket.matches_lanes(key, [progress]),
+                    None => ticket.matches_lanes(Some(progress), []),
                 } {
                     return Ok(ticket);
                 }
@@ -1484,7 +1470,7 @@ impl OperationDriver {
                 .map_err(Next::Fail)
         } else {
             if let Some(ticket) = call.ticket.take() {
-                if ticket.matches_lanes(key, &[]) {
+                if ticket.matches_lanes(key, []) {
                     return Ok(ticket);
                 }
                 drop(ticket);
@@ -2597,11 +2583,13 @@ impl Call {
         self.retries = retry.saturating_add(1);
         let deadline = self.attempt_deadline();
         let committing = self.committing();
+        let is_store = self.code == STORE_CONSUMER_OFFSET_CODE;
         tokio::select! {
             biased;
             // The refusal of a cancelled call is its answer. The cancel is
             // first, so no attempt starts after it.
             () = committing_cancelled(), if committing => false,
+            () = OperationDriver::store_deadline_reached(), if is_store => false,
             resumed = pause_before_retry(retry, deadline, rand::random()) => resumed,
             () = wake => Instant::now() < deadline,
         }

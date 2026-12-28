@@ -113,7 +113,15 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// * `IggyError::ClientShutdown`: The client has been shut down.
     /// * `IggyError::LaneBlocked`: A retained operation that the consumer does not resolve blocks
     ///   its polls and requires caller recovery.
-    /// * `IggyError::PartitionLaneBlocked` means another committing read on this client blocked the partition. With `CommitPolicy::OnRead`, seek after a definitive late binary reply or `abandon_operation` releases the block. The reader retries its own lost read and recovers the messages it stored.
+    /// * `IggyError::PartitionLaneBlocked`: Another call on this client left a committing read or
+    ///   an offset store or delete of the partition with an unknown outcome. For an offset store
+    ///   or delete, call `resolve_operation` to prove whether the write committed instead of
+    ///   abandoning it first. For a committing read, wait for a definitive late binary reply or
+    ///   call `abandon_operation` to release the block; with `CommitPolicy::OnRead`, seek
+    ///   afterward. On binary transports, the reader retries its own lost `OnRead` read and
+    ///   recovers the messages it stored. Over HTTP, a lost `OnRead` reply stops the partition
+    ///   with `FetchProgressUncertain`, and the caller must call `abandon_operation` before
+    ///   seeking.
     /// * `IggyError::HistoryUnavailable`: The partition has a new history, and it stays stopped
     ///   until the caller seeks.
     /// * `IggyError::Unauthorized`, `IggyError::PartitionNotFound` and the other refusals that a

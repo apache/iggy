@@ -978,3 +978,102 @@ async fn given_an_empty_next_past_a_lost_read_when_closing_should_preserve_anoth
         assert!(stored_offsets(&cluster).is_empty(), "fetch={fetch}");
     }
 }
+
+#[tokio::test]
+async fn given_a_session_refresh_before_a_committing_reply_when_closing_should_rewind_the_batch() {
+    for fetch in [true, false] {
+        let (client, cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) = worker_of(committing(builder_on(client, group())));
+        read_under_the_earlier_owner(&mut worker);
+        let _: Vec<PolledMessages> = next_batches(&mut receiver);
+        let sent = worker.position(0);
+        let completed = if fetch {
+            let mut section = served(0, &[5, 6], 7);
+            section.0.context = EARLIER_OWNER;
+            reply(
+                &worker,
+                2,
+                vec![(0, sent, worker.generation(0))],
+                Ok(sections(&[section])),
+            )
+        } else {
+            let batch =
+                PolledMessages::new(EARLIER_OWNER, 0, 6, 2, vec![message_at(5), message_at(6)]);
+            polled(&worker, FetchKind::Alone, sent, 0, Ok(batch))
+        };
+        assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+        worker.complete(completed);
+        cluster.install_owner(NEW_OWNER);
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(0, &[], NEW_OWNER)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(0, Some(6))],
+        );
+        worker
+            .shared
+            .progress
+            .rewind(next_batches(&mut receiver), None)
+            .await
+            .unwrap();
+        assert_eq!(stored_offsets(&cluster), [4], "fetch={fetch}");
+        assert_eq!(stored_owners(&cluster), [NEW_OWNER.owner_generation]);
+    }
+}
+
+#[tokio::test]
+async fn given_an_explicit_group_start_when_missed_rebalance_advances_offset_should_reject_first_manual_commit()
+ {
+    const START: u64 = 10;
+    const OTHER_MEMBER_OFFSET: u64 = 150;
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, mut receiver) =
+        worker_of(builder_on(client, group()).start(PollingStrategy::offset(START)));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    let client = worker.config.client.clone();
+    let blocked = client.write().await;
+    worker.schedule();
+    assert_eq!(
+        worker.active[&0].kind,
+        FetchKind::Lookup,
+        "explicit group start must capture baseline stored offset before reading"
+    );
+    worker.complete(looked_up(&worker, 0, Ok(false)));
+    assert_eq!(worker.position(0), PollingStrategy::offset(START));
+
+    worker.schedule();
+    let mut section = served(0, &[10, 11], 12);
+    section.0.context = EARLIER_OWNER;
+    let fetch = fetch_of(&worker, 0);
+    worker.complete(reply(
+        &worker,
+        fetch,
+        vec![(0, PollingStrategy::offset(START), worker.generation(0))],
+        Ok(sections(&[section])),
+    ));
+    worker.tasks.abort_all();
+    drop(blocked);
+    let checkpoint = next_batches(&mut receiver)[0].checkpoint().unwrap();
+
+    cluster.install_owner(NEW_OWNER);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], NEW_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(OTHER_MEMBER_OFFSET))],
+    );
+    let result = worker.shared.progress.commit(checkpoint).await;
+    assert!(
+        matches!(result, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
+        "first manual commit after missed rebalance must not overwrite another member's progress: {result:?}"
+    );
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+}
