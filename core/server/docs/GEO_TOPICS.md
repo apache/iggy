@@ -2299,7 +2299,7 @@ The report lists, per partition:
 | `proven_through`                    | P, the last offset that proofs name without a gap from F.       |
 | `cutover_through`                   | Q, the last offset taken. The next send takes the one after it. |
 | `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                      |
-| `conflict_at`                       | The first offset two different proofs bind, when there is one.  |
+| `conflict_at`                       | The first disputed offset, see below. `null` without one.       |
 | `dropped`                           | Each batch left out, with its object, its offsets and why.      |
 | `segments_taken_back`               | Long-term segments taken that the manifest does not list.       |
 | `segments_left`                     | Each long-term segment above the manifest's floor that was not. |
@@ -2322,9 +2322,13 @@ The reasons a batch is dropped: `lost_overlap` (a batch of a higher view, writer
 expected one of its offsets), `past_gap` (an offset before it is not taken),
 `overlaps_proven` (it expected offsets that a proven batch holds), `proven_past_gap` (a
 proof names it past a gap), `invalid_proof` (its proof does not match the batch),
-`proofs_conflict` (two proofs disagree, so nothing is adopted), `adoption_off`, and
-`invalid_producer`. `skipped_objects` lists the fresh objects not read, such as
-`not_self_describing` ones.
+`proofs_conflict` (two proofs bind one offset to different batches, or one proof crosses the
+floor F, so nothing is adopted), `adoption_off`, and `invalid_producer`. `skipped_objects` lists
+the fresh objects not read, such as `not_self_describing` ones.
+
+`conflict_at` is the first offset that two different proofs bind, or the offset after F when a
+proof crosses F: the published segments end inside the batch it proves, so the offsets above F
+that it binds are disputed. The partition is recovered below that offset either way.
 
 The reasons a long-term segment is left: `incomplete` (the bucket lacks its `.log` or a whole
 `.index`), `past_gap` (an offset before it is not taken), `overlaps` (it starts at or below the

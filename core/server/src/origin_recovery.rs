@@ -293,7 +293,9 @@ pub struct PartitionReport {
     pub cutover_through: Option<u64>,
     pub proven_batches: usize,
     pub adopted_batches: usize,
-    /// The first offset two different proofs bind, when there is one.
+    /// The first disputed offset, when there is one: an offset that two
+    /// different proofs bind, or the one after the floor, when a proof
+    /// crosses the floor.
     pub conflict_at: Option<u64>,
     pub dropped: Vec<DroppedReport>,
     /// How many long-term segments that the manifest does not list came
@@ -1809,8 +1811,9 @@ fn log_report(report: &RecoveryReport, key: &str) {
                 topic_id = partition.topic_id,
                 partition_id = partition.partition_id,
                 conflict_at,
-                "two proofs of the retired cluster bind one offset to different batches; the \
-                 partition is recovered below it and nothing after it is adopted"
+                "two proofs of the retired cluster bind one offset to different batches, or one \
+                 proof crosses the published floor; the partition is recovered below the \
+                 disputed offset and nothing after it is adopted"
             );
         }
     }
