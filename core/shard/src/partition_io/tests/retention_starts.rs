@@ -20,9 +20,11 @@
 use super::segment_uploads::{SEALED_SEGMENTS, namespace, pumped, until};
 use super::*;
 use crate::MetadataSubmit;
+use consensus::StateTransferStage;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_common::IggyExpiry;
 use metadata::impls::metadata::StreamsFrontend;
+use partitions::state_transfer::PartitionInstallOutcome;
 
 /// The incarnation the fixture's metadata names.
 const INCARNATION: u64 = 1;
@@ -43,6 +45,26 @@ async fn given_a_voter_trimmed_past_the_floor_when_its_pass_ends_should_report_i
     );
 }
 
+/// The I/O lane finishes a removal after its pass, so a voter that removes
+/// a segment on every pass reports the start the previous removal left before
+/// it starts the next one.
+#[compio::test]
+async fn given_a_removal_on_every_pass_when_the_pass_runs_should_report_the_start_the_last_one_left()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(trimmed_owner_resealed(directory.path(), 0, 1)).await;
+    assert_eq!(sealed_segments(&owner), 1);
+
+    clean(&owner).await;
+
+    assert_eq!(reported_starts(&owner), [SEALED_SEGMENTS]);
+    assert_eq!(
+        local_start(&owner),
+        SEALED_SEGMENTS,
+        "the removal is still on the lane"
+    );
+}
+
 #[compio::test]
 async fn given_a_committed_floor_at_the_start_when_the_pass_ends_should_report_nothing() {
     let directory = tempfile::tempdir().unwrap();
@@ -60,7 +82,7 @@ async fn given_a_trimmed_voter_without_a_policy_when_the_cleaner_asks_should_rep
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(trimmed_owner(directory.path(), 0)).await;
 
-    owner.report_unretained_start(namespace());
+    assert!(owner.report_unretained_start(namespace()));
 
     assert_eq!(reported_starts(&owner), [SEALED_SEGMENTS]);
 }
@@ -89,12 +111,27 @@ async fn given_a_recorded_start_when_an_install_finishes_should_retract_it() {
     let owner = Box::pin(trimmed_owner(directory.path(), 0)).await;
     let streams = owner.plane.metadata().mux_stm.streams();
     streams.seed_cluster_report(start_report(SEALED_SEGMENTS), 99);
-
     {
         let partitions = owner.plane.partitions();
-        let partition = partitions.get_by_ns(&namespace()).unwrap();
-        owner.retract_retention_start(namespace(), partition);
+        let consensus = partitions.get_by_ns(&namespace()).unwrap().consensus();
+        for stage in [
+            StateTransferStage::AwaitingTarget,
+            StateTransferStage::Fetching,
+            StateTransferStage::Installing,
+        ] {
+            consensus.set_state_transfer_stage(stage);
+        }
     }
+
+    owner
+        .finish_partition_install(
+            namespace().inner(),
+            0,
+            Ok(PartitionInstallOutcome {
+                applied_commit_op: SEALED_SEGMENTS,
+            }),
+        )
+        .await;
 
     assert_eq!(reported_starts(&owner), [0]);
     assert_eq!(recorded_start(&owner), None);
@@ -104,6 +141,16 @@ async fn given_a_recorded_start_when_an_install_finishes_should_retract_it() {
 /// whose [`SEALED_SEGMENTS`] sealed segments of one message each retention
 /// removed, with the committed floor at `deleted_up_to_offset`.
 async fn trimmed_owner(directory: &Path, deleted_up_to_offset: u64) -> IoTestShard {
+    trimmed_owner_resealed(directory, deleted_up_to_offset, 0).await
+}
+
+/// [`trimmed_owner`] with `resealed` more sealed segments committed after
+/// the trim, which the next retention pass removes.
+async fn trimmed_owner_resealed(
+    directory: &Path,
+    deleted_up_to_offset: u64,
+    resealed: u64,
+) -> IoTestShard {
     let bus = Rc::new(IggyMessageBus::new(0));
     let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
         inner
@@ -131,6 +178,16 @@ async fn trimmed_owner(directory: &Path, deleted_up_to_offset: u64) -> IoTestSha
         // left only on the pass after.
         clean(&owner).await;
         until(&owner, |owner| local_start(owner) == SEALED_SEGMENTS).await;
+        for sealed in 1..=resealed {
+            owner.senders[0]
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
+                    request: send_request(namespace(), SEALED_SEGMENTS + sealed),
+                    reply: channel(1).0,
+                    attachment: None,
+                }))
+                .unwrap();
+            until(&owner, |owner| sealed_segments(owner) as u64 == sealed).await;
+        }
     })
     .await;
     // The sends carry no incarnation, so the fixture names the one its
@@ -177,6 +234,17 @@ async fn clean(owner: &IoTestShard) {
             Some(0),
         )
         .await;
+}
+
+fn sealed_segments(owner: &IoTestShard) -> usize {
+    let partitions = owner.plane.partitions();
+    let partition = partitions.get_by_ns(&namespace()).unwrap();
+    partition
+        .log
+        .segments()
+        .iter()
+        .filter(|segment| segment.sealed)
+        .count()
 }
 
 fn local_start(owner: &IoTestShard) -> u64 {

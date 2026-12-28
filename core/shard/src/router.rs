@@ -1911,6 +1911,13 @@ where
         let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
             return;
         };
+        // The I/O lane finishes a removal after its pass, so a voter that
+        // removes on every pass would never report from the end of one. It
+        // reports the start the previous removal left before the next one.
+        let dispatched = partition.has_io_dispatcher();
+        if dispatched {
+            self.report_retention_start(namespace, partition);
+        }
         let removal = partition
             .clean_expired_segments(now, message_expiry, max_bytes)
             .await;
@@ -1940,7 +1947,7 @@ where
             // and does not re-arm at all. The re-staged pass reports
             // the start it reaches.
             self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-        } else {
+        } else if !dispatched {
             self.report_retention_start(namespace, partition);
         }
     }

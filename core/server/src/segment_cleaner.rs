@@ -73,18 +73,30 @@ pub async fn run_segment_cleaner(shard: Rc<ServerShard>, stop: Receiver<()>, int
         interval_ms = interval.as_millis(),
         "segment cleaner started"
     );
-    // Topic incarnations whose floored budget has already been reported. Only
-    // grows, and only for topics whose configured cap is below what can be
-    // enforced, so it stays far smaller than the topic table.
-    let mut reported_floors = HashSet::new();
+    let mut memory = CleanerMemory::default();
     loop {
         // `Ok(_)`: stop signalled -> exit. `Err(_)`: interval elapsed -> pass.
         if compio::time::timeout(interval, stop.recv()).await.is_ok() {
             break;
         }
-        stage_owned_partitions(&shard, &mut reported_floors);
+        stage_owned_partitions(&shard, &mut memory);
     }
     trace!(shard = shard.id, "segment cleaner exited");
+}
+
+/// What the cleaner carries from one pass to the next.
+#[derive(Debug, Default)]
+pub struct CleanerMemory {
+    /// The topics already named in a floor-raise log, so the disclosure lands
+    /// once per topic instead of once per interval tick. Slab ids are reused
+    /// after a delete, so the creation revision is part of the key: a topic
+    /// recreated into the same slots discloses again. Only grows, and only for
+    /// topics whose configured cap is below what can be enforced, so it stays
+    /// far smaller than the topic table.
+    reported_floors: HashSet<(usize, usize, u64)>,
+    /// The partition whose retention start shard 0's inbox refused first in
+    /// the last pass, where the next pass starts.
+    resume: Option<IggyNamespace>,
 }
 
 /// Stage a cleaner pass for every partition this shard owns whose topic has a
@@ -95,16 +107,12 @@ pub async fn run_segment_cleaner(shard: Rc<ServerShard>, stop: Receiver<()>, int
 /// its pass, so without these reports the deletion floor would stay below the
 /// last trim.
 ///
-/// `reported_floors` carries the topics already named in a floor-raise log
-/// across passes, so the disclosure lands once per topic instead of once per
-/// interval tick. Slab ids are reused after a delete, so the creation revision
-/// is part of the key: a topic recreated into the same slots discloses again.
-pub fn stage_owned_partitions(
-    shard: &Rc<ServerShard>,
-    reported_floors: &mut HashSet<(usize, usize, u64)>,
-) {
+/// The reports share shard 0's bounded inbox. A pass starts at the partition
+/// whose report the inbox refused first in the last pass, so the partitions
+/// early in the slot order cannot keep the later ones from reporting.
+pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemory) {
     let now = IggyTimestamp::now();
-    let namespaces: Vec<_> = shard.plane.partitions().namespaces().copied().collect();
+    let namespaces = memory.pass_order(shard.plane.partitions().namespaces().copied().collect());
     let streams = shard.plane.metadata().mux_stm.streams();
     let tiered_storage_ready = shard
         .plane
@@ -204,14 +212,14 @@ pub fn stage_owned_partitions(
             continue;
         }
         if !has_expiry && budget.is_none() {
-            if long_term.is_none() {
-                shard.report_unretained_start(namespace);
+            if long_term.is_none() && !shard.report_unretained_start(namespace) {
+                memory.refused(namespace);
             }
             continue;
         }
         if let Some(budget) = budget
             && budget.max_bytes > budget.configured_share
-            && reported_floors.insert((
+            && memory.reported_floors.insert((
                 namespace.stream_id(),
                 namespace.topic_id(),
                 streams
@@ -231,6 +239,25 @@ pub fn stage_owned_partitions(
     // advance that did not commit. It is also the only upload pass that
     // knows the committed truncation watermark.
     shard.request_upload_passes(&tiered, now);
+}
+
+impl CleanerMemory {
+    /// `namespaces` in the order of this pass, from the one refused first in
+    /// the last pass on.
+    fn pass_order(&mut self, mut namespaces: Vec<IggyNamespace>) -> Vec<IggyNamespace> {
+        if let Some(first) = self
+            .resume
+            .take()
+            .and_then(|resume| namespaces.iter().position(|&namespace| namespace == resume))
+        {
+            namespaces.rotate_left(first);
+        }
+        namespaces
+    }
+
+    fn refused(&mut self, namespace: IggyNamespace) {
+        let _: &mut IggyNamespace = self.resume.get_or_insert(namespace);
+    }
 }
 
 /// Stage the retention of a partition that expires its own segments by
