@@ -1969,9 +1969,6 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
     }
 }
 
-/// The store may hold every segment this partition ever stored, and
-/// still only a prefix of what it acknowledged, so a tiered partition
-/// whose disk lost every `.log` is not rebuilt from it.
 #[compio::test]
 async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty() {
     let root = tempfile::tempdir().unwrap();

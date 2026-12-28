@@ -129,6 +129,8 @@ semver = { workspace = true }
 # dependency, so the feature is how those accessors become visible. The resolver
 # keeps a dev-dependency's features out of non-test targets, so a production
 # build still links `shard` without `simulator`.
+# `tracing-capture` adds the module that tests read their log lines from.
+server_common = { workspace = true, features = ["tracing-capture"] }
 shard = { workspace = true, features = ["simulator"] }
 syn = { workspace = true }
 tempfile = { workspace = true }

@@ -16,11 +16,7 @@
 // under the License.
 
 use super::*;
-use std::fmt::Debug;
-use std::sync::Mutex;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
+use server_common::tracing_capture::logged_events_while;
 
 /// The offset a consumer of the partition committed: retention kept every
 /// segment that ends above it, segment 2 among them.
@@ -194,28 +190,24 @@ async fn given_a_refused_copy_that_waits_for_a_state_transfer_when_it_restarts_s
 
 /// The sole copy still holds the `.log` files from 0, so it serves every
 /// offset its consumer needs, and nothing is skipped.
-#[test]
-fn given_a_sole_copy_whose_log_holds_what_its_consumer_needs_when_its_chain_is_lost_should_report_no_skipped_offsets()
+#[compio::test]
+async fn given_a_sole_copy_whose_log_holds_what_its_consumer_needs_when_its_chain_is_lost_should_report_no_skipped_offsets()
  {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
-    let messages = LogMessages::default();
-    let _collecting = tracing::subscriber::set_default(messages.clone());
-    tracing::callsite::rebuild_interest_cache();
+    let runtime = Box::pin(write_the_segments(&config, 1)).await;
+    store_offset(&config, CONSUMER, BARRIER).await;
 
-    let (partition, chain) = compio::runtime::Runtime::new().unwrap().block_on(async {
-        let runtime = Box::pin(write_the_segments(&config, 1)).await;
-        store_offset(&config, CONSUMER, BARRIER).await;
-        Box::pin(load_tiered_copy(&config, runtime, 1, Some(3)))
-            .await
-            .unwrap()
-    });
+    let (loaded, logged) =
+        logged_events_while(Box::pin(load_tiered_copy(&config, runtime, 1, Some(3)))).await;
+    let (partition, chain) = loaded.unwrap();
 
     assert!(partition.is_some());
     assert_eq!(chain, ChainRecovery::Started { skipped: None });
-    let logged = messages.0.lock().unwrap().clone();
     assert!(
-        !logged.iter().any(|message| message.contains("skips")),
+        !logged.iter().any(|event| event
+            .field("message")
+            .is_some_and(|message| message.contains("skips"))),
         "{logged:?}"
     );
 }
@@ -230,9 +222,9 @@ async fn given_a_sole_copy_whose_watermark_covers_every_sealed_segment_when_its_
     let config = solo_config(&root);
     let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
 
-    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, 1, Some(5)))
-        .await
-        .unwrap();
+    let (loaded, logged) =
+        logged_events_while(Box::pin(load_tiered_copy(&config, runtime, 1, Some(5)))).await;
+    let (partition, chain) = loaded.unwrap();
 
     assert!(partition.is_some());
     assert_eq!(
@@ -243,6 +235,12 @@ async fn given_a_sole_copy_whose_watermark_covers_every_sealed_segment_when_its_
                 resume: 6,
             }),
         }
+    );
+    assert!(
+        logged.iter().any(|event| event
+            .field("message")
+            .is_some_and(|message| message.contains("skips the offsets 2 to 5"))),
+        "{logged:?}"
     );
 }
 
@@ -340,6 +338,9 @@ async fn given_an_unreadable_consumer_offset_when_a_tiered_copy_boots_should_lea
     );
 }
 
+/// The store may hold every segment this partition ever stored, and
+/// still only a prefix of what it acknowledged, so a tiered partition
+/// whose disk lost every `.log` is not rebuilt from it.
 #[compio::test]
 async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_refuse_without_planting_a_segment()
  {
@@ -644,43 +645,4 @@ fn assert_waits_for_a_state_transfer(
         "the refused files were not set aside"
     );
     assert!(partition.requires_state_transfer());
-}
-
-/// Keeps the message of every event.
-#[derive(Clone, Default)]
-struct LogMessages(Arc<Mutex<Vec<String>>>);
-
-impl Subscriber for LogMessages {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let mut message = LogMessage::default();
-        event.record(&mut message);
-        self.0.lock().unwrap().push(message.0);
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
-
-#[derive(Default)]
-struct LogMessage(String);
-
-impl Visit for LogMessage {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        }
-    }
 }
