@@ -18,6 +18,11 @@
 use super::common_move::{MOVE_BUDGET, POLL_INTERVAL, activated_client};
 use bytes::Bytes;
 use iggy::prelude::*;
+use iggy_binary_protocol::codes::IMPORT_PARTITION_CODE;
+use iggy_binary_protocol::requests::cluster::{
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep,
+};
+use iggy_binary_protocol::{WireDecode, WireEncode};
 use integration::harness::{TestHarness, TestServerConfig, wait_for_consumer_group_assignment};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -51,7 +56,7 @@ const GAMMA: &str = "import-gamma";
 const ORDERS: &str = "orders";
 const TRIMMED: &str = "trimmed";
 const LARGE_PAYLOAD_BYTES: usize = 220_000;
-const SEGMENT_BYTES: u64 = 1024 * 1024;
+const SEGMENT_BYTES: usize = 1024 * 1024;
 const SOURCE_ROOT_TARGET_ID: u32 = 100;
 
 #[tokio::test]
@@ -70,8 +75,12 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
 
     let (source_link, manifest) =
         export_source(&source_client, &target_client, migration_id, &mapping).await;
-    let trimmed = trimmed_partition(&manifest);
-    assert_trimmed_range(trimmed);
+    assert_trimmed_range(trimmed_partition(&manifest, 0));
+    let zero = trimmed_partition(&manifest, 1);
+    assert_eq!(zero.deleted_up_to_offset, 0);
+    assert_eq!(zero.retained.chain_start().expect("first offset").0, 1);
+    assert_eq!(zero.retained.next_offset().expect("next offset").0, 2);
+    expect_zero_coverage(&source_link, zero).await;
     let source_uid = cluster_uid(&source_client).await;
     let import_operation = submit(&target_client, async |request_id, expected_revision| {
         target_client
@@ -145,6 +154,14 @@ async fn given_a_frozen_source_when_importing_into_a_closed_cluster_should_serve
         assert_eq!(messages[0].offset.0, offset);
         assert_eq!(messages[0].payload.as_ref(), payload.as_bytes());
     }
+    expect_zero_coverage(&target_link, zero).await;
+    let messages = target_link
+        .poll(zero.key, PollingStrategy::first(), 1)
+        .await
+        .expect("read the retained message on the opened target");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].offset.0, 1);
+    assert_eq!(messages[0].payload.as_ref(), b"import-1");
 }
 
 #[tokio::test]
@@ -720,7 +737,8 @@ async fn expect_closed_http(
 async fn seed_source(client: &IggyClient) -> UserMapping {
     seed_catalog(client).await;
     seed_offsets(client).await;
-    trim(client).await;
+    trim(client, 0, 8).await;
+    trim(client, 1, 1).await;
     seed_users(client).await
 }
 
@@ -759,8 +777,8 @@ async fn seed_catalog(client: &IggyClient) {
             &named(GAMMA),
             TRIMMED,
             &TopicCreateOptions {
-                partitions_count: Some(1),
-                segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+                partitions_count: Some(2),
+                segment_size: Some(IggyByteSize::from(SEGMENT_BYTES as u64)),
                 messages_required_to_save: Some(1),
                 ..durable
             },
@@ -786,6 +804,10 @@ async fn seed_catalog(client: &IggyClient) {
     for index in 0..12 {
         send(client, GAMMA, TRIMMED, 0, vec![large_message(index)]).await;
     }
+    // One record fills the first segment, so deleting one segment removes only offset 0.
+    let first = IggyMessage::from(vec![0; SEGMENT_BYTES]);
+    send(client, GAMMA, TRIMMED, 1, vec![first]).await;
+    send(client, GAMMA, TRIMMED, 1, vec![small_message(1)]).await;
 }
 
 /// Consumer groups whose highest one was deleted, and offsets of single
@@ -895,10 +917,18 @@ async fn seed_users(client: &IggyClient) -> UserMapping {
 
 /// Delete the oldest segment of the trimmed partition below a stored
 /// consumer offset and wait until a poll starts above offset zero.
-async fn trim(client: &IggyClient) {
-    store(client, Consumer::new(numeric(3)), GAMMA, TRIMMED, 0, 8).await;
+async fn trim(client: &IggyClient, partition: u32, consumer_offset: u64) {
+    store(
+        client,
+        Consumer::new(numeric(3)),
+        GAMMA,
+        TRIMMED,
+        partition,
+        consumer_offset,
+    )
+    .await;
     client
-        .delete_segments(&named(GAMMA), &named(TRIMMED), 0, 1)
+        .delete_segments(&named(GAMMA), &named(TRIMMED), partition, 1)
         .await
         .expect("delete the oldest segment");
     let deadline = Instant::now() + MOVE_BUDGET;
@@ -907,7 +937,7 @@ async fn trim(client: &IggyClient) {
             .poll_messages(
                 &named(GAMMA),
                 &named(TRIMMED),
-                0,
+                partition,
                 &Consumer::new(numeric(1)),
                 &PollingStrategy::first(),
                 PollOptions::default(),
@@ -1113,6 +1143,41 @@ fn altered_chunk(manifest: &Manifest, chunk: &MessageChunk) -> MessageChunk {
     .expect("an altered chunk")
 }
 
+// ReadEnd alone can report the physical start even if a voter cannot cover the metadata floor.
+async fn expect_zero_coverage(link: &ClusterLink<'_>, descriptor: &PartitionDescriptor) {
+    let key = descriptor.key;
+    let request = ImportPartitionRequest {
+        operation_id: link.binding().operation_id,
+        generation: link.binding().generation.0,
+        stream_id: key.stream.0,
+        topic_id: key.topic.0,
+        partition_id: key.partition.0,
+        step: WireImportPartitionStep::ReadLocalRange,
+    }
+    .to_bytes();
+    for voter in VOTERS {
+        let bytes = link
+            .client()
+            .send_binary_request_to_replica_with_deadline(
+                IMPORT_PARTITION_CODE,
+                request.clone(),
+                voter,
+                (Instant::now() + MOVE_BUDGET).into_std(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("read local range on voter {voter}: {error}"));
+        assert_eq!(
+            ImportPartitionResponse::decode_from(&bytes).expect("local range"),
+            ImportPartitionResponse::End {
+                start_offset: 1,
+                next_offset: 2,
+                deleted_up_to_offset: 0,
+            },
+            "local range on voter {voter}"
+        );
+    }
+}
+
 fn assert_trimmed_range(trimmed: &PartitionDescriptor) {
     let RetainedRange::Messages(interval) = trimmed.retained else {
         panic!("the trimmed partition keeps its newer segments");
@@ -1121,7 +1186,7 @@ fn assert_trimmed_range(trimmed: &PartitionDescriptor) {
     assert_eq!(interval.first.0, trimmed.deleted_up_to_offset + 1);
 }
 
-fn trimmed_partition(manifest: &Manifest) -> &PartitionDescriptor {
+fn trimmed_partition(manifest: &Manifest, partition: u32) -> &PartitionDescriptor {
     let gamma = manifest
         .catalog
         .streams
@@ -1131,7 +1196,9 @@ fn trimmed_partition(manifest: &Manifest) -> &PartitionDescriptor {
     manifest
         .partitions
         .iter()
-        .find(|descriptor| descriptor.key.stream == gamma.id)
+        .find(|descriptor| {
+            descriptor.key.stream == gamma.id && descriptor.key.partition.0 == partition
+        })
         .expect("the trimmed partition is exported")
 }
 

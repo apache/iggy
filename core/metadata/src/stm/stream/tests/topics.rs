@@ -24,28 +24,47 @@ fn truncate_partition_request_round_trips() {
         topic_id: WireIdentifier::numeric(3),
         partition_id: 5,
         up_to_offset: 1234,
+        delete_first_offset: false,
         expected_history: Some(42),
     };
-    let bytes = request.to_bytes();
-    let (decoded, consumed) = TruncatePartitionRequest::decode(&bytes).expect("decode");
-    assert_eq!(consumed, bytes.len());
-    assert_eq!(decoded.stream_id, request.stream_id);
-    assert_eq!(decoded.topic_id, request.topic_id);
-    assert_eq!(decoded.partition_id, request.partition_id);
-    assert_eq!(decoded.up_to_offset, request.up_to_offset);
-    assert_eq!(decoded.expected_history, request.expected_history);
-    let unguarded = TruncatePartitionRequest {
+    let base = TruncatePartitionRequest {
         expected_history: None,
-        ..request
-    };
-    let unguarded_bytes = unguarded.to_bytes();
-    let (decoded, consumed) =
-        TruncatePartitionRequest::decode(&unguarded_bytes).expect("unguarded decode");
-    assert_eq!(consumed, unguarded_bytes.len());
-    assert_eq!(decoded.expected_history, None);
-    assert_eq!(bytes.len(), unguarded_bytes.len() + size_of::<u64>());
-    for truncated_len in unguarded_bytes.len() + 1..bytes.len() {
-        assert!(TruncatePartitionRequest::decode(&bytes[..truncated_len]).is_err());
+        ..request.clone()
+    }
+    .to_bytes();
+    for up_to_offset in [0, 1234] {
+        for (expected_history, delete_first_offset, suffix) in [
+            (None, false, vec![]),
+            (None, true, vec![1]),
+            (Some(42), false, 42_u64.to_le_bytes().to_vec()),
+            (
+                Some(42),
+                true,
+                [42_u64.to_le_bytes().as_slice(), &[1]].concat(),
+            ),
+        ] {
+            let original = TruncatePartitionRequest {
+                up_to_offset,
+                delete_first_offset,
+                expected_history,
+                ..request.clone()
+            };
+            let bytes = original.to_bytes();
+            let (decoded, consumed) = TruncatePartitionRequest::decode(&bytes).expect("decode");
+            assert_eq!(consumed, original.encoded_size());
+            assert_eq!(&bytes[base.len()..], suffix);
+            assert_eq!(decoded.stream_id, original.stream_id);
+            assert_eq!(decoded.topic_id, original.topic_id);
+            assert_eq!(decoded.partition_id, original.partition_id);
+            assert_eq!(decoded.up_to_offset, up_to_offset);
+            assert_eq!(decoded.expected_history, expected_history);
+            assert_eq!(decoded.delete_first_offset, delete_first_offset);
+        }
+    }
+    for len in [1, 2, 3, 4, 5, 6, 7, 9, 10] {
+        let mut malformed = base.to_vec();
+        malformed.resize(base.len() + len, 42);
+        assert!(TruncatePartitionRequest::decode_from(&malformed).is_err());
     }
 }
 

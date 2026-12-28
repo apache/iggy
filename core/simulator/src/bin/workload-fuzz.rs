@@ -186,8 +186,9 @@ struct Args {
     /// Committed messages whose applied data must have been compared on two live
     /// replicas, in a run that committed a send.
     ///
-    /// The partition op floors cannot stand in for it: a prepare identity leaves the
-    /// message batch out, so a run can compare every identity and no message.
+    /// The partition op floors cannot stand in for it: a prepare identity leaves out
+    /// the batch bytes that its primary stamps, so a run can compare every identity
+    /// and no message.
     /// Ignored below two live replicas. `0` opts out.
     #[arg(long, default_value_t = 1)]
     min_data_records_compared: usize,

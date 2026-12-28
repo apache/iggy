@@ -123,6 +123,11 @@ impl ObjectStore for MemoryStore {
         self.objects.borrow().head(key)
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        self.objects.borrow_mut().delete_if_match(key, etag)
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         Ok(self.objects.borrow_mut().delete(keys))
@@ -290,6 +295,22 @@ impl Objects {
             metadata: object.metadata.clone(),
             crc32c: Some(object.crc32c),
         })
+    }
+
+    /// Delete the inspected version. A missing key counts as deleted.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::PreconditionFailed`] if another version is present.
+    pub fn delete_if_match(&mut self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        if let Some(object) = self.objects.get(key) {
+            if object.etag != etag {
+                return Err(ObjectStoreError::PreconditionFailed {
+                    key: key.to_owned(),
+                });
+            }
+            let _: Option<StoredObject> = self.objects.remove(key);
+        }
+        Ok(())
     }
 
     /// Removes the object under each of `keys`. A missing key counts as
