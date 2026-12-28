@@ -20,10 +20,10 @@ use crate::assessment::{
     GroupEvidence, GroupRevision, SlotHealth, SlotObservation, SlotRole, Supervision,
     VolumeCapacity,
 };
-use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use crate::catalog::{compiled_matrix, historical_identities};
 use crate::ids::{ClusterLifetime, DiskIncarnation};
 use crate::matrix::DeploymentProfile;
-use crate::release::ActivationLevel;
+use crate::release::{ActivationLevel, ReleaseKey};
 use crate::selection::Contradiction;
 use crate::staging::{self, StagingRequest};
 use crate::supervisor::{ExecutorRefusal, KernelBoot, ProcessId, StartTicks};
@@ -838,7 +838,7 @@ impl RestartExecutor for FakeExecutor {
     async fn preflight(
         &mut self,
         slot: NodeSlot,
-        _build: &PinnedBuild,
+        build: &PinnedBuild,
         _planned_copies: usize,
     ) -> Result<String, ExecutorError> {
         let crash = self.world.enter(format!("preflight {}", slot.0)).await?;
@@ -846,7 +846,7 @@ impl RestartExecutor for FakeExecutor {
         if self.world.state().missing_history {
             return Ok("Local storage preflight passed.\nAwaiting history: 1.\n  stream 1 topic 1 partition 0 needs history from a peer.".to_owned());
         }
-        let key = target().identity.key;
+        let key = &build.identity.key;
         let fault = self.world.state().evidence_fault;
         let applied = match fault {
             Some(EvidenceFault::ZeroCheckpoint) => 0,
@@ -1145,11 +1145,12 @@ fn plan(
 }
 
 fn source() -> PinnedBuild {
+    let key = ReleaseKey::parse("0.10.1-edge.15", 21).expect("source release");
     let identity = historical_identities()
         .expect("catalog")
         .into_iter()
-        .max_by_key(|identity| identity.key.wire)
-        .expect("a historical build");
+        .find(|identity| identity.key == key)
+        .expect("source identity");
     PinnedBuild {
         executable: PathBuf::from("/fake/source"),
         digest: Digest::of(b"source"),
@@ -1160,10 +1161,16 @@ fn source() -> PinnedBuild {
 }
 
 fn target() -> PinnedBuild {
+    let key = ReleaseKey::parse("0.10.1-edge.16", 23).expect("target release");
+    let identity = historical_identities()
+        .expect("catalog")
+        .into_iter()
+        .find(|identity| identity.key == key)
+        .expect("target identity");
     PinnedBuild {
         executable: PathBuf::from("/fake/target"),
         digest: Digest::of(b"target"),
-        identity: candidate_identity().expect("candidate"),
+        identity,
         proof: IdentityProof::Reported,
         configuration: None,
     }

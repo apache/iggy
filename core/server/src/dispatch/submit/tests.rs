@@ -1239,6 +1239,7 @@ async fn given_a_retention_decision_when_this_node_leads_metadata_should_commit_
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: DECIDED + 2,
+        delete_first_offset: false,
         expected_history: Some(created_revision + 1),
     };
     assert_eq!(
@@ -1347,12 +1348,18 @@ async fn given_more_retention_starts_than_the_pipeline_holds_when_they_arrive_to
         compio::time::sleep(Duration::from_millis(1)).await;
     }
 
-    assert_eq!(pipeline_len(&shard), 1 + shard::RETENTION_START_DRAINS);
+    assert_eq!(
+        pipeline_len(&shard),
+        1 + shard::retention_starts::RETENTION_START_DRAINS
+    );
     let mut queued = 0;
     while shard.next_queued_retention_start().is_some() {
         queued += 1;
     }
-    assert_eq!(queued, reports - shard::RETENTION_START_DRAINS);
+    assert_eq!(
+        queued,
+        reports - shard::retention_starts::RETENTION_START_DRAINS
+    );
 }
 
 #[compio::test]
@@ -1385,6 +1392,7 @@ fn retention_truncation(
         topic_id: WireIdentifier::numeric(u32::try_from(namespace.topic_id()).unwrap()),
         partition_id: u32::try_from(namespace.partition_id()).unwrap(),
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(created_revision),
     }
 }

@@ -412,6 +412,7 @@ fn truncate(inner: &mut StreamsInner, floor: RetentionFloor, op: u64) -> ApplyRe
         topic_id: WireIdentifier::numeric(floor.namespace.topic_id() as u32),
         partition_id: floor.namespace.partition_id() as u32,
         up_to_offset: floor.up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(floor.created_revision),
     };
     let context = ApplyContext {

@@ -293,6 +293,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
 ///
+/// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
+/// segment delete reply and in the replicated truncate. Unmarked entries replay
+/// with the original zero-watermark rules.
+///
 /// Revision 24 adds transition kind 39, `RetentionStart`, by which a voter
 /// tells the metadata primary the first offset it still retains after local
 /// retention trimmed its prefix. The metadata primary raises the partition's
@@ -304,7 +308,7 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// the report. It carries no snapshot state, so metadata and partition
 /// transfer formats are unchanged. Revisions 23 and 24 refuse replica links in
 /// both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 24;
+pub const REPLICA_WIRE_REVISION: u32 = 26;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

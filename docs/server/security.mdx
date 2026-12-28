@@ -121,7 +121,38 @@ Each transport configures TLS in its own section, and the `self_signed` semantic
 | QUIC | `[quic.certificate]` | TLS is mandatory (part of the QUIC spec). `self_signed = true` **always** generates an ephemeral certificate and ignores `cert_file`/`key_file`, logging a warning if the files exist. |
 | HTTP | `[http.tls]` | No `self_signed` option: HTTPS requires certificate and key files in `cert_file`/`key_file`. |
 
+The TCP listener can also verify client certificates. See [Client certificates](#client-certificates).
+
 For production deployments, provide proper certificates via `cert_file` and `key_file`. Ephemeral certificates change on every start, so a trust configuration pinned to one generated certificate does not survive a restart. See [Networking](/docs/server/networking) for the surrounding transport configuration.
+
+### Client certificates
+
+The TCP listener can ask clients for a certificate during the TLS handshake. Set `[tcp.tls.client_auth]` to restrict connections to clients whose certificate chains to a CA you trust:
+
+```toml
+[tcp.tls]
+enabled = true
+
+[tcp.tls.client_auth]
+mode = "required"
+ca_file = "/etc/iggy/client-ca.pem"
+```
+
+With `required`, the server refuses a client whose certificate is missing, expired, signed by another CA or not valid for client authentication. A certificate that carries a Key Usage extension must include `digitalSignature`, or the server refuses it. With `optional`, a client without a certificate still connects, and a certificate that fails these checks ends the connection.
+
+Do not use `required` while a client of the listener cannot present a certificate:
+
+- The Rust SDK cannot present one yet, so anything built on it cannot connect. That includes the Kafka bridge, which reaches Iggy over TCP through the SDK, and `iggy-upgrade`, whose supervisor reads the cluster membership through it. `iggy-upgrade restart` refuses a node that requires client certificates before it stops any voter.
+- Direct geo links dial this listener without a certificate. With `required` they cannot pull from the node, and origin recovery that needs those links stops with `LinkTailUnavailable` unless link loss is accepted.
+- The Node.js SDK passes `cert` and `key` to `tls.connect`, so it can present a certificate. Check what your other clients support before you rely on it.
+
+A client certificate only decides whether the connection is accepted. The client still signs in with a username and password or a personal access token, and its permissions come from that user. Mapping a certificate to a user is not part of this setting.
+
+Revocation lists are not checked, and a connection that is already open keeps running until it closes. To stop trusting a CA, replace the contents of `ca_file` with a bundle that is not empty and has no path left to the retired issuer, then restart the server. An empty bundle stops the server from starting. Removing an intermediate while its parent stays in the bundle does not stop trust in certificates it issued, because a client can present the intermediate itself and chain to the parent. A single certificate cannot be revoked, so use short-lived certificates or a dedicated issuing CA per trust group.
+
+The listener keeps TLS session resumption on, and a resumed session is not checked against the certificate again. Expiry is checked on a full handshake only, so a short lifetime limits new sessions and not ones that resume. A restart drops every stored session.
+
+Client certificates apply to the TCP listener only.
 
 ## Data encryption at rest
 
