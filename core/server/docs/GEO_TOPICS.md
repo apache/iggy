@@ -1130,9 +1130,11 @@ also one that waits for room in the partition. The link still pulls. Within a mi
 recovery's end the node reads the root as the successor's, and the shadows follow the successor
 from where they end. Only a question about the lost cluster whose log a shadow of the node holds
 counts, whichever successor it names, and a user that may poll the shadow topic can ask it, see
-`GetShadowPartition` in the binary protocol's commands. A question that starts the 10 minutes
-while none run logs a warning with the origin, the lost cluster and the successor that the question
-names.
+`GetShadowPartition` in the binary protocol's commands. A node whose metadata is behind what the
+asker's link saw of this cluster refuses the question before it reads it and stops nothing. A
+shadow that grows past the cutover meanwhile stops the attempt when the recovery asks again before
+its record. A question that starts the 10 minutes while none run logs a warning with the origin,
+the lost cluster and the successor that the question names.
 
 The link stores the position of the shadow partition on the origin the same way, whichever way it
 took the batches, so the origin's retention moves while the shadow catches up. The batches taken
@@ -2171,8 +2173,10 @@ For each partition of each `geo_link` topic that the lost cluster held:
   took. The same holds for a shadow that starts above the segments' end and goes on past the
   longest tail. The recovery restores nothing, logs which peers it asked and why each one is
   not settled, and tries again at the next check, so the topics refuse sends meanwhile. A
-  recorded peer that the rebuilt cluster has no link settings for and that pulls the topic no
-  more needs only the delete of its record, see [Procedure](#procedure). With
+  recorded peer that the rebuilt cluster has no link settings for needs them, or the delete of
+  its record once you confirmed on that peer that it holds no shadow of the topic, see
+  [Procedure](#procedure). A peer that pulls the topic no more, or that you cannot reach, can
+  still hold the only copy of the tail, which the delete loses. With
   `recover_accept_link_loss = true` it goes on without those peers: it takes the longest tail
   of the peers that answered, or none, and every message past it is lost. The report and the
   log name each peer it went on without. A peer's linked shadow that holds some of the lost
@@ -2232,10 +2236,13 @@ one starts from the position its peers hold.
    record of each such peer, of every `geo_link` topic, in one error. A peer whose link account
    may only read the topic is not recorded, and without its link settings the recovery does not
    ask it. A recorded peer that pulls the topic no more, as one whose hold you released, makes
-   the recovery wait as well: once it holds no shadow of the topic, delete its record
+   the recovery wait as well: once you confirmed on that peer that its stream
+   `__shadow_<origin>_<stream>` holds no shadow of the topic, delete its record
    `<prefix>/meta/pullers/<stream_id>-<topic_id>-<created_revision>/<origin of the peer>`, and
    the next check goes on without it. If that leaves the topic no peer to ask, the recovery still
-   waits: give it the link settings of a peer that answers, or set `recover_accept_link_loss`.
+   waits: give it the link settings of a peer that answers, or set `recover_accept_link_loss`. A
+   peer that stopped pulling keeps what its shadow holds, so the delete of the record of a peer
+   that you cannot check loses its tail as `recover_accept_link_loss` would.
    Create no stream before the recovery ends: it restores the streams and topics under the ids
    they had, and refuses a cluster that holds other streams.
 4. Replica 0 recovers once it is the caught-up metadata primary, as it would claim an empty
@@ -2279,7 +2286,8 @@ of the topics. The log names the object and its format marker, the first 8 bytes
 `IGGYTOP3`. A `geo_link` partition that a linked peer does not answer for stops the whole
 recovery the same way, unless `recover_accept_link_loss` is set. So does a peer that the bucket
 records as a puller of a `geo_link` topic and that the rebuilt cluster has no link settings for:
-delete its record once it holds no shadow of the topic, rather than accept the loss.
+delete its record once you confirmed on that peer that it holds no shadow of the topic, rather
+than accept the loss.
 
 ### What it writes
 
@@ -2686,7 +2694,7 @@ Alert on these first:
 | `[geo] link_hold_max_size`                       | `unlimited` | On the origin: how many bytes more than its share of `max_topic_size` each partition of a `geo_link` topic keeps for the peers. No effect on a topic without a `max_topic_size`.                                                                                                                                                                                                                                                          |
 | `[geo] recover_cluster_uid`                      | empty       | On replica 0: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                         |
 | `[geo] recover_unproven`                         | `true`      | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
-| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it. A recorded peer without link settings that pulls a topic no more needs only the delete of its record.                 |
+| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it. Delete the record of a recorded peer without link settings only once you confirmed it holds no shadow of the topic.   |
 | `[geo] tombstone_grace`                          | `24 h`      | How long this cluster keeps a deleted topic's objects and tombstone. A topic can override this value at the origin. A peer uses its own grace for detached shadows and can remove a store-backed shadow sooner after two minutes of confirmed absence.                                                                                                                                                                                    |
 | `[[geo.peers]] keep_copy`                        | `false`     | Whether this cluster keeps a copy of the segments that this peer publishes in its own bucket, and serves the peer's shadow topics from it while the peer's region is down. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                                                                                           |
 | `[[geo.peers]] keep_copy_topics`                 | empty       | The topics of this peer that the copy holds, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the peer gives them. Empty copies every topic. The others are read from the peer's bucket as without `keep_copy`. Needs `keep_copy`. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                           |
