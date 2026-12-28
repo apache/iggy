@@ -16,7 +16,7 @@
 // under the License.
 
 import {
-  LaneBlockedError, OPERATION_TIMEOUT_MS, OperationNotRetainedError, OperationUncertainError
+  LaneBlockedError, OPERATION_TIMEOUT_MS, OperationNotRetainedError, OperationUncertainError, subscribeSession
 } from '../../client/client.operation.js';
 import { idKey, type Id } from '../identifier.utils.js';
 import type {
@@ -24,7 +24,6 @@ import type {
   ClientProvider,
   RawClient,
   SendCommandOptions,
-  SessionChange,
 } from '../../client/client.type.js';
 import {
   ConsumerKind,
@@ -88,8 +87,7 @@ const getGroupState = (client: RawClient): GroupState => {
     endedSessions: 0,
   };
   groupStates.set(client, state);
-  client.on('session', (event) => {
-    const change = event as SessionChange | undefined;
+  subscribeSession(client, (change) => {
     if (change?.state === 'active') return;
     state.cursors.clear();
     state.pendingJoin = undefined;

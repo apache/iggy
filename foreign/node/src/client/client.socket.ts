@@ -25,7 +25,7 @@ import { IggyConnection, endpointKey, type Endpoint } from './client.connection.
 import { DEFAULT_MAX_RESPONSE_FRAME_SIZE, normalizeClientConfig } from './client.config.js';
 import {
   ChangeSignal, FetchProgressUncertainError, FetchSessionChangedError, MutationLanes, NotConnectedError,
-  OperationUncertainError, OperationNotRetainedError,
+  OperationUncertainError, OperationNotRetainedError, PartitionCountChangedError,
   OPERATION_TIMEOUT_MS, PermitPool, VsrResponseTimeoutError, pause, waitWithin, type ClientOperation
 } from './client.operation.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT, PING } from '../wire/index.js';
@@ -54,7 +54,7 @@ import {
 } from '../wire/vsr/header.js';
 import { Operation, isMetadata, operationForCode } from '../wire/vsr/operation.js';
 import {
-  decodeVsrResponse, prepareVsrCommand, readRegisteredResponse,
+  decodeVsrResponse, hasHeaderHeadroom, prepareVsrCommand, readRegisteredResponse,
   readWireName, VsrEvictionError, VsrSession
 } from '../wire/vsr/index.js';
 import { IGGY_PROTOCOL_VERSION_MIN, negotiatedProtocolVersion, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
@@ -62,12 +62,14 @@ import { validateReplyForRequest } from '../wire/vsr/reply.js';
 import { debug } from './client.debug.js';
 
 export {
-  FETCH_PROGRESS_UNCERTAIN, FetchProgressUncertainError, LANE_BLOCKED, LaneBlockedError, NotConnectedError,
-  OperationNotRetainedError, OperationUncertainError, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+  FETCH_PROGRESS_UNCERTAIN, FetchProgressUncertainError, FetchSessionChangedError, LANE_BLOCKED, LaneBlockedError,
+  NotConnectedError, OperationNotRetainedError, OperationUncertainError, PARTITION_LANE_BLOCKED,
+  VsrResponseTimeoutError
 } from './client.operation.js';
 
 const RETRY_INTERVAL_MS = 50;
 const MAX_RETRY_INTERVAL_MS = 1_000;
+const SECOND_OPINION_TIMEOUT_MS = 2_000;
 const MAX_LIFECYCLE_INTERVAL_MS = 1_000;
 const MAX_RECONNECT_INTERVAL_MS = 10_000;
 const LINK_SILENCE_TIMEOUT_MS = OPERATION_TIMEOUT_MS;
@@ -165,6 +167,8 @@ type ReplicaSlot = {
   dialFailed?: boolean,
   heartbeat: boolean,
   restartable: boolean,
+  restartFailures?: number,
+  restartAfter?: number,
   failure?: unknown
 };
 type CachedRoute = {
@@ -209,11 +213,14 @@ export class CommandResponseStream extends EventEmitter {
   private readonly lanes: MutationLanes;
   private readonly replicas = new Map<number, ReplicaSlot>();
   private readonly linkProtocols = new WeakMap<IggyConnection, number>();
+  private readonly connections = new Set<IggyConnection>();
+  private connecting = false;
   private readonly partitionRoutes = new Map<string, CachedRoute>();
   private readonly deferredRequests = new PermitPool(MAX_DEFERRED_REQUESTS);
   private readonly changed = new ChangeSignal();
   private readonly lifetime = new AbortController();
   private sessionLifetime = new AbortController();
+  private sessionOrLifetimeSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
   private bootstrap?: IggyConnection;
   private bootstrapPromise?: Promise<IggyConnection>;
   private bootstrapAbort?: AbortController;
@@ -231,7 +238,8 @@ export class CommandResponseStream extends EventEmitter {
   private recoveryPromise?: Promise<void>;
   private pendingRecoveryGeneration?: number;
   private rosterPromise?: Promise<void>;
-  private rosterCommit?: bigint;
+  private rosterInstalled = false;
+  private readonly rosterCommits = new Map<number, bigint>();
   private clustered = false;
   /**
    * Whom the client signs in as by itself: the caller's last sign-in, else the
@@ -259,9 +267,13 @@ export class CommandResponseStream extends EventEmitter {
   private _sessionState: SessionState = 'idle';
   isAuthenticated = false;
   userId?: number;
+  /** Settles once `destroy()` has closed every link and emitted `end`, whatever the `end` listeners do. */
+  readonly ended: Promise<void>;
+  private resolveEnded!: () => void;
 
   constructor(config: ClientConfigOrString) {
     super();
+    this.ended = new Promise<void>((resolve) => { this.resolveEnded = resolve; });
     this.options = normalizeClientConfig(config);
     this.signInCredentials = this.options.credentials;
     this.configuredEndpoint = { host: this.options.options.host ?? '127.0.0.1', port: this.options.options.port };
@@ -289,7 +301,7 @@ export class CommandResponseStream extends EventEmitter {
       throw responseError(command, INVALID_IDENTIFIER);
     if (isLoginCommand(command)) return this.loginByCaller(command, () => Buffer.from(payload), options);
     const lineage = options.lineage ?? this.lineage;
-    payload = Buffer.from(payload);
+    if (!hasHeaderHeadroom(payload)) payload = Buffer.from(payload);
     const budget = deferredBudget(command, payload,
       (this.options.maxResponseFrameSize ?? DEFAULT_MAX_RESPONSE_FRAME_SIZE) - HEADER_SIZE);
     const release = this.hold();
@@ -297,7 +309,7 @@ export class CommandResponseStream extends EventEmitter {
     const deadline = budget
       ? Math.min(options.deadline ?? Number.POSITIVE_INFINITY, budget.started + Number(budget.timeout / US_PER_MS))
       : options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
-    const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    const signal = options.signal ? AbortSignal.any([this.lifetime.signal, options.signal]) : this.lifetime.signal;
     try {
       if (command === LOGOUT.code) {
         const signedOut = ++this.sessionLineage;
@@ -393,7 +405,7 @@ export class CommandResponseStream extends EventEmitter {
         throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
       });
     }
-    if (this.isAuthenticated && this.rosterCommit !== undefined && !this.authenticationPromise)
+    if (this.isAuthenticated && this.rosterInstalled && !this.authenticationPromise)
       this.activateSession();
   }
 
@@ -517,7 +529,9 @@ export class CommandResponseStream extends EventEmitter {
             staleFrame = true;
           }
         }
-        const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
+        const sessionSignal = signal === this.lifetime.signal
+          ? this.sessionOrLifetimeSignal
+          : AbortSignal.any([signal, this.sessionLifetime.signal]);
         const roster = { refreshed: false };
         if (target && !selected) {
           try {
@@ -544,6 +558,10 @@ export class CommandResponseStream extends EventEmitter {
             }
           }
           context ??= { ...selected.route.context };
+          if (!operation && options.expectedPartitionCount !== undefined &&
+              selected.route.partitionsCount > 0 &&
+              selected.route.partitionsCount !== options.expectedPartitionCount)
+            throw new PartitionCountChangedError(selected.route.partitionsCount);
         }
         context ??= { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark };
         // Raised here, past the sign-in of a new session, whose Register installs the owners again at its op.
@@ -596,7 +614,7 @@ export class CommandResponseStream extends EventEmitter {
           operation.frame.retain();
           frameLease = true;
         }
-        const attemptSignal = operation
+        const attemptSignal = operation?.resolving
           ? AbortSignal.any([sessionSignal, operation.lifetime.signal]) : sessionSignal;
         let attempt: Attempt;
         let exchanged = false;
@@ -622,8 +640,9 @@ export class CommandResponseStream extends EventEmitter {
             const bytes = operation?.frame.buffer ?? (frame ??= this.vsrSession.encode(command, body, context));
             return options.budget ? deferredFrame(command, bytes, options.budget, deadline) : bytes;
           }, deadline, attemptSignal, operation, commits
-            ? AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal,
-              ...(operation ? [operation.lifetime.signal] : [])]) : undefined);
+            ? (operation?.resolving
+              ? AbortSignal.any([this.sessionOrLifetimeSignal, operation.lifetime.signal])
+              : this.sessionOrLifetimeSignal) : undefined);
           exchanged = true;
         } catch (error) {
           attempt = { error, committed: false, started: false };
@@ -703,7 +722,7 @@ export class CommandResponseStream extends EventEmitter {
           }
           if (lineage === this.lineage) this._rememberCredentials(command, body);
           if (command === GET_CLUSTER_METADATA.code && options.replica === undefined)
-            this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit));
+            this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit), previousLink);
           if (TOPIC_DISCOVERY_RESETS.has(command) ||
               (command === COMMAND_CODE.UpdateResource && body.length > 0 && body[0] !== OptionsScope.User)) {
             for (const route of this.partitionRoutes.values()) route.stale = true;
@@ -846,23 +865,25 @@ export class CommandResponseStream extends EventEmitter {
     const command = COMMAND_CODE.FetchMessages;
     const { topic, targets } = readFetch(body);
     const unfenced = targets.filter((target) => target.readBigUInt64LE(FETCH_TARGET_FIELD.incarnation) === 0n);
-    let retryDelay = RETRY_INTERVAL_MS;
-    for (;;) {
-      const routes = await this.routesOf(command, topic, unfenced, deadline, signal, lineage);
-      const historyless = routes.filter(({ route }) => route.context.incarnation === 0n);
-      if (historyless.length === 0) {
-        unfenced.forEach((target, index) =>
-          target.writeBigUInt64LE(routes[index].route.context.incarnation, FETCH_TARGET_FIELD.incarnation));
-        break;
-      }
-      for (const route of historyless) this.invalidateRoute(route, false);
-      const sessionAbort = this.sessionLifetime.signal;
-      try {
-        retryDelay = await backOff(retryDelay, deadline, AbortSignal.any([signal, sessionAbort]));
-      } catch (error) {
-        if (sessionAbort.aborted && !signal.aborted) continue;
-        // No request of these targets went out.
-        throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
+    if (unfenced.length > 0) {
+      let retryDelay = RETRY_INTERVAL_MS;
+      for (;;) {
+        const routes = await this.routesOf(command, topic, unfenced, deadline, signal, lineage);
+        const historyless = routes.filter(({ route }) => route.context.incarnation === 0n);
+        if (historyless.length === 0) {
+          unfenced.forEach((target, index) =>
+            target.writeBigUInt64LE(routes[index].route.context.incarnation, FETCH_TARGET_FIELD.incarnation));
+          break;
+        }
+        for (const route of historyless) this.invalidateRoute(route, false);
+        const sessionAbort = this.sessionLifetime.signal;
+        try {
+          retryDelay = await backOff(retryDelay, deadline, AbortSignal.any([signal, sessionAbort]));
+        } catch (error) {
+          if (sessionAbort.aborted && !signal.aborted) continue;
+          // No request of these targets went out.
+          throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
+        }
       }
     }
     let response: CommandResponse;
@@ -877,8 +898,20 @@ export class CommandResponseStream extends EventEmitter {
     }
     const data = options.handleResponse === false
       ? (response as unknown as Buffer).subarray(HEADER_SIZE) : response.data;
-    this.staleRoutes(topic, fetchSections(data)
-      .filter((section) => STALE_ROUTE_CODES.has(section.readUInt32LE(FETCH_SECTION_FIELD.status))));
+    // Fast scan without allocating section slices when all sections succeeded.
+    if (data.length >= 4) {
+      const count = data.readUInt32LE(0);
+      if (count > 0 && count <= MAX_PARTITIONS_PER_REQUEST && data.length >= fetchReplyHeadSize(count)) {
+        let stale: Buffer[] | undefined;
+        for (let index = 0; index < count; index += 1) {
+          const offset = fetchReplyHeadSize(0) + index * FETCH_SECTION_SIZE;
+          if (STALE_ROUTE_CODES.has(data.readUInt32LE(offset + FETCH_SECTION_FIELD.status))) {
+            (stale ??= []).push(data.subarray(offset, offset + FETCH_SECTION_SIZE));
+          }
+        }
+        if (stale !== undefined) this.staleRoutes(topic, stale);
+      }
+    }
     return response;
   }
 
@@ -1098,34 +1131,45 @@ export class CommandResponseStream extends EventEmitter {
     const believed = this.metadataReplica === undefined ? undefined : this.replicas.get(this.metadataReplica);
     if (replica !== this.metadataReplica && believed?.attached && believed.connection?.connected)
       return false;
+    let firstLeader: number | undefined;
     try {
       const attempt = await this.exchange(link, GET_CLUSTER_METADATA.code, () => this.vsrSession.encode(
         GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
         { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
       if (attempt.error) throw attempt.error;
       this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
-      this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit));
+      const metadata = GET_CLUSTER_METADATA.deserialize(attempt.response!);
+      firstLeader = metadata.nodes.find((node) =>
+        node.endpoints.tcp !== 0 && node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
+      this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit), link);
     } catch (error) {
       debug('roster read after a namespace miss failed', error);
       return false;
     }
-    if (replica === undefined || replica !== this.metadataReplica) return false;
+    if (replica === undefined || firstLeader !== replica) return false;
     const other = [...this.replicas.values()].find((slot) =>
       slot.attached && slot.connection?.connected && slot.connection !== link)?.connection;
     if (!other) return true;
     try {
+      const secondDeadline = Math.min(deadline, Date.now() + SECOND_OPINION_TIMEOUT_MS);
       const second = await this.exchange(other, GET_CLUSTER_METADATA.code, () => this.vsrSession.encode(
         GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
-        { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
-      if (second.error) return false;
+        { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), secondDeadline, signal);
+      if (signal.aborted) return false;
       this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
+      if (second.error) {
+        debug('second-opinion roster read after a namespace miss failed', second.error);
+        return true;
+      }
       const metadata = GET_CLUSTER_METADATA.deserialize(second.response!);
       const leader = metadata.nodes.find((node) =>
         node.endpoints.tcp !== 0 && node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
       return leader === replica;
     } catch (error) {
+      if (signal.aborted || generation !== this.routingGeneration || this.lifetime.signal.aborted)
+        return false;
       debug('second-opinion roster read after a namespace miss failed', error);
-      return false;
+      return true;
     }
   }
 
@@ -1277,21 +1321,39 @@ export class CommandResponseStream extends EventEmitter {
         const { response, raw } = await this.control(link, GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
           Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
         this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
-        this.installRoster(response, raw.readBigUInt64LE(REPLY_OFFSET.commit));
+        this.installRoster(response, raw.readBigUInt64LE(REPLY_OFFSET.commit), link);
       })().finally(() => { if (this.rosterPromise === pending) this.rosterPromise = undefined; });
       this.rosterPromise = pending;
     }
     await waitWithin(this.rosterPromise, deadline, signal);
   }
 
-  private installRoster(response: CommandResponse, commit: bigint): void {
-    if (this.rosterCommit !== undefined && commit < this.rosterCommit) return;
+  private installRoster(response: CommandResponse, commit: bigint, source?: IggyConnection): void {
+    const sourceReplica = source
+      ? [...this.replicas.values()].find((slot) => slot.connection === source)?.replica
+      : undefined;
+    if (sourceReplica !== undefined) {
+      const previous = this.rosterCommits.get(sourceReplica);
+      if (previous !== undefined && commit < previous) return;
+    }
     const metadata = GET_CLUSTER_METADATA.deserialize(response);
     if (metadata.nodes.length === 0 || metadata.nodes.length > MAX_REPLICAS || new Set(metadata.nodes.map((node) => node.replicaId)).size !== metadata.nodes.length)
       throw responseError(GET_CLUSTER_METADATA.code, INVALID_COMMAND, 'invalid replica roster');
-    this.rosterCommit = commit;
-    this.clustered ||= metadata.nodes.length > 1 || (this.replicas.size > 0 && !this.replicas.has(metadata.nodes[0].replicaId));
-    metadata.nodes = metadata.nodes.filter((node) => node.endpoints.tcp !== 0);
+    const clustered = this.clustered || metadata.nodes.length > 1 ||
+      (this.replicas.size > 0 && !this.replicas.has(metadata.nodes[0].replicaId));
+    const tcpNodes = metadata.nodes.filter((node) => node.endpoints.tcp !== 0);
+    const single = !clustered && tcpNodes.length === 1;
+    const answering = sourceReplica ?? (single
+      ? tcpNodes[0]?.replicaId
+      : tcpNodes.find((node) => source?.isConnectedTo(node.ip, node.endpoints.tcp))?.replicaId);
+    if (answering !== undefined) {
+      const previous = this.rosterCommits.get(answering);
+      if (previous !== undefined && commit < previous) return;
+      this.rosterCommits.set(answering, commit);
+    }
+    this.rosterInstalled = true;
+    this.clustered = clustered;
+    metadata.nodes = tcpNodes;
     this.metadataReplica = metadata.nodes.find((node) => node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
     this.knownEndpoints = metadata.nodes.map((node) => ({ host: node.ip, port: node.endpoints.tcp }));
     const present = new Set(metadata.nodes.map((node) => node.replicaId));
@@ -1308,7 +1370,6 @@ export class CommandResponseStream extends EventEmitter {
     // A single node can advertise an address the client cannot reach, such as
     // one behind a port mapping or a port-forward, so its slot dials the
     // configured endpoint.
-    const single = !this.clustered && metadata.nodes.length === 1;
     for (const node of metadata.nodes) {
       if (this.replicas.has(node.replicaId)) continue;
       const endpoint = { host: node.ip, port: node.endpoints.tcp };
@@ -1359,6 +1420,8 @@ export class CommandResponseStream extends EventEmitter {
             bound = true;
             slot.dialFailed = false;
             slot.failure = undefined;
+            slot.restartFailures = 0;
+            slot.restartAfter = undefined;
             slot.attached = true;
             failures = 0;
             this.changed.pulse();
@@ -1376,6 +1439,12 @@ export class CommandResponseStream extends EventEmitter {
                 !isTransient(error.errorCode) && error.errorCode !== STALE_CLIENT)) {
               slot.failure = error;
               slot.restartable = reconnect.enabled;
+              if (reconnect.enabled) {
+                const count = slot.restartFailures ?? 0;
+                const delay = Math.min(reconnect.interval * 2 ** Math.min(count, 16), MAX_RECONNECT_INTERVAL_MS);
+                slot.restartFailures = count + 1;
+                slot.restartAfter = Date.now() + delay;
+              }
               return;
             }
           } finally {
@@ -1423,8 +1492,50 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private connectionFor(endpoint: Endpoint): IggyConnection {
+    this.lifetime.signal.throwIfAborted();
     const connection = new IggyConnection({ ...this.options, options: { ...this.options.options, ...endpoint } });
-    connection.on('eviction', (error) => this.emit('eviction', error));
+    this.connections.add(connection);
+    void connection.socketClosed.then(() => this.connections.delete(connection));
+    connection.on('connecting', () => {
+      if (!this.lifetime.signal.aborted && !this.connecting) {
+        this.connecting = true;
+        this.emit('connecting');
+      }
+    });
+    connection.on('connect', () => {
+      if (!this.lifetime.signal.aborted) {
+        this.connecting = false;
+        // Listener exceptions must not enter the dial's transport retry path. A microtask runs
+        // before the continuations of the connect() that is about to resolve, so no caller
+        // can close the socket first.
+        queueMicrotask(() => {
+          if (!this.lifetime.signal.aborted)
+            this.emit('connected');
+        });
+      }
+    });
+    // The link reports failures and evictions from inside its socket handlers,
+    // whose catch blocks would take a listener exception for a transport
+    // failure, so public listeners run in a microtask instead, which still precedes
+    // the caller's continuation of a connect() that this failure rejects.
+    connection.on('error', (error: unknown) => {
+      if (connection.ending || this.lifetime.signal.aborted) return;
+      // A custom DNS lookup can fail with a value that is not an Error.
+      const reported = error instanceof Error ? error : new Error('connection failed', { cause: error });
+      queueMicrotask(() => {
+        // Keep diagnostic link errors separate from EventEmitter's special
+        // 'error' event: internal events.once waits must survive link recovery.
+        if (!this.lifetime.signal.aborted)
+          this.emit('connectionError', reported);
+      });
+    });
+    connection.on('eviction', (error) => {
+      if (this.lifetime.signal.aborted) return;
+      process.nextTick(() => {
+        if (!this.lifetime.signal.aborted)
+          this.emit('eviction', error);
+      });
+    });
     return connection;
   }
 
@@ -1441,6 +1552,11 @@ export class CommandResponseStream extends EventEmitter {
       const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal, cancel.signal]);
       this.bootstrapFailure = undefined;
       const pending = (async () => {
+        // A synchronous custom lookup runs inside the first dial. Waiting a tick lets
+        // `bootstrapPromise` exist by then, so a call made from the lookup shares this dial.
+        await Promise.resolve();
+        // A disconnect in the same turn must not leave a new link to report its cancellation.
+        ownerSignal.throwIfAborted();
         const endpoints = [...new Map([this.configuredEndpoint, ...this.knownEndpoints].map((endpoint) => [endpointKey(endpoint), endpoint])).values()];
         const reconnect = this.options.reconnect ?? { enabled: true, interval: 5_000, maxRetries: 12 };
         let dialed = false;
@@ -1709,12 +1825,15 @@ export class CommandResponseStream extends EventEmitter {
    * readers pause or stop even when no session was bound yet.
    */
   private resetSession(state: Exclude<SessionState, 'idle' | 'active'> = 'lost'): void {
+    if (this._sessionState === 'destroyed') return;
+    const nextState = this.lifetime.signal.aborted ? 'destroyed' : state;
     const signedIn = this.isAuthenticated;
     const hadActivity = signedIn || this.vsrSession.hasActivity;
-    this._sessionState = state;
+    this._sessionState = nextState;
     this.routingGeneration += 1;
     this.sessionLifetime.abort(responseError(0, TRANSIENT_NOT_ACCEPTED));
     this.sessionLifetime = new AbortController();
+    this.sessionOrLifetimeSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
     this.lanes.reset();
     for (const slot of this.replicas.values()) {
       slot.lifetime.abort();
@@ -1728,7 +1847,8 @@ export class CommandResponseStream extends EventEmitter {
     this.bootstrapPromise = undefined;
     this.bootstrapPinned = false;
     this.rosterPromise = undefined;
-    this.rosterCommit = undefined;
+    this.rosterInstalled = false;
+    this.rosterCommits.clear();
     this.partitionRoutes.clear();
     this.groupAssignments.clear();
     this.metadataReplica = undefined;
@@ -1738,8 +1858,8 @@ export class CommandResponseStream extends EventEmitter {
     clearInterval(this.heartbeatIntervalHandler);
     this.heartbeatIntervalHandler = undefined;
     this.changed.pulse();
-    if (hadActivity || state === 'disconnected' || state === 'destroyed')
-      this.emit('session', { state, signedIn } satisfies SessionChange);
+    if (hadActivity || nextState === 'disconnected' || nextState === 'destroyed')
+      this.emit('session', { state: nextState, signedIn } satisfies SessionChange);
   }
 
   private ensureLineage(lineage: number, command: number): void {
@@ -1926,8 +2046,9 @@ export class CommandResponseStream extends EventEmitter {
         for (const slot of this.replicas.values()) {
           // A retry budget limits one reconnect burst, not the life of the
           // session, so a long outage cannot leave the client down for good.
-          if (slot.restartable) {
+          if (slot.restartable && (slot.restartAfter === undefined || now >= slot.restartAfter)) {
             slot.restartable = false;
+            slot.restartAfter = undefined;
             if (slot.failure instanceof NotConnectedError || slot.failure instanceof ReconnectExhaustedError)
               slot.failure = undefined;
             void this.runReplica(slot);
@@ -1992,6 +2113,7 @@ export class CommandResponseStream extends EventEmitter {
    * outcome is unknown blocks its partition until it is abandoned.
    */
   disconnect(): void {
+    if (this.lifetime.signal.aborted) return;
     this.sessionLineage += 1;
     // A later call starts a sign-in of its own and does not wait for an ended one.
     this.authenticationPromise = undefined;
@@ -2016,6 +2138,20 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   destroy(): void {
+    if (this.lifetime.signal.aborted) return;
+    const closed = Array.from(this.connections, (connection) => connection.socketClosed);
+    void Promise.all(closed).then(() => {
+      // Listener exceptions follow EventEmitter semantics, outside a promise chain.
+      process.nextTick(() => {
+        try {
+          this.emit('end');
+        } finally {
+          this.resolveEnded();
+        }
+      });
+    });
+    this.sessionLineage += 1;
+    this.authenticationPromise = undefined;
     this.signInCredentials = undefined;
     this.lifetime.abort(new Error('client destroyed'));
     this.resetSession('destroyed');
@@ -2158,18 +2294,6 @@ const readFetch = (payload: Buffer): Fetch => {
     progress: payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0 || kinds.includes(PollingStrategyKind.Next),
     commits: payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0
   };
-};
-
-/**
- * The section headers of a fetch reply, each led by its partition id. A reply
- * whose table does not fit is left to the decoder of the caller.
- */
-const fetchSections = (data: Buffer): Buffer[] => {
-  const count = data.length >= POLL_COUNT_SIZE ? data.readUInt32LE(0) : 0;
-  if (data.length < fetchReplyHeadSize(count))
-    return [];
-  return Array.from({ length: count }, (_, index) => data.subarray(
-    POLL_COUNT_SIZE + index * FETCH_SECTION_SIZE, POLL_COUNT_SIZE + (index + 1) * FETCH_SECTION_SIZE));
 };
 
 /** The route lookup of a target partition. */

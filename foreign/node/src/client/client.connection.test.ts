@@ -118,6 +118,38 @@ describe('IggyConnection multiplexing', () => {
     } finally { await closeConnection(connection, server); }
   });
 
+  it('closes the socket when a synchronous lookup destroys the connection', async () => {
+    const server = await startServer((frame, socket) => socket.write(replyFrame(frame)));
+    const port = (server.address() as AddressInfo).port;
+    const connection: IggyConnection = new IggyConnection({ ...connectionConfig(server),
+      options: { host: 'bootstrap.example.test', port, family: 4,
+        lookup: (_hostname, _options, callback) => {
+          connection._destroy();
+          callback(null, '127.0.0.1', 4);
+        } } });
+    try {
+      await assert.rejects(connection.connect());
+      await connection.socketClosed;
+      assert.equal(connection.socket?.destroyed, true);
+    } finally {
+      connection.socket?.destroy();
+      await closeConnection(connection, server);
+    }
+  });
+
+  it('starts no frame timer when an earlier data listener already failed the link', async () => {
+    const server = await startServer((_frame, socket) => socket.write(replyFrame(requestFrame(1n)).subarray(0, 8)));
+    const connection = new IggyConnection(connectionConfig(server));
+    try {
+      await connection.connect();
+      connection.socket!.prependListener('data', () => connection._destroy());
+      const sent = once(connection.socket!, 'data');
+      connection.socket!.emit('data', Buffer.alloc(8));
+      await sent.catch(() => undefined);
+      assert.equal((connection as unknown as { frameTimer?: unknown }).frameTimer, undefined);
+    } finally { await closeConnection(connection, server); }
+  });
+
   it('dials lazily and shares an in-flight connection attempt', async () => {
     const server = await startServer((frame, socket) => socket.write(replyFrame(frame)));
     let accepted = 0;

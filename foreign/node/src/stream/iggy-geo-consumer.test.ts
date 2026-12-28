@@ -84,6 +84,7 @@ class FakeLog implements GeoLogConsumer {
   shutdowns = 0;
   shutdownError?: Error;
   shutdownRelease?: Promise<void>;
+  private readonly generations = new Map<number, number>();
   private readonly items: (number | Error)[];
   private wake = () => {};
 
@@ -135,8 +136,13 @@ class FakeLog implements GeoLogConsumer {
   }
 
   /** Drops the messages, as a seek of the only partition of a topic does. */
-  async seek(): Promise<void> {
+  async seek(partitionId: number): Promise<void> {
     this.items.length = 0;
+    this.generations.set(partitionId, (this.generations.get(partitionId) ?? 1) + 1);
+  }
+
+  partitionGeneration(partitionId: number): number {
+    return this.generations.get(partitionId) ?? 1;
   }
 
   async shutdown(): Promise<void> {
@@ -163,6 +169,7 @@ class FakeCatalog implements GeoCatalog {
   listings = 0;
   /** Runs once, when the next shadow opens. */
   onOpen?: () => void;
+  watchSession?: GeoCatalog['watchSession'];
   readonly shadows: Map<string, FakeLog>;
 
   constructor(readonly local = new FakeLog(), shadows: Record<string, FakeLog> = {}) {
@@ -599,14 +606,67 @@ describe('IggyGeoConsumer', () => {
     await assert.rejects(receive(consumer, 1), (error) => error instanceof GeoReadError && error.error === failure);
   });
 
-  it('ignores a late failure of the partition whose read a seek superseded', async () => {
+  it('ignores a late failure from a superseded generation and surfaces an error from the seek generation', async () => {
     const local = new FakeLog();
     const { consumer, errors } = await open(new FakeCatalog(local), GeoSources.LocalOnly);
+    const oldGeneration = local.partitionGeneration(1);
     await consumer.seek({ kind: 'local' }, 1, PollingStrategy.Next);
-    local.push(new ReadError(1, new Error('old position'), undefined, true));
+    const newGeneration = local.partitionGeneration(1);
+    // An error from the pre-seek generation is superseded and ignored.
+    local.push(new ReadError(1, new Error('old position'), undefined, true, false, undefined, oldGeneration));
     local.push(1);
     assert.equal((await receive(consumer, 1))[0].partitionId, 1);
     assert.deepEqual(errors, []);
+    // An error from the generation set by seek (such as 87 on a stale checkpoint) must be surfaced.
+    const seekFailure = new ReadError(1, new Error('history unavailable'), undefined, true, true, undefined, newGeneration);
+    local.push(seekFailure);
+    await assert.rejects(receive(consumer, 1), (error) => error instanceof GeoReadError && error.error === seekFailure);
+  });
+
+  it('delivers a queued error on partition 2 after seeking partition 1 without stalling', async () => {
+    const local = new FakeLog();
+    const { consumer } = await open(new FakeCatalog(local), GeoSources.LocalOnly);
+    const failure = new ReadError(2, new Error('partition 2 stopped'), undefined, true);
+    local.push(failure);
+    await until(() => local.handed === 0);
+    // Let hold() park on log.failure for partition 2 before seeking partition 1.
+    await sleep(5);
+    await consumer.seek({ kind: 'local' }, 1, PollingStrategy.Next);
+    await assert.rejects(receive(consumer, 1), (error) => error instanceof GeoReadError && error.error === failure);
+  });
+
+  it('skips discovery error reports and shadow refusals while paused after disconnect', async () => {
+    const local = new FakeLog();
+    let emitSession: ((change: { state: 'disconnected' | 'active', signedIn: boolean }) => void) | undefined;
+    let releaseFindNames!: () => void;
+    let failNextFindNames = false;
+    const catalog = new FakeCatalog(local);
+    const origFindNames = catalog.findNames.bind(catalog);
+    catalog.findNames = async () => {
+      if (failNextFindNames) {
+        await new Promise<void>((resolve) => { releaseFindNames = resolve; });
+        throw responseError(0, 40);
+      }
+      return origFindNames();
+    };
+    catalog.watchSession = (listener) => {
+      emitSession = listener;
+      return () => { emitSession = undefined; };
+    };
+    const { consumer, errors } = await open(catalog, GeoSources.Both);
+    failNextFindNames = true;
+    await until(() => releaseFindNames !== undefined);
+    emitSession!({ state: 'disconnected', signedIn: true });
+    releaseFindNames();
+    await sleep(20);
+    assert.equal(errors.length, 0);
+    // After reconnecting, a real listing failure must still be reported (listingFailed was not poisoned while paused).
+    failNextFindNames = false;
+    catalog.listError = new Error('real listing failure');
+    emitSession!({ state: 'active', signedIn: true });
+    await until(() => errors.length === 1);
+    assert.equal(errors[0].error, catalog.listError);
+    await consumer.shutdown();
   });
 
   it('does not replay a stale decode error after seeking past an undecodable message', async () => {

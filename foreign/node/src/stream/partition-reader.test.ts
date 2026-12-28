@@ -3061,7 +3061,7 @@ describe('partition reader', () => {
 
   it('sends no delete on close before offset 0 while the server holds no offset', async () => {
     const topic = new FakeTopic(4n);
-    topic.refused.set(1, TRANSIENT_NOT_ACCEPTED);
+    topic.refused.set(1, FETCH_PROGRESS_UNCERTAIN);
     const reader = await open(topic, [1], { commit: CommitPolicy.OnRead });
     await assert.rejects(reader.next({ signal: AbortSignal.timeout(200) }));
     await reader.close();
@@ -4706,12 +4706,8 @@ describe('consumer', () => {
       const delivered: bigint[] = [];
       const signal = AbortSignal.timeout(1_000);
       while (delivered.length < 4) {
-        try {
-          const batch = await reader.next({ signal });
-          delivered.push(...batch.messages.map((message) => message.headers.offset));
-        } catch (error) {
-          assert.ok(error instanceof ReadError, String(error));
-        }
+        const batch = await reader.next({ signal });
+        delivered.push(...batch.messages.map((message) => message.headers.offset));
       }
       assert.deepEqual(delivered, [0n, 1n, 2n, 3n]);
     } finally {
@@ -5302,7 +5298,9 @@ describe('consumer', () => {
       topic.storeFailure = failure;
       break;
     }
-    await assert.rejects(done, (error) => error === failure);
+    await assert.rejects(done, (error: unknown) =>
+      error instanceof Error && error.message === failure.message && error.cause === failure);
+    assert.equal(failure.cause, undefined);
   });
 
   it('stores a paused read on delivery without waiting for another read or shutdown', async () => {
@@ -5338,9 +5336,11 @@ describe('consumer', () => {
     }
     const finishedResult = await done;
     assert.equal(emitted.length, 1);
-    assert.equal(emitted[0], failure);
-    assert.ok(emitted[0].cause instanceof Error);
-    assert.equal(finishedResult, failure);
+    assert.notEqual(emitted[0], failure);
+    assert.equal(emitted[0].message, failure.message);
+    assert.equal(emitted[0].cause, failure);
+    assert.equal(failure.cause, undefined);
+    assert.equal(finishedResult, emitted[0]);
   });
 
   it('keeps the higher offset stored when two concurrent commits race', async () => {
@@ -5590,8 +5590,6 @@ describe('consumer', () => {
       await waitFor(() => topic.heldFetches.length === 1, 'second fetch did not start');
       // Release the [2, 3] fetch so catch-up starts for [0, 1] (which polls by Offset without commit).
       topic.holdFetches = false;
-      const baseClient = topic.client();
-      void baseClient;
       // Hold the catch-up poll by using beforeUncommittedPoll:
       let releaseCatchUp: (() => void) | undefined;
       topic.beforeUncommittedPoll = () => new Promise<void>((resolve) => { releaseCatchUp = resolve; });
@@ -5950,4 +5948,263 @@ describe('consumer', () => {
       }
     });
   }
+
+  it('rejects a lower queued commit after a higher commit has an unknown outcome', async () => {
+    const topic = new FakeTopic(12n);
+    const reader = await open(topic, [1], { commit: CommitPolicy.Manual });
+    try {
+      const batches = [];
+      for (let i = 0; i < 6; i += 1) batches.push(await reader.next());
+      const cp5 = batches[2].checkpoint()!;
+      const cp11 = batches[5].checkpoint()!;
+      topic.holdOffsetWrites = true;
+      topic.uncertainWriteLands = true;
+      const first = reader.commit(cp11);
+      const second = reader.commit(cp5);
+      await waitFor(() => topic.heldOffsetWrites.length === 1, 'higher commit did not start');
+      topic.holdOffsetWrites = false;
+      topic.heldOffsetWrites.shift()!();
+      await assert.rejects(first, OperationUncertainError);
+      await assert.rejects(second, OperationUncertainError);
+      // Offset 11 landed on the server; the lower queued commit for 5 must not overwrite it.
+      assert.equal(topic.stored.get(1), cp11.offset);
+    } finally {
+      topic.holdOffsetWrites = false;
+      while (topic.heldOffsetWrites.length > 0) topic.heldOffsetWrites.shift()!();
+      await reader.close();
+    }
+  });
+
+  it('clears an uncertain seek target once a later committing read supersedes it', async () => {
+    const topic = new FakeTopic(10n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 },
+      options: { commit: CommitPolicy.OnRead, count: 2, maxWait: 100 }, retryInterval: 10
+    });
+    try {
+      assert.deepEqual(offsets([await reader.next()]), [0n, 1n]);
+      // Seek to offset 6 fails with unknown outcome (uncertainSeek = 5n) and does not land.
+      topic.uncertainWriteLands = false;
+      topic.storeFailure = new OperationUncertainError(99n, new Error('lost seek'));
+      await assert.rejects(reader.seek(1, PollingStrategy.Offset(6n)), OperationUncertainError);
+      topic.storeFailure = undefined;
+      // Next committing read delivers [2, 3] and confirms stored offset 3n, superseding uncertainSeek 5n.
+      const second = await reader.next();
+      assert.deepEqual(offsets([second]), [2n, 3n]);
+      // Return [2, 3] unread so close() would rewind to 1n if ownership still matched old uncertainSeek 5n.
+      reader.returned(second);
+      // Another member moves stored offset to 5n (equal to the old superseded uncertainSeek, not expectedStored 3n).
+      topic.stored.set(1, 5n);
+      topic.changeSession();
+      await reader.close();
+      assert.equal(topic.stored.get(1), 5n);
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it('keeps ownerCheckDue set after a 5009 store refusal whose owner probe is canceled', async () => {
+    const topic = new FakeTopic(6n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 },
+      options: { commit: CommitPolicy.Manual, count: 2, maxWait: 100 }, retryInterval: 10
+    });
+    try {
+      const first = await reader.next();
+      await reader.next(); // queued/delivered second batch
+      // Server moves partition away and back: stored offset moves to 5n and owner generation advances.
+      topic.ownerGeneration += 1n;
+      topic.ownerInstalledAt = topic.metadataOp + 1n;
+      topic.refused.set(1, TRANSIENT_NOT_ACCEPTED);
+      const cancel = new AbortController();
+      const committing = reader.commit(first.checkpoint()!, { signal: cancel.signal });
+      await waitFor(() => probesOf(topic, 1).length >= 1, 'owner probe did not start');
+      cancel.abort();
+      await assert.rejects(committing, (error: unknown) =>
+        error instanceof ResponseError && error.errorCode === CONSUMER_GROUP_PARTITION_NOT_OWNED);
+      // Partition moved back with another member's offset 5n; retrying the old checkpoint must verify ownership and drop it.
+      topic.refused.delete(1);
+      topic.stored.set(1, 5n);
+      await reader.commit(first.checkpoint()!);
+      assert.equal(topic.stored.get(1), 5n);
+    } finally {
+      topic.refused.delete(1);
+      await reader.close();
+    }
+  });
+
+  for (const code of [TRANSIENT_NOT_ACCEPTED, TIERED_READ_FAILED]) {
+    it(`clears pendingStart on committing fetch refusal ${code} so close does not rewind another member`, async () => {
+      const topic = new FakeTopic(6n);
+      topic.assigned = [1];
+      topic.refused.set(1, code);
+      const client = topic.client();
+      const reader = await PartitionReader.open(async () => client, {
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 },
+        options: { commit: CommitPolicy.OnRead, count: 2, maxWait: 100 }, retryInterval: 10
+      });
+      try {
+        await assert.rejects(reader.next({ signal: AbortSignal.timeout(150) }));
+        // Another member stored offset 4n while our fetch was refused with code 58 or 96 (which proved nothing stored).
+        topic.refused.delete(1);
+        topic.stored.set(1, 4n);
+        await reader.close();
+        assert.equal(topic.stored.get(1), 4n);
+        assert.deepEqual(topic.offsetStores, []);
+      } finally {
+        topic.refused.delete(1);
+        await reader.close();
+      }
+    });
+  }
+
+  it('blocks unverified batches and surfaces a partition stop through next() when ownerCheckDue is active', async () => {
+    const topic = new FakeTopic(6n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 },
+      options: { commit: CommitPolicy.Manual, count: 2, maxWait: 100 }, retryInterval: 10
+    });
+    try {
+      const first = await reader.next();
+      assert.deepEqual(offsets([first]), [0n, 1n]);
+      // Wait for second batch [2, 3] to be prefetched into the queue.
+      await waitFor(() => topic.fetches.length >= 2, 'second batch was not prefetched');
+      // Now simulate session reset (sets ownerCheckDue=true) while GetOffset returns a fatal stop error (INVALID_SIZE_BYTES = 80).
+      topic.lookupFailure = responseError(COMMAND_CODE.GetOffset, INVALID_SIZE_BYTES);
+      topic.changeSession();
+      // Must surface the ReadError stop, NOT deliver the unverified queued batch [2, 3].
+      await assert.rejects(reader.next({ signal: AbortSignal.timeout(1_000) }), (error: unknown) =>
+        error instanceof ReadError && error.stopsPartition && error.partitionId === 1);
+    } finally {
+      topic.lookupFailure = undefined;
+      await reader.close();
+    }
+  });
+
+  it('discards a stale buffered message from a paused toReadable() stream after seek()', async () => {
+    const topic = new FakeTopic(10n);
+    const consumer = new IggyConsumer(await open(topic, [1], { commit: CommitPolicy.Manual, count: 2 }));
+    const readable = consumer.toReadable();
+    try {
+      await once(readable, 'readable');
+      assert.equal(readable.readableLength, 1);
+      // Seek partition 1 to offset 6 before reading the buffered offset-0 message.
+      await consumer.seek(1, PollingStrategy.Offset(6n));
+      assert.equal(readable.readableLength, 0);
+      const first = readable.read() ?? (await once(readable, 'readable'), readable.read());
+      assert.equal(first.message.headers.offset, 6n);
+    } finally {
+      const closed = once(readable, 'close');
+      readable.destroy();
+      await closed;
+    }
+  });
+
+  it('recovers a lost batch before retrying individual records when a later committing fetch fails to decode', async () => {
+    const topic = new FakeTopic(6n);
+    topic.pollsHoldCount = true;
+    topic.loseNextCommittingRead = true;
+    topic.unparsableHeaders.add(3n);
+    const reader = await open(topic, [1], { commit: CommitPolicy.OnRead, count: 2 });
+    try {
+      const signal = AbortSignal.timeout(1_000);
+      // Lost read stored [0, 1]; next fetch got [2, 3] and failed to decode offset 3.
+      // Must recover [0, 1] first, then deliver [2], then report undecodable offset 3.
+      assert.deepEqual(offsets([await reader.next({ signal })]), [0n, 1n]);
+      assert.deepEqual(offsets([await reader.next({ signal })]), [2n]);
+      let bad: unknown;
+      try {
+        await reader.next({ signal });
+      } catch (error) {
+        bad = error;
+      }
+      assert.ok(bad instanceof ReadError && bad.offset === 3n && bad.skip?.value === 4n, String(bad));
+      await reader.seek(1, bad.skip!);
+      assert.deepEqual(offsets([await reader.next({ signal })]), [4n, 5n]);
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it('discards an out-of-range single retry moved past aloneUntil by retention so OnRead delivers it once', async () => {
+    const topic = new FakeTopic(6n);
+    topic.pollsHoldCount = true;
+    topic.unparsableHeaders.add(1n);
+    const reader = await open(topic, [1], { commit: CommitPolicy.OnRead, count: 2 });
+    try {
+      const signal = AbortSignal.timeout(1_000);
+      // First fetch gets [0, 1] (stored=1n), fails on 1 -> single reads [0, 2).
+      assert.deepEqual(offsets([await reader.next({ signal })]), [0n]);
+      // Retention deletes 0..1 before the single retry of 1 -> single retry returns offset 2 (>= aloneUntil=2n).
+      // Reader must discard it and let OnRead Next fetch [2, 3] once without duplicating offset 2.
+      topic.firstKept = 2n;
+      const next = await reader.next({ signal });
+      assert.deepEqual(offsets([next]), [2n, 3n]);
+      const tail = await reader.next({ signal });
+      assert.deepEqual(offsets([tail]), [4n, 5n]);
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it('aborts a queued commit while an earlier commit on the same partition is still probing for the owner', async () => {
+    const topic = new FakeTopic(6n);
+    topic.assigned = [1];
+    const client = topic.client();
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 },
+      options: { commit: CommitPolicy.Manual, count: 2, maxWait: 100 }, retryInterval: 10
+    });
+    try {
+      const b1 = await reader.next();
+      const b2 = await reader.next();
+      topic.ownerGeneration += 1n;
+      topic.ownerInstalledAt = topic.metadataOp + 1n;
+      topic.refused.set(1, TRANSIENT_NOT_ACCEPTED);
+      const firstCancel = new AbortController();
+      const secondCancel = new AbortController();
+      const first = reader.commit(b1.checkpoint()!, { signal: firstCancel.signal });
+      const second = reader.commit(b2.checkpoint()!, { signal: secondCancel.signal });
+      await waitFor(() => probesOf(topic, 1).length >= 1, 'first commit owner probe did not start');
+      const abortReason = new Error('second commit canceled');
+      secondCancel.abort(abortReason);
+      await assert.rejects(second, (error) => error === abortReason);
+      firstCancel.abort();
+      await assert.rejects(first);
+    } finally {
+      topic.refused.delete(1);
+      await reader.close();
+    }
+  });
+
+  it('does not sign in a disconnected client when a standalone reader opens before next()', async () => {
+    const topic = new FakeTopic(4n);
+    const baseClient = topic.client();
+    let readinessCalls = 0;
+    const client = {
+      ...baseClient,
+      sessionState: 'disconnected' as const,
+      readinessGroups: async (...args: Parameters<NonNullable<RawClient['readinessGroups']>>) => {
+        readinessCalls += 1;
+        return baseClient.readinessGroups!(...args);
+      }
+    } as RawClient;
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 1 },
+      partitions: [0], options: { commit: CommitPolicy.Manual, maxWait: 0 }, retryInterval: 10
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(readinessCalls, 0);
+      assert.equal(topic.fetches.length, 0);
+    } finally {
+      await reader.close();
+    }
+  });
 });

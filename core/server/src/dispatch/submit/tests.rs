@@ -1239,6 +1239,7 @@ async fn given_a_retention_decision_when_this_node_leads_metadata_should_commit_
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: DECIDED + 2,
+        delete_first_offset: false,
         expected_history: Some(created_revision + 1),
     };
     assert_eq!(
@@ -1335,6 +1336,7 @@ fn retention_truncation(
         topic_id: WireIdentifier::numeric(u32::try_from(namespace.topic_id()).unwrap()),
         partition_id: u32::try_from(namespace.partition_id()).unwrap(),
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(created_revision),
     }
 }

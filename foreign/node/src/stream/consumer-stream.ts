@@ -42,6 +42,8 @@ const CLOSE_TIMEOUT_MS = 5_000;
 // Stop owner probe retries shortly before the hard close limit so a final write
 // attempt and group leave can still run.
 const CLOSE_OWNER_BUDGET_MS = 4_000;
+/** @internal Overridable close timeouts for unit tests. */
+export const closeTimeouts = { closeMs: CLOSE_TIMEOUT_MS, ownerBudgetMs: CLOSE_OWNER_BUDGET_MS };
 const STALE_CLIENT = 30;
 const UNAUTHENTICATED = 40;
 const TRANSIENT_NOT_COMMITTED = 57;
@@ -201,13 +203,13 @@ const readerStream = async (
         return;
       }
       const ownerBudget = new AbortController();
-      const ownerTimer = setTimeout(() => ownerBudget.abort(), CLOSE_OWNER_BUDGET_MS);
+      const ownerTimer = setTimeout(() => ownerBudget.abort(), closeTimeouts.ownerBudgetMs);
       const closeTimer = setTimeout(() => {
         ownerBudget.abort();
         release();
         if (needsRewind && reader.hasPendingRewind())
           finish(new Error('consumer stream close timed out before rewinding offsets'));
-      }, CLOSE_TIMEOUT_MS);
+      }, closeTimeouts.closeMs);
       reader.close({ signal: ownerBudget.signal }).then(
         () => finish(),
         (failure: unknown) => finish(failure)

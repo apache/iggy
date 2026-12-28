@@ -548,10 +548,55 @@ describe("SendMessages partition resolution", () => {
     assert.deepEqual(sentBeforeFailure, [3, 3, 0]);
     assert.equal(reads, 2);
     await new Promise(setImmediate);
+    // A failed background refresh backs off instead of triggering another lookup on every immediate send.
     await send(keyed);
+    assert.equal(reads, 2);
+    now += 100;
     await send(keyed);
-    assert.deepEqual(sentPartitions(sent), [3, 3, 0, 3, 7]);
+    await new Promise(setImmediate);
+    await send(keyed);
+    assert.deepEqual(sentPartitions(sent), [3, 3, 0, 3, 3, 7]);
     assert.equal(reads, 3);
+  });
+
+  it("shares the Balanced cursor across cache entries replaced by a session change", async () => {
+    const { client, sent } = sendClient(4);
+    const send = sendMessages(async () => client);
+    let releaseLookup!: () => void;
+    let calls = 0;
+    client.partitionCount = async () => {
+      calls += 1;
+      if (calls === 1) {
+        await new Promise<void>((resolve) => { releaseLookup = resolve; });
+      }
+      return 4;
+    };
+    const first = send(request);
+    await new Promise(setImmediate);
+    // Session change replaces the topic cache entry while first send's lookup is in flight.
+    (client as unknown as EventEmitter).emit("session", { state: "lost", signedIn: true });
+    releaseLookup();
+    await first;
+    await send(request);
+    assert.deepEqual(sentPartitions(sent), [0, 1]);
+  });
+
+  it("recomputes once when a fresh route lookup reports a different partition count", async () => {
+    const { PartitionCountChangedError } = await import("../../client/client.operation.js");
+    const { client, sent } = sendClient(4);
+    const baseSend = client.sendCommand.bind(client);
+    let changedOnce = true;
+    client.sendCommand = async (code, payload, options) => {
+      if (code === COMMAND_CODE.SendMessages && changedOnce && options?.expectedPartitionCount === 4) {
+        changedOnce = false;
+        throw new PartitionCountChangedError(8);
+      }
+      return baseSend(code, payload, options);
+    };
+    const send = sendMessages(async () => client);
+    await send({ ...request, partition: Partitioning.MessageKey("abc") });
+    // Key "abc" maps to 3 with 4 partitions and 7 with 8 partitions.
+    assert.deepEqual(sentPartitions(sent), [7]);
   });
 
   it("reads the partition count again after a session reset and after the 30 s TTL expires", async (context) => {

@@ -431,6 +431,19 @@ impl SyncResult {
     }
 }
 
+/// What `SyncGroup` answers where the other requests of a member answer `error`.
+///
+/// That is `REBALANCE_IN_PROGRESS` for `COORDINATOR_LOAD_IN_PROGRESS`, as in Kafka. The rebalance
+/// is lost while a group loads, so the member must join again. The Java consumer does that on the
+/// first code, and throws on the second in `SyncGroup`.
+pub(crate) const fn sync_error(error: i16) -> i16 {
+    if error == ERROR_COORDINATOR_LOAD_IN_PROGRESS {
+        ERROR_REBALANCE_IN_PROGRESS
+    } else {
+        error
+    }
+}
+
 /// One `LeaveGroup` request, normalized across wire versions.
 #[derive(Debug, Clone)]
 pub struct LeaveRequest {
@@ -884,14 +897,10 @@ impl GroupCoordinator {
 
     /// Delivers `request`'s member its assignment, parking a follower until the leader syncs.
     ///
-    /// Answers `REBALANCE_IN_PROGRESS` where the other calls answer `COORDINATOR_LOAD_IN_PROGRESS`,
-    /// as Kafka does. The rebalance is lost while the group loads, so the member must join again.
-    /// The Java consumer does that on the first code, and throws on the second in `SyncGroup`.
+    /// Answers `REBALANCE_IN_PROGRESS` where the other calls answer `COORDINATOR_LOAD_IN_PROGRESS`.
     pub async fn sync(&self, request: SyncRequest) -> SyncResult {
         let mut answer = self.answer_sync(request).await;
-        if answer.error == ERROR_COORDINATOR_LOAD_IN_PROGRESS {
-            answer.error = ERROR_REBALANCE_IN_PROGRESS;
-        }
+        answer.error = sync_error(answer.error);
         answer
     }
 

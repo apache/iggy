@@ -18,7 +18,9 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { debug } from '../client/client.debug.js';
 import type { ClientProvider, RawClient, SessionChange } from '../client/client.type.js';
-import { FetchProgressUncertainError, FetchSessionChangedError, OperationUncertainError } from '../client/client.operation.js';
+import {
+  FetchProgressUncertainError, FetchSessionChangedError, OperationUncertainError, subscribeSession
+} from '../client/client.operation.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
 import type { Id } from '../wire/identifier.utils.js';
@@ -153,7 +155,9 @@ export class ReadError extends Error {
      * For messages that a lost read stored and that the reader cannot read
      * again: their first and last offset. Undefined for every other error.
      */
-    readonly lost?: { readonly first: bigint, readonly last: bigint }
+    readonly lost?: { readonly first: bigint, readonly last: bigint },
+    /** @internal Partition generation of the reader that produced this error. */
+    readonly generation?: number
   ) {
     super(partitionId === undefined ? `reading failed: ${String(error)}`
       : `reading partition ${partitionId} failed: ${String(error)}`, { cause: error });
@@ -226,6 +230,7 @@ type PartitionState = {
    * write, or 0 when the server held none.
    */
   pendingStart?: PollingStrategy & { context?: PartitionContext, restores?: boolean },
+  aloneFrom?: bigint,
   aloneUntil?: bigint,
   /** End offset of an `OnRead` `Last` seek range, read by offset before switching back to `Next`. */
   lastUntil?: bigint,
@@ -239,7 +244,6 @@ type PartitionState = {
   uncertainStored?: bigint,
   /** Target offset (or null for delete) of a seek write that failed with an unknown outcome. */
   uncertainSeek?: bigint | null,
-  hasUncertainSeek?: boolean,
   delivered?: { offset: bigint, context?: PartitionContext },
   handed?: { offset: bigint, context?: PartitionContext },
   firstHanded?: bigint,
@@ -353,6 +357,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    */
   private readonly committing = new Map<number, Promise<void>>();
   private readonly lifetime = new AbortController();
+  private readonly closeCancel = new AbortController();
   /** Aborted when the last waiting `next()` of an OnRead reader aborts, cancelling parked committing reads. */
   private commitReads = new AbortController();
   private readonly options: PollOptions;
@@ -425,6 +430,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private joinedResets = 0;
   private readonly worker: Promise<void>;
   private readonly committer: Promise<void>;
+  private readonly rawClient: RawClient;
   /** Removes the session reset listener, so a long-lived client keeps no closed reader and wakes none. */
   private detachFromClient?: () => void;
   /** @internal Set by a consumer, which reports and counts each delivered message itself. */
@@ -432,8 +438,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
 
   private constructor(
     private readonly getClient: ClientProvider,
-    private readonly request: PartitionReaderRequest
+    private readonly request: PartitionReaderRequest,
+    rawClient: RawClient
   ) {
+    this.rawClient = rawClient;
     this.options = pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
     const onRead = this.options.commit.kind === 'onRead';
     const start = request.start ?? PollingStrategy.Next;
@@ -449,6 +457,11 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     this.retryInterval = request.retryInterval ?? 1_000;
     for (const partition of request.partitions ?? [])
       this.states.set(partition, this.newState());
+    if (rawClient.sessionState === 'disconnected') this.paused = true;
+    if (rawClient.sessionState === 'destroyed') {
+      this.endedError = new Error('client destroyed');
+      this.lifetime.abort(this.endedError);
+    }
     this.worker = this.run();
     this.committer = this.options.commit.kind === 'auto' ? this.commitLoop() : Promise.resolve();
   }
@@ -486,10 +499,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         throw joinError(error, request.consumer.id);
       }
     }
-    const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
+    const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] }, client);
     reader.rejoinCheck = rejoinCheck;
-    const onSession = (event?: unknown) => {
-      const change = event as SessionChange | undefined;
+    const onSession = (change?: SessionChange) => {
       if (change?.state === 'destroyed') {
         reader.endOnClientDestroy();
         return;
@@ -521,13 +533,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       }
       reader.wake();
     };
-    if (client.sessionState === 'destroyed') {
-      reader.endOnClientDestroy();
-    } else {
-      if (client.sessionState === 'disconnected') reader.paused = true;
-      client.on('session', onSession);
-      reader.detachFromClient = () => client.off?.('session', onSession);
-    }
+    if (client.sessionState !== 'destroyed')
+      reader.detachFromClient = subscribeSession(client, onSession);
     return reader;
   }
 
@@ -670,45 +677,94 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       return Promise.reject(error);
     }
     const cancel = signal === undefined ? this.lifetime.signal : AbortSignal.any([signal, this.lifetime.signal]);
-    return this.enqueueCommit(checkpoint.partitionId, () => this.commitOnce(checkpoint, cancel));
+    return this.enqueueCommit(checkpoint.partitionId, () => this.commitOnce(checkpoint, cancel), cancel);
   }
 
-  private enqueueCommit(partitionId: number, task: () => Promise<void>): Promise<void> {
+  private enqueueCommit(partitionId: number, task: () => Promise<void>, cancel?: AbortSignal): Promise<void> {
     const previous = this.committing.get(partitionId);
-    const run = previous ? previous.then(task) : task();
-    const ended: Promise<void> = run.catch(() => undefined).then(() => {
+    const run = previous
+      ? (cancel ? unlessAborted(previous, cancel) : previous).then(() => {
+        cancel?.throwIfAborted();
+        return task();
+      })
+      : task();
+    const serialized = previous ? Promise.allSettled([previous, run]) : run.catch(() => undefined);
+    const ended: Promise<void> = serialized.then(() => {
       if (this.committing.get(partitionId) === ended) this.committing.delete(partitionId);
     });
     this.committing.set(partitionId, ended);
     return run;
   }
 
-  private async commitOnce(checkpoint: Checkpoint, cancel?: AbortSignal, background = false): Promise<void> {
-    if (background && (this.closed || this.paused || this.endedError)) return;
+  private async commitOnce(
+    checkpoint: Checkpoint, cancel?: AbortSignal, background = false, counted?: number
+  ): Promise<void> {
+    let restored = false;
+    const restoreCounted = (state?: PartitionState) => {
+      if (restored || counted === undefined) return;
+      restored = true;
+      const current = state ?? this.states.get(checkpoint.partitionId);
+      if (current && current.generation === checkpoint.stamp!.generation)
+        current.countedSinceStore += counted;
+    };
+    if (background && (this.closed || this.paused || this.endedError)) {
+      restoreCounted();
+      return;
+    }
+    const seek = this.seeking.get(checkpoint.partitionId);
+    if (seek) {
+      try {
+        if (cancel) await unlessAborted(seek, cancel);
+        else await seek;
+      } catch (error) {
+        restoreCounted();
+        throw error;
+      }
+    }
+    if (background && (this.closed || this.paused || this.endedError)) {
+      restoreCounted();
+      return;
+    }
     const state = this.states.get(checkpoint.partitionId);
     if (!state || state.generation !== checkpoint.stamp!.generation ||
         (state.stored && state.stored.offset >= checkpoint.offset))
       return;
+    if (state.uncertainStored !== undefined && checkpoint.offset < state.uncertainStored) {
+      restoreCounted(state);
+      throw new OperationUncertainError(undefined,
+        new Error(`offset ${state.uncertainStored} of partition ${checkpoint.partitionId} has an unknown commit outcome`));
+    }
     if (this.group && state.ownerCheckDue) {
-      const ok = await this.verifyOwnership(checkpoint.partitionId, state, undefined, cancel);
-      if (background && (this.closed || this.paused || this.endedError)) return;
+      let ok: boolean;
+      try {
+        ok = await this.verifyOwnership(checkpoint.partitionId, state, undefined, cancel);
+      } catch (error) {
+        restoreCounted(state);
+        throw error;
+      }
+      if (background && (this.closed || this.paused || this.endedError)) {
+        restoreCounted(state);
+        return;
+      }
       if (!ok || this.states.get(checkpoint.partitionId) !== state ||
           state.generation !== checkpoint.stamp!.generation ||
           (state.stored && state.stored.offset >= checkpoint.offset))
         return;
+      if (state.uncertainStored !== undefined && checkpoint.offset < state.uncertainStored) {
+        restoreCounted(state);
+        throw new OperationUncertainError(undefined,
+          new Error(`offset ${state.uncertainStored} of partition ${checkpoint.partitionId} has an unknown commit outcome`));
+      }
     }
-    const covered = state.countedSinceStore;
-    state.countedSinceStore = 0;
     try {
       await this.storeCheckpoint(checkpoint, cancel);
     } catch (error) {
+      restoreCounted(state);
       if (this.states.get(checkpoint.partitionId) === state &&
-          state.generation === checkpoint.stamp!.generation) {
-        state.countedSinceStore += covered;
-        if (error instanceof OperationUncertainError) {
-          state.uncertainStored = state.uncertainStored === undefined || checkpoint.offset > state.uncertainStored
-            ? checkpoint.offset : state.uncertainStored;
-        }
+          state.generation === checkpoint.stamp!.generation &&
+          error instanceof OperationUncertainError) {
+        state.uncertainStored = state.uncertainStored === undefined || checkpoint.offset > state.uncertainStored
+          ? checkpoint.offset : state.uncertainStored;
       }
       await this.abandonLost(error);
       throw error;
@@ -802,7 +858,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       const session = this.sessionResets;
       // The server refuses a delete of a missing offset, so a seek to 0 looks the offset up as well.
       const before = pins || position.value === 0n
-        ? await getOffset(this.getClient)({ ...this.target(), partitionId }) : null;
+        ? await getOffset(this.getClient)({ ...this.target(), partitionId, signal: this.closeCancel.signal }) : null;
       this.ensureSameAssignment(partitionId, state);
       try {
         // The close waits for the seek, and a seek takes no signal, so the close ends its reads for the owner.
@@ -824,7 +880,6 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
           state.lost = true;
           state.seekLost = true;
           state.uncertainSeek = position.value > 0n ? position.value - 1n : null;
-          state.hasUncertainSeek = true;
           // Read by offset until a batch arrives so a backward seek that landed does not replay older messages.
           if (state.position.kind === PollingStrategyKind.Next && !this.needsStart(state.position)) {
             const posContext = (state.position as Partial<Continuation>).context;
@@ -841,17 +896,17 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     }
     const seekStored = onRead && position.kind === PollingStrategyKind.Offset;
     const baseline = this.group && !seekStored
-      ? await getOffset(this.getClient)({ ...this.target(), partitionId }) : null;
+      ? await getOffset(this.getClient)({ ...this.target(), partitionId, signal: this.closeCancel.signal }) : null;
     this.ensureSameAssignment(partitionId, state);
     Object.assign(state, {
       position: continuation(partitionId, position.kind, position.value,
         (start as Partial<Continuation>).context ?? (state.position as Partial<Continuation>).context!),
       generation: ++this.generations, lookupDue: undefined, emptyAtStart: undefined,
       stopped: undefined, lasting: 0, notOwned: 0, retryAt: 0, catchUpUntil: undefined, catchUpBatch: undefined,
-      lost: undefined, seekLost: undefined, pendingStart: undefined, aloneUntil: undefined, lastUntil: undefined,
+      lost: undefined, seekLost: undefined, pendingStart: undefined, aloneFrom: undefined, aloneUntil: undefined, lastUntil: undefined,
       backlogged: undefined, counted: undefined, countedSinceStore: 0, stored: undefined,
       delivered: stored, handed: stored, firstHanded: undefined,
-      ownerCheckDue: undefined, uncertainStored: undefined, uncertainSeek: undefined, hasUncertainSeek: undefined,
+      ownerCheckDue: undefined, uncertainStored: undefined, uncertainSeek: undefined,
       expectedStored: seekStored ? stored?.offset ?? null : baseline?.storedOffset ?? null
     });
     this.sought.set(partitionId, state.generation);
@@ -913,7 +968,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private async deleteStored(
     partitionId: number, context: PartitionContext | undefined, cancel?: AbortSignal
   ): Promise<void> {
-    if (await getOffset(this.getClient)({ ...this.target(), partitionId }) !== null)
+    if (await getOffset(this.getClient)({ ...this.target(), partitionId, signal: cancel }) !== null)
       await this.writeOffset(partitionId, null, context, cancel);
   }
 
@@ -948,14 +1003,15 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         throw error;
       this.owners.delete(partitionId);
       this.syncRequested = true;
+      if (assignment && this.hasAssignmentProgress(assignment)) assignment.ownerCheckDue = true;
       this.wake();
       const served = await this.installedOwner(partitionId, cancel);
       // A write that names no history takes the history that the read serves. A reply that the client took just
       // before an abort can get here after it.
       if (!served || cancel?.aborted || (history !== 0n && served.incarnation !== history) || !stillValid())
         throw error;
-      if (verifyOwner && assignment && assignment.knownOwner !== undefined &&
-          served.ownerGeneration !== assignment.knownOwner) {
+      if (verifyOwner && assignment && (assignment.ownerCheckDue ||
+          (assignment.knownOwner !== undefined && served.ownerGeneration !== assignment.knownOwner))) {
         const ok = await this.verifyOwnership(partitionId, assignment, served.ownerGeneration, cancel)
           .catch((lookupError) => { throw cancel?.aborted ? error : lookupError; });
         if (!ok || cancel?.aborted || !stillValid()) throw error;
@@ -999,8 +1055,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   }
 
   /** Whether the stored offset of a partition lies past `offset`, which shows that a read after it stored messages. */
-  private async storedPast(partitionId: number, offset: bigint): Promise<boolean> {
-    const stored = await getOffset(this.getClient)({ ...this.target(), partitionId });
+  private async storedPast(partitionId: number, offset: bigint, cancel?: AbortSignal): Promise<boolean> {
+    const stored = await getOffset(this.getClient)({ ...this.target(), partitionId, signal: cancel });
     return stored !== null && stored.storedOffset > offset;
   }
 
@@ -1055,6 +1111,14 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     // and the leave do not take it, so each still goes once.
     const budget = new AbortController();
     const timer = setTimeout(() => budget.abort(), CLOSE_BUDGET_MS);
+    let onAbort: (() => void) | undefined;
+    if (signal) {
+      if (signal.aborted) this.closeCancel.abort(signal.reason);
+      else {
+        onAbort = () => this.closeCancel.abort(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
     let failure: unknown;
     try {
       await this.worker;
@@ -1072,7 +1136,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       if (!this.endedError) {
         if (this.group && (this.memberLost || this.joinedResets !== this.sessionResets) && this.hasPendingRewind()) {
           try {
-            await this.join();
+            await this.join(cancel);
             this.joinedResets = this.sessionResets;
             this.memberLost = false;
           } catch {
@@ -1086,6 +1150,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       }
     } finally {
       clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     }
     if (this.group && !this.endedError) await this.leave();
     this.queue.length = 0;
@@ -1115,23 +1180,40 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
 
   /** @internal Whether a consumer may still hand over the unread messages of a batch. */
   keepsBatch(batch: PolledBatch): boolean {
-    const generation = batch.checkpoint()?.stamp?.generation;
+    const generation = batch.stamp?.generation ?? batch.checkpoint()?.stamp?.generation;
     return !this.endedError && generation !== undefined && this.keeps(batch.partitionId, generation) &&
       !this.pendingOwner(batch);
   }
 
+  /** @internal Current generation of `partitionId`. */
+  partitionGeneration(partitionId: number): number | undefined {
+    return this.states.get(partitionId)?.generation;
+  }
+
   private pendingOwner(batch: PolledBatch): boolean {
     const state = this.states.get(batch.partitionId);
-    return !!state?.ownerCheckDue && !state.stopped && state.generation === batch.checkpoint()?.stamp?.generation;
+    const generation = batch.stamp?.generation ?? batch.checkpoint()?.stamp?.generation;
+    return !!state?.ownerCheckDue && state.generation === generation;
   }
 
   async waitForOwner(batch: PolledBatch, signal?: AbortSignal): Promise<void> {
     if (this.paused) this.resumeFromDisconnect();
+    const generation = batch.stamp?.generation ?? batch.checkpoint()?.stamp?.generation;
     while (!this.endedError && !this.closed && this.pendingOwner(batch)) {
+      const state = this.states.get(batch.partitionId);
+      if (state?.stopped && state.generation === generation) {
+        const stopIndex = this.queue.findIndex((entry) => entry.error === state.stopped);
+        if (stopIndex >= 0) this.queue.splice(stopIndex, 1);
+        throw state.stopped;
+      }
       const index = this.queue.findIndex((entry) => entry.partitionId === undefined && entry.error);
       if (index >= 0) throw this.queue.splice(index, 1)[0].error;
       const arrival = this.arrival.promise;
-      await (signal ? unlessAborted(arrival, signal) : arrival);
+      try {
+        await (signal ? unlessAborted(arrival, signal) : arrival);
+      } finally {
+        if (signal?.aborted && this.arrival.promise === arrival) this.notify();
+      }
     }
   }
 
@@ -1228,6 +1310,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       state.stored = checkpoint;
       state.expectedStored = checkpoint.offset;
       state.uncertainStored = undefined;
+      state.uncertainSeek = undefined;
       if (!state.counted || state.counted.offset <= checkpoint.offset) state.countedSinceStore = 0;
     }
   }
@@ -1255,15 +1338,29 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * reads for the owner of a store refused as not owned.
    */
   private async flushCounted(cancel?: AbortSignal, stopOnClose = false): Promise<unknown> {
-    const due = [...this.states.values()]
-      .filter((state) => state.counted && state.counted.stamp?.generation === state.generation &&
-        (!state.stored || state.stored.offset < state.counted.offset))
-      .map((state) => state.counted!);
+    const due: { checkpoint: Checkpoint, counted: number, state: PartitionState }[] = [];
+    for (const state of this.states.values()) {
+      if (state.counted && state.counted.stamp?.generation === state.generation &&
+          (!state.stored || state.stored.offset < state.counted.offset)) {
+        const counted = state.countedSinceStore;
+        state.countedSinceStore = 0;
+        due.push({ checkpoint: state.counted, counted, state });
+      }
+    }
     let failure: unknown;
-    for (const checkpoint of due) {
-      if (stopOnClose && (this.closed || this.paused || this.endedError)) break;
+    for (let index = 0; index < due.length; index += 1) {
+      const { checkpoint, counted } = due[index];
+      if (stopOnClose && (this.closed || this.paused || this.endedError)) {
+        for (let rest = index; rest < due.length; rest += 1) {
+          const remaining = due[rest];
+          if (remaining.state.generation === remaining.checkpoint.stamp?.generation)
+            remaining.state.countedSinceStore += remaining.counted;
+        }
+        break;
+      }
       try {
-        await this.enqueueCommit(checkpoint.partitionId, () => this.commitOnce(checkpoint, cancel, stopOnClose));
+        await this.enqueueCommit(checkpoint.partitionId,
+          () => this.commitOnce(checkpoint, cancel, stopOnClose, counted), cancel);
       } catch (error) {
         failure ??= error;
       }
@@ -1297,7 +1394,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       if (!handedOver && !first && !catchUp && !state.pendingStart && !state.lost) continue;
       if (this.group && state.ownerCheckDue) {
         try {
-          if (!await this.verifyOwnership(partitionId, state)) continue;
+          if (!await this.verifyOwnership(partitionId, state, undefined, cancel)) continue;
         } catch (error) {
           await this.abandonLost(error);
           failure ??= error;
@@ -1325,7 +1422,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       try {
         if (offset === null) {
           await this.deleteStored(partitionId, context, cancel);
-        } else if (!unconfirmed || await this.storedPast(partitionId, offset)) {
+        } else if (!unconfirmed || await this.storedPast(partitionId, offset, cancel)) {
           await this.writeOffset(partitionId, offset, context, cancel);
         }
       } catch (error) {
@@ -1351,6 +1448,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     this.endedError = error;
     this.detachFromClient?.();
     this.detachFromClient = undefined;
+    this.closeCancel.abort(error);
     this.lifetime.abort(error);
     this.wake();
     this.storeDue.resolve();
@@ -1410,7 +1508,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     const { streamId, topicId, consumer } = this.request;
     if (rejoin) {
       const resets = this.sessionResets;
-      await this.join();
+      await this.join(this.lifetime.signal);
       this.joinedResets = resets;
       this.memberLost = false;
       this.resync = true;
@@ -1427,7 +1525,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     if (!assignment) {
       // No read starts until the join passed its check.
       this.memberLost = true;
-      await this.join();
+      await this.join(this.lifetime.signal);
       this.memberLost = false;
       this.resync = true;
       assignment = await syncGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
@@ -1458,7 +1556,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     for (const { checkpoint, state } of leaving) {
       try {
         if (state.ownerCheckDue) {
-          const stored = await getOffset(this.getClient)({ ...this.target(), partitionId: checkpoint.partitionId });
+          const stored = await getOffset(this.getClient)({
+            ...this.target(), partitionId: checkpoint.partitionId, signal: this.lifetime.signal
+          });
           if (!this.matchesExpectedStored(state, stored)) continue;
         }
         await this.storeCheckpoint(checkpoint);
@@ -1474,11 +1574,11 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * the metadata lane of the client, so the reader releases it in the client at once. The next pass joins again. The
    * server takes a second join from the same session as a no-op, so that join changes nothing when the lost one landed.
    */
-  private async join(): Promise<void> {
+  private async join(signal?: AbortSignal): Promise<void> {
     const { streamId, topicId, consumer } = this.request;
     await this.rejoinCheck?.();
     try {
-      await joinGroup(this.getClient)({ streamId, topicId, groupId: consumer.id });
+      await joinGroup(this.getClient)({ streamId, topicId, groupId: consumer.id, signal });
     } catch (error) {
       // The member may have joined or not, so the next pass joins again.
       if (error instanceof OperationUncertainError) this.memberLost = true;
@@ -1694,7 +1794,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     if (!target) return;
     this.pollCursor = partition;
     const state = this.states.get(partition)!;
-    const single = state.aloneUntil !== undefined;
+    const single = state.aloneUntil !== undefined &&
+      (state.aloneFrom === undefined || target.sent.value >= state.aloneFrom);
     const check = this.needsStart(target.sent);
     const commits = this.options.commit.kind === 'onRead' && state.catchUpUntil === undefined && !single && !check;
     if (commits) this.startsCommit(target);
@@ -1717,7 +1818,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private async checkOwner(target: Target): Promise<void> {
     let stored;
     try {
-      stored = await getOffset(this.getClient)({ ...this.target(), partitionId: target.partition });
+      stored = await getOffset(this.getClient)({
+        ...this.target(), partitionId: target.partition, signal: this.lifetime.signal
+      });
     } catch (error) {
       this.refuse(target, error);
       return;
@@ -1730,14 +1833,14 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private hasAssignmentProgress(state: PartitionState): boolean {
     return state.expectedStored !== undefined || state.handed !== undefined || state.delivered !== undefined ||
       state.stored !== undefined || state.pendingStart !== undefined || state.lost === true ||
-      state.uncertainStored !== undefined || state.hasUncertainSeek === true;
+      state.uncertainStored !== undefined || state.uncertainSeek !== undefined;
   }
 
   private matchesExpectedStored(state: PartitionState, stored: OffsetResponse | null): boolean {
     const actual = stored?.storedOffset ?? null;
     if (actual === state.expectedStored) return true;
     if (state.uncertainStored !== undefined && actual === state.uncertainStored) return true;
-    if (state.hasUncertainSeek && actual === state.uncertainSeek) return true;
+    if (state.uncertainSeek !== undefined && actual === state.uncertainSeek) return true;
     // A later committing reply pins the stored offset even while a gap before its batch is still being repaired.
     const start = state.pendingStart?.value;
     return actual !== null && start !== undefined && actual >= start && actual < start + BigInt(this.options.count);
@@ -1795,7 +1898,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private async lookUp(target: Target): Promise<void> {
     let stored;
     try {
-      stored = await getOffset(this.getClient)({ ...this.target(), partitionId: target.partition });
+      stored = await getOffset(this.getClient)({
+        ...this.target(), partitionId: target.partition, signal: this.lifetime.signal
+      });
     } catch (error) {
       this.refuse(target, error);
       return;
@@ -1851,8 +1956,11 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       for (const target of targets) this.refuse(target, error);
       return;
     }
-    for (const target of targets) {
-      const section = sections.find(({ partitionId }) => partitionId === target.partition);
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index];
+      const section = sections[index]?.partitionId === target.partition
+        ? sections[index]
+        : sections.find(({ partitionId }) => partitionId === target.partition);
       if (!section) {
         // A read that does not wait would ask the server again at once.
         this.retry(target, this.options.maxWait === 0 ? this.retryInterval : 0);
@@ -1918,22 +2026,46 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         if (single) {
           this.undecodable(target, error);
         } else {
+          let from = target.sent.value;
           let until = target.sent.value + BigInt(this.options.count);
           let committed: bigint | undefined;
+          let storedOverflow = false;
           if (commits) {
             try {
-              const stored = await getOffset(this.getClient)({ ...this.target(), partitionId: target.partition });
+              const stored = await getOffset(this.getClient)({
+                ...this.target(), partitionId: target.partition, signal: this.lifetime.signal
+              });
               committed = stored?.storedOffset;
-              if (stored !== null && stored.storedOffset + 1n > target.sent.value &&
-                  stored.storedOffset + 1n < until)
-                until = stored.storedOffset + 1n;
+              if (stored !== null && stored.storedOffset + 1n > target.sent.value) {
+                const storedNext = stored.storedOffset + 1n;
+                if (storedNext < until) {
+                  until = storedNext;
+                } else {
+                  const headerCount = error instanceof DeserializeError && error.count !== undefined && error.count > 0
+                    ? BigInt(error.count) : undefined;
+                  if (headerCount !== undefined && storedNext >= headerCount) {
+                    from = storedNext - headerCount;
+                    until = storedNext;
+                  } else {
+                    storedOverflow = true;
+                  }
+                }
+              }
             } catch {
               // Keep the upper bound when the offset lookup fails.
             }
           }
           const served = error instanceof DeserializeError ? error.context : undefined;
-          this.readAlone(target, target.sent.value, until,
-            served ?? (target.sent as Partial<Continuation>).context, committed);
+          if (storedOverflow) {
+            const state = this.settle(target);
+            if (state) {
+              state.lost = true;
+              state.retryAt = Date.now() + this.retryInterval;
+            }
+          } else {
+            this.readAlone(target, from, until,
+              served ?? (target.sent as Partial<Continuation>).context, committed);
+          }
         }
         return;
       }
@@ -1972,7 +2104,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     if (polled.messages.length === 0 && this.options.commit.kind === 'onRead' &&
         this.states.get(target.partition)?.lost && target.sent.kind === PollingStrategyKind.Next) {
       try {
-        const stored = await getOffset(this.getClient)({ ...this.target(), partitionId: target.partition });
+        const stored = await getOffset(this.getClient)({
+          ...this.target(), partitionId: target.partition, signal: this.lifetime.signal
+        });
         nextOffset = stored === null ? 0n : stored.storedOffset + 1n;
       } catch (error) {
         this.refuse(target, error);
@@ -2115,6 +2249,20 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       if (first > until) return;
       polled = { ...polled, messages: polled.messages.filter(({ headers }) => headers.offset <= until) };
     }
+    if (onRead && !target.commits && state.aloneUntil !== undefined && target.sent.kind === PollingStrategyKind.Offset) {
+      if (first >= state.aloneUntil) {
+        const keepLost = state.seekLost === true;
+        state.aloneFrom = undefined;
+        state.aloneUntil = undefined;
+        if (keepLost) state.seekLost = undefined;
+        state.position = continuation(target.partition,
+          keepLost ? PollingStrategyKind.Offset : PollingStrategyKind.Next,
+          first, polled.context);
+        return;
+      }
+      if (last >= state.aloneUntil)
+        polled = { ...polled, messages: polled.messages.filter(({ headers }) => headers.offset < state.aloneUntil!) };
+    }
     const next = polled.messages.at(-1)!.headers.offset + 1n;
     const finishedCatchUpWithSeekLost = state.catchUpUntil !== undefined && next > state.catchUpUntil &&
       state.seekLost === true;
@@ -2122,7 +2270,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       (state.catchUpUntil !== undefined && next <= state.catchUpUntil) ||
       (state.lastUntil !== undefined && next <= state.lastUntil) ||
       finishedCatchUpWithSeekLost;
-    if (state.aloneUntil !== undefined && next >= state.aloneUntil) state.aloneUntil = undefined;
+    if (state.aloneUntil !== undefined && next >= state.aloneUntil) {
+      state.aloneFrom = undefined;
+      state.aloneUntil = undefined;
+    }
     if (state.catchUpUntil !== undefined && next > state.catchUpUntil) {
       state.catchUpUntil = undefined;
       state.catchUpBatch = undefined;
@@ -2138,11 +2289,17 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
 
   private recordReadOffset(state: PartitionState, last: bigint): void {
     if (state.expectedStored == null || state.expectedStored < last) state.expectedStored = last;
+    state.uncertainSeek = undefined;
   }
 
   private batchBytes(batch: PolledBatch): number {
-    return batch.messages.reduce((sum, message) =>
-      sum + FRAME_HEADER_SIZE + message.payload.length + message.headers.userHeadersLength, 0);
+    let sum = 0;
+    const messages = batch.messages;
+    for (let i = 0; i < messages.length; i += 1) {
+      const message = messages[i];
+      sum += FRAME_HEADER_SIZE + message.payload.length + message.headers.userHeadersLength;
+    }
+    return sum;
   }
 
   private enqueueBatch(target: Target, batch: PolledBatch): void {
@@ -2162,8 +2319,20 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     if (committed !== undefined) this.recordReadOffset(state, committed);
     if (state.catchUpUntil !== undefined && until > state.catchUpUntil + 1n)
       until = state.catchUpUntil + 1n;
+    const sentContext = this.owned(target.partition, (target.sent as Partial<Continuation>).context);
+    if (this.options.commit.kind === 'onRead' && state.lost && target.sent.kind === PollingStrategyKind.Next &&
+        from > target.sent.value && sentContext && context && sameHistory(sentContext, context)) {
+      // A lost read stored offsets before `from`: recover that gap first, then retry `[from, until)` one by one.
+      state.catchUpUntil = from - 1n;
+      state.seekLost = undefined;
+      state.aloneFrom = from;
+      state.aloneUntil = until;
+      state.position = continuation(target.partition, PollingStrategyKind.Offset, target.sent.value, context);
+      return;
+    }
     state.position = context ? continuation(target.partition, PollingStrategyKind.Offset, from, context)
       : PollingStrategy.Offset(from);
+    state.aloneFrom = undefined;
     state.aloneUntil = until;
   }
 
@@ -2182,7 +2351,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     const skip = continuation(target.partition, PollingStrategyKind.Offset, target.sent.value + 1n,
       served ?? (target.sent as Partial<Continuation>).context ?? EMPTY_PARTITION_CONTEXT);
     this.enqueue({ partitionId: target.partition, generation: target.generation,
-      error: new ReadError(target.partition, error, skip), messages: 0, bytes: 0 });
+      error: new ReadError(target.partition, error, skip, false, false, undefined, target.generation),
+      messages: 0, bytes: 0 });
   }
 
   /**
@@ -2208,8 +2378,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       const lost = refusal instanceof FetchSessionChangedError ? refusal.partitions.has(target.partition)
         : code === FETCH_PROGRESS_UNCERTAIN || error instanceof OperationUncertainError;
       if (lost) state.lost = true;
-      else if (!state.lost && (isAbort(error) || code === UNAUTHENTICATED ||
-          code === CONSUMER_GROUP_PARTITION_NOT_OWNED || refusal instanceof FetchSessionChangedError))
+      else if (!state.lost && !state.seekLost && state.pendingStart === target.sent && !state.pendingStart.restores)
         state.pendingStart = undefined;
       if (code === CONSUMER_GROUP_PARTITION_NOT_OWNED && this.group && this.hasAssignmentProgress(state))
         state.ownerCheckDue = true;
@@ -2226,7 +2395,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
           `a lost read may have stored offsets of partition ${target.partition} from ${state.position.value}, ` +
           `and the partition stopped on: ${String(error)}`)
         : error;
-      const readError = new ReadError(target.partition, reported, undefined, stop, resumable);
+      const readError = new ReadError(target.partition, reported, undefined, stop, resumable, undefined,
+        target.generation);
       if (stop) state.stopped = readError;
       this.enqueue({ partitionId: target.partition, generation: target.generation, error: readError,
         messages: 0, bytes: 0 });
@@ -2237,6 +2407,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       return;
     }
     if (code === UNAUTHENTICATED) {
+      if (error instanceof FetchSessionChangedError &&
+          (this.rawClient.isAuthenticated || this.rawClient.canAuthenticate))
+        return;
       state.retryAt = now + this.retryInterval;
       this.report(undefined, 0, error);
       return;
@@ -2304,21 +2477,27 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         `a lost read stored offsets ${lost.first} to ${lost.last} of partition ${partitionId}, ` +
         'which the reader could not read again');
       this.enqueue({ partitionId, generation: state.generation,
-        error: new ReadError(partitionId, error, undefined, false, false, lost), messages: 0, bytes: 0 });
+        error: new ReadError(partitionId, error, undefined, false, false, lost, state.generation),
+        messages: 0, bytes: 0 });
     }
     const messages = held?.messages.filter(({ headers }) =>
       headers.offset >= state.position.value && headers.offset < below) ?? [];
     const context = held?.context ?? (state.position as Continuation).context;
     const keepLost = whole && state.seekLost === true;
+    const keepAlone = whole && end !== undefined && state.aloneUntil !== undefined && state.aloneUntil > below;
     if (whole) {
       state.catchUpUntil = undefined;
       state.catchUpBatch = undefined;
-      state.aloneUntil = undefined;
+      if (!keepAlone) {
+        state.aloneFrom = undefined;
+        state.aloneUntil = undefined;
+      }
       if (keepLost) state.seekLost = undefined;
       else state.lost = undefined;
     }
     // A held batch ends where the catch-up ends, so after the whole catch-up the next read starts after both.
-    state.position = continuation(partitionId, whole && !keepLost ? PollingStrategyKind.Next : PollingStrategyKind.Offset,
+    state.position = continuation(partitionId,
+      whole && !keepLost && !keepAlone ? PollingStrategyKind.Next : PollingStrategyKind.Offset,
       below, context);
     if (held && messages.length > 0)
       this.enqueueBatch(target, polledBatch({ ...held, messages }, target.sent,
@@ -2341,7 +2520,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private report(partitionId: number | undefined, generation: number, error: unknown): void {
     // One error of the whole reader at a time, so a lasting outage does not fill the queue.
     if (partitionId === undefined && this.queue.some((entry) => entry.error && entry.partitionId === undefined)) return;
-    this.enqueue({ partitionId, generation, error: new ReadError(partitionId, error), messages: 0, bytes: 0 });
+    this.enqueue({ partitionId, generation,
+      error: new ReadError(partitionId, error, undefined, false, false, undefined, generation),
+      messages: 0, bytes: 0 });
   }
 
   private enqueue(entry: Entry): void {

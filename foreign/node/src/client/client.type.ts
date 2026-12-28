@@ -97,7 +97,13 @@ export type SendCommandOptions = {
    * @internal Skip the client's single `HISTORY_UNAVAILABLE` retry on `SendMessages`
    * so `sendMessages` can recompute a `Balanced` or `MessageKey` partition against the new topic.
    */
-  skipHistoryRetry?: boolean
+  skipHistoryRetry?: boolean,
+  /**
+   * @internal Partition count used to compute a `Balanced` or `MessageKey` partition id.
+   * When a fresh route lookup returns a different count, `sendCommand` rejects before sending
+   * so `sendMessages` can recompute once against the new count.
+   */
+  expectedPartitionCount?: number
 };
 
 /** Current session lifecycle state of a `RawClient`. */
@@ -114,6 +120,20 @@ export type SessionChange = {
   readonly state: SessionState,
   /** Always true on `active`. Otherwise true if this change ended a signed-in session. */
   readonly signedIn: boolean
+};
+
+/**
+ * Connection lifecycle events of a `Client`, with their listener arguments.
+ */
+export type ClientEventMap = {
+  /** Dialing starts; retries share one event until a connection succeeds */
+  connecting: [],
+  /** The dialed socket is ready: TCP connected, or TLS handshake done */
+  connected: [],
+  /** The connection reported an error, such as a failed dial */
+  error: [error: Error],
+  /** `destroy()` closed the connection. No event follows this one */
+  end: []
 };
 
 /**
@@ -168,16 +188,27 @@ export type RawClient = {
   connect?: (options?: SendCommandOptions) => Promise<void>,
   /** Closes every link and ends the session, and keeps the client */
   disconnect?: () => void,
-  /** Destroys the client connection */
+  /** Destroys the connection. Socket closure is reported through `end`. */
   destroy: () => void,
+  /** Resolves once every socket has closed after `destroy()`. A wrapper exposes it so that callers can wait. */
+  readonly ended?: Promise<void>,
   /** Tracks one facade operation across multiple command submissions. */
   hold?: () => () => void,
   /** Registers an event listener */
-  on: (ev: string, cb: (e?: unknown) => void) => void
+  on: {
+    (ev: 'session', cb: (change: SessionChange) => void): void,
+    (ev: string, cb: (e?: unknown) => void): void
+  }
   /** Registers a one-time event listener */
-  once: (ev: string, cb: (e?: unknown) => void) => void
+  once: {
+    (ev: 'session', cb: (change: SessionChange) => void): void,
+    (ev: string, cb: (e?: unknown) => void): void
+  }
   /** Removes an event listener */
-  off?: (ev: string, cb: (e?: unknown) => void) => void
+  off?: {
+    (ev: 'session', cb: (change: SessionChange) => void): void,
+    (ev: string, cb: (e?: unknown) => void): void
+  }
   /** Returns the underlying readable stream */
   getReadStream: () => Readable
 }

@@ -418,6 +418,43 @@ describe('mutation admission and retained ownership', () => {
     }
   });
 
+  it('wakes a smaller waiting write when a newcomer consumes freed bytes before a woken large waiter runs', async () => {
+    const state = session();
+    const smallBody = Buffer.alloc(100);
+    const largeBody = Buffer.alloc(600);
+    const largeSize = HEADER_SIZE + largeBody.length;
+    // Budget fits largeSize alone and (smallSize + smallSize), but NOT (smallSize + largeSize).
+    const lanes = new MutationLanes(4, largeSize + 50);
+    const first = await lanes.enter('first', COMMAND_CODE.CreateStream, largeBody, EMPTY_PARTITION_CONTEXT,
+      true, state, Date.now() + 1_000, new AbortController().signal);
+    let largeAdmitted = false;
+    let smallAdmitted = false;
+    const cancel = new AbortController();
+    const large = lanes.enter('large', COMMAND_CODE.CreateStream, largeBody, EMPTY_PARTITION_CONTEXT,
+      true, state, Date.now() + 1_000, cancel.signal).then((op) => { largeAdmitted = true; return op; });
+    const small = lanes.enter('small', COMMAND_CODE.CreateStream, smallBody, EMPTY_PARTITION_CONTEXT,
+      true, state, Date.now() + 200, cancel.signal).then((op) => { smallAdmitted = true; return op; });
+    let newcomer: Awaited<ReturnType<MutationLanes['enter']>> | undefined;
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Completing `first` frees largeSize and wakes `large`, then `newcomer` synchronously grabs smallSize first.
+      lanes.complete(first);
+      newcomer = await lanes.enter('newcomer', COMMAND_CODE.CreateStream, smallBody, EMPTY_PARTITION_CONTEXT,
+        true, state, Date.now() + 1_000, cancel.signal);
+      // When `large` resumes it no longer fits, so its hand-off must wake `small` which still fits.
+      const smallOp = await small;
+      assert.equal(smallAdmitted, true);
+      assert.equal(largeAdmitted, false);
+      lanes.complete(smallOp);
+      lanes.complete(newcomer);
+      lanes.complete(await large);
+    } finally {
+      cancel.abort();
+      lanes.reset();
+      await Promise.allSettled([large, small]);
+    }
+  });
+
   it('cancels budget waiters without copying bodies or consuming identities', async () => {
     const state = session();
     const lanes = new MutationLanes(1, frameSize);

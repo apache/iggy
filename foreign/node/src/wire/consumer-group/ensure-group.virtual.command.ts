@@ -45,7 +45,7 @@ export const ensureConsumerGroup = (c: ClientProvider) =>
       return await createGroup(c)({ streamId, topicId, name: groupName });
     } catch (error) {
       if (!(error instanceof ResponseError) || error.errorCode !== CONSUMER_GROUP_NAME_ALREADY_EXISTS) throw error;
-      const created = await findGroup(c)({ streamId, topicId, groupId: groupName });
+      const created = await findGroup(c)({ streamId, topicId, groupId: groupName }).catch(() => null);
       if (!created) throw error;
       return created;
     }

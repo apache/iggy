@@ -18,11 +18,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { xxh32 } from '@node-rs/xxhash';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
-import { serializeSendMessages, type CreateMessage } from './message.utils.js';
+import {
+  serializeSendMessages, serializeSendMessagesWithHeadroom, type CreateMessage
+} from './message.utils.js';
 import { Partitioning, PartitionKind, serializeMessageKey } from './partitioning.utils.js';
 import type {
-  ClientProvider, CommandResponse, RawClient, SendCommandOptions, SessionChange
+  ClientProvider, CommandResponse, RawClient, SendCommandOptions
 } from '../../client/client.type.js';
+import { PartitionCountChangedError, subscribeSession } from '../../client/client.operation.js';
 import { DeserializeError, ResponseError, responseError } from '../error.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 import { deserializePartitionRoute, serializePartitionRoute } from '../partition/partition-route.js';
@@ -136,17 +139,27 @@ const ROUTE_RETRY_INTERVAL_MS = 50;
 const TRANSIENT_NOT_ACCEPTED = 58;
 const NOT_PRIMARY = 89;
 
+type TopicCursor = { value: number };
+
 type TopicPartitions = {
   lineage?: number,
   count?: number,
   metadataOp?: bigint,
   updatedAt?: number,
+  retryAfter?: number,
+  refreshFailures: number,
   refreshing?: Promise<void>,
   routeEvents: number,
-  cursor: number
+  cursor: TopicCursor
 };
 
-const topicPartitions = new WeakMap<RawClient, Map<string, TopicPartitions>>();
+type ClientTopicCache = {
+  topics: Map<string, TopicPartitions>,
+  cursors: Map<string, TopicCursor>,
+  keys: Map<string, string>
+};
+
+const topicPartitions = new WeakMap<RawClient, ClientTopicCache>();
 
 const setTopicCount = (topic: TopicPartitions, count: number, metadataOp?: bigint): void => {
   if (metadataOp !== undefined && topic.metadataOp !== undefined && metadataOp < topic.metadataOp)
@@ -154,6 +167,8 @@ const setTopicCount = (topic: TopicPartitions, count: number, metadataOp?: bigin
   topic.count = count;
   if (metadataOp !== undefined) topic.metadataOp = metadataOp;
   topic.updatedAt = Date.now();
+  topic.retryAfter = undefined;
+  topic.refreshFailures = 0;
 };
 
 const clearTopicCount = (topic: TopicPartitions): void => {
@@ -162,42 +177,55 @@ const clearTopicCount = (topic: TopicPartitions): void => {
   topic.count = undefined;
   topic.metadataOp = undefined;
   topic.updatedAt = undefined;
+  topic.retryAfter = undefined;
+  topic.refreshFailures = 0;
   topic.refreshing = undefined;
 };
 
 const getTopicPartitions = (client: RawClient, streamId: Id, topicId: Id): TopicPartitions => {
-  let topics = topicPartitions.get(client);
-  if (!topics) {
-    const created = new Map<string, TopicPartitions>();
+  let cache = topicPartitions.get(client);
+  if (!cache) {
+    const created: ClientTopicCache = { topics: new Map(), cursors: new Map(), keys: new Map() };
     topicPartitions.set(client, created);
     // The client's own stream, topic or partition change can alter any
     // count, as it drops the Rust SDK's topic discovery.
     client.on('topicDiscoveryReset', () => {
-      for (const topic of created.values())
+      for (const topic of created.topics.values())
         clearTopicCount(topic);
     });
-    client.on('session', (event) => {
-      const change = event as SessionChange | undefined;
+    subscribeSession(client, (change) => {
       if (change?.state !== 'active')
-        for (const [key, topic] of created)
-          created.set(key, { lineage: client.lineage, cursor: topic.cursor, routeEvents: 0 });
+        for (const [key, topic] of created.topics)
+          created.topics.set(key, {
+            lineage: client.lineage, cursor: topic.cursor, routeEvents: 0, refreshFailures: 0
+          });
     });
     client.on('partitionRoute', (event) => {
       const { topic, count, metadataOp } = event as { topic: string, count: number, metadataOp: bigint };
-      const cached = created.get(topic);
+      const cached = created.topics.get(topic);
       if (cached) {
         cached.routeEvents += 1;
         setTopicCount(cached, count, metadataOp);
       }
     });
-    topics = created;
+    cache = created;
   }
-  const key = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex');
-  let topic = topics.get(key);
+  const lookupKey = `${typeof streamId}:${streamId}\0${typeof topicId}:${topicId}`;
+  let key = cache.keys.get(lookupKey);
+  if (!key) {
+    key = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex');
+    cache.keys.set(lookupKey, key);
+  }
+  let cursor = cache.cursors.get(key);
+  if (!cursor) {
+    cursor = { value: 0 };
+    cache.cursors.set(key, cursor);
+  }
+  let topic = cache.topics.get(key);
   // An explicit login changes the lineage before the preceding logout has a reply.
   if (!topic || topic.lineage !== client.lineage) {
-    topic = { lineage: client.lineage, cursor: topic?.cursor ?? 0, routeEvents: 0 };
-    topics.set(key, topic);
+    topic = { lineage: client.lineage, cursor, routeEvents: 0, refreshFailures: 0 };
+    cache.topics.set(key, topic);
   }
   return topic;
 };
@@ -238,6 +266,23 @@ const refreshCount = (
   return refresh;
 };
 
+type ResolvedPartition = {
+  partition: Partitioning,
+  usedCount?: number,
+  balancedIndex?: number
+};
+
+const partitionForCount = (
+  partition: Partitioning | undefined,
+  count: number,
+  balancedIndex?: number
+): Partitioning => {
+  if (partition?.kind === PartitionKind.MessageKey)
+    return Partitioning.PartitionId(
+      xxh32(serializeMessageKey(partition.value), MESSAGE_KEY_SEED) % count);
+  return Partitioning.PartitionId((balancedIndex ?? 0) % count);
+};
+
 /**
  * Resolves Balanced and MessageKey to an explicit partition id as the Rust SDK
  * does, so the send carries that partition's incarnation.
@@ -246,11 +291,12 @@ const resolvePartitioning = async (
   client: RawClient,
   { streamId, topicId, partition }: SendMessages,
   call: SendCall
-): Promise<Partitioning> => {
+): Promise<ResolvedPartition> => {
   if (partition?.kind === PartitionKind.PartitionId)
-    return partition;
+    return { partition };
   if (call.lineage !== client.lineage) throw responseError(COMMAND_CODE.SendMessages, UNAUTHENTICATED);
   const topic = getTopicPartitions(client, streamId, topicId);
+  const now = Date.now();
   if (!topic.count) {
     const shared = topic.refreshing;
     try {
@@ -260,18 +306,24 @@ const resolvePartitioning = async (
       if (!shared || call.lineage !== client.lineage || Date.now() >= call.deadline) throw error;
       await refreshCount(client, topic, streamId, topicId, call);
     }
-  } else if (!topic.refreshing && topic.updatedAt !== undefined && Date.now() - topic.updatedAt >= PARTITION_COUNT_TTL_MS) {
+  } else if (!topic.refreshing && topic.updatedAt !== undefined &&
+      now - topic.updatedAt >= PARTITION_COUNT_TTL_MS &&
+      (topic.retryAfter === undefined || now >= topic.retryAfter)) {
     // A slow metadata replica must not stall sends that already have a usable partition count.
-    void refreshCount(client, topic, streamId, topicId, call).catch(() => undefined);
+    void refreshCount(client, topic, streamId, topicId, call).catch(() => {
+      const backoff = Math.min(ROUTE_RETRY_INTERVAL_MS * 2 ** Math.min(topic.refreshFailures, 10), PARTITION_COUNT_TTL_MS);
+      topic.refreshFailures += 1;
+      topic.retryAfter = Date.now() + backoff;
+    });
   }
   if (!topic.count)
     throw responseError(COMMAND_CODE.SendMessages, TOPIC_ID_NOT_FOUND);
+  const usedCount = topic.count;
   if (partition?.kind === PartitionKind.MessageKey)
-    return Partitioning.PartitionId(
-      xxh32(serializeMessageKey(partition.value), MESSAGE_KEY_SEED) % topic.count);
-  const index = topic.cursor % topic.count;
-  topic.cursor += 1;
-  return Partitioning.PartitionId(index);
+    return { partition: partitionForCount(partition, usedCount), usedCount };
+  const balancedIndex = topic.cursor.value;
+  topic.cursor.value += 1;
+  return { partition: partitionForCount(partition, usedCount, balancedIndex), usedCount, balancedIndex };
 };
 
 /**
@@ -286,20 +338,48 @@ export const sendMessages = (getClient: ClientProvider) =>
     const call = { deadline: Date.now() + SEND_TIMEOUT_MS, lineage: client.lineage };
     try {
       const computed = request.partition?.kind !== PartitionKind.PartitionId;
-      const sendCall: SendCommandOptions = computed ? { ...call, skipHistoryRetry: true } : call;
       for (let attempt = 0; ; attempt += 1) {
-        const partition = await resolvePartitioning(client, request, call);
-        try {
-          return SEND_MESSAGES.deserialize(await client.sendCommand(
-            SEND_MESSAGES.code, SEND_MESSAGES.serialize({ ...request, partition }), sendCall));
-        } catch (error) {
-          if (!(error instanceof ResponseError)) throw error;
-          // Only a send refusal invalidates a count. A failed lookup may already have a new sender retrying it.
-          if (client.lineage === call.lineage)
-            clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
-          if (attempt !== 0 || !computed ||
-              (error.errorCode !== PARTITION_NOT_FOUND && error.errorCode !== HISTORY_UNAVAILABLE))
-            throw error;
+        let resolved = await resolvePartitioning(client, request, call);
+        let recomputed = false;
+        for (;;) {
+          const sendCall: SendCommandOptions = computed
+            ? {
+              ...call,
+              skipHistoryRetry: true,
+              ...(recomputed ? {} : { expectedPartitionCount: resolved.usedCount })
+            }
+            : call;
+          try {
+            return SEND_MESSAGES.deserialize(await client.sendCommand(
+              SEND_MESSAGES.code,
+              serializeSendMessagesWithHeadroom(
+                request.streamId, request.topicId, request.messages, resolved.partition
+              ),
+              sendCall));
+          } catch (error) {
+            if (computed && !recomputed && error instanceof PartitionCountChangedError) {
+              recomputed = true;
+              const nextCount = error.partitionsCount;
+              if (client.lineage === call.lineage) {
+                const topic = getTopicPartitions(client, request.streamId, request.topicId);
+                if (topic.count !== nextCount) setTopicCount(topic, nextCount);
+              }
+              resolved = {
+                partition: partitionForCount(request.partition, nextCount, resolved.balancedIndex),
+                usedCount: nextCount,
+                balancedIndex: resolved.balancedIndex
+              };
+              continue;
+            }
+            if (!(error instanceof ResponseError)) throw error;
+            // Only a send refusal invalidates a count. A failed lookup may already have a new sender retrying it.
+            if (client.lineage === call.lineage)
+              clearTopicCount(getTopicPartitions(client, request.streamId, request.topicId));
+            if (attempt !== 0 || !computed ||
+                (error.errorCode !== PARTITION_NOT_FOUND && error.errorCode !== HISTORY_UNAVAILABLE))
+              throw error;
+            break;
+          }
         }
       }
     } finally {

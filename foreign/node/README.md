@@ -59,7 +59,11 @@ After a session reset, a refused send or a local change to a stream, topic or pa
 
 `sendBinaryRequestToReplica(code, payload, replica)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns, and `sendCommand` takes the same id as the `replica` option.
 
-Each node answers non-replicated commands such as `GetStats` from its own state, so this reads the state of that node. Replicated commands, polls, fetches, consumer-offset reads and session-control codes fail with error code 3 before anything is sent. An id that cluster metadata does not name fails with error code 6. An unreachable node is retried until the request deadline, and a `NotPrimary` (89) reply is returned rather than sent to another node.
+Each node answers non-replicated commands such as `GetStats` from its own state, so this reads the state of that node.
+Replicated commands, polls, fetches, consumer-offset reads and session-control codes fail with error code 3 before anything is sent.
+An id that cluster metadata does not name fails with error code 6.
+An unreachable node is retried until the request deadline, except when its link cannot restart (reconnection or heartbeats disabled) and the refreshed roster still names that replica, in which case the call fails early with `ReconnectExhaustedError`.
+A `NotPrimary` (89) reply is returned rather than sent to another node.
 
 Partition commands carry a context containing the partition incarnation, owner
 generation and metadata operation. Pass the context of an earlier poll reply to
@@ -302,7 +306,7 @@ try {
 - `next()` returns one batch of one partition, never empty. A `ReadError`
   names the partition of an error, or none for an error of the whole reader,
   and the reader retries by itself. While the client is logged out, error 40 is
-  queued at most once as an error of the whole reader. Error 87 stops a
+  queued at most one at a time as an error of the whole reader. Error 87 stops a
   partition until `seek`
   when its position is tied to the history of an earlier read, and so do error
   80, error 96 (the object store refuses a read of tiered data for good, so
@@ -579,7 +583,14 @@ Later progress polls, fetches, stores and deletes fail with `LaneBlockedError` c
 Valid partial replies preserve healthy sections. An uncertain section carries
 `status: 14010` and `progressError`. Record decode failures keep their existing
 rewind behavior. Raw replies keep their wire bytes, so raw callers inspect section
-statuses and obtain the recovery ID from a later blocked-target call. A partition
+statuses and obtain the recovery ID from a later blocked-target call. If an
+explicit login or logout overtakes a committing fetch whose reply still arrives,
+the reply is not returned across the session change: when any section is
+uncertain, `FetchProgressUncertainError` (14010, with `FetchSessionChangedError`
+as its `cause`) replaces the whole reply and only the uncertain partitions stay
+blocked on their lanes; when no section is uncertain, the call rejects with
+`FetchSessionChangedError` (code 40, carrying any committed partition IDs in
+`partitions`) without blocking any lane. A partition
 reader delivers healthy sections and abandons the lost reads of its own committing
 fetches, so the next read finds what they stored and its streams and consumers go
 on. Creating a new independent client does not inherit that client's blocks.
@@ -611,11 +622,14 @@ With server 0.10.1-edge.2, a password change keeps the binary session that submi
 
 The client pings every `heartbeatInterval` milliseconds, 5000 by default, which
 keeps an idle session alive when the server's `[heartbeat]` eviction is enabled.
-While heartbeats are enabled, the client also closes a replica link that
-receives no bytes for 30 s so half-open connections fail over to a healthy
-link. Setting `heartbeatInterval` to `0` disables both pings and this silence
-check. `heartbeatInterval` also accepts a duration expression such as `"10s"` or
-`"1h 30m"`, like the Rust SDK.
+While heartbeats are enabled, the client also checks on each heartbeat tick
+whether a replica link has received no bytes for 30 s and closes it so
+half-open connections fail over to a healthy link; silence detection therefore
+follows `heartbeatInterval`. Setting `heartbeatInterval` to `0` disables both
+pings and this silence check. In a configuration object pass a number of
+milliseconds such as `heartbeatInterval: 10000`; duration expressions such as
+`heartbeat_interval=10s` or `1h 30m` are accepted in connection strings, like
+the Rust SDK.
 With the default heartbeat settings, a client that sends nothing for 36 s
 (1.2 x the 30 s interval) stops renewing its session, and the server ends the
 session about 36 s later. The verifier checks once per interval and also evicts
@@ -650,11 +664,13 @@ adapters over a partition reader, each on a client of its own, and hand over
 batches with messages only, never an empty one. `pollOptions` sets `maxWait`,
 `minCount` and `maxBytes` of each read, and a read waits up to 5 s by default.
 `requestTimeout` is not used: a read gives up 10 s after its `maxWait`. With
-`autocommit`, which is the default, the reader commits on read, and the stream
-reads only when its consumer asks for another batch, so the server never stores
-a batch that waits in the stream buffer. Without `autocommit` the stream reads
-ahead. `endOnLastOffset` ends the stream once the last read of every partition
-found no message.
+`autocommit`, which is the default, the reader commits on read and the stream
+reads only when its consumer asks for another batch, so `OnRead` still commits
+each fetched batch on the server before the application consumes it. On close
+the stream rewinds unread batches, but if that rewind fails the stored offset
+can remain ahead of the last consumed message. Without `autocommit` the stream
+reads ahead. `endOnLastOffset` ends the stream once the last read of every
+partition found no message.
 
 When a read fails with status 30, 40, 57, 58, 89 or 90, after a deadline, after
 unknown progress, after `NotConnectedError` and after `ConnectionClosedError`,
@@ -674,9 +690,12 @@ error. If no endpoint accepts a dial before the retry budget or the 30 second
 sign-in deadline ends, the error is `NotConnectedError`. When a stream closes,
 it closes its reader, which waits for a read that commits, moves the offsets of
 the batches that nobody read back and leaves the group, then destroys its
-client. A batch still in the stream buffer counts as unread. If an offset store
-or rewind fails on destroy, the stream emits that error before `close` (keeping
-a real application error first, while a refused group leave stays silent). If
+client. A batch still in the stream buffer counts as unread. **Breaking
+change:** if an offset store or rewind fails on `destroy()` (including closing
+without a session or timing out before rewinding offsets), the stream now emits
+that error on `'error'` before `'close'` instead of swallowing it (keeping a
+real application error first, while a refused group leave stays silent), so
+attach an `'error'` listener before destroying the stream. If
 the client of a destroyed stream has no session and either cannot sign in again
 or has no pending rewind, the stream destroys the client at once; when an
 automatic sign-in can complete a pending rewind, it waits within the same 5 s
@@ -713,6 +732,41 @@ const client = new Client({
 
 const stats = await client.system.getStats();
 ```
+
+### Connection events
+
+`Client` and `SingleClient` report their connection lifecycle through Node.js-style `on`, `once`,
+`off` and `removeListener` methods. Each method returns the client, so calls
+can be chained. Listeners receive the client as `this`. These four methods do not implement the
+full Node.js `EventEmitter` interface. `SimpleClient` wraps an arbitrary raw client and does not expose these methods.
+
+```ts
+client
+  .on("connecting", () => console.log("dialing the server"))
+  .once("connected", () => console.log("connected"))
+  .on("error", (error) => console.error("connection error", error))
+  .on("end", () => console.log("client destroyed"));
+```
+
+- `connecting` fires when dialing starts. Failed retries share that event
+  until a connection succeeds, including retries from later commands.
+  A subsequent dial starts a new phase. All links share this state and the
+  client's listeners; an event does not identify a replica. The client
+  dials lazily on its first command and announces the phase on the next tick.
+  Attach listeners before issuing commands or awaiting them to receive it.
+- `connected` fires when each socket is ready: TCP connected, or the TLS
+  handshake done. On the initial connection it fires before the client logs
+  in. A signed-in client also emits it when a replica socket reconnects.
+- `error` receives each error the connection reports, for example a refused
+  dial. Failed commands reject separately and can wrap the connection error
+  in `cause`, for example a refused login. Without an `error` listener,
+  the diagnostic event does not throw.
+- `end` fires once, after `destroy()` closes every link, and no lifecycle event
+  follows it. Destruction cancels requests immediately; `await client.destroy()`
+  resolves after `end`. Repeated calls share that completion.
+
+The low-level `getRawClient()` keeps a synchronous `destroy()` method.
+Listen for its `end` event to wait for socket closure.
 
 ### Connection strings
 

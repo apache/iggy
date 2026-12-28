@@ -44,8 +44,7 @@ export const chooseStreamCloseError = (streamError: Error | null, closeFailure: 
     ? closeFailure : new Error('Consumer shutdown failed', { cause: closeFailure });
   if (!streamError) return failure;
   if (!isEarlyClose(streamError)) return streamError;
-  if (failure.cause === undefined) Reflect.set(failure, 'cause', streamError);
-  return failure;
+  return new Error(failure.message, { cause: failure });
 };
 
 /** One message that a consumer hands over. */
@@ -115,6 +114,7 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   /** The batch retained across loops while the reader still allows delivery. */
   private current?: PolledBatch;
   private index = 0;
+  private readonly seekListeners = new Set<(partitionId: number) => void>();
 
   /** @internal */
   constructor(
@@ -186,8 +186,18 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
    * does, and drops the rest of the batch of that partition that the consumer
    * hands over.
    */
-  seek(partitionId: number, start: PollingStrategy): Promise<void> {
-    return this.reader.seek(partitionId, start);
+  async seek(partitionId: number, start: PollingStrategy): Promise<void> {
+    await this.reader.seek(partitionId, start);
+    if (this.current?.partitionId === partitionId) {
+      this.current = undefined;
+      this.index = 0;
+    }
+    for (const listener of this.seekListeners) listener(partitionId);
+  }
+
+  /** @internal Current partition generation of the underlying reader. */
+  partitionGeneration(partitionId: number): number | undefined {
+    return this.reader.partitionGeneration(partitionId);
   }
 
   /**
@@ -214,7 +224,10 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
    */
   toReadable(): Readable {
     let buffered: { checkpoint: Checkpoint, endsBatch: boolean } | undefined;
+    let discarding = false;
+    let reading = false;
     const confirmBuffered = () => {
+      if (discarding) return;
       const item = buffered;
       buffered = undefined;
       if (!item) return;
@@ -222,56 +235,97 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
       if (this.after === 'delivery') this.reader.countDelivered(item.checkpoint, 1, item.endsBatch);
       else if (this.after === 'processing') this.uncounted = item;
     };
-    const nextItem = async (): Promise<{ message: ConsumerMessage, checkpoint: Checkpoint, endsBatch: boolean } | undefined> => {
+    const nextItem = async (): Promise<{
+      batch: PolledBatch, message: ConsumerMessage, checkpoint: Checkpoint, endsBatch: boolean
+    } | undefined> => {
       while (!this.stopped) {
-        const batch = await this.nextBatch();
-        if (!batch) return undefined;
-        if (this.current === batch && this.holds(batch)) {
-          const index = this.index++;
-          const checkpoint = batch.checkpointAt(index)!;
-          const endsBatch = index === batch.messages.length - 1;
-          return {
-            message: { partitionId: batch.partitionId, message: batch.messages[index], checkpoint },
-            checkpoint,
-            endsBatch
-          };
+        let batch: PolledBatch | undefined;
+        if (this.holds(this.current)) {
+          batch = this.current;
+        } else {
+          batch = await this.nextBatch();
+          if (!batch) return undefined;
+          if (this.current !== batch || !this.holds(batch)) continue;
         }
+        const index = this.index++;
+        const checkpoint = batch.checkpointAt(index)!;
+        const endsBatch = index === batch.messages.length - 1;
+        return {
+          batch,
+          message: { partitionId: batch.partitionId, message: batch.messages[index], checkpoint },
+          checkpoint,
+          endsBatch
+        };
       }
       return undefined;
     };
     const countProcessed = () => this.countProcessed();
     const shutdown = () => this.shutdown();
+    const keepsBatch = (batch: PolledBatch) => this.reader.keepsBatch(batch);
     class ConsumerReadable extends Readable {
       override emit(event: string | symbol, ...args: unknown[]): boolean {
+        if (discarding && event === 'data') return false;
         if (event === 'data') confirmBuffered();
         return super.emit(event, ...args);
       }
     }
-    return new ConsumerReadable({
+    const readable = new ConsumerReadable({
       objectMode: true,
       highWaterMark: 0,
       read() {
+        if (discarding || reading) return;
+        reading = true;
         countProcessed();
-        nextItem().then((item) => {
-          if (this.destroyed) return;
-          if (!item) {
-            this.push(null);
-            return;
-          }
-          buffered = { checkpoint: item.checkpoint, endsBatch: item.endsBatch };
-          this.push(item.message);
-        }, (error: unknown) => {
-          if (!this.destroyed) this.destroy(error as Error);
-        });
+        const pump = (): void => {
+          nextItem().then((item) => {
+            if (this.destroyed) {
+              reading = false;
+              return;
+            }
+            if (!item) {
+              reading = false;
+              this.push(null);
+              return;
+            }
+            if (!keepsBatch(item.batch)) {
+              pump();
+              return;
+            }
+            reading = false;
+            buffered = { checkpoint: item.checkpoint, endsBatch: item.endsBatch };
+            this.push(item.message);
+          }, (error: unknown) => {
+            reading = false;
+            if (!this.destroyed) this.destroy(error as Error);
+          });
+        };
+        pump();
       },
       destroy(error, callback) {
         buffered = undefined;
+        detachSeek();
         shutdown().then(
           () => callback(error),
           (failure: unknown) => callback(chooseStreamCloseError(error, failure))
         );
       }
     });
+    const onSeek = (partitionId: number) => {
+      if (readable.destroyed || !buffered || buffered.checkpoint.partitionId !== partitionId) return;
+      buffered = undefined;
+      discarding = true;
+      try {
+        // Pop the stale message out of the paused Readable buffer without delivering or confirming it.
+        readable.read();
+      } finally {
+        discarding = false;
+      }
+      if (readable.readableFlowing === true || readable.listenerCount('readable') > 0)
+        readable.read(0);
+    };
+    this.seekListeners.add(onSeek);
+    const detachSeek = () => { this.seekListeners.delete(onSeek); };
+    return readable;
   }
 
   /**
@@ -296,9 +350,11 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   ): Promise<PolledBatch | undefined> {
     while (true) {
       try {
-        if (this.current && this.index < this.current.messages.length && !this.reader.keepsBatch(this.current))
+        if (this.current && this.index < this.current.messages.length) {
+          if (this.reader.keepsBatch(this.current)) return this.current;
           await this.reader.waitForOwner(this.current, signal);
-        if (this.holds(this.current)) return this.current;
+          if (this.holds(this.current)) return this.current;
+        }
         this.current = undefined;
         const batch = await this.reader.next({ signal });
         this.index = 0;

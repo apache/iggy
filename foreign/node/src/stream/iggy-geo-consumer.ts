@@ -16,6 +16,7 @@
 // under the License.
 
 import type { ClientProvider, SendCommandOptions, SessionChange } from '../client/client.type.js';
+import { subscribeSession } from '../client/client.operation.js';
 import { debug } from '../client/client.debug.js';
 import type { Checkpoint } from '../wire/message/checkpoint.js';
 import type { Message, PollingStrategy } from '../wire/message/poll.utils.js';
@@ -129,6 +130,7 @@ export type GeoLogConsumer = {
   commit(checkpoint: Checkpoint, options: { signal?: AbortSignal }): Promise<void>,
   mark(checkpoint: Checkpoint): void,
   seek(partitionId: number, start: PollingStrategy): Promise<void>,
+  partitionGeneration?(partitionId: number): number | undefined,
   shutdown(options?: { signal?: AbortSignal }): Promise<void>
 };
 
@@ -213,6 +215,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   /** The shadow streams that join, leave or refused, by id, because a peer can rename a stream. */
   private readonly joining = new Set<number>();
   private readonly removing = new Set<number>();
+  private readonly pendingRetire: Pick<GeoLog, 'origin' | 'stream' | 'consumer' | 'shadow'>[] = [];
   /** A refusal belongs to the stream of that name and origin, as another origin can take the id. */
   private readonly refused = new Map<number, { name: string, origin: string, attempts: number, retryAt: number }>();
   /** The joins and the shutdowns of topics, which the shutdown waits for. */
@@ -282,6 +285,8 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
           consumer.timer = undefined;
         } else if (change.state === 'active' && consumer.paused && !consumer.closing && !consumer.endedError) {
           consumer.paused = false;
+          for (const deferred of consumer.pendingRetire.splice(0))
+            consumer.retire(deferred);
           if (consumer.discovers && !consumer.timer) consumer.startSearch();
         }
       });
@@ -354,10 +359,11 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       && candidate.origin.kind === origin.kind);
     if (!log) throw responseError(0, INVALID_COMMAND, `the consumer reads no topic of origin ${nameOf(origin)}`);
     await log.consumer.seek(partitionId, start);
-    log.seeks.set(partitionId, ++log.seekGeneration);
+    const generation = log.consumer.partitionGeneration?.(partitionId);
+    log.seeks.set(partitionId, generation ?? ++log.seekGeneration);
     if (log.failure?.error instanceof ReadError && log.failure.error.partitionId === partitionId)
       log.failure = undefined;
-    if (!this.onRead) this.resume(log);
+    if (!this.onRead && !log.failure) this.resume(log);
   }
 
   /**
@@ -399,6 +405,8 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
       log.resume?.();
       this.track(this.shutDown(log));
     }
+    for (const deferred of this.pendingRetire.splice(0))
+      this.track(this.shutDown(deferred));
     while (this.work.size > 0) await Promise.all(this.work);
     const failure = this.closeFailures.find(({ origin }) => origin?.kind === 'local') ?? this.closeFailures[0];
     if (failure) throw failure;
@@ -417,12 +425,13 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     const signal = this.discovery.signal;
     try {
       const names = await this.catalog.findNames(signal);
-      if (this.closing || signal.aborted) return;
+      if (this.closing || this.paused || signal.aborted) return;
       const shadows = await this.catalog.shadowStreams(signal);
+      if (this.closing || this.paused || signal.aborted) return;
       this.listingFailed = false;
-      if (!this.closing && !signal.aborted) this.follow(names, shadows);
+      this.follow(names, shadows);
     } catch (error) {
-      if (!this.closing && !signal.aborted && !this.listingFailed) {
+      if (!this.closing && !this.paused && !signal.aborted && !this.listingFailed) {
         this.listingFailed = true;
         this.report(new GeoReadError(error));
       }
@@ -484,7 +493,7 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
     const signal = this.discovery.signal;
     try {
       const found = await this.catalog.findTopic(shadow, topic, signal);
-      if (!found || this.closing || signal.aborted) return;
+      if (!found || this.closing || this.paused || signal.aborted) return;
       const consumer = await this.catalog.openShadow(shadow, topic, found);
       const log = { origin, stream: name, topic, consumer, shadow: { streamId: id, topic: found } };
       // Another stream or topic can have taken the id before the consumer joined.
@@ -495,14 +504,14 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         this.retire(log);
         throw error;
       }
-      if (!isSame(joined, found) || this.closing || signal.aborted || !this.isCurrent(shadow, topic)) {
+      if (!isSame(joined, found) || this.closing || this.paused || signal.aborted || !this.isCurrent(shadow, topic)) {
         this.retire(log);
       } else {
         this.refused.delete(id);
         this.addLog(log);
       }
     } catch (error) {
-      if (!this.closing && !signal.aborted && this.isCurrent(shadow, topic) && !isMissing(error))
+      if (!this.closing && !this.paused && !signal.aborted && this.isCurrent(shadow, topic) && !isMissing(error))
         this.refuse(origin, shadow, error);
     } finally {
       this.joining.delete(id);
@@ -578,17 +587,18 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
         if (log.dropped) return;
       }
       waits = true;
-      const seekGen = log.seekGeneration;
       let failure: GeoReadError | undefined;
       try {
         if (!await log.consumer.hold({ signal })) return;
         log.missing = undefined;
       } catch (error) {
         if (signal?.aborted && error === signal.reason) continue;
-        if (error instanceof ReadError && error.partitionId !== undefined &&
-            (log.seeks.get(error.partitionId) ?? 0) > seekGen) {
-          waits = this.onRead;
-          continue;
+        if (error instanceof ReadError && error.partitionId !== undefined && error.generation !== undefined) {
+          const current = log.consumer.partitionGeneration?.(error.partitionId) ?? log.seeks.get(error.partitionId);
+          if (current !== undefined && error.generation < current) {
+            waits = this.onRead;
+            continue;
+          }
         }
         failure = new GeoReadError(error, log.origin, log.stream);
       }
@@ -690,6 +700,10 @@ export class IggyGeoConsumer implements AsyncIterable<GeoConsumerMessage> {
   /** Shuts down the consumer of a shadow stream, which is not joined again before this consumer left its group. */
   private retire(log: Pick<GeoLog, 'origin' | 'stream' | 'consumer' | 'shadow'>): void {
     if (log.shadow) this.removing.add(log.shadow.streamId);
+    if (this.paused && !this.closing) {
+      this.pendingRetire.push(log);
+      return;
+    }
     this.track(this.shutDown(log));
   }
 
@@ -840,11 +854,9 @@ const catalogOf = (getClient: ClientProvider, request: GeoConsumerGroupRequest):
         }
         if (client.sessionState === 'disconnected')
           listener({ state: 'disconnected', signedIn: false });
-        const onSession = (event?: unknown) => {
-          if (event && typeof event === 'object' && 'state' in event) listener(event as SessionChange);
-        };
-        client.on('session', onSession);
-        detach = () => client.off?.('session', onSession);
+        detach = subscribeSession(client, (change) => {
+          if (change) listener(change);
+        });
       }).catch(() => undefined);
       return () => {
         detached = true;

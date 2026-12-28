@@ -18,7 +18,7 @@
 use super::metadata_read_frontier_tests::commit_write;
 use super::partition_repair_driver_tests::{cluster, hook_link, prepare_for, step_until_true};
 use super::*;
-use consensus::Status;
+use consensus::{Sequencer, Status};
 use iggy_binary_protocol::Operation;
 use journal::Journal;
 use packet::{Packet, PacketSimulatorOptions};
