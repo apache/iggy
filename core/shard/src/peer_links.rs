@@ -529,6 +529,10 @@ pub struct PeerLinkEntry {
     /// The successor of the peer's cluster that the operator named in the
     /// peer's `link.accept_successor_uid`, see [`accepts_successor`].
     pub accepted_successor: Option<u128>,
+    /// Whether only an origin recovery dials the peer: nothing is pulled
+    /// from it, and [`PeerLinks::origins`] and [`PeerLinks::is_configured`]
+    /// leave it out.
+    pub recovery_only: bool,
 }
 
 /// Whether a link may follow `successor` as the cluster that recovered the
@@ -560,6 +564,7 @@ struct LinkedPeer {
     status: SharedLinkStatus,
     store_status: Option<SharedPeerStatus>,
     accepted_successor: Option<u128>,
+    recovery_only: bool,
     built: RefCell<Option<Built>>,
     /// The session of the built link that passed the identity check, with
     /// the cluster it reached.
@@ -595,6 +600,7 @@ impl PeerLinks {
                     status: peer.status,
                     store_status: peer.store_status,
                     accepted_successor: peer.accepted_successor,
+                    recovery_only: peer.recovery_only,
                     built: RefCell::new(None),
                     checked: Cell::new(None),
                     recovery: RefCell::new(Rc::default()),
@@ -615,15 +621,33 @@ impl PeerLinks {
         }
     }
 
-    /// Whether the peer `origin` has link settings.
+    /// Whether the peer `origin` has link settings that pull from it.
     #[must_use]
     pub fn is_configured(&self, origin: &str) -> bool {
+        self.peer(origin)
+            .is_some_and(|peer| peer.dial.is_some() && !peer.recovery_only)
+    }
+
+    /// The origins of the peers with link settings that pull from them, in
+    /// the order of the configuration.
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.dial.is_some() && !peer.recovery_only)
+            .map(|peer| peer.origin.as_str())
+    }
+
+    /// Whether an origin recovery can ask the peer `origin`: it has link
+    /// settings, also ones that only the recovery dials.
+    #[must_use]
+    pub fn reaches_for_recovery(&self, origin: &str) -> bool {
         self.peer(origin).is_some_and(|peer| peer.dial.is_some())
     }
 
-    /// The origins of the peers with link settings, in the order of the
+    /// The origins that an origin recovery asks: every peer with link
+    /// settings, also one that only the recovery dials, in the order of the
     /// configuration.
-    pub fn origins(&self) -> impl Iterator<Item = &str> {
+    pub fn recovery_origins(&self) -> impl Iterator<Item = &str> {
         self.peers
             .iter()
             .filter(|peer| peer.dial.is_some())
@@ -1170,6 +1194,7 @@ mod tests {
             addresses: SharedLinkAddresses::new(addresses, ResolverWake::default()),
             store_status: None,
             accepted_successor: None,
+            recovery_only: false,
         }
     }
 
@@ -1466,6 +1491,38 @@ mod tests {
         );
         assert_eq!(admitted.ok(), Some(OTHER_UID));
         assert_eq!(metrics.geo_link_identity_mismatches_value("dc-b"), 1);
+    }
+
+    #[test]
+    fn given_a_link_that_only_a_recovery_dials_when_asked_should_pull_nothing_over_it_and_hand_it_to_the_recovery()
+     {
+        let links = PeerLinks {
+            metrics: None,
+            ..PeerLinks::new(
+                vec![
+                    entry("dc-b", Some(dial()), &["127.0.0.1:8090"]),
+                    entry("dc-c", None, &[]),
+                    PeerLinkEntry {
+                        recovery_only: true,
+                        ..entry("dc-q", Some(dial()), &["127.0.0.1:8091"])
+                    },
+                ],
+                ShardMetrics::for_shard(),
+            )
+        };
+
+        assert!(links.is_configured("dc-b"));
+        assert!(!links.is_configured("dc-q"));
+        assert_eq!(links.origins().collect::<Vec<_>>(), ["dc-b"]);
+        assert!(links.reaches_for_recovery("dc-b"));
+        assert!(links.reaches_for_recovery("dc-q"));
+        assert!(!links.reaches_for_recovery("dc-c"));
+        assert!(!links.reaches_for_recovery("dc-z"));
+        assert_eq!(
+            links.recovery_origins().collect::<Vec<_>>(),
+            ["dc-b", "dc-q"]
+        );
+        assert!(links.peer_link("dc-q").is_some());
     }
 
     #[test]

@@ -22,13 +22,21 @@ use std::cell::{Cell, RefCell};
 use std::iter;
 use std::task::Poll;
 
+use configs::geo::{GeoConfig, GeoPeerConfig, GeoPeerLinkConfig, GeoRecoverLinkConfig, MAX_PEERS};
 use futures::executor::block_on;
 use futures::future::poll_fn;
+use iggy_common::Validatable;
 use iggy_object_store::{MemoryStore, RecordingStore, StoreCall, record_puller};
 use partitions::TailPage;
+use shard::metrics::ShardMetrics;
+use shard::peer_links::{
+    LinkAddresses, PeerLinkEntry, ResolverWake, SharedLinkAddresses, SharedLinkStatus,
+};
+use shard::peers::PeerStores;
 
 use super::link_tail::ShadowPartition;
 use super::*;
+use crate::geo_links::{link_dial, node_links};
 
 const RETIRED: u128 = 0x0a0a;
 const SUCCESSOR: u128 = 0x0b0b;
@@ -474,6 +482,146 @@ fn given_recorded_pullers_of_several_geo_link_topics_when_choosing_whom_to_ask_s
             prefix: layout.pullers_prefix()
         }],
         "one listing reads the records of every topic"
+    );
+}
+
+/// The link of the peer `origin`, at a node of its own.
+fn link_of(origin: &str, node: u8) -> GeoPeerLinkConfig {
+    GeoPeerLinkConfig {
+        addresses: vec![format!("10.0.1.{node}:8090")],
+        token: format!("token-of-{origin}"),
+        ..GeoPeerLinkConfig::default()
+    }
+}
+
+/// A `geo_link` topic of the retired cluster with one partition.
+fn linked_topic() -> RetiredTopic {
+    RetiredTopic {
+        key: TopicKey {
+            stream_id: 1,
+            topic_id: 2,
+            created_revision: 7,
+        },
+        stream_name: "orders".to_owned(),
+        topic_name: "payments".to_owned(),
+        partition_count: 1,
+        origin: "dc-a".to_owned(),
+        geo_mode: TopicGeoMode::GeoLink,
+        compression: TopicCompression::None,
+        message_expiry: u64::MAX,
+        max_topic_size: u64::MAX,
+        deleted_at: None,
+        described_at: 1,
+        tombstone_grace: 0,
+        read_cache_size: None,
+        read_ahead: None,
+    }
+}
+
+/// The links of a shard of a node with `config`.
+fn shard_links(config: &GeoConfig) -> PeerLinks {
+    let entries = node_links(config)
+        .expect("the links of the node")
+        .entries(&PeerStores::<()>::default());
+    PeerLinks::new(entries, ShardMetrics::for_shard())
+}
+
+#[test]
+fn given_seventeen_recorded_pullers_with_sixteen_peers_and_a_recover_link_when_choosing_whom_to_ask_should_reach_every_puller()
+ {
+    let pullers: Vec<String> = (0..=MAX_PEERS).map(|index| format!("dc-{index}")).collect();
+    let (last, peers) = pullers.split_last().expect("seventeen pullers");
+    let mut config = GeoConfig {
+        origin: "dc-a".to_owned(),
+        recover_cluster_uid: format!("{RETIRED:032x}"),
+        peers: peers
+            .iter()
+            .zip(1..)
+            .map(|(origin, node)| GeoPeerConfig {
+                origin: origin.clone(),
+                link: link_of(origin, node),
+                ..GeoPeerConfig::default()
+            })
+            .collect(),
+        recover_links: vec![GeoRecoverLinkConfig {
+            origin: last.clone(),
+            link: link_of(last, 99),
+        }],
+        ..GeoConfig::default()
+    };
+    config
+        .validate()
+        .expect("sixteen peers and a recover link validate");
+    let topic = linked_topic();
+    let store = MemoryStore::new();
+    let layout = KeyLayout::new("iggy").unwrap();
+    for origin in &pullers {
+        block_on(record_puller(&store, &layout, &topic.key, origin)).unwrap();
+    }
+
+    let links = shard_links(&config);
+    let asked = block_on(recovery(false).peers_to_ask(
+        (&store, &layout),
+        &links,
+        std::slice::from_ref(&topic),
+    ))
+    .expect("every recorded puller has a link");
+
+    assert_eq!(asked, BTreeMap::from([(topic.key, pullers.clone())]));
+    assert_eq!(
+        links.origins().count(),
+        MAX_PEERS,
+        "a recover link pulls nothing"
+    );
+    assert!(!links.is_configured(last));
+    config.recover_cluster_uid = String::new();
+    let refused = block_on(recovery(false).peers_to_ask(
+        (&store, &layout),
+        &shard_links(&config),
+        std::slice::from_ref(&topic),
+    ));
+    let Err(OriginRecoveryError::UnlinkedPullers { records }) = refused else {
+        panic!("without a recovery the recover link is not built: {refused:?}");
+    };
+    assert_eq!(records, layout.puller_key(&topic.key, last));
+}
+
+#[test]
+fn given_a_recover_link_that_reaches_no_address_when_asking_should_give_no_answer_and_wait_unless_the_loss_is_accepted()
+ {
+    let unresolved = LinkAddresses {
+        seeds: Vec::new(),
+        hosts: Vec::new(),
+    };
+    let links = PeerLinks::new(
+        vec![PeerLinkEntry {
+            origin: PEER.to_owned(),
+            dial: link_dial(&link_of(PEER, 1)),
+            addresses: SharedLinkAddresses::new(unresolved, ResolverWake::default()),
+            status: SharedLinkStatus::configured(),
+            store_status: None,
+            accepted_successor: None,
+            recovery_only: true,
+        }],
+        ShardMetrics::for_shard(),
+    );
+    let layout = KeyLayout::new("iggy").unwrap();
+    let target = target(prefix(0));
+
+    let answer = block_on(ask_peer((&links, &layout), PEER, &target));
+
+    let PeerAnswer::NoAnswer(reason) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert!(!reason.contains("no link settings"), "{reason}");
+    let answers = [answer.clone()];
+    assert_eq!(
+        link_tail::choose(&answers, target.store_end, false),
+        TailChoice::Wait
+    );
+    assert_eq!(
+        link_tail::choose(&answers, target.store_end, true),
+        TailChoice::AcceptLoss
     );
 }
 

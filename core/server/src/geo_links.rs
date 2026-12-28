@@ -74,7 +74,8 @@ pub const UNRESOLVED_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The links of the node's geo peers, for every shard. Each peer of the
 /// configuration has an entry, also one without link settings, so that a
-/// shard reports the state of every peer.
+/// shard reports the state of every peer. The links that only a recovery
+/// dials come after them.
 #[derive(Clone, Default)]
 pub struct NodeLinks {
     peers: Vec<NodeLink>,
@@ -90,6 +91,7 @@ struct NodeLink {
     addresses: SharedLinkAddresses,
     status: SharedLinkStatus,
     accepted_successor: Option<u128>,
+    recovery_only: bool,
 }
 
 /// One seed address of a link, as `link.addresses` names it.
@@ -212,12 +214,21 @@ pub fn hold_settings(config: &GeoConfig) -> LinkHoldSettings {
 /// # Errors
 /// [`ServerError::GeoPeer`] names the peer and the setting.
 pub fn preflight(config: &GeoConfig) -> Result<(), ServerError> {
-    for (_, peer) in config.link_peers() {
+    let links = config
+        .link_peers()
+        .map(|(_, peer)| (&peer.origin, &peer.link))
+        .chain(
+            config
+                .active_recover_links()
+                .iter()
+                .map(|entry| (&entry.origin, &entry.link)),
+        );
+    for (origin, link) in links {
         let refuse = |reason: String| ServerError::GeoPeer {
-            origin: peer.origin.clone(),
+            origin: origin.clone(),
             reason,
         };
-        let tls = &peer.link.tls;
+        let tls = &link.tls;
         if !tls.enabled {
             continue;
         }
@@ -241,9 +252,10 @@ pub fn preflight(config: &GeoConfig) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// The links of every peer of `config`, with the addresses of their seeds
-/// resolved as far as [`BOOT_RESOLVE_WAIT`] allows. Starts the resolver
-/// thread when a peer has a link.
+/// The links of every peer of `config`, then those that only its recovery
+/// dials, with the addresses of their seeds resolved as far as
+/// [`BOOT_RESOLVE_WAIT`] allows. Starts the resolver thread when a peer has
+/// a link.
 ///
 /// # Errors
 /// [`ServerError::GeoLinkResolver`] when the resolver thread cannot start.
@@ -253,10 +265,16 @@ pub fn node_links(config: &GeoConfig) -> Result<NodeLinks, ServerError> {
     let peers = config
         .peers
         .iter()
-        .map(|peer| {
-            let dial = link_dial(&peer.link);
-            let seeds: Vec<Seed> = peer
-                .link
+        .map(|peer| (&peer.origin, &peer.link, false))
+        .chain(
+            config
+                .active_recover_links()
+                .iter()
+                .map(|entry| (&entry.origin, &entry.link, true)),
+        )
+        .map(|(origin, link, recovery_only)| {
+            let dial = link_dial(link);
+            let seeds: Vec<Seed> = link
                 .addresses
                 .iter()
                 .filter_map(|seed| seed.parse().ok())
@@ -270,7 +288,7 @@ pub fn node_links(config: &GeoConfig) -> Result<NodeLinks, ServerError> {
             );
             let status = if dial.is_some() {
                 resolved.push(ResolvedPeer {
-                    origin: peer.origin.clone(),
+                    origin: origin.clone(),
                     seeds,
                     addresses: addresses.clone(),
                     names: BTreeMap::new(),
@@ -280,11 +298,12 @@ pub fn node_links(config: &GeoConfig) -> Result<NodeLinks, ServerError> {
                 SharedLinkStatus::default()
             };
             NodeLink {
-                origin: peer.origin.clone(),
+                origin: origin.clone(),
                 dial,
                 addresses,
                 status,
-                accepted_successor: peer.link.accepted_successor_uid(),
+                accepted_successor: link.accepted_successor_uid(),
+                recovery_only,
             }
         })
         .collect();
@@ -307,7 +326,7 @@ impl NodeLinks {
 
     /// The entries of a shard's [`PeerLinks`], each with the identity
     /// checks of the peer's store when `stores` holds one.
-    fn entries<B>(&self, stores: &PeerStores<B>) -> Vec<PeerLinkEntry> {
+    pub(crate) fn entries<B>(&self, stores: &PeerStores<B>) -> Vec<PeerLinkEntry> {
         self.peers
             .iter()
             .map(|peer| PeerLinkEntry {
@@ -319,6 +338,7 @@ impl NodeLinks {
                     .get(&peer.origin)
                     .map(|store| store.shared_status().clone()),
                 accepted_successor: peer.accepted_successor,
+                recovery_only: peer.recovery_only,
             })
             .collect()
     }
@@ -344,6 +364,14 @@ pub fn start(shard: &Rc<ServerShard>, links: &NodeLinks) {
             .metrics()
             .set_geo_link_state(&peer.origin, state.label());
         if state == LinkState::NotConfigured {
+            continue;
+        }
+        if peer.recovery_only {
+            info!(
+                origin = peer.origin,
+                "geo peer link configured for the origin recovery only; the recovery asks the \
+                 peer about its shadows of the lost cluster, and nothing is pulled from it"
+            );
             continue;
         }
         info!(
@@ -497,7 +525,7 @@ fn start_resolver(mut peers: Vec<ResolvedPeer>, wake: ResolverWake) -> Result<()
 )]
 mod tests {
     use super::*;
-    use configs::geo::GeoPeerConfig;
+    use configs::geo::{GeoPeerConfig, GeoRecoverLinkConfig};
     use configs::geo_link::GeoPeerLinkTlsConfig;
     use iggy_common::IggyDuration;
     use secrecy::ExposeSecret;
@@ -779,5 +807,48 @@ mod tests {
         );
         assert!(entries[1].dial.is_none());
         assert_eq!(entries[1].status.get().state, LinkState::NotConfigured);
+    }
+
+    #[test]
+    fn given_a_recover_link_when_built_should_add_a_recovery_only_entry_while_a_recovery_is_configured()
+     {
+        let recovering = GeoConfig {
+            origin: "dc-a".to_owned(),
+            recover_cluster_uid: "0000000000000000000000000000000a".to_owned(),
+            peers: vec![geo_peer("dc-b", link(&["10.0.0.1:8090"]))],
+            recover_links: vec![GeoRecoverLinkConfig {
+                origin: "dc-q".to_owned(),
+                link: link(&["10.0.0.2:8090"]),
+            }],
+            ..GeoConfig::default()
+        };
+        let not_recovering = GeoConfig {
+            recover_cluster_uid: String::new(),
+            ..recovering.clone()
+        };
+
+        let entries = node_links(&recovering)
+            .expect("links")
+            .entries(&PeerStores::<()>::default());
+        let idle = node_links(&not_recovering)
+            .expect("links")
+            .entries(&PeerStores::<()>::default());
+
+        let roles = |built: &[PeerLinkEntry]| -> Vec<(String, bool)> {
+            built
+                .iter()
+                .map(|entry| (entry.origin.clone(), entry.recovery_only))
+                .collect()
+        };
+        assert_eq!(
+            roles(&entries),
+            [("dc-b".to_owned(), false), ("dc-q".to_owned(), true)]
+        );
+        assert!(entries[1].dial.is_some());
+        assert_eq!(
+            entries[1].addresses.read().1.seeds,
+            vec![SocketAddr::new(ip(2), 8090)]
+        );
+        assert_eq!(roles(&idle), [("dc-b".to_owned(), false)]);
     }
 }

@@ -169,8 +169,9 @@ pub enum OriginRecoveryError {
         "the store records peers that pulled geo_link topics and that this cluster has no link \
          settings for ({records}). Only the shadow topics of the peers hold what those topics \
          committed past the store's sealed segments, so the recovery waits. Add the link \
-         settings of each such peer, or delete its record once the peer holds no shadow of the \
-         topic, or set [geo] recover_accept_link_loss to go on without what those peers hold"
+         settings of each such peer to [[geo.recover_links]] or [[geo.peers]], or delete its \
+         record once the peer holds no shadow of the topic, or set [geo] \
+         recover_accept_link_loss to go on without what those peers hold"
     )]
     UnlinkedPullers { records: String },
     #[error(
@@ -492,12 +493,7 @@ impl OriginRecovery {
         }
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, self.retired_cluster_uid).await?;
-        let pullers = self
-            .pullers_of((store, layout), links.origins(), topics)
-            .await?;
-        if !self.accept_link_loss {
-            refuse_unlinked_pullers(layout, &pullers, |origin| links.is_configured(origin))?;
-        }
+        let pullers = self.peers_to_ask((store, layout), links, topics).await?;
         let mut recoveries = Vec::new();
         let mut probed = Vec::new();
         for topic in topics {
@@ -882,6 +878,33 @@ impl OriginRecovery {
     }
 
     /// The peers to ask for their shadows of each `geo_link` topic of
+    /// `topics`, by topic, see [`Self::pullers_of`]: every peer that `links`
+    /// can dial for the recovery, those of `[geo] peers` and those of
+    /// `[geo] recover_links`, which count apart from the cap on peers, then
+    /// every other peer that the store records as a puller of the topic.
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::UnlinkedPullers`] while the store records a
+    /// puller that no link reaches, unless the operator accepts the loss of
+    /// what it holds.
+    async fn peers_to_ask<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        links: &PeerLinks,
+        topics: &[RetiredTopic],
+    ) -> Result<BTreeMap<TopicKey, Vec<String>>, OriginRecoveryError> {
+        let pullers = self
+            .pullers_of((store, layout), links.recovery_origins(), topics)
+            .await?;
+        if !self.accept_link_loss {
+            refuse_unlinked_pullers(layout, &pullers, |origin| {
+                links.reaches_for_recovery(origin)
+            })?;
+        }
+        Ok(pullers)
+    }
+
+    /// The peers to ask for their shadows of each `geo_link` topic of
     /// `topics`, by topic: `linked`, the peers with link settings in the
     /// order of the configuration, then every other peer that the store
     /// records as one that pulled the topic. A peer pulls on its own link
@@ -1178,13 +1201,13 @@ impl OriginRecovery {
 
 /// Ask the peer `origin` where its shadow of `target` ends. A peer that the
 /// store records as a puller of the topic, and that this cluster has no link
-/// settings for, gives no answer.
+/// settings for, in `[geo] peers` or `[geo] recover_links`, gives no answer.
 async fn ask_peer(
     (links, layout): (&PeerLinks, &KeyLayout),
     origin: &str,
     target: &TailTarget,
 ) -> PeerAnswer {
-    if links.is_configured(origin) {
+    if links.reaches_for_recovery(origin) {
         return link_tail::probe(links, origin, target).await;
     }
     let topic = TopicKey {
@@ -1194,8 +1217,8 @@ async fn ask_peer(
     };
     PeerAnswer::NoAnswer(format!(
         "the store records under {} that it pulled the topic, and this cluster has no link \
-         settings for it. Add them, or delete that object once the peer holds no shadow of the \
-         topic",
+         settings for it. Add them to [[geo.recover_links]] or [[geo.peers]], or delete that \
+         object once the peer holds no shadow of the topic",
         layout.puller_key(&topic, origin)
     ))
 }
