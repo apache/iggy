@@ -160,11 +160,15 @@ fn polled(
     let commits = worker.config.on_read()
         && kind == FetchKind::Alone
         && worker.catching_up(partition).is_none();
+    let count = worker
+        .poll_options(partition, &strategy, worker.catching_up_state(partition))
+        .count;
     Completed::Poll(CompletedPoll {
         epoch: worker.epoch,
         kind,
         partition,
         strategy,
+        count,
         generation: worker.generation(partition),
         fetch: worker
             .active

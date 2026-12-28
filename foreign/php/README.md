@@ -582,9 +582,12 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   the partition incarnation, which changes when the partition is deleted and recreated,
   and the consumer group owner generation. Commit it with `Iggy\Consumer::commit()` or
   `Iggy\PartitionReader::commit()`, on the consumer or the reader that delivered it. A
-  commit after a recreation or an owner change is refused instead of landing on the newer
-  partition. `storeOffset()` commits under the context of the latest message consumed
-  from that partition. `PolledMessages::checkpoint()` covers the whole batch.
+  commit after a recreation is refused instead of landing on the newer partition. After
+  an owner change, the consumer or reader checks whether the partition history and
+  stored offset still match its known and possible progress and retries under the new
+  owner if they do; otherwise it refuses the commit and ends the assignment.
+  `storeOffset()` commits under the context of the latest message consumed from that
+  partition. `PolledMessages::checkpoint()` covers the whole batch.
 - PHP cannot cancel `commit()` and `seek()` of a reader or a consumer, or `storeOffset()`
   and `deleteOffset()` of a consumer, so each one ends at a deadline 10 s after its start.
 - `PolledMessages::continuation()` continues a poll after the batch, under the
@@ -607,7 +610,17 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   comes after that batch. Earlier versions gave this error a `skip` after the range.
   Code that handles `FetchProgressUncertain` with `abandonOperation()` and a `seek()`
   must now check `lost` first and do neither for this error.
-- If `revoked` is true, the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking. `first_missing` gives the first potentially missing offset when known. For a blocked partition, call `abandonOperation()` and then `seek()`. If a late binary reply released the block first, abandonment throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
+- If `revoked` is true, the unresolved read belongs to an assignment that ended.
+  Resume consumption without abandoning or seeking. `first_missing` gives the first
+  potentially missing offset when known. For a blocked partition
+  (`PartitionLaneBlocked`), the operation ID can name an offset store or delete rather
+  than a committing read, and `abandonOperation()` discards an unresolved write without
+  proving its outcome. Call `resolveOperation()` first to prove an offset write and
+  release the block (for a committing read it throws `FetchProgressUncertain` without
+  I/O; over HTTP it throws `FeatureUnavailable`). Call `abandonOperation()` only for a
+  committing read or when you accept dropping an unresolved write, and then call
+  `seek()`. If a late binary reply or resolution released the block first, abandonment
+  throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
 - Call `close()` on a reader and `shutdown()` on a consumer before the script ends.
   Under `CommitPolicy::auto()`, they store the latest counted position first. Under
   `CommitPolicy::onRead()`, they move the offset back to the last delivered

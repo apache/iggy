@@ -975,7 +975,7 @@ async fn given_a_topic_that_grew_when_the_route_of_a_key_is_not_in_use_should_co
     let keyed = || Some(Arc::new(Partitioning::messages_key_str(&key).unwrap()));
     for (route, topic_reads) in [
         (KeyRoute::Idle, 0),
-        (KeyRoute::Stale, 2),
+        (KeyRoute::Stale, 1),
         (KeyRoute::Missing, 0),
         (KeyRoute::Refused, 2),
     ] {

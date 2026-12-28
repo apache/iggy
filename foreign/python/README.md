@@ -784,7 +784,19 @@ batch. Earlier versions gave this error a `skip` after the range. Code that
 handles `FetchProgressUncertain` with an abandon and a `seek()` must now check
 `lost` first and do neither for this error.
 
-If `ReadError.revoked` is true, the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking. `first_missing` gives the first potentially missing offset when known. For a blocked partition, call `abandon_operation()` and then `seek()`. If a late binary reply released the block first, abandonment raises `PendingOperationError` with kind `not_retained`. Still call `seek()`.
+If `ReadError.revoked` is true, the unresolved read belongs to an assignment that
+ended. Resume consumption without abandoning or seeking. `first_missing` gives the
+first potentially missing offset when known. For a blocked partition
+(`PartitionLaneBlocked`), the operation ID can name an offset store or delete
+rather than a committing read, and `abandon_operation()` discards an unresolved
+write without proving its outcome. Call
+`await client.resolve_operation(operation_id, timeout)` first to prove an offset
+write and release the block (for a committing read it raises
+`FetchProgressUncertain` without I/O; over HTTP it raises `FeatureUnavailable`).
+Call `abandon_operation()` only for a committing read or when you accept dropping
+an unresolved write, and then call `seek()`. If a late binary reply or resolution
+released the block first, abandonment raises `PendingOperationError` with kind
+`not_retained`. Still call `seek()`.
 
 An `async with` block calls `shutdown()` on exit. If both the block and shutdown fail, the consumer logs the shutdown failure and propagates the exception from the block. A shutdown failure alone propagates to the caller.
 

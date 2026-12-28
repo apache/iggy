@@ -112,9 +112,12 @@ const SESSION_CONTROL_CODES: [u32; 5] = [
 ///
 /// On TCP, QUIC and WebSocket, each read with [`CommitPolicy::OnRead`] holds one slot of a
 /// pool with the [`PendingOperationsConfig`] limits (256 operations and 64 MiB by default) for the
-/// whole call, also while the server waits for messages, and after an unknown outcome until
-/// [`abandon_operation`]. When the pool is full, the read returns
-/// [`IggyError::TransientNotAccepted`] at its deadline.
+/// whole call, also while the server waits for messages, and after an unknown outcome until a
+/// definitive late binary reply or [`abandon_operation`] frees it. If a reader stopped the
+/// partition because of the block, it still needs a
+/// [`PartitionReader::seek`](crate::clients::reader::PartitionReader::seek) after the slot
+/// clears. When the pool is full, the read returns [`IggyError::TransientNotAccepted`] at its
+/// deadline.
 ///
 /// # Usage
 ///

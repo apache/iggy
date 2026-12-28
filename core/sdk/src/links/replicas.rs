@@ -1814,8 +1814,6 @@ impl LinksShared {
             };
             warn!("The session ended ({error}). Replica {id} signs in again.");
             *signs_in_at = Some(fence);
-            let _: &mut SigningInGuard<'a> =
-                signing_in_guard.get_or_insert_with(|| SigningInGuard::new(self));
         } else if *signs_in_at != Some(epoch.fence) {
             *signs_in_at = None;
             *signing_in_guard = None;

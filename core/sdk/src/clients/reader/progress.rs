@@ -37,7 +37,7 @@ use tracing::{error, warn};
 
 use super::ORDERING;
 use super::worker::transient_refusal;
-use crate::client_wrappers::client_wrapper::ClientWrapper;
+use crate::client_wrappers::client_wrapper::{ClientWrapper, PollProbe};
 use crate::driver::{OperationDriver, STORE_DEADLINE, operation_deadline, with_deadline};
 
 /// Reader ids start at 1, so no reader shares an id within the process.
@@ -147,7 +147,13 @@ struct Owners {
 struct OwnershipRecord {
     stored: Option<StoredOffset>,
     uncertain_stores: BTreeSet<Option<u64>>,
-    uncertain_read: Option<RangeInclusive<u64>>,
+    uncertain_read: Option<UncertainRead>,
+}
+
+#[derive(Clone)]
+struct UncertainRead {
+    range: RangeInclusive<u64>,
+    operation: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -178,7 +184,25 @@ impl OwnershipRecord {
         }) || self
             .uncertain_read
             .as_ref()
-            .is_some_and(|range| range.contains(&offset))
+            .is_some_and(|read| read.range.contains(&offset))
+    }
+
+    /// Returns the lost read's operation ID when `stored_offset` lies past the untrimmed
+    /// `uncertain_read` estimate, yet a retention trim up to `first_retained` could also have
+    /// shifted the lost read so that it committed `stored_offset`.
+    fn trimmed_read_matches(&self, stored_offset: u64, first_retained: Option<u64>) -> Option<u64> {
+        let uncertain = self.uncertain_read.as_ref()?;
+        if stored_offset <= *uncertain.range.end() {
+            return None;
+        }
+        let delta = uncertain
+            .range
+            .end()
+            .saturating_sub(*uncertain.range.start());
+        let trim_explains = first_retained.is_none_or(|first| {
+            first > *uncertain.range.start() && stored_offset <= first.saturating_add(delta)
+        });
+        trim_explains.then_some(uncertain.operation)
     }
 }
 
@@ -482,13 +506,18 @@ impl Progress {
         }
     }
 
-    pub(crate) fn record_uncertain_read(&self, partition: u32, range: RangeInclusive<u64>) {
+    pub(crate) fn record_uncertain_read(
+        &self,
+        partition: u32,
+        range: RangeInclusive<u64>,
+        operation: u64,
+    ) {
         if self.consumer.kind == ConsumerKind::ConsumerGroup {
             self.generations()
                 .ownership
                 .entry(partition)
                 .or_default()
-                .uncertain_read = Some(range);
+                .uncertain_read = Some(UncertainRead { range, operation });
         }
     }
 
@@ -502,9 +531,6 @@ impl Progress {
     /// Returns the store sequence token for spawning an owner-verification lookup on `partition`,
     /// or `None` while an offset store or delete is currently in flight for `partition`.
     pub(crate) fn owner_verify_token(&self, partition: u32) -> Option<u64> {
-        if self.consumer.kind != ConsumerKind::ConsumerGroup {
-            return None;
-        }
         let generations = self.generations();
         if !generations.unverified_owners.contains(&partition) {
             return None;
@@ -907,6 +933,7 @@ impl Progress {
     ///
     /// [`IggyError::InvalidConfiguration`] once the close started, also while it waits.
     pub(crate) async fn take_turn(self: &Arc<Self>, partition: u32) -> Result<SeekHold, IggyError> {
+        let assignment = self.assignment(partition, None);
         loop {
             let released = self.quiet.notified();
             {
@@ -923,7 +950,7 @@ impl Progress {
             progress: Arc::clone(self),
             partition,
             generation: None,
-            assignment: None,
+            assignment,
             session: 0,
             before: None,
         })
@@ -1498,7 +1525,7 @@ impl Progress {
             // A known batch or a delivered message names the rewind of a start without a history.
             if self.blocked.contains_key(&partition_id)
                 || owned.is_some_and(|owned| !owned.contains(&partition_id))
-                || restored.contains(&partition_id)
+                || restored.contains_key(&partition_id)
                 || (without_history && rewound_partitions.contains(&partition_id))
                 || self.delivered_here(partition_id).is_some_and(|delivered| {
                     without_history
@@ -1534,7 +1561,7 @@ impl Progress {
         &self,
         owned: Option<&[u32]>,
         rewound_partitions: &BTreeSet<u32>,
-    ) -> (BTreeSet<u32>, Option<IggyError>) {
+    ) -> (BTreeMap<u32, Option<u64>>, Option<IggyError>) {
         let mut failure = None;
         let restores = std::mem::take(&mut self.generations().restores);
         for (&partition_id, &before) in &restores {
@@ -1572,7 +1599,7 @@ impl Progress {
                 let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
-        (restores.into_keys().collect(), failure)
+        (restores, failure)
     }
 
     /// The last step of [`Self::rewind`]: stores each delivered position that no commit covers.
@@ -1850,26 +1877,36 @@ impl Progress {
 
     /// Verifies the current group owner before rewinding a lost explicit-offset `OnRead` read
     /// that has no captured history, requiring the server's stored offset to fall within that
-    /// lost read's range so another member's progress is never overwritten.
+    /// lost read's range so another member's progress is never overwritten. Returns an error
+    /// instead of silently skipping the batch when both a retention trim and another member's
+    /// progress can explain the stored offset.
     async fn rewind_group_undecoded(&self, start: Checkpoint) -> Result<(), IggyError> {
         let partition = start.partition_id();
         let assignment = self.assignment(partition, start.stamp());
-        let (installed, stored) = self
+        let (probe, stored) = self
             .verify_group_rewind(partition, assignment, start.offset())
             .await?;
         let Some(stored_offset) = stored.filter(|offset| *offset >= start.offset()) else {
             return Ok(());
         };
-        let in_lost_range = {
+        let (in_lost_range, trimmed_ambiguous) = {
             let generations = self.generations();
-            generations.joined.get(&partition).copied() == assignment
-                && generations
-                    .ownership
-                    .get(&partition)
-                    .and_then(|record| record.uncertain_read.as_ref())
-                    .is_some_and(|range| range.contains(&stored_offset))
+            if generations.joined.get(&partition).copied() != assignment {
+                return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
+            }
+            let record = generations.ownership.get(&partition);
+            let in_range = record
+                .and_then(|record| record.uncertain_read.as_ref())
+                .is_some_and(|read| read.range.contains(&stored_offset));
+            let trimmed = record
+                .and_then(|record| record.trimmed_read_matches(stored_offset, probe.first_offset));
+            drop(generations);
+            (in_range, trimmed)
         };
         if !in_lost_range {
+            if let Some(operation) = trimmed_ambiguous {
+                return Err(IggyError::FetchProgressUncertain(operation));
+            }
             let _: Option<u64> = self.end_assignment(
                 partition,
                 assignment,
@@ -1878,8 +1915,13 @@ impl Progress {
             );
             return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
         }
-        self.apply_verified_rewind(partition, start.offset(), installed, Some(stored_offset))
-            .await
+        self.apply_verified_rewind(
+            partition,
+            start.offset(),
+            probe.context,
+            Some(stored_offset),
+        )
+        .await
     }
 
     /// Verifies the current group owner before restoring the pre-seek offset after a lost seek
@@ -1889,7 +1931,7 @@ impl Progress {
         let partition = start.partition_id();
         let assignment = self.assignment(partition, start.stamp());
         let probe_offset = start.offset().saturating_sub(1);
-        let (installed, stored) = self
+        let (probe, stored) = self
             .verify_group_rewind(partition, assignment, probe_offset)
             .await?;
         let matches = {
@@ -1905,7 +1947,7 @@ impl Progress {
                 self.end_assignment(partition, assignment, stored, Some(PollingStrategy::next()));
             return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
         }
-        self.apply_verified_rewind(partition, start.offset(), installed, stored)
+        self.apply_verified_rewind(partition, start.offset(), probe.context, stored)
             .await
     }
 
@@ -1914,17 +1956,17 @@ impl Progress {
         partition: u32,
         assignment: Option<u64>,
         probe_offset: u64,
-    ) -> Result<(PartitionContext, Option<u64>), IggyError> {
+    ) -> Result<(PollProbe, Option<u64>), IggyError> {
         let lost = IggyError::ConsumerGroupPartitionNotOwned(0, partition);
         if assignment.is_none() || self.assignment(partition, None) != assignment {
             return Err(lost);
         }
         self.request_refresh();
         let strategy = PollingStrategy::offset(probe_offset);
-        let installed = tokio::select! {
+        let probe = tokio::select! {
             biased;
             () = self.cancelled() => Err(IggyError::TransientNotAccepted),
-            installed = self.installed_context(partition, &strategy) => installed,
+            probe = self.installed_context(partition, &strategy) => probe,
         }?;
         if self.assignment(partition, None) != assignment {
             return Err(lost);
@@ -1937,7 +1979,7 @@ impl Progress {
         if self.assignment(partition, None) != assignment {
             return Err(lost);
         }
-        Ok((installed, stored))
+        Ok((probe, stored))
     }
 
     async fn apply_verified_rewind(
@@ -2041,6 +2083,7 @@ impl Progress {
             OwnerResolution::Ready(installed, _) => crate::clients::with_client!(self, client => {
                 self.send_in_lane(&client, installed, kind).await
             }),
+            OwnerResolution::Failed(error @ IggyError::FetchProgressUncertain(_)) => Err(error),
             OwnerResolution::AssignmentEnded | OwnerResolution::Failed(_) => result,
         }
     }
@@ -2110,10 +2153,14 @@ impl Progress {
                 Err(IggyError::PartitionLaneBlocked(partition, operation))
             }
             Err(IggyError::LaneBlocked(op)) => {
-                if matches!(
-                    client.resolve_operation(op, deadline.into_std()).await,
-                    Err(IggyError::OperationUncertain(_))
-                ) {
+                let resolved = tokio::select! {
+                    biased;
+                    () = OperationDriver::store_deadline_reached() => {
+                        return Err(IggyError::TransientNotAccepted);
+                    }
+                    result = client.resolve_operation(op, deadline.into_std()) => result,
+                };
+                if matches!(resolved, Err(IggyError::OperationUncertain(_))) {
                     return Err(IggyError::LaneBlocked(op));
                 }
                 // The blocker has its own outcome. Re-entering the lane either
@@ -2182,14 +2229,15 @@ impl Progress {
             },
         );
         // A read answered as its retries end leads to no write either.
-        let installed = match tokio::select! {
+        let probe = match tokio::select! {
             biased;
             () = self.cancelled() => Err(IggyError::TransientNotAccepted),
-            installed = self.installed_context(partition, &strategy) => installed,
+            probe = self.installed_context(partition, &strategy) => probe,
         } {
-            Ok(installed) => installed,
+            Ok(probe) => probe,
             Err(error) => return OwnerResolution::Failed(error),
         };
+        let installed = probe.context;
         // A partition that left during the read and came back started a new assignment.
         if self.assignment(partition, None) != assignment {
             return OwnerResolution::AssignmentEnded;
@@ -2211,6 +2259,17 @@ impl Progress {
             return OwnerResolution::AssignmentEnded;
         }
         if !self.stored_matches_ours(partition, assignment, stored) {
+            if let Some(stored_offset) = stored
+                && let Some(operation) =
+                    self.generations()
+                        .ownership
+                        .get(&partition)
+                        .and_then(|record| {
+                            record.trimmed_read_matches(stored_offset, probe.first_offset)
+                        })
+            {
+                return OwnerResolution::Failed(IggyError::FetchProgressUncertain(operation));
+            }
             let _: Option<u64> =
                 self.end_assignment(partition, assignment, stored, Some(PollingStrategy::next()));
             return OwnerResolution::AssignmentEnded;
@@ -2243,7 +2302,7 @@ impl Progress {
         &self,
         partition: u32,
         strategy: &PollingStrategy,
-    ) -> Result<PartitionContext, IggyError> {
+    ) -> Result<PollProbe, IggyError> {
         /// The smallest read: only the context of the reply counts.
         const PROBE_COUNT: u32 = 1;
         let probe = PollOptions {

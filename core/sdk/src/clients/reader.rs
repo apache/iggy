@@ -162,11 +162,13 @@ pub struct ReadError {
     /// response body. `None` for a message that does not decrypt over HTTP, which carries no
     /// records.
     pub record: Option<Bytes>,
-    /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset. `None` for every other error. This report stops nothing and needs
-    /// no [`seek`](PartitionReader::seek). A batch that the reader holds after the range
-    /// follows the report, and a seek before the application takes it drops it. If the reader
-    /// stopped the partition, the error that stopped it comes after that batch.
+    /// For a gap of offsets this reader skipped after a lost read and could not deliver: the
+    /// first and last skipped offset. That gap can include offsets committed by the lost read
+    /// that retention or a refusal prevented reading again, as well as offsets another consumer
+    /// group member processed after an owner change. `None` for every other error. This report
+    /// stops nothing and needs no [`seek`](PartitionReader::seek). A batch that the reader holds
+    /// after the range follows the report, and a seek before the application takes it drops it.
+    /// If the reader stopped the partition, the error that stopped it comes after that batch.
     pub lost: Option<RangeInclusive<u64>>,
 }
 
@@ -458,7 +460,9 @@ impl PartitionReader {
     async fn move_to(&self, partition: u32, start: PollingStrategy) -> Result<(), IggyError> {
         let progress = Arc::clone(&self.shared.progress);
         if !self.config.on_read() {
-            let _: Option<u64> = progress.seek(partition, start);
+            let _generation = progress
+                .seek(partition, start)
+                .ok_or(IggyError::ConsumerGroupPartitionNotOwned(0, partition))?;
             self.shared.progress.wake.notify_one();
             return Ok(());
         }
@@ -475,8 +479,10 @@ impl PartitionReader {
             return Err(IggyError::PartitionLaneBlocked(partition, operation));
         }
         if !writes {
-            let _: Option<u64> = progress.seek(partition, start);
-            return Ok(());
+            return progress
+                .seek_in(partition, start, hold.assignment())
+                .map(drop)
+                .ok_or(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
         }
         let start = self.timestamp_as_offset(partition, start).await?;
         if start.kind != PollingKind::Offset {

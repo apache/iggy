@@ -173,7 +173,17 @@ reader.Close();
   Earlier versions gave this error a `Skip()` after the range. Code that handles `fetch_progress_uncertain` with `AbandonOperation` and a `Seek` must now check `Lost()` first and do neither for this error.
 - Under every commit policy, two errors stop a partition until a `Seek`. The first is `history_unavailable` (87) for a position whose history is gone. The second is the sixth refusal in a row that a retry does not change, such as `unauthorized` (41), and `IsLastingRefusal()` is then true. While a lost read is still pending, such a stop throws `fetch_progress_uncertain` (14010) with an empty `Lost()` in place of its own error.
 - If `Revoked()` is true, the unresolved read belongs to an assignment that ended. Call `Next()` again without abandoning or seeking. `FirstMissing()` gives the first potentially missing offset when known.
-- Under `CommitPolicy::OnRead`, the reader also stops a partition that the client holds blocked. Its error is `partition_lane_blocked` (14009) for a block that another call on the client left. Over HTTP it is `fetch_progress_uncertain` (14010) for a lost read of the reader itself. Call `AbandonOperation` with the `OperationId()` of the error, and then call `Seek`. If a late binary reply released the block first, `AbandonOperation` throws `operation_not_retained`. Still call `Seek`.
+- Under `CommitPolicy::OnRead`, the reader also stops a partition that the client holds blocked.
+  Its error is `partition_lane_blocked` (14009) for a block that another call on the client left,
+  which can name either a committing read or an offset store or delete. Calling `AbandonOperation`
+  immediately discards an unresolved offset write without proving its outcome. Over TCP, QUIC, and
+  WebSocket, call `ResolveOperation` with the `OperationId()` first to prove an offset write and
+  release the block (for a committing read it throws `fetch_progress_uncertain` without I/O). Over
+  HTTP, a lost read of the reader itself fails with `fetch_progress_uncertain` (14010) and
+  `ResolveOperation` reports `feature_unavailable`. Call `AbandonOperation` only for a committing
+  read or when you accept dropping an unresolved write, and then call `Seek`. If a late binary
+  reply or resolution released the block first, `AbandonOperation` throws `operation_not_retained`.
+  Still call `Seek`.
 - Under `CommitPolicy::OnRead`, a read from the stored offset whose reply does not decode also stops its partition until a `Seek`. Its error has no `Skip()`, because the reader does not know where that reply started.
 - `Close` stops the reader, and a second `Close` does nothing. Destroying a reader without `Close` moves no offset back and does not leave the group.
 

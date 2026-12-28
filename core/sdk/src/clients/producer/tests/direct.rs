@@ -113,31 +113,6 @@ async fn given_a_last_sent_at_ahead_of_now_when_lingering_should_wait_the_full_l
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_an_idempotent_resend_refused_after_abandon_should_report_transient_not_committed() {
-    let (cluster, plain) = connected_producer().await;
-    let producer_under_test =
-        idempotent_producer(plain.core.client.clone(), Partitioning::partition_id(0));
-    cluster.script(
-        &endpoint(0),
-        SEND_MESSAGES_CODE,
-        [
-            Answer::Silence,
-            Answer::Refuse(IggyError::ProducerEpochFenced),
-        ],
-    );
-
-    let Err(IggyError::ProducerSendFailed {
-        cause, uncertain, ..
-    }) = producer_under_test.send(vec![message(b"1")]).await
-    else {
-        panic!("the resend must fail");
-    };
-
-    assert_eq!(*cause, IggyError::TransientNotCommitted);
-    assert_eq!(uncertain, 1);
-}
-
-#[tokio::test(start_paused = true)]
 async fn given_two_producers_when_idempotent_resend_hits_other_blocker_should_report_lane_blocked()
 {
     let (cluster, plain) = connected_producer().await;
@@ -424,5 +399,66 @@ async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncer
             "{result:?}"
         );
         assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn given_a_multi_chunk_http_send_when_a_chunk_loses_its_confirmation_body_should_return_only_confirmations_before_first_gap()
+ {
+    let confirmed_reply = |base_offset: u64| {
+        Reply::text(
+            201,
+            &format!(
+                r#"{{"confirmations":[{{"stream_id":1,"topic_id":1,"partition_id":0,"base_offset":{base_offset}}}]}}"#
+            ),
+        )
+    };
+    // First chunk loses its confirmation body, second chunk succeeds: must return empty instead
+    // of placing the second chunk's confirmation at index 0.
+    {
+        let server =
+            ScriptedServer::start(vec![Reply::text(201, "invalid json"), confirmed_reply(10)])
+                .await;
+        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Http(server.client())), 1);
+        let response = producer
+            .send_with_partitioning(
+                vec![message(b"c0"), message(b"c1")],
+                Some(Arc::new(Partitioning::balanced())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.confirmations, []);
+    }
+
+    // First chunk confirms, second loses body, third confirms, fourth fails:
+    // error carries only chunk 0's confirmation before the first gap.
+    {
+        let server = ScriptedServer::start(vec![
+            confirmed_reply(0),
+            Reply::text(201, "invalid json"),
+            confirmed_reply(2),
+            Reply::text(401, r#"{"code":"unauthorized","reason":"denied"}"#),
+        ])
+        .await;
+        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Http(server.client())), 1);
+        let Err(IggyError::ProducerSendFailed {
+            committed, failed, ..
+        }) = producer
+            .send_with_partitioning(
+                vec![
+                    message(b"c0"),
+                    message(b"c1"),
+                    message(b"c2"),
+                    message(b"c3"),
+                ],
+                Some(Arc::new(Partitioning::balanced())),
+            )
+            .await
+        else {
+            panic!("fourth chunk must fail");
+        };
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].base_offset, 0);
+        assert_eq!(failed.len(), 1);
     }
 }

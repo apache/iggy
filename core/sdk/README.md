@@ -550,7 +550,9 @@ If a partition leaves or stops before the reader can determine the range, `ReadE
 WebSocket and take its one reply, which tells what the server stored, so a read that waits on the
 server ends at once. Over HTTP, which has no cancel, they wait until the deadline of the read. Then
 they move the offset of a partition with a lost reply back to its last delivered message. A
-partition that another call on the client blocked stops until `abandon_operation(op)` and a `seek`.
+partition that another call on the client blocked stops until a definitive late binary reply,
+`resolve_operation(op)` for an offset write, or `abandon_operation(op)` frees the slot, and a
+stopped reader still needs a `seek` after the block clears.
 
 ### Timeouts, admission and prefetch
 

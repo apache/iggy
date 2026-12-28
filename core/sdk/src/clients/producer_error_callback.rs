@@ -41,9 +41,10 @@ use tracing::error;
 /// budget may be exhausted, the failure may be deliberately non-retriable, or encryption or partitioning may have failed before a request
 /// was sent. The tail is not proof that nothing committed. A request can commit before its response
 /// is lost, and [`uncertain`](Self::uncertain) gives how many messages at the start of `messages`
-/// left the client with an unknown outcome. When [`uncertain`](Self::uncertain) is `0`, none of
-/// `messages` left the client, even when [`cause`](Self::cause) is [`IggyError::LaneBlocked`]
-/// carrying the blocking operation id. Resending messages covered by
+/// have an unknown commit outcome. When [`uncertain`](Self::uncertain) is `0`, no message in
+/// `messages` has an unknown commit outcome (for example, a batch that never left the client,
+/// including behind an [`IggyError::LaneBlocked`] blocker carrying the blocking operation id, or
+/// a request the server definitively refused without committing it). Resending messages covered by
 /// [`uncertain`](Self::uncertain) is therefore an at-least-once operation and can create
 /// duplicates. Over HTTP, an unreadable or invalid confirmation body after HTTP 201 still means
 /// the server committed the batch, so the send succeeds without offsets and skips this callback.
@@ -91,11 +92,12 @@ pub struct ErrorCtx {
     pub partitioning: Option<Arc<Partitioning>>,
     /// Unconfirmed tail of the send, see [`ErrorCtx`] for what resending it means.
     pub messages: Arc<Vec<IggyMessage>>,
-    /// How many messages at the start of [`Self::messages`] may have committed: those carried by
-    /// an [`IggyError::OperationUncertain`] or [`IggyError::TransientNotCommitted`] cause, or by
-    /// an [`IggyError::LaneBlocked`] cause when another operation blocked an idempotent retry
-    /// after an earlier attempt lost its reply. Zero when none of [`Self::messages`] left the
-    /// client, including batches failed behind a [`IggyError::LaneBlocked`] blocker.
+    /// How many messages at the start of [`Self::messages`] have an unknown commit outcome: those
+    /// carried by an [`IggyError::OperationUncertain`] or [`IggyError::TransientNotCommitted`]
+    /// cause, or by an [`IggyError::LaneBlocked`] cause when another operation blocked an
+    /// idempotent retry after an earlier attempt lost its reply. Zero when no message in
+    /// [`Self::messages`] has an unknown commit outcome, including batches failed behind a
+    /// [`IggyError::LaneBlocked`] blocker or definitively refused by the server.
     pub uncertain: usize,
     /// Confirmations returned for chunks before the failure.
     pub committed: Arc<Vec<SendMessagesConfirmationResponse>>,

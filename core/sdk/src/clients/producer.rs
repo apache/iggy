@@ -1063,6 +1063,7 @@ impl ProducerCore {
             .get() as usize;
         let mut index = 0;
         let mut confirmations = Vec::with_capacity(msgs.len().div_ceil(max));
+        let mut confirmations_complete = true;
         while index < msgs.len() {
             let end = (index + max).min(msgs.len());
             let chunk = &mut msgs[index..end];
@@ -1075,7 +1076,13 @@ impl ProducerCore {
                 .send_chunk(stream, topic, part, &mut attempts, chunk)
                 .await
             {
-                Ok(response) => confirmations.extend(response.confirmations),
+                Ok(response) => {
+                    if response.confirmations.is_empty() {
+                        confirmations_complete = false;
+                    } else if confirmations_complete {
+                        confirmations.extend(response.confirmations);
+                    }
+                }
                 Err(mut err) => {
                     let mut failed_tail = msgs.split_off(index);
                     let sent = end - index;

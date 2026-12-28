@@ -30,7 +30,7 @@ async fn given_a_lost_read_when_a_later_commit_rules_it_out_should_not_accept_it
     let generation = progress.generation(PARTITION).unwrap();
     progress.see_owner(PARTITION, REPLACED_OWNER);
     progress.record_committed_read(PARTITION, 4);
-    progress.record_uncertain_read(PARTITION, 5..=7);
+    progress.record_uncertain_read(PARTITION, 5..=7, 0);
     progress.record_committed_read(PARTITION, 5);
     progress.lose_owners();
     let token = progress.owner_verify_token(PARTITION).unwrap();
@@ -728,7 +728,7 @@ async fn given_a_lost_first_explicit_on_read_when_another_member_advanced_should
     let fed = FedReader::new(committing(builder_on(client, group())));
     fed.assign(&[PARTITION]);
     fed.progress()
-        .record_uncertain_read(PARTITION, EXPLICIT_START..=EXPLICIT_START + 1);
+        .record_uncertain_read(PARTITION, EXPLICIT_START..=EXPLICIT_START + 1, 0);
     fed.progress().remember_undecoded(Checkpoint::new(
         PARTITION,
         EXPLICIT_START,
@@ -738,7 +738,11 @@ async fn given_a_lost_first_explicit_on_read_when_another_member_advanced_should
     cluster.script(
         &endpoint(PRIMARY),
         POLL_MESSAGES_DEFERRED_CODE,
-        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+        [polled_answer_in(
+            PARTITION,
+            &[EXPLICIT_START],
+            CURRENT_OWNER,
+        )],
     );
     cluster.script(
         &endpoint(PRIMARY),
@@ -848,4 +852,182 @@ async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expi
         "expired retry lookup must return OperationUncertain so abandon_unknown frees the lane"
     );
     cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
+}
+
+#[tokio::test]
+async fn given_a_lost_explicit_on_read_when_a_trim_and_other_member_both_explain_stored_should_error_on_close()
+ {
+    const EXPLICIT_START: u64 = 10;
+    const LOST_OP: u64 = 77;
+    const FIRST_RETAINED: u64 = 49;
+    const AMBIGUOUS_STORED: u64 = 50;
+    const PROVED_OTHER_MEMBER_STORED: u64 = 55;
+
+    // Both a retention trim to 49 (batch 49..=50) and another member's progress explain stored=50.
+    {
+        let (client, cluster) = connect_to_one_replica().await;
+        let fed = FedReader::new(committing(builder_on(client, group())));
+        fed.assign(&[PARTITION]);
+        fed.progress().record_uncertain_read(
+            PARTITION,
+            EXPLICIT_START..=EXPLICIT_START + 1,
+            LOST_OP,
+        );
+        fed.progress().remember_undecoded(Checkpoint::new(
+            PARTITION,
+            EXPLICIT_START,
+            PartitionContext::default(),
+        ));
+        cluster.install_owner(CURRENT_OWNER);
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(
+                PARTITION,
+                &[FIRST_RETAINED],
+                CURRENT_OWNER,
+            )],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(PARTITION, Some(AMBIGUOUS_STORED))],
+        );
+
+        let closed = fed.reader.close().await;
+        assert_eq!(closed, Err(IggyError::FetchProgressUncertain(LOST_OP)));
+        assert_eq!(stored_offsets(&cluster), [0u64; 0]);
+    }
+
+    // Stored=55 exceeds first_retained + 1 (50), so only another member explains it.
+    {
+        let (client, cluster) = connect_to_one_replica().await;
+        let fed = FedReader::new(committing(builder_on(client, group())));
+        fed.assign(&[PARTITION]);
+        fed.progress().record_uncertain_read(
+            PARTITION,
+            EXPLICIT_START..=EXPLICIT_START + 1,
+            LOST_OP,
+        );
+        fed.progress().remember_undecoded(Checkpoint::new(
+            PARTITION,
+            EXPLICIT_START,
+            PartitionContext::default(),
+        ));
+        cluster.install_owner(CURRENT_OWNER);
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(
+                PARTITION,
+                &[FIRST_RETAINED],
+                CURRENT_OWNER,
+            )],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(PARTITION, Some(PROVED_OTHER_MEMBER_STORED))],
+        );
+
+        fed.reader.close().await.unwrap();
+        assert_eq!(stored_offsets(&cluster), [0u64; 0]);
+    }
+}
+
+#[tokio::test]
+async fn given_a_delayed_non_writing_seek_when_partition_leaves_and_returns_should_fail_not_owned()
+{
+    let mut fed = FedReader::new(committing(builder_for(group())));
+    fed.assign(&[PARTITION]);
+    let progress = Arc::clone(&fed.reader.shared.progress);
+    let held = progress.take_turn(PARTITION).await.unwrap();
+
+    let reassign = async {
+        tokio::task::yield_now().await;
+        progress.assign(&[], &[]);
+        progress.assign(&[PARTITION], &[]);
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(
+        fed.reader.seek(PARTITION, PollingStrategy::next()),
+        reassign
+    );
+
+    assert!(matches!(
+        result,
+        Err(IggyError::ConsumerGroupPartitionNotOwned(_, PARTITION))
+    ));
+    assert_eq!(progress.take_seeks(), []);
+}
+
+#[tokio::test]
+async fn given_a_manual_seek_when_partition_leaves_should_return_not_owned() {
+    let mut fed = FedReader::new(builder_for(group()));
+    fed.assign(&[PARTITION]);
+    // Simulate partition revocation in `Progress` before `shared.partitions` updates.
+    fed.progress().assign(&[], &[]);
+
+    let result = fed.reader.seek(PARTITION, PollingStrategy::offset(5)).await;
+
+    assert!(matches!(
+        result,
+        Err(IggyError::ConsumerGroupPartitionNotOwned(_, PARTITION))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_zero_offset_drain_timeout_when_unsent_store_waits_for_partition_lane_should_not_wait_grace_period()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(
+        standalone_on(client, [PARTITION])
+            .options(auto(Some(CommitEvery::Message), CommitAfter::Delivery)),
+    );
+    let client_lock = fed.reader.config.client.clone();
+    // Warm route so the blocking write and the committer store both target the same partition lane.
+    let _: Option<u64> = fed.progress().stored_offset(PARTITION).await.unwrap();
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+
+    let blocker = tokio::spawn({
+        let client_lock = client_lock.clone();
+        async move {
+            let _: Option<()> = client_lock
+                .read()
+                .await
+                .store_consumer_offset(
+                    &Consumer::default(),
+                    &identifier(STREAM_ID),
+                    &identifier(TOPIC_ID),
+                    Some(PARTITION),
+                    DELIVERED_OFFSET,
+                )
+                .await
+                .ok();
+        }
+    });
+    eventually("blocker entered partition lane", || {
+        cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+    })
+    .await;
+
+    // Trigger an auto store that must wait in `enter_progress_lane` behind `blocker`.
+    fed.reader.count(
+        fed.checkpoint(PARTITION, DELIVERED_OFFSET + 1, CONTEXT),
+        1,
+        true,
+    );
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(5)).await;
+
+    let started = Instant::now();
+    fed.reader.skip_flush().await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "skip_flush must honor STORE_DEADLINE while waiting for the partition lane instead of waiting the 1s grace period (elapsed={elapsed:?})"
+    );
+    cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    blocker.abort();
 }

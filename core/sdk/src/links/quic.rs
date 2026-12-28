@@ -24,7 +24,7 @@
 use crate::links::{Frame, LateReply, Reply, committing_cancelled};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id};
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
+use futures_util::future::{AbortHandle, Abortable, BoxFuture};
 use iggy_binary_protocol::consensus::{Command, EvictionReason, HEADER_SIZE, RequestHeader};
 use iggy_common::IggyError;
 use quinn::{
@@ -34,7 +34,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error};
 
@@ -121,9 +120,7 @@ impl QuicLink {
         // whose caller leaves cancels on a new stream and keeps reading this one.
         let (cancel, late) = cancellation.zip(late).unzip();
         let mut reading = ReplyStream {
-            connection: self.connection.clone(),
-            runtime: self.runtime.clone(),
-            cancelled: Arc::clone(&self.cancelled),
+            link: self,
             request,
             reply: Some(Box::pin(async move {
                 recv_stream.read_to_end(response_limit).await
@@ -133,11 +130,12 @@ impl QuicLink {
         };
         let committing = reading.late.is_some();
         let ReplyStream {
-            connection,
+            link,
             reply,
             cancel: pending_cancel,
             ..
         } = &mut reading;
+        let connection = &link.connection;
         let Some(reply) = reply.as_mut() else {
             return Err(IggyError::Disconnected);
         };
@@ -280,10 +278,8 @@ impl QuicLink {
 /// The reply stream of a request. Dropped while `late` holds the settle callback of a committing
 /// request, it sends the cancel on a new stream unless it went out already, and hands the one
 /// reply of this stream to the callback.
-struct ReplyStream {
-    connection: Connection,
-    runtime: tokio::runtime::Handle,
-    cancelled: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+struct ReplyStream<'a> {
+    link: &'a QuicLink,
     request: u64,
     reply: Option<BoxFuture<'static, Result<Vec<u8>, ReadToEndError>>>,
     cancel: Option<RequestHeader>,
@@ -305,40 +301,43 @@ impl Drop for CancelledCleanup {
     }
 }
 
-impl Drop for ReplyStream {
+impl Drop for ReplyStream<'_> {
     fn drop(&mut self) {
         let (Some(late), Some(reply)) = (self.late.take(), self.reply.take()) else {
             return;
         };
-        let connection = self.connection.clone();
+        let connection = self.link.connection.clone();
+        let cancelled = Arc::clone(&self.link.cancelled);
         let request = self.request;
         let cancel = self.cancel.take();
-        let cleanup = CancelledCleanup {
-            cancelled: Arc::clone(&self.cancelled),
-            request,
-        };
-        let mut cancelled = self
-            .cancelled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let handle = self.runtime.spawn(async move {
-            let _cleanup = cleanup;
-            if let Some(cancel) = cancel
-                && let Err(error) = send_cancel(&connection, &cancel).await
-            {
-                debug!(
-                    "Failed to cancel request {request} on {}: {error}",
-                    connection.remote_address()
+        let (abort_handle, registration) = AbortHandle::new_pair();
+        {
+            let mut map = cancelled.lock().unwrap_or_else(PoisonError::into_inner);
+            let _: Option<AbortHandle> = map.insert(request, abort_handle);
+        }
+        let cleanup = CancelledCleanup { cancelled, request };
+        let task = Abortable::new(
+            async move {
+                if let Some(cancel) = cancel
+                    && let Err(error) = send_cancel(&connection, &cancel).await
+                {
+                    debug!(
+                        "Failed to cancel request {request} on {}: {error}",
+                        connection.remote_address()
+                    );
+                }
+                let reply = reply.await.map_or_else(
+                    |_| Err(IggyError::Disconnected),
+                    |bytes| late_reply(request, bytes),
                 );
-            }
-            let reply = reply.await.map_or_else(
-                |_| Err(IggyError::Disconnected),
-                |bytes| late_reply(request, bytes),
-            );
-            late(reply);
+                late(reply);
+            },
+            registration,
+        );
+        let _: tokio::task::JoinHandle<()> = self.link.runtime.spawn(async move {
+            let _cleanup = cleanup;
+            let _: Option<()> = task.await.ok();
         });
-        let _: Option<AbortHandle> = cancelled.insert(request, handle.abort_handle());
-        drop(cancelled);
     }
 }
 
@@ -805,6 +804,32 @@ mod tests {
                 Err(oneshot::error::TryRecvError::Closed)
             ),
             "abandoned late-reply callback must be dropped without settling"
+        );
+    }
+
+    #[test]
+    fn given_a_dropped_reply_stream_during_runtime_shutdown_should_not_deadlock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (link, _peer) = runtime.block_on(quic_link());
+        let stream = ReplyStream {
+            link: &link,
+            request: 42,
+            reply: Some(Box::pin(std::future::pending())),
+            cancel: None,
+            late: Some(Box::new(|_| {})),
+        };
+        // Shut down the runtime before dropping `ReplyStream`, so `runtime.spawn` drops the
+        // spawned future (and its `CancelledCleanup`) synchronously inside `ReplyStream::drop`.
+        runtime.shutdown_background();
+        drop(stream);
+        assert!(
+            link.cancelled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
         );
     }
 }

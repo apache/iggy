@@ -214,7 +214,7 @@ impl OperationDriver {
         details: &iggy_common::TopicDetails,
     ) {
         self.routes()
-            .observe_partition_count(stream_id, topic_id, details);
+            .observe_partition_count(stream_id, topic_id, details, self.session.fence());
     }
 
     pub(crate) fn incarnation_changes(&self) -> u64 {
@@ -916,21 +916,7 @@ impl OperationDriver {
         // The lane comes first, so a blocked lane ends the call at once, also
         // while no link is ready.
         let mut ticket = self.ticket(call, &context).await?;
-        if call.committing()
-            && let Err(error) = ticket.reserve_fetch(call.deadline).await
-        {
-            call.ticket = Some(ticket);
-            return Err(Next::Fail(error));
-        }
-        let body_len = call
-            .frame
-            .as_ref()
-            .map_or(call.payload.len(), |frame| frame.body.len());
-        if let Err(error) = ticket.reserve(call.code, body_len, call.deadline).await {
-            call.ticket = Some(ticket);
-            return Err(Next::Fail(error));
-        }
-        let hop = match self.hop(call, route).await {
+        let hop = match self.prepare_hop(call, route, &mut ticket).await {
             Ok(hop) => hop,
             Err(next) => {
                 call.ticket = Some(ticket);
@@ -996,6 +982,42 @@ impl OperationDriver {
             }
         };
         self.settle(call, &hop, result, sent).await
+    }
+
+    async fn prepare_hop(
+        &self,
+        call: &mut Call,
+        route: Option<PartitionEpochRouteResponse>,
+        ticket: &mut LaneTicket,
+    ) -> Result<Hop, Next> {
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        if call.committing() {
+            ticket
+                .reserve_fetch(call.deadline)
+                .await
+                .map_err(Next::Fail)?;
+        }
+        let body_len = call
+            .frame
+            .as_ref()
+            .map_or(call.payload.len(), |frame| frame.body.len());
+        let reserved = tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                return Err(Next::Again);
+            }
+            result = ticket.reserve(call.code, body_len, call.deadline) => result,
+        };
+        reserved.map_err(Next::Fail)?;
+        tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                Err(Next::Again)
+            }
+            result = self.hop(call, route) => result,
+        }
     }
 
     fn apply_store_deadline(call: &mut Call) {
@@ -1258,7 +1280,15 @@ impl OperationDriver {
                 || epoch.bound
                 || (requires_session && !epoch.sign_in_owed)
         });
-        match timeout_at(call.deadline, ready).await {
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        let waited = tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                return Err(Next::Fail(IggyError::TransientNotAccepted));
+            }
+            result = timeout_at(call.deadline, ready) => result,
+        };
+        match waited {
             Ok(Ok(epoch)) if epoch.bound && epoch.lineage == started.lineage => Ok(()),
             // The old caller lineage ended or its automatic sign-in was refused.
             Ok(_) => Err(Next::Fail(IggyError::Unauthenticated)),
@@ -1407,8 +1437,8 @@ impl OperationDriver {
                         .collect()
                 },
             );
-            partitions.sort_unstable();
             if let Some(ticket) = call.ticket.take() {
+                partitions.sort_unstable();
                 let expected =
                     partitions
                         .iter()
@@ -1451,34 +1481,49 @@ impl OperationDriver {
                 STORE_CONSUMER_OFFSET_CODE | DELETE_CONSUMER_OFFSET_CODE
             )
         {
-            let progress = LaneKey::Progress {
-                incarnation: context.incarnation,
-                partition_id: call.partition_id(),
-            };
-            if let Some(ticket) = call.ticket.take() {
-                if match key {
-                    Some(_) => ticket.matches_lanes(key, [progress]),
-                    None => ticket.matches_lanes(Some(progress), []),
-                } {
-                    return Ok(ticket);
-                }
-                drop(ticket);
+            return self.progress_lane_ticket(call, context, key).await;
+        }
+        if let Some(ticket) = call.ticket.take() {
+            if ticket.matches_lanes(key, []) {
+                return Ok(ticket);
             }
-            self.session
-                .enter_progress_lane(progress, key, call.deadline)
-                .await
-                .map_err(Next::Fail)
-        } else {
-            if let Some(ticket) = call.ticket.take() {
-                if ticket.matches_lanes(key, []) {
-                    return Ok(ticket);
-                }
-                drop(ticket);
+            drop(ticket);
+        }
+        self.session
+            .enter_lane(key, call.deadline)
+            .await
+            .map_err(Next::Fail)
+    }
+
+    async fn progress_lane_ticket(
+        &self,
+        call: &mut Call,
+        context: &PartitionContext,
+        key: Option<LaneKey>,
+    ) -> Result<LaneTicket, Next> {
+        let progress = LaneKey::Progress {
+            incarnation: context.incarnation,
+            partition_id: call.partition_id(),
+        };
+        if let Some(ticket) = call.ticket.take() {
+            if match key {
+                Some(_) => ticket.matches_lanes(key, [progress]),
+                None => ticket.matches_lanes(Some(progress), []),
+            } {
+                return Ok(ticket);
             }
-            self.session
-                .enter_lane(key, call.deadline)
-                .await
-                .map_err(Next::Fail)
+            drop(ticket);
+        }
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                Err(Next::Again)
+            }
+            result = self.session.enter_progress_lane(progress, key, call.deadline) => {
+                result.map_err(Next::Fail)
+            }
         }
     }
 

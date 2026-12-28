@@ -899,6 +899,18 @@ async fn given_a_lost_read_when_next_read_has_a_new_owner_and_skips_past_lost_ra
         Ok(sections(&[section])),
     );
     worker.complete(completed);
+    // Worker must check the first retained offset before discarding the rewind point.
+    assert_eq!(worker.catching_up(0), Some(9));
+    assert!(receiver.is_empty());
+    let probe = worker.position(0);
+    assert_eq!(probe, continuation_at(0, 5, NEW_OWNER));
+    worker.complete(polled(
+        &worker,
+        FetchKind::Alone,
+        probe,
+        0,
+        Ok(batch_in(0, [5], 9, NEW_OWNER)),
+    ));
     worker.flush_errors();
 
     assert_eq!(
@@ -967,6 +979,15 @@ async fn given_an_empty_next_past_a_lost_read_when_closing_should_preserve_anoth
             )
         };
         worker.complete(completed);
+        let probe = worker.position(0);
+        assert_eq!(probe, continuation_at(0, 5, NEW_OWNER));
+        worker.complete(polled(
+            &worker,
+            FetchKind::Alone,
+            probe,
+            0,
+            Ok(batch_in(0, [5], 7, NEW_OWNER)),
+        ));
         worker.flush_errors();
         assert_eq!(next_error(&mut receiver).lost, Some(5..=7));
         worker
@@ -1076,4 +1097,118 @@ async fn given_an_explicit_group_start_when_missed_rebalance_advances_offset_sho
         "first manual commit after missed rebalance must not overwrite another member's progress: {result:?}"
     );
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+}
+
+#[tokio::test]
+async fn given_a_lost_read_after_a_trim_when_owner_changes_should_catch_up_retained_lost_batch() {
+    let (client, _cluster) = connect_to_one_replica().await;
+    // Lost read from Next(5) with count=2, then retention trims 5..=9 so the lost read actually
+    // committed 10..=11 before the owner changed and the next read started at 12.
+    let (mut worker, mut receiver) = worker_of(builder_on(client, group()).options(PollOptions {
+        count: 2,
+        commit: CommitPolicy::OnRead,
+        ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+    }));
+    read_under_the_earlier_owner(&mut worker);
+    let _: Vec<PolledMessages> = next_batches(&mut receiver);
+    lose_the_next_read(&mut worker);
+    worker.refuse(&[0], IggyError::ConsumerGroupPartitionNotOwned(1, 0));
+    let read = worker.position(0);
+
+    let mut section = served(0, &[12, 13], 14);
+    section.0.context = NEW_OWNER;
+    let completed = reply(
+        &worker,
+        2,
+        vec![(0, read, worker.generation(0))],
+        Ok(sections(&[section])),
+    );
+    worker.complete(completed);
+    assert_eq!(worker.catching_up(0), Some(13));
+    assert!(worker.shared.progress.undecoded(0).is_some());
+
+    // First-retained probe from 5 returns offset 10, proving a trim explains stored=11 (11 <= 10+1).
+    let probe = worker.position(0);
+    assert_eq!(probe, continuation_at(0, 5, NEW_OWNER));
+    worker.complete(polled(
+        &worker,
+        FetchKind::Alone,
+        probe,
+        0,
+        Ok(batch_in(0, [10], 13, NEW_OWNER)),
+    ));
+    worker.flush_errors();
+
+    // Trimmed prefix 5..=9 is reported lost, and catch-up moves to 10..=11 before delivering 12..=13.
+    let err = next_error(&mut receiver);
+    assert_eq!(err.lost, Some(5..=9));
+    assert_eq!(worker.position(0), continuation_at(0, 10, NEW_OWNER));
+    assert_eq!(worker.catching_up(0), Some(13));
+
+    worker.complete(polled(
+        &worker,
+        FetchKind::Alone,
+        continuation_at(0, 10, NEW_OWNER),
+        0,
+        Ok(batch_in(0, [10, 11], 13, NEW_OWNER)),
+    ));
+    assert_eq!(offsets(&next_batches(&mut receiver)[0]), [10, 11]);
+    worker.complete(polled(
+        &worker,
+        FetchKind::Alone,
+        continuation_at(0, 12, NEW_OWNER),
+        0,
+        Ok(batch_in(0, [12, 13], 13, NEW_OWNER)),
+    ));
+    assert_eq!(offsets(&next_batches(&mut receiver)[0]), [12, 13]);
+    assert_eq!(worker.catching_up(0), None);
+}
+
+#[tokio::test]
+async fn given_an_explicit_group_start_when_rewound_before_delivery_should_restore_start_without_repeating_lookups()
+ {
+    const START: u64 = 10;
+    let (mut worker, _receiver) =
+        worker_of(builder_for(group()).start(PollingStrategy::offset(START)));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    assert!(worker.needs_lookup(0));
+    worker.complete(looked_up(&worker, 0, Ok(false)));
+    assert!(!worker.needs_lookup(0));
+    assert_eq!(worker.position(0), PollingStrategy::offset(START));
+
+    // Rewind before any delivery or seek (e.g. reconnect or refresh keeping partition 0).
+    assert!(worker.apply(grouped(&worker, SESSION + 1, VERSION + 1, vec![vec![0]])));
+
+    assert!(
+        !worker.needs_lookup(0),
+        "seeded explicit start must not repeat offset lookups forever after rewind"
+    );
+    assert_eq!(worker.position(0), PollingStrategy::offset(START));
+}
+
+#[tokio::test]
+async fn given_a_one_record_retry_that_loses_its_reply_should_bound_the_lost_range_to_one_record() {
+    let (mut worker, mut receiver) = worker_of(builder_for(group()).options(PollOptions {
+        count: 10,
+        commit: CommitPolicy::OnRead,
+        ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+    }));
+    read_under_the_earlier_owner(&mut worker);
+    let _: Vec<PolledMessages> = next_batches(&mut receiver);
+    // Mark partition for a one-record retry (`SINGLE_RECORD = 1`) instead of full batch count 10.
+    worker.read_alone.insert(0);
+    let sent = worker.position(0);
+    let poll = polled(
+        &worker,
+        FetchKind::Alone,
+        sent,
+        0,
+        Err(IggyError::FetchProgressUncertain(OPERATION)),
+    );
+    worker.complete(poll);
+
+    // Lost range is bounded to 5..=5 (1 record), so a new owner starting at 7 (stored=6) proves
+    // another member's progress past the lost single-record read.
+    assert!(!worker.skipped_by_other_owner(0, 6, NEW_OWNER));
+    assert!(worker.skipped_by_other_owner(0, 7, NEW_OWNER));
 }

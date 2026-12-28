@@ -44,6 +44,9 @@ struct LiveOrder {
     /// Shared group id when two or more spellings (name and number) share this order.
     /// `None` while only one spelling uses this order, keeping single-spelling claims O(1).
     shared_group: Option<u64>,
+    /// Live batch handles from separate queues that must finish draining before this spelling
+    /// can enqueue another write after a rename unified two live queues.
+    draining: Vec<Weak<BatchOrder>>,
 }
 
 struct SharedOrder {
@@ -61,6 +64,9 @@ struct LiveTopics {
     /// compared only with the names of other kinds.
     by_kinds: HashMap<(IdKind, IdKind), HashMap<Destination, LiveOrder>>,
     shared: HashMap<u64, SharedOrder>,
+    /// Pairs of live spellings from different `(IdKind, IdKind)` buckets recently verified to
+    /// refer to distinct topics, avoiding repeated lookups until expired or invalidated.
+    distinct: HashMap<(Destination, Destination), (Instant, u64)>,
     /// The sender drops after publishing the order or when the lookup is cancelled.
     verifying: HashMap<Destination, watch::Receiver<()>>,
     len: usize,
@@ -118,7 +124,7 @@ impl ProducerCore {
                                 .expired_order(&name, epoch)
                                 .ok_or(IggyError::TransientNotAccepted);
                         }
-                        // Another sender may have verified or split the order while we waited.
+                        // Another sender may have verified, drained, or split the order while we waited.
                         claim = self.topic_orders.claim(&name, &identities, epoch);
                         continue;
                     }
@@ -229,8 +235,8 @@ impl TopicOrders {
         Some(batches)
     }
 
-    /// Drops the cached verification of any shared order referencing `(stream, topic)` so the
-    /// next claim re-verifies its aliases against the server.
+    /// Drops the cached verification of any shared order or distinct-alias pair referencing
+    /// `(stream, topic)` so the next claim re-verifies its aliases against the server.
     pub(super) fn invalidate(&self, stream: &Identifier, topic: &Identifier) {
         let mut live = self.live();
         live.shared.retain(|_, shared| {
@@ -246,14 +252,23 @@ impl TopicOrders {
             }
             true
         });
+        live.distinct.retain(|(left, right), _| {
+            let matches =
+                |dest: &Destination| dest.stream.as_ref() == stream && dest.topic.as_ref() == topic;
+            !(matches(left) || matches(right))
+        });
     }
 
-    /// O(1) fast path for a live order that is not shared with another spelling.
+    /// O(1) fast path for a live order that is not shared with another spelling and has no live
+    /// candidate alias in another `(IdKind, IdKind)` bucket.
     fn claim_unshared(&self, name: &Destination) -> Option<Arc<BatchOrder>> {
         let mut live = self.live();
+        if live.has_live_other_kind_candidate(name) {
+            return None;
+        }
         let entry = live
             .entry(name)
-            .filter(|entry| entry.shared_group.is_none())?;
+            .filter(|entry| entry.shared_group.is_none() && entry.draining.is_empty())?;
         if let Some(batches) = entry.batches.upgrade() {
             return Some(batches);
         }
@@ -273,7 +288,8 @@ impl TopicOrders {
         };
         let mut ask = Vec::new();
         let mut undecided = false;
-        let mut same_topic: Option<(Arc<Destination>, Destination)> = None;
+        let mut same_topic: Option<(Arc<Destination>, Destination, TopicIdentity)> = None;
+        let mut confirmed_distinct = Vec::new();
         for (other, entry) in live.other_kinds(name) {
             if !may_mean_one_topic(name, other) {
                 continue;
@@ -283,10 +299,13 @@ impl TopicOrders {
             };
             match (own, identities.get(other).copied()) {
                 (Some(Some(own_id)), Some(Some(identity))) if own_id == identity => {
-                    same_topic = Some((order, other.clone()));
+                    same_topic = Some((order, other.clone(), own_id));
                     break;
                 }
-                (Some(_), Some(_)) | (Some(None), None) | (None, Some(None)) => {}
+                (Some(_), Some(_)) => {
+                    confirmed_distinct.push(other.clone());
+                }
+                (Some(None), None) | (None, Some(None)) => {}
                 (_, identity) => {
                     undecided = true;
                     if identity.is_none() {
@@ -301,8 +320,14 @@ impl TopicOrders {
             }
             return live.ask(ask);
         }
-        let (order, shared_group) = if let Some((order, other)) = same_topic {
-            let group_id = live.share_order(&order, &other, name, incarnation_epoch);
+        if let Some((_, ref other, _)) = same_topic
+            && let Some(wait) = live.next_draining_waiter(other)
+        {
+            return Claim::Wait(wait);
+        }
+        let (order, shared_group) = if let Some((order, other, own_id)) = same_topic {
+            let group_id =
+                live.share_order(&order, &other, name, identities, own_id, incarnation_epoch);
             (order, Some(group_id))
         } else {
             let mut fresh = name.clone();
@@ -312,6 +337,12 @@ impl TopicOrders {
             }
             (Arc::new(fresh), None)
         };
+        let now = Instant::now();
+        for other in confirmed_distinct {
+            let _: Option<(Instant, u64)> = live
+                .distinct
+                .insert(canonical_pair(name, &other), (now, incarnation_epoch));
+        }
         live.insert(name.clone(), &order, shared_group);
         let batches = live.hold(name, order);
         drop(live);
@@ -353,12 +384,99 @@ impl LiveTopics {
         Claim::Ask(names, verifier)
     }
 
+    fn has_live_other_kind_candidate(&self, name: &Destination) -> bool {
+        if self.by_kinds.len() <= 1 {
+            return false;
+        }
+        self.other_kinds(name)
+            .any(|(other, entry)| may_mean_one_topic(name, other) && entry.order.strong_count() > 0)
+    }
+
+    fn next_draining_waiter(&mut self, name: &Destination) -> Option<watch::Receiver<()>> {
+        let entry = self.entry_mut(name)?;
+        entry.draining.retain(|weak| weak.strong_count() > 0);
+        entry
+            .draining
+            .iter()
+            .find_map(Weak::upgrade)
+            .map(|batches| batches.drained())
+    }
+
+    fn live_group_members(
+        &self,
+        group_id: u64,
+        order: &Arc<Destination>,
+        exclude: &Destination,
+    ) -> Vec<Destination> {
+        let Some(shared) = self.shared.get(&group_id) else {
+            return Vec::new();
+        };
+        shared
+            .members
+            .iter()
+            .filter(|other| {
+                *other != exclude
+                    && self
+                        .entry(other)
+                        .is_some_and(|entry| entry.order.as_ptr() == Arc::as_ptr(order))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Marks every live spelling on `first` and `second` as draining so neither queue accepts new
+    /// writes until all in-flight batches on both queues finish.
+    fn drain_collision(
+        &mut self,
+        first: &Arc<Destination>,
+        second: &Arc<Destination>,
+    ) -> Option<Claim> {
+        let first_ptr = Arc::as_ptr(first);
+        let second_ptr = Arc::as_ptr(second);
+        let mut affected = Vec::new();
+        let mut active_batches = Vec::new();
+        let mut affected_groups = Vec::new();
+        for orders in self.by_kinds.values() {
+            for (dest, entry) in orders {
+                let ptr = entry.order.as_ptr();
+                if ptr == first_ptr || ptr == second_ptr {
+                    affected.push(dest.clone());
+                    if let Some(batches) = entry.batches.upgrade() {
+                        active_batches.push(batches);
+                    }
+                    if let Some(group_id) = entry.shared_group {
+                        affected_groups.push(group_id);
+                    }
+                }
+            }
+        }
+        for group_id in affected_groups {
+            if let Some(shared) = self.shared.get_mut(&group_id) {
+                shared.verified_at = None;
+            }
+        }
+        self.distinct
+            .retain(|(left, right), _| !affected.contains(left) && !affected.contains(right));
+        let first_waiter = active_batches.first().map(|batches| batches.drained())?;
+        let weak_batches: Vec<Weak<BatchOrder>> =
+            active_batches.iter().map(Arc::downgrade).collect();
+        for dest in affected {
+            if let Some(entry) = self.entry_mut(&dest) {
+                entry.draining.clone_from(&weak_batches);
+            }
+        }
+        Some(Claim::Wait(first_waiter))
+    }
+
     fn check_existing(
         &mut self,
         name: &Destination,
         identities: &Identities,
         incarnation_epoch: u64,
     ) -> ExistingCheck {
+        if let Some(wait) = self.next_draining_waiter(name) {
+            return ExistingCheck::Resolved(Claim::Wait(wait));
+        }
         let own = identities.get(name).copied();
         let Some((order, shared_group)) = self
             .entry(name)
@@ -366,64 +484,147 @@ impl LiveTopics {
         else {
             return ExistingCheck::Proceed(None);
         };
-        let Some(group_id) = shared_group else {
-            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
-        };
-        let alias = self
-            .shared
-            .get(&group_id)
-            .and_then(|shared| {
-                shared.members.iter().find(|other| {
-                    *other != name
-                        && may_mean_one_topic(name, other)
-                        && self
-                            .entry(other)
-                            .is_some_and(|entry| entry.order.as_ptr() == Arc::as_ptr(&order))
-                })
+        let mut group_members = vec![name.clone()];
+        if let Some(group_id) = shared_group {
+            let other_live = self.live_group_members(group_id, &order, name);
+            if other_live.is_empty() {
+                if let Some(entry) = self.entry_mut(name) {
+                    entry.shared_group = None;
+                }
+                let _: Option<SharedOrder> = self.shared.remove(&group_id);
+            } else {
+                let cached_valid = self.shared.get(&group_id).is_some_and(|shared| {
+                    shared.incarnation_epoch == incarnation_epoch
+                        && shared
+                            .verified_at
+                            .is_some_and(|verified_at| verified_at.elapsed() < ROUTE_IDLE_MAX)
+                });
+                if cached_valid {
+                    group_members.extend(other_live);
+                } else {
+                    let missing: Vec<Destination> = other_live
+                        .iter()
+                        .chain(std::iter::once(name))
+                        .filter(|member| !identities.contains_key(*member))
+                        .cloned()
+                        .collect();
+                    if !missing.is_empty() {
+                        return ExistingCheck::Resolved(self.ask(missing));
+                    }
+                    let matching: Vec<Destination> = own
+                        .flatten()
+                        .map(|own_id| {
+                            other_live
+                                .iter()
+                                .filter(|member| identities.get(*member) == Some(&Some(own_id)))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if matching.len() == other_live.len() {
+                        group_members.extend(other_live.iter().cloned());
+                        if let Some(shared) = self.shared.get_mut(&group_id) {
+                            shared.members = other_live;
+                            shared.members.push(name.clone());
+                            shared.verified_at = Some(Instant::now());
+                            shared.incarnation_epoch = incarnation_epoch;
+                        }
+                    } else if !matching.is_empty() {
+                        // At least one live alias still matches `name`, while another diverged;
+                        // keep the group unverified so the diverged alias detaches on its next claim.
+                        group_members.extend(matching);
+                        if let Some(shared) = self.shared.get_mut(&group_id) {
+                            shared.verified_at = None;
+                        }
+                    } else {
+                        // A queued request still uses the original spelling, which can resolve
+                        // to the new topic by the time the worker sends it.
+                        let active = self.entry(name).and_then(|entry| entry.batches.upgrade());
+                        if let Some(shared) = self.shared.get_mut(&group_id) {
+                            shared.verified_at = None;
+                            if let Some(batches) = active {
+                                return ExistingCheck::Resolved(Claim::Wait(batches.drained()));
+                            }
+                            shared.members.retain(|member| member != name);
+                        }
+                        return ExistingCheck::Proceed(Some(order));
+                    }
+                }
+            }
+        }
+        ExistingCheck::Resolved(self.check_distinct_collisions(
+            name,
+            order,
+            &group_members,
+            identities,
+            incarnation_epoch,
+        ))
+    }
+
+    /// Checks whether a rename made `name` and another live queue refer to the same topic,
+    /// draining both queues before the next write if so.
+    fn check_distinct_collisions(
+        &mut self,
+        name: &Destination,
+        order: Arc<Destination>,
+        group_members: &[Destination],
+        identities: &Identities,
+        incarnation_epoch: u64,
+    ) -> Claim {
+        let own = identities.get(name).copied();
+        let candidates: Vec<(Destination, Arc<Destination>)> = self
+            .other_kinds(name)
+            .filter(|(other, _)| {
+                group_members
+                    .iter()
+                    .all(|member| may_mean_one_topic(member, other))
             })
-            .cloned();
-        let Some(alias) = alias else {
-            if let Some(entry) = self.entry_mut(name) {
-                entry.shared_group = None;
+            .filter_map(|(other, entry)| {
+                let other_order = entry.order.upgrade()?;
+                (!Arc::ptr_eq(&other_order, &order)).then(|| (other.clone(), other_order))
+            })
+            .collect();
+        let mut ask = Vec::new();
+        let mut undecided = false;
+        let mut confirmed_distinct = Vec::new();
+        for (other, other_order) in candidates {
+            let pair = canonical_pair(name, &other);
+            if self
+                .distinct
+                .get(&pair)
+                .is_some_and(|&(verified_at, epoch)| {
+                    epoch == incarnation_epoch && verified_at.elapsed() < ROUTE_IDLE_MAX
+                })
+            {
+                continue;
             }
-            let _: Option<SharedOrder> = self.shared.remove(&group_id);
-            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
-        };
-        let cached_valid = self.shared.get(&group_id).is_some_and(|shared| {
-            shared.incarnation_epoch == incarnation_epoch
-                && shared
-                    .verified_at
-                    .is_some_and(|verified_at| verified_at.elapsed() < ROUTE_IDLE_MAX)
-        });
-        if cached_valid {
-            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
-        }
-        if own.is_none() || !identities.contains_key(&alias) {
-            let names = [alias, name.clone()]
-                .into_iter()
-                .filter(|member| !identities.contains_key(member))
-                .collect();
-            return ExistingCheck::Resolved(self.ask(names));
-        }
-        if let Some(Some(identity)) = own
-            && identities.get(&alias) == Some(&Some(identity))
-        {
-            if let Some(shared) = self.shared.get_mut(&group_id) {
-                shared.verified_at = Some(Instant::now());
-                shared.incarnation_epoch = incarnation_epoch;
+            match (own, identities.get(&other).copied()) {
+                (Some(Some(own_id)), Some(Some(other_id))) if own_id == other_id => {
+                    if let Some(wait) = self.drain_collision(&order, &other_order) {
+                        return wait;
+                    }
+                }
+                (Some(_), Some(_)) => confirmed_distinct.push(pair),
+                (Some(None), None) | (None, Some(None)) => {}
+                (_, other_id) => {
+                    undecided = true;
+                    if other_id.is_none() {
+                        ask.push(other);
+                    }
+                }
             }
-            return ExistingCheck::Resolved(Claim::Order(self.hold(name, order)));
         }
-        // A queued request still uses the original spelling, which can resolve to the new topic by the time the worker sends it.
-        let active = self.entry(name).and_then(|entry| entry.batches.upgrade());
-        if let Some(shared) = self.shared.get_mut(&group_id) {
-            shared.verified_at = None;
-            if let Some(batches) = active {
-                return ExistingCheck::Resolved(Claim::Wait(batches.drained()));
+        if undecided {
+            if own.is_none() {
+                ask.push(name.clone());
             }
-            shared.members.retain(|member| member != name);
+            return self.ask(ask);
         }
-        ExistingCheck::Proceed(Some(order))
+        let now = Instant::now();
+        for pair in confirmed_distinct {
+            let _: Option<(Instant, u64)> = self.distinct.insert(pair, (now, incarnation_epoch));
+        }
+        Claim::Order(self.hold(name, order))
     }
 
     fn entry(&self, name: &Destination) -> Option<&LiveOrder> {
@@ -451,17 +652,31 @@ impl LiveTopics {
         order: &Arc<Destination>,
         other: &Destination,
         name: &Destination,
+        identities: &Identities,
+        own_id: TopicIdentity,
         incarnation_epoch: u64,
     ) -> u64 {
         let existing_group = self.entry(other).and_then(|entry| entry.shared_group);
         if let Some(group_id) = existing_group
-            && let Some(shared) = self.shared.get_mut(&group_id)
+            && self.shared.contains_key(&group_id)
         {
-            if !shared.members.iter().any(|member| member == name) {
-                shared.members.push(name.clone());
+            let other_live = self.live_group_members(group_id, order, name);
+            let all_verified = other_live
+                .iter()
+                .all(|member| identities.get(member) == Some(&Some(own_id)));
+            if let Some(shared) = self.shared.get_mut(&group_id) {
+                if !shared.members.iter().any(|member| member == name) {
+                    shared.members.push(name.clone());
+                }
+                if all_verified {
+                    shared.members = other_live;
+                    shared.members.push(name.clone());
+                    shared.verified_at = Some(Instant::now());
+                    shared.incarnation_epoch = incarnation_epoch;
+                } else if shared.incarnation_epoch != incarnation_epoch {
+                    shared.verified_at = None;
+                }
             }
-            shared.verified_at = Some(Instant::now());
-            shared.incarnation_epoch = incarnation_epoch;
             group_id
         } else {
             self.next_group = self.next_group.saturating_add(1);
@@ -485,10 +700,24 @@ impl LiveTopics {
     fn insert(&mut self, name: Destination, order: &Arc<Destination>, shared_group: Option<u64>) {
         if self.len >= self.prune_at.max(PRUNE_FROM) {
             for orders in self.by_kinds.values_mut() {
-                orders.retain(|_, held| held.order.strong_count() > 0);
+                orders.retain(|_, held| {
+                    held.order.strong_count() > 0
+                        || held.draining.iter().any(|weak| weak.strong_count() > 0)
+                });
             }
             self.shared
                 .retain(|_, shared| shared.order.strong_count() > 0);
+            self.distinct.retain(|(left, right), _| {
+                self.by_kinds
+                    .get(&kinds(left))
+                    .and_then(|orders| orders.get(left))
+                    .is_some_and(|held| held.order.strong_count() > 0)
+                    && self
+                        .by_kinds
+                        .get(&kinds(right))
+                        .and_then(|orders| orders.get(right))
+                        .is_some_and(|held| held.order.strong_count() > 0)
+            });
             self.len = self.by_kinds.values().map(HashMap::len).sum();
             self.prune_at = self.len.saturating_mul(2);
         }
@@ -498,6 +727,7 @@ impl LiveTopics {
                 order: Arc::downgrade(order),
                 batches: Weak::new(),
                 shared_group,
+                draining: Vec::new(),
             },
         );
         if let Some(previous) = replaced {
@@ -530,6 +760,26 @@ fn numbered(
 
 fn kinds(name: &Destination) -> (IdKind, IdKind) {
     (name.stream.kind, name.topic.kind)
+}
+
+const fn kind_rank(kinds: (IdKind, IdKind)) -> u8 {
+    let stream = match kinds.0 {
+        IdKind::Numeric => 0,
+        IdKind::String => 1,
+    };
+    let topic = match kinds.1 {
+        IdKind::Numeric => 0,
+        IdKind::String => 1,
+    };
+    stream * 2 + topic
+}
+
+fn canonical_pair(left: &Destination, right: &Destination) -> (Destination, Destination) {
+    if kind_rank(kinds(left)) <= kind_rank(kinds(right)) {
+        (left.clone(), right.clone())
+    } else {
+        (right.clone(), left.clone())
+    }
 }
 
 /// Whether two names can mean one topic. Only a number and a name can be one stream or one topic
@@ -792,5 +1042,116 @@ mod tests {
 
         assert_eq!(held, live.len);
         assert!(held <= PRUNE_FROM, "{held}");
+    }
+
+    #[test]
+    fn given_three_shared_aliases_when_rechecking_should_verify_every_live_alias_before_renewing() {
+        let orders = TopicOrders::default();
+        let a = name(&named("stream"), &named("topic"));
+        let b = name(&numeric(1), &named("topic"));
+        let c = name(&numeric(1), &numeric(1));
+        let same = Some(TopicIdentity::Incarnation(7));
+        let _oa = order(orders.claim(&a, &Identities::new(), 0));
+        let _ob = order(orders.claim(
+            &b,
+            &Identities::from([(a.clone(), same), (b.clone(), same)]),
+            0,
+        ));
+        let _oc = order(orders.claim(
+            &c,
+            &Identities::from([(a.clone(), same), (b.clone(), same), (c.clone(), same)]),
+            0,
+        ));
+        orders.invalidate(&a.stream, &a.topic);
+
+        // Rechecking `a` must ask for every live alias (`b`, `c`, and `a`).
+        let mut ask = asked(orders.claim(&a, &Identities::new(), 0));
+        assert_eq!(ask.len(), 3);
+        assert!(ask.contains(&a) && ask.contains(&b) && ask.contains(&c));
+        ask.clear();
+
+        // If `b` still matches `a` but `c` diverged, the group must stay unverified so `c` rechecks.
+        let diverged = Some(TopicIdentity::Incarnation(9));
+        let partial = Identities::from([(a.clone(), same), (b, same), (c.clone(), diverged)]);
+        let _: Arc<Destination> = order(orders.claim(&a, &partial, 0));
+        assert!(
+            matches!(orders.claim(&c, &Identities::new(), 0), Claim::Ask(..)),
+            "group must not renew while a third live alias points to another topic"
+        );
+    }
+
+    #[test]
+    fn given_an_invalidated_group_when_third_alias_joins_should_not_renew_without_checking_all_aliases()
+     {
+        let orders = TopicOrders::default();
+        let a = name(&named("stream"), &named("topic"));
+        let b = name(&numeric(1), &named("topic"));
+        let c = name(&numeric(1), &numeric(1));
+        let same = Some(TopicIdentity::Incarnation(7));
+        let _oa = order(orders.claim(&a, &Identities::new(), 0));
+        let _ob = order(orders.claim(
+            &b,
+            &Identities::from([(a.clone(), same), (b.clone(), same)]),
+            0,
+        ));
+        orders.invalidate(&a.stream, &a.topic);
+
+        // `c` matches `a`, while `b` was not re-verified in `identities`.
+        let _oc = order(orders.claim(&c, &Identities::from([(a, same), (c.clone(), same)]), 0));
+        assert!(
+            matches!(orders.claim(&b, &Identities::new(), 0), Claim::Ask(..)),
+            "joining a group without verifying all live aliases must not renew its cached check"
+        );
+    }
+
+    #[test]
+    fn given_two_separate_live_queues_when_rename_unifies_them_should_recheck_and_drain_both() {
+        let orders = TopicOrders::default();
+        let by_name = name(&numeric(1), &named("alpha"));
+        let by_number = name(&numeric(1), &numeric(2));
+        let Claim::Order(batch_name) = orders.claim(&by_name, &Identities::new(), 0) else {
+            panic!("expected first order");
+        };
+        let distinct_ids = Identities::from([
+            (by_name.clone(), Some(TopicIdentity::Incarnation(1))),
+            (by_number.clone(), Some(TopicIdentity::Incarnation(2))),
+        ]);
+        let Claim::Order(batch_number) = orders.claim(&by_number, &distinct_ids, 0) else {
+            panic!("expected separate second order");
+        };
+        assert!(!Arc::ptr_eq(&batch_name.key, &batch_number.key));
+
+        // After a rename / invalidation, `claim_unshared` must not bypass the alias check.
+        assert!(orders.claim_unshared(&by_name).is_none());
+        orders.invalidate(&by_name.stream, &by_name.topic);
+        let ask = asked(orders.claim(&by_name, &Identities::new(), 0));
+        assert_eq!(ask, [by_number.clone(), by_name.clone()]);
+
+        // Server now reports both refer to topic incarnation 2: both queues must drain first.
+        let unified_ids = Identities::from([
+            (by_name.clone(), Some(TopicIdentity::Incarnation(2))),
+            (by_number.clone(), Some(TopicIdentity::Incarnation(2))),
+        ]);
+        let Claim::Wait(wait_first) = orders.claim(&by_name, &unified_ids, 0) else {
+            panic!("must wait for both live queues to drain");
+        };
+        assert!(!wait_first.is_closed());
+        assert!(
+            matches!(orders.claim(&by_number, &unified_ids, 0), Claim::Wait(_)),
+            "the other spelling must also wait while both queues drain"
+        );
+
+        // Dropping only the first queue is not enough: the second queue must drain too.
+        drop(batch_name);
+        let Claim::Wait(wait_second) = orders.claim(&by_name, &unified_ids, 0) else {
+            panic!("must still wait until the second live queue drains");
+        };
+        assert!(!wait_second.is_closed());
+
+        drop(batch_number);
+        assert!(wait_second.is_closed());
+        let next = order(orders.claim(&by_name, &Identities::new(), 0));
+        let shared = order(orders.claim(&by_number, &unified_ids, 0));
+        assert!(Arc::ptr_eq(&next, &shared));
     }
 }

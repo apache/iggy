@@ -1247,7 +1247,7 @@ async fn given_a_session_change_when_closing_with_an_undecoded_start_without_a_h
     fed.progress().see_owner(PARTITION, REPLACED_OWNER);
     fed.progress().lose_owners();
     fed.progress()
-        .record_uncertain_read(PARTITION, SEEK_OFFSET..=SEEK_OFFSET + 1);
+        .record_uncertain_read(PARTITION, SEEK_OFFSET..=SEEK_OFFSET + 1, 0);
     fed.progress().remember_undecoded(Checkpoint::new(
         PARTITION,
         SEEK_OFFSET,
