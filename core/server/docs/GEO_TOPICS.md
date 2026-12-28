@@ -583,7 +583,11 @@ How the copy works:
   the rebuilt cluster drops the lost cluster's segments past what the rebuilt cluster took, and
   the copy drops them from its manifest once the rewind commits, so it copies the rebuilt
   cluster's segments at those offsets. Their objects wait until the rebuilt cluster's manifests
-  pass them.
+  pass them. A copy manifest records the writer of the segments it lists, and one that names no
+  writer, as one that a build before replica wire revision 29 stored or one of a peer whose
+  manifests name none, cannot tell the lost cluster's segments from the rebuilt cluster's. Such
+  a copy keeps a segment of the lost cluster until the committed floor or trim point reaches its
+  end, and copies the rebuilt cluster's shorter segments at those offsets only then.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default, and its
@@ -2277,8 +2281,13 @@ A recovery that fails logs the reason and runs again at the next check, 5 second
 attempt finds what an earlier one stored and goes on. Once an attempt stored the record that
 names the rebuilt cluster, a later attempt plans nothing again: it restores the topics and
 partition counts that the record names, and keeps the plans and the report that attempt stored.
-If one of those topics no longer has its object in the bucket, as after a node of the lost
-cluster that still runs deleted a tombstoned topic, the recovery stops and names the topic. It
+It publishes that report again before it claims the bucket, so the report is there even when the
+attempt that stored the record stopped before it published the report, and replica 0 logs it once
+the recovery is done. If one of those topics no longer has its object in the bucket, as after a
+node of the lost cluster that still runs deleted a tombstoned topic, the recovery stops and names
+the topic. It stops the same way, naming the partition and the object, when one of those topics
+is tombstoned and an object that its plans read is gone, as after such a node deleted only some
+of the topic's objects. It
 refuses a topic of another `[geo] origin`, a cluster that already holds streams, and a bucket
 that another cluster recovered already. It also refuses a bucket with a topic object that this
 build cannot read, damaged or in a format it does not know, so that it never recovers only some
@@ -2299,6 +2308,7 @@ one never write the same object:
 | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its long-term segments and the batches taken above them, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex. |
 | `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex.            |
+| `report.json`                                     | The report, stored before the record. A later attempt publishes it under the key below when the attempt that stored the record did not.                                                                                                                               |
 
 Then under `<prefix>/meta/recovery/<cluster_uid>/`, where `<cluster_uid>` is the lost
 cluster's:
@@ -2323,6 +2333,8 @@ peer reads drops the rest from the end of the shadow's log, and the shadow then 
 rebuilt cluster's manifests. The peer logs a warning that names the partition and how many
 segments it dropped. A consumer of the shadow that read the dropped messages does not see them
 again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset.
+A replica of the shadow partition that missed the rewind takes the shorter log, and the offsets
+its consumers committed past its end, from a state transfer.
 
 The trim point of a shadow partition never goes down, since its consumers moved past the offsets
 it trims. The lost cluster can also have trimmed segments after the rebuilt cluster read the
@@ -2333,9 +2345,15 @@ while the manifest that the shadow committed differs from the one in the bucket,
 of the shadow does not read what the rebuilt cluster lists at or below the shadow's trim point.
 Once the rebuilt cluster trims as far, the two agree again. A segment that the rebuilt cluster
 merged across the shadow's trim point would bring trimmed offsets back, so the shadow commits no
-manifest that lists it, and follows the rebuilt cluster again once it trims that segment.
+manifest that lists it, and follows the rebuilt cluster again once it trims that segment. If the
+shadow drops the lost cluster's segments in the meantime, it keeps only those that the rebuilt
+cluster trims or lists as they are once it trims that segment.
 
-A peer follows the recovery record from the lost cluster to its successor. It skips this lookup if the bucket identity already matches the cluster that its shadow streams follow. If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
+A peer follows the recovery record from the lost cluster to its successor. Its identity check skips this lookup if the bucket identity already matches the cluster that its shadow streams follow.
+
+The reads of manifests still look the records up for a shadow partition whose committed manifest names the lost cluster as its writer while the bucket names the successor, as after the identity check stopped handing out the records, see [Cost](#cost).
+
+If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
 
 A peer that pulls the `geo_link` topics over the link learns of the rebuilt cluster from the
 link itself. The rebuilt cluster answers the link's identity check with its own `cluster_uid`
@@ -2375,7 +2393,7 @@ The report lists, per partition:
 | `proven_through`                    | P, the last offset that proofs name without a gap from F.       |
 | `cutover_through`                   | Q, the last offset taken. The next send takes the one after it. |
 | `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                      |
-| `conflict_at`                       | The first offset two different proofs bind, when there is one.  |
+| `conflict_at`                       | The first disputed offset, see below. `null` without one.       |
 | `dropped`                           | Each batch left out, with its object, its offsets and why.      |
 | `segments_taken_back`               | Long-term segments taken that the manifest does not list.       |
 | `segments_left`                     | Each long-term segment above the manifest's floor that was not. |
@@ -2398,9 +2416,13 @@ The reasons a batch is dropped: `lost_overlap` (a batch of a higher view, writer
 expected one of its offsets), `past_gap` (an offset before it is not taken),
 `overlaps_proven` (it expected offsets that a proven batch holds), `proven_past_gap` (a
 proof names it past a gap), `invalid_proof` (its proof does not match the batch),
-`proofs_conflict` (two proofs disagree, so nothing is adopted), `adoption_off`, and
-`invalid_producer`. `skipped_objects` lists the fresh objects not read, such as
-`not_self_describing` ones.
+`proofs_conflict` (two proofs bind one offset to different batches, or one proof crosses the
+floor F, so nothing is adopted), `adoption_off`, and `invalid_producer`. `skipped_objects` lists
+the fresh objects not read, such as `not_self_describing` ones.
+
+`conflict_at` is the first offset that two different proofs bind, or the offset after F when a
+proof crosses F: the published segments end inside the batch it proves, so the offsets above F
+that it binds are disputed. The partition is recovered below that offset either way.
 
 The reasons a long-term segment is left: `incomplete` (the bucket lacks its `.log` or a whole
 `.index`), `past_gap` (an offset before it is not taken), `overlaps` (it starts at or below the
@@ -2428,6 +2450,11 @@ per peer:
   before and after it: two more gets per group of up to 16 changed manifests per shard on both
   regular `[geo] manifest_poll_interval` passes and early refresh passes, and every
   `[geo] positions_poll_interval` per node while the peer's positions change;
+- after an origin recovery, a listing of changed manifests reads the recovery records from the
+  lost cluster to its successor once per shard, for the manifests of the successor whose shadow
+  partitions committed one of the lost cluster, unless the identity check holds those records
+  already. This goes on, also after the identity check passes, until each such partition commits
+  a manifest of the successor;
 - the metadata primary lists the peer's topic objects every 5 seconds, reads each new object,
   and reads each known object again every 30 seconds;
 - every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a geo or

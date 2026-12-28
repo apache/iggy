@@ -938,6 +938,97 @@ async fn given_a_committed_log_of_a_retired_writer_when_a_pass_reads_the_success
     assert_eq!(record_reads, 2, "each record once for the pass");
 }
 
+/// The record reads of the passes of [`KeysRead`] `keys`: the reads of the
+/// records that retired [`PEER_CLUSTER`] and [`BETWEEN_CLUSTER`].
+fn record_reads(keys: &RefCell<Vec<String>>) -> usize {
+    keys.borrow()
+        .iter()
+        .filter(|key| {
+            [PEER_CLUSTER, BETWEEN_CLUSTER]
+                .iter()
+                .any(|&retired| **key == peer_layout().recovery_key(retired))
+        })
+        .count()
+}
+
+/// A listing of more manifests than one pass reads, all of them past the
+/// same change of writers, reads each record once for the listing, not
+/// once for each pass, also while the passes run at the same time.
+#[compio::test]
+async fn given_more_manifests_than_one_pass_reads_past_one_writer_change_when_listed_should_read_each_record_once()
+ {
+    let (store, _) = successor_store().await;
+    store_record(&store, &recovery(PEER_CLUSTER, BETWEEN_CLUSTER, 20)).await;
+    store_record(&store, &recovery(BETWEEN_CLUSTER, OTHER_CLUSTER, 12)).await;
+    let keys = Rc::new(RefCell::new(Vec::new()));
+    let source = PeerManifestSource {
+        objects: Rc::new(KeysRead {
+            objects: store,
+            keys: Rc::clone(&keys),
+        }),
+        layout: peer_layout(),
+        status: SharedPeerStatus::default(),
+    };
+
+    let passes = peer_manifest_passes(
+        &source,
+        ORIGIN,
+        0,
+        reads_of(MANIFESTS_PER_PASS * 2 + 1, PEER_CLUSTER),
+    );
+    let finished: Vec<_> = futures::future::join_all(passes)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+
+    assert_eq!(finished.len(), MANIFESTS_PER_PASS * 2 + 1);
+    assert!(finished.iter().all(|read| {
+        read.succession.as_deref().is_some_and(|succession| {
+            succession.keeps_below(PEER_CLUSTER, &PEER_PREFIX) == Some(12)
+        })
+    }));
+    assert_eq!(record_reads(&keys), 2, "each record once for the listing");
+}
+
+/// Shard 0 shares the records that lead to the successor, so a pass hands
+/// them on with the manifest and reads none of its own.
+#[compio::test]
+async fn given_shared_records_that_lead_to_the_manifest_writer_when_a_pass_reads_it_should_read_no_record()
+ {
+    let (store, _) = successor_store().await;
+    let records = [
+        recovery(PEER_CLUSTER, BETWEEN_CLUSTER, 20),
+        recovery(BETWEEN_CLUSTER, OTHER_CLUSTER, 12),
+    ];
+    for record in &records {
+        store_record(&store, record).await;
+    }
+    let keys = Rc::new(RefCell::new(Vec::new()));
+    let status = SharedPeerStatus::default();
+    let shared = Arc::new(Succession::new(OTHER_CLUSTER, records));
+    status.set_succession(Some(Arc::clone(&shared)));
+    let source = PeerManifestSource {
+        objects: Rc::new(KeysRead {
+            objects: store,
+            keys: Rc::clone(&keys),
+        }),
+        layout: peer_layout(),
+        status,
+    };
+
+    let finished = peer_manifest_passes(&source, ORIGIN, 0, reads_of(2, PEER_CLUSTER))
+        .pop()
+        .unwrap()
+        .await;
+
+    assert_eq!(finished.len(), 2);
+    for read in &finished {
+        assert_eq!(read.succession.as_deref(), Some(&*shared));
+    }
+    assert_eq!(record_reads(&keys), 0, "the shared records answer");
+}
+
 /// Records that do not lead from the writer of the committed manifest to
 /// the writer of the one read hand back no records, and the manifest goes
 /// on as any other: none retired the writer, the chain stops at a cluster

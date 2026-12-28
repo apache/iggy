@@ -131,8 +131,10 @@ pub struct PartitionRecovery {
     pub plan: RecoveryPlan,
     /// The batches the plan leaves out, in the order the walk met them.
     pub dropped: Vec<DroppedBatch>,
-    /// The first offset two valid proofs bind to different batches, when
-    /// the proven range ended there.
+    /// The first disputed offset, when the proven range ended there: one
+    /// that two valid proofs bind to different batches, or the one after the
+    /// floor, when a valid proof crosses the floor and binds the offsets above
+    /// it to a batch that the published segments end inside.
     pub conflict_at: Option<u64>,
     /// As [`PublishedSegments::taken_back`].
     pub taken_back: usize,
@@ -169,8 +171,8 @@ pub enum DropReason {
     PastGap,
     /// Adoption of the batches no proof names is off.
     AdoptionOff,
-    /// Two proofs bind one offset to different batches, so no claim is
-    /// adopted.
+    /// Two proofs bind one offset to different batches, or one proof
+    /// crosses the floor, so no claim is adopted.
     ProofsConflict,
     /// Its row carries a producer that no batch header carries.
     InvalidProducer,

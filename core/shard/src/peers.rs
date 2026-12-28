@@ -329,13 +329,12 @@ where
         self.reads.get_range_if(key, range, wanted)
     }
 
-    /// No poll asks for it, so the node sends it only while it runs jobs on
-    /// the peer.
+    /// A poll checks the binding of a cold index under the same gate as its GETs.
     fn head<'a>(
         &'a self,
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        if let Some(unread) = unread(&self.origin, &self.status, false) {
+        if let Some(unread) = unread(&self.origin, &self.status, self.polls) {
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.head(key)
@@ -620,6 +619,25 @@ impl Succession {
     #[must_use]
     pub const fn successor(&self) -> u128 {
         self.successor
+    }
+
+    /// Whether the records lead from the one that retired `writer` to the
+    /// successor, whichever partitions each of them took.
+    #[must_use]
+    pub fn leads_from(&self, writer: u128) -> bool {
+        let mut at = writer;
+        // Each record names one successor, so a walk that reads more records
+        // than there are came back to one it read.
+        for _ in 0..self.records.len() {
+            let Some(record) = self.records.get(&at) else {
+                return false;
+            };
+            if record.successor_cluster_uid == self.successor {
+                return true;
+            }
+            at = record.successor_cluster_uid;
+        }
+        false
     }
 
     /// Below which offset a shadow partition of the incarnation `prefix`
@@ -928,9 +946,10 @@ where
             .filter(|cache| cache.keeps_fetched())
             .map_or_else(
                 || {
-                    RemoteSegments::new(
+                    RemoteSegments::uncached(
                         Rc::new(self.objects(TierJobClass::DemandFetch)),
                         self.layout.clone(),
+                        cache.map(Rc::as_ref),
                     )
                 },
                 |cache| {
@@ -2064,7 +2083,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(polled.bytes.as_ref(), b"bytes");
-        assert_eq!(calls.all().len(), 1);
+        let head = peer
+            .objects(TierJobClass::DemandFetch)
+            .head(&key)
+            .await
+            .unwrap();
+        assert_eq!(head.etag, polled.etag);
+        assert_eq!(calls.all().len(), 2);
     }
 
     #[test]

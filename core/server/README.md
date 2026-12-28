@@ -127,7 +127,7 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 26 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 23 refuses both commands. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-26).
+Revision 29 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 26 refuses both commands. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -699,8 +699,9 @@ what is left on disk:
   follows each segment to the next one. Every segment it takes must start where
   the one before it ended, or past a gap that a local `.anchor` names, end at or
   below the tiered floor and below the first local `.log` and the segment the
-  WAL checkpoint names, hold bytes, have an index, and agree with the manifest
-  when the manifest lists it. The manifest is only a check: it can trail the
+  WAL checkpoint names, hold bytes, and agree with the manifest when it lists
+  the segment. A verified log can supply its missing index when read. If an
+  index exists, it must contain at least one whole entry and no partial entry. The manifest is only a check: it can trail the
   store by a minute, so a segment it does not list yet is taken from the
   store. The trim point of the rebuilt chain is the truncation that metadata
   committed, so the rebuild drives no truncation and no delete. When
@@ -1037,8 +1038,8 @@ RSA key stops the boot. The token reaches every shard and is refreshed as the
 on the bucket.
 
 At boot the server reads the store identity object `<prefix>/meta/identity`
-once. Only a missing bucket, rejected credentials or a store that ignores
-conditional puts stop the boot. If the store does not answer within
+once. Startup stops if the bucket is missing, credentials are rejected, or
+the store ignores a condition on a PUT or DELETE. If the store does not answer within
 `request_timeout`, or 5 seconds at most, the server starts with the
 `object_store_unreachable` gauge at 1. The store identity check judges any
 other answer.
@@ -1062,15 +1063,20 @@ identity object. It deletes what an earlier check left there, creates the
 object create-only, which the store must take, creates it again, which the
 store must refuse, puts with `If-Match` on an etag that differs from the
 object's in its last character, which the store must refuse, and with
-`If-Match` on the object's own etag, which the store must take. Then it
-deletes the object. A store that does otherwise fails the check: the node runs
-no uploads or object deletes, and logs the settings to fix. A refusal that
+`If-Match` on the object's own etag, which the store must take. The probe
+then tries a conditional DELETE with a stale ETag (generation on GCS).
+A precondition failure or an explicit unsupported result from the backend
+passes the check. S3 and GCS treat HTTP 501 as temporary unavailability:
+the node starts and retries the check before its first upload. A store that
+deletes the object despite the stale condition fails the check. The probe
+cleans up its key. If a store violates a condition, the node runs no uploads
+or object deletes and logs the settings to fix. A refusal that
 meets another write of the probe key, such as a late put of a check that timed
 out, does not fail it, and the check runs again. The rule is the same for
 tiered and geo topics, because both publish their manifests the same way. At
-boot the probe sends the same puts when the identity object is already there,
-and a store that does otherwise stops the boot. The `fs` backend keeps one
-lock file next to each probe key, so a root holds at most one per node.
+boot the probe runs the same checks when the identity object is already there,
+and a store that does otherwise stops the boot. The `fs` backend uses
+`<prefix>/meta/probes/.iggy-mutations.lock` for all probe keys.
 
 The store identity object claims the prefix for one cluster. Before the first claim, the lowest numbered metadata voter that stays after any pending voter change is responsible for the claim. After that, metadata names the owner. The designated voter writes the object only while it is the caught-up metadata primary and no topic keeps data in the store. Tiered topics and topics whose partitions place batches both keep data in the store.
 
@@ -1692,7 +1698,9 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 26 when connecting to peers. Upgrading from revision 17, 18, 19, 20, 21, 22 or 23 requires a coordinated restart of all voters and learners. Back up all stopped replicas and any object-store roots together before starting revision 26.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 29 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from revision 23 or 26, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
+
+Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1700,7 +1708,9 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 or 23 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
+
+Those clusters and revision 23 and 26 clusters can also reuse them in a coordinated restart to revision 29. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26 or 29.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

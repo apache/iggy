@@ -476,7 +476,7 @@ pub enum MetadataSubmit {
         /// resolves the query.
         minimum_metadata_op: u64,
         /// Gets the offset below which sealed segments go, or the refusal.
-        reply: Sender<Result<u64, IggyError>>,
+        reply: Sender<Result<Option<u64>, IggyError>>,
     },
     /// A `SegmentDelete` query that another node sent. Shard 0 resolves it and
     /// answers that node.
@@ -1705,6 +1705,8 @@ pub enum LifecycleFrame {
     TruncatePartition {
         /// The partition to truncate.
         namespace: IggyNamespace,
+        /// The incarnation whose metadata committed the watermark.
+        created_revision: u64,
         /// The committed watermark.
         up_to_offset: u64,
     },
@@ -1767,6 +1769,16 @@ pub enum LifecycleFrame {
         /// The truncation watermark that metadata holds, `None` while nothing
         /// was trimmed.
         committed_up_to: Option<u64>,
+    },
+    /// Another bounded delete after a full successful turn. The pass uses
+    /// its original incarnation and bound and leaves verification to the timer.
+    ContinueObjectDelete {
+        /// The tiered partition.
+        namespace: IggyNamespace,
+        /// The incarnation whose previous turn succeeded.
+        created_revision: u64,
+        /// The last offset the previous turn could delete.
+        bound: u64,
     },
     /// The result of a job that a [`Self::DeleteObjects`] pass started, sent
     /// by the task that ran it.

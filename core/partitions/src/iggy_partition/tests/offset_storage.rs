@@ -501,6 +501,7 @@ async fn given_quorum_store_when_unrelated_dirty_directory_is_gone_should_succee
     );
     partition.consumer_offset_dirs_dirty[1].set(true);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
 
     partition
         .on_request(
@@ -536,6 +537,7 @@ async fn given_no_ack_explicit_store_when_submitted_should_apply_without_replica
     partition.set_partition_dir(dir.path().to_string_lossy().into_owned());
     partition.open_persistence().await.unwrap();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::NoAck),
