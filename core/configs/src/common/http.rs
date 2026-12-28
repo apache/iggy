@@ -192,7 +192,8 @@ pub struct HttpOidcConfig {
     /// Claim whose value is the Iggy username.
     pub username_claim: String,
     /// Claims that must be present with the given value. A list claim matches
-    /// when it contains the value. It can only be set in the config file.
+    /// when it contains the value. It can only be set in the config file, and
+    /// a variable for it fails the boot.
     #[config_env(skip)]
     pub required_claims: BTreeMap<String, String>,
 }

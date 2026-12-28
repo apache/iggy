@@ -38,7 +38,7 @@ After boot the server writes the effective configuration, including the addresse
 
 ### Environment variables
 
-Every configuration key can be overridden with an `IGGY_` variable. The name is the TOML path, uppercased, with dots turned into underscores:
+Every configuration key except [`http.oidc.required_claims`](#httpoidc) can be overridden with an `IGGY_` variable. The name is the TOML path, uppercased, with dots turned into underscores:
 
 ```bash
 export IGGY_TCP_ADDRESS=0.0.0.0:8090          # [tcp] address
@@ -53,14 +53,14 @@ Two variables live outside the config schema: `IGGY_ROOT_USERNAME` and `IGGY_ROO
 
 ### Secrets
 
-Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_secret`, `encryption.key`, `encryption.previous_keys`, `external_auth.url`, `cluster.auth.shared_secret`, `cluster.auth.previous_shared_secret`, and `cluster.join.secret`.
+Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_secret`, `http.oidc.client_secret`, `encryption.key`, `encryption.previous_keys`, `external_auth.url`, `cluster.auth.shared_secret`, `cluster.auth.previous_shared_secret`, and `cluster.join.secret`.
 
 Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING_SECRET`, `IGGY_ENCRYPTION_KEY`, `IGGY_CLUSTER_AUTH_SHARED_SECRET`, `IGGY_CLUSTER_JOIN_SECRET`, and so on) instead of storing them in a file. Secret values are masked in logs and **never serialized** into `runtime/current_config.toml`.
 
 ### Validation at boot
 
 - Array-valued environment settings replace the corresponding TOML array. For an indexed array such as `cluster.nodes`, supply every entry and its required fields through environment variables. A single field override does not merge into the existing TOML roster.
-- Unknown top-level TOML fields and unknown server `IGGY_` environment names **reject startup**. Some nested tables can still ignore unknown fields, so compare the effective configuration with the intended settings.
+- Unknown top-level TOML fields **reject startup**. A release build prints unknown server `IGGY_` environment names and ignores them. On master (edge builds), an unknown name that starts with `IGGY_HTTP_OIDC_` rejects startup. A debug build rejects every unknown name. Some nested tables can still ignore unknown fields, so compare the effective configuration with the intended settings.
 - The old `[system]` table and its environment mappings are rejected. Removed placeholders such as `archive_expired` and `recreate_missing_state` must be removed, not set to `false`.
 - Several sections validate relationships between keys (QUIC windows, sharding shutdown budgets, metadata journal sizing, partition transfer floors). A violation aborts boot with an error naming the keys. The constraints are listed with their sections below.
 - The `RUST_LOG` environment variable takes precedence over `logging.level`. An invalid effective filter stops startup.
@@ -179,7 +179,7 @@ On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connec
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `enabled` | `false` | Serve the sign-in routes under `/auth`. Requires `http.web_ui = true`, a finite `http.jwt.access_token_expiry` and, in a cluster, a shared JWT key. |
+| `enabled` | `false` | Serve the sign-in routes under `/auth`. Requires a server built with the `iggy-web` feature, `http.web_ui = true`, a finite `http.jwt.access_token_expiry`, an `http.jwt.not_before` of at most `http.jwt.clock_skew` and, in a cluster, a shared JWT key. |
 | `display_name` | `"SSO"` | Name of the provider on the sign-in button. |
 | `issuer` | `""` (empty) | Issuer URL, exactly as the discovery document of the provider gives it. |
 | `client_id` | `""` (empty) | Client ID that the provider assigned. |
@@ -187,9 +187,9 @@ On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connec
 | `public_url` | `""` (empty) | Origin at which browsers reach the server, without a path. The redirect URL is `<public_url>/auth/callback`. |
 | `scopes` | `["openid", "email", "profile"]` | Scopes to request. `openid` is required. |
 | `username_claim` | `"email"` | Claim whose value is the Iggy username. `email` also needs `email_verified = true`. |
-| `required_claims` | `{}` | Claims that must be present with the given value. A list claim must contain it. Can only be set in the config file. |
+| `required_claims` | `{}` | Claims that must be present with the given value. A list claim must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. Can only be set in the config file. |
 
-An unknown key in this section stops the server from starting.
+An unknown key in this section stops the server from starting, and so does an unknown environment variable that starts with `IGGY_HTTP_OIDC_`.
 
 ### `[http.metrics]`
 

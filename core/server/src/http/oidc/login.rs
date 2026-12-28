@@ -25,16 +25,14 @@ use tracing::{info, warn};
 
 use super::claims::ClaimPolicy;
 use super::provider::Provider;
-use super::{CALLBACK_PATH, LOGIN_PATH};
+use super::{CALLBACK_PATH, LOGIN_PATH, SESSION_PATH};
 use crate::external_auth::get_http_client;
 use crate::server_error::ServerError;
 
-pub(super) const LOGIN_COOKIE: &str = "iggy_oidc_login";
-pub(super) const SESSION_COOKIE: &str = "iggy_oidc_session";
 /// Time to sign in at the provider, which can include a second factor.
-pub(super) const LOGIN_COOKIE_MAX_AGE_SECS: u32 = 600;
+const LOGIN_COOKIE_MAX_AGE_SECS: u32 = 600;
 /// Time for the UI to load and collect its token.
-pub(super) const SESSION_COOKIE_MAX_AGE_SECS: u32 = 60;
+const SESSION_COOKIE_MAX_AGE_SECS: u32 = 60;
 
 /// Sign-ins that may wait for the provider at once. A callback needs no
 /// credentials, so without a cap a flood of them would become as many
@@ -47,12 +45,14 @@ pub(in crate::http) struct OidcLogin {
         not(feature = "iggy-web"),
         expect(dead_code, reason = "only the embedded UI reads it")
     )]
-    display_name: String,
+    pub(in crate::http) display_name: String,
+    /// Absolute, because the login cookie only returns to the callback when the
+    /// sign-in starts at `public_url`.
     #[cfg_attr(
         not(feature = "iggy-web"),
         expect(dead_code, reason = "only the embedded UI reads it")
     )]
-    login_url: String,
+    pub(in crate::http) login_url: String,
     pub(super) origin: String,
     secure_cookies: bool,
     pub(super) provider: Provider,
@@ -60,12 +60,13 @@ pub(in crate::http) struct OidcLogin {
     pub(super) callbacks: Semaphore,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SameSite {
-    /// Sent when the provider redirects the browser back.
-    Lax,
-    /// Sent only on requests from this site.
-    Strict,
+/// The cookies that carry a sign-in from one step to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepCookie {
+    /// Holds the [`super::attempt::LoginAttempt`] until the callback.
+    Login,
+    /// Holds the Iggy token until the UI collects it.
+    Session,
 }
 
 impl OidcLogin {
@@ -115,47 +116,83 @@ impl OidcLogin {
         }))
     }
 
-    /// A `Set-Cookie` value. A `max_age_secs` of 0 clears the cookie.
-    pub(super) fn cookie(
-        &self,
-        name: &str,
-        value: &str,
-        path: &str,
-        same_site: SameSite,
-        max_age_secs: u32,
-    ) -> String {
-        let same_site = match same_site {
-            SameSite::Lax => "Lax",
-            SameSite::Strict => "Strict",
+    /// The `Set-Cookie` value that stores `value`.
+    pub(super) fn set_cookie(&self, cookie: StepCookie, value: &str) -> String {
+        self.set_cookie_for(cookie, value, cookie.max_age_secs())
+    }
+
+    /// The `Set-Cookie` value that removes the cookie.
+    pub(super) fn clear_cookie(&self, cookie: StepCookie) -> String {
+        self.set_cookie_for(cookie, "", 0)
+    }
+
+    /// The value of a cookie that the browser sent.
+    pub(super) fn cookie<'a>(&self, headers: &'a HeaderMap, cookie: StepCookie) -> Option<&'a str> {
+        let name = self.cookie_name(cookie);
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))
+    }
+
+    /// Browsers take a `__Host-` cookie only from the host itself. Without the
+    /// prefix, a page on a sibling subdomain could plant a cookie and make a
+    /// browser finish a sign-in that somebody else started. They also require
+    /// `Secure`, so plain HTTP does without it.
+    fn cookie_name(&self, cookie: StepCookie) -> String {
+        let prefix = if self.secure_cookies { "__Host-" } else { "" };
+        format!("{prefix}{}", cookie.base_name())
+    }
+
+    fn set_cookie_for(&self, cookie: StepCookie, value: &str, max_age_secs: u32) -> String {
+        let name = self.cookie_name(cookie);
+        // `__Host-` allows no other path.
+        let (path, secure) = if self.secure_cookies {
+            ("/", "; Secure")
+        } else {
+            (cookie.route(), "")
         };
-        let secure = if self.secure_cookies { "; Secure" } else { "" };
+        let same_site = cookie.same_site();
         format!(
             "{name}={value}; Path={path}; Max-Age={max_age_secs}; HttpOnly; SameSite={same_site}{secure}"
         )
     }
 }
 
-#[cfg(feature = "iggy-web")]
-impl OidcLogin {
-    pub fn display_name(&self) -> &str {
-        &self.display_name
+impl StepCookie {
+    const fn base_name(self) -> &'static str {
+        match self {
+            Self::Login => "iggy_oidc_login",
+            Self::Session => "iggy_oidc_session",
+        }
     }
 
-    /// Absolute, because the login cookie only returns to the callback when
-    /// the sign-in starts at `public_url`.
-    pub fn login_url(&self) -> &str {
-        &self.login_url
+    /// The only route that reads the cookie.
+    const fn route(self) -> &'static str {
+        match self {
+            Self::Login => CALLBACK_PATH,
+            Self::Session => SESSION_PATH,
+        }
     }
-}
 
-pub(super) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find_map(|(key, value)| (key == name).then_some(value))
+    /// The login cookie must come along when the provider redirects the
+    /// browser back. The session cookie only goes with requests of this site.
+    const fn same_site(self) -> &'static str {
+        match self {
+            Self::Login => "Lax",
+            Self::Session => "Strict",
+        }
+    }
+
+    const fn max_age_secs(self) -> u32 {
+        match self {
+            Self::Login => LOGIN_COOKIE_MAX_AGE_SECS,
+            Self::Session => SESSION_COOKIE_MAX_AGE_SECS,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -207,7 +244,7 @@ pub(in crate::http) mod tests {
     fn given_public_url_when_building_should_normalize_its_origin() {
         let oidc = oidc_login();
         assert_eq!(oidc.origin, "https://iggy.example.com");
-        assert_eq!(oidc.login_url(), "https://iggy.example.com/auth/login");
+        assert_eq!(oidc.login_url, "https://iggy.example.com/auth/login");
         assert_eq!(
             login_at("http://localhost:3000").origin,
             "http://localhost:3000"
@@ -215,14 +252,28 @@ pub(in crate::http) mod tests {
     }
 
     #[test]
-    fn given_scheme_of_public_url_when_writing_a_cookie_should_mark_https_as_secure() {
+    fn given_https_when_writing_cookies_should_tie_them_to_the_host() {
+        let oidc = oidc_login();
         assert_eq!(
-            oidc_login().cookie("name", "value", "/auth/session", SameSite::Strict, 60),
-            "name=value; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict; Secure"
+            oidc.set_cookie(StepCookie::Login, "value"),
+            "__Host-iggy_oidc_login=value; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
         );
         assert_eq!(
-            login_at("http://localhost:3000").cookie("name", "", "/", SameSite::Lax, 0),
-            "name=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            oidc.clear_cookie(StepCookie::Session),
+            "__Host-iggy_oidc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
+        );
+    }
+
+    #[test]
+    fn given_plain_http_when_writing_cookies_should_limit_them_to_their_route() {
+        let oidc = login_at("http://localhost:3000");
+        assert_eq!(
+            oidc.set_cookie(StepCookie::Login, "value"),
+            "iggy_oidc_login=value; Path=/auth/callback; Max-Age=600; HttpOnly; SameSite=Lax"
+        );
+        assert_eq!(
+            oidc.set_cookie(StepCookie::Session, "value"),
+            "iggy_oidc_session=value; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"
         );
     }
 
@@ -232,8 +283,17 @@ pub(in crate::http) mod tests {
             "a=1; iggy_oidc_session_old=no",
             "iggy_oidc_session=yes; b=2",
         ]);
-        assert_eq!(cookie_value(&headers, SESSION_COOKIE), Some("yes"));
-        assert_eq!(cookie_value(&headers, LOGIN_COOKIE), None);
-        assert_eq!(cookie_value(&HeaderMap::new(), LOGIN_COOKIE), None);
+        let oidc = login_at("http://localhost:3000");
+        assert_eq!(oidc.cookie(&headers, StepCookie::Session), Some("yes"));
+        assert_eq!(oidc.cookie(&headers, StepCookie::Login), None);
+        assert_eq!(oidc.cookie(&HeaderMap::new(), StepCookie::Login), None);
+    }
+
+    #[test]
+    fn given_https_when_reading_a_cookie_without_the_host_prefix_should_ignore_it() {
+        let headers = cookies(&["iggy_oidc_session=planted; iggy_oidc_login=planted"]);
+        let oidc = oidc_login();
+        assert_eq!(oidc.cookie(&headers, StepCookie::Session), None);
+        assert_eq!(oidc.cookie(&headers, StepCookie::Login), None);
     }
 }

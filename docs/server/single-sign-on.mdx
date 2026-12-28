@@ -46,7 +46,7 @@ If the ID token lacks a claim that the server needs, the server asks the UserInf
 | Keycloak | `issuer = "https://<host>/realms/<realm>"`. |
 | Microsoft Entra ID | Use the issuer of your tenant, `https://login.microsoftonline.com/<tenant-id>/v2.0`. The shared `common` and `organizations` issuers do not work. Entra normally sends no `email_verified`, so select another claim, such as `oid`, which never changes. |
 
-`required_claims` restricts who may sign in at all. Every listed claim must be present with the given value, and a list, such as `groups`, must contain it. It can only be set in the config file.
+`required_claims` restricts who may sign in at all. Every listed claim must be present with the given value, and a list, such as `groups`, must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. It can only be set in the config file. The server does not start when an environment variable tries to set it.
 
 The provider must sign ID tokens with an RSA key, or with an EC key for `ES256` or `ES384`, and name the key in the `kid` header.
 
@@ -54,7 +54,7 @@ The provider must sign ID tokens with an RSA key, or with an EC key for `ES256` 
 
 A finished sign-in gives the Web UI a normal Iggy access token, which lasts for `http.jwt.access_token_expiry`. It cannot be refreshed. A user whom the provider disabled can therefore keep using Iggy until the token expires. To end the access at once, deactivate the Iggy user.
 
-Because of this, the server does not start with single sign-on enabled and `access_token_expiry` set to never expire.
+Because of this, the server does not start with single sign-on enabled and `access_token_expiry` set to never expire. It also does not start when `http.jwt.not_before` is longer than `http.jwt.clock_skew`, because the Web UI needs a token that is valid at once.
 
 Disabling a user at the provider does not revoke other credentials of the Iggy user. The password still works, and so does a personal access token, which the user can create after a single sign-on too. Deactivate or delete the Iggy user when a person leaves.
 
@@ -76,7 +76,7 @@ Upgrade every node before you enable single sign-on. An older node does not know
 | `GET /auth/callback` | Verifies the user, stores the access token in a cookie for 60 seconds and redirects to `/ui`. |
 | `POST /auth/session` | Returns the access token to the Web UI, in the shape of `POST /users/login`, and clears the cookie. Answers 401 without that cookie, and 403 to a page of another origin. |
 
-The cookies are `HttpOnly`, and `Secure` when `public_url` uses `https`. A sign-in must start at `public_url`, because the browser returns the login cookie only to the host that set it. `/ui/config.json` gives the full login URL.
+The cookies are `HttpOnly`. When `public_url` uses `https`, they are also `Secure` and have the `__Host-` prefix, so no other subdomain can set them. A sign-in must start at `public_url`, because the browser returns the login cookie only to the host that set it. `/ui/config.json` gives the full login URL.
 
 Serve the Web UI over HTTPS, either with [`[http.tls]`](/docs/server/configuration#httptls) or behind a proxy that terminates TLS. Plain HTTP exposes the access token to the network.
 
@@ -84,18 +84,18 @@ Single sign-on covers the embedded Web UI only. The standalone Web UI image, the
 
 ## Troubleshooting
 
-A failed sign-in returns to `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens.
+A failed sign-in returns to `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens. It shows `login_expired` only at the `debug` level, and it limits warnings that anyone can cause to one per 10 seconds.
 
 | Code | Meaning |
 | --- | --- |
 | `login_expired` | The sign-in took longer than 10 minutes, was started in another browser or tab, or did not start at `public_url`. |
 | `provider_denied` | The user cancelled, or a policy of the provider refused the sign-in. |
-| `provider_unavailable` | The provider cannot be reached, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. |
+| `provider_unavailable` | The provider cannot be reached, reports an outage, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. |
 | `provider_rejected` | The provider refused the request. Check the client ID, the client secret and the redirect URL. |
 | `invalid_id_token` | The ID token failed a check, such as its signature, audience or expiry. Check the clocks of both sides. |
 | `claim_not_allowed` | A claim of `required_claims` is missing or has another value. |
 | `email_not_verified` | The provider did not send `email_verified = true`. |
-| `username_missing` | The ID token and UserInfo lack the claim that `username_claim` selects. |
+| `username_missing` | The claim that `username_claim` selects is missing from the ID token and UserInfo, is empty, or is not text. |
 | `username_too_long` | The claim is longer than 50 bytes. |
 | `user_not_allowed` | No active Iggy user has this name, or it is the root user. |
 | `server_unavailable` | This node cannot sign users in right now. Try again. |

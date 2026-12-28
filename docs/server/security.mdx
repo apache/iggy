@@ -188,7 +188,7 @@ Further keys (`valid_issuers`, `valid_audiences`, `not_before`, `use_base64_secr
 
 For clusters, configure an identical secret on every node (prefer the `IGGY_HTTP_JWT_ENCODING_SECRET`/`IGGY_HTTP_JWT_DECODING_SECRET` environment variables over on-disk config), or enable `cluster.auth` so the JWT key derives from the cluster's shared PSK.
 
-**Refresh tokens**: `POST /users/refresh-token` refreshes a valid access token issued by this server. The caller sends the token in the request body and receives the same identity shape as login. A trusted external issuer controls its own tokens and their renewal.
+**Refresh tokens**: `POST /users/refresh-token` refreshes a valid access token issued by this server. The caller sends the token in the request body and receives the same identity shape as login. A trusted external issuer controls its own tokens and their renewal. The route also refuses an access token from a [single sign-on](/docs/server/single-sign-on).
 
 **Federated issuers**: the opt-in `[[http.jwt.trusted_issuers]]` list accepts tokens minted by external identity providers for application-to-application flows. Each entry names an `issuer`, `audience`, and `jwks_url`. Signatures are verified against the issuer's JWKS (fetches are rate-limited), and every token from that issuer is remapped onto the configured non-root `username`.
 

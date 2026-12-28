@@ -33,6 +33,8 @@ use serde::Deserialize;
 use strum::EnumString;
 use tokio::sync::Mutex;
 
+use crate::external_auth::read_capped_body;
+
 /// Minimum wall-clock gap between outbound JWKS fetches for one trusted issuer.
 /// Inside this window a cache miss is authoritative: the issuer's key set was
 /// just read, so an absent `kid` is genuinely absent and no fetch is issued.
@@ -54,14 +56,11 @@ thread_local! {
         .map_err(|error| error.to_string());
 }
 
-fn get_http_client() -> Result<cyper::Client, IggyError> {
-    HTTP_CLIENT.with(|client| {
-        client.clone().map_err(|reason| {
-            IggyError::CannotFetchJwks(format!(
-                "failed to build cyper HTTP client for JWKS: {reason}"
-            ))
-        })
-    })
+/// Gives the HTTP client of the thread that fetches.
+type HttpClientSource = fn() -> Result<cyper::Client, String>;
+
+fn get_http_client() -> Result<cyper::Client, String> {
+    HTTP_CLIENT.with(Clone::clone)
 }
 
 /// JWK key type enumeration
@@ -115,18 +114,44 @@ struct CacheKey {
     kid: String,
 }
 
-#[derive(Debug, Clone, Default)]
+/// The last fetch of one issuer's key set.
+#[derive(Debug, Clone, Copy)]
+struct LastFetch {
+    started_at: Instant,
+    /// `false` while the fetch runs, and after one that failed or whose caller
+    /// went away. Its miss says nothing about the key.
+    succeeded: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct JwksClient {
+    http_client: HttpClientSource,
     cache: DashMap<CacheKey, DecodingKey>,
     /// Per-issuer single-flight and rate-limit guard. The async mutex serialises
     /// refresh attempts for one issuer so a burst of concurrent misses collapses
-    /// onto a single fetch; the inner instant is when that issuer was last
-    /// fetched and gates [`JWKS_REFRESH_MIN_INTERVAL`]. Keyed only by issuer
+    /// onto a single fetch; the inner value is the last fetch of that issuer
+    /// and gates [`JWKS_REFRESH_MIN_INTERVAL`]. Keyed only by issuer
     /// (operator-configured, bounded), never by the attacker-controlled `kid`.
-    refresh_guards: DashMap<String, Arc<Mutex<Option<Instant>>>>,
+    refresh_guards: DashMap<String, Arc<Mutex<Option<LastFetch>>>>,
+}
+
+impl Default for JwksClient {
+    fn default() -> Self {
+        Self::new(get_http_client)
+    }
 }
 
 impl JwksClient {
+    /// A client that fetches through `http_client`. The default one follows
+    /// redirects.
+    pub fn new(http_client: HttpClientSource) -> Self {
+        Self {
+            http_client,
+            cache: DashMap::new(),
+            refresh_guards: DashMap::new(),
+        }
+    }
+
     /// Resolve the decoding key for `{issuer, kid}`, fetching and caching the
     /// issuer's JWKS on a cache miss. Returns the rich [`IggyError`] built during
     /// the fetch so the caller can log why a trusted-issuer token could not be
@@ -134,7 +159,8 @@ impl JwksClient {
     ///
     /// A cache miss is served under a per-issuer guard: concurrent misses fetch
     /// once, and within [`JWKS_REFRESH_MIN_INTERVAL`] of the last fetch a miss is
-    /// treated as a known-absent `kid` and rejected without an outbound request.
+    /// treated as a known-absent `kid` and rejected without an outbound request,
+    /// or as [`IggyError::CannotFetchJwks`] when that fetch did not succeed.
     /// This keeps an unauthenticated caller replaying unknown `kid`s from
     /// amplifying into unbounded fetches against the issuer's JWKS endpoint.
     #[expect(
@@ -172,20 +198,32 @@ impl JwksClient {
             return Ok(key.clone());
         }
 
-        // Inside the refresh window the last fetch's key set still stands, so a
-        // miss here means the kid is genuinely absent: reject without touching
-        // the network. One per-issuer timestamp both negative-caches unknown kids
+        // Inside the refresh window the key set of a fetch that succeeded still
+        // stands, so a miss here means the kid is genuinely absent: reject
+        // without touching the network. One per-issuer timestamp both negative-caches unknown kids
         // and rate-limits outbound fetches, with no attacker-keyed state.
-        if let Some(fetched_at) = *last_fetch
-            && fetched_at.elapsed() < JWKS_REFRESH_MIN_INTERVAL
+        if let Some(fetch) = *last_fetch
+            && fetch.started_at.elapsed() < JWKS_REFRESH_MIN_INTERVAL
         {
-            return Err(IggyError::InvalidAccessToken);
+            return Err(if fetch.succeeded {
+                IggyError::InvalidAccessToken
+            } else {
+                IggyError::CannotFetchJwks("the last fetch did not succeed".to_owned())
+            });
         }
 
         // Stale or first contact: fetch. Record the attempt up front so a failing
         // issuer is rate-limited too, not re-hit on every miss.
-        *last_fetch = Some(Instant::now());
+        let started_at = Instant::now();
+        *last_fetch = Some(LastFetch {
+            started_at,
+            succeeded: false,
+        });
         self.refresh_keys(issuer, jwks_url).await?;
+        *last_fetch = Some(LastFetch {
+            started_at,
+            succeeded: true,
+        });
 
         self.cache
             .get(&cache_key)
@@ -197,7 +235,11 @@ impl JwksClient {
         // The cyper client is `!Send`; callers reached from the axum extractor
         // wrap this future in `SendWrapper` (see `http::extractor`), so it is
         // free to await cyper directly here.
-        let client = get_http_client()?;
+        let client = (self.http_client)().map_err(|reason| {
+            IggyError::CannotFetchJwks(format!(
+                "failed to build cyper HTTP client for JWKS: {reason}"
+            ))
+        })?;
         let request = client
             .get(jwks_url)
             .map_err(|e| IggyError::CannotFetchJwks(format!("Failed to build request: {e}")))?
@@ -207,11 +249,11 @@ impl JwksClient {
             .await
             .map_err(|e| IggyError::CannotFetchJwks(format!("HTTP request failed: {e}")))?;
 
-        let body = response.text().await.map_err(|e| {
+        let body = read_capped_body(response).await.map_err(|e| {
             IggyError::CannotFetchJwks(format!("Failed to read response body: {e}"))
         })?;
 
-        let jwks: JwkSet = serde_json::from_str(&body)
+        let jwks: JwkSet = serde_json::from_slice(&body)
             .map_err(|e| IggyError::CannotFetchJwks(format!("Failed to parse JWKS: {e}")))?;
 
         // Collect all current kids from the JWKS response
@@ -283,6 +325,7 @@ impl JwksClient {
 mod tests {
     use super::*;
     use jsonwebtoken::DecodingKey;
+    use message_bus::transports::tls::install_default_crypto_provider;
 
     const TEST_ISSUER: &str = "https://test-issuer.com";
     const TEST_KID: &str = "test-key";
@@ -344,6 +387,27 @@ mod tests {
         .expect("one unknown key type must not fail the set");
         assert!(matches!(set.keys[0].kty, JwkKeyType::Unsupported));
         assert!(matches!(set.keys[1].kty, JwkKeyType::Rsa));
+    }
+
+    #[compio::test]
+    async fn given_failed_fetch_when_asked_again_in_the_window_should_not_call_the_key_absent() {
+        install_default_crypto_provider();
+        // Bound and dropped, so nothing listens there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let url = format!("http://127.0.0.1:{port}/jwks");
+        let client = JwksClient::default();
+        for attempt in ["fetch", "window"] {
+            assert!(
+                matches!(
+                    client.get_key(TEST_ISSUER, &url, TEST_KID).await,
+                    Err(IggyError::CannotFetchJwks(_))
+                ),
+                "{attempt}"
+            );
+        }
     }
 
     #[test]

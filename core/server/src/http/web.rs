@@ -74,8 +74,8 @@ fn runtime_config(metrics_endpoint: Option<&str>, oidc: Option<&OidcLogin>) -> B
         "metrics_path": metrics_endpoint.unwrap_or_default(),
         "oidc": {
             "enabled": oidc.is_some(),
-            "display_name": oidc.map_or_default(OidcLogin::display_name),
-            "login_url": oidc.map_or_default(OidcLogin::login_url),
+            "display_name": oidc.map_or_default(|oidc| oidc.display_name.as_str()),
+            "login_url": oidc.map_or_default(|oidc| oidc.login_url.as_str()),
         },
     });
     Bytes::from(config.to_string())

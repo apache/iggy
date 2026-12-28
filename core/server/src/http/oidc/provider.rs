@@ -21,6 +21,7 @@
 //! A response body of the provider is never logged, because it can hold
 //! tokens. Of an error response only a code that RFC 6749 defines is logged.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,20 +34,30 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::attempt::{LoginAttempt, SignInError};
 use super::claims::{ClaimPolicy, Claims, add_userinfo};
-use crate::external_auth::{get_http_client, read_capped_body};
+use crate::external_auth::{WarnThrottle, get_http_client, read_capped_body, warn_due};
 use crate::http::jwks::JwksClient;
 
 /// Longest wait for one call to the provider.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a discovery document is used before it is read again.
 const DISCOVERY_MAX_AGE: Duration = Duration::from_hours(1);
-/// Shortest gap between two reads while there is no document to use, so
-/// sign-in attempts cannot flood a provider that is down.
+/// Longest wait for a newer document while the old one still works.
+const DISCOVERY_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Shortest gap between two finished reads while there is no document to use,
+/// so sign-in attempts cannot flood a provider that is down. A read whose
+/// client disconnects does not count, but only one runs at a time.
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+thread_local! {
+    // A callback with an invented cookie and code reaches both, so they are
+    // limited like the refusals in `external_auth`.
+    static REFUSED_CALL_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+    static UNAVAILABLE_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+}
 
 /// Algorithms that an ID token may be signed with. Each needs a public key,
 /// so neither `none` nor an HMAC over a known value passes.
@@ -123,7 +134,7 @@ impl Provider {
             scope: config.scopes.join(" "),
             clock_skew_secs: u64::from(http.jwt.clock_skew.as_secs()),
             discovery: Mutex::default(),
-            jwks: JwksClient::default(),
+            jwks: JwksClient::new(get_http_client),
         }
     }
 
@@ -198,7 +209,12 @@ impl Provider {
                 .clone()
                 .ok_or(SignInError::ProviderUnavailable);
         }
-        let read = self.read_discovery().await;
+        let limit = if discovery.endpoints.is_some() {
+            DISCOVERY_REFRESH_TIMEOUT
+        } else {
+            CALL_TIMEOUT
+        };
+        let read = self.read_discovery(limit).await;
         // Set after the read, so a client that disconnects during it does not
         // use up the attempt for everyone else.
         discovery.read_at = Some(Instant::now());
@@ -212,7 +228,7 @@ impl Provider {
         }
     }
 
-    async fn read_discovery(&self) -> Result<Endpoints, SignInError> {
+    async fn read_discovery(&self, limit: Duration) -> Result<Endpoints, SignInError> {
         const CALL: &str = "discovery";
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -222,7 +238,7 @@ impl Provider {
             .get(&url)
             .map_err(|error| unavailable(CALL, &error))?;
         // Any refusal here means a wrong issuer, not a refused sign-in.
-        let document = send(CALL, request)
+        let document = send(CALL, limit, request)
             .await
             .map_err(|_| SignInError::ProviderUnavailable)?;
         let endpoints: Endpoints = parse(CALL, &document)?;
@@ -264,7 +280,7 @@ impl Provider {
         let request = request
             .form(&form)
             .map_err(|error| unavailable(CALL, &error))?;
-        parse(CALL, &send(CALL, request).await?)
+        parse(CALL, &send(CALL, CALL_TIMEOUT, request).await?)
     }
 
     /// Check the signature of an ID token and the claims that tie it to this
@@ -287,7 +303,7 @@ impl Provider {
             warn!("single sign-on refused: the ID token names no key id");
             return Err(SignInError::InvalidIdToken);
         };
-        let key = within_timeout("signing keys", async {
+        let key = within_timeout("signing keys", CALL_TIMEOUT, async {
             self.jwks
                 .get_key(&self.issuer, &endpoints.jwks_uri, key_id)
                 .await
@@ -393,7 +409,7 @@ async fn userinfo(
         .get(endpoint)
         .and_then(|request| request.bearer_auth(access_token.expose_secret()))
         .map_err(|error| unavailable(CALL, &error))?;
-    let userinfo: Claims = parse(CALL, &send(CALL, request).await?)?;
+    let userinfo: Claims = parse(CALL, &send(CALL, CALL_TIMEOUT, request).await?)?;
     let subject = id_token.get("sub").and_then(Value::as_str);
     if subject.is_none() || userinfo.get("sub").and_then(Value::as_str) != subject {
         warn!("single sign-on refused: userinfo describes another user than the ID token");
@@ -410,8 +426,12 @@ fn client() -> Result<cyper::Client, SignInError> {
 }
 
 /// Send a request and return the body of a successful response.
-async fn send(call: &str, request: cyper::RequestBuilder) -> Result<Vec<u8>, SignInError> {
-    within_timeout(call, async {
+async fn send(
+    call: &str,
+    limit: Duration,
+    request: cyper::RequestBuilder,
+) -> Result<Vec<u8>, SignInError> {
+    within_timeout(call, limit, async {
         let response = request
             .send()
             .await
@@ -423,13 +443,25 @@ async fn send(call: &str, request: cyper::RequestBuilder) -> Result<Vec<u8>, Sig
         if status.is_success() {
             return Ok(body);
         }
-        warn!(
-            call,
-            status = status.as_u16(),
-            error = body_error_code(&body),
-            "single sign-on: the provider refused a call"
-        );
-        Err(if status.is_client_error() && status.as_u16() != 429 {
+        let error = body_error_code(&body);
+        let status_code = status.as_u16();
+        if let Some(suppressed) = warn_due(&REFUSED_CALL_WARN) {
+            warn!(
+                call,
+                status = status_code,
+                error,
+                suppressed,
+                "single sign-on: the provider refused a call"
+            );
+        } else {
+            debug!(
+                call,
+                status = status_code,
+                error,
+                "single sign-on: the provider refused a call"
+            );
+        }
+        Err(if status.is_client_error() && status_code != 429 {
             SignInError::ProviderRejected
         } else {
             SignInError::ProviderUnavailable
@@ -440,15 +472,20 @@ async fn send(call: &str, request: cyper::RequestBuilder) -> Result<Vec<u8>, Sig
 
 async fn within_timeout<T>(
     call: &str,
+    limit: Duration,
     work: impl Future<Output = Result<T, SignInError>>,
 ) -> Result<T, SignInError> {
-    compio::time::timeout(CALL_TIMEOUT, work)
+    compio::time::timeout(limit, work)
         .await
         .unwrap_or_else(|_| Err(unavailable(call, &"timed out")))
 }
 
 fn unavailable(call: &str, error: &dyn std::fmt::Display) -> SignInError {
-    warn!(call, %error, "single sign-on: the provider cannot be reached");
+    if let Some(suppressed) = warn_due(&UNAVAILABLE_WARN) {
+        warn!(call, %error, suppressed, "single sign-on: the provider cannot be reached");
+    } else {
+        debug!(call, %error, "single sign-on: the provider cannot be reached");
+    }
     SignInError::ProviderUnavailable
 }
 

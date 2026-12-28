@@ -2770,13 +2770,14 @@ fn issue_identity(
     }))
 }
 
-/// [`issue_identity`] for a user whom a single sign-on verified.
+/// [`issue_identity`] for a user whom a single sign-on verified. The caller
+/// read `credential` from the live account in the same poll, so it needs no
+/// second check.
 pub(in crate::http) fn issue_sso_token(
     inner: &HttpInner,
     user_id: u32,
-    credential: &CredentialProof,
+    credential: CredentialProof,
 ) -> Result<GeneratedToken, IggyError> {
-    let (credential, _) = inner.issuable_credential(user_id, credential)?;
     let cluster_uid = crate::store_identity::own_cluster_uid(&inner.shard)
         .ok_or(IggyError::TransientNotAccepted)?;
     inner.jwt.generate_sso(user_id, credential, cluster_uid)

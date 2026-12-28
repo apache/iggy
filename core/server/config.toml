@@ -179,8 +179,9 @@ use_base64_secret = false
 # Single sign-on (SSO) for the embedded Web UI through any OpenID Connect
 # provider. The provider only proves who signs in: the user must already exist
 # in iggy, be active and not be root, and permissions stay in iggy. Password
-# sign-in keeps working. It requires http.web_ui = true and a finite
-# http.jwt.access_token_expiry. In a cluster it also requires a shared JWT key
+# sign-in keeps working. It requires http.web_ui = true, a finite
+# http.jwt.access_token_expiry and an http.jwt.not_before of at most
+# http.jwt.clock_skew. In a cluster it also requires a shared JWT key
 # (see encoding_secret above).
 [http.oidc]
 # `true` serves the sign-in routes `/auth/login`, `/auth/callback` and
@@ -217,7 +218,9 @@ username_claim = "email"
 
 # Claims that must be present with the given value, for example
 # { hd = "acme.com" } for a Google Workspace domain. A list claim matches when
-# it contains the value. It cannot be set from the environment.
+# it contains the value. Write booleans and numbers as text, for example
+# { admin = "true" }. It cannot be set from the environment, and the server does
+# not start when a variable tries to.
 required_claims = {}
 
 # Metrics configuration for HTTP.

@@ -147,7 +147,7 @@ cpu_allocation = "numa:auto"
 pin_cores = true
 ```
 
-As environment variables the same settings are `IGGY_SHARDING_CPU_ALLOCATION=numa:auto` and `IGGY_SHARDING_PIN_CORES=true`. Every key follows that pattern: `IGGY_` and the TOML path in upper case, dots turned into underscores.
+As environment variables the same settings are `IGGY_SHARDING_CPU_ALLOCATION=numa:auto` and `IGGY_SHARDING_PIN_CORES=true`. The names follow one pattern: `IGGY_` and the TOML path in upper case, dots turned into underscores.
 
 These rules assume `pin_cores = true`. Counts and ranges use the process affinity mask. NUMA allocation uses the topology that `hwloc` detects, so check the shard log and thread masks after applying a CPU set. A `taskset` mask alone need not change that topology.
 

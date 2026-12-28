@@ -260,6 +260,17 @@ impl ServerConfig {
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
 
+        // The web UI collects its token right after the sign-in, and the server
+        // refuses a token that is not valid yet.
+        if self.http.jwt.not_before.as_secs() > self.http.jwt.clock_skew.as_secs() {
+            eprintln!(
+                "http.oidc.enabled=true requires http.jwt.not_before ({}) to be at most \
+                 http.jwt.clock_skew ({})",
+                self.http.jwt.not_before, self.http.jwt.clock_skew
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
         // Any node can serve any step of a sign-in, so the token that one
         // node issues must verify on every other.
         if self.cluster.enabled
@@ -1673,9 +1684,14 @@ mod tests {
 
     #[test]
     fn given_complete_oidc_section_when_validating_should_accept() {
-        let config = oidc_config();
+        let mut config = oidc_config();
         assert_eq!(config.http.oidc.required_claims["hd"], "example.com");
         config.validate().expect("a complete section must boot");
+
+        config.http.jwt.not_before = config.http.jwt.clock_skew;
+        config
+            .validate()
+            .expect("the clock skew covers this not_before");
     }
 
     #[test]
@@ -1686,7 +1702,7 @@ mod tests {
     #[test]
     fn given_invalid_oidc_value_when_validating_should_reject() {
         type Edit = fn(&mut ServerConfig);
-        let edits: [(&str, Edit); 16] = [
+        let edits: [(&str, Edit); 17] = [
             ("no issuer", |config| config.http.oidc.issuer.clear()),
             ("issuer that is not http", |config| {
                 config.http.oidc.issuer = "ftp://idp.example.com".to_owned();
@@ -1730,6 +1746,10 @@ mod tests {
             ("web ui off", |config| config.http.web_ui = false),
             ("tokens that never expire", |config| {
                 config.http.jwt.access_token_expiry = IggyExpiry::NeverExpire;
+            }),
+            ("tokens that are not valid at once", |config| {
+                config.http.jwt.clock_skew = "5 s".parse().unwrap();
+                config.http.jwt.not_before = "6 s".parse().unwrap();
             }),
             ("issuer without a host", |config| {
                 config.http.oidc.issuer = "https://".to_owned();

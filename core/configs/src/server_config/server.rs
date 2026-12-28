@@ -96,6 +96,10 @@ pub fn server_process_env_vars() -> impl Iterator<Item = &'static str> {
 pub(crate) const SERVER_ALLOWED_ENV_PREFIXES: &[&str] =
     &["IGGY_CONNECTORS_", "IGGY_KAFKA_", "IGGY_MCP_", "IGGY_TEST_"];
 
+/// `http.oidc.required_claims` has no variable, and a server that ignored one
+/// would let in the people whom the operator meant to keep out.
+const SERVER_STRICT_ENV_PREFIXES: &[&str] = &["IGGY_HTTP_OIDC_"];
+
 const DEFAULT_CONFIG_PATH: &str = "core/server/config.toml";
 
 /// Server config keys that became per-topic options, or went away with the
@@ -348,6 +352,7 @@ impl ServerConfig {
                 .collect(),
         )
         .with_allowed_env_prefixes(SERVER_ALLOWED_ENV_PREFIXES)
+        .with_strict_env_prefixes(SERVER_STRICT_ENV_PREFIXES)
     }
 
     /// All recognised env var names for [`ServerConfig`].

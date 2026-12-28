@@ -34,6 +34,7 @@ mod claims;
 pub(in crate::http) mod login;
 mod provider;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
@@ -50,12 +51,9 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use self::attempt::{LoginAttempt, SignInError};
-use self::login::{
-    LOGIN_COOKIE, LOGIN_COOKIE_MAX_AGE_SECS, OidcLogin, SESSION_COOKIE,
-    SESSION_COOKIE_MAX_AGE_SECS, SameSite, cookie_value,
-};
+use self::login::{OidcLogin, StepCookie};
 use self::provider::known_error_code;
-use crate::external_auth::{AccountRejection, resolve_username};
+use crate::external_auth::{AccountRejection, WarnThrottle, resolve_username, warn_due};
 use crate::http::error::ErrorResponse;
 use crate::http::handlers::issue_sso_token;
 use crate::http::reads::await_recovery_barrier;
@@ -67,6 +65,13 @@ pub(in crate::http) const SESSION_PATH: &str = "/auth/session";
 
 const UI_PATH: &str = "/ui";
 const UI_SIGN_IN_PATH: &str = "/ui/auth/sign-in";
+
+thread_local! {
+    // Anyone can invent a cookie with a matching state, so these warnings are
+    // limited like the refusals in `external_auth`.
+    static PROVIDER_ERROR_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+    static OVERLOADED_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+}
 
 /// The query of the callback. Every member is text from outside.
 #[derive(Deserialize)]
@@ -83,13 +88,7 @@ pub(in crate::http) async fn start_login(Extension(oidc): Extension<Arc<OidcLogi
     match SendWrapper::new(oidc.provider.authorization_url(&attempt)).await {
         Ok(url) => see_other(
             &url,
-            [oidc.cookie(
-                LOGIN_COOKIE,
-                &attempt.to_cookie(),
-                CALLBACK_PATH,
-                SameSite::Lax,
-                LOGIN_COOKIE_MAX_AGE_SECS,
-            )],
+            [oidc.set_cookie(StepCookie::Login, &attempt.to_cookie())],
         ),
         Err(error) => sign_in_failed(error, []),
     }
@@ -107,23 +106,18 @@ pub(in crate::http) async fn finish_login(
         Ok(Query(query)) => SendWrapper::new(sign_in(&oidc, &state, &headers, query)).await,
         Err(_) => Err(SignInError::LoginExpired),
     };
-    // An attempt is good for one callback, whatever its outcome.
-    let used_attempt = oidc.cookie(LOGIN_COOKIE, "", CALLBACK_PATH, SameSite::Lax, 0);
     match signed_in {
         Ok(token) => see_other(
             UI_PATH,
             [
-                used_attempt,
-                oidc.cookie(
-                    SESSION_COOKIE,
-                    &token,
-                    SESSION_PATH,
-                    SameSite::Strict,
-                    SESSION_COOKIE_MAX_AGE_SECS,
-                ),
+                oidc.clear_cookie(StepCookie::Login),
+                oidc.set_cookie(StepCookie::Session, &token),
             ],
         ),
-        Err(error) => sign_in_failed(error, [used_attempt]),
+        // The callback does not belong to the attempt in the cookie, which can
+        // still wait for its own.
+        Err(error @ SignInError::LoginExpired) => sign_in_failed(error, []),
+        Err(error) => sign_in_failed(error, [oidc.clear_cookie(StepCookie::Login)]),
     }
 }
 
@@ -144,10 +138,10 @@ pub(in crate::http) async fn take_session(
         debug!("refusing a single sign-on session to another origin");
         return refusal(StatusCode::FORBIDDEN, &IggyError::Unauthorized);
     }
-    let Some(token) = cookie_value(&headers, SESSION_COOKIE) else {
+    let Some(token) = oidc.cookie(&headers, StepCookie::Session) else {
         return refusal(StatusCode::UNAUTHORIZED, &IggyError::Unauthenticated);
     };
-    let used_session = oidc.cookie(SESSION_COOKIE, "", SESSION_PATH, SameSite::Strict, 0);
+    let used_session = oidc.clear_cookie(StepCookie::Session);
     let response = match state.jwt.decode_sso(token) {
         Ok((user_id, expiry)) => Json(IdentityInfo {
             user_id,
@@ -178,23 +172,23 @@ async fn sign_in(
 ) -> Result<String, SignInError> {
     // Checked before anything else, so nobody can make a browser finish a
     // sign-in that it did not start.
-    let attempt = cookie_value(headers, LOGIN_COOKIE)
+    let attempt = oidc
+        .cookie(headers, StepCookie::Login)
         .and_then(LoginAttempt::from_cookie)
         .filter(|attempt| query.state.as_deref() == Some(&attempt.state))
         .ok_or(SignInError::LoginExpired)?;
-    if let Some(error) = query.error {
-        let error = known_error_code(&error);
-        warn!(error, "single sign-on: the provider answered with an error");
-        return Err(if error == "access_denied" {
-            SignInError::ProviderDenied
-        } else {
-            SignInError::ProviderRejected
-        });
-    }
-    let code = query.code.ok_or(SignInError::ProviderRejected)?;
+    let code = match (query.error, query.code) {
+        (None, Some(code)) => code,
+        (error, _) => return Err(provider_error(error.as_deref())),
+    };
 
     let _slot = oidc.callbacks.try_acquire().map_err(|_| {
-        warn!("single sign-on refused: too many sign-ins wait for the provider");
+        if let Some(suppressed) = warn_due(&OVERLOADED_WARN) {
+            warn!(
+                suppressed,
+                "single sign-on refused: too many sign-ins wait for the provider"
+            );
+        }
         SignInError::ServerUnavailable
     })?;
     await_recovery_barrier(&state.shard)
@@ -206,6 +200,25 @@ async fn sign_in(
     let claims = oidc.provider.claims(&code, &attempt, &oidc.policy).await?;
     let username = oidc.policy.username(&claims)?;
     issue_token(state, username, started_at_op)
+}
+
+/// Why the provider sent the browser back without a code. A redirect cannot
+/// carry a status, so RFC 6749 has codes for what would be a 500 or a 503.
+fn provider_error(error: Option<&str>) -> SignInError {
+    let error = error.map_or("none", known_error_code);
+    if let Some(suppressed) = warn_due(&PROVIDER_ERROR_WARN) {
+        warn!(
+            error,
+            suppressed, "single sign-on: the provider sent no code"
+        );
+    } else {
+        debug!(error, "single sign-on: the provider sent no code");
+    }
+    match error {
+        "access_denied" => SignInError::ProviderDenied,
+        "server_error" | "temporarily_unavailable" => SignInError::ProviderUnavailable,
+        _ => SignInError::ProviderRejected,
+    }
 }
 
 /// Issue a token for the active, non-root user named `username` in the
@@ -228,7 +241,7 @@ fn issue_token(
             | AccountRejection::CriticalOptions => SignInError::UserNotAllowed,
         })
     })?;
-    let token = issue_sso_token(state, user_id, &credential).map_err(|error| {
+    let token = issue_sso_token(state, user_id, credential).map_err(|error| {
         warn!(%error, user_id, "single sign-on: cannot issue a token");
         SignInError::ServerUnavailable
     })?;

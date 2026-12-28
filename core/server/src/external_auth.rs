@@ -39,6 +39,7 @@ use futures::StreamExt;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::dispatch::login_error::LoginRegisterError;
 
@@ -108,11 +109,7 @@ pub fn log_callout_refusal(
     credential_type: ExternalAuthCredentialType,
     transport_client_id: Option<u128>,
 ) {
-    let throttle = refusal.throttle();
-    let mut state = throttle.get();
-    let due = state.record(Instant::now(), REFUSAL_WARN_INTERVAL);
-    throttle.set(state);
-    if let Some(suppressed) = due {
+    if let Some(suppressed) = warn_due(refusal.throttle()) {
         tracing::warn!(
             transport_client_id,
             credential_type = %credential_type,
@@ -130,14 +127,25 @@ pub fn log_callout_refusal(
     }
 }
 
+/// Whether a warning behind `throttle` is due on this thread, at most one per
+/// [`REFUSAL_WARN_INTERVAL`]: `Some` holds how many were left out since the
+/// last one. For warnings that a client can cause without credentials.
+pub fn warn_due(throttle: &'static LocalKey<Cell<WarnThrottle>>) -> Option<u64> {
+    let mut state = throttle.get();
+    let due = state.record(Instant::now(), REFUSAL_WARN_INTERVAL);
+    throttle.set(state);
+    due
+}
+
+/// Limits how often one kind of warning is logged, see [`warn_due`].
 #[derive(Debug, Clone, Copy)]
-struct WarnThrottle {
+pub struct WarnThrottle {
     last_warned_at: Option<Instant>,
     suppressed: u64,
 }
 
 impl WarnThrottle {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             last_warned_at: None,
             suppressed: 0,
@@ -502,7 +510,7 @@ pub async fn callout_external_auth(
             });
         }
 
-        read_capped_body(response).await
+        Ok(read_capped_body(response).await?)
     };
     let bytes = compio::time::timeout(timeout, round_trip)
         .await
@@ -514,20 +522,35 @@ pub async fn callout_external_auth(
     validate_decision(decision)
 }
 
+/// Why [`read_capped_body`] returned no body.
+#[derive(Debug, Error)]
+pub enum BodyReadError {
+    #[error("response body too large")]
+    TooLarge,
+    #[error("body read: {0}")]
+    Failed(#[from] cyper::Error),
+}
+
+impl From<BodyReadError> for ExternalAuthError {
+    fn from(error: BodyReadError) -> Self {
+        match error {
+            BodyReadError::TooLarge => Self::BadResponse(error.to_string()),
+            BodyReadError::Failed(_) => Self::HttpError(error.to_string()),
+        }
+    }
+}
+
 /// Read a response body of at most [`MAX_RESPONSE_BODY_BYTES`].
 ///
 /// # Errors
 ///
-/// Returns [`ExternalAuthError::BadResponse`] for a longer body and
-/// [`ExternalAuthError::HttpError`] when the read fails.
-pub async fn read_capped_body(response: cyper::Response) -> Result<Vec<u8>, ExternalAuthError> {
+/// Returns [`BodyReadError`] for a longer body or a failed read.
+pub async fn read_capped_body(response: cyper::Response) -> Result<Vec<u8>, BodyReadError> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES as u64)
     {
-        return Err(ExternalAuthError::BadResponse(
-            "response body too large".to_owned(),
-        ));
+        return Err(BodyReadError::TooLarge);
     }
 
     // Stream the body with a running cap so a length-less response cannot
@@ -535,11 +558,9 @@ pub async fn read_capped_body(response: cyper::Response) -> Result<Vec<u8>, Exte
     let mut buf = Vec::with_capacity(256);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ExternalAuthError::HttpError(format!("body read: {e}")))?;
+        let chunk = chunk?;
         if buf.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
-            return Err(ExternalAuthError::BadResponse(
-                "response body too large".to_owned(),
-            ));
+            return Err(BodyReadError::TooLarge);
         }
         buf.extend_from_slice(&chunk);
     }
@@ -576,7 +597,7 @@ impl std::fmt::Display for AccountRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotFound => "user not found",
-            Self::Root => "root account cannot be used for external auth",
+            Self::Root => "root account cannot sign in through an external service",
             Self::Inactive => "user account is inactive",
             Self::CredentialChanged => "account credentials changed during external verification",
             Self::CriticalOptions => "user has unrecognized critical options",
@@ -597,7 +618,7 @@ pub fn resolve_username(
 ) -> Result<(u32, CredentialProof), AccountRejection> {
     validate_provisioned_account(users.user_by_name(username), started_at_op).inspect_err(
         |reason| {
-            tracing::warn!(username, %reason, "ext-auth account rejected");
+            tracing::warn!(username, %reason, "externally verified account rejected");
         },
     )
 }

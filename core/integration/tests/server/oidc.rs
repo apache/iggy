@@ -89,6 +89,8 @@ struct TokenEndpoint(Arc<Grants>);
 
 struct Browser {
     http: Client,
+    /// What the names of the cookies start with.
+    cookie_prefix: &'static str,
 }
 
 /// A sign-in between the redirect to the provider and the callback.
@@ -229,7 +231,21 @@ impl Browser {
     fn new() -> Self {
         Self {
             http: Client::builder().redirect(Policy::none()).build().unwrap(),
+            cookie_prefix: "",
         }
+    }
+
+    /// For a server whose `public_url` uses https. The test still connects over
+    /// plain HTTP, as a proxy that ends TLS does.
+    fn behind_https() -> Self {
+        Self {
+            cookie_prefix: "__Host-",
+            ..Self::new()
+        }
+    }
+
+    fn cookie(&self, response: &Response, name: &str) -> Option<String> {
+        cookie(response, &format!("{}{name}", self.cookie_prefix))
     }
 
     async fn start_login(&self, server: SocketAddr) -> PendingLogin {
@@ -241,7 +257,9 @@ impl Browser {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         PendingLogin {
-            cookie: cookie(&response, LOGIN_COOKIE).expect("a login cookie"),
+            cookie: self
+                .cookie(&response, LOGIN_COOKIE)
+                .expect("a login cookie"),
             request: query_of(location(&response)),
         }
     }
@@ -251,7 +269,10 @@ impl Browser {
             .http
             .get(format!("http://{server}/auth/callback?{query}"));
         if let Some(cookie) = cookie {
-            request = request.header(COOKIE, format!("{LOGIN_COOKIE}={cookie}"));
+            request = request.header(
+                COOKIE,
+                format!("{}{LOGIN_COOKIE}={cookie}", self.cookie_prefix),
+            );
         }
         request.send().await.unwrap()
     }
@@ -277,7 +298,10 @@ impl Browser {
             .post(format!("http://{server}/auth/session"))
             .header(ORIGIN, origin);
         if let Some(cookie) = cookie {
-            request = request.header(COOKIE, format!("other=1; {SESSION_COOKIE}={cookie}"));
+            request = request.header(
+                COOKIE,
+                format!("other=1; {}{SESSION_COOKIE}={cookie}", self.cookie_prefix),
+            );
         }
         request.send().await.unwrap()
     }
@@ -706,9 +730,27 @@ async fn given_foreign_callback_when_received_should_refuse_it_without_asking_th
             format!("error=%3Cscript%3E&state={state}"),
             "provider_rejected",
         ),
+        (
+            "provider overloaded",
+            cookie_of(&login),
+            format!("error=temporarily_unavailable&state={state}"),
+            "provider_unavailable",
+        ),
+        (
+            "provider broken",
+            cookie_of(&login),
+            format!("error=server_error&state={state}"),
+            "provider_unavailable",
+        ),
     ] {
         let response = browser.callback(server, cookie.as_deref(), &query).await;
         assert_refused(&response, error, case);
+        // Only a callback of this sign-in may use it up.
+        assert_eq!(
+            set_cookie(&response, LOGIN_COOKIE).is_some(),
+            error != "login_expired",
+            "{case}"
+        );
     }
     assert_eq!(
         provider.calls_to("/token").await,
@@ -822,6 +864,58 @@ async fn given_required_claims_when_signing_in_should_read_userinfo_only_for_mis
     assert_refused(&response, "claim_not_allowed", "missing in both");
     let response = finish(json!({"hd": "acme.com", "sub": "user-2"})).await;
     assert_refused(&response, "invalid_id_token", "userinfo of another user");
+}
+
+#[tokio::test]
+async fn given_https_public_url_when_signing_in_should_only_take_cookies_of_the_host() {
+    const ORIGIN: &str = "https://iggy.example.com";
+    let provider = FakeProvider::start().await;
+    let mut envs = oidc_envs(&provider.server.uri());
+    envs.insert("IGGY_HTTP_OIDC_PUBLIC_URL".to_owned(), ORIGIN.to_owned());
+    let harness = start_nodes(envs, 1).await;
+    let server = harness.server().http_addr().unwrap();
+    create_user(&harness.tcp_root_client().await.unwrap(), USER).await;
+    let browser = Browser::behind_https();
+
+    let login = browser.start_login(server).await;
+    let code = provider.grant(&login, &json!({}), Signature::Valid);
+    // A sibling subdomain can plant any cookie but one with the prefix.
+    let planted = Browser::new().finish_login(server, &login, &code).await;
+    assert_refused(&planted, "login_expired", "planted login cookie");
+
+    let response = browser.finish_login(server, &login, &code).await;
+    assert_eq!(location(&response), "/ui");
+    let session = browser
+        .cookie(&response, SESSION_COOKIE)
+        .expect("a session cookie");
+    let planted = Browser::new()
+        .take_session(server, Some(&session), ORIGIN)
+        .await;
+    assert_eq!(planted.status(), StatusCode::UNAUTHORIZED);
+    let response = browser.take_session(server, Some(&session), ORIGIN).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn given_failing_key_endpoint_when_signing_in_again_should_keep_blaming_the_provider() {
+    let provider = FakeProvider::start().await;
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("<html>"))
+        .with_priority(1)
+        .mount(&provider.server)
+        .await;
+    let (_harness, server, root) = start_server(&provider).await;
+    create_user(&root, USER).await;
+    let browser = Browser::new();
+
+    for case in ["first sign-in", "sign-in inside the retry window"] {
+        let login = browser.start_login(server).await;
+        let code = provider.grant(&login, &json!({}), Signature::Valid);
+        let response = browser.finish_login(server, &login, &code).await;
+        assert_refused(&response, "provider_unavailable", case);
+    }
+    assert_eq!(provider.calls_to("/jwks").await, 1, "one fetch per window");
 }
 
 #[tokio::test]
