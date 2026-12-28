@@ -752,7 +752,9 @@ impl Preflight<'_> {
             ChainLoss::Rebuild => {}
         }
         let Some((store, layout)) = &self.store else {
-            return Err(RefusalReason::StoreUnverified);
+            return Err(RefusalReason::StoreUnverified {
+                skipped: barrier.skipped_before(local.first_kept()),
+            });
         };
         let front = local.front.ok_or(RefusalReason::MissingChain)?;
         let created_revision = copy.metadata.created_revision;
@@ -994,7 +996,7 @@ fn classify_history(
 ) -> Result<Verdict, RefusalReason> {
     let reason = match result {
         Err(
-            reason @ (RefusalReason::StoreUnverified
+            reason @ (RefusalReason::StoreUnverified { .. }
             | RefusalReason::StoreRead(_)
             | RefusalReason::SegmentUnread { .. }),
         ) => return Ok(Verdict::ChainUnverified(reason)),
@@ -1062,7 +1064,9 @@ mod tests {
     };
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::partition_initialization_path;
-    use crate::partition_helpers::tests::barrier_chains::{BARRIER, evict_the_kept_segments};
+    use crate::partition_helpers::tests::barrier_chains::{
+        BARRIER, consumer_offset_path, evict_the_kept_segments,
+    };
     use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
     use configs::server::ServerConfig;
@@ -1447,7 +1451,7 @@ mod tests {
     fn given_a_store_read_failure_when_classifying_a_rebuild_should_keep_the_copy_unverified() {
         for replicated in [true, false] {
             for reason in [
-                RefusalReason::StoreUnverified,
+                RefusalReason::StoreUnverified { skipped: None },
                 RefusalReason::SegmentUnread {
                     start: 5,
                     error: "timeout".into(),
@@ -1460,7 +1464,10 @@ mod tests {
             }
         }
         let report = PartitionsReport {
-            unverified: vec![(IggyNamespace::new(1, 1, 0), RefusalReason::StoreUnverified)],
+            unverified: vec![(
+                IggyNamespace::new(1, 1, 0),
+                RefusalReason::StoreUnverified { skipped: None },
+            )],
             ..Default::default()
         }
         .to_string();
@@ -1541,30 +1548,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = solo_config(&root);
         let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
-        let mut topology = resolve_tcp_topology(&config, None, None).unwrap();
-        topology.cluster_id = CLUSTER;
-        let preflight = Preflight {
-            config: &config,
-            topology: &topology,
-            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
-            store: None,
-        };
-        let namespace = IggyNamespace::new(1, 1, 0);
-        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
-        metadata.deleted_up_to_offset = 5;
-        metadata.first_offset_deleted = true;
-        metadata.members = Some(ReplicaSet::all(1));
-        let copy = OwnedCopy {
-            namespace,
-            metadata,
-            runtime: runtime.into(),
-            linked: false,
-            movement: None,
-            release_floor: None,
-        };
-        let mut machines = builtin_state_machines().unwrap();
 
-        let changes = match preflight.inspect_copy(&copy, &mut machines).await {
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 5)).await {
             Ok(Verdict::Repairable(changes, _)) => changes,
             Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
             Ok(_) => panic!("the copy was not inspected"),
@@ -1576,6 +1561,63 @@ mod tests {
                 .any(|change| change.contains("skips the offsets 2 to 5")),
             "{changes:?}"
         );
+    }
+
+    /// Boot would rebuild the chain of the sole copy from offset 4 or later,
+    /// and preflight reads no store. The offset file of another consumer is
+    /// damaged, and the consumer at 1 still skips at least the offsets 2 and
+    /// 3.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_chain_rebuild_is_unverified_when_a_consumer_needs_evicted_offsets_should_name_the_least_it_skips()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+        let mut record = partitions::offset_storage::encode_offset_record(1);
+        record[0] ^= 1;
+        fs::write(consumer_offset_path(&config, 9), record).unwrap();
+
+        let reason = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 3)).await {
+            Ok(Verdict::ChainUnverified(reason)) => reason,
+            Ok(_) => panic!("the copy was counted verified"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            reason.to_string().contains("skips the offsets 2 to 3"),
+            "{reason}"
+        );
+    }
+
+    /// Inspect the sole copy of a tiered topic with `runtime` under `config`
+    /// as preflight does without a store, under the truncation `watermark`.
+    async fn inspect_sole_tiered_copy(
+        config: &ServerConfig,
+        runtime: TopicRuntimeOptions,
+        watermark: u64,
+    ) -> Result<Verdict, RefusalReason> {
+        let mut topology = resolve_tcp_topology(config, None, None).unwrap();
+        topology.cluster_id = CLUSTER;
+        let preflight = Preflight {
+            config,
+            topology: &topology,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            store: None,
+        };
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
+        metadata.deleted_up_to_offset = watermark;
+        metadata.first_offset_deleted = true;
+        metadata.members = Some(ReplicaSet::all(1));
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: runtime.into(),
+            linked: false,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        preflight.inspect_copy(&copy, &mut machines).await
     }
 
     #[test]

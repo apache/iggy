@@ -246,6 +246,36 @@ async fn given_a_sole_copy_whose_watermark_covers_every_sealed_segment_when_its_
     );
 }
 
+/// As above, with the offset file of another consumer damaged. That file
+/// hides whatever offset it held, and the consumer whose offset loaded
+/// still skips the offsets of the evicted segments.
+#[compio::test]
+async fn given_a_sole_copy_with_a_damaged_offset_file_when_its_chain_is_lost_should_report_the_offsets_a_loaded_consumer_skips()
+ {
+    const DAMAGED: u32 = 9;
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+    let mut record = partitions::offset_storage::encode_offset_record(1);
+    record[0] ^= 1;
+    std::fs::write(consumer_offset_path(&config, DAMAGED), record).unwrap();
+
+    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, 1, Some(5)))
+        .await
+        .unwrap();
+
+    assert!(partition.is_some());
+    assert_eq!(
+        chain,
+        ChainRecovery::Started {
+            skipped: Some(SkippedOffsets {
+                barrier: BARRIER,
+                resume: 6,
+            }),
+        }
+    );
+}
+
 /// A consumer whose offset file boot cannot trust is absent from the
 /// offsets of the copy, so the lowest offset that the copy knows is no bound
 /// of what its consumers need.
@@ -270,7 +300,9 @@ async fn given_a_corrupt_consumer_offset_when_a_tiered_copy_boots_should_leave_i
 
         assert_eq!(
             partition.committed_offset_barrier(),
-            ConsumerBarrier::Unknown
+            ConsumerBarrier::Unknown {
+                lowest_loaded: Some(PASSED)
+            }
         );
     }
     assert!(std::fs::metadata(&damaged).is_ok());
@@ -302,7 +334,9 @@ async fn given_an_unreadable_consumer_offset_when_a_tiered_copy_boots_should_lea
 
     assert_eq!(
         partition.committed_offset_barrier(),
-        ConsumerBarrier::Unknown
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(PASSED)
+        }
     );
 }
 
@@ -547,7 +581,7 @@ async fn store_offset(config: &ServerConfig, consumer_id: u32, offset: u64) {
         .expect("store the consumer offset");
 }
 
-fn consumer_offset_path(config: &ServerConfig, consumer_id: u32) -> String {
+pub fn consumer_offset_path(config: &ServerConfig, consumer_id: u32) -> String {
     format!(
         "{}/{consumer_id}",
         solo_partitions_config(config).get_consumer_offsets_path(1, 1, 0)

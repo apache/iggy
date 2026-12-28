@@ -94,7 +94,7 @@ impl LocalFront<'_> {
         let to = self.watermark?.min(self.front?.checked_sub(1)?);
         let reason = match self.consumer_barrier {
             ConsumerBarrier::At(barrier) => ChainLostReason::BelowConsumerBarrier { barrier },
-            ConsumerBarrier::None | ConsumerBarrier::Unknown => {
+            ConsumerBarrier::None | ConsumerBarrier::Unknown { .. } => {
                 ChainLostReason::UnknownConsumerOffset
             }
         };
@@ -112,7 +112,11 @@ pub enum ConsumerBarrier {
     At(u64),
     /// The offset file of a consumer or a consumer group did not load, so
     /// the lowest offset is not known.
-    Unknown,
+    Unknown {
+        /// The lowest offset among the files that loaded, `None` while none
+        /// is stored.
+        lowest_loaded: Option<u64>,
+    },
 }
 
 impl ConsumerBarrier {
@@ -123,20 +127,22 @@ impl ConsumerBarrier {
         match self {
             Self::None => None,
             Self::At(barrier) => Some(barrier.saturating_add(1)),
-            Self::Unknown => Some(0),
+            Self::Unknown { .. } => Some(0),
         }
     }
 
     /// The offsets that the consumer with the lowest stored offset skips
-    /// when the partition serves from `resume` on. `None` when it skips
-    /// none, or while that offset is not known.
+    /// when the partition serves from `resume` on, `None` when it skips
+    /// none. While an offset file did not load, the lowest offset among
+    /// those that loaded.
     #[must_use]
     pub const fn skipped_before(self, resume: u64) -> Option<SkippedOffsets> {
         match self {
-            Self::At(barrier) if barrier.saturating_add(1) < resume => {
-                Some(SkippedOffsets { barrier, resume })
-            }
-            Self::None | Self::At(_) | Self::Unknown => None,
+            Self::At(barrier)
+            | Self::Unknown {
+                lowest_loaded: Some(barrier),
+            } if barrier.saturating_add(1) < resume => Some(SkippedOffsets { barrier, resume }),
+            Self::None | Self::At(_) | Self::Unknown { .. } => None,
         }
     }
 }

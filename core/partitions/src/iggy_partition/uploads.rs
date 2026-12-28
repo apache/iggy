@@ -452,7 +452,7 @@ where
         match self.committed_offset_barrier() {
             ConsumerBarrier::None => Some(bound),
             ConsumerBarrier::At(barrier) => Some(bound.min(barrier)),
-            ConsumerBarrier::Unknown => None,
+            ConsumerBarrier::Unknown { .. } => None,
         }
     }
 

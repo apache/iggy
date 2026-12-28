@@ -358,7 +358,12 @@ fn given_a_copy_with_peers_whose_log_holds_what_a_consumer_needs_when_deciding_s
 #[test]
 fn given_a_copy_with_peers_that_evicted_nothing_when_a_consumer_needs_offsets_below_its_log_should_decide_as_without_one()
  {
-    for barrier in [ConsumerBarrier::At(1), ConsumerBarrier::Unknown] {
+    for barrier in [
+        ConsumerBarrier::At(1),
+        ConsumerBarrier::Unknown {
+            lowest_loaded: None,
+        },
+    ] {
         let decide = |front| {
             chain_loss(&LocalFront {
                 front: Some(front),
@@ -387,7 +392,9 @@ fn given_a_copy_with_peers_and_a_consumer_offset_that_did_not_load_when_deciding
                 front: Some(front),
                 watermark: Some(20),
                 floor,
-                consumer_barrier: ConsumerBarrier::Unknown,
+                consumer_barrier: ConsumerBarrier::Unknown {
+                    lowest_loaded: Some(1),
+                },
                 stems_without_log: stems,
                 replica_count: REPLICAS,
             })
@@ -1831,4 +1838,37 @@ async fn put_segment(store: &MemoryStore, layout: &KeyLayout, start: u64, end: u
         )
         .await
         .unwrap();
+}
+
+/// A consumer whose offset loaded skips what lies below the offset that the
+/// copy serves from, whether or not another offset file loaded.
+#[test]
+fn given_an_offset_file_that_did_not_load_when_a_copy_serves_from_above_the_lowest_loaded_offset_should_report_its_skip()
+ {
+    let skipped = Some(SkippedOffsets {
+        barrier: 1,
+        resume: 6,
+    });
+    assert_eq!(ConsumerBarrier::At(1).skipped_before(6), skipped);
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(1)
+        }
+        .skipped_before(6),
+        skipped
+    );
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(5)
+        }
+        .skipped_before(6),
+        None
+    );
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: None
+        }
+        .skipped_before(6),
+        None
+    );
 }

@@ -703,7 +703,8 @@ what is left on disk:
   nothing aside again. A partition with one replica goes on as the cases below
   decide. Once it has loaded, the node logs an error that names the partition,
   the lowest stored offset and the offset the partition serves from, when that
-  consumer skips the offsets between them.
+  consumer skips the offsets between them. While an offset file did not load,
+  the error names the lowest offset among the files that loaded.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on.

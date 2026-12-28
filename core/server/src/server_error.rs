@@ -21,7 +21,8 @@ use iggy_binary_protocol::Operation;
 use iggy_common::IggyError;
 use metadata::impls::recovery::RecoveryError;
 use partitions::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, StoreViewRequest,
+    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, SkippedOffsets,
+    StoreViewRequest,
 };
 use server_common::log::LogError;
 use server_common::sharding::IggyNamespace;
@@ -1294,8 +1295,17 @@ pub(crate) enum RefusalReason {
     ChainLost(PartitionRecoveryRefusal),
     #[error("the chain rebuild could not read local anchors")]
     ChainAnchors(#[source] Box<ServerError>),
-    #[error("the required remote objects were not inspected")]
-    StoreUnverified,
+    /// The store that a rebuild of the missing chain reads was not
+    /// inspected. A rebuilt chain serves from the first offset retention
+    /// kept or later, so a stored consumer skips at least `skipped`.
+    #[error(
+        "the required remote objects were not inspected{}",
+        .skipped.map_or_else(String::new, |skipped| format!(
+            ", and a rebuilt chain serves from {} on at the earliest: {skipped}",
+            skipped.resume
+        ))
+    )]
+    StoreUnverified { skipped: Option<SkippedOffsets> },
     #[error("the chain rebuild could not read the store")]
     StoreRead(#[source] iggy_object_store::ObjectStoreError),
     #[error("the store could not verify the segment at offset {start}: {error}")]

@@ -529,14 +529,14 @@ where
         let groups_stranded = self
             .consumer_offset_capacity_for(ConsumerKind::ConsumerGroup)
             .any_stranded(|group_id| !self.consumer_group_retired(u64::from(group_id)));
-        if consumers_stranded || groups_stranded {
-            return ConsumerBarrier::Unknown;
-        }
-        KINDS
+        let lowest_loaded = KINDS
             .into_iter()
             .filter_map(|kind| self.durable_consumer_offsets.min_committed(kind))
-            .min()
-            .map_or(ConsumerBarrier::None, ConsumerBarrier::At)
+            .min();
+        if consumers_stranded || groups_stranded {
+            return ConsumerBarrier::Unknown { lowest_loaded };
+        }
+        lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
     }
 
     /// Time-expiry plus size-retention in one pass, for a partition that is not
