@@ -16,10 +16,10 @@
 // under the License.
 
 use super::{
-    INDEX_SCAN_YIELD_STRIDE, MAX_INDEX_ANCHOR_PROBE_ENTRIES, MAX_RECOVERABLE_BATCH_BYTES,
-    PartitionIdentity, PartitionRecoveryError, SCAN_WINDOW_CAPACITY, ScanScratch, batch_verifies,
-    file_scanner::FileScanner, file_scanner::read_u64_le, header_at, open_messages_file,
-    unverified_residue,
+    INDEX_SCAN_YIELD_STRIDE, IndexedSegment, MAX_INDEX_ANCHOR_PROBE_ENTRIES,
+    MAX_RECOVERABLE_BATCH_BYTES, PartitionIdentity, PartitionRecoveryError, SCAN_WINDOW_CAPACITY,
+    ScanScratch, batch_verifies, file_scanner::FileScanner, file_scanner::read_u64_le, header_at,
+    open_messages_file, unverified_residue,
 };
 
 use crate::IggyIndex;
@@ -56,6 +56,7 @@ pub(super) struct IndexAnchorSearch {
 pub(super) struct IndexValidation {
     pub(super) structurally_consistent: bool,
     pub(super) mappings_match: bool,
+    pub(super) max_timestamp: u64,
 }
 
 /// Windowed log-header reader used while validating sparse index mappings.
@@ -66,26 +67,30 @@ struct IndexLogScanner<'scan> {
     file: &'scan DataFile,
     path: &'scan str,
     file_len: u64,
+    durable_segments: bool,
     window: &'scan mut ReadWindow,
     window_start: u64,
+    next_position: u64,
+    max_timestamp: u64,
 }
 
 impl<'scan> IndexLogScanner<'scan> {
     fn new(
-        identity: PartitionIdentity<'scan>,
+        segment: &IndexedSegment<'scan>,
         file: &'scan DataFile,
-        path: &'scan str,
-        file_len: u64,
         window: &'scan mut ReadWindow,
     ) -> Self {
         window.clear();
         Self {
-            identity,
+            identity: segment.identity,
             file,
-            path,
-            file_len,
+            path: segment.messages_path,
+            file_len: segment.messages_size,
+            durable_segments: segment.durable_segments,
             window,
             window_start: 0,
+            next_position: 0,
+            max_timestamp: 0,
         }
     }
 
@@ -95,14 +100,44 @@ impl<'scan> IndexLogScanner<'scan> {
         timestamp: u64,
         position: u64,
     ) -> Result<bool, PartitionRecoveryError> {
+        // A durable segment's checksum walk starts at the last index entry.
+        // Earlier chunks can contain newer timestamps between entries.
+        if !self.durable_segments {
+            self.next_position = position;
+        }
+        while self.next_position <= position {
+            let start = self.next_position;
+            let Some(header) = self.header_at(start).await? else {
+                return Ok(false);
+            };
+            self.next_position += header.batch_length;
+            if header.message_count > 0 {
+                self.max_timestamp = self.max_timestamp.max(header.base_timestamp);
+            }
+            if start == position {
+                return Ok(header.message_count > 0
+                    && header.base_offset == offset
+                    && header.base_timestamp == timestamp);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn header_at(
+        &mut self,
+        position: u64,
+    ) -> Result<Option<BatchHeader>, PartitionRecoveryError> {
         let Some(header_end) = position.checked_add(COMMAND_HEADER_SIZE as u64) else {
-            return Ok(false);
+            return Ok(None);
         };
         if header_end > self.file_len {
-            return Ok(false);
+            return Ok(None);
         }
         let window_end = self.window_start + self.window.as_slice().len() as u64;
         if position < self.window_start || header_end > window_end {
+            if window_end > 0 {
+                yield_to_reactor().await;
+            }
             let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
                 .unwrap_or(SCAN_WINDOW_CAPACITY);
             self.window
@@ -125,16 +160,13 @@ impl<'scan> IndexLogScanner<'scan> {
         }
         let at = usize::try_from(position - self.window_start).unwrap_or(0);
         Ok(
-            BatchHeader::decode(&self.window.as_slice()[at..at + COMMAND_HEADER_SIZE]).is_ok_and(
-                |header| {
+            BatchHeader::decode(&self.window.as_slice()[at..at + COMMAND_HEADER_SIZE])
+                .ok()
+                .filter(|header| {
                     header.partition_id == self.identity.partition_id as u64
-                        && header.base_offset == offset
-                        && header.base_timestamp == timestamp
-                        && header.message_count > 0
-                        && header.total_size() as u64 <= MAX_RECOVERABLE_BATCH_BYTES
-                        && position.saturating_add(header.total_size() as u64) <= self.file_len
-                },
-            ),
+                        && header.batch_length <= MAX_RECOVERABLE_BATCH_BYTES
+                        && header.batch_length <= self.file_len - position
+                }),
         )
     }
 }
@@ -316,24 +348,24 @@ async fn read_index_entry(
 /// another segment is not merely unused. Logged here, where the entry is
 /// known, and the caller rebuilds the index from the log.
 ///
-/// Timestamp MONOTONICITY is deliberately not required: a primary clock rewind
-/// across a restart can legitimately regress persisted `base_timestamp` today,
-/// and the lower-bound searches degrade gracefully on a non-monotone run. Each
-/// individual entry must still equal the batch timestamp it indexes, or a
-/// timestamp lookup can seek to an unrelated valid batch and skip data.
+/// Older logs may have a regressing `base_timestamp` after a clock rewind.
+/// Each entry must still equal the batch timestamp it indexes.
 ///
 /// Runs on EVERY clean boot over the whole index, and a window holds tens of
 /// thousands of entries, so the per-read yield the walks rely on is far too
 /// coarse here: yields every [`INDEX_SCAN_YIELD_STRIDE`] entries instead.
 pub(super) async fn index_is_consistent(
-    identity: PartitionIdentity<'_>,
-    index_path: &str,
-    messages_path: &str,
-    start_offset: u64,
-    entry_count: u64,
-    messages_size: u64,
+    segment: IndexedSegment<'_>,
     scratch: &mut ScanScratch,
 ) -> Result<IndexValidation, PartitionRecoveryError> {
+    let IndexedSegment {
+        identity,
+        index_path,
+        messages_path,
+        start_offset,
+        entry_count,
+        ..
+    } = segment;
     let (index_file, messages_file) =
         open_validation_files(identity, index_path, messages_path).await?;
     let ScanScratch {
@@ -341,13 +373,7 @@ pub(super) async fn index_is_consistent(
         spill: log_window,
         ..
     } = scratch;
-    let mut log_scanner = IndexLogScanner::new(
-        identity,
-        &messages_file,
-        messages_path,
-        messages_size,
-        log_window,
-    );
+    let mut log_scanner = IndexLogScanner::new(&segment, &messages_file, log_window);
     let per_chunk_entries = SCAN_WINDOW_CAPACITY / IGGY_INDEX_SIZE;
     let mut previous: Option<(u64, u64)> = None;
     let mut mappings_match = true;
@@ -388,6 +414,7 @@ pub(super) async fn index_is_consistent(
                 return Ok(IndexValidation {
                     structurally_consistent: false,
                     mappings_match: false,
+                    max_timestamp: 0,
                 });
             }
 
@@ -422,6 +449,7 @@ pub(super) async fn index_is_consistent(
     Ok(IndexValidation {
         structurally_consistent: true,
         mappings_match,
+        max_timestamp: log_scanner.max_timestamp,
     })
 }
 
