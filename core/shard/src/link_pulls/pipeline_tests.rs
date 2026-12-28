@@ -54,7 +54,7 @@ fn not_read() -> FetchedPartition {
 
 fn answered(partition: FetchedPartition) -> Answer {
     Answer::Fetched {
-        fetched: Box::new(partition),
+        fetched: partition,
         waited: false,
         session: peer_session(1, 1),
     }
