@@ -515,13 +515,21 @@ where
     /// not known while a key is stranded, with a file that boot could not
     /// load or that a delete could not remove, until a store or a delete of
     /// that key applies: a peer may hold any offset for it.
+    ///
+    /// The stranded key of a group that the installed catalog retires bounds
+    /// nothing, since group ids are never reused and no store or delete of
+    /// it follows. Its file stays on disk.
     #[must_use]
     pub fn committed_offset_barrier(&self) -> ConsumerBarrier {
         const KINDS: [ConsumerKind; 2] = [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup];
-        if KINDS
-            .into_iter()
-            .any(|kind| self.consumer_offset_capacity_for(kind).stranded_count() > 0)
-        {
+        let consumers_stranded = self
+            .consumer_offset_capacity_for(ConsumerKind::Consumer)
+            .stranded_count()
+            > 0;
+        let groups_stranded = self
+            .consumer_offset_capacity_for(ConsumerKind::ConsumerGroup)
+            .any_stranded(|group_id| !self.consumer_group_retired(u64::from(group_id)));
+        if consumers_stranded || groups_stranded {
             return ConsumerBarrier::Unknown;
         }
         KINDS

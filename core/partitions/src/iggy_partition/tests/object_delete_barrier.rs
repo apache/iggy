@@ -444,3 +444,42 @@ async fn given_a_consumer_offset_that_did_not_load_when_the_primary_deletes_shou
     Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
     assert_eq!(store.keys(), Vec::<String>::new());
 }
+
+/// Boot could not load the offset file of a consumer group, and metadata
+/// then deleted the group. Its id is never used again, so no store or delete
+/// of its offset ends the hold, and once the installed catalog retires it,
+/// the offset bounds nothing.
+#[compio::test]
+async fn given_a_group_offset_that_did_not_load_when_its_group_is_retired_should_let_the_primary_delete()
+ {
+    const GROUP: u32 = 5;
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = partition.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        partition.note_segment_uploaded(&next.record);
+    }
+    let watermark = SEALED[1].1;
+    assert!(partition.seed_stranded_consumer_offset(ConsumerKind::ConsumerGroup, GROUP));
+    Box::pin(enforce(&mut partition, watermark)).await;
+    lead(&mut partition);
+    let deleter = deleter_of(&store);
+    let incarnation = partition.created_revision();
+    let catalog = |live_group_ids| RetireConsumerGroupOwnersRequest {
+        incarnation,
+        metadata_op: 1,
+        next_group_id: u64::from(GROUP) + 1,
+        live_group_ids,
+    };
+
+    partition.owner_retirement = Some(catalog(vec![u64::from(GROUP)]));
+    Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
+    for (start_offset, _) in SEALED {
+        assert!(holds(&store, start_offset), "segment {start_offset}");
+    }
+
+    partition.owner_retirement = Some(catalog(Vec::new()));
+    Box::pin(delete_passes(&mut partition, &deleter, watermark)).await;
+    assert_eq!(store.keys(), Vec::<String>::new());
+}

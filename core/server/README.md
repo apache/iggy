@@ -663,7 +663,9 @@ only up to the lowest offset a consumer or a consumer group stored on the
 primary. While the offset file of one of them did not load at boot, the
 primary deletes no object, since a peer may keep a segment for that offset.
 Boot keeps such a file, torn or corrupt ones included, until a store or a
-delete of its consumer replaces it.
+delete of its consumer replaces it. The file of a consumer group that
+metadata deleted holds nothing back once the partition retires that group,
+and it stays on disk.
 
 The manifest names the primary that wrote it: the `cluster_uid` of the
 cluster and the view of the partition's consensus group. A primary replaces
