@@ -256,8 +256,9 @@ Boot rules:
   truncation or deletion. A partition with no local data is never rebuilt from the store. Only the
   chain records which segments the consumer barrier kept below that truncation, so a replicated
   partition whose barrier lies below it is refused and rebuilt from its peers when its first local
-  segment starts above the offset after the barrier. An offset that did not load counts as lying
-  below every segment.
+  segment starts above the offset after the barrier and a floor or a leftover `.index` or `.anchor`
+  shows that a segment left its disk. An offset that did not load counts as lying below every
+  segment.
 - A marker of another incarnation is quarantined with the partition. Quarantine, converge and the
   install sweep handle the chain file beside the other partition files.
 

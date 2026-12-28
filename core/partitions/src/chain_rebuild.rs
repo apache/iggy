@@ -381,7 +381,10 @@ impl fmt::Display for ChainLostReason {
 ///
 /// A copy with peers is refused while a stored consumer may still read
 /// offsets below its local log, see [`LocalFront::missing_for_consumers`],
-/// for a state transfer from a peer that kept its chain. A sole copy decides
+/// and a segment may have left its disk, for a state transfer from a peer
+/// that kept its chain. Without a tiered floor and without an `.index` or an
+/// `.anchor` left behind, the copy evicted nothing, so its lost chain
+/// recorded no segment that retention kept off its disk. A sole copy decides
 /// as if no consumer were stored, and such a consumer goes on past them.
 ///
 /// An eviction needs an applied floor advance, and leaves the `.index` and
@@ -400,7 +403,9 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
             reason: ChainLostReason::NoLocalLog,
         });
     };
+    let evicted = local.floor.is_some() || !local.stems_without_log.is_empty();
     if local.replica_count > 1
+        && evicted
         && let Some(lost) = local.missing_for_consumers()
     {
         return ChainLoss::Refuse(lost);

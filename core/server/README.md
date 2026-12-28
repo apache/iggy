@@ -690,10 +690,12 @@ what is left on disk:
   only the segments that were uploaded, never everything that was
   acknowledged, so it never stands in for a lost log.
 - A consumer or a consumer group stored an offset below the truncation that
-  metadata committed, and the first `.log` starts above the offset after it:
-  retention kept the segments that end above that offset, and only the chain
-  recorded which of them left the disk. An offset file that did not load
-  counts as an offset below every `.log`. A replicated partition sets its
+  metadata committed, the first `.log` starts above the offset after it, and
+  the partition has a tiered floor or an `.index` or `.anchor` left without
+  its `.log`: retention kept the segments that end above that offset, and
+  only the chain recorded which of them left the disk. Without such a trace
+  nothing left the disk, and the chain recorded none of them. An offset file
+  that did not load counts as an offset below every `.log`. A replicated partition sets its
   files aside and rejoins by state transfer from a peer that kept its chain.
   It is not judged again while it waits for that transfer, so a restart sets
   nothing aside again. A partition with one replica goes on as the cases below

@@ -321,10 +321,10 @@ fn given_a_consumer_at_or_above_the_watermark_when_deciding_should_decide_as_wit
     }
 }
 
-/// Tiering just turned on, so no copy wrote a chain yet. The local log
-/// starts at or below the offset after the barrier, so it holds every
-/// segment retention kept for the consumer, and only a front above that
-/// offset is refused, for the offsets below it.
+/// A copy evicted up to the floor 20. The local log starts at or below the
+/// offset after the barrier, so it holds every segment retention kept for
+/// the consumer, and only a front above that offset is refused, for the
+/// offsets below it.
 #[test]
 fn given_a_copy_with_peers_whose_log_holds_what_a_consumer_needs_when_deciding_should_decide_as_without_one()
  {
@@ -332,7 +332,7 @@ fn given_a_copy_with_peers_whose_log_holds_what_a_consumer_needs_when_deciding_s
         chain_loss(&LocalFront {
             front: Some(front),
             watermark: Some(3),
-            floor: None,
+            floor: Some(20),
             consumer_barrier: ConsumerBarrier::At(1),
             stems_without_log: &[],
             replica_count: REPLICAS,
@@ -351,30 +351,57 @@ fn given_a_copy_with_peers_whose_log_holds_what_a_consumer_needs_when_deciding_s
     );
 }
 
+/// Tiering just turned on, so no copy wrote a chain yet, and none has a
+/// tiered floor or an `.index` or `.anchor` without its `.log`: nothing left
+/// the disk, so no chain recorded a segment kept for the consumer, and every
+/// copy would be refused alike.
+#[test]
+fn given_a_copy_with_peers_that_evicted_nothing_when_a_consumer_needs_offsets_below_its_log_should_decide_as_without_one()
+ {
+    for barrier in [ConsumerBarrier::At(1), ConsumerBarrier::Unknown] {
+        let decide = |front| {
+            chain_loss(&LocalFront {
+                front: Some(front),
+                watermark: Some(3),
+                floor: None,
+                consumer_barrier: barrier,
+                stems_without_log: &[],
+                replica_count: REPLICAS,
+            })
+        };
+        assert_eq!(decide(3), ChainLoss::Fresh, "{barrier:?}");
+        assert_eq!(decide(4), ChainLoss::Fresh, "{barrier:?}");
+        assert_eq!(decide(10), ChainLoss::Fresh, "{barrier:?}");
+    }
+}
+
 /// An offset file that did not load may hold any offset, so a copy with
-/// peers is refused while its local log starts above the first one.
+/// peers that evicted is refused while its local log starts above the first
+/// offset.
 #[test]
 fn given_a_copy_with_peers_and_a_consumer_offset_that_did_not_load_when_deciding_should_refuse_a_log_above_the_first_offset()
  {
-    let decide = |front| {
-        chain_loss(&LocalFront {
-            front: Some(front),
-            watermark: Some(20),
-            floor: None,
-            consumer_barrier: ConsumerBarrier::Unknown,
-            stems_without_log: &[],
-            replica_count: REPLICAS,
-        })
-    };
-    assert_eq!(decide(0), ChainLoss::Fresh);
-    assert_eq!(
-        decide(10),
-        ChainLoss::Refuse(lost(0, 9, ChainLostReason::UnknownConsumerOffset))
-    );
-    assert_eq!(
-        decide(30),
-        ChainLoss::Refuse(lost(0, 20, ChainLostReason::UnknownConsumerOffset))
-    );
+    for (floor, stems) in [(Some(20), &[][..]), (None, &[5][..])] {
+        let decide = |front| {
+            chain_loss(&LocalFront {
+                front: Some(front),
+                watermark: Some(20),
+                floor,
+                consumer_barrier: ConsumerBarrier::Unknown,
+                stems_without_log: stems,
+                replica_count: REPLICAS,
+            })
+        };
+        assert_eq!(decide(0), ChainLoss::Fresh);
+        assert_eq!(
+            decide(10),
+            ChainLoss::Refuse(lost(0, 9, ChainLostReason::UnknownConsumerOffset))
+        );
+        assert_eq!(
+            decide(30),
+            ChainLoss::Refuse(lost(0, 20, ChainLostReason::UnknownConsumerOffset))
+        );
+    }
 }
 
 /// A sole copy has no peer to take the chain from.
