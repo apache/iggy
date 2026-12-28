@@ -2165,12 +2165,14 @@ For each partition of each `geo_link` topic that the lost cluster held:
   later is never past the cutover. With it set, the recovery takes what such a shadow committed
   as a tail like any other, and reports the loss of what commits past the cutover. The reason in
   the report and the log names the node that served the read and its answer to the question.
-- **The origin and its peers need 0.10.1-edge.19 or later**, replica wire revision 26, before the
-  origin loses its disks. Peers on 0.10.1-edge.16 or earlier neither refuse to name a shadow whose
-  primary holds batches it did not commit, nor stop taking the lost cluster's segments from its
-  bucket once asked, so a recovery can restart a partition below what their shadows hold. An
-  origin on such a build records no peer that pulls its topics either, see
-  [Upgrade from replica wire revision 23 to 26](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-26).
+- **The origin and its peers need 0.10.1-edge.19 on replica wire revision 29 or later** before
+  the origin loses its disks. Earlier development builds of 0.10.1-edge.19 report revision 26
+  and lack these safeguards, so check both values with `iggy-server --build-identity`. Peers on
+  0.10.1-edge.16 or earlier neither refuse to name a shadow whose primary holds batches it did
+  not commit, nor stop taking the lost cluster's segments from its bucket once asked, so a
+  recovery can restart a partition below what their shadows hold. An origin on such a build
+  records no peer that pulls its topics either, see
+  [Upgrade from replica wire revision 26 to 29](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-29).
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
