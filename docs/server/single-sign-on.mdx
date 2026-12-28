@@ -7,12 +7,26 @@ On master (edge builds), the server can sign users in to the embedded [Web UI](/
 
 The provider only proves who signs in. The user must already exist in Iggy, and their permissions stay in Iggy. The server does not create users, and it does not read permissions from the provider.
 
-The sign-in page of the Web UI then shows a button with the name of the provider, below the username and password.
+When it is on, the sign-in page of the Web UI shows a button with the name of the provider, below the username and password.
+
+## What you can use
+
+Any provider that supports OpenID Connect discovery works, such as Okta, Microsoft Entra ID, Keycloak, Google, Auth0 or GitLab. A server uses one provider at a time.
+
+Providers that offer only OAuth, such as GitHub, and SAML or LDAP directories do not work directly. Put an identity broker such as Keycloak in front of them, and connect Iggy to the broker.
 
 ## Set it up
 
 1. Register a web application at the provider. Set its redirect URL to `<public_url>/auth/callback`, for example `https://iggy.example.com/auth/callback`.
-2. Create an Iggy user for each person, named exactly like the claim that `username_claim` selects. The user must be active. The root user cannot sign in this way.
+2. Create an Iggy user for each person, named exactly like the claim that `username_claim` selects, and give it the permissions that the person needs. The root user cannot sign in this way.
+
+```bash
+iggy -u iggy -p "$IGGY_ROOT_PASSWORD" user create ana@example.com "$(openssl rand -hex 32)" \
+  --global-permissions read_streams,read_topics,poll_messages
+```
+
+Every Iggy user has a password. A random one that nobody keeps, as in this example, leaves single sign-on as the only way in.
+
 3. Configure the server:
 
 ```toml
@@ -28,7 +42,15 @@ public_url = "https://iggy.example.com"
 username_claim = "email"
 ```
 
-Set the client secret with `IGGY_HTTP_OIDC_CLIENT_SECRET` rather than in the file. Leave it empty for a public client. The server uses PKCE in both cases.
+4. Set the client secret in the environment and start the server:
+
+```bash
+export IGGY_HTTP_OIDC_CLIENT_SECRET=your-client-secret
+```
+
+5. Open `<public_url>/ui` and select the button of the provider, for example **Sign in with Okta**.
+
+Keep the client secret out of the config file. A public client has none, so skip step 4 for it. The server uses PKCE in both cases.
 
 The server sends the secret with `client_secret_basic` when the discovery document of the provider lists that method, or lists none at all. Otherwise it uses `client_secret_post`. It supports no other method. If the provider asks for a method when you register the client, and it supports both, select `client_secret_basic`.
 
@@ -56,9 +78,9 @@ The provider must sign ID tokens with an RSA key, or with an EC key for `ES256` 
 
 A finished sign-in gives the Web UI a normal Iggy access token, which lasts for `http.jwt.access_token_expiry`. It cannot be refreshed. A user whom the provider disabled can therefore keep using Iggy until the token expires. To end the access at once, deactivate the Iggy user.
 
-A sign-out from the Web UI ends the Iggy session only. The session at the provider stays open, so the next single sign-on can finish without a password.
-
 Because of this, the server does not start with single sign-on enabled and `access_token_expiry` set to never expire. It also does not start when `http.jwt.not_before` is longer than `http.jwt.clock_skew`, because the Web UI needs a token that is valid at once.
+
+A sign-out from the Web UI ends the Iggy session only. The session at the provider stays open, so the next single sign-on can finish without a password.
 
 Disabling a user at the provider does not revoke other credentials of the Iggy user. The password still works, and so does a personal access token, which the user can create after a single sign-on too. Deactivate or delete the Iggy user when a person leaves.
 
