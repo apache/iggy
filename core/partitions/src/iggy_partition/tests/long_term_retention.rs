@@ -22,6 +22,7 @@ use super::placed_batches::{
     whole_and_placed_in,
 };
 use super::remote_poll::{layout, polled_all, polled_all_reading};
+use super::retention::{CONSUMER_ID, seed_consumer_offset};
 use super::*;
 use crate::long_term::{TRIM_SEGMENTS, TrimSegments};
 use crate::placed_read::LONG_TERM_SEGMENTS_PER_POLL;
@@ -92,13 +93,6 @@ const A_SECOND_APART: [(u64, u64); 4] = [
     (4 * ONE_SECOND_MICROS, 100),
 ];
 
-fn commit_consumer_offset(partition: &IggyPartition<IggyMessageBus>, offset: u64) {
-    partition.consumer_offsets.borrow_mut().insert(
-        7,
-        ConsumerOffset::new(ConsumerKind::Consumer, 7, offset, String::new()),
-    );
-}
-
 fn apply_trim(partition: &mut IggyPartition<IggyMessageBus>, up_to_offset: u64, op: u64) {
     let payload = TrimSegments { up_to_offset }.encode();
     let applied = partition
@@ -168,11 +162,11 @@ async fn given_a_consumer_behind_the_expired_segments_when_deciding_should_stop_
         || partition.long_term_retention_end(at(10 * ONE_SECOND_MICROS), one_second(), Some(0));
     assert_eq!(decide(), Some(29));
 
-    commit_consumer_offset(&partition, 19);
+    seed_consumer_offset(&partition, CONSUMER_ID, 19);
     assert_eq!(decide(), Some(19));
-    commit_consumer_offset(&partition, 18);
+    seed_consumer_offset(&partition, CONSUMER_ID, 18);
     assert_eq!(decide(), Some(9));
-    commit_consumer_offset(&partition, 8);
+    seed_consumer_offset(&partition, CONSUMER_ID, 8);
     assert_eq!(decide(), None);
 }
 

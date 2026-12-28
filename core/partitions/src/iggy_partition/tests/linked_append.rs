@@ -290,6 +290,32 @@ async fn given_a_partition_no_link_feeds_when_a_linked_batch_arrives_should_refu
 }
 
 #[compio::test]
+async fn given_a_linked_request_when_the_client_is_external_should_refuse_it_before_projection() {
+    let mut partition = linked_partition();
+    let request = linked_request(
+        partition.namespace(),
+        partition.created_revision(),
+        0,
+        &origin_batch(0, 1),
+    )
+    .unwrap()
+    .transmute_header(|original, header: &mut RoutedRequestHeader| {
+        *header = RoutedRequestHeader {
+            client: 1,
+            ..original
+        };
+    });
+
+    assert_eq!(
+        partition
+            .on_linked_request(request, LinkedGap::Refuse, None)
+            .await,
+        Err(LinkedAppendError::NotLinkedBatch)
+    );
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
+}
+
+#[compio::test]
 async fn given_a_linked_partition_when_a_client_sends_should_refuse_the_send() {
     let mut partition = linked_partition();
     append_committed(&mut partition, &[origin_batch(0, 2)]).await;
