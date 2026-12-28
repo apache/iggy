@@ -55,7 +55,7 @@ public sealed partial class NativeRecoveryTests
                 waiting = Task.Run(async () =>
                 {
                     var operation = client.Mutations.EnterAsync(MutationLane.Metadata, CommandCodes.CREATE_STREAM_CODE,
-                        ReadOnlyMemory<byte>.Empty, default, true, generation, cancellation.Token);
+                        ReadOnlyMemory<byte>.Empty, default, true, generation, cancellation.Token).AsTask();
                     admitted.Set();
                     await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
                 }, cancellation.Token);
@@ -741,7 +741,7 @@ public sealed partial class NativeRecoveryTests
     }
 
     [Fact]
-    public async Task given_session_recovery_with_an_invalid_ca_file_should_stop_recovery_and_fail_calls()
+    public async Task given_session_recovery_when_ca_file_is_invalid_should_stop_recovery_and_fail_calls()
     {
         var badCaPath = Path.Combine(Path.GetTempPath(), $"iggy-bad-ca-{Guid.NewGuid():N}.pem");
         await File.WriteAllTextAsync(badCaPath, "not-a-valid-pem-certificate", TestContext.Current.CancellationToken);
@@ -776,7 +776,7 @@ public sealed partial class NativeRecoveryTests
             await cluster.UntilAsync(() => client.State == ConnectionState.Disconnected);
             using var callLimit = CancellationTokenSource.CreateLinkedTokenSource(cluster.Token);
             callLimit.CancelAfter(TimeSpan.FromSeconds(2));
-            await Assert.ThrowsAsync<NotConnectedException>(() => StoreAsync(client, callLimit.Token));
+            await Assert.ThrowsAsync<InvalidCertificatePathException>(() => StoreAsync(client, callLimit.Token));
             Assert.False(callLimit.IsCancellationRequested);
         }
         finally

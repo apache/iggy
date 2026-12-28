@@ -64,17 +64,19 @@ public partial class IggyConsumer : IAsyncDisposable
     private readonly IIggyClient _client;
     private readonly IggyConsumerConfig _config;
     private readonly EventAggregator<ConsumerErrorEventArgs> _consumerErrorEvents;
-    private readonly AsyncLocal<TaskCompletionSource?> _currentHandling = new();
+    private readonly AsyncLocal<long> _currentHandlingId = new();
     private readonly SemaphoreSlim _initialization = new(1, 1);
     private readonly ILogger<IggyConsumer> _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly object _shutdownGate = new();
 
-    private TaskCompletionSource? _handling;
+    private long _nextHandlingId;
+    private long _activeHandlingId;
+    private TaskCompletionSource? _handlingDone;
     private TaskCompletionSource? _shutdown;
     private bool _selfShutdown;
-    private CancellationToken _selfShutdownToken;
+    private CancellationTokenSource? _selfShutdownTokenSource;
     private PartitionReader? _reader;
     private PolledMessages? _currentBatch;
     private int _nextMessageIndex;
@@ -228,30 +230,32 @@ public partial class IggyConsumer : IAsyncDisposable
         CountProcessed();
         while (await NextBatchAsync(ct) is { } batch)
         {
-            while (CanDeliver(batch))
+            var messages = batch.Messages;
+            var count = messages.Count;
+            while (_nextMessageIndex < count && ReferenceEquals(Volatile.Read(ref _currentBatch), batch))
             {
                 if (ct.IsCancellationRequested || IsDisposed)
                 {
                     yield break;
                 }
 
-                var index = _nextMessageIndex++;
-                var message = batch.Messages[index];
-                var checkpoint = batch.CheckpointAt(index)!;
-                if (!Reader.TryDeliverMessage(checkpoint, index == batch.Messages.Count - 1))
+                var index = _nextMessageIndex;
+                var message = messages[index];
+                if (!Reader.TryAdvanceStreamedMessage(batch, message.Header.Offset, index == count - 1))
                 {
-                    yield break;
+                    break;
                 }
+                _nextMessageIndex = index + 1;
                 yield return new ReceivedMessage
                 {
                     Message = message,
                     CurrentOffset = message.Header.Offset,
                     PartitionId = batch.PartitionId,
                     Context = batch.Context,
-                    Checkpoint = checkpoint
+                    LazyCheckpointStamp = batch.Stamp
                 };
-                CountProcessed();
             }
+            CountProcessed();
         }
     }
 
@@ -280,9 +284,9 @@ public partial class IggyConsumer : IAsyncDisposable
             {
                 var index = _nextMessageIndex;
                 var message = batch.Messages[index];
-                var checkpoint = batch.CheckpointAt(index)!;
+                var offset = message.Header.Offset;
                 var endsBatch = index == batch.Messages.Count - 1;
-                var handling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                long handlingId;
                 lock (_shutdownGate)
                 {
                     if (ct.IsCancellationRequested || _state == StateShutDown)
@@ -290,28 +294,34 @@ public partial class IggyConsumer : IAsyncDisposable
                         return;
                     }
 
-                    _handling = handling;
+                    handlingId = ++_nextHandlingId;
+                    _activeHandlingId = handlingId;
                 }
 
                 _nextMessageIndex = index + 1;
-                _currentHandling.Value = handling;
+                _currentHandlingId.Value = handlingId;
                 Exception? handlerError = null;
                 TaskCompletionSource? selfShutdownTcs = null;
-                CancellationToken selfShutdownToken = default;
+                CancellationTokenSource? selfShutdownCts = null;
+                TaskCompletionSource? handlingDone = null;
                 try
                 {
-                    Reader.TryDeliverMessage(checkpoint, endsBatch, streamed: false);
+                    if (!Reader.TryDeliverMessage(batch, offset, endsBatch, streamed: false))
+                    {
+                        _nextMessageIndex = index;
+                        return;
+                    }
                     await handler(new ReceivedMessage
                     {
                         Message = message,
-                        CurrentOffset = message.Header.Offset,
+                        CurrentOffset = offset,
                         PartitionId = batch.PartitionId,
                         Context = batch.Context,
-                        Checkpoint = checkpoint
+                        LazyCheckpointStamp = batch.Stamp
                     }, ct);
                     if (_config.PollOptions.Commit.Settings?.After == CommitAfter.Processing)
                     {
-                        Reader.CountDelivered(checkpoint, 1, endsBatch);
+                        Reader.CountDelivered(batch, offset, 1, endsBatch);
                     }
                 }
                 catch (Exception error)
@@ -325,44 +335,55 @@ public partial class IggyConsumer : IAsyncDisposable
                 }
                 finally
                 {
-                    _currentHandling.Value = null;
+                    _currentHandlingId.Value = 0;
                     lock (_shutdownGate)
                     {
-                        if (ReferenceEquals(_handling, handling))
+                        if (_activeHandlingId == handlingId)
                         {
-                            _handling = null;
+                            _activeHandlingId = 0;
+                            handlingDone = _handlingDone;
+                            _handlingDone = null;
                         }
 
                         if (_selfShutdown)
                         {
                             _selfShutdown = false;
                             selfShutdownTcs = _shutdown;
-                            selfShutdownToken = _selfShutdownToken;
+                            selfShutdownCts = _selfShutdownTokenSource;
+                            _selfShutdownTokenSource = null;
                         }
                     }
 
-                    handling.TrySetResult();
+                    handlingDone?.TrySetResult();
                 }
 
                 if (selfShutdownTcs is not null)
                 {
-                    if (handlerError is not null)
+                    var closeToken = selfShutdownCts?.Token ?? CancellationToken.None;
+                    try
                     {
-                        try
+                        if (handlerError is not null)
                         {
-                            await CompleteShutdownAsync(selfShutdownTcs, selfShutdownToken, null);
-                        }
-                        catch (Exception closeError)
-                        {
-                            _logger.LogWarning(closeError,
-                                "Shutting the consumer down after a failed handler failed.");
+                            try
+                            {
+                                await CompleteShutdownAsync(selfShutdownTcs, closeToken, null);
+                            }
+                            catch (Exception closeError)
+                            {
+                                _logger.LogWarning(closeError,
+                                    "Shutting the consumer down after a failed handler failed.");
+                            }
+
+                            ExceptionDispatchInfo.Throw(handlerError);
                         }
 
-                        ExceptionDispatchInfo.Throw(handlerError);
+                        await CompleteShutdownAsync(selfShutdownTcs, closeToken, null);
+                        return;
                     }
-
-                    await CompleteShutdownAsync(selfShutdownTcs, selfShutdownToken, null);
-                    return;
+                    finally
+                    {
+                        selfShutdownCts?.Dispose();
+                    }
                 }
 
                 if (handlerError is not null)
@@ -390,6 +411,7 @@ public partial class IggyConsumer : IAsyncDisposable
     ///     Status 3 with <see cref="CommitMode.OnRead" />, and for a checkpoint of another consumer. The errors of the
     ///     offset store, such as status 5009 (ConsumerGroupPartitionNotOwned).
     /// </exception>
+    /// <exception cref="ObjectDisposedException">The consumer or its reader has been shut down.</exception>
     public Task CommitAsync(Checkpoint checkpoint, CancellationToken ct = default)
     {
         return Reader.CommitAsync(checkpoint, ct);
@@ -428,9 +450,11 @@ public partial class IggyConsumer : IAsyncDisposable
     /// </summary>
     /// <remarks>
     ///     The shutdown belongs to its first call. A later call waits for the first shutdown and ends as it does,
-    ///     unless the handler that the first one waits for makes it, and its token does not end that shutdown. As for
-    ///     the close of the reader, during an outage a shutdown can take about one request timeout for each partition
-    ///     with a pending store.
+    ///     unless the handler that the first one waits for makes it, and its token does not end that shutdown. When
+    ///     called from the active handler (or a task started by it), keep the source of <paramref name="token" /> alive
+    ///     until <see cref="ConsumeAsync" /> completes the deferred close, otherwise any timer on that source is
+    ///     disposed when the handler returns. As for the close of the reader, during an outage a shutdown can take
+    ///     about one request timeout for each partition with a pending store.
     /// </remarks>
     /// <exception cref="Exception">The first failed store of the close.</exception>
     public async Task ShutdownAsync(CancellationToken token)
@@ -441,7 +465,7 @@ public partial class IggyConsumer : IAsyncDisposable
         bool self;
         lock (_shutdownGate)
         {
-            self = _handling is not null && ReferenceEquals(_handling, _currentHandling.Value);
+            self = _activeHandlingId != 0 && _activeHandlingId == _currentHandlingId.Value;
             if (_shutdown is { } existing)
             {
                 waitTask = existing.Task;
@@ -455,12 +479,18 @@ public partial class IggyConsumer : IAsyncDisposable
                 if (self)
                 {
                     _selfShutdown = true;
-                    _selfShutdownToken = token;
+                    _selfShutdownTokenSource = token.CanBeCanceled
+                        ? CancellationTokenSource.CreateLinkedTokenSource(token)
+                        : null;
                 }
                 else
                 {
                     runShutdown = shutdown;
-                    waitHandling = _handling?.Task;
+                    if (_activeHandlingId != 0)
+                    {
+                        _handlingDone ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        waitHandling = _handlingDone.Task;
+                    }
                 }
             }
         }

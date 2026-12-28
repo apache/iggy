@@ -637,6 +637,7 @@ public sealed partial class NativeRecoveryTests
             return Task.CompletedTask;
         });
         await client.LogoutUserAsync(cluster.Token);
+        await client.DrainConnectionEventsAsync(cluster.Token);
         Assert.Equal(ConnectionState.Disconnected, client.State);
         Assert.DoesNotContain(ConnectionState.Connected, states);
         var primaryPings = cluster.Primary.Pings;
@@ -676,6 +677,7 @@ public sealed partial class NativeRecoveryTests
         await Assert.ThrowsAsync<NotConnectedException>(() => client.LoginUserAsync("user", "secret", token));
         await Assert.ThrowsAsync<NotConnectedException>(() => client.LoginUserAsync("user", "secret", token));
         await Assert.ThrowsAsync<NotConnectedException>(() => client.LoginWithPersonalAccessTokenAsync("pat-token", token));
+        await client.DrainConnectionEventsAsync(token);
 
         Assert.Equal(ConnectionState.Disconnected, client.State);
         Assert.Empty(events);

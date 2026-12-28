@@ -35,6 +35,7 @@ namespace Apache.Iggy.Publishers;
 internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
 {
     private const int OperationTimeoutMs = 30_000;
+    internal const long DEFAULT_MAX_QUEUED_FAILURE_PAYLOAD_BYTES = 4 * 1024 * 1024;
     private static readonly TimeSpan PostCancelWaitTimeout = TimeSpan.FromSeconds(5);
 
     private readonly EventAggregator<PublisherErrorEventArgs> _backgroundErrorAggregator;
@@ -53,6 +54,7 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
     private readonly List<Message> _wire;
     private readonly ChannelWriter<SendUnit> _writer;
     private Task? _backgroundTask;
+    private volatile bool _canSend = true;
     private TaskCompletionSource _connectionSignal = NewConnectionSignal();
     private Exception? _crashException;
     private int _discarded;
@@ -61,14 +63,22 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
 
     // Mutated only via Interlocked; OnUnitsCompleted resolves _drainedSignal on the 1->0 transition.
     private int _inFlight;
+    private int _loggedParked;
     private PooledBufferWriter _payloadBuffer;
+    private int _startCount;
+    private int _waitingForConnection;
+
+    internal bool IsWaitingForConnection => Volatile.Read(ref _waitingForConnection) != 0;
 
     // Set by DisposeAsync so the loop finishes what it has instead of being cancelled mid-send. A send cancelled
     // after its first byte is reported as an outcome only the server knows, which would make every ordinary
     // shutdown publish a batch that may have committed twice.
     private int _stopping;
 
-    public BackgroundMessageProcessor(IIggyClient client, IggyPublisherConfig config, ILoggerFactory loggerFactory)
+    internal int StartCount => Volatile.Read(ref _startCount);
+
+    public BackgroundMessageProcessor(IIggyClient client, IggyPublisherConfig config, ILoggerFactory loggerFactory,
+        long maxQueuedFailurePayloadBytes = DEFAULT_MAX_QUEUED_FAILURE_PAYLOAD_BYTES)
     {
         _client = client;
         _config = config;
@@ -76,7 +86,11 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
         _cancellationTokenSource = new CancellationTokenSource();
         _disposalToken = _cancellationTokenSource.Token;
         _backgroundErrorAggregator = new EventAggregator<PublisherErrorEventArgs>(loggerFactory);
-        _messageBatchErrorAggregator = new EventAggregator<MessageBatchFailedEventArgs>(loggerFactory);
+        _messageBatchErrorAggregator = new EventAggregator<MessageBatchFailedEventArgs>(
+            loggerFactory,
+            maxQueuedPayloadBytes: maxQueuedFailurePayloadBytes,
+            measurePayloadBytes: static args => args.EstimatedPayloadBytes(),
+            dropPayload: static args => args.WithPayloadsDropped());
 
         var options = new BoundedChannelOptions(config.BackgroundQueueCapacity)
         {
@@ -192,6 +206,7 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
             }
 
             var token = _cancellationTokenSource.Token;
+            Interlocked.Increment(ref _startCount);
             _backgroundTask = Task.Run(() => RunBackgroundProcessor(token));
         }
 
@@ -270,6 +285,9 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
                 _disposalToken);
         }
     }
+
+    internal Task DrainBatchFailuresAsync(CancellationToken token = default) =>
+        _messageBatchErrorAggregator.DrainAsync(token);
 
     public void SubscribeOnBackgroundError(Func<PublisherErrorEventArgs, Task> handler)
     {
@@ -643,7 +661,7 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
                         delay = TimeSpan.FromMilliseconds(Math.Min(nextDelayMs, TimeSpan.MaxValue.TotalMilliseconds));
                     }
 
-                    if (!await WaitUntilCanSendAsync(ct))
+                    if (!await WaitUntilCanSendAsync(ct, _config.MaxRetryDelay))
                     {
                         break;
                     }
@@ -749,15 +767,29 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
         return snapshot;
     }
 
-    private bool CanSend => _client.State == ConnectionState.Authenticated;
+    private bool CanSend => _canSend;
 
-    private async Task<bool> WaitUntilCanSendAsync(CancellationToken ct)
+    private async Task<bool> WaitUntilCanSendAsync(CancellationToken ct, TimeSpan? maxWait = null)
     {
+        using var waitLimit = maxWait is { } limit && limit > TimeSpan.Zero
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct)
+            : null;
+        if (waitLimit is not null && maxWait is { } bound)
+        {
+            waitLimit.CancelAfter(bound);
+        }
+
+        var waitToken = waitLimit?.Token ?? ct;
         while (!CanSend)
         {
             if (Volatile.Read(ref _stopping) != 0 || ct.IsCancellationRequested)
             {
                 return false;
+            }
+
+            if (Interlocked.Exchange(ref _loggedParked, 1) == 0)
+            {
+                LogClientIsDisconnected();
             }
 
             var signal = Volatile.Read(ref _connectionSignal);
@@ -771,7 +803,19 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
                 return false;
             }
 
-            await signal.Task.WaitAsync(ct);
+            try
+            {
+                Volatile.Write(ref _waitingForConnection, 1);
+                await signal.Task.WaitAsync(waitToken);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return CanSend;
+            }
+            finally
+            {
+                Volatile.Write(ref _waitingForConnection, 0);
+            }
         }
 
         return true;
@@ -789,9 +833,18 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
 
     private Task ClientOnOnConnectionStateChanged(ConnectionStateChangedEventArgs e)
     {
-        if (e.PreviousState == ConnectionState.Authenticated && !CanSend)
+        if (e.CurrentState == ConnectionState.Authenticated)
         {
-            LogClientIsDisconnected();
+            _canSend = true;
+            Volatile.Write(ref _loggedParked, 0);
+        }
+        else if (e.PreviousState == ConnectionState.Authenticated)
+        {
+            _canSend = false;
+            if (Interlocked.Exchange(ref _loggedParked, 1) == 0)
+            {
+                LogClientIsDisconnected();
+            }
         }
 
         SignalConnectionStateChanged();

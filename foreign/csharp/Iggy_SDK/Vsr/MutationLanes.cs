@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+using System.Buffers;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using Apache.Iggy.Configuration;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Contracts.Tcp;
@@ -130,21 +132,149 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
         }
     }
 
-    internal Task<ClientOperation> EnterAsync(MutationLane lane, int code, ReadOnlyMemory<byte> body,
-        PartitionContext context, bool retainable, ulong generation, CancellationToken token)
+    internal ValueTask<ClientOperation> EnterAsync(MutationLane lane, int code, ReadOnlyMemory<byte> body,
+        PartitionContext context, bool retainable, ulong generation, CancellationToken token,
+        PooledFrameBuffer? preFramed = null)
     {
-        MutationLane[] lanes = ProgressLaneOf(lane, code) is { } progress ? [progress, lane] : [lane];
-        return EnterAsync(lanes, code, body, context, retainable, generation, token);
+        if (ProgressLaneOf(lane, code) is { } progress)
+        {
+            return new ValueTask<ClientOperation>(EnterContendedAsync([progress, lane], code, body, context,
+                retainable, generation, token, preFramed));
+        }
+
+        if (preFramed is not null || body.IsEmpty || MemoryMarshal.TryGetArray(body, out _))
+        {
+            try
+            {
+                var commits = code is CommandCodes.POLL_MESSAGES_CODE or CommandCodes.POLL_MESSAGES_DEFERRED_CODE
+                    or CommandCodes.FETCH_MESSAGES_CODE && TcpContracts.ReadAutoCommits(code, body.Span);
+                var size = FrameSize(body, retainable || commits);
+                if (TryEnterUncontended(lane, code, body, context, retainable, commits, size, generation, token,
+                        preFramed, out var fast))
+                {
+                    return ValueTask.FromResult(fast);
+                }
+            }
+            catch (Exception error)
+            {
+                return ValueTask.FromException<ClientOperation>(error);
+            }
+        }
+
+        return new ValueTask<ClientOperation>(EnterContendedAsync([lane], code, body, context, retainable,
+            generation, token, preFramed));
     }
 
     /// <summary>
     ///     Enters every lane of <paramref name="lanes" /> in the given order. A waiter joins the queue of a lane only
     ///     once it heads the free lanes before it, so callers that list shared lanes in one order never deadlock.
     /// </summary>
-    internal async Task<ClientOperation> EnterAsync(MutationLane[] lanes, int code, ReadOnlyMemory<byte> body,
-        PartitionContext context, bool retainable, ulong generation, CancellationToken token)
+    internal ValueTask<ClientOperation> EnterAsync(MutationLane[] lanes, int code, ReadOnlyMemory<byte> body,
+        PartitionContext context, bool retainable, ulong generation, CancellationToken token,
+        PooledFrameBuffer? preFramed = null)
     {
-        var commits = TcpContracts.ReadAutoCommits(code, body.Span);
+        return new ValueTask<ClientOperation>(EnterContendedAsync(lanes, code, body, context, retainable, generation,
+            token, preFramed));
+    }
+
+    private bool TryEnterUncontended(MutationLane lane, int code, ReadOnlyMemory<byte> body, PartitionContext context,
+        bool retainable, bool commits, int size, ulong generation, CancellationToken token,
+        PooledFrameBuffer? preFramed, out ClientOperation operation)
+    {
+        operation = null!;
+        SessionFrame identity;
+        ulong admission;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (code != CommandCodes.GET_CONSUMER_OFFSET_CODE && _blockedProgress.TryGetValue(lane, out var blocked))
+            {
+                throw new VsrPartitionLaneBlockedException(blocked.OperationId, lane.PartitionId);
+            }
+            if (_lanes.TryGetValue(lane, out var active))
+            {
+                if (active.Retained)
+                {
+                    throw code == CommandCodes.FETCH_MESSAGES_CODE
+                        ? new VsrLaneBlockedException(active.Identity.RequestId, lane.PartitionId)
+                        : new VsrLaneBlockedException(active.Identity.RequestId);
+                }
+                return false;
+            }
+            if (_laneWaiters.ContainsKey(lane))
+            {
+                return false;
+            }
+            if (AdmissionGeneration(generation, out _) is not { } admittedGen)
+            {
+                return false;
+            }
+            if (commits)
+            {
+                if (_fetchAdmitted >= _maxOperations || size > _maxBytes - _fetchBytes)
+                {
+                    throw VsrError.Exception(VsrError.TRANSIENT_NOT_ACCEPTED,
+                        "Committing fetch recovery capacity is full.");
+                }
+            }
+            if (retainable)
+            {
+                if (_restartWaiters.Count > 0 || _budgetWaiters.Count > 0
+                    || size > _maxBytes - _bytes || _admitted >= _maxOperations)
+                {
+                    return false;
+                }
+            }
+            identity = session.Resolve(VsrOperations.ForCode(code));
+            admission = admittedGen;
+            if (commits)
+            {
+                _fetchAdmitted++;
+                _fetchBytes += size;
+            }
+            if (retainable)
+            {
+                _bytes += size;
+                _admitted++;
+            }
+            try
+            {
+                var frame = BuildFrame(code, body, context, identity, size, retainable, preFramed);
+                var lanes = new[] { lane };
+                operation = new ClientOperation(lanes, code, identity, context, admission, frame, retainable,
+                    commits ? new FetchProgress(identity.RequestId, lanes, size) : null);
+                _lanes.Add(lane, operation);
+                _operations.Add(identity.RequestId, operation);
+                if (operation.FetchProgress is { } fetch)
+                {
+                    _fetchProgress.Add(fetch.OperationId, fetch);
+                }
+                return true;
+            }
+            catch
+            {
+                if (commits)
+                {
+                    _fetchAdmitted--;
+                    _fetchBytes -= size;
+                }
+                if (retainable)
+                {
+                    _bytes -= size;
+                    _admitted--;
+                    WakeBudget();
+                }
+                throw;
+            }
+        }
+    }
+
+    private async Task<ClientOperation> EnterContendedAsync(MutationLane[] lanes, int code, ReadOnlyMemory<byte> body,
+        PartitionContext context, bool retainable, ulong generation, CancellationToken token,
+        PooledFrameBuffer? preFramed = null)
+    {
+        var commits = code is CommandCodes.POLL_MESSAGES_CODE or CommandCodes.POLL_MESSAGES_DEFERRED_CODE
+            or CommandCodes.FETCH_MESSAGES_CODE && TcpContracts.ReadAutoCommits(code, body.Span);
         var waiter = new Waiter(lanes, FrameSize(body, retainable || commits), retainable, restart: false, commits);
         try
         {
@@ -169,7 +299,7 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
                 }
                 if (identity is { } reserved)
                 {
-                    var operation = Build(waiter, code, body, context, generation, reserved);
+                    var operation = Build(waiter, code, body, context, generation, reserved, preFramed);
                     lock (_gate)
                     {
                         if (Keep(waiter, operation, token))
@@ -187,6 +317,8 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
                             return operation;
                         }
                     }
+                    operation.ReleaseRegistryFrame();
+                    preFramed = null;
                     continue;
                 }
                 await WaitForChangeAsync(changed, recovery, token);
@@ -233,7 +365,7 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
                 throw new InvalidOperationException("An uncertain operation must keep its original request identity.");
             }
         }
-        previous.Lifetime.Cancel();
+        previous.CancelLifetime();
         previous.ReleaseRegistryFrame();
         try
         {
@@ -267,6 +399,7 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
                             if (!Owns(previous))
                             {
                                 Unreserve(waiter);
+                                operation.ReleaseRegistryFrame();
                                 throw new VsrOperationNotRetainedException(previous.Identity.RequestId);
                             }
                             _operations.Remove(previous.Identity.RequestId);
@@ -283,6 +416,7 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
                             return operation;
                         }
                     }
+                    operation.ReleaseRegistryFrame();
                     continue;
                 }
                 await WaitForChangeAsync(changed, recovery, token);
@@ -500,16 +634,16 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
             }
             WakeLanes(operation);
         }
-        operation.Lifetime.Cancel();
+        operation.CancelLifetime();
         operation.ReleaseRegistryFrame();
     }
 
     internal void Reset() => CompleteWhere(operation => operation.FetchProgress is null);
 
     /// <summary>
-    ///     Drops the retained operations of a replaced session, which can never replay. The live operations and the
-    ///     waiters keep their lanes and slots: their calls go on under the session the client signs in again, or
-    ///     end uncertain.
+    ///     Drops retained operations and operations currently replaying under a replaced session, including any
+    ///     abandoned mid-replay. Live operations and waiters keep their lanes and slots so their calls continue
+    ///     under the recovered session or end uncertain.
     /// </summary>
     internal void DropRetained() => CompleteWhere(operation => operation.Retained || operation.Replaying);
 
@@ -666,15 +800,12 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
 
     // Outside the gate, so a large body never holds back the admissions of the other lanes.
     private ClientOperation Build(Waiter waiter, int code, ReadOnlyMemory<byte> body, PartitionContext context,
-        ulong generation, SessionFrame identity)
+        ulong generation, SessionFrame identity, PooledFrameBuffer? preFramed = null)
     {
         try
         {
             var size = waiter.Size;
-            var bytes = new byte[size];
-            VsrHeader.EncodeRequestHeader(bytes, session, code, body.Span, context, identity);
-            body.CopyTo(bytes.AsMemory(VsrHeader.HEADER_SIZE));
-            var frame = new SharedRequestFrame(bytes, waiter.Retainable ? () => ReleaseBudget(size) : null);
+            var frame = BuildFrame(code, body, context, identity, size, waiter.Retainable, preFramed);
             return new ClientOperation(waiter.Lanes, code, identity, context, generation, frame, waiter.Retainable,
                 waiter.Commits ? new FetchProgress(identity.RequestId, waiter.Lanes, size) : null);
         }
@@ -687,6 +818,49 @@ internal sealed class MutationLanes(ConsensusSession session, IggyClientConfigur
             throw;
         }
     }
+
+    private SharedRequestFrame BuildFrame(int code, ReadOnlyMemory<byte> body, PartitionContext context,
+        SessionFrame identity, int size, bool retainable, PooledFrameBuffer? preFramed)
+    {
+        var clearOnReturn = HasSensitiveRequest(code);
+        Action? released = retainable ? () => ReleaseBudget(size) : null;
+        if (preFramed is not null && preFramed.TryTransfer(out var ownedBuffer))
+        {
+            try
+            {
+                VsrHeader.EncodeRequestHeader(ownedBuffer, session, code, body.Span, context, identity);
+                return new SharedRequestFrame(ownedBuffer, size, pooled: true, clearOnReturn, released);
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(ownedBuffer, clearOnReturn);
+                throw;
+            }
+        }
+
+        var rented = ArrayPool<byte>.Shared.Rent(size);
+        try
+        {
+            VsrHeader.EncodeRequestHeader(rented, session, code, body.Span, context, identity);
+            body.CopyTo(rented.AsMemory(VsrHeader.HEADER_SIZE));
+            return new SharedRequestFrame(rented, size, pooled: true, clearOnReturn, released);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(rented, clearOnReturn);
+            throw;
+        }
+    }
+
+    internal static bool HasSensitiveRequest(int code) => code is
+        CommandCodes.LOGIN_USER_CODE
+        or CommandCodes.LOGIN_REGISTER_CODE
+        or CommandCodes.LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE
+        or CommandCodes.LOGIN_REGISTER_WITH_PAT_CODE
+        or CommandCodes.CREATE_USER_CODE
+        or CommandCodes.CHANGE_PASSWORD_CODE
+        or CommandCodes.CREATE_PERSONAL_ACCESS_TOKEN_CODE
+        or CommandCodes.BIND_SESSION_CODE;
 
     /// <summary>
     ///     Whether a built operation keeps its reservation. A cancellation or a session change during the build gives
@@ -864,6 +1038,10 @@ internal sealed class ClientOperation(MutationLane[] lanes, int code, SessionFra
     PartitionContext context, ulong generation, SharedRequestFrame frame, bool retainable, FetchProgress? fetchProgress = null)
 {
     private int _registryReference = 1;
+    private int _cancelled;
+    private CancellationTokenSource? _cancelTarget;
+    private CancellationTokenSource? _lifetime;
+    private SemaphoreSlim? _resolution;
 
     /// <summary>
     ///     The lanes the operation holds, in the order it entered them. An offset store or delete holds the progress
@@ -880,13 +1058,82 @@ internal sealed class ClientOperation(MutationLane[] lanes, int code, SessionFra
     internal readonly SharedRequestFrame Frame = frame;
     internal readonly bool Retainable = retainable;
     internal readonly FetchProgress? FetchProgress = fetchProgress;
-    internal readonly SemaphoreSlim Resolution = new(1, 1);
-    internal readonly CancellationTokenSource Lifetime = new();
     internal bool Retained;
     internal bool Replaying;
     internal bool SlotReleased;
     internal bool Uncertain;
-    internal ReadOnlyMemory<byte> Body => Frame.Bytes.AsMemory(VsrHeader.HEADER_SIZE);
+    internal ReadOnlyMemory<byte> Body => Frame.BodyMemory;
+    internal bool IsLifetimeCancellationRequested => Volatile.Read(ref _cancelled) != 0;
+
+    internal SemaphoreSlim Resolution =>
+        Volatile.Read(ref _resolution) ?? CreateResolution();
+
+    internal CancellationToken LifetimeToken
+    {
+        get
+        {
+            if (Volatile.Read(ref _cancelled) != 0)
+            {
+                return new CancellationToken(true);
+            }
+            var cts = Volatile.Read(ref _lifetime);
+            if (cts is null)
+            {
+                var created = new CancellationTokenSource();
+                cts = Interlocked.CompareExchange(ref _lifetime, created, null);
+                if (cts is null)
+                {
+                    cts = created;
+                    if (Volatile.Read(ref _cancelled) != 0)
+                    {
+                        cts.Cancel();
+                    }
+                }
+                else
+                {
+                    created.Dispose();
+                }
+            }
+            return cts.Token;
+        }
+    }
+
+    internal void SetCancelTarget(CancellationTokenSource? target)
+    {
+        lock (this)
+        {
+            _cancelTarget = target;
+            if (target is not null && Volatile.Read(ref _cancelled) != 0)
+            {
+                _cancelTarget = null;
+                target.Cancel();
+            }
+        }
+    }
+
+    internal void CancelLifetime()
+    {
+        Volatile.Write(ref _cancelled, 1);
+        lock (this)
+        {
+            var target = _cancelTarget;
+            _cancelTarget = null;
+            target?.Cancel();
+        }
+        Volatile.Read(ref _lifetime)?.Cancel();
+    }
+
+    private SemaphoreSlim CreateResolution()
+    {
+        var created = new SemaphoreSlim(1, 1);
+        var existing = Interlocked.CompareExchange(ref _resolution, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+        return created;
+    }
 
     internal void ReleaseRegistryFrame()
     {
@@ -897,10 +1144,64 @@ internal sealed class ClientOperation(MutationLane[] lanes, int code, SessionFra
     }
 }
 
-internal sealed class SharedRequestFrame(byte[] bytes, Action? released)
+/// <summary>
+///     Pooled wire-frame buffer with <see cref="VsrHeader.HEADER_SIZE" /> bytes reserved at the front so producers
+///     can encode the body directly and hand ownership to <see cref="SharedRequestFrame" /> with zero extra copies.
+/// </summary>
+internal sealed class PooledFrameBuffer : IDisposable
+{
+    private byte[]? _buffer;
+    internal int BodyLength { get; set; }
+
+    private PooledFrameBuffer(byte[] buffer)
+    {
+        _buffer = buffer;
+    }
+
+    internal static PooledFrameBuffer Rent(int maxBodyLength)
+    {
+        return new PooledFrameBuffer(ArrayPool<byte>.Shared.Rent(checked(VsrHeader.HEADER_SIZE + maxBodyLength)));
+    }
+
+    internal byte[] RawBuffer => _buffer ?? throw new ObjectDisposedException(nameof(PooledFrameBuffer));
+
+    internal Memory<byte> BodyMemory => RawBuffer.AsMemory(VsrHeader.HEADER_SIZE, BodyLength);
+
+    internal bool TryTransfer(out byte[] buffer)
+    {
+        var owned = Interlocked.Exchange(ref _buffer, null);
+        if (owned is null)
+        {
+            buffer = [];
+            return false;
+        }
+        buffer = owned;
+        return true;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _buffer, null) is { } owned)
+        {
+            ArrayPool<byte>.Shared.Return(owned);
+        }
+    }
+}
+
+internal sealed class SharedRequestFrame(byte[] bytes, int length, bool pooled, bool clearOnReturn, Action? released)
 {
     private int _references = 1;
+
+    internal SharedRequestFrame(byte[] bytes, Action? released)
+        : this(bytes, bytes.Length, pooled: false, clearOnReturn: true, released)
+    {
+    }
+
     internal byte[] Bytes => bytes;
+    internal int Length => length;
+    internal ReadOnlyMemory<byte> FrameMemory => bytes.AsMemory(0, length);
+    internal ReadOnlyMemory<byte> BodyMemory => bytes.AsMemory(VsrHeader.HEADER_SIZE, length - VsrHeader.HEADER_SIZE);
+    internal Span<byte> BodySpan => bytes.AsSpan(VsrHeader.HEADER_SIZE, length - VsrHeader.HEADER_SIZE);
 
     internal void Acquire()
     {
@@ -919,7 +1220,14 @@ internal sealed class SharedRequestFrame(byte[] bytes, Action? released)
     {
         if (Interlocked.Decrement(ref _references) == 0)
         {
-            Array.Clear(bytes);
+            if (clearOnReturn)
+            {
+                Array.Clear(bytes, 0, length);
+            }
+            if (pooled)
+            {
+                ArrayPool<byte>.Shared.Return(bytes);
+            }
             released?.Invoke();
         }
     }

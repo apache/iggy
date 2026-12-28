@@ -53,6 +53,7 @@ public sealed partial class TcpMessageStream
         internal bool Attached;
         internal bool DialFailed;
         internal bool RetriesExhausted;
+        internal int ConsecutiveHeartbeatMisses;
     }
 
     private void InstallReplicaLinksLocked(ulong generation)
@@ -171,6 +172,7 @@ public sealed partial class TcpMessageStream
                         slot.Connection = connection;
                         slot.Attached = true;
                         slot.DialFailed = false;
+                        slot.ConsecutiveHeartbeatMisses = 0;
                         attempts = 0;
                         if (_metadataReplica == slot.ReplicaId && _connection is { } bootstrap
                             && !_replicaLinks.Values.Any(candidate => ReferenceEquals(candidate.Connection, bootstrap)))
@@ -330,7 +332,7 @@ public sealed partial class TcpMessageStream
                 && (failFastWhenNoLinks || !_configuration.ReconnectionSettings.Enabled
                     || (!RecoveryActive && _activeConnects == 0)))
             {
-                throw new NotConnectedException();
+                throw _consensusSession.StopCause ?? new NotConnectedException();
             }
             if (links.Length == 0 && _replicaLinks.Values.FirstOrDefault()?.Failure is { } failure
                 && _replicaLinks.Values.All(slot => slot.Failure is { } other && IsFinalLinkFailure(other)))
@@ -396,13 +398,13 @@ public sealed partial class TcpMessageStream
             {
                 if (slot.Connection is { IsReady: true } connection && slot.Heartbeat is null or { IsCompleted: true })
                 {
-                    slot.Heartbeat = PingReplicaAsync(connection, slot.Lifetime.Token);
+                    slot.Heartbeat = PingReplicaAsync(slot, connection, slot.Lifetime.Token);
                 }
             }
         }
     }
 
-    private async Task PingReplicaAsync(VsrConnection connection, CancellationToken token)
+    private async Task PingReplicaAsync(ReplicaSlot slot, VsrConnection connection, CancellationToken token)
     {
         var bytesBefore = connection.ReplyBytesRead;
         var deadline = Environment.TickCount64 + (long)Math.Min(VsrRequestTimeoutMs,
@@ -410,30 +412,40 @@ public sealed partial class TcpMessageStream
         var attempt = await connection.SendAttemptAsync(CommandCodes.PING_CODE, ReadOnlyMemory<byte>.Empty,
             deadline, deadline, false, token, retryTransient: false);
         attempt.Response?.Dispose();
-        if (attempt.Error is not null && !token.IsCancellationRequested)
+        if (attempt.Error is null || connection.ReplyBytesRead != bytesBefore)
+        {
+            Volatile.Write(ref slot.ConsecutiveHeartbeatMisses, 0);
+            return;
+        }
+        if (!token.IsCancellationRequested)
         {
             _logger.LogWarning(attempt.Error, "Replica heartbeat failed");
             if (attempt.RequestStarted
-                && attempt.Error is not IggyInvalidStatusCodeException { FromServer: true }
-                && !connection.HasNonPingPending
-                && connection.ReplyBytesRead == bytesBefore)
+                && attempt.Error is not IggyInvalidStatusCodeException { FromServer: true })
             {
-                connection.FailAndNotify(new IOException("Replica link stopped answering heartbeats.", attempt.Error));
+                var misses = Interlocked.Increment(ref slot.ConsecutiveHeartbeatMisses);
+                if (misses >= 2 && connection.TryFailIfIdle(bytesBefore,
+                        new IOException("Replica link stopped answering heartbeats.", attempt.Error)))
+                {
+                    Volatile.Write(ref slot.ConsecutiveHeartbeatMisses, 0);
+                }
             }
         }
     }
 
     private void StopReplicaLinks()
     {
+        ReplicaSlot[] stopped;
         lock (_pollRoutingGate)
         {
-            foreach (var slot in _replicaLinks.Values)
-            {
-                slot.Lifetime.Cancel();
-                slot.Connection?.Dispose();
-            }
+            stopped = [.. _replicaLinks.Values];
             _replicaLinks.Clear();
             NotifyReplicaChange();
+        }
+        foreach (var slot in stopped)
+        {
+            slot.Lifetime.Cancel();
+            slot.Connection?.Dispose();
         }
     }
 
@@ -460,7 +472,8 @@ public sealed partial class TcpMessageStream
         }
         if (ReadyReplicaLinks().Length > 0)
         {
-            if (!_signInWithdrawn)
+            if (!_signInWithdrawn
+                && !(RecoveryActive && (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)))
             {
                 SetConnectionState(ConnectionState.Authenticated);
             }
@@ -513,6 +526,12 @@ public sealed partial class TcpMessageStream
             if (_disposed || !_consensusSession.IsBound || generation != _consensusSession.Generation)
             {
                 return;
+            }
+            if (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)
+            {
+                // Report Disconnected synchronously under the current session generation before the async reset
+                // re-arms the session and fails calls.
+                SetConnectionState(ConnectionState.Disconnected);
             }
             if (RecoveryActive)
             {
@@ -719,9 +738,11 @@ public sealed partial class TcpMessageStream
 
     private void CancelSessionRecovery()
     {
+        CancellationTokenSource? cancellation;
         lock (_pollRoutingGate)
         {
-            _sessionRecoveryCancellation?.Cancel();
+            cancellation = _sessionRecoveryCancellation;
         }
+        cancellation?.Cancel();
     }
 }

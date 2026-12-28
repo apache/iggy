@@ -1327,12 +1327,15 @@ public sealed class PartitionReaderTests
             .WithRetryInterval(RetryInterval).BuildAsync(Token);
         try
         {
-            var first = reader.NextAsync(Token).AsTask();
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            var first = reader.NextAsync(waiting.Token).AsTask();
             await UntilAsync(() => cluster.HeldFetches == 1);
             cluster.Assignment = [];
             await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
             cluster.Assignment = [1];
             await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+            await waiting.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(PromptLimit, Token));
 
             var seek = reader.SeekAsync(1, PollingStrategy.Offset(0), Token);
 
@@ -1346,6 +1349,43 @@ public sealed class PartitionReaderTests
         finally
         {
             cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    [Fact]
+    public async Task given_on_read_when_reassigned_partition_lookup_is_refused_after_old_read_ends_should_report_read_exception()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 10, Assignment = [1], HoldFetches = true };
+        using var client = await cluster.ConnectAsync();
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithStart(PollingStrategy.Offset(0))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = CommitPolicy.OnRead })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            var first = reader.NextAsync(Token).AsTask();
+            await UntilAsync(() => cluster.HeldFetches == 1);
+            cluster.LookupRefusal = VsrError.INVALID_FORMAT;
+            cluster.Assignment = [];
+            await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+            cluster.Assignment = [1];
+            await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+
+            // The old committing read delivers its batch first; then the reassigned partition's refused lookup
+            // surfaces as ReadException.
+            var delivered = await first.WaitAsync(PromptLimit, Token);
+            Assert.NotEmpty(delivered.Messages);
+            await Assert.ThrowsAsync<ReadException>(() => reader.NextAsync(Token).AsTask().WaitAsync(PromptLimit, Token));
+        }
+        finally
+        {
+            cluster.HoldFetches = false;
+            cluster.LookupRefusal = null;
             await cluster.ReleaseHeldAsync();
             await reader.CloseAsync(Token);
         }
@@ -3117,30 +3157,51 @@ public sealed class PartitionReaderTests
             await cluster.ReleaseHeldAsync();
             await UntilAsync(() => cluster.HeldFetches == 1);
 
-            cluster.RoutesRefused = true;
             cluster.HoldFetches = false;
             await cluster.ReleaseHeldAsync();
-            var sinceRefusal = Stopwatch.StartNew();
-            var lookup = await NextErrorAsync(reader);
-            Assert.Equal(VsrError.UNAUTHORIZED,
-                Assert.IsType<IggyInvalidStatusCodeException>(lookup.InnerException).StatusCode);
-            cluster.RoutesRefused = false;
 
-            cluster.HoldPolls = true;
+            cluster.HoldFetches = true;
             var refused = Reads();
             await client.LogoutUserAsync(Token);
             await SignInAgainAsync(cluster, client);
-            await UntilAsync(() => cluster.HeldPolls.Count == 1, (long)(retryInterval * 3).TotalMilliseconds);
-            Assert.InRange(sinceRefusal.Elapsed, TimeSpan.Zero, retryInterval * 1.5);
+            var sinceSessionChange = Stopwatch.StartNew();
+            await UntilAsync(() => cluster.HeldFetches == 1, (long)(retryInterval * 3).TotalMilliseconds);
+            Assert.InRange(sinceSessionChange.Elapsed, TimeSpan.Zero, retryInterval * 1.5);
 
-            cluster.HoldPolls = false;
+            cluster.HoldFetches = false;
             var sinceRead = Stopwatch.StartNew();
-            await cluster.ReleaseHeldPollsAsync();
+            await cluster.ReleaseHeldAsync();
             await UntilAsync(() => Reads() > refused + 1, (long)(retryInterval * 2).TotalMilliseconds);
             Assert.InRange(sinceRead.Elapsed, retryInterval / 2, retryInterval * 1.5);
         }
         finally
         {
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    [Fact]
+    public async Task given_a_group_reader_when_route_lookup_is_unauthorized_should_report_unauthorized_read_error()
+    {
+        using var cluster = new ReaderCluster(1) { Assignment = [1], HoldFetches = true };
+        cluster.NotOwned.Add(1);
+        using var client = await cluster.ConnectAsync();
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100) })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            await UntilAsync(() => cluster.HeldFetches == 1);
+            cluster.RoutesRefused = true;
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            var lookup = await NextErrorAsync(reader);
+            Assert.Equal(VsrError.UNAUTHORIZED,
+                Assert.IsType<IggyInvalidStatusCodeException>(lookup.InnerException).StatusCode);
+        }
+        finally
+        {
+            cluster.RoutesRefused = false;
             await reader.CloseAsync(Token);
         }
     }
@@ -4492,7 +4553,7 @@ public sealed class PartitionReaderTests
     }
 
     [Fact]
-    public async Task given_auto_commit_and_manual_commit_concurrently_should_leave_higher_offset_stored()
+    public async Task given_auto_commit_and_manual_commit_when_running_concurrently_should_leave_higher_offset_stored()
     {
         var autoEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseAuto = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -4650,7 +4711,7 @@ public sealed class PartitionReaderTests
     }
 
     [Fact]
-    public async Task given_a_partition_refused_as_not_owned_before_leaving_should_keep_old_owner_so_server_refuses_store()
+    public async Task given_a_partition_refused_as_not_owned_when_it_leaves_should_keep_old_owner_so_server_refuses_store()
     {
         using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
         using var client = await cluster.ConnectAsync();

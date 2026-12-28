@@ -714,6 +714,7 @@ public sealed class EndpointFailoverTests
 
         await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() =>
             client.GetStatsAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(ConnectionState.Disconnected, client.State);
         await UntilAsync(() => session.SessionGeneration != generation);
         Assert.Equal(ConnectionState.Disconnected, client.State);
         await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);

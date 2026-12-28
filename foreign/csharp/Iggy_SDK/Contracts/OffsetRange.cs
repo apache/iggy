@@ -19,6 +19,7 @@ namespace Apache.Iggy.Contracts;
 
 /// <summary>
 ///     The offsets of a partition from the first to the last offset, both included. <see cref="Last" /> is null when
-///     the end of the lost range is not known.
+///     the end of the lost range is not known (unlike the Rust, Go and Java SDKs, which always report both bounds;
+///     check <see cref="Consumers.ReadException.Lost" /> for null before inspecting <see cref="Last" />).
 /// </summary>
 public readonly record struct OffsetRange(ulong First, ulong? Last);

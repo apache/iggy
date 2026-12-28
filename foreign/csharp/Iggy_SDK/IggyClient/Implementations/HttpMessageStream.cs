@@ -339,8 +339,9 @@ public partial class HttpMessageStream : IIggyClient
             {
                 await CheckWriteResponseAsync(reply);
             }
-            catch (IggyInvalidStatusCodeException error) when (reply.StatusCode == HttpStatusCode.BadRequest
-                && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
+            catch (IggyInvalidStatusCodeException error) when (
+                (reply.StatusCode == HttpStatusCode.BadRequest && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
+                || (reply.StatusCode == HttpStatusCode.NotFound && error.StatusCode == VsrError.PARTITION_NOT_FOUND))
             {
                 _groupState.InvalidateTopic(key);
                 if (refusal is not null)
@@ -558,8 +559,7 @@ public partial class HttpMessageStream : IIggyClient
                     {
                         response = await _httpClient.SendAsync(request, budget.Token);
                     }
-                    catch (HttpRequestException error) when (commits
-                                                             && error.HttpRequestError != HttpRequestError.ConnectionError)
+                    catch (HttpRequestException error) when (commits && !IsPreSendHttpError(error))
                     {
                         throw Lose(progress!.Value, error);
                     }
@@ -772,12 +772,18 @@ public partial class HttpMessageStream : IIggyClient
             return await _httpClient.SendAsync(request, token);
         }
         catch (Exception error) when (error is IOException
-            or HttpRequestException { HttpRequestError: not HttpRequestError.ConnectionError }
+            || error is HttpRequestException httpError && !IsPreSendHttpError(httpError)
             || error is OperationCanceledException && dispatch.Dispatched)
         {
             throw new VsrRequestOutcomeUnknownException(error);
         }
     }
+
+    private static bool IsPreSendHttpError(HttpRequestException error) =>
+        error.HttpRequestError is HttpRequestError.ConnectionError
+            or HttpRequestError.NameResolutionError
+            or HttpRequestError.SecureConnectionError
+            or HttpRequestError.ProxyTunnelError;
 
     private async Task CheckWriteResponseAsync(HttpResponseMessage response)
     {

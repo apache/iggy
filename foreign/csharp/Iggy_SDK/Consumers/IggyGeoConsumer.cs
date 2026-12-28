@@ -235,6 +235,7 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
     ///     Status 3 (InvalidCommand) for a checkpoint of another consumer or of a shadow topic that is gone, and the
     ///     errors of the commit.
     /// </exception>
+    /// <exception cref="ObjectDisposedException">The underlying consumer or reader has been shut down.</exception>
     public Task CommitAsync(GeoCheckpoint checkpoint, CancellationToken token = default)
     {
         return ConsumerOf(checkpoint).CommitAsync(checkpoint.Checkpoint, token);
@@ -481,18 +482,25 @@ public sealed class IggyGeoConsumer : IAsyncDisposable
         if (found is not null)
         {
             Apply(found);
-            _ = DiscoverAsync();
+            var discoverToken = _run.Token;
+            lock (_gate)
+            {
+                if (!_closing)
+                {
+                    AddWork(DiscoverAsync(discoverToken));
+                }
+            }
         }
     }
 
-    private async Task DiscoverAsync()
+    private async Task DiscoverAsync(CancellationToken token)
     {
         using var timer = new PeriodicTimer(_discoveryInterval);
         try
         {
-            while (await timer.WaitForNextTickAsync(_run.Token))
+            while (await timer.WaitForNextTickAsync(token))
             {
-                Apply(await FindAsync(_run.Token));
+                Apply(await FindAsync(token));
             }
         }
         catch (OperationCanceledException)

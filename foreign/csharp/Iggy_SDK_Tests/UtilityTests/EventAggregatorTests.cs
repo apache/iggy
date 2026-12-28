@@ -71,31 +71,53 @@ public class EventAggregatorTests
     [Fact]
     public async Task Unsubscribe_ShouldNotExecuteCallback()
     {
-        var executed1 = false;
-        var executed2 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-
+        var executed = 0;
         var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
-        Func<string, Task> handler1 = e =>
+        Func<string, Task> handler = _ =>
         {
-            executed1 = true;
+            Interlocked.Increment(ref executed);
             return Task.CompletedTask;
         };
 
-        eventAggregator.Subscribe(handler1);
-        eventAggregator.Subscribe(e =>
-        {
-            executed2.TrySetResult(e);
-            return Task.CompletedTask;
-        });
-
-        eventAggregator.Unsubscribe(handler1);
+        eventAggregator.Subscribe(handler);
+        Assert.True(eventAggregator.HasSubscribers);
+        eventAggregator.Unsubscribe(handler);
+        Assert.False(eventAggregator.HasSubscribers);
 
         eventAggregator.Publish("test");
+        await eventAggregator.DrainAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0, Volatile.Read(ref executed));
+    }
 
-        var executedEventValue2 = await executed2.Task.WaitAsync(TimeSpan.FromSeconds(5),
-            TestContext.Current.CancellationToken);
-        Assert.False(executed1);
-        Assert.Equal("test", executedEventValue2);
+    [Fact]
+    public async Task Unsubscribe_WithQueuedEvents_ShouldSkipPendingMessages()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var eventAggregator = new EventAggregator<string>(NullLoggerFactory.Instance);
+        Func<string, Task> handler = async e =>
+        {
+            Interlocked.Increment(ref calls);
+            if (e == "first")
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+        };
+
+        eventAggregator.Subscribe(handler);
+        eventAggregator.Publish("first");
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        eventAggregator.Publish("second");
+        eventAggregator.Publish("third");
+
+        eventAggregator.Unsubscribe(handler);
+        releaseFirst.TrySetResult();
+
+        await Task.Delay(50, token);
+        Assert.Equal(1, Volatile.Read(ref calls));
     }
 
     [Fact]
@@ -164,7 +186,7 @@ public class EventAggregatorTests
     }
 
     [Fact]
-    public async Task given_an_async_handler_when_two_events_publish_in_sequence_should_finish_first_before_starting_second()
+    public async Task Publish_AsyncHandler_ShouldFinishFirstBeforeStartingSecond()
     {
         var token = TestContext.Current.CancellationToken;
         var trace = new List<string>();

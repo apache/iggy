@@ -476,41 +476,6 @@ public class IggyPublisherBuilder
             }
         }
 
-        if (Config.EnableRetry)
-        {
-            if (Config.MaxRetryAttempts <= 0)
-            {
-                throw new InvalidOperationException(
-                    "MaxRetryAttempts must be greater than 0 when EnableRetry is true.");
-            }
-
-            if (Config.InitialRetryDelay <= TimeSpan.Zero)
-            {
-                throw new InvalidOperationException(
-                    "InitialRetryDelay must be greater than zero when EnableRetry is true.");
-            }
-
-            if (Config.MaxRetryDelay <= TimeSpan.Zero)
-            {
-                throw new InvalidOperationException(
-                    "MaxRetryDelay must be greater than zero when EnableRetry is true.");
-            }
-
-            if (Config.InitialRetryDelay > Config.MaxRetryDelay)
-            {
-                throw new InvalidOperationException("InitialRetryDelay must be less than or equal to MaxRetryDelay.");
-            }
-
-            ValidateRetryBackoffMultiplier(Config);
-        }
-    }
-
-    internal static void ValidateRetryBackoffMultiplier(IggyPublisherConfig config)
-    {
-        if (config.EnableRetry && config.RetryBackoffMultiplier < 0)
-        {
-            throw new InvalidOperationException(
-                "RetryBackoffMultiplier must be greater than or equal to 0 when EnableRetry is true.");
-        }
+        Config.ValidateRetrySettings();
     }
 }

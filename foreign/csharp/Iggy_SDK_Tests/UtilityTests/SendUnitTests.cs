@@ -755,12 +755,17 @@ public class SendUnitTests
     [Fact]
     public async Task Processor_WaitForDrain_ThrowsAfterDisposeDiscardsQueuedMessagesOnDisconnectedClient()
     {
+        Func<ConnectionStateChangedEventArgs, Task>? handler = null;
         var client = new Mock<IIggyClient>();
         client.Setup(c => c.State).Returns(ConnectionState.Disconnected);
+        client.Setup(c => c.SubscribeConnectionEvents(It.IsAny<Func<ConnectionStateChangedEventArgs, Task>>()))
+            .Callback((Func<ConnectionStateChangedEventArgs, Task> cb) => handler = cb);
         var config = BackgroundConfig(10);
         config.BackgroundFlushInterval = TimeSpan.FromMilliseconds(20);
 
         var processor = new BackgroundMessageProcessor(client.Object, config, NullLoggerFactory.Instance);
+        await (handler?.Invoke(new ConnectionStateChangedEventArgs(ConnectionState.Authenticated,
+            ConnectionState.Disconnected)) ?? Task.CompletedTask);
         processor.Start();
         await processor.EnqueueAsync(new ReadyUnit([new Message(Guid.NewGuid(), new byte[] { 1 })], null),
             TestContext.Current.CancellationToken);
@@ -769,6 +774,117 @@ public class SendUnitTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             processor.WaitForDrainAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Processor_WithLooseMockNotSettingState_StillSendsMessages()
+    {
+        var delivered = 0;
+        var client = new Mock<IIggyClient>();
+        client.Setup(c => c.SendMessagesAsync(It.IsAny<Identifier>(), It.IsAny<Identifier>(),
+                It.IsAny<Partitioning>(), It.IsAny<IList<Message>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SendMessagesResponse { Confirmations = [] })
+            .Callback((Identifier _, Identifier _, Partitioning _, IList<Message> messages, CancellationToken _) =>
+                Interlocked.Add(ref delivered, messages.Count));
+
+        await using var processor = new BackgroundMessageProcessor(client.Object, BackgroundConfig(1),
+            NullLoggerFactory.Instance);
+        processor.Start();
+        await processor.EnqueueAsync(new ReadyUnit([new Message(Guid.NewGuid(), new byte[] { 1 })], null),
+            TestContext.Current.CancellationToken);
+
+        await processor.WaitForDrainAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(1, Volatile.Read(ref delivered));
+    }
+
+    [Fact]
+    public async Task Processor_WhenDisconnectedPastMaxRetryDelay_PublishesFailureAndDrains()
+    {
+        Func<ConnectionStateChangedEventArgs, Task>? handler = null;
+        var client = new Mock<IIggyClient>();
+        client.Setup(c => c.SubscribeConnectionEvents(It.IsAny<Func<ConnectionStateChangedEventArgs, Task>>()))
+            .Callback((Func<ConnectionStateChangedEventArgs, Task> cb) => handler = cb);
+        client.Setup(c => c.SendMessagesAsync(It.IsAny<Identifier>(), It.IsAny<Identifier>(),
+                It.IsAny<Partitioning>(), It.IsAny<IList<Message>>(), It.IsAny<CancellationToken>()))
+            .Returns((Identifier _, Identifier _, Partitioning _, IList<Message> _, CancellationToken _) =>
+            {
+                _ = handler?.Invoke(new ConnectionStateChangedEventArgs(ConnectionState.Authenticated,
+                    ConnectionState.Disconnected));
+                return Task.FromException<SendMessagesResponse>(new NotConnectedException());
+            });
+
+        var config = BackgroundConfig(1);
+        config.EnableRetry = true;
+        config.MaxRetryAttempts = 3;
+        config.InitialRetryDelay = TimeSpan.FromMilliseconds(10);
+        config.MaxRetryDelay = TimeSpan.FromMilliseconds(50);
+
+        await using var processor = new BackgroundMessageProcessor(client.Object, config, NullLoggerFactory.Instance);
+        var failures = new ConcurrentQueue<MessageBatchFailedEventArgs>();
+        processor.SubscribeOnMessageBatchFailed(args =>
+        {
+            failures.Enqueue(args);
+            return Task.CompletedTask;
+        });
+        processor.Start();
+
+        await processor.EnqueueAsync(new ReadyUnit([new Message(Guid.NewGuid(), new byte[] { 1 })], null),
+            TestContext.Current.CancellationToken);
+
+        await processor.WaitForDrainAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await processor.DrainBatchFailuresAsync(TestContext.Current.CancellationToken);
+
+        var failure = Assert.Single(failures);
+        Assert.IsType<NotConnectedException>(failure.Exception);
+    }
+
+    [Fact]
+    public async Task Processor_WhenBatchFailuresExceedPayloadByteCap_DeliversAllEventsWithPayloadsTrimmed()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new Mock<IIggyClient>();
+        client.Setup(c => c.SendMessagesAsync(It.IsAny<Identifier>(), It.IsAny<Identifier>(),
+                It.IsAny<Partitioning>(), It.IsAny<IList<Message>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.FromException<SendMessagesResponse>(
+                new VsrRequestOutcomeUnknownException(new IOException("lost"), 42)));
+
+        var config = BackgroundConfig(1);
+        config.EnableRetry = false;
+        await using var processor = new BackgroundMessageProcessor(client.Object, config, NullLoggerFactory.Instance,
+            maxQueuedFailurePayloadBytes: 2048);
+
+        var received = new ConcurrentQueue<MessageBatchFailedEventArgs>();
+        processor.SubscribeOnMessageBatchFailed(async args =>
+        {
+            received.Enqueue(args);
+            firstEntered.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        });
+        processor.Start();
+
+        var payload = new byte[1024];
+        for (var i = 0; i < 6; i++)
+        {
+            await processor.EnqueueAsync(new ReadyUnit([new Message(Guid.NewGuid(), payload)], null), token);
+        }
+
+        await processor.WaitForDrainAsync(token).WaitAsync(TimeSpan.FromSeconds(5), token);
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        release.TrySetResult();
+        await processor.DrainBatchFailuresAsync(token);
+
+        Assert.Equal(6, received.Count);
+        Assert.All(received, e =>
+        {
+            var unknown = Assert.IsType<VsrRequestOutcomeUnknownException>(e.Exception);
+            Assert.Equal(42ul, unknown.OperationId);
+            Assert.Single(e.FailedMessages);
+        });
+        Assert.Contains(received, e => e.DroppedPayloadCount == 1 && e.FailedMessages[0].Payload.IsEmpty);
     }
 
     [Fact]
@@ -877,7 +993,7 @@ public class SendUnitTests
         config.EnableRetry = true;
         config.MaxRetryAttempts = 3;
         config.InitialRetryDelay = TimeSpan.FromMilliseconds(10);
-        config.MaxRetryDelay = TimeSpan.FromMilliseconds(20);
+        config.MaxRetryDelay = TimeSpan.FromSeconds(5);
 
         await using var processor = new BackgroundMessageProcessor(client.Object, config, NullLoggerFactory.Instance);
         var failures = new ConcurrentQueue<MessageBatchFailedEventArgs>();
@@ -894,7 +1010,7 @@ public class SendUnitTests
             TestContext.Current.CancellationToken);
 
         await firstFailed.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        await waitingForConnection.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await WaitUntil(() => processor.IsWaitingForConnection);
 
         state = ConnectionState.Authenticated;
         await (handler?.Invoke(new ConnectionStateChangedEventArgs(ConnectionState.Disconnected,
@@ -954,11 +1070,12 @@ public class SendUnitTests
         BackgroundMessageProcessor processor, int count)
     {
         var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var failures = new List<MessageBatchFailedEventArgs>(count);
+        var failures = new ConcurrentQueue<MessageBatchFailedEventArgs>();
+        var seen = 0;
         processor.SubscribeOnMessageBatchFailed(failure =>
         {
-            failures.Add(failure);
-            if (failures.Count == count)
+            failures.Enqueue(failure);
+            if (Interlocked.Increment(ref seen) == count)
             {
                 received.TrySetResult();
             }
@@ -966,7 +1083,8 @@ public class SendUnitTests
             return Task.CompletedTask;
         });
         await received.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        return failures;
+        await processor.DrainBatchFailuresAsync(TestContext.Current.CancellationToken);
+        return failures.ToArray();
     }
 
     private static async Task WaitUntil(Func<bool> condition)

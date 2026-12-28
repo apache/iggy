@@ -137,7 +137,7 @@ public sealed class MutationLaneTests
         var counter = session.RequestCounter;
         var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => lanes.EnterAsync(
             new MutationLane(17, 3), CommandCodes.SEND_MESSAGES_CODE, new byte[1], default, true, session.Generation,
-            TestContext.Current.CancellationToken));
+            TestContext.Current.CancellationToken).AsTask());
         Assert.Equal(VsrError.INVALID_SIZE_BYTES, error.StatusCode);
         Assert.False(error.FromServer);
         Assert.Equal(counter, session.RequestCounter);
@@ -222,7 +222,7 @@ public sealed class MutationLaneTests
         lanes.Retain(replay);
 
         Assert.Throws<VsrOperationNotRetainedException>(() => lanes.Retained(id));
-        Assert.False(replay.Lifetime.IsCancellationRequested);
+        Assert.False(replay.IsLifetimeCancellationRequested);
         lanes.Complete(await other.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
         var same = EnterAsync(lanes, lane);
         Assert.False(same.IsCompleted);
@@ -249,7 +249,7 @@ public sealed class MutationLaneTests
 
         lanes.DropRetained();
 
-        Assert.True(replay.Lifetime.IsCancellationRequested);
+        Assert.True(replay.IsLifetimeCancellationRequested);
         Assert.False(lanes.Owns(replay));
         lanes.EndReplay(replay);
         replay.Frame.Release();
@@ -448,7 +448,7 @@ public sealed class MutationLaneTests
             Assert.True(restarted.Identity.RequestId > previous.Identity.RequestId);
             Assert.Equal(previous.Context, restarted.Context);
             Assert.False(lanes.Owns(previous));
-            Assert.True(previous.Lifetime.IsCancellationRequested);
+            Assert.True(previous.IsLifetimeCancellationRequested);
             Assert.False(follower.IsCompleted);
             lanes.Complete(restarted);
             lanes.Complete(await follower.WaitAsync(TimeSpan.FromSeconds(2), cancellation.Token));
@@ -777,14 +777,14 @@ public sealed class MutationLaneTests
         CancellationToken? token = null, ulong generation = FirstGeneration, ReadOnlyMemory<byte> body = default,
         int code = CommandCodes.SEND_MESSAGES_CODE) =>
         lanes.EnterAsync(lane, code, body, new PartitionContext(lane.Incarnation, 0, 1), true, generation,
-            token ?? TestContext.Current.CancellationToken);
+            token ?? TestContext.Current.CancellationToken).AsTask();
 
     /// <summary>Enters the progress lane of <paramref name="lane" /> the way a poll that moves a consumer does.</summary>
     private static Task<ClientOperation> ProgressAsync(MutationLanes lanes, MutationLane lane,
         CancellationToken? token = null) =>
         lanes.EnterAsync(lane with { Progress = true }, CommandCodes.POLL_MESSAGES_CODE, ReadOnlyMemory<byte>.Empty,
             new PartitionContext(lane.Incarnation, 0, 1), false, FirstGeneration,
-            token ?? TestContext.Current.CancellationToken);
+            token ?? TestContext.Current.CancellationToken).AsTask();
 
     /// <summary>
     ///     Enters the progress lanes of <paramref name="partitions" /> in ascending order, the way a fetch that moves a
@@ -795,7 +795,7 @@ public sealed class MutationLaneTests
             CommandCodes.FETCH_MESSAGES_CODE, TcpContracts.FetchMessages(Consumer.New(1), Identifier.Numeric(1),
                 Identifier.Numeric(1), new DeferredPollOptions(), 10, true, DeferredPollOptions.MIN_MAX_BYTES,
                 [.. partitions.Select(partition => (partition, PollingStrategy.Offset(0)
-                    .WithContext(new PartitionContext(17, 0, 1))))]), default, false, FirstGeneration, token);
+                    .WithContext(new PartitionContext(17, 0, 1))))]), default, false, FirstGeneration, token).AsTask();
 
     private static ConsensusSession Session() => new(7, 42, new byte[LoginRegister.BIND_SECRET_BYTES]);
 

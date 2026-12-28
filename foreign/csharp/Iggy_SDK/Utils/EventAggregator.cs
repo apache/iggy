@@ -22,7 +22,7 @@ namespace Apache.Iggy.Utils;
 
 internal class EventAggregator<T>
 {
-    private static readonly UnboundedChannelOptions ChannelOptions = new()
+    private static readonly UnboundedChannelOptions UnboundedOptions = new()
     {
         SingleReader = true,
         SingleWriter = false,
@@ -32,10 +32,19 @@ internal class EventAggregator<T>
     private readonly List<Subscription> _subscribers = new();
     private readonly object _lock = new();
     private readonly ILogger<EventAggregator<T>> _logger;
+    private readonly int? _maxBufferedItems;
+    private readonly long _maxQueuedPayloadBytes;
+    private readonly Func<T, long>? _measurePayloadBytes;
+    private readonly Func<T, T>? _dropPayload;
 
-    public EventAggregator(ILoggerFactory loggerFactory)
+    public EventAggregator(ILoggerFactory loggerFactory, int? maxBufferedItems = null,
+        long maxQueuedPayloadBytes = 0, Func<T, long>? measurePayloadBytes = null, Func<T, T>? dropPayload = null)
     {
         _logger = loggerFactory.CreateLogger<EventAggregator<T>>();
+        _maxBufferedItems = maxBufferedItems;
+        _maxQueuedPayloadBytes = maxQueuedPayloadBytes;
+        _measurePayloadBytes = measurePayloadBytes;
+        _dropPayload = dropPayload;
     }
 
     // Lets publishers skip building event args (e.g. payload snapshots) when nobody is listening.
@@ -52,7 +61,16 @@ internal class EventAggregator<T>
 
     public void Subscribe(Func<T, Task> handler)
     {
-        var subscription = new Subscription(handler, Channel.CreateUnbounded<T>(ChannelOptions));
+        var channel = _maxBufferedItems is { } capacity
+            ? Channel.CreateBounded<Envelope>(new BoundedChannelOptions(capacity)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                AllowSynchronousContinuations = false,
+                FullMode = BoundedChannelFullMode.DropOldest
+            })
+            : Channel.CreateUnbounded<Envelope>(UnboundedOptions);
+        var subscription = new Subscription(handler, channel);
         lock (_lock)
         {
             _subscribers.Add(subscription);
@@ -74,7 +92,11 @@ internal class EventAggregator<T>
             }
         }
 
-        removed?.Channel.Writer.TryComplete();
+        if (removed is not null)
+        {
+            removed.MarkRemoved();
+            removed.Channel.Writer.TryComplete();
+        }
     }
 
     public void Publish(T message)
@@ -84,11 +106,38 @@ internal class EventAggregator<T>
             return;
         }
 
+        var payloadBytes = _measurePayloadBytes is not null ? Math.Max(0, _measurePayloadBytes(message)) : 0;
+        T? trimmed = default;
+        var hasTrimmed = false;
+
         lock (_lock)
         {
             for (var i = 0; i < _subscribers.Count; i++)
             {
-                _subscribers[i].Channel.Writer.TryWrite(message);
+                var subscription = _subscribers[i];
+                var item = message;
+                var chargedBytes = payloadBytes;
+                if (payloadBytes > 0 && _dropPayload is not null && _maxQueuedPayloadBytes > 0
+                    && Interlocked.Read(ref subscription.QueuedPayloadBytes) + payloadBytes > _maxQueuedPayloadBytes)
+                {
+                    if (!hasTrimmed)
+                    {
+                        trimmed = _dropPayload(message);
+                        hasTrimmed = true;
+                    }
+                    item = trimmed!;
+                    chargedBytes = 0;
+                }
+
+                if (chargedBytes > 0)
+                {
+                    Interlocked.Add(ref subscription.QueuedPayloadBytes, chargedBytes);
+                }
+
+                if (!subscription.Channel.Writer.TryWrite(new Envelope(item, chargedBytes, null)) && chargedBytes > 0)
+                {
+                    Interlocked.Add(ref subscription.QueuedPayloadBytes, -chargedBytes);
+                }
             }
         }
     }
@@ -109,7 +158,30 @@ internal class EventAggregator<T>
 
         for (var i = 0; i < removed.Count; i++)
         {
+            removed[i].MarkRemoved();
             removed[i].Channel.Writer.TryComplete();
+        }
+    }
+
+    /// <summary>Waits until every event queued before this call has been processed by active subscribers.</summary>
+    internal async Task DrainAsync(CancellationToken token = default)
+    {
+        List<Task>? barriers = null;
+        lock (_lock)
+        {
+            for (var i = 0; i < _subscribers.Count; i++)
+            {
+                var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (_subscribers[i].Channel.Writer.TryWrite(new Envelope(default!, 0, barrier)))
+                {
+                    (barriers ??= []).Add(barrier.Task);
+                }
+            }
+        }
+
+        if (barriers is not null)
+        {
+            await Task.WhenAll(barriers).WaitAsync(token);
         }
     }
 
@@ -117,11 +189,27 @@ internal class EventAggregator<T>
     {
         try
         {
-            await foreach (var message in subscription.Channel.Reader.ReadAllAsync())
+            await foreach (var envelope in subscription.Channel.Reader.ReadAllAsync())
             {
+                if (envelope.PayloadBytes > 0)
+                {
+                    Interlocked.Add(ref subscription.QueuedPayloadBytes, -envelope.PayloadBytes);
+                }
+
+                if (envelope.Barrier is { } barrier)
+                {
+                    barrier.TrySetResult();
+                    continue;
+                }
+
+                if (subscription.IsRemoved)
+                {
+                    break;
+                }
+
                 try
                 {
-                    await subscription.Handler(message);
+                    await subscription.Handler(envelope.Message);
                 }
                 catch (Exception ex)
                 {
@@ -147,11 +235,30 @@ internal class EventAggregator<T>
                 // Ignore logger failures during teardown.
             }
         }
+        finally
+        {
+            while (subscription.Channel.Reader.TryRead(out var remaining))
+            {
+                if (remaining.PayloadBytes > 0)
+                {
+                    Interlocked.Add(ref subscription.QueuedPayloadBytes, -remaining.PayloadBytes);
+                }
+                remaining.Barrier?.TrySetResult();
+            }
+        }
     }
 
-    private sealed class Subscription(Func<T, Task> handler, Channel<T> channel)
+    private readonly record struct Envelope(T Message, long PayloadBytes, TaskCompletionSource? Barrier);
+
+    private sealed class Subscription(Func<T, Task> handler, Channel<Envelope> channel)
     {
+        private int _removed;
+        internal long QueuedPayloadBytes;
+
         public Func<T, Task> Handler { get; } = handler;
-        public Channel<T> Channel { get; } = channel;
+        public Channel<Envelope> Channel { get; } = channel;
+        public bool IsRemoved => Volatile.Read(ref _removed) != 0;
+
+        public void MarkRemoved() => Volatile.Write(ref _removed, 1);
     }
 }

@@ -971,7 +971,7 @@ public sealed class ConsumerOnReaderTests
     }
 
     [Fact]
-    public async Task given_handler_calling_shutdown_under_auto_processing_should_store_handled_message_offset()
+    public async Task given_a_consume_handler_when_calling_shutdown_under_auto_processing_should_store_handled_message_offset()
     {
         using var cluster = new ReaderCluster(1) { Limit = 4 };
         using var client = await cluster.ConnectAsync();
@@ -1040,7 +1040,7 @@ public sealed class ConsumerOnReaderTests
     }
 
     [Fact]
-    public async Task given_concurrent_shutdown_and_receive_under_auto_processing_should_never_throw_null_reference()
+    public async Task given_receive_under_auto_processing_when_shutdown_runs_concurrently_should_never_throw_null_reference()
     {
         using var cluster = new ReaderCluster(1) { Limit = 200 };
         using var client = await cluster.ConnectAsync();
@@ -1064,7 +1064,7 @@ public sealed class ConsumerOnReaderTests
     }
 
     [Fact]
-    public async Task given_concurrent_shutdown_and_consume_should_never_run_handler_after_shutdown_returns()
+    public async Task given_consume_when_shutdown_runs_concurrently_should_never_run_handler_after_shutdown_returns()
     {
         using var cluster = new ReaderCluster(1) { Limit = 200 };
         using var client = await cluster.ConnectAsync();

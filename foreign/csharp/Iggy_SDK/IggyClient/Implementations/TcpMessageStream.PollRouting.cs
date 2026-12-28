@@ -83,7 +83,7 @@ public sealed partial class TcpMessageStream
         }
     }
     private long _routeSequence;
-    private readonly record struct SendTarget(PartitionRouteKey Key, byte[] Query);
+    private readonly record struct SendTarget(PartitionRouteKey Key, byte[]? Query);
 
     /// <summary>
     ///     Where the wait and the request timeout of a deferred request sit in its body, and the values the caller
@@ -235,10 +235,8 @@ public sealed partial class TcpMessageStream
         var group = body[0] == ConsumerGroupWireKind;
         var position = 1;
         _ = ReadIdentifier(body, ref position);
-        var identifiersStart = position;
         var streamId = ReadIdentifier(body, ref position);
         var topicId = ReadIdentifier(body, ref position);
-        var identifiersLength = position - identifiersStart;
         if (position + 1 + sizeof(uint) > body.Length)
         {
             throw TruncatedSend();
@@ -250,10 +248,7 @@ public sealed partial class TcpMessageStream
             throw VsrError.Exception(VsrError.INVALID_COMMAND, "This partition request requires an explicit partition id.");
         }
         var partitionId = present ? BinaryPrimitives.ReadUInt32LittleEndian(body[position..]) : 0;
-        var query = new byte[identifiersLength + sizeof(uint)];
-        body.Slice(identifiersStart, identifiersLength).CopyTo(query);
-        BinaryPrimitives.WriteUInt32LittleEndian(query.AsSpan(identifiersLength), partitionId);
-        return new SendTarget(new PartitionRouteKey(streamId, topicId, partitionId), query);
+        return new SendTarget(new PartitionRouteKey(streamId, topicId, partitionId), null);
     }
 
     private static byte[] RouteQuery(PartitionRouteKey key)
@@ -289,17 +284,30 @@ public sealed partial class TcpMessageStream
     private async Task<IMemoryOwner<byte>> RunClientOperationAsync(int code, ReadOnlyMemory<byte> payload,
         PartitionContext? context, SendTarget? target, CancellationToken token, ClientOperation? retained = null,
         TimeSpan? timeout = null, ulong? startedUnder = null, byte? replica = null, SendSelection? selection = null,
-        Action<ulong>? onCompletedGeneration = null)
+        Action<ulong>? onCompletedGeneration = null, PooledFrameBuffer? preFramed = null)
     {
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
         var budget = timeout ?? TimeSpan.FromMilliseconds(VsrRequestTimeoutMs);
         if (budget <= TimeSpan.Zero || budget.TotalMilliseconds > int.MaxValue)
         {
             throw new ArgumentOutOfRangeException(nameof(timeout));
         }
+        var budgetMs = (int)budget.TotalMilliseconds;
+        var pooledCancellation = !token.CanBeCanceled;
+        var cancellation = pooledCancellation
+            ? CancellationSourcePool.Rent(budgetMs)
+            : CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
+        CancellationTokenRegistration lifetimeReg = default;
+        if (pooledCancellation)
+        {
+            lifetimeReg = _clientLifetime.Token.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(),
+                cancellation);
+        }
+        else
+        {
+            cancellation.CancelAfter(budget);
+        }
         var started = Stopwatch.GetTimestamp();
-        cancellation.CancelAfter(budget);
-        var deadline = Environment.TickCount64 + (long)budget.TotalMilliseconds;
+        var deadline = Environment.TickCount64 + budgetMs;
         var captured = retained?.Context ?? context;
         var operation = retained;
         SessionFrame? frame = retained?.Identity;
@@ -335,7 +343,6 @@ public sealed partial class TcpMessageStream
         var startOver = false;
         IggyInvalidStatusCodeException? refusal = null;
         IggyInvalidStatusCodeException? rejection = null;
-        CancellationTokenRegistration operationCancellation = default;
         try
         {
             if (deferred is not null)
@@ -369,7 +376,7 @@ public sealed partial class TcpMessageStream
                         if (operation is not null)
                         {
                             var restartBody = operation.Body.ToArray();
-                            operationCancellation.Dispose();
+                            operation.SetCancelTarget(null);
                             if (frameAcquired)
                             {
                                 operation.Frame.Release();
@@ -378,7 +385,7 @@ public sealed partial class TcpMessageStream
                             operation = await _mutations.RestartAsync(operation, restartBody, cancellation.Token);
                             _mutations.Acquire(operation);
                             frameAcquired = true;
-                            operationCancellation = operation.Lifetime.Token.Register(cancellation.Cancel);
+                            operation.SetCancelTarget(cancellation);
                         }
                         frame = operation?.Identity;
                         generation = operation?.Generation ?? _consensusSession.Successor(generation) ?? generation;
@@ -426,13 +433,30 @@ public sealed partial class TcpMessageStream
                         askMetadataPrimaryFirst = false;
                         if (operation is null && selection?.KeyHash is { } hash)
                         {
-                            var topic = new TopicKey(partition.Key.StreamId, partition.Key.TopicId);
-                            var count = _groupState.PartitionCount(topic) ?? route.Route.PartitionsCount;
+                            if ((selection.PartitionCount == 0 || route.Route.MetadataOp > selection.PartitionCountOp)
+                                && route.Route.PartitionsCount > 0)
+                            {
+                                selection.PartitionCount = route.Route.PartitionsCount;
+                                selection.PartitionCountOp = route.Route.MetadataOp;
+                            }
+
+                            var count = selection.PartitionCount;
                             if (count > 0 && hash % count != partition.Key.PartitionId)
                             {
+                                cancellation.Token.ThrowIfCancellationRequested();
+                                if (Environment.TickCount64 >= deadline)
+                                {
+                                    if (refusal is not null)
+                                    {
+                                        ExceptionDispatchInfo.Throw(refusal);
+                                    }
+                                    throw PollNotAccepted();
+                                }
+
                                 var key = partition.Key with { PartitionId = hash % count };
                                 BinaryPrimitives.WriteUInt32LittleEndian(selection.EncodedPartition.Span, key.PartitionId);
-                                target = new SendTarget(key, RouteQuery(key));
+                                target = new SendTarget(key, null);
+                                captured = null;
                                 continue;
                             }
                         }
@@ -454,12 +478,13 @@ public sealed partial class TcpMessageStream
                             : MutationLane.Metadata;
                         operation = await (fetchLanes is null
                             ? _mutations.EnterAsync(lane, code, payload, captured.Value, retainable, generation,
-                                cancellation.Token)
+                                cancellation.Token, preFramed)
                             : _mutations.EnterAsync(fetchLanes, code, payload, captured.Value, retainable, generation,
-                                cancellation.Token));
+                                cancellation.Token, preFramed));
+                        preFramed = null;
                         _mutations.Acquire(operation);
                         frameAcquired = true;
-                        operationCancellation = operation.Lifetime.Token.Register(cancellation.Cancel);
+                        operation.SetCancelTarget(cancellation);
                         frame = operation.Identity;
                         generation = operation.Generation;
                     }
@@ -537,7 +562,7 @@ public sealed partial class TcpMessageStream
                     if (deferred is { } deferredBudget)
                     {
                         deferredBudget.Spend(
-                            operation is null ? deferredBody : operation.Frame.Bytes.AsSpan(VsrHeader.HEADER_SIZE),
+                            operation is null ? deferredBody : operation.Frame.BodySpan,
                             budget, Stopwatch.GetElapsedTime(started));
                     }
                     sending = true;
@@ -546,7 +571,7 @@ public sealed partial class TcpMessageStream
                     // of the client or the lane ends the call.
                     using var unattended = committing && operation is not null
                         ? CancellationTokenSource.CreateLinkedTokenSource(_clientLifetime.Token,
-                            operation.Lifetime.Token)
+                            operation.LifetimeToken)
                         : null;
                     var attempt = operation is null
                         ? await connection.SendAttemptAsync(code, payload, deadline, deadline, HasSensitiveReply(code),
@@ -590,14 +615,30 @@ public sealed partial class TcpMessageStream
                             try
                             {
                                 var sections = BinaryMapper.ReadFetchSections(response.Memory.Span);
-                                var requested = fetchLanes!.Select(lane => lane.PartitionId).ToHashSet();
-                                if (sections.Any(section => !requested.Contains(section.PartitionId)))
+                                HashSet<uint>? uncertain = null;
+                                for (var i = 0; i < sections.Length; i++)
                                 {
-                                    throw new MalformedResponseException("Fetch reply names an unrequested partition.");
+                                    var section = sections[i];
+                                    var isRequested = false;
+                                    for (var j = 0; j < fetchLanes!.Length; j++)
+                                    {
+                                        if (fetchLanes[j].PartitionId == section.PartitionId)
+                                        {
+                                            isRequested = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!isRequested)
+                                    {
+                                        throw new MalformedResponseException("Fetch reply names an unrequested partition.");
+                                    }
+                                    if (section.Status != 0
+                                        && !CommitErrorScope.Section.ProvesNothingStored((int)section.Status))
+                                    {
+                                        (uncertain ??= []).Add(section.PartitionId);
+                                    }
                                 }
-                                var uncertain = sections.Where(section => section.Status != 0
-                                    && !CommitErrorScope.Section.ProvesNothingStored((int)section.Status)).Select(section => section.PartitionId).ToHashSet();
-                                if (uncertain.Count > 0)
+                                if (uncertain is not null)
                                 {
                                     _mutations.RetainFetch(operation, uncertain);
                                     response = new FetchProgressReply(response, operation.Identity.RequestId, uncertain);
@@ -605,10 +646,19 @@ public sealed partial class TcpMessageStream
                                 mayHaveCommitted = false;
                                 if (_consensusSession.Ended(generation) is { } replySessionEnded)
                                 {
-                                    if (uncertain.Count > 0)
+                                    if (uncertain is not null)
                                     {
                                         throw new VsrFetchProgressUncertainException(operation.Identity.RequestId,
                                             replySessionEnded);
+                                    }
+                                    if (replySessionEnded is IggyInvalidStatusCodeException endedStatus)
+                                    {
+                                        throw new IggyInvalidStatusCodeException(endedStatus.StatusCode,
+                                            endedStatus.Message, endedStatus.FromServer)
+                                        {
+                                            Committed = true,
+                                            CommandCode = code
+                                        };
                                     }
                                     ExceptionDispatchInfo.Throw(replySessionEnded);
                                 }
@@ -621,7 +671,10 @@ public sealed partial class TcpMessageStream
                         }
                         mayHaveCommitted = false;
                         terminal = true;
-                        RefreshCommittedCredentials(code, (operation?.Body ?? payload).Span, generation);
+                        if (code is CommandCodes.CHANGE_PASSWORD_CODE or CommandCodes.UPDATE_RESOURCE_CODE)
+                        {
+                            RefreshCommittedCredentials(code, (operation?.Body ?? payload).Span, generation);
+                        }
                         onCompletedGeneration?.Invoke(generation);
                         return response;
                     }
@@ -673,7 +726,7 @@ public sealed partial class TcpMessageStream
                         if (operation is not { Uncertain: true } && status.FromServer
                             && status.StatusCode is VsrError.HISTORY_UNAVAILABLE or VsrError.LIFECYCLE_BUSY)
                         {
-                            operationCancellation.Dispose();
+                            operation?.SetCancelTarget(null);
                         }
                         ExceptionDispatchInfo.Throw(status);
                     }
@@ -801,7 +854,8 @@ public sealed partial class TcpMessageStream
                     }
                     if (operation is not null)
                     {
-                        operationCancellation.Dispose();
+                        payload = operation.Body.ToArray();
+                        operation.SetCancelTarget(null);
                         _mutations.Complete(operation);
                         if (frameAcquired)
                         {
@@ -839,7 +893,7 @@ public sealed partial class TcpMessageStream
                 : new VsrFetchProgressUncertainException(operation.Identity.RequestId, error);
         }
         catch (Exception error) when (operation is { Retainable: true, Uncertain: true }
-            && !(error is OperationCanceledException && retained is { Lifetime.IsCancellationRequested: true })
+            && !(error is OperationCanceledException && retained is { IsLifetimeCancellationRequested: true })
             && error is not IggyInvalidStatusCodeException { Committed: true })
         {
             if (retained is null || _mutations.Owns(retained))
@@ -878,7 +932,16 @@ public sealed partial class TcpMessageStream
             {
                 _deferredRequests.Release();
             }
-            operationCancellation.Dispose();
+            operation?.SetCancelTarget(null);
+            lifetimeReg.Dispose();
+            if (pooledCancellation)
+            {
+                CancellationSourcePool.Return(cancellation);
+            }
+            else
+            {
+                cancellation.Dispose();
+            }
             if (terminal && retained is not null)
             {
                 _mutations.Prove(retained, rejection);
@@ -906,7 +969,7 @@ public sealed partial class TcpMessageStream
             _mutations.RepeatProvedOutcome(operationId);
             return;
         }
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, operation.Lifetime.Token);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, operation.LifetimeToken);
         cancellation.CancelAfter(timeout);
         var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
         var acquired = false;
@@ -1028,10 +1091,10 @@ public sealed partial class TcpMessageStream
         for (var index = 0; index < fenced.Length; index++)
         {
             var (partitionId, strategy) = targets[index];
+            var key = new PartitionRouteKey(streamId, topicId, partitionId);
             if (strategy.Context is not { Incarnation: not 0 })
             {
-                var key = new PartitionRouteKey(streamId, topicId, partitionId);
-                var route = await GetPartitionRouteAsync(key, RouteQuery(key), deadline, token);
+                var route = await GetPartitionRouteAsync(key, null, deadline, token);
                 strategy = strategy.WithContext(HistoryContext(strategy.Context, route.Route.Context));
             }
 
@@ -1046,7 +1109,7 @@ public sealed partial class TcpMessageStream
         IMemoryOwner<byte> reply;
         try
         {
-            reply = await SendRoutedAsync(CommandCodes.FETCH_MESSAGES_CODE, new SendTarget(first, RouteQuery(first)),
+            reply = await SendRoutedAsync(CommandCodes.FETCH_MESSAGES_CODE, new SendTarget(first, null),
                 TcpContracts.FetchMessages(consumer, streamId, topicId, left, count, autoCommit, left.MaxBytes, fenced),
                 new PartitionContext(0, 0, _metadataWatermark), token, left.RequestTimeout, generation);
         }
@@ -1129,15 +1192,16 @@ public sealed partial class TcpMessageStream
         }
     }
 
-    private ValueTask<CachedRoute> GetPartitionRouteAsync(PartitionRouteKey key, ReadOnlyMemory<byte> query,
+    private ValueTask<CachedRoute> GetPartitionRouteAsync(PartitionRouteKey key, byte[]? query,
         long deadline, CancellationToken token)
     {
-        Dictionary<VsrConnection, bool>? checks = null;
+        Dictionary<VsrConnection, (bool IsPrimary, ulong? RosterCommit)>? checks = null;
         return GetPartitionRouteAsync(key, query, deadline, token, ref checks);
     }
 
-    private ValueTask<CachedRoute> GetPartitionRouteAsync(PartitionRouteKey key, ReadOnlyMemory<byte> query,
-        long deadline, CancellationToken token, ref Dictionary<VsrConnection, bool>? checkedMetadataPrimary,
+    private ValueTask<CachedRoute> GetPartitionRouteAsync(PartitionRouteKey key, byte[]? query,
+        long deadline, CancellationToken token,
+        ref Dictionary<VsrConnection, (bool IsPrimary, ulong? RosterCommit)>? checkedMetadataPrimary,
         bool askMetadataPrimaryFirst = false)
     {
         CachedRoute? previous;
@@ -1155,13 +1219,13 @@ public sealed partial class TcpMessageStream
             }
         }
 
-        return LookupPartitionRouteAsync(key, query, deadline, token, previous, askMetadataPrimaryFirst,
-            checkedMetadataPrimary ??= []);
+        return LookupPartitionRouteAsync(key, query ?? RouteQuery(key), deadline, token, previous,
+            askMetadataPrimaryFirst, checkedMetadataPrimary ??= []);
     }
 
     private async ValueTask<CachedRoute> LookupPartitionRouteAsync(PartitionRouteKey key, ReadOnlyMemory<byte> query,
         long deadline, CancellationToken token, CachedRoute? previous, bool askMetadataPrimaryFirst,
-        Dictionary<VsrConnection, bool> checkedMetadataPrimary)
+        Dictionary<VsrConnection, (bool IsPrimary, ulong? RosterCommit)> checkedMetadataPrimary)
     {
         if (Volatile.Read(ref _clusterNodeCount) == 0)
         {
@@ -1297,11 +1361,18 @@ public sealed partial class TcpMessageStream
     ///     with a lower metadata commit cannot make a stale miss final.
     /// </summary>
     private async Task<bool> IsMetadataPrimaryAsync(VsrConnection connection, long deadline, CancellationToken token,
-        Dictionary<VsrConnection, bool>? checkedMetadataPrimary = null)
+        Dictionary<VsrConnection, (bool IsPrimary, ulong? RosterCommit)>? checkedMetadataPrimary = null)
     {
-        if (checkedMetadataPrimary is not null && checkedMetadataPrimary.TryGetValue(connection, out var cached))
+        ulong? commitBefore;
+        lock (_pollRoutingGate)
         {
-            return cached;
+            commitBefore = _rosterCommit;
+        }
+        if (checkedMetadataPrimary is not null
+            && checkedMetadataPrimary.TryGetValue(connection, out var cached)
+            && cached.RosterCommit == commitBefore)
+        {
+            return cached.IsPrimary;
         }
 
         var startedUnder = _consensusSession.Generation;
@@ -1315,16 +1386,19 @@ public sealed partial class TcpMessageStream
 
         ClusterMetadata firstRoster;
         ulong firstCommit;
+        UInt128 firstCluster;
         using (var response = attempt.Response!)
         {
             firstRoster = BinaryMapper.MapClusterMetadata(response.Memory.Span);
             firstCommit = RosterCommit(response);
+            firstCluster = RosterCluster(response);
         }
 
-        RememberRoster(firstRoster, firstCommit, startedUnder);
+        RememberRoster(firstRoster, firstCommit, startedUnder, firstCluster);
 
         bool claimsSelf;
         VsrConnection? secondLink = null;
+        ulong? commitAfterFirst;
         lock (_pollRoutingGate)
         {
             var leaderId = firstRoster.Nodes.FirstOrDefault(node => node.Role == ClusterNodeRole.Leader
@@ -1337,6 +1411,7 @@ public sealed partial class TcpMessageStream
             {
                 claimsSelf = true;
             }
+            commitAfterFirst = _rosterCommit;
             if (claimsSelf)
             {
                 secondLink = ReadyReplicaLinks().FirstOrDefault(link => !ReferenceEquals(link, connection));
@@ -1345,7 +1420,10 @@ public sealed partial class TcpMessageStream
 
         if (!claimsSelf)
         {
-            checkedMetadataPrimary?.TryAdd(connection, false);
+            if (checkedMetadataPrimary is not null)
+            {
+                checkedMetadataPrimary[connection] = (false, commitAfterFirst);
+            }
             return false;
         }
 
@@ -1359,18 +1437,23 @@ public sealed partial class TcpMessageStream
             {
                 using var secondResponse = secondAttempt.Response!;
                 RememberRoster(BinaryMapper.MapClusterMetadata(secondResponse.Memory.Span),
-                    RosterCommit(secondResponse), secondStartedUnder);
+                    RosterCommit(secondResponse), secondStartedUnder, RosterCluster(secondResponse));
             }
         }
 
         bool isPrimary;
+        ulong? finalCommit;
         lock (_pollRoutingGate)
         {
             isPrimary = ReferenceEquals(MetadataPrimaryLinkLocked(), connection)
                 || (ReferenceEquals(_connection, connection) && _replicaLinks.Count == 0);
+            finalCommit = _rosterCommit;
         }
 
-        checkedMetadataPrimary?.TryAdd(connection, isPrimary);
+        if (checkedMetadataPrimary is not null)
+        {
+            checkedMetadataPrimary[connection] = (isPrimary, finalCommit);
+        }
         return isPrimary;
     }
 
@@ -1386,7 +1469,8 @@ public sealed partial class TcpMessageStream
         var startedUnder = _consensusSession.Generation;
         using var response = await SendPollControlAsync(CommandCodes.GET_CLUSTER_METADATA_CODE,
             ReadOnlyMemory<byte>.Empty, deadline, token);
-        RememberRoster(BinaryMapper.MapClusterMetadata(response.Memory.Span), RosterCommit(response), startedUnder);
+        RememberRoster(BinaryMapper.MapClusterMetadata(response.Memory.Span), RosterCommit(response), startedUnder,
+            RosterCluster(response));
     }
 
     private async Task<IMemoryOwner<byte>> SendPollControlAsync(int code, ReadOnlyMemory<byte> payload,
@@ -1446,6 +1530,21 @@ public sealed partial class TcpMessageStream
         lock (_pollRoutingGate)
         {
             _partitionRoutes.Clear();
+            _partitionCountLookups.Clear();
+        }
+    }
+
+    private void InvalidateTopicRoutes(Identifier streamId, Identifier topicId)
+    {
+        lock (_pollRoutingGate)
+        {
+            var generation = _consensusSession.Generation;
+            foreach (var (key, route) in _partitionRoutes.Where(entry => entry.Value.Generation == generation
+                && IdentifierKey.Equal(entry.Key.StreamId, streamId)
+                && IdentifierKey.Equal(entry.Key.TopicId, topicId)).ToArray())
+            {
+                _partitionRoutes[key] = route with { Stale = true };
+            }
         }
     }
 

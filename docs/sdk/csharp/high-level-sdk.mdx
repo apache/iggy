@@ -206,13 +206,13 @@ The fragment assumes a connected client. Manual commits are the default. Commit 
 
 ### Consumer groups
 
-Use `Consumer.Group("my-group")` and `WithConsumerGroup("my-group", createIfNotExists: true)`. For a numeric group ID, also specify the group name even when automatic creation is disabled. Do not supply standalone partitions. Set `WithPollOptions(new PollOptions { Commit = CommitPolicy.Auto() })` for automatic commits after processing.
+Use `Consumer.Group("my-group")` and `WithConsumerGroup("my-group", createIfNotExists: true)`. For a numeric group ID, also specify the group name even when automatic creation is disabled; the consumer joins by group name, not by the numeric ID. Do not supply standalone partitions. Set `WithPollOptions(new PollOptions { Commit = CommitPolicy.Auto() })` for automatic commits after processing.
 
-`AutoCommit.Default` stores every 10,000 messages or five seconds. `CommitAfter.Processing` counts a message when enumeration advances or a `ConsumeAsync` handler succeeds. A handler exception ends consumption, leaves that message uncounted, and rewinds the batch cursor under `CommitAfter.Processing`, `CommitAfter.Marked`, and `CommitPolicy.Manual` so the next `ConsumeAsync` delivers that message again (use `SeekAsync` to move past a message that always fails). `CommitAfter.Marked` supports explicit progress marking after concurrent work.
+`AutoCommit.Default` stores every 10,000 messages or five seconds. `CommitAfter.Processing` counts a message when enumeration advances or a `ConsumeAsync` handler succeeds. A handler exception ends consumption and, under `CommitAfter.Processing`, `CommitAfter.Marked`, and `CommitPolicy.Manual`, leaves that message uncounted and rewinds the batch cursor so the next `ConsumeAsync` delivers that message again (use `SeekAsync` to move past a message that always fails). Under `CommitAfter.Delivery`, the message is already counted before the handler runs and is not redelivered after a handler exception. `CommitAfter.Marked` supports explicit progress marking after concurrent work.
 
 `CommitPolicy.OnRead` submits the offset before processing. It cannot be combined with a consumer encryptor. See [Deferred polling](/docs/sdk/deferred-polling).
 
-If a handler calls `ShutdownAsync`, the call requests shutdown and returns immediately. After the handler succeeds, `ConsumeAsync` counts the message under `CommitAfter.Processing`, closes the reader and reports any close error. If both the handler and the close fail, `ConsumeAsync` reports the handler error. A later `ShutdownAsync` call reports the close error.
+If a handler (or a task started by it) calls `ShutdownAsync`, the call requests shutdown and returns immediately. After the handler succeeds, `ConsumeAsync` counts the message under `CommitAfter.Processing`, closes the reader and reports any close error. Keep any `CancellationTokenSource` passed to `ShutdownAsync` alive until `ConsumeAsync` completes the deferred close. If both the handler and the close fail, `ConsumeAsync` reports the handler error. A later `ShutdownAsync` call reports the close error.
 
 ### Consumer builder options
 
@@ -220,7 +220,7 @@ Use `WithPollOptions` for count, wait, minimum count, byte budget and commit pol
 
 A read error that stops a partition ends enumeration with `ReadException`. Inspect `StopsPartition`, `IsResumable` and `Skip` before selecting a new start with `SeekAsync`. Automatic retries do not discard an undecodable record without an application decision.
 
-A lost read ends the loop with `ReadException` and status 14010. `Lost.First` is the first offset at risk. `Lost.Last` is `null` when the end is unknown. If `StopsPartition` is true, use `SeekAsync` before you read that partition again. Otherwise the next loop can continue. A loss from an earlier assignment never stops the current assignment.
+A lost read ends the loop with `ReadException` and status 14010. When `Lost` is non-null, `Lost.Value.First` (or `Lost?.First`) is the first offset at risk, and `Lost.Value.Last` is `null` when the end is unknown (unlike the Rust, Go and Java SDKs, which always report both bounds). If `StopsPartition` is true, use `SeekAsync` before you read that partition again. Otherwise the next loop can continue. A loss from an earlier assignment never stops the current assignment.
 
 ### Geo topics and their shadow topics
 

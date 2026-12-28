@@ -82,7 +82,7 @@ For TCP, call `ConnectAsync` before `LoginUserAsync` or `LoginWithPersonalAccess
 
 #### Heartbeat
 
-The TCP client pings each ready replica on its own every `HeartbeatInterval` while connected, so an idle session survives the server's heartbeat verification and consumer-group memberships and assignments stay fresh. If a ping times out with no reply bytes received on an idle link, the client closes that link and reports `Disconnected` whenever no ready link remains. A lost session is repaired by the same reconnect and auto-login any other request would trigger. Heartbeat failures are logged and the loop keeps going until the client is disposed.
+The TCP client pings each ready replica on its own every `HeartbeatInterval` while connected, so an idle session survives the server's heartbeat verification and consumer-group memberships and assignments stay fresh. If two consecutive pings time out with no reply bytes received on an idle link, the client closes that link and reports `Disconnected` whenever no ready link remains. A lost session is repaired by the same reconnect and auto-login any other request would trigger. Heartbeat failures are logged and the loop keeps going until the client is disposed.
 
 #### `TlsSettings`
 
@@ -104,7 +104,7 @@ The TCP client pings each ready replica on its own every `HeartbeatInterval` whi
 | `UseExponentialBackoff` | `bool` | `true` | Use exponential backoff for delays |
 | `BackoffMultiplier` | `double` | `2.0` | Multiplier for exponential backoff |
 
-> **Warning:** TCP reconnection is **on by default** with **unlimited retries**. A failed pass tries the known roster addresses before consuming one retry. `MaxRetries` bounds each burst for replica links and session recovery. Between failed bursts, session recovery releases the connect gate and waits `HeartbeatInterval` before retrying. Connection and TLS handshake failures can be retried. An invalid local CA file stops recovery and surfaces the error, and rejected login credentials are surfaced. Pass a `CancellationToken` or set `MaxRetries` to bound connection attempts, or set `Enabled = false` to disable reconnection. Request replay also has its own deadline and requires configured or remembered login credentials.
+> **Warning:** TCP reconnection is **on by default** with **unlimited retries**. A failed pass tries the known roster addresses before consuming one retry. `MaxRetries` bounds direct `ConnectAsync` attempts and each burst for replica links and session recovery; background recovery continues across bursts until canceled or stopped. Between sweeps (when `MaxRetries` is `0`) and between failed bursts (when `MaxRetries > 0`), session recovery releases the connect gate so a manual `ConnectAsync` can intervene. Connection and TLS handshake failures can be retried. An invalid local CA file stops recovery and surfaces the error, and rejected login credentials are surfaced. Pass a `CancellationToken` to bound connection attempts, or set `Enabled = false` to disable reconnection. Request replay also has its own deadline and requires configured or remembered login credentials.
 
 During startup, a replica can accept TCP before it is ready to bind a session. If it temporarily refuses `BindSession`, the client retries on the same connection until the request deadline, even with `Enabled = false`.
 

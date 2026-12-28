@@ -524,7 +524,7 @@ public sealed class ReplicaLinkTests
     }
 
     [Fact]
-    public async Task given_a_roster_reply_handled_after_disconnect_should_not_open_new_replica_connections()
+    public async Task given_a_disconnected_client_when_a_roster_reply_is_handled_should_not_open_new_replica_connections()
     {
         var token = TestContext.Current.CancellationToken;
         using var cluster = new LinkCluster();
@@ -743,6 +743,7 @@ public sealed class ReplicaLinkTests
             notify.Invoke(client, null);
         }
 
+        await client.DrainConnectionEventsAsync(token);
         Assert.NotEqual(ConnectionState.Authenticated, client.State);
         Assert.DoesNotContain(ConnectionState.Authenticated, states);
 
@@ -884,6 +885,10 @@ public sealed class ReplicaLinkTests
             if (parameters.Length == 1)
             {
                 remember.Invoke(client, [meta]);
+            }
+            else if (parameters.Length == 4)
+            {
+                remember.Invoke(client, [meta, 0UL, generation, UInt128.Zero]);
             }
             else
             {

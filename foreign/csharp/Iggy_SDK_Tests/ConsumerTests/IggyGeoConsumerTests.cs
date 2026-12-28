@@ -890,7 +890,7 @@ public sealed class IggyGeoConsumerTests
     }
 
     [Fact]
-    public async Task given_a_throwing_logger_during_geo_shutdown_should_still_close_catalog_and_complete_shutdown()
+    public async Task given_a_throwing_logger_when_geo_consumer_shuts_down_should_still_close_catalog_and_complete_shutdown()
     {
         var catalog = new FakeCatalog
         {

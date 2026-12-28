@@ -1653,7 +1653,7 @@ public sealed class PrimaryPollingTests
     }
 
     [Fact]
-    public async Task given_a_lagging_node_answering_not_found_for_non_routed_reads_should_retry_on_metadata_primary()
+    public async Task given_a_lagging_node_when_answering_not_found_for_non_routed_reads_should_retry_on_metadata_primary()
     {
         var token = TestContext.Current.CancellationToken;
         using var oldLeader = new MockNode();

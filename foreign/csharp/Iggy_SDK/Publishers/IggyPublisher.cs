@@ -60,6 +60,8 @@ public partial class IggyPublisher : IAsyncDisposable
     /// <summary>Gets a value indicating whether <see cref="InitAsync" /> has completed.</summary>
     private protected bool IsInitialized { get; private set; }
 
+    internal int BackgroundStartCount => BackgroundProcessor?.StartCount ?? 0;
+
     /// <summary>
     ///     Initializes a new instance of the <see cref="IggyPublisher" /> class.
     /// </summary>
@@ -69,7 +71,7 @@ public partial class IggyPublisher : IAsyncDisposable
     public IggyPublisher(IIggyClient client, IggyPublisherConfig config, ILogger<IggyPublisher> logger)
     {
         ArgumentNullException.ThrowIfNull(config);
-        IggyPublisherBuilder.ValidateRetryBackoffMultiplier(config);
+        config.ValidateRetrySettings();
 
         Client = client;
         Config = config;
@@ -179,6 +181,7 @@ public partial class IggyPublisher : IAsyncDisposable
     ///     and starting the background processor if enabled.
     /// </summary>
     /// <param name="ct">Cancellation token to cancel initialization.</param>
+    /// <exception cref="ObjectDisposedException">Thrown when the publisher has already been disposed.</exception>
     /// <exception cref="StreamNotFoundException">Thrown when the stream doesn't exist and auto-creation is disabled.</exception>
     /// <exception cref="TopicNotFoundException">Thrown when the topic doesn't exist and auto-creation is disabled.</exception>
     public async Task InitAsync(CancellationToken ct = default)

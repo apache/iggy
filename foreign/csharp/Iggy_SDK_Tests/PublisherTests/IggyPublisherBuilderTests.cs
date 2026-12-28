@@ -149,6 +149,7 @@ public class IggyPublisherBuilderTests
         await Task.WhenAll(initTasks).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
         Assert.Equal(1, Volatile.Read(ref streamCalls));
+        Assert.Equal(1, publisher.BackgroundStartCount);
     }
 
     private sealed class StringSerializer : ISerializer<string>
