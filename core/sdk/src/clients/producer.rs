@@ -181,6 +181,11 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
     fn write_deadline(&self) -> Option<Instant> {
         None
     }
+
+    /// Signals the shutdown deadline to workers already waiting for a write slot.
+    fn write_deadline_updates(&self) -> Option<watch::Receiver<Option<Instant>>> {
+        None
+    }
 }
 
 /// Where a batch goes, as [`ProducerCoreBackend::target_partition`] tells a background worker
@@ -236,6 +241,7 @@ impl MockProducerCoreBackend {
         mock.expect_end_write_retries().returning(|| ());
         mock.expect_write_retries_ended().returning(|| false);
         mock.expect_write_deadline().returning(|| None);
+        mock.expect_write_deadline_updates().returning(|| None);
         mock
     }
 }
@@ -932,6 +938,10 @@ impl ProducerCoreBackend for ProducerCore {
         self.retries_ended()
     }
 
+    fn write_deadline_updates(&self) -> Option<watch::Receiver<Option<Instant>>> {
+        Some(self.write_retries_ended.subscribe())
+    }
+
     fn write_deadline(&self) -> Option<Instant> {
         *self.write_retries_ended.borrow()
     }
@@ -1147,7 +1157,9 @@ impl ProducerCore {
                         .map(|()| no_confirmations());
                 }
                 Err(error)
-                    if self.wrote_nothing(&error) && self.pause_before_rewrite(retry).await =>
+                    if !chunk.uncertain
+                        && self.wrote_nothing(&error)
+                        && self.pause_before_rewrite(retry).await =>
                 {
                     log_reserve_resend(&error, &mut warned, stream, topic);
                     retry = retry.saturating_add(1);
@@ -1668,6 +1680,12 @@ const _: () = {
     assert_send_sync::<IggyProducer>();
 };
 
+impl Drop for IggyProducer {
+    fn drop(&mut self) {
+        self.core.topic_orders.cancel_refresh();
+    }
+}
+
 impl IggyProducer {
     #[expect(
         clippy::too_many_arguments,
@@ -1876,16 +1894,13 @@ impl IggyProducer {
     /// and topic. Everything else stays in force: encryption, partitioning, retries, and for a
     /// `background` producer the routing to a worker [`Shard`].
     ///
-    /// With `OrderedSharding`, background sends to the same partition stay in order whether the
-    /// caller uses the topic name or its numeric ID. `BalancedSharding` can reorder them.
-    /// Concurrent sends share one check when a known pairing expires. If the check times out,
-    /// the producer keeps the live order unless a lookup invalidated it.
+    /// With `OrderedSharding`, sends by name and ID share a queue for the same topic. `BalancedSharding` can reorder them. After five seconds the next send starts a background identity check. Existing queues remain usable if that check fails, so a rename can go undetected until a lookup succeeds. A route change forces a fresh check. A verified separate queue can survive that check timing out, but a shared queue must still match the route epoch.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::send`]. A missing target fails the write. If a new spelling could
     /// refer to a topic with pending batches and the server cannot confirm it before the
-    /// deadline, the producer returns the lookup error without queuing the messages.
+    /// deadline, the producer returns the lookup error without queuing the messages. When a rename joins separate queues or splits a shared queue, a timeout waiting for the affected batches to drain returns [`IggyError::TransientNotAccepted`].
     ///
     /// [`Shard`]: crate::clients::producer_sharding::Shard
     pub async fn send_to(
@@ -1941,8 +1956,9 @@ impl IggyProducer {
     /// messages.
     ///
     /// A direct producer has nothing buffered, so calling `shutdown()` is a no-op.
-    pub async fn shutdown(self) {
-        if let Some(dispatcher) = self.dispatcher {
+    pub async fn shutdown(mut self) {
+        self.core.topic_orders.cancel_refresh();
+        if let Some(dispatcher) = self.dispatcher.take() {
             dispatcher.shutdown().await;
         }
     }

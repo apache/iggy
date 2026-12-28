@@ -1437,6 +1437,22 @@ async fn given_zero_offset_drain_timeout_when_shutting_down_with_pending_auto_co
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_zero_drain_when_processing_the_last_message_should_not_trigger_an_automatic_store() {
+    let policy = CommitPolicy::Auto(AutoCommit {
+        interval: None,
+        every: Some(CommitEvery::Message),
+        after: CommitAfter::Processing,
+    });
+    let (mut consumer, cluster) = reading_consumer(policy, &[&BATCH]).await;
+    consumer.offset_drain_timeout = IggyDuration::from(Duration::ZERO);
+    let state = consumer.state();
+    next_message(&mut consumer).await;
+    consumer.shutdown().await.unwrap();
+    assert_eq!(counted_offset(&state), None);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_an_unbounded_drain_when_shutting_down_should_flush_counted_offsets() {
     let (mut consumer, cluster) = reading_consumer(auto(CommitAfter::Processing), &[&BATCH]).await;
     consumer.offset_drain_timeout = IggyDuration::new(Duration::MAX);

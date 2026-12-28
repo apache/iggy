@@ -44,7 +44,7 @@ const CLIENT_CLOSE_CODE: VarInt = VarInt::from_u32(0);
 #[derive(Debug)]
 pub struct QuicLink {
     connection: Connection,
-    no_session_eviction: AtomicBool,
+    no_session_eviction: Arc<AtomicBool>,
     /// A longer reply fails its request.
     response_buffer_size: usize,
     /// Captured at link startup so `ReplyStream::drop` can spawn cancel and
@@ -67,7 +67,7 @@ impl QuicLink {
     pub(crate) fn new(connection: Connection, response_buffer_size: usize) -> Self {
         Self {
             connection,
-            no_session_eviction: AtomicBool::new(false),
+            no_session_eviction: Arc::default(),
             response_buffer_size,
             runtime: tokio::runtime::Handle::current(),
             cancelled: Arc::new(Mutex::new(HashMap::new())),
@@ -179,26 +179,12 @@ impl QuicLink {
                 return Err(IggyError::Disconnected);
             }
         };
-        let Some(&header) = received.first_chunk::<HEADER_SIZE>() else {
-            return Err(IggyError::EmptyResponse);
-        };
-        // An eviction detaches the connection, including its other streams.
-        if peek_command(&header) == Command::Eviction {
-            self.no_session_eviction.store(
-                eviction_reason(&header) == Some(EvictionReason::NoSession),
-                Ordering::Release,
-            );
-            self.close();
-            return Err(decode_eviction(&header));
-        }
-        if peek_command(&header) != Command::Reply || reply_request_id(&header) != request {
-            self.close();
-            return Err(IggyError::Disconnected);
-        }
-        Ok(Reply {
-            header,
-            body: Bytes::from(received).slice(HEADER_SIZE..),
-        })
+        decode_reply(
+            &self.connection,
+            &self.no_session_eviction,
+            request,
+            received,
+        )
     }
 
     /// Opens the stream pair of request `request` within `deadline`. An error means that no
@@ -307,6 +293,7 @@ impl Drop for ReplyStream<'_> {
             return;
         };
         let connection = self.link.connection.clone();
+        let no_session_eviction = Arc::clone(&self.link.no_session_eviction);
         let cancelled = Arc::clone(&self.link.cancelled);
         let request = self.request;
         let cancel = self.cancel.take();
@@ -328,7 +315,7 @@ impl Drop for ReplyStream<'_> {
                 }
                 let reply = reply.await.map_or_else(
                     |_| Err(IggyError::Disconnected),
-                    |bytes| late_reply(request, bytes),
+                    |bytes| decode_reply(&connection, &no_session_eviction, request, bytes),
                 );
                 late(reply);
             },
@@ -352,15 +339,26 @@ async fn send_cancel(connection: &Connection, cancel: &RequestHeader) -> Result<
     send.finish().map_err(|_| WriteError::ClosedStream)
 }
 
-/// The reply to request `request` in `bytes`, read after its caller left.
-fn late_reply(request: u64, bytes: Vec<u8>) -> Result<Reply, IggyError> {
+fn decode_reply(
+    connection: &Connection,
+    no_session_eviction: &AtomicBool,
+    request: u64,
+    bytes: Vec<u8>,
+) -> Result<Reply, IggyError> {
     let Some(&header) = bytes.first_chunk::<HEADER_SIZE>() else {
+        connection.close(CLIENT_CLOSE_CODE, b"");
         return Err(IggyError::EmptyResponse);
     };
     if peek_command(&header) == Command::Eviction {
+        no_session_eviction.store(
+            eviction_reason(&header) == Some(EvictionReason::NoSession),
+            Ordering::Release,
+        );
+        connection.close(CLIENT_CLOSE_CODE, b"");
         return Err(decode_eviction(&header));
     }
     if peek_command(&header) != Command::Reply || reply_request_id(&header) != request {
+        connection.close(CLIENT_CLOSE_CODE, b"");
         return Err(IggyError::Disconnected);
     }
     Ok(Reply {
@@ -543,6 +541,41 @@ mod tests {
         assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
         assert_eq!((cancel.request, cancel.session), (1, BOUND_SESSION));
         assert_eq!(settled.unwrap().body[..], *b"stored");
+    }
+
+    #[tokio::test]
+    async fn given_a_late_eviction_when_a_committing_poll_times_out_should_close_the_connection() {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut left = false;
+        let (result, (stream, _)) = tokio::join!(
+            link.send_settled(
+                frame,
+                Instant::now() + LOST_REPLY_BUDGET,
+                &mut left,
+                Some(late)
+            ),
+            peer.read_request()
+        );
+        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+        let _cancel = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        let eviction = EvictionHeader::new(0, 0, 0, CLIENT, EvictionReason::NoSession);
+        answer(stream, bytemuck::bytes_of(&eviction)).await;
+        assert!(
+            timeout(TEST_BUDGET, late_reply)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        timeout(TEST_BUDGET, link.closed()).await.unwrap();
+        assert!(link.no_session_eviction());
     }
 
     #[tokio::test]

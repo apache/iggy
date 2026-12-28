@@ -15,20 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
-    Checkpoint, FetchedSection, IggyDuration, IggyError, PartitionContext, PollOptions,
-    PolledMessages, PollingKind, PollingStrategy,
+    Checkpoint, FetchedSection, IggyError, PartitionContext, PolledMessages, PollingKind,
+    PollingStrategy,
 };
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tracing::{error, warn};
 
 use super::{
-    Active, CatchUp, CompletedFetch, LostRead, RetainedBatch, SINGLE_RECORD, Worker,
-    continuation_at, decrypt_messages, lost_range, may_hide_commit, section_start, skipped,
+    Active, CatchUp, CompletedFetch, LostRead, RetainedBatch, Worker, continuation_at,
+    decrypt_messages, lost_range, may_hide_commit, probe_options, section_start, skipped,
 };
 use crate::clients::reader::progress::PendingCommit;
 use crate::clients::reader::{FetchCapacity, ORDERING, ReadError, Refusal};
@@ -249,7 +249,7 @@ impl Worker {
                     .then_some(start);
                 let until = section.next_offset.saturating_sub(1);
                 // This batch committed before catch-up deferred its delivery and bypassed advance().
-                if section.messages_count > 0 {
+                if verify_other_owner.is_none() && section.messages_count > 0 {
                     self.shared.progress.record_committed_read(partition, until);
                 }
                 self.start_catch_up(
@@ -280,6 +280,7 @@ impl Worker {
             // A read from an offset reads on from there, whatever the stored offset, so only a
             // `Next` read shows that a lost read or write stored nothing past it.
             if current && section.messages_count > 0 && sent.kind == PollingKind::Next {
+                let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
                 let _: Option<LostRead> = self.lost_operations.remove(&partition);
             }
             kept.push((sent, generation, section));
@@ -375,7 +376,9 @@ impl Worker {
         let verify_other_owner = self
             .skipped_by_other_owner(partition, first, polled.context())
             .then_some(first);
-        self.shared.progress.record_committed_read(partition, last);
+        if verify_other_owner.is_none() {
+            self.shared.progress.record_committed_read(partition, last);
+        }
         self.start_catch_up(
             partition,
             strategy.value,
@@ -409,6 +412,11 @@ impl Worker {
             let entry = self.lost_operations.entry(partition).or_insert(lost);
             entry.operation = operation;
             entry.unreported = true;
+            if let (Some(first), Some(last)) = (entry.first_offset, entry.last_offset) {
+                self.shared
+                    .progress
+                    .record_uncertain_read(partition, first..=last, operation);
+            }
         }
         self.abandoning.push((operation, partitions.to_vec()));
         self.retry(partitions);
@@ -425,7 +433,9 @@ impl Worker {
         start: u64,
         context: PartitionContext,
     ) -> bool {
-        self.lost_operations.contains_key(&partition) && skipped(sent, start, context)
+        (self.lost_operations.contains_key(&partition)
+            || self.read_by_offset_after_lost_write.contains(&partition))
+            && skipped(sent, start, context)
     }
 
     /// Whether the lost read held for `partition` ran under a different non-zero owner than
@@ -465,6 +475,7 @@ impl Worker {
             Some(partition),
             IggyError::FetchProgressUncertain(operation),
         );
+        reported.revoked = true;
         reported.first_missing = known_offset(sent);
         self.report_for_generation(reported, Some(generation));
     }
@@ -483,12 +494,17 @@ impl Worker {
         } else {
             None
         };
-        let lost = self.lost_read(partition, sent, count, operation);
+        let mut lost = self.lost_read(partition, sent, count, operation);
+        lost.unreported |= super::undeliverable(error);
         let count_u64 = u64::from(count);
         let entry = self
             .lost_operations
             .entry(partition)
             .and_modify(|previous| {
+                previous.unreported |= lost.unreported;
+                if let Some(operation) = operation {
+                    previous.operation = operation;
+                }
                 if sent.kind == PollingKind::Next
                     && let Some(last) = &mut previous.last_offset
                 {
@@ -562,7 +578,7 @@ impl Worker {
         verify_other_owner: Option<u64>,
     ) {
         warn!(
-            "Partition: {partition} skipped offsets from: {from} to: {until}, which a lost read committed. They are read again without a commit."
+            "Partition {partition} skipped offsets from {from} to {until}. Checking the gap without committing."
         );
         self.set_position(partition, continuation_at(partition, from, context));
         let _: Option<CatchUp> = self.catch_up.insert(
@@ -592,7 +608,7 @@ impl Worker {
             })
     }
 
-    fn finish_other_owner_skip(&mut self, partition: u32, until: u64, context: PartitionContext) {
+    fn record_retained_commit(&self, partition: u32) {
         if let Some(retained_last) = self
             .retained_batches
             .get(&partition)
@@ -603,6 +619,10 @@ impl Worker {
                 .progress
                 .record_committed_read(partition, retained_last);
         }
+    }
+
+    fn finish_other_owner_skip(&mut self, partition: u32, until: u64, context: PartitionContext) {
+        self.record_retained_commit(partition);
         self.end_catch_up(partition, until, context);
     }
 
@@ -626,6 +646,7 @@ impl Worker {
             self.finish_other_owner_skip(partition, catch_up.until, context);
             return true;
         }
+        self.record_retained_commit(partition);
         if let Some(entry) = self.catch_up.get_mut(&partition) {
             entry.verify_other_owner = None;
         }
@@ -635,45 +656,56 @@ impl Worker {
     /// Probes any remaining unverified owner-change catch-ups during `finish_fetches` so `close`
     /// can discard the old rewind point and rewind a retained batch when no trim explains the skip.
     pub(super) async fn resolve_unverified_catch_ups(&mut self) {
-        let unverified: Vec<(u32, CatchUp)> = self
+        let deadline = self
+            .shared
+            .progress
+            .close_deadline
+            .get()
+            .copied()
+            .unwrap_or_else(|| Instant::now() + super::super::CLOSE_BUDGET);
+        let mut unresolved = BTreeMap::new();
+        let pending: Vec<_> = self
             .catch_up
             .iter()
-            .filter_map(|(&partition, &catch_up)| {
-                catch_up.verify_other_owner.map(|_| (partition, catch_up))
-            })
+            .filter_map(|(&partition, catch_up)| catch_up.verify_other_owner.map(|_| partition))
             .collect();
-        for (partition, catch_up) in unverified {
-            let Some(skip_start) = catch_up.verify_other_owner else {
-                continue;
-            };
+        for partition in pending {
             let strategy = self.position(partition);
-            let options = PollOptions {
-                count: SINGLE_RECORD,
-                min_count: SINGLE_RECORD,
-                max_wait: IggyDuration::from(Duration::ZERO),
-                ..self.config.options
+            let probe = async {
+                self.config
+                    .client
+                    .read()
+                    .await
+                    .poll_context(
+                        &self.config.stream,
+                        &self.config.topic,
+                        partition,
+                        &self.config.consumer,
+                        &strategy,
+                        probe_options(self.config.options),
+                    )
+                    .await
             };
-            let probe = self
-                .config
-                .client
-                .read()
-                .await
-                .poll_context(
-                    &self.config.stream,
-                    &self.config.topic,
-                    partition,
-                    &self.config.consumer,
-                    &strategy,
-                    options,
-                )
-                .await;
-            if let Ok(probe) = probe
-                && let Some(context) = probe.context.non_zero()
-                && let Some(first) = probe.first_offset
-                && self.confirms_other_owner(partition, skip_start, first)
+            if Instant::now() < deadline
+                && let Ok(Ok(reply)) = timeout_at(deadline, probe).await
+                && let Some(context) = reply.context.non_zero()
+                && let Some(first) = reply.first_offset
             {
-                self.finish_other_owner_skip(partition, catch_up.until, context);
+                let _confirmed = self.handle_other_owner_probe(partition, first, context);
+            } else {
+                let operation = self
+                    .lost_operations
+                    .get(&partition)
+                    .map_or(0, |lost| lost.operation);
+                let _previous = unresolved.insert(partition, operation);
+                warn!(
+                    partition,
+                    operation, "Could not verify the owner before close"
+                );
             }
+        }
+        if !unresolved.is_empty() {
+            let _recorded = self.shared.progress.unresolved_probes.set(unresolved);
         }
     }
 
@@ -726,6 +758,7 @@ impl Worker {
             .map_or(until, |last| last.header.offset)
             .saturating_add(1);
         self.interrupt_catch_up(partition);
+        let _: bool = self.read_by_offset_after_lost_write.remove(&partition);
         self.shared.progress.forget_undecoded(partition);
         let position = self.continue_at(partition, resume, context);
         self.set_position(partition, position);

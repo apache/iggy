@@ -1214,9 +1214,13 @@ async fn given_a_one_record_retry_that_loses_its_reply_should_bound_the_lost_ran
 }
 
 #[tokio::test]
-async fn given_a_trimmed_lost_read_when_closing_after_owner_change_should_rewind_before_lost_range()
-{
-    for probe_before_close in [true, false] {
+async fn given_a_lost_read_when_closing_after_owner_change_should_rewind_only_verified_offsets() {
+    for (probe_before_close, first_retained) in [
+        (true, Some(10)),
+        (false, Some(10)),
+        (false, Some(5)),
+        (false, None),
+    ] {
         let (client, cluster) = connect_to_one_replica().await;
         let (mut worker, mut receiver) =
             worker_of(builder_on(client, group()).options(PollOptions {
@@ -1255,7 +1259,11 @@ async fn given_a_trimmed_lost_read_when_closing_after_owner_change_should_rewind
         cluster.install_owner(NEW_OWNER);
         let mut poll_answers = Vec::new();
         if !probe_before_close {
-            poll_answers.push(polled_answer_in(0, &[10], NEW_OWNER));
+            poll_answers.push(
+                first_retained.map_or(Answer::Refuse(IggyError::Unauthorized), |first| {
+                    polled_answer_in(0, &[first], NEW_OWNER)
+                }),
+            );
         }
         poll_answers.push(polled_answer_in(0, &[10], NEW_OWNER));
         cluster.script(
@@ -1270,16 +1278,142 @@ async fn given_a_trimmed_lost_read_when_closing_after_owner_change_should_rewind
         );
 
         worker.resolve_unverified_catch_ups().await;
+        assert_eq!(
+            cluster.count(POLL_MESSAGES_DEFERRED_CODE),
+            usize::from(!probe_before_close)
+        );
+        let undelivered = if first_retained == Some(5) {
+            assert_eq!(next_error(&mut receiver).lost, Some(5..=11));
+            next_batches(&mut receiver)
+        } else {
+            Vec::new()
+        };
+        let result = worker.shared.progress.rewind(undelivered, Some(&[0])).await;
+        if let Some(first) = first_retained {
+            result.unwrap();
+            assert_eq!(stored_offsets(&cluster), [if first == 5 { 11 } else { 4 }]);
+        } else {
+            assert_eq!(result, Err(IggyError::FetchProgressUncertain(0)));
+            assert_eq!(stored_offsets(&cluster), [] as [u64; 0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn given_verified_progress_when_rebalanced_before_delivery_should_keep_the_resume_offset() {
+    let (mut worker, _receiver) = worker_of(builder_for(group()).start(PollingStrategy::offset(2)));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    let generation = worker.generation(0);
+    worker.shared.progress.observe_initial_stored(0, Some(4));
+    worker.shared.progress.see_owner(0, EARLIER_OWNER);
+    worker.shared.progress.lose_owners();
+    let verify_seq = worker.shared.progress.owner_verify_token(0).unwrap();
+    worker.complete_lookup(CompletedLookup {
+        epoch: worker.epoch,
+        partition: 0,
+        generation,
+        verify_seq: Some(verify_seq),
+        stored: Ok(Some(19)),
+    });
+    assert_eq!(worker.position(0), PollingStrategy::offset(20));
+    assert_ne!(worker.generation(0), generation);
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION + 1, vec![vec![0]])));
+    assert_eq!(worker.position(0), PollingStrategy::offset(20));
+}
+
+#[tokio::test]
+async fn given_a_decode_failure_when_revoked_before_retry_should_report_the_missing_offset() {
+    for late in [false, true] {
+        let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
+        assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+        let position = if late {
+            PollingStrategy::next()
+        } else {
+            next_in(0, 5, EARLIER_OWNER)
+        };
+        worker.set_position(0, position);
+        let completed = polled(
+            &worker,
+            FetchKind::Alone,
+            position,
+            0,
+            Err(IggyError::InvalidMessagesCount),
+        );
+        let mut pending = Some(completed);
+        if !late {
+            worker.complete(pending.take().unwrap());
+        }
+        assert!(worker.apply(grouped(&worker, SESSION, VERSION + 1, Vec::new())));
+        assert!(worker.apply(grouped(&worker, SESSION, VERSION + 2, vec![vec![0]])));
+        if let Some(reply) = pending {
+            worker.complete(reply);
+        }
+        worker.flush_errors();
+        let revoked = next_error(&mut receiver);
+        assert!(revoked.revoked);
+        assert_eq!(revoked.error, IggyError::FetchProgressUncertain(0));
+        assert_eq!(revoked.first_missing, (!late).then_some(5));
+        assert!(!worker.stopped.contains(&0));
+    }
+}
+
+#[tokio::test]
+async fn given_consecutive_lost_reads_when_a_trim_is_ambiguous_should_report_the_latest_operation()
+{
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, mut receiver) = worker_of(builder_on(client, group()).options(PollOptions {
+        count: 2,
+        commit: CommitPolicy::OnRead,
+        ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+    }));
+    read_under_the_earlier_owner(&mut worker);
+    drop(next_batches(&mut receiver));
+    let sent = worker.position(0);
+    for operation in [11, 12] {
+        worker.lose(0, &sent, 2, &IggyError::FetchProgressUncertain(operation));
+    }
+    assert_eq!(worker.lost_operations[&0].operation, 12);
+    worker.record_uncertain_fetch(&[0], 13);
+    worker.shared.progress.lose_owner(0);
+    cluster.install_owner(NEW_OWNER);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[49], NEW_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(0, Some(50))],
+    );
+    let result = worker.shared.progress.rewind(Vec::new(), Some(&[0])).await;
+    assert_eq!(result, Err(IggyError::FetchProgressUncertain(13)));
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_two_unverified_owners_when_the_first_probe_stalls_should_share_the_close_deadline() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    worker.shared.progress.close_deadline.set(deadline).unwrap();
+    cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+    for partition in [0, 1] {
+        worker.start_catch_up(partition, 5, 13, NEW_OWNER, Some(12));
+    }
+    worker.resolve_unverified_catch_ups().await;
+    assert_eq!(Instant::now(), deadline);
+    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+    let unresolved = worker.shared.progress.unresolved_probes.get().unwrap();
+    assert!(unresolved.contains_key(&0) && unresolved.contains_key(&1));
+    assert_eq!(
         worker
             .shared
             .progress
-            .rewind(Vec::new(), Some(&[0]))
-            .await
-            .unwrap();
-        assert_eq!(
-            stored_offsets(&cluster),
-            [4],
-            "close must rewind before the trimmed lost read (probe_before_close={probe_before_close})"
-        );
-    }
+            .rewind(Vec::new(), Some(&[0, 1]))
+            .await,
+        Err(IggyError::FetchProgressUncertain(0))
+    );
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }

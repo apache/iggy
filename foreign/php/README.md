@@ -574,10 +574,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   least 32 full batches: 32 MiB and 32000 messages with the default options.
 - With `CommitPolicy::manual()`, the consumer stores no offset. Commit checkpoints
   after processing, or each restart reads the same messages again.
-- Under `CommitPolicy::auto()`, `consumeMessages()` counts a message after its callback
-  returns with `CommitAfter::Processing`, and before it with `CommitAfter::Delivery`. An
-  exception of the callback ends the run, and under `CommitAfter::Processing` its message
-  stays uncounted, so the next run reads it again.
+- With `CommitPolicy::auto()`, `consumeMessages()` counts a message before calling the callback under `CommitAfter::Delivery` and after it returns under `CommitAfter::Processing`. A callback exception ends the run. Under `CommitAfter::Processing` the message stays uncounted, but the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit.
 - Every received message has a `checkpoint()`: the position after the message, with
   the partition incarnation, which changes when the partition is deleted and recreated,
   and the consumer group owner generation. Commit it with `Iggy\Consumer::commit()` or
@@ -602,16 +599,8 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `getCode()` is the error code, `getPrevious()` the typed exception that a direct call
   would throw, `partition_id` the partition or `null`, and `skip` the continuation after
   a message that does not decode. The reader retries by itself. `HistoryUnavailable`
-  (87) stops the partition until `seek()`. A skipped gap of offsets that this reader
-  could not deliver after a lost read throws `FetchProgressUncertain` (14010) once.
-  Its `lost` holds the first and last skipped offset as `[first, last]`, which can
-  include offsets committed by the lost read that retention or a refusal prevented
-  reading again as well as offsets another consumer group member processed after an
-  owner change. This error stops nothing and needs no seek. A seek after it drops the
-  batch that follows the range. If the reader stopped the partition, the error that
-  stopped it comes after that batch. Earlier versions gave this error a `skip` after
-  the range. Code that handles `FetchProgressUncertain` with `abandonOperation()` and
-  a `seek()` must now check `lost` first and do neither for this error.
+  (87) stops the partition until `seek()`.
+- After a lost poll, `FetchProgressUncertain` (14010) can report the inclusive skipped range in `lost` as `[first, last]`. The gap can include offsets lost to retention or a refusal and offsets another member processed. If `revoked` is also true, the lost poll committed the range before a rebalance moved the partition and no member delivers it automatically. Read again without abandoning or seeking to receive any retained batch and then any error that stopped the partition.
 - If `revoked` is true, the unresolved read belongs to an assignment that ended.
   Resume consumption without abandoning or seeking. `first_missing` gives the first
   potentially missing offset when known. For a stopped partition with `first_missing`,

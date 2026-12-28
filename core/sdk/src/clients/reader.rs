@@ -100,12 +100,7 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(10);
 ///   again by offset without a commit and hand them over first, unless the partition now has a
 ///   different owner whose stored progress moved past the lost read's range. Without a lost read,
 ///   such a read goes on from where it starts, because the application or another session stored
-///   that offset. A skipped gap of offsets that this reader could not deliver is reported in
-///   [`ReadError::lost`]: that gap can include offsets committed by the lost read that retention
-///   or a refusal prevented reading again, as well as offsets another consumer group member
-///   processed after an owner change. The reader returns one error with the skipped range in
-///   [`ReadError::lost`], then a batch that it holds after the range, and then, for a stopped
-///   partition, the error that stopped it.
+///   that offset. [`ReadError::lost`] covers the full gap, including offsets that retention or a refusal prevented the reader from recovering and offsets another member processed. If [`ReadError::revoked`] is also true, the lost poll committed the range before a rebalance moved the partition. No member delivers those offsets automatically. The reader reports the gap before any retained batch and then any error that stopped the partition.
 /// - Dropping the reader stops its tasks without waiting, and it moves no offset back.
 pub struct PartitionReader {
     config: Arc<Config>,
@@ -165,13 +160,7 @@ pub struct ReadError {
     /// response body. `None` for a message that does not decrypt over HTTP, which carries no
     /// records.
     pub record: Option<Bytes>,
-    /// For a gap of offsets this reader skipped after a lost read and could not deliver: the
-    /// first and last skipped offset. That gap can include offsets committed by the lost read
-    /// that retention or a refusal prevented reading again, as well as offsets another consumer
-    /// group member processed after an owner change. `None` for every other error. This report
-    /// stops nothing and needs no [`seek`](PartitionReader::seek). A batch that the reader holds
-    /// after the range follows the report, and a seek before the application takes it drops it.
-    /// If the reader stopped the partition, the error that stopped it comes after that batch.
+    /// The inclusive range skipped after a lost read. It can include offsets another member processed or offsets the reader could not recover after retention or a refusal. If [`Self::revoked`] is also true, the lost poll committed the range before the partition moved and no member delivers it automatically. Read again without seeking to receive any retained batch and then any error that stopped the partition. Other errors carry `None`.
     pub lost: Option<RangeInclusive<u64>>,
 }
 
@@ -446,9 +435,7 @@ impl PartitionReader {
     ///   local ownership check detected the mismatch.
     /// - [`IggyError::FetchProgressUncertain`] with `OnRead` when a lost read cannot be separated
     ///   from a retention trim after an owner change.
-    /// - [`IggyError::PartitionLaneBlocked`] with `OnRead` while another call on the client left
-    ///   a committing read of the partition with an unknown outcome. Call `abandon_operation`
-    ///   with its operation first.
+    /// - [`IggyError::PartitionLaneBlocked`] with `OnRead`. Resolve a retained offset write first. Abandon a blocked committing poll if a late reply has not released it.
     /// - The errors of the offset store, and of the read at a timestamp, with `OnRead`.
     /// - [`IggyError::TransientNotAccepted`] with `OnRead` for a seek to a timestamp whose read
     ///   the partition did not serve: its reply is empty and names no history. Seek again.
@@ -526,8 +513,12 @@ impl PartitionReader {
         let on_read = self.config.on_read();
         self.queue.retain(|entry| {
             let keep = entry
-                .generation()
-                .is_none_or(|(of, generation)| progress.keeps(of, generation, on_read));
+                .result
+                .as_ref()
+                .is_err_and(|refusal| refusal.error.revoked)
+                || entry
+                    .generation()
+                    .is_none_or(|(of, generation)| progress.keeps(of, generation, on_read));
             #[cfg(feature = "reader-diagnostics")]
             if !keep {
                 self.split_size.remove_entry(entry);
@@ -614,12 +605,11 @@ impl PartitionReader {
     ///
     /// The first failed store of the `OnRead` or the `Auto` close. The close abandons a store or
     /// a delete with an unknown outcome on the client, so a later reader of the partition can
-    /// write. With `OnRead`, returns [`IggyError::FetchProgressUncertain`] when a lost read
-    /// cannot be separated from a retention trim after an owner change. Otherwise
-    /// [`IggyError::PartitionLaneBlocked`] for a partition with an unknown outcome: abandon its
-    /// operation on the client before a new reader reads the partition.
+    /// write. With `OnRead`, [`IggyError::FetchProgressUncertain`] means a lost read could not be separated from a trim or the final ownership check failed. The reader skips rewinds on unresolved partitions. For [`IggyError::PartitionLaneBlocked`], resolve an offset write or abandon a committing poll before another reader starts.
     pub async fn close(mut self) -> Result<(), IggyError> {
         let budget = Instant::now() + CLOSE_BUDGET;
+        let _deadline = self.shared.progress.close_deadline.set(budget);
+        self.shared.close_membership();
         self.shared.progress.stop_retries();
         // The rewind goes after each seek write, also of a seek dropped after its write started.
         self.shared.progress.close_seeks().await;
@@ -673,6 +663,7 @@ impl PartitionReader {
     /// `abandon_unknown` instead of leaving its partition lane blocked. The reader stores nothing
     /// more after it, also not in [`close`](Self::close).
     pub(crate) async fn flush_until(&mut self, deadline: Instant) -> Result<(), IggyError> {
+        self.shared.close_membership();
         let Some(committer) = self.committer.take() else {
             return Ok(());
         };
@@ -690,7 +681,7 @@ impl PartitionReader {
             )
             .await;
         match (committer_result, flush_result) {
-            (_, Ok(())) => Ok(()),
+            (result, Ok(())) => result,
             (Err(committer_error), Err(IggyError::TransientNotAccepted)) => Err(committer_error),
             (_, Err(flush_error)) => Err(flush_error),
         }
@@ -700,6 +691,7 @@ impl PartitionReader {
     /// `offset_drain_timeout` is zero. Any in-flight binary store is signalled to stop at once so
     /// it abandons an uncertain operation cleanly rather than leaving its partition lane blocked.
     pub(crate) async fn skip_flush(&mut self) {
+        self.shared.close_membership();
         let Some(committer) = self.committer.take() else {
             return;
         };
@@ -724,15 +716,19 @@ impl PartitionReader {
             }) => {
                 let current = match (error.partition_id, generation) {
                     (Some(partition), Some(generation)) => {
+                        let keep = error.revoked
+                            || self.shared.progress.keeps(
+                                partition,
+                                generation,
+                                self.config.on_read(),
+                            );
                         if self.config.on_read()
                             && matches!(error.error, IggyError::FetchProgressUncertain(_))
                         {
-                            error.revoked =
+                            error.revoked |=
                                 self.shared.progress.generation(partition) != Some(generation);
                         }
-                        self.shared
-                            .progress
-                            .keeps(partition, generation, self.config.on_read())
+                        keep
                     }
                     _ => entry.epoch == self.shared.epoch.load(ORDERING),
                 };
@@ -815,6 +811,7 @@ impl Debug for PartitionReader {
 
 impl Drop for PartitionReader {
     fn drop(&mut self) {
+        self.shared.close_membership();
         self.shared.progress.stop_retries();
         if let Some(task) = &self.task {
             task.abort();
@@ -968,6 +965,12 @@ impl Config {
 }
 
 impl Shared {
+    fn close_membership(&self) {
+        if let Some(membership) = &self.membership {
+            membership.close();
+        }
+    }
+
     fn partitions(&self) -> Vec<u32> {
         self.partitions_guard().clone()
     }

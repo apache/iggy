@@ -607,6 +607,7 @@ async fn given_a_lost_seek_write_when_an_empty_fetch_follows_should_keep_reading
             Err(IggyError::OperationUncertain(OPERATION))
         );
         worker.apply_seeks();
+        assert!(!worker.lost_operations.contains_key(&0));
         let target = (0, worker.position(0), worker.generation(0));
         let (mut header, records) = served(0, &[], STORED + 1);
         header.context = CONTEXT;

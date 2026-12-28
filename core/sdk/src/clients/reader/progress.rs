@@ -15,11 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod uncertain_stores;
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -35,8 +37,10 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{error, warn};
 
+use uncertain_stores::{PendingUncertainStore, UncertainStores};
+
 use super::ORDERING;
-use super::worker::transient_refusal;
+use super::worker::{lasting_refusal, permanent_refusal, transient_refusal};
 use crate::client_wrappers::client_wrapper::{ClientWrapper, PollProbe};
 use crate::driver::{OperationDriver, STORE_DEADLINE, operation_deadline, with_deadline};
 
@@ -121,6 +125,8 @@ pub struct Progress {
     /// True once the reader closes or drops. Then only a write of the close retries its read
     /// for the owner.
     stopping: watch::Sender<bool>,
+    pub(super) close_deadline: OnceLock<Instant>,
+    pub(super) unresolved_probes: OnceLock<BTreeMap<u32, u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -146,7 +152,7 @@ struct Owners {
 #[derive(Clone, Default)]
 struct OwnershipRecord {
     stored: Option<StoredOffset>,
-    uncertain_stores: BTreeSet<Option<u64>>,
+    uncertain_stores: UncertainStores,
     uncertain_read: Option<UncertainRead>,
 }
 
@@ -172,7 +178,7 @@ impl OwnershipRecord {
     }
 
     fn allows(&self, server_stored: Option<u64>) -> bool {
-        if self.uncertain_stores.contains(&server_stored) {
+        if self.uncertain_stores.contains(server_stored) {
             return true;
         }
         let Some(offset) = server_stored else {
@@ -222,59 +228,6 @@ pub enum OwnerVerifyResult {
     /// Another member advanced the stored offset; the assignment ended with the returned
     /// generation.
     Ended(u64),
-}
-
-/// Keeps an in-flight group offset mutation recorded as an uncertain store if its future is
-/// dropped before settling, and removes it on a definitive refusal or no-op within the same
-/// assignment.
-struct PendingUncertainStore<'a> {
-    progress: &'a Progress,
-    partition: u32,
-    offset: Option<u64>,
-    assignment: Option<u64>,
-    inserted: bool,
-}
-
-impl<'a> PendingUncertainStore<'a> {
-    fn begin(progress: &'a Progress, partition: u32, offset: Option<u64>) -> Self {
-        if progress.consumer.kind != ConsumerKind::ConsumerGroup {
-            return Self {
-                progress,
-                partition,
-                offset,
-                assignment: None,
-                inserted: false,
-            };
-        }
-        let mut generations = progress.generations();
-        let assignment = generations.joined.get(&partition).copied();
-        let inserted = generations
-            .ownership
-            .entry(partition)
-            .or_default()
-            .uncertain_stores
-            .insert(offset);
-        drop(generations);
-        Self {
-            progress,
-            partition,
-            offset,
-            assignment,
-            inserted,
-        }
-    }
-
-    fn clear_if_definitive(self) {
-        if !self.inserted {
-            return;
-        }
-        let mut generations = self.progress.generations();
-        if generations.joined.get(&self.partition).copied() == self.assignment
-            && let Some(record) = generations.ownership.get_mut(&self.partition)
-        {
-            let _: bool = record.uncertain_stores.remove(&self.offset);
-        }
-    }
 }
 
 /// Restores failed or unprocessed retiring checkpoints if [`Progress::flush_counted`] fails or
@@ -379,8 +332,6 @@ enum Held {
 /// A seek write with an unknown outcome that the fetch loop did not take yet.
 pub struct LostWrite {
     pub(crate) partition: u32,
-    /// 0 when the error names none, as over HTTP.
-    pub(crate) operation: u64,
     /// The generation of the partition at the write.
     pub(crate) generation: u64,
     /// For a seek that looked it up: the stored offset from before the write, `None` inside
@@ -429,6 +380,8 @@ impl Progress {
             refresh_requested: AtomicBool::new(false),
             retry_interval,
             stopping: watch::Sender::new(false),
+            close_deadline: OnceLock::new(),
+            unresolved_probes: OnceLock::new(),
         }
     }
 
@@ -530,7 +483,23 @@ impl Progress {
         stored: Option<u64>,
         resume: Option<PollingStrategy>,
     ) -> Option<u64> {
-        let mut generations = self.generations_mut();
+        self.end_assignment_locked(
+            self.generations_mut(),
+            partition,
+            expected_assignment,
+            stored,
+            resume,
+        )
+    }
+
+    fn end_assignment_locked(
+        &self,
+        mut generations: MutexGuard<'_, Generations>,
+        partition: u32,
+        expected_assignment: Option<u64>,
+        stored: Option<u64>,
+        resume: Option<PollingStrategy>,
+    ) -> Option<u64> {
         if expected_assignment.is_some()
             && generations.joined.get(&partition).copied() != expected_assignment
         {
@@ -646,35 +615,32 @@ impl Progress {
         expected_seq: u64,
         stored: Option<u64>,
     ) -> OwnerVerifyResult {
-        let assignment = {
-            let mut generations = self.generations();
-            if generations.current.get(&partition).copied() != Some(generation)
-                || !generations.unverified_owners.contains(&partition)
-            {
-                return OwnerVerifyResult::Verified;
-            }
-            let activity = generations
-                .store_activity
-                .get(&partition)
-                .copied()
-                .unwrap_or_default();
-            if activity.active > 0 || activity.seq != expected_seq {
-                return OwnerVerifyResult::Retry;
-            }
-            let matches = generations
-                .ownership
-                .get(&partition)
-                .is_none_or(|record| record.allows(stored));
-            if matches {
-                self.owner_verified(&mut generations, partition);
-                return OwnerVerifyResult::Verified;
-            }
-            generations.joined.get(&partition).copied()
-        };
-        if let Some(new_generation) = self.end_assignment(partition, assignment, stored, None) {
-            return OwnerVerifyResult::Ended(new_generation);
+        let mut generations = self.generations();
+        if generations.current.get(&partition).copied() != Some(generation)
+            || !generations.unverified_owners.contains(&partition)
+        {
+            return OwnerVerifyResult::Verified;
         }
-        OwnerVerifyResult::Verified
+        let activity = generations
+            .store_activity
+            .get(&partition)
+            .copied()
+            .unwrap_or_default();
+        if activity.active > 0 || activity.seq != expected_seq {
+            return OwnerVerifyResult::Retry;
+        }
+        let matches = generations
+            .ownership
+            .get(&partition)
+            .is_none_or(|record| record.allows(stored));
+        if matches {
+            self.owner_verified(&mut generations, partition);
+            return OwnerVerifyResult::Verified;
+        }
+        let assignment = generations.joined.get(&partition).copied();
+        let _: u64 = self.generation_changes.fetch_add(1, ORDERING);
+        self.end_assignment_locked(generations, partition, assignment, stored, None)
+            .map_or(OwnerVerifyResult::Verified, OwnerVerifyResult::Ended)
     }
 
     fn stored_matches_ours(
@@ -1138,7 +1104,6 @@ impl Progress {
             }
             generations.lost_writes.push(LostWrite {
                 partition,
-                operation: operation.unwrap_or_default(),
                 generation,
                 before,
             });
@@ -1299,7 +1264,7 @@ impl Progress {
             pending: retiring.into(),
             failed: Vec::new(),
         };
-        while let Some(checkpoint) = guard.pending.pop_front() {
+        while let Some(&checkpoint) = guard.pending.front() {
             if let Err(error) = self.commit_checkpoint(checkpoint, false).await {
                 error!(
                     "Failed to store the counted offset of a partition that a rebalance took away: {checkpoint:?}. {error}"
@@ -1308,13 +1273,16 @@ impl Progress {
                     error,
                     IggyError::ConsumerGroupPartitionNotOwned(..)
                         | IggyError::HistoryUnavailable
-                        | IggyError::InvalidCommand
-                );
-                if !permanent || *self.stopping.borrow() {
+                        | IggyError::ConsumerGroupIdNotFound(..)
+                        | IggyError::ConsumerGroupNameNotFound(..)
+                ) || lasting_refusal(&error)
+                    || permanent_refusal(&error);
+                if !permanent {
                     guard.failed.push(checkpoint);
                 }
                 let _: &mut IggyError = failure.get_or_insert(error);
             }
+            let _finished = guard.pending.pop_front();
         }
         drop(guard);
         self.counted
@@ -1564,7 +1532,22 @@ impl Progress {
         undelivered: Vec<PolledMessages>,
         owned: Option<&[u32]>,
     ) -> Result<(), IggyError> {
-        let mut failure = None;
+        let unresolved = self.unresolved_probes.get();
+        let mut failure = unresolved
+            .and_then(|probes| probes.values().next().copied())
+            .map(IggyError::FetchProgressUncertain);
+        let verified = unresolved.map(|probes| {
+            self.generations()
+                .current
+                .keys()
+                .copied()
+                .filter(|partition| {
+                    !probes.contains_key(partition)
+                        && owned.is_none_or(|owned| owned.contains(partition))
+                })
+                .collect::<Vec<_>>()
+        });
+        let owned = verified.as_deref().or(owned);
         let mut rewound = BTreeSet::new();
         let mut rewound_partitions = BTreeSet::new();
         for polled in undelivered {
@@ -1646,7 +1629,9 @@ impl Progress {
                 }
             }
         }
-        let store_failure = self.store_unstored_delivered(owned).await;
+        let store_failure = self
+            .store_unstored_delivered(owned, &rewound_partitions)
+            .await;
         failure.or(store_failure).map_or(Ok(()), Err)
     }
 
@@ -1697,14 +1682,19 @@ impl Progress {
 
     /// The last step of [`Self::rewind`]: stores each delivered position that no commit covers.
     /// Every partition is tried, and the first failure is returned.
-    async fn store_unstored_delivered(&self, owned: Option<&[u32]>) -> Option<IggyError> {
+    async fn store_unstored_delivered(
+        &self,
+        owned: Option<&[u32]>,
+        rewound: &BTreeSet<u32>,
+    ) -> Option<IggyError> {
         let mut failure = None;
         for checkpoint in self.unstored_delivered(owned) {
             let partition_id = checkpoint.partition_id();
             // A message of an earlier assignment decides nothing. A rewind under a newer history
             // replaced the commit record. The server refuses a position of the older history,
             // which means nothing in the newer one.
-            if self.blocked.contains_key(&partition_id)
+            if rewound.contains(&partition_id)
+                || self.blocked.contains_key(&partition_id)
                 || self.delivered_here(partition_id).is_none()
                 || self.last_committed(partition_id).is_some_and(|committed| {
                     !same_incarnation_and_owner(committed.context(), checkpoint.context())
@@ -2029,11 +2019,19 @@ impl Progress {
             .await?;
         let matches = {
             let generations = self.generations();
-            generations.joined.get(&partition).copied() == assignment
-                && generations
-                    .ownership
-                    .get(&partition)
-                    .is_some_and(|record| record.allows(stored))
+            if generations.joined.get(&partition).copied() != assignment {
+                return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
+            }
+            let record = generations.ownership.get(&partition);
+            let matches = record.is_some_and(|record| record.allows(stored));
+            if !matches
+                && let (Some(record), Some(offset)) = (record, stored)
+                && let Some(operation) = record.trimmed_read_matches(offset, probe.first_offset)
+            {
+                return Err(IggyError::FetchProgressUncertain(operation));
+            }
+            drop(generations);
+            matches
         };
         if !matches {
             let _: Option<u64> =
@@ -2640,6 +2638,17 @@ impl SeekHold {
         if let Some(owner) = context
             && owner.owner_generation != 0
             && !self.progress.is_stale(partition, owner)
+            && !self.progress.needs_owner_verification(partition)
+            && (self.progress.last_seen_owner(partition) == owner.owner_generation
+                || self
+                    .progress
+                    .delivered_here(partition)
+                    .is_some_and(|last| same_incarnation_and_owner(last.context(), owner))
+                || !self
+                    .progress
+                    .generations()
+                    .ownership
+                    .contains_key(&partition))
         {
             return Ok((Some(owner), WriteKind::Held(assignment)));
         }

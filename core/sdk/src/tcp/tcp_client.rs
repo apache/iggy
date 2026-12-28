@@ -603,13 +603,36 @@ mod tests {
             result = &mut logout => panic!("logout finished early: {result:?}"),
             () = eventually("logout sent", || cluster.count(LOGOUT_USER_CODE) == 1) => {}
         }
-        *cluster.session.lock().unwrap() = None;
+        cluster
+            .reject_rebind_on_connection
+            .store(true, std::sync::atomic::Ordering::Release);
         drop(logout);
         assert!(!client.driver.session().epoch().bound);
         assert_eq!(events.try_recv().unwrap(), DiagnosticEvent::SignedOut);
-        cluster.drop_connections(&endpoint(0));
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
         client.keepalive().await.unwrap();
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        cluster.release(LOGOUT_USER_CODE);
+        client.login_user("other", "password").await.unwrap();
+        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_unauthenticated_logout_when_reconnecting_should_stay_signed_out() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        cluster.script(
+            &endpoint(0),
+            LOGOUT_USER_CODE,
+            [Answer::Refuse(IggyError::Unauthenticated)],
+        );
+        assert_eq!(client.logout_user().await, Err(IggyError::Unauthenticated));
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
+        client.connect().await.unwrap();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        assert_eq!(client.get_state().await, ClientState::Connected);
     }
 
     #[tokio::test(start_paused = true)]

@@ -155,8 +155,7 @@ struct CachedCountVerdict {
     watermark: u64,
     count: Option<u32>,
     observed_expires_at: Option<Instant>,
-    live_replica: u8,
-    live_looked_up_at: Instant,
+    live_route: Option<(u8, Instant)>,
 }
 
 /// Heap-boxed alias indices and refreshed `GET_TOPIC` counts, kept out of line so
@@ -222,23 +221,6 @@ impl RouteCache {
         fence: u64,
     ) {
         self.bump_version();
-        // A retry can select a different partition whose cached route also belongs to the deleted topic.
-        if let Some(routes) = self
-            .streams
-            .get_mut(stream_id)
-            .and_then(|topics| topics.get_mut(topic_id))
-        {
-            for partition in &details.partitions {
-                if let Some(entry) = routes.get_mut(&partition.id)
-                    && partition.context.incarnation != 0
-                    && entry.cached.route.incarnation != partition.context.incarnation
-                    && entry.cached.route.metadata_op <= partition.context.metadata_op
-                {
-                    entry.stale = true;
-                    entry.ask_first = None;
-                }
-            }
-        }
         let max_metadata_op = details
             .partitions
             .iter()
@@ -246,6 +228,13 @@ impl RouteCache {
             .max()
             .unwrap_or(0);
         let mut verified_aliases = Vec::new();
+        if self
+            .streams
+            .get(stream_id)
+            .is_some_and(|topics| topics.contains_key(topic_id))
+        {
+            verified_aliases.push((stream_id.clone(), topic_id.clone()));
+        }
         for partition in &details.partitions {
             let context = partition.context;
             let Some(aliases) = self.incarnation_spellings.get(&context.incarnation) else {
@@ -269,15 +258,11 @@ impl RouteCache {
                 }
             }
         }
-        if details.partitions_count > 0 && max_metadata_op > 0 {
-            self.record_observed_count(
-                stream_id,
-                topic_id,
-                details.partitions_count,
-                max_metadata_op,
-                fence,
-            );
-        }
+        let contexts: HashMap<_, _> = details
+            .partitions
+            .iter()
+            .map(|partition| (partition.id, partition.context.incarnation))
+            .collect();
         for (stream, topic) in verified_aliases {
             if details.partitions_count > 0 && max_metadata_op > 0 {
                 self.record_observed_count(
@@ -293,11 +278,16 @@ impl RouteCache {
                 .get_mut(&stream)
                 .and_then(|topics| topics.get_mut(&topic))
             {
-                for entry in routes.values_mut() {
-                    if entry.cached.route.metadata_op <= max_metadata_op
-                        && entry.cached.route.partitions_count != details.partitions_count
+                for (id, entry) in routes {
+                    let route = &entry.cached.route;
+                    if route.metadata_op <= max_metadata_op
+                        && (route.partitions_count != details.partitions_count
+                            || contexts.get(id).is_none_or(|&incarnation| {
+                                incarnation != 0 && incarnation != route.incarnation
+                            }))
                     {
                         entry.stale = true;
+                        entry.ask_first = None;
                     }
                 }
             }
@@ -533,7 +523,9 @@ impl RouteCache {
             && verdict
                 .observed_expires_at
                 .is_none_or(|expires| Instant::now() <= expires)
-            && self.is_confirmed(verdict.live_replica, verdict.live_looked_up_at))
+            && verdict
+                .live_route
+                .is_none_or(|(replica, time)| self.is_confirmed(replica, time)))
         .then_some(verdict)
     }
 
@@ -548,32 +540,28 @@ impl RouteCache {
         let usable = own_routes
             .values()
             .filter(|entry| entry.is_usable(fence, watermark));
-        let live_entry = usable
+        let live_route = usable
             .clone()
             .filter(|entry| self.confirmed(entry))
-            .max_by_key(|entry| self.last_confirmed_at(entry))?;
-        let live_replica = live_entry.cached.route.primary_replica;
-        let live_looked_up_at = live_entry.looked_up_at;
-        let newest = usable.max_by_key(|entry| (entry.cached.route.metadata_op, entry.lookup))?;
-        let mut best = (
-            newest.cached.route.metadata_op,
-            newest.lookup,
-            newest.cached.route.partitions_count,
-        );
-        let mut observed_expires_at = None;
-        if let Some(observed) = self
+            .max_by_key(|entry| self.last_confirmed_at(entry))
+            .map(|entry| (entry.cached.route.primary_replica, entry.looked_up_at));
+        let observed = self
             .observed_count(stream_id, topic_id)
-            .filter(|observed| observed.is_usable(fence, watermark))
-        {
-            observed_expires_at = Some(observed.observed_at + ROUTE_IDLE_MAX);
-            if (observed.metadata_op, observed.lookup) > (best.0, best.1) {
-                best = (
-                    observed.metadata_op,
-                    observed.lookup,
-                    observed.partitions_count,
-                );
-            }
+            .filter(|value| value.is_usable(fence, watermark));
+        if live_route.is_none() && observed.is_none() {
+            return None;
         }
+        let mut observed_expires_at = observed.map(|value| value.observed_at + ROUTE_IDLE_MAX);
+        let mut best = usable
+            .map(|entry| {
+                (
+                    entry.cached.route.metadata_op,
+                    entry.lookup,
+                    entry.cached.route.partitions_count,
+                )
+            })
+            .chain(observed.map(|value| (value.metadata_op, value.lookup, value.partitions_count)))
+            .max()?;
         let opp_stream = kind_index(opposite_kind(stream_id.kind));
         let opp_topic = kind_index(opposite_kind(topic_id.kind));
         let mut unmatched_newer = Vec::new();
@@ -627,8 +615,7 @@ impl RouteCache {
             watermark,
             count,
             observed_expires_at,
-            live_replica,
-            live_looked_up_at,
+            live_route,
         })
     }
 
@@ -1883,6 +1870,62 @@ mod tests {
         );
     }
 
+    fn topic_details() -> iggy_common::TopicDetails {
+        iggy_common::TopicDetails {
+            id: 2,
+            created_at: iggy_common::IggyTimestamp::now(),
+            name: "topic-a".to_owned(),
+            size: iggy_common::IggyByteSize::default(),
+            messages_count: 0,
+            partitions_count: 2,
+            partitions: vec![iggy_common::Partition {
+                id: 0,
+                created_at: iggy_common::IggyTimestamp::now(),
+                segments_count: 0,
+                current_offset: 0,
+                size: iggy_common::IggyByteSize::default(),
+                messages_count: 0,
+                context: iggy_common::PartitionContext {
+                    incarnation: INCARNATION,
+                    metadata_op: METADATA_OP + 5,
+                    owner_generation: 0,
+                },
+                members: Vec::new(),
+                in_sync_members: Vec::new(),
+            }],
+            options: iggy_common::ResourceOptions::default(),
+        }
+    }
+
+    #[test]
+    fn given_a_count_change_when_observing_the_topic_should_retire_old_routes_and_skip_uncached_topics()
+     {
+        let topic_a = key(0);
+        let mut details = topic_details();
+        let mut empty = RouteCache::default();
+        empty.observe_partition_count(&topic_a.stream_id, &topic_a.topic_id, &details, FENCE);
+        assert!(empty.aliases.observed_counts.is_empty());
+        for count in [1, 3] {
+            details.partitions_count = count;
+            let mut routes = RouteCache::default();
+            for id in [0, 1] {
+                routes
+                    .merge(
+                        &key(id),
+                        PartitionEpochRouteResponse {
+                            partitions_count: 2,
+                            ..answer(INCARNATION, METADATA_OP, 1, 0)
+                        },
+                        FENCE,
+                    )
+                    .unwrap();
+            }
+            routes.observe_partition_count(&topic_a.stream_id, &topic_a.topic_id, &details, FENCE);
+            assert!(routes.entry(&key(0)).unwrap().stale);
+            assert!(routes.entry(&key(1)).unwrap().stale);
+        }
+    }
+
     #[test]
     fn given_a_newer_unrelated_topic_route_when_refreshed_by_get_topic_should_cache_count_until_newer_route()
      {
@@ -1922,30 +1965,7 @@ mod tests {
             None
         );
 
-        let details = iggy_common::TopicDetails {
-            id: 2,
-            created_at: iggy_common::IggyTimestamp::now(),
-            name: "topic-a".to_owned(),
-            size: iggy_common::IggyByteSize::default(),
-            messages_count: 0,
-            partitions_count: 2,
-            partitions: vec![iggy_common::Partition {
-                id: 0,
-                created_at: iggy_common::IggyTimestamp::now(),
-                segments_count: 0,
-                current_offset: 0,
-                size: iggy_common::IggyByteSize::default(),
-                messages_count: 0,
-                context: iggy_common::PartitionContext {
-                    incarnation: INCARNATION,
-                    metadata_op: METADATA_OP + 5,
-                    owner_generation: 0,
-                },
-                members: Vec::new(),
-                in_sync_members: Vec::new(),
-            }],
-            options: iggy_common::ResourceOptions::default(),
-        };
+        let details = topic_details();
         cache.observe_partition_count(&topic_a.stream_id, &topic_a.topic_id, &details, FENCE);
 
         // Cached refreshed count satisfies subsequent sends without repeating GET_TOPIC.

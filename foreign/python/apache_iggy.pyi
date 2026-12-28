@@ -4647,7 +4647,7 @@ class IggyConsumer:
         another member advanced its stored offset, `FetchProgressUncertain` (14010) under
         `CommitPolicy.OnRead()` when a lost read cannot be separated from a retention trim after
         an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
-        partition has an unknown outcome (abandon its operation first), the errors of the read,
+        partition has an unknown outcome (resolve any offset write first), the errors of the read,
         lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
         also from its callback: seek after the run ends.
         """
@@ -4670,8 +4670,7 @@ class IggyConsumer:
         for a running `consume_messages()` to end. Repeated calls are safe.
         Raises `IggyError` for a failed auto-commit drain store (with a non-zero
         `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
-        `PendingOperationError` for a partition with an unknown outcome: abandon its operation
-        before another consumer reads the partition. Raises `RuntimeError` in a
+        `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another consumer starts. Use `abandon_operation()` for an unresolved poll. Raises `RuntimeError` in a
         `consume_messages()` callback of this consumer, because the run waits for the callback:
         set the shutdown event or cancel the run instead.
         """
@@ -4713,9 +4712,7 @@ class IggyConsumer:
         ends the run once the running callback returns, with or without an event.
         Under `CommitPolicy.Auto`, a message counts before its callback with
         `CommitAfter.Delivery`, and after its callback returns with `CommitAfter.Processing`.
-        With `CommitAfter.Processing`, a callback that raises ends the run with its exception,
-        and its message stays uncounted, so the next run reads it again. Otherwise a callback
-        that raises is logged and the run goes on.
+        With `CommitAfter.Processing`, a callback exception ends the run and leaves the message uncounted. Continuing on the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit. Other policies log callback errors and continue.
         A failed read is logged, and the consumer retries by itself. The run raises `ReadError`
         if the client cannot go on without the caller, or if a read stops its partition until
         `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
@@ -4723,9 +4720,7 @@ class IggyConsumer:
         `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
         If `ReadError.revoked` is true or `ReadError.lost` gives a range, call
         `consume_messages()` again without abandoning or seeking.
-        For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a
-        late binary reply already released the block, abandonment raises `PendingOperationError`
-        with kind `not_retained`. Still call `seek()`.
+        For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
         Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
         the callback.
         """
@@ -4843,10 +4838,11 @@ class IggyGeoConsumer:
         """
     def __aenter__(self) -> collections.abc.Awaitable[IggyGeoConsumer]: ...
     def __aexit__(
-        self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+        self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]:
         r"""
         Shuts the consumer down as `shutdown()` does, also when the block raised.
+        If both the block and shutdown fail, logs the shutdown error and propagates the block exception.
         """
     def iter_messages(self) -> collections.abc.AsyncIterator[GeoReceivedMessage]:
         r"""
@@ -6394,8 +6390,7 @@ class PartitionReader:
     - The reader stays usable after a `ReadError` and retries by itself. `HistoryUnavailable`
       (87) stops its partition until `seek()`. With `OnRead`, if `ReadError.lost` gives a range
       or `ReadError.revoked` is true, call `next()` again without abandoning or seeking.
-      For a blocked partition, call `IggyClient.abandon_operation()` and then `seek()`.
-      Still seek if a late reply released the block and abandonment reports `not_retained`.
+      For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
     - The calls on one reader run one at a time, so each call waits for the pending ones, and
       `close()` waits for all of them. `next()` is cancel safe. Cancel a pending `next()` or
       `commit()` before `close()`.
@@ -6461,7 +6456,7 @@ class PartitionReader:
         another member advanced its stored offset, `FetchProgressUncertain` (14010) with `OnRead`
         when a lost read cannot be separated from a retention trim after an owner change,
         `PendingOperationError` with `OnRead` while a read of the partition has an unknown outcome
-        (abandon its operation first), the errors of the read, lookup, store or delete with
+        (resolve any offset write first), the errors of the read, lookup, store or delete with
         `OnRead`, and `RuntimeError` after `close()`.
         """
     def partitions(self) -> collections.abc.Awaitable[list[builtins.int]]:
@@ -6484,8 +6479,7 @@ class PartitionReader:
         offset 0.
 
         Raises `IggyError` for the first failed store of the `OnRead` or the `Auto` close, or else
-        `PendingOperationError` for a partition with an unknown outcome: abandon its operation
-        before a new reader reads the partition.
+        `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another reader starts. Use `abandon_operation()` for an unresolved poll.
         """
     def __aiter__(self) -> PartitionReader: ...
     def __anext__(self) -> collections.abc.Awaitable[PolledMessages]: ...
@@ -6495,10 +6489,10 @@ class PartitionReader:
         """
     def __aenter__(self) -> collections.abc.Awaitable[PartitionReader]: ...
     def __aexit__(
-        self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+        self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]:
         r"""
-        Closes the reader as `close()` does, also when the block raised.
+        Closes the reader. If both the block and close fail, logs the close error and propagates the block exception.
         """
 
 @typing.final
@@ -7065,14 +7059,7 @@ class ReadError(IggyError):
     @property
     def lost(self) -> tuple[builtins.int, builtins.int] | None:
         r"""
-        For a gap of offsets this reader skipped after a lost read and could not deliver: the
-        first and last skipped offset, as `(first, last)`. That gap can include offsets committed
-        by the lost read that retention or a refusal prevented reading again, as well as offsets
-        another consumer group member processed after an owner change. The error is then
-        `FetchProgressUncertain` (14010). `None` for every other error. This error stops nothing
-        and needs no `seek()`. A batch that the reader holds after the range comes next, and a
-        `seek()` before the application takes it drops it. If the reader stopped the partition,
-        the error that stopped it comes after that batch.
+        The inclusive range `(first, last)` skipped by this reader after a lost poll, or `None` for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
         """
     @property
     def error(self) -> IggyError:

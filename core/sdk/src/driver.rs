@@ -771,10 +771,17 @@ impl OperationDriver {
             driver: self,
             lineage,
             call: &mut call,
-            completed: false,
+            status: SignOutStatus::Unfinished,
         };
         let result = self.drive_attempts(guard.call, attempts, started).await;
-        guard.completed = result.is_ok();
+        guard.status = match &result {
+            Ok(_) => SignOutStatus::Completed,
+            Err(failure) if failure.error == IggyError::Unauthenticated => {
+                SignOutStatus::AlreadySignedOut
+            }
+            Err(_) => SignOutStatus::Unfinished,
+        };
+        drop(guard);
         result
     }
 
@@ -1705,10 +1712,15 @@ impl OperationDriver {
                 let Some(route) = hop.route else {
                     return Err(Next::Fail(error));
                 };
-                if self
-                    .is_metadata_primary(&hop.link, route.primary_replica, call.deadline)
-                    .await
-                {
+                Self::apply_store_deadline(call);
+                let primary = tokio::select! {
+                    biased;
+                    () = Self::store_deadline_reached(), if call.code == STORE_CONSUMER_OFFSET_CODE => {
+                        return Err(Next::Fail(IggyError::TransientNotAccepted));
+                    }
+                    primary = self.is_metadata_primary(&hop.link, route.primary_replica, call.deadline) => primary,
+                };
+                if primary {
                     return Err(Next::Fail(error));
                 }
                 // A backup can miss metadata that the metadata primary
@@ -1735,7 +1747,12 @@ impl OperationDriver {
                     iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
                     u32::from_le_bytes,
                 );
-                let client_id = call.frame.as_ref().map(|frame| frame.header.client);
+                let client_id = call
+                    .frame
+                    .as_ref()
+                    .ok_or(Next::Fail(IggyError::InvalidFormat))?
+                    .header
+                    .client;
                 self.links
                     .bind_registered(&hop.link, fence, client_id, &registered, declared)
                     .await
@@ -2311,25 +2328,31 @@ struct SignOutGuard<'a> {
     driver: &'a OperationDriver,
     lineage: u64,
     call: &'a mut Call,
-    completed: bool,
+    status: SignOutStatus,
+}
+
+enum SignOutStatus {
+    Unfinished,
+    Completed,
+    AlreadySignedOut,
 }
 
 impl Drop for SignOutGuard<'_> {
     fn drop(&mut self) {
-        if self.completed {
+        if matches!(self.status, SignOutStatus::Completed) {
             return;
         }
-        let uncertain = self.call.uncertain
+        let reset = matches!(self.status, SignOutStatus::AlreadySignedOut)
+            || self.call.uncertain
             || self
                 .call
                 .ticket
                 .as_mut()
                 .is_some_and(|ticket| *ticket.sent_flag());
-        self.driver
-            .session
-            .end_sign_out(self.lineage, uncertain, || {
-                self.driver.links.signed_out();
-            });
+        self.driver.session.end_sign_out(self.lineage, reset, || {
+            self.driver.links.signed_out();
+            self.driver.links.disconnect();
+        });
     }
 }
 

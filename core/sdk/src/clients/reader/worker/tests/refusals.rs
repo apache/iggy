@@ -284,11 +284,8 @@ async fn given_a_pending_lost_read_when_lasting_refusals_stop_its_partition_shou
     );
 }
 
-/// A lost read whose outcome is still unknown when its partition leaves reports nothing,
-/// because no range is known. Another member can read the partition while it is away, so
-/// after it comes back, a stop reports its own refusal and not that read.
 #[tokio::test]
-async fn given_a_pending_lost_read_when_its_partition_leaves_and_comes_back_should_stop_with_its_own_refusal()
+async fn given_a_revoked_lost_read_when_the_partition_returns_should_report_it_before_a_new_refusal()
  {
     let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
@@ -301,6 +298,11 @@ async fn given_a_pending_lost_read_when_its_partition_leaves_and_comes_back_shou
         worker.refuse(&[0], IggyError::Unauthorized);
     }
 
+    worker.flush_errors();
+    let revoked = next_error(&mut receiver);
+    assert_eq!(revoked.error, IggyError::FetchProgressUncertain(OPERATION));
+    assert_eq!(revoked.first_missing, Some(5));
+    assert!(revoked.revoked);
     worker.flush_errors();
     assert_eq!(next_error(&mut receiver).error, IggyError::Unauthorized);
 }

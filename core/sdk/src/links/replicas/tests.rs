@@ -1333,3 +1333,23 @@ async fn given_two_connect_callers_when_the_owner_is_cancelled_should_let_the_wa
     assert_eq!(waiter_result, Ok(()));
     assert_eq!(links.state(), ClientState::Authenticated);
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_a_registered_bootstrap_when_cancelled_during_roster_lookup_should_close_and_reconnect()
+ {
+    let cluster = FakeCluster::new(1);
+    let links = links(&cluster, &endpoint(0), policy());
+    cluster.hold(GET_CLUSTER_METADATA_CODE);
+    let mut connecting = Box::pin(links.connect());
+    tokio::select! {
+        result = &mut connecting => panic!("connect finished before the roster: {result:?}"),
+        () = eventually("roster requested", || cluster.count(GET_CLUSTER_METADATA_CODE) == 1) => {}
+    }
+    assert!(links.session().epoch().bound);
+    drop(connecting);
+    assert_eq!(links.state(), ClientState::Disconnected);
+    assert!(links.shared.table().bootstrap.is_none());
+    cluster.release(GET_CLUSTER_METADATA_CODE);
+    links.connect().await.unwrap();
+    assert_eq!(links.ready_replicas(), [0]);
+}

@@ -109,9 +109,11 @@ The `background` mode buffers messages and sends them from shard workers, tradin
 
 A worker writes one request at a time per partition, in order, and different partitions concurrently. A partition that answers late, for example because its primary runs on an overloaded node, holds up only the sends that go to it, and a `balanced` send goes to the next partition that has no send in flight or waiting. A keyed send that saw another partition count of its topic than the keyed sends before it waits for them, so the sends of one key keep their order when partitions are added or removed. When the partition of a `balanced` or keyed send is removed, the send moves to another partition, ahead of the later sends that wait there.
 
-With the default `OrderedSharding`, background sends to the same partition keep their order whether `send_to` uses the topic name or its numeric ID. Concurrent calls share the lookups that check whether the two still refer to the same topic. If neither lookup answers before the deadline, the producer keeps the existing order unless a route change or a missing topic invalidated it. Two live spellings verified to refer to different topics refresh that check in the background after 5 s (`ROUTE_IDLE_MAX`) without blocking callers, and keep their own live orders if the refresh fails. A route lookup that discovers a second spelling for an incarnation or a not-found failure drops the cached distinct verdict early; otherwise a rename that no lookup observed can keep two queues for up to 5 s.
+With the default `OrderedSharding`, background sends to a partition keep their order whether `send_to` uses the topic name or its numeric ID. After five seconds, the next send starts a background check of the cached identities. Sends continue on the existing queues during the check. If lookups keep failing, a rename can go undetected until a check succeeds.
 
-If a name and ID now refer to different topics, a new send waits for earlier batches using that name or ID to finish before it joins a separate queue. If the wait reaches the operation deadline, `send_to` returns `TransientNotAccepted` without queuing the batch.
+A route change triggers a fresh check before sending. At the deadline the producer can keep a previously verified separate queue, even after a route change. A shared queue needs a matching route epoch. A missing topic invalidates the cached check.
+
+If a name and ID now refer to different topics, a new send waits for earlier batches using that spelling before joining a separate queue. If a rename makes separate queues refer to one topic, all affected queues must drain before the next write. If the wait reaches the operation deadline, `send_to` returns `TransientNotAccepted` without queuing the batch.
 
 Sends that wait for a partition are merged into one request of up to `batch_size` bytes. A worker writes a send alone, with no other write to its topic in flight, when it cannot tell the partition before the write: over HTTP with `balanced` or keyed partitioning, and with a custom partitioner combined with an encryptor.
 
@@ -121,9 +123,13 @@ A background write that a replica refused without committing it goes out again a
 
 Stop all senders, then call `producer.shutdown().await` to drain background queues and wait for writes and error callbacks. A refused write keeps its buffer space while it retries, so a send that waits for space can wait as long. When tasks share the producer, call `producer.end_write_retries()` before you wait for them to finish. Dropping the producer without shutdown can lose buffered messages. Shutdown does not turn failed writes into successful ones. The default error callback logs and drops failed sends.
 
+To construct a callback context outside the SDK, replace `ErrorCtx` struct literals with `ErrorCtx::new(cause, stream, topic, messages)`. Set `uncertain`, `committed`, the configured names and the partitioning override as needed. The constructor defaults to zero uncertain messages, no confirmations and no override.
+
 ### Send confirmations
 
 Every send method returns a `SendMessagesResponse` carrying the commit confirmations of the chunks the send was split into. The list is **empty** whenever the server sends no confirmation payload, and always for a `background` producer, which hands the messages to a dispatcher and returns before the send happens. Branch on `confirmations.is_empty()` instead of indexing. A retried chunk may already have been committed by an earlier attempt, so a confirmation offset does not imply uniqueness. Direct-send completion follows the topic's [durability policy](/docs/server/durability).
+
+For a direct HTTP send, confirmations stop at the first unreadable HTTP 201 response body. That chunk succeeded. If a later chunk fails, `ProducerSendFailed.failed` begins with the first failed chunk. Successful chunks without confirmations appear in neither list. Resending them can create duplicates.
 
 ## Consumer
 
@@ -188,7 +194,9 @@ Always await `consumer.shutdown()` before dropping it. With `Auto`, shutdown ret
 
 `ReadError` identifies the failed partition and contains its underlying error. Recoverable read failures are retried. A history change, uncertain read or undecodable message can stop a partition. Inspect the error before calling `seek(partition_id, strategy)` to select a new start. A `skip` continuation lets an application deliberately move past a record it cannot decode.
 
-Check `ReadError::lost` and `ReadError::revoked` before recovering a `FetchProgressUncertain` error. A lost range or a report from a revoked assignment needs neither `abandon_operation` nor `seek`. For a blocked partition that still belongs to the reader, release the block before seeking. A definitive late binary reply can release it first, in which case `abandon_operation` returns `OperationNotRetained`. Abandonment does not undo a store.
+Check `ReadError::lost` and `ReadError::revoked` before recovering a `FetchProgressUncertain` error. A lost range or a report from a revoked assignment needs neither `abandon_operation` nor `seek`. When both are present, the poll committed the missing range before a rebalance moved the partition and no member delivers it automatically.
+
+For `PartitionLaneBlocked`, call `resolve_operation` first to settle a retained offset store or delete. For a committing poll, resolution returns `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Release that poll with `abandon_operation`. If a definitive late binary reply already released it, abandonment returns `OperationNotRetained`. A stopped partition still needs a seek. Seeking to `Next` can skip messages starting at `first_missing`.
 
 The [source consumer example](https://github.com/apache/iggy/blob/master/examples/rust/src/new-sdk/consumer/main.rs) shows explicit recovery choices.
 

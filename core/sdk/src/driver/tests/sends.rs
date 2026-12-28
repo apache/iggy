@@ -94,6 +94,11 @@ async fn given_balanced_send_when_partition_disappears_should_refresh_count_and_
                 route_body(route),
                 route_body(route),
                 Answer::Refuse(missing.clone()),
+                route_body(PartitionEpochRouteResponse {
+                    partitions_count: 1,
+                    metadata_op: 11,
+                    ..route
+                }),
                 Answer::Refuse(missing.clone()),
             ],
         );
@@ -137,6 +142,10 @@ async fn given_balanced_send_when_partition_disappears_should_refresh_count_and_
             [0, 1, 0]
         );
         assert_ne!(sent[1].header.request, sent[2].header.request);
+        assert_eq!(
+            f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
+            if rejected_again { 5 } else { 4 }
+        );
         assert_eq!(f.cluster.count(GET_TOPIC_CODE), 2);
     }
 }

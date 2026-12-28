@@ -52,10 +52,10 @@ struct LiveOrder {
 }
 
 #[derive(Clone, Copy)]
-struct DistinctEntry {
+struct CachedIdentity {
+    topic: TopicIdentity,
     verified_at: Instant,
     incarnation_epoch: u64,
-    refreshing: bool,
 }
 
 struct SharedOrder {
@@ -77,9 +77,9 @@ struct LiveTopics {
     /// Live spellings indexed by topic and stream `IdKind` for O(1) same-topic alias lookups.
     by_topic_stream_kind: HashMap<Arc<Identifier>, [HashSet<Destination>; 2]>,
     shared: HashMap<u64, SharedOrder>,
-    /// Pairs of live spellings from different `(IdKind, IdKind)` buckets recently verified to
-    /// refer to distinct topics, avoiding repeated lookups until expired or invalidated.
-    distinct: HashMap<(Destination, Destination), DistinctEntry>,
+    identities: HashMap<Destination, CachedIdentity>,
+    refresh: Option<watch::Receiver<()>>,
+    refresh_task: Option<tokio::task::AbortHandle>,
     /// The sender drops after publishing the order or when the lookup is cancelled.
     verifying: HashMap<Destination, watch::Receiver<()>>,
     len: usize,
@@ -93,12 +93,10 @@ type Identities = HashMap<Destination, Option<TopicIdentity>>;
 
 enum Claim {
     Order(Arc<BatchOrder>),
-    /// Serve the cached live order immediately while starting one background refresh for
-    /// TTL-expired distinct pairs.
     OrderAndRefresh {
         order: Arc<BatchOrder>,
         names: Vec<Destination>,
-        pairs: Vec<(Destination, Destination)>,
+        refresh: watch::Sender<()>,
     },
     /// The names whose topics must be known first.
     Ask(Vec<Destination>, watch::Sender<()>),
@@ -110,13 +108,7 @@ impl ProducerCore {
     /// of the batches that still wait under another name of it, else itself. The server is asked
     /// only while batches wait under a name that can mean the same topic.
     ///
-    /// An expired verification can use the live order at the deadline unless a lookup invalidated
-    /// it. Two live spellings verified to refer to different topics refresh that check in the
-    /// background after [`ROUTE_IDLE_MAX`] without blocking callers, and keep their own live
-    /// orders if the refresh fails. A route lookup that observes a second spelling for an
-    /// incarnation or a not-found failure drops the cached distinct verdict early; otherwise a
-    /// rename that no lookup observed can keep two queues for up to [`ROUTE_IDLE_MAX`]. A new
-    /// spelling needs an answer or must wait for the other batches to finish.
+    /// Verified spellings refresh in the background after 5 s. Failed refreshes keep the live orders, so a rename can go unnoticed until a lookup succeeds. A route change forces a synchronous check. At the deadline only a verified separate order can survive an epoch change. A missing topic invalidates its verification. New spellings need an answer or must wait for earlier batches to finish. When a rename joins separate queues, all affected queues must drain before the next write.
     pub(super) async fn topic_order(
         self: &Arc<Self>,
         stream: &Arc<Identifier>,
@@ -135,9 +127,9 @@ impl ProducerCore {
             Claim::OrderAndRefresh {
                 order,
                 names,
-                pairs,
+                refresh,
             } => {
-                self.spawn_distinct_refresh(names, pairs);
+                self.spawn_refresh(names, refresh);
                 return Ok(order);
             }
             Claim::Ask(..) | Claim::Wait(_) => {}
@@ -145,6 +137,7 @@ impl ProducerCore {
         let deadline = binary_operation_deadline();
         with_binary_deadline(deadline, async {
             let mut identities = Identities::new();
+            let mut identity_epoch = incarnation_epoch;
             let mut retry = 0_u32;
             loop {
                 let (ask, verification) = match claim {
@@ -152,9 +145,9 @@ impl ProducerCore {
                     Claim::OrderAndRefresh {
                         order,
                         names,
-                        pairs,
+                        refresh,
                     } => {
-                        self.spawn_distinct_refresh(names, pairs);
+                        self.spawn_refresh(names, refresh);
                         return Ok(order);
                     }
                     Claim::Ask(names, verification) => (names, verification),
@@ -168,10 +161,18 @@ impl ProducerCore {
                                 .ok_or(IggyError::TransientNotAccepted);
                         }
                         // Another sender may have verified, drained, or split the order while we waited.
+                        if epoch != identity_epoch {
+                            identities.clear();
+                        }
                         claim = self.topic_orders.claim(&name, &identities, epoch);
                         continue;
                     }
                 };
+                let current_epoch = self.route_incarnation_changes().await?;
+                if current_epoch != identity_epoch {
+                    identities.clear();
+                    identity_epoch = current_epoch;
+                }
                 // A lookup over HTTP can outlast the deadline.
                 let failure = timeout_at(deadline, self.identify(ask, &mut identities))
                     .await
@@ -184,7 +185,6 @@ impl ProducerCore {
                         .await
                         .is_err(),
                 };
-                let current_epoch = self.route_incarnation_changes().await?;
                 claim = self.topic_orders.claim(&name, &identities, current_epoch);
                 // Publish the order before waking the other senders. Cancellation also closes the channel.
                 drop(verification);
@@ -193,9 +193,9 @@ impl ProducerCore {
                     Claim::OrderAndRefresh {
                         order,
                         names,
-                        pairs,
+                        refresh,
                     } => {
-                        self.spawn_distinct_refresh(names, pairs);
+                        self.spawn_refresh(names, refresh);
                         return Ok(order);
                     }
                     Claim::Ask(..) | Claim::Wait(_) => {}
@@ -204,7 +204,6 @@ impl ProducerCore {
                     && gives_up
                 {
                     if error != IggyError::Unauthenticated
-                        && identities.is_empty()
                         && let Some(order) = self.topic_orders.expired_order(&name, current_epoch)
                     {
                         return Ok(order);
@@ -217,49 +216,24 @@ impl ProducerCore {
         .await
     }
 
-    fn spawn_distinct_refresh(
-        self: &Arc<Self>,
-        names: Vec<Destination>,
-        pairs: Vec<(Destination, Destination)>,
-    ) {
+    fn spawn_refresh(self: &Arc<Self>, names: Vec<Destination>, refresh: watch::Sender<()>) {
         let core = Arc::clone(self);
-        drop(tokio::spawn(async move {
-            struct RefreshGuard {
-                core: Arc<ProducerCore>,
-                pairs: Vec<(Destination, Destination)>,
-                completed: bool,
-            }
-            impl Drop for RefreshGuard {
-                fn drop(&mut self) {
-                    if !self.completed {
-                        self.core.topic_orders.abort_distinct_refresh(&self.pairs);
-                    }
-                }
-            }
-            let mut guard = RefreshGuard {
-                core,
-                pairs,
-                completed: false,
-            };
+        let mut ended = self.write_retries_ended.subscribe();
+        let task = tokio::spawn(async move {
             let deadline = binary_operation_deadline();
+            let Ok(epoch) = core.route_incarnation_changes().await else {
+                return;
+            };
             let mut identities = Identities::new();
-            let _: Option<_> = with_binary_deadline(
-                deadline,
-                timeout_at(deadline, guard.core.identify(names, &mut identities)),
-            )
-            .await
-            .ok();
-            let epoch = guard
-                .core
-                .route_incarnation_changes()
-                .await
-                .unwrap_or_default();
-            guard
-                .core
-                .topic_orders
-                .finish_distinct_refresh(&guard.pairs, &identities, epoch);
-            guard.completed = true;
-        }));
+            tokio::select! {
+                biased;
+                _ = ended.wait_for(Option::is_some) => return,
+                _ = with_binary_deadline(deadline, timeout_at(deadline, core.identify(names.clone(), &mut identities))) => {}
+            }
+            core.topic_orders.finish_refresh(&names, &identities, epoch);
+            drop(refresh);
+        });
+        self.topic_orders.live().refresh_task = Some(task.abort_handle());
     }
 
     async fn route_incarnation_changes(&self) -> Result<u64, IggyError> {
@@ -321,6 +295,9 @@ impl TopicOrders {
 
     fn expired_order(&self, name: &Destination, incarnation_epoch: u64) -> Option<Arc<BatchOrder>> {
         let mut live = self.live();
+        if live.next_draining_waiter(name).is_some() {
+            return None;
+        }
         let entry = live.entry(name)?;
         let order = if let Some(group) = entry.shared_group {
             let shared = live.shared.get(&group)?;
@@ -339,64 +316,75 @@ impl TopicOrders {
         Some(batches)
     }
 
-    fn finish_distinct_refresh(
-        &self,
-        pairs: &[(Destination, Destination)],
-        identities: &Identities,
-        current_epoch: u64,
-    ) {
+    #[cfg(test)]
+    pub(super) async fn wait_for_refresh(&self) {
+        let pending = self.live().refresh.clone();
+        if let Some(mut pending) = pending {
+            let _closed = pending.changed().await;
+        }
+    }
+
+    pub(super) fn cancel_refresh(&self) {
+        let task = self.live().refresh_task.take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
+    fn finish_refresh(&self, names: &[Destination], identities: &Identities, epoch: u64) {
         let mut live = self.live();
         let now = Instant::now();
-        for pair @ (left, right) in pairs {
-            let left_order = live.order(left);
-            let right_order = live.order(right);
-            match (left_order, right_order) {
-                (Some(left_order), Some(right_order))
-                    if !Arc::ptr_eq(&left_order, &right_order) =>
+        for name in names {
+            let Some(entry) = live.identities.get_mut(name) else {
+                continue;
+            };
+            if entry.incarnation_epoch != epoch || entry.verified_at.elapsed() < ROUTE_IDLE_MAX {
+                continue;
+            }
+            entry.verified_at = now;
+            if let Some(Some(identity)) = identities.get(name) {
+                entry.topic = *identity;
+            }
+        }
+        let LiveTopics {
+            shared,
+            identities: cache,
+            ..
+        } = &mut *live;
+        for group in shared.values_mut() {
+            if group.incarnation_epoch != epoch || group.verified_at.is_none() {
+                continue;
+            }
+            let mut members = group.members.iter().filter_map(|member| cache.get(member));
+            if let Some(first) = members.next() {
+                group.verified_at = members
+                    .all(|entry| entry.topic == first.topic)
+                    .then_some(first.verified_at);
+            }
+        }
+        for name in names {
+            let Some(identity) = live.identity(name, epoch) else {
+                continue;
+            };
+            let Some(order) = live.order(name) else {
+                continue;
+            };
+            let mut collisions = vec![order];
+            live.for_each_other_kind_candidate(name, |other, entry| {
+                if live.identity(other, epoch) == Some(identity)
+                    && let Some(other_order) = entry.order.upgrade()
+                    && !collisions.iter().any(|key| Arc::ptr_eq(key, &other_order))
                 {
-                    match (
-                        identities.get(left).copied(),
-                        identities.get(right).copied(),
-                    ) {
-                        (Some(Some(left_id)), Some(Some(right_id))) if left_id == right_id => {
-                            let _: Option<Claim> = live.drain_collision(&left_order, &right_order);
-                        }
-                        (Some(_), Some(_)) => {
-                            let _: Option<DistinctEntry> = live.distinct.insert(
-                                pair.clone(),
-                                DistinctEntry {
-                                    verified_at: now,
-                                    incarnation_epoch: current_epoch,
-                                    refreshing: false,
-                                },
-                            );
-                        }
-                        _ => {
-                            if let Some(entry) = live.distinct.get_mut(pair) {
-                                entry.verified_at = now;
-                                entry.refreshing = false;
-                            }
-                        }
-                    }
+                    collisions.push(other_order);
                 }
-                _ => {
-                    let _: Option<DistinctEntry> = live.distinct.remove(pair);
-                }
+            });
+            if collisions.len() > 1 {
+                let _wait = live.drain_collision(&collisions);
             }
         }
     }
 
-    fn abort_distinct_refresh(&self, pairs: &[(Destination, Destination)]) {
-        let mut live = self.live();
-        for pair in pairs {
-            if let Some(entry) = live.distinct.get_mut(pair) {
-                entry.refreshing = false;
-            }
-        }
-    }
-
-    /// Drops the cached verification of any shared order or distinct-alias pair referencing
-    /// `(stream, topic)` so the next claim re-verifies its aliases against the server.
+    /// A missing topic invalidates both its cached identity and its shared order.
     pub(super) fn invalidate(&self, stream: &Identifier, topic: &Identifier) {
         let mut live = self.live();
         if let Some(orders) = live.by_kinds.get_mut(&(stream.kind, topic.kind)) {
@@ -419,11 +407,8 @@ impl TopicOrders {
             }
             true
         });
-        live.distinct.retain(|(left, right), _| {
-            let matches =
-                |dest: &Destination| dest.stream.as_ref() == stream && dest.topic.as_ref() == topic;
-            !(matches(left) || matches(right))
-        });
+        live.identities
+            .retain(|dest, _| dest.stream.as_ref() != stream || dest.topic.as_ref() != topic);
     }
 
     /// O(1) fast path for a live order that is not shared with another spelling and has no live
@@ -448,6 +433,7 @@ impl TopicOrders {
     /// The order of `name`, once `identities` tells every name apart that could mean its topic.
     fn claim(&self, name: &Destination, identities: &Identities, incarnation_epoch: u64) -> Claim {
         let mut live = self.live();
+        live.remember(identities, incarnation_epoch);
         let own = identities.get(name).copied();
         let existing = match live.check_existing(name, identities, incarnation_epoch) {
             ExistingCheck::Resolved(claim) => return claim,
@@ -455,23 +441,16 @@ impl TopicOrders {
         };
         let mut ask = Vec::new();
         let mut undecided = false;
-        let mut same_topic: Option<(Arc<Destination>, Destination, TopicIdentity)> = None;
-        let mut confirmed_distinct = Vec::new();
+        let mut matches = Vec::new();
         live.for_each_other_kind_candidate(name, |other, entry| {
-            if same_topic.is_some() {
-                return;
-            }
             let Some(order) = entry.order.upgrade() else {
                 return;
             };
             match (own, identities.get(other).copied()) {
                 (Some(Some(own_id)), Some(Some(identity))) if own_id == identity => {
-                    same_topic = Some((order, other.clone(), own_id));
+                    matches.push((order, other.clone(), own_id));
                 }
-                (Some(_), Some(_)) => {
-                    confirmed_distinct.push(other.clone());
-                }
-                (Some(None), None) | (None, Some(None)) => {}
+                (Some(_), Some(_)) | (Some(None), None) | (None, Some(None)) => {}
                 (_, identity) => {
                     undecided = true;
                     if identity.is_none() {
@@ -480,17 +459,36 @@ impl TopicOrders {
                 }
             }
         });
-        if same_topic.is_none() && undecided {
+        let mut queues = Vec::new();
+        for (order, other, _) in &matches {
+            if let Some(wait) = live.next_draining_waiter(other) {
+                return Claim::Wait(wait);
+            }
+            if !queues.iter().any(|key| Arc::ptr_eq(key, order)) {
+                queues.push(Arc::clone(order));
+            }
+        }
+        if queues.len() > 1
+            && let Some(wait) = live.drain_collision(&queues)
+        {
+            return wait;
+        }
+        if let Some((matched, _, _)) = matches.first() {
+            ask.retain(|candidate| {
+                live.order(candidate)
+                    .is_some_and(|queue| !Arc::ptr_eq(matched, &queue))
+                    && matches
+                        .iter()
+                        .all(|(_, other, _)| may_mean_one_topic(candidate, other))
+            });
+        }
+        if undecided && (matches.is_empty() || !ask.is_empty()) {
             if own.is_none() {
                 ask.push(name.clone());
             }
             return live.ask(ask);
         }
-        if let Some((_, ref other, _)) = same_topic
-            && let Some(wait) = live.next_draining_waiter(other)
-        {
-            return Claim::Wait(wait);
-        }
+        let same_topic = matches.pop();
         let (order, shared_group) = if let Some((order, other, own_id)) = same_topic {
             let group_id =
                 live.share_order(&order, &other, name, identities, own_id, incarnation_epoch);
@@ -503,18 +501,8 @@ impl TopicOrders {
             }
             (Arc::new(fresh), None)
         };
-        let now = Instant::now();
-        for other in confirmed_distinct {
-            let _: Option<DistinctEntry> = live.distinct.insert(
-                canonical_pair(name, &other),
-                DistinctEntry {
-                    verified_at: now,
-                    incarnation_epoch,
-                    refreshing: false,
-                },
-            );
-        }
         live.insert(name.clone(), &order, shared_group);
+        live.remember(identities, incarnation_epoch);
         let batches = live.hold(name, order);
         drop(live);
         Claim::Order(batches)
@@ -632,22 +620,14 @@ impl LiveTopics {
             .collect()
     }
 
-    /// Marks every live spelling on `first` and `second` as draining so neither queue accepts new
-    /// writes until all in-flight batches on both queues finish.
-    fn drain_collision(
-        &mut self,
-        first: &Arc<Destination>,
-        second: &Arc<Destination>,
-    ) -> Option<Claim> {
-        let first_ptr = Arc::as_ptr(first);
-        let second_ptr = Arc::as_ptr(second);
+    fn drain_collision(&mut self, queues: &[Arc<Destination>]) -> Option<Claim> {
         let mut affected = Vec::new();
         let mut active_batches = Vec::new();
         let mut affected_groups = Vec::new();
         for orders in self.by_kinds.values() {
             for (dest, entry) in orders {
                 let ptr = entry.order.as_ptr();
-                if ptr == first_ptr || ptr == second_ptr {
+                if queues.iter().any(|key| ptr == Arc::as_ptr(key)) {
                     affected.push(dest.clone());
                     if let Some(batches) = entry.batches.upgrade() {
                         active_batches.push(batches);
@@ -663,14 +643,16 @@ impl LiveTopics {
                 shared.verified_at = None;
             }
         }
-        self.distinct
-            .retain(|(left, right), _| !affected.contains(left) && !affected.contains(right));
+        for dest in &affected {
+            let _removed = self.identities.remove(dest);
+        }
         let first_waiter = active_batches.first().map(|batches| batches.drained())?;
         let weak_batches: Vec<Weak<BatchOrder>> =
             active_batches.iter().map(Arc::downgrade).collect();
         for dest in affected {
             if let Some(entry) = self.entry_mut(&dest) {
-                entry.draining.clone_from(&weak_batches);
+                entry.verified = false;
+                entry.draining.extend_from_slice(&weak_batches);
             }
         }
         Some(Claim::Wait(first_waiter))
@@ -702,10 +684,7 @@ impl LiveTopics {
                 let _: Option<SharedOrder> = self.shared.remove(&group_id);
             } else {
                 let cached_valid = self.shared.get(&group_id).is_some_and(|shared| {
-                    shared.incarnation_epoch == incarnation_epoch
-                        && shared
-                            .verified_at
-                            .is_some_and(|verified_at| verified_at.elapsed() < ROUTE_IDLE_MAX)
+                    shared.incarnation_epoch == incarnation_epoch && shared.verified_at.is_some()
                 });
                 if cached_valid {
                     group_members.extend(other_live);
@@ -753,7 +732,6 @@ impl LiveTopics {
                             if let Some(batches) = active {
                                 return ExistingCheck::Resolved(Claim::Wait(batches.drained()));
                             }
-                            shared.members.retain(|member| member != name);
                         }
                         return ExistingCheck::Proceed(Some(order));
                     }
@@ -793,31 +771,28 @@ impl LiveTopics {
         });
         let mut ask = Vec::new();
         let mut undecided = false;
-        let mut confirmed_distinct = Vec::new();
-        let mut stale_pairs = Vec::new();
-        let mut refresh_pairs = Vec::new();
-        let mut refresh_names = Vec::new();
+        let mut collisions = vec![Arc::clone(&order)];
+        let mut expired = group_members
+            .iter()
+            .any(|member| self.expired(member, incarnation_epoch));
         for (other, other_order) in candidates {
-            let pair = canonical_pair(name, &other);
-            if let Some(&entry) = self.distinct.get(&pair) {
-                if entry.incarnation_epoch == incarnation_epoch {
-                    if entry.verified_at.elapsed() >= ROUTE_IDLE_MAX && !entry.refreshing {
-                        refresh_pairs.push(pair);
-                        refresh_names.push(other);
-                    }
-                    continue;
-                }
-                stale_pairs.push(pair.clone());
-            }
             match (own, identities.get(&other).copied()) {
                 (Some(Some(own_id)), Some(Some(other_id))) if own_id == other_id => {
-                    if let Some(wait) = self.drain_collision(&order, &other_order) {
-                        return wait;
-                    }
+                    collisions.push(other_order);
                 }
-                (Some(_), Some(_)) => confirmed_distinct.push(pair),
-                (Some(None), None) | (None, Some(None)) => {}
+                (Some(_), Some(_)) | (Some(None), None) | (None, Some(None)) => {}
                 (_, other_id) => {
+                    if let (Some(left), Some(right)) = (
+                        self.identity(name, incarnation_epoch),
+                        self.identity(&other, incarnation_epoch),
+                    ) {
+                        if left == right {
+                            collisions.push(other_order);
+                        } else {
+                            expired |= self.expired(&other, incarnation_epoch);
+                        }
+                        continue;
+                    }
                     undecided = true;
                     if other_id.is_none() {
                         ask.push(other);
@@ -825,8 +800,10 @@ impl LiveTopics {
                 }
             }
         }
-        for pair in stale_pairs {
-            let _: Option<DistinctEntry> = self.distinct.remove(&pair);
+        if collisions.len() > 1
+            && let Some(wait) = self.drain_collision(&collisions)
+        {
+            return wait;
         }
         if undecided {
             if own.is_none() {
@@ -834,34 +811,56 @@ impl LiveTopics {
             }
             return self.ask(ask);
         }
-        let now = Instant::now();
-        for pair in confirmed_distinct {
-            let _: Option<DistinctEntry> = self.distinct.insert(
-                pair,
-                DistinctEntry {
-                    verified_at: now,
-                    incarnation_epoch,
-                    refreshing: false,
-                },
-            );
-        }
         if let Some(entry) = self.entry_mut(name) {
             entry.verified = true;
         }
-        if !refresh_pairs.is_empty() {
-            for pair in &refresh_pairs {
-                if let Some(entry) = self.distinct.get_mut(pair) {
-                    entry.refreshing = true;
-                }
-            }
-            refresh_names.push(name.clone());
+        let order = self.hold(name, order);
+        if expired && self.refresh.as_ref().is_none_or(watch::Receiver::is_closed) {
+            let names = self
+                .identities
+                .keys()
+                .filter(|key| self.expired(key, incarnation_epoch) && self.order(key).is_some())
+                .cloned()
+                .collect();
+            let (refresh, pending) = watch::channel(());
+            self.refresh = Some(pending);
             return Claim::OrderAndRefresh {
-                order: self.hold(name, order),
-                names: refresh_names,
-                pairs: refresh_pairs,
+                order,
+                names,
+                refresh,
             };
         }
-        Claim::Order(self.hold(name, order))
+        Claim::Order(order)
+    }
+
+    fn remember(&mut self, identities: &Identities, incarnation_epoch: u64) {
+        for (key, identity) in identities {
+            if let Some(topic) = *identity
+                && self.order(key).is_some()
+            {
+                let _previous = self.identities.insert(
+                    key.clone(),
+                    CachedIdentity {
+                        topic,
+                        verified_at: Instant::now(),
+                        incarnation_epoch,
+                    },
+                );
+            }
+        }
+    }
+
+    fn identity(&self, name: &Destination, epoch: u64) -> Option<TopicIdentity> {
+        self.identities
+            .get(name)
+            .filter(|entry| entry.incarnation_epoch == epoch)
+            .map(|entry| entry.topic)
+    }
+
+    fn expired(&self, name: &Destination, epoch: u64) -> bool {
+        self.identities.get(name).is_some_and(|entry| {
+            entry.incarnation_epoch == epoch && entry.verified_at.elapsed() >= ROUTE_IDLE_MAX
+        })
     }
 
     fn entry(&self, name: &Destination) -> Option<&LiveOrder> {
@@ -974,20 +973,19 @@ impl LiveTopics {
             }
             self.shared
                 .retain(|_, shared| shared.order.strong_count() > 0);
-            self.distinct.retain(|(left, right), _| {
-                self.by_kinds
-                    .get(&kinds(left))
-                    .and_then(|orders| orders.get(left))
-                    .is_some_and(|held| held.order.strong_count() > 0)
-                    && self
-                        .by_kinds
-                        .get(&kinds(right))
-                        .and_then(|orders| orders.get(right))
-                        .is_some_and(|held| held.order.strong_count() > 0)
-            });
+            for dest in &removed {
+                let _removed = self.identities.remove(dest);
+            }
             self.len = self.by_kinds.values().map(HashMap::len).sum();
             self.prune_at = self.len.saturating_mul(2);
         }
+        if let Some(previous) = self.entry(&name).and_then(|entry| entry.shared_group)
+            && Some(previous) != shared_group
+            && let Some(shared) = self.shared.get_mut(&previous)
+        {
+            shared.members.retain(|member| *member != name);
+        }
+        let _previous = self.identities.remove(&name);
         self.index_destination(&name);
         let replaced = self.by_kinds.entry(kinds(&name)).or_default().insert(
             name,
@@ -1042,26 +1040,6 @@ const fn opposite_kind(kind: IdKind) -> IdKind {
     match kind {
         IdKind::Numeric => IdKind::String,
         IdKind::String => IdKind::Numeric,
-    }
-}
-
-const fn kind_rank(kinds: (IdKind, IdKind)) -> u8 {
-    let stream = match kinds.0 {
-        IdKind::Numeric => 0,
-        IdKind::String => 1,
-    };
-    let topic = match kinds.1 {
-        IdKind::Numeric => 0,
-        IdKind::String => 1,
-    };
-    stream * 2 + topic
-}
-
-fn canonical_pair(left: &Destination, right: &Destination) -> (Destination, Destination) {
-    if kind_rank(kinds(left)) <= kind_rank(kinds(right)) {
-        (left.clone(), right.clone())
-    } else {
-        (right.clone(), left.clone())
     }
 }
 
@@ -1421,6 +1399,8 @@ mod tests {
             panic!("must wait for both live queues to drain");
         };
         assert!(!wait_first.is_closed());
+        assert!(orders.expired_order(&by_name, 0).is_none());
+        assert!(orders.expired_order(&by_number, 0).is_none());
         assert!(
             matches!(orders.claim(&by_number, &unified_ids, 0), Claim::Wait(_)),
             "the other spelling must also wait while both queues drain"
@@ -1438,6 +1418,110 @@ mod tests {
         let next = order(orders.claim(&by_name, &Identities::new(), 0));
         let shared = order(orders.claim(&by_number, &unified_ids, 0));
         assert!(Arc::ptr_eq(&next, &shared));
+    }
+
+    #[test]
+    fn given_a_split_when_the_new_target_is_unknown_should_keep_the_original_group_until_replacement()
+     {
+        let orders = TopicOrders::default();
+        let stream = numeric(1);
+        let alias = name(&stream, &named("orders"));
+        let old = name(&stream, &numeric(1));
+        let target = name(&stream, &numeric(2));
+        let first = Some(TopicIdentity::Incarnation(7));
+        let second = Some(TopicIdentity::Incarnation(8));
+        let old_order = order(orders.claim(&old, &Identities::new(), 0));
+        let target_order = order(orders.claim(&target, &Identities::new(), 0));
+        let original = Identities::from([
+            (old.clone(), first),
+            (alias.clone(), first),
+            (target.clone(), second),
+        ]);
+        assert!(Arc::ptr_eq(
+            &old_order,
+            &order(orders.claim(&alias, &original, 0))
+        ));
+        orders.invalidate(&alias.stream, &alias.topic);
+        let mut moved = Identities::from([(old.clone(), first), (alias.clone(), second)]);
+        let pending = orders.claim(&alias, &moved, 0);
+        assert!(matches!(pending, Claim::Ask(..)));
+        assert!(matches!(
+            orders.claim(&old, &Identities::new(), 0),
+            Claim::Ask(..) | Claim::Wait(_)
+        ));
+        let _previous = moved.insert(target, second);
+        let replaced = order(orders.claim(&alias, &moved, 0));
+        assert!(Arc::ptr_eq(&replaced, &target_order));
+        assert!(!Arc::ptr_eq(&replaced, &old_order));
+    }
+
+    #[test]
+    fn given_a_rename_when_a_third_alias_matches_two_queues_should_drain_both() {
+        let orders = TopicOrders::default();
+        let first = name(&numeric(1), &named("orders"));
+        let second = name(&numeric(1), &numeric(2));
+        let alias = name(&named("stream"), &numeric(2));
+        let same = Some(TopicIdentity::Incarnation(7));
+        let mut ids = Identities::from([
+            (first.clone(), same),
+            (second.clone(), Some(TopicIdentity::Incarnation(8))),
+        ]);
+        let Claim::Order(first_batch) = orders.claim(&first, &Identities::new(), 0) else {
+            panic!("first order")
+        };
+        let Claim::Order(second_batch) = orders.claim(&second, &ids, 0) else {
+            panic!("second order")
+        };
+        ids.extend([(second.clone(), same), (alias.clone(), same)]);
+        assert!(matches!(orders.claim(&alias, &ids, 0), Claim::Wait(_)));
+        assert!(orders.expired_order(&first, 0).is_none());
+        assert!(orders.expired_order(&second, 0).is_none());
+        drop((first_batch, second_batch));
+        assert!(matches!(orders.claim(&alias, &ids, 0), Claim::Order(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_mixed_spellings_when_refreshing_should_look_up_each_live_name_once() {
+        let orders = TopicOrders::default();
+        let stream = named("stream");
+        let names = [
+            name(&stream, &named("a")),
+            name(&stream, &named("b")),
+            name(&stream, &numeric(1)),
+            name(&stream, &numeric(2)),
+        ];
+        let mut ids = Identities::new();
+        let mut batches = Vec::new();
+        for (index, key) in names.iter().enumerate() {
+            let _previous = ids.insert(
+                key.clone(),
+                Some(TopicIdentity::Incarnation(u64::try_from(index).unwrap())),
+            );
+            batches.push(order(orders.claim(key, &ids, 0)));
+        }
+        tokio::time::advance(ROUTE_IDLE_MAX).await;
+        let Claim::OrderAndRefresh {
+            names: asked,
+            refresh,
+            ..
+        } = orders.claim(&names[0], &Identities::new(), 0)
+        else {
+            panic!("expected refresh")
+        };
+        assert_eq!(asked.len(), names.len());
+        for (key, original) in names.iter().zip(&batches) {
+            assert!(asked.contains(key));
+            let Claim::Order(current) = orders.claim(key, &Identities::new(), 0) else {
+                panic!("unexpected second refresh");
+            };
+            assert!(Arc::ptr_eq(&current.key, original));
+        }
+        orders.finish_refresh(&asked, &ids, 0);
+        drop(refresh);
+        assert!(matches!(
+            orders.claim(&names[0], &Identities::new(), 1),
+            Claim::Ask(..)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1463,13 +1547,13 @@ mod tests {
         let Claim::OrderAndRefresh {
             order: refreshed_name,
             names,
-            pairs,
+            refresh,
         } = orders.claim(&by_name, &Identities::new(), 0)
         else {
             panic!("past TTL distinct pair must keep serving and trigger background refresh");
         };
         assert!(Arc::ptr_eq(&refreshed_name.key, &batch_name.key));
-        assert_eq!(pairs.len(), 1);
+        assert_eq!(names.len(), 2);
         assert!(names.contains(&by_name) && names.contains(&by_number));
 
         // While the refresh is in flight, neither spelling blocks or triggers another refresh.
@@ -1479,7 +1563,8 @@ mod tests {
         assert!(Arc::ptr_eq(&during_refresh.key, &batch_number.key));
 
         // A failed background refresh keeps both live orders serving without failing closed.
-        orders.finish_distinct_refresh(&pairs, &Identities::new(), 0);
+        orders.finish_refresh(&names, &Identities::new(), 0);
+        drop(refresh);
         let Claim::Order(after_failure) = orders.claim(&by_name, &Identities::new(), 0) else {
             panic!("failed background refresh must keep serving the live order");
         };
@@ -1500,7 +1585,7 @@ mod tests {
         assert!(Arc::ptr_eq(&re_verified.key, &batch_name.key));
         tokio::time::advance(ROUTE_IDLE_MAX).await;
         let Claim::OrderAndRefresh {
-            pairs: second_pairs,
+            names: second_names,
             ..
         } = orders.claim(&by_name, &Identities::new(), 1)
         else {
@@ -1510,7 +1595,7 @@ mod tests {
             (by_name.clone(), Some(TopicIdentity::Incarnation(2))),
             (by_number.clone(), Some(TopicIdentity::Incarnation(2))),
         ]);
-        orders.finish_distinct_refresh(&second_pairs, &renamed_ids, 1);
+        orders.finish_refresh(&second_names, &renamed_ids, 1);
         assert!(
             matches!(
                 orders.claim(&by_name, &Identities::new(), 1),

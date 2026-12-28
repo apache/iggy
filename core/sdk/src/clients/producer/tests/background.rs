@@ -2297,7 +2297,8 @@ async fn given_a_new_alias_when_claimed_concurrently_should_share_the_identity_l
     for order in orders {
         assert!(Arc::ptr_eq(&live.key, &order.unwrap().key));
     }
-    assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 2);
+    // Discovering the second spelling changes the route epoch once.
+    assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2310,6 +2311,7 @@ async fn given_an_expired_shared_order_when_both_names_send_should_verify_only_o
     let live = producer.core.topic_order(stream, number).await.unwrap();
     let shared = producer.core.topic_order(stream, &name).await.unwrap();
     assert!(Arc::ptr_eq(&live.key, &shared.key));
+    drop(producer.core.topic_order(stream, number).await.unwrap());
     tokio::time::advance(crate::driver::ROUTE_IDLE_MAX).await;
     let before = cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
 
@@ -2322,6 +2324,7 @@ async fn given_an_expired_shared_order_when_both_names_send_should_verify_only_o
     for order in <[_; 3]>::from(orders) {
         assert!(Arc::ptr_eq(&live.key, &order.unwrap().key));
     }
+    producer.core.topic_orders.wait_for_refresh().await;
     assert_eq!(cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) - before, 2);
 }
 
@@ -2335,13 +2338,14 @@ async fn given_an_expired_shared_order_when_verification_times_out_should_keep_t
     let live = producer.core.topic_order(stream, number).await.unwrap();
     let shared = producer.core.topic_order(stream, &name).await.unwrap();
     assert!(Arc::ptr_eq(&live.key, &shared.key));
+    drop(producer.core.topic_order(stream, number).await.unwrap());
     tokio::time::advance(crate::driver::ROUTE_IDLE_MAX).await;
     *cluster.route.lock().unwrap() = None;
     let started = Instant::now();
 
     let order = producer.core.topic_order(stream, &name).await.unwrap();
 
-    assert_eq!(started.elapsed(), OPERATION_TIMEOUT);
+    assert_eq!(started.elapsed(), Duration::ZERO);
     assert!(Arc::ptr_eq(&live.key, &order.key));
 }
 
@@ -2352,6 +2356,7 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
     for name_first in [false, true] {
         let server = ScriptedServer::start(vec![
             Reply::stream_of(&["T".to_owned()]),
+            Reply::stream_of(&["X".to_owned(), "T".to_owned()]),
             Reply::stream_of(&["X".to_owned(), "T".to_owned()]),
         ])
         .await;
@@ -2383,13 +2388,17 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
         } else {
             (shared_order, first_order)
         };
+        let refreshing = producer.core.topic_order(&stream, &name_t).await.unwrap();
+        assert!(Arc::ptr_eq(&refreshing.key, &by_number.key));
+        drop(refreshing);
+        producer.core.topic_orders.wait_for_refresh().await;
         let mut next = Box::pin(producer.core.topic_order(&stream, &name_t));
         assert!(
             tokio::time::timeout(Duration::from_secs(1), &mut next)
                 .await
                 .is_err()
         );
-        assert_eq!(server.requests().len(), 1);
+        assert_eq!(server.requests().len(), 2);
         drop(by_name);
         assert!(futures::poll!(&mut next).is_pending());
         drop(cached);
@@ -2413,6 +2422,7 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
     let first_order = producer.core.topic_order(&stream, &num_one).await.unwrap();
     let shared_order = producer.core.topic_order(&stream, &name_t).await.unwrap();
     assert!(Arc::ptr_eq(&first_order.key, &shared_order.key));
+    drop(producer.core.topic_order(&stream, &name_t).await.unwrap());
     let lookups_before = cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
 
     // Within ROUTE_IDLE_MAX, dual-spelling claims reuse the verified alias with zero lookups.
@@ -2578,4 +2588,40 @@ async fn given_a_closed_http_port_with_many_retries_when_retries_end_should_repo
     assert_eq!(uncertain, 0, "never left client, cause={cause:?}");
     assert_ne!(*cause, IggyError::TransientNotCommitted);
     assert_eq!(*cause, IggyError::TransientNotAccepted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_pending_order_refresh_when_dropped_or_shut_down_should_release_the_producer() {
+    for shutdown in [true, false] {
+        let server = ScriptedServer::start(vec![
+            Reply::stream_of(&["orders".to_owned()]),
+            Reply::stall(),
+        ])
+        .await;
+        let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let core = Arc::downgrade(&producer.core);
+        let stream = Arc::new(Identifier::numeric(1).unwrap());
+        let number = Arc::new(Identifier::numeric(0).unwrap());
+        let name = Arc::new(Identifier::named("orders").unwrap());
+        let first = producer.core.topic_order(&stream, &number).await.unwrap();
+        let alias = producer.core.topic_order(&stream, &name).await.unwrap();
+        server.request_arrived().await;
+        tokio::time::advance(crate::driver::ROUTE_IDLE_MAX).await;
+        let refreshed = producer.core.topic_order(&stream, &name).await.unwrap();
+        server.request_arrived().await;
+        assert!(Arc::ptr_eq(&first.key, &alias.key));
+        assert!(Arc::ptr_eq(&first.key, &refreshed.key));
+        if shutdown {
+            producer.shutdown().await;
+        } else {
+            drop(producer);
+        }
+        for _ in 0..20 {
+            if core.strong_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(core.strong_count(), 0, "shutdown={shutdown}");
+    }
 }

@@ -384,8 +384,21 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
                         bounded: true,
                     },
                     None => SlotWait {
-                        // The semaphore is never closed, so the wait ends with a permit.
-                        future: slots.acquire_owned().map(Result::ok).boxed(),
+                        future: if let Some(mut updates) = self.core.write_deadline_updates() {
+                            Box::pin(async move {
+                                let acquire = slots.acquire_owned();
+                                tokio::pin!(acquire);
+                                tokio::select! {
+                                    permit = &mut acquire => permit.ok(),
+                                    changed = updates.wait_for(Option::is_some).map(|result| result.ok().and_then(|value| *value)) => {
+                                        let limit = changed?;
+                                        timeout_at(limit, acquire).await.ok()?.ok()
+                                    }
+                                }
+                            })
+                        } else {
+                            slots.acquire_owned().map(Result::ok).boxed()
+                        },
                         bounded: false,
                     },
                 });
@@ -432,6 +445,12 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     fn start_next(&mut self, permit: OwnedSemaphorePermit) {
         let deadline = self.shutdown_deadline();
         while let Some((topic, start)) = self.ready.pop_front() {
+            if matches!(start, Start::Partition(_))
+                && deadline.is_some_and(|limit| Instant::now() >= limit)
+            {
+                self.fail_ready(topic, start);
+                continue;
+            }
             let Some(lanes) = self.topics.get_mut(&topic) else {
                 continue;
             };

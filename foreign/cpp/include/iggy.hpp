@@ -7878,11 +7878,11 @@ class ReadException : public IggyException {
      *         error `fetch_progress_uncertain`. That gap can include offsets
      *         committed by the lost read that retention or a refusal prevented
      *         reading again, as well as offsets another consumer group member
-     *         processed after an owner change. Otherwise `std::nullopt`.
-     *         This error stops nothing and needs no Seek(). A batch that the
-     *         reader holds after the range comes next, and a Seek() before
-     *         the application takes it drops it. If the reader stopped the
-     *         partition, the error that stopped it comes after that batch.
+     *         processed after an owner change. When Revoked() is also true, the lost poll committed the range before a
+     * rebalance moved the partition and no member delivers it automatically. Otherwise a read error without a gap
+     * returns `std::nullopt`. This error stops nothing and needs no Seek(). A batch that the reader holds after the
+     * range comes next, and a Seek() before the application takes it drops it. If the reader stopped the partition, the
+     * error that stopped it comes after that batch.
      */
     [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> Lost() const noexcept { return lost_; }
 
@@ -8647,9 +8647,9 @@ class IggyBlockingClient final {
      * is applied when reconnecting.
      * For binary transports, disconnect also drops all retained mutations
      * without settling their outcomes. They cannot be resolved after reconnecting.
-     * A pending CommitPolicy::OnRead poll can fail with fetch_progress_uncertain even across a reconnect.
-     *
-     * A definitive late binary reply or AbandonOperation() releases the block.
+     * An interrupted binary CommitPolicy::OnRead poll fails with fetch_progress_uncertain. The closed link cannot
+     * deliver a late reply. The partition stays blocked across reconnects with partition_lane_blocked until
+     * AbandonOperation() releases it.
      *
      * @note The disconnect holds until the next Connect(): requests fail and
      *       nothing reconnects the client in the background, even with

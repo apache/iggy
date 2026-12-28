@@ -154,7 +154,7 @@ the sign-in of a `connect()` call is refused, that call returns the refusal.
 Recovery uses the caller's last explicit sign-in, or configured automatic
 credentials only if the caller never signed in. Logout disables automatic sign-in.
 
-If `logout_user()` returns `TransientNotCommitted` after losing the reply, the server may already have ended the session. TCP, WebSocket and QUIC sign out locally and require an explicit login. Cancelling a binary logout after sending the request also signs the client out locally and requires an explicit login. HTTP keeps the access token, which the server may already have revoked.
+On TCP, WebSocket and QUIC, a lost logout reply, cancellation after sending, or an `Unauthenticated` logout error clears remembered credentials and closes the old connections. Call `connect()` and sign in explicitly. A lost HTTP logout reply leaves the token in the client even though the server may have revoked it.
 
 HTTP 503 `relay_refused` uses the configured HTTP retry policy, regardless of
 its body code. Rust's HTTP retry schedule does not use the server's `Retry-After`
@@ -542,7 +542,9 @@ stored offset. Over HTTP, a lost `OnRead` reply stops the partition with
 
 With `OnRead`, `IggyConsumer::store_offset` holds the partition like a seek and moves the reader to the message after the stored offset. Once `shutdown()` starts, new stores fail with `InvalidConfiguration`. Shutdown waits for a store that already started.
 
-If another owner advances beyond the range of the lost reads, or if retention or a refusal prevents recovery, the reader reports the missing range in `ReadError::lost` with `FetchProgressUncertain`. Any retained batch follows the report. A seek before delivery drops that batch. If the partition stopped, the error that stopped it follows the batch. Earlier versions gave the range report a `skip` continuation.
+If another owner advances beyond the range of the lost reads, or if retention or a refusal prevents recovery, the reader reports the missing range in `ReadError::lost` with `FetchProgressUncertain`. If `ReadError::revoked` is also true, the lost poll committed the range before a rebalance moved the partition. No member delivers those offsets automatically.
+
+Any retained batch follows the report. A seek before delivery drops that batch. If the partition stopped, the error that stopped it follows the batch. Earlier versions gave the range report a `skip` continuation.
 
 If a partition leaves or stops before the reader can determine the range,
 `ReadError::first_missing` gives the first potentially missing offset when known. A report from

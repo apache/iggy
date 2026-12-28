@@ -62,6 +62,7 @@ enum WriteState {
 
 tokio::task_local! {
     static HTTP_WRITE: Arc<Mutex<WriteState>>;
+    static HTTP_ATTEMPT: Arc<()>;
 }
 
 /// Runs an HTTP message write under `deadline`, tracking whether the request body has left the
@@ -71,6 +72,9 @@ pub(crate) async fn track_http_write(
     send: impl Future<Output = Result<SendMessagesResponse, IggyError>>,
     deadline: impl Future<Output = ()>,
 ) -> Result<SendMessagesResponse, IggyError> {
+    if iggy_common::binary_deadline_in_force().is_some_and(|limit| Instant::now() >= limit) {
+        return Err(IggyError::TransientNotAccepted);
+    }
     let state = Arc::<Mutex<WriteState>>::default();
     tokio::select! {
         biased;
@@ -96,10 +100,11 @@ fn with_json_body(request: RequestBuilder, body: Bytes) -> RequestBuilder {
     let Ok(state) = HTTP_WRITE.try_with(Arc::clone) else {
         return request.body(body);
     };
+    let attempt = HTTP_ATTEMPT.with(Arc::downgrade);
     let length = body.len();
     let stream = futures::stream::once(async move {
         let mut current = state.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*current, WriteState::Cancelled) {
+        if attempt.strong_count() == 0 || !matches!(*current, WriteState::Unsent) {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
         *current = WriteState::InFlight;
@@ -879,15 +884,19 @@ impl HttpClient {
         };
         let mut past_retries = 0_u32;
         loop {
+            let attempt = Arc::new(());
             let request = {
                 let token = self.state.access_token.read().await;
-                decorate(
-                    client
-                        .request(method.clone(), url.clone())
-                        .bearer_auth(token.as_str()),
-                )
+                HTTP_ATTEMPT.sync_scope(Arc::clone(&attempt), || {
+                    decorate(
+                        client
+                            .request(method.clone(), url.clone())
+                            .bearer_auth(token.as_str()),
+                    )
+                })
             };
             let result = request.send().await;
+            drop(attempt);
             let status = result.as_ref().ok().map(Response::status);
             let is_507 = status == Some(StatusCode::INSUFFICIENT_STORAGE);
             let is_other_2xx = status.is_some_and(|s| s.is_success() && s != StatusCode::CREATED);
@@ -1294,6 +1303,17 @@ mod tests {
     /// The number of `LifecycleBusy` refusals scripted for a request retried until the deadline,
     /// more than the retries that fit before it.
     const REFUSALS_PAST_THE_DEADLINE: usize = 40;
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_expired_write_deadline_when_sending_should_never_poll_the_http_request() {
+        let send = async { panic!("expired HTTP write started") };
+        let result = iggy_common::with_binary_deadline(
+            Instant::now(),
+            track_http_write(send, std::future::pending()),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), IggyError::TransientNotAccepted);
+    }
 
     #[tokio::test]
     async fn given_an_unanswered_http_heartbeat_when_the_interval_passes_should_ping_again() {

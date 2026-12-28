@@ -129,13 +129,7 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     ///   wait each time, and it stays stopped until the caller seeks.
     /// * Any error with a [`ReadError::skip`]: A message of the partition does not decode, and
     ///   the reader reads it again until the caller seeks to the skip.
-    /// * `IggyError::FetchProgressUncertain` with a [`ReadError::lost`] range: a gap of offsets
-    ///   this reader skipped after a lost read and could not deliver, which can include offsets
-    ///   committed by the lost read that retention or a refusal prevented reading again as well
-    ///   as offsets another consumer group member processed after an owner change. The error
-    ///   stops nothing, and a seek after it drops the batch that follows the range. A new call
-    ///   goes on with that batch. If the reader also stopped the partition, that call then ends
-    ///   with the error that stopped it.
+    /// * `IggyError::FetchProgressUncertain` with [`ReadError::lost`] reports the full skipped range. It can include offsets another member processed or offsets lost to retention or a refusal. When [`ReadError::revoked`] is also true, the lost poll committed the range before the partition moved and no member delivers it automatically. Call again without seeking to receive any retained batch and then any error that stopped the partition.
     /// * `IggyError::FetchProgressUncertain` without a range also ends the run.
     ///   [`ReadError::first_missing`] gives the first potentially missing offset when known. If
     ///   [`ReadError::revoked`] is true, the assignment ended. Call `consume_messages` again

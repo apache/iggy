@@ -28,6 +28,7 @@ use iggy_examples::shared::messages::{
 };
 use std::error::Error;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -149,16 +150,19 @@ async fn resume_partition(
         .into());
     }
     let start = match (error.error, error.skip) {
-        (
-            IggyError::FetchProgressUncertain(operation)
-            | IggyError::PartitionLaneBlocked(_, operation),
-            _,
-        ) => {
-            match client.abandon_operation(operation).await {
-                // A lost fetch stops each of its partitions, and the first abandon frees them all.
+        (IggyError::PartitionLaneBlocked(_, operation), _) => {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            match client.resolve_operation(operation, deadline).await {
                 Ok(()) | Err(IggyError::OperationNotRetained(_)) => {}
-                Err(abandon_error) => return Err(abandon_error.into()),
+                Err(IggyError::FetchProgressUncertain(_) | IggyError::FeatureUnavailable) => {
+                    abandon_poll(client, operation).await?;
+                }
+                Err(resolution_error) => return Err(resolution_error.into()),
             }
+            PollingStrategy::next()
+        }
+        (IggyError::FetchProgressUncertain(operation), _) => {
+            abandon_poll(client, operation).await?;
             PollingStrategy::next()
         }
         (_, Some(skip)) => skip,
@@ -167,6 +171,13 @@ async fn resume_partition(
     };
     consumer.seek(partition_id, start).await?;
     Ok(())
+}
+
+async fn abandon_poll(client: &IggyClient, operation: u64) -> Result<(), IggyError> {
+    match client.abandon_operation(operation).await {
+        Ok(()) | Err(IggyError::OperationNotRetained(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn handle_message(message: &ReceivedMessage) -> anyhow::Result<(), Box<dyn Error>> {

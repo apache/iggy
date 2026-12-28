@@ -671,7 +671,7 @@ impl ReplicaLinks {
         &self,
         link: &Arc<Link>,
         fence: u64,
-        client_id: Option<u128>,
+        client_id: u128,
         registered: &LoginRegisterResponse,
         declared: u32,
     ) -> Result<(), IggyError> {
@@ -805,7 +805,7 @@ impl LinksShared {
     /// any waiting connect caller takes over.
     fn cancel_unbound_connect(&self) {
         let epoch = self.session.epoch();
-        if !epoch.bound && !epoch.sign_in_owed {
+        if (!epoch.bound && !epoch.sign_in_owed) || self.table().slots.is_empty() {
             self.disconnect();
         }
     }
@@ -1066,6 +1066,11 @@ impl LinksShared {
                 self.lose_bootstrap(&link);
                 return Err(Attempt::SignInLost(failure.error));
             }
+            if !self.table().is_bootstrap(&link) || link.closed().now_or_never().is_some() {
+                self.lose_bootstrap(&link);
+                self.fail_sweep();
+                return Err(Attempt::Failed(failure.error));
+            }
             // The link stands, and only the session is missing. Every
             // endpoint gives the same answer to the same credentials.
             self.watch_bootstrap(&link);
@@ -1289,8 +1294,11 @@ impl LinksShared {
                     return Ok(());
                 }
                 Err(RegisterError::UserMismatch { expected, returned }) => {
-                    self.set_state_on(link, ClientState::Connected);
                     self.session.refuse_user_mismatch(started);
+                    if self.table().is_bootstrap(link) {
+                        self.lose_bootstrap(link);
+                        self.fail_sweep();
+                    }
                     warn!(
                         "Automatic sign-in resolved to user id {returned} instead of expected user id {expected}. Refusing sign-in until an explicit login."
                     );
@@ -1403,7 +1411,7 @@ impl LinksShared {
         self.bind_registered(
             link,
             started.fence,
-            Some(client_id),
+            client_id,
             &registered,
             declared,
             deadline,
@@ -1432,45 +1440,34 @@ impl LinksShared {
         &self,
         link: &Arc<Link>,
         fence: u64,
-        client_id: Option<u128>,
+        client_id: u128,
         registered: &LoginRegisterResponse,
         declared: u32,
         deadline: Instant,
     ) -> Result<(), IggyError> {
-        let logout_client =
-            || client_id.or_else(|| self.session.session().ok().map(|s| s.client_id()));
-        if self.session.fence() != fence {
-            if let Some(logout_id) = logout_client() {
-                Self::logout_mismatched_session(link, logout_id, registered.session, deadline)
-                    .await;
-            }
-            link.close();
-            return Err(IggyError::InvalidSession(registered.session));
-        }
         let version = server_protocol(registered.server_protocol_version);
-        if declared != version {
-            let identity = SessionIdentity {
-                client_id: self.session.session()?.client_id(),
-                session: registered.session,
-                metadata_watermark: self.session.metadata_watermark(),
-            };
-            let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
-        }
-        self.mark_bound(link, fence);
-        if let Err(error) = self
-            .session
-            .publish_registered(fence, registered.session, version)
-        {
-            if matches!(error, IggyError::InvalidSession(_))
-                && let Some(logout_id) = logout_client()
-            {
-                Self::logout_mismatched_session(link, logout_id, registered.session, deadline)
-                    .await;
+        let result = async {
+            if self.session.fence() != fence {
+                return Err(IggyError::InvalidSession(registered.session));
             }
-            link.close();
-            return Err(error);
+            if declared != version {
+                let identity = SessionIdentity {
+                    client_id,
+                    session: registered.session,
+                    metadata_watermark: self.session.metadata_watermark(),
+                };
+                let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
+            }
+            self.mark_bound(link, fence);
+            self.session
+                .publish_registered(fence, registered.session, version)
         }
-        Ok(())
+        .await;
+        if result.is_err() {
+            Self::logout_mismatched_session(link, client_id, registered.session, deadline).await;
+            link.close();
+        }
+        result.map(|_| ())
     }
 
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
@@ -1712,7 +1709,6 @@ impl LinksShared {
     /// redial after a stable link resets the backoff.
     async fn run_slot(self: Arc<Self>, id: u8, endpoint: String, start: SlotStart) {
         let mut signs_in_at = None;
-        let mut signing_in_guard = None;
         let mut retry = 0_u32;
         let mut ipc_failures = 0_u32;
         let (mut adopted, mut jitter) = match start {
@@ -1731,10 +1727,7 @@ impl LinksShared {
                     sleep(self.policy.pause(retry)).await;
                 }
                 jitter = true;
-                if let Some(link) = self
-                    .open(id, &endpoint, &mut signs_in_at, &mut signing_in_guard)
-                    .await
-                {
+                if let Some(link) = self.open(id, &endpoint, &mut signs_in_at).await {
                     link
                 } else {
                     retry = retry.saturating_add(1);
@@ -1770,10 +1763,7 @@ impl LinksShared {
                         "The shared memory link to replica {id} closed {IPC_MAX_LINK_FAILURES} times in a row, so the replica stays on TCP until its connection restarts, for example after disconnect() and connect()."
                     );
                 }
-                match self
-                    .open(id, &endpoint, &mut signs_in_at, &mut signing_in_guard)
-                    .await
-                {
+                match self.open(id, &endpoint, &mut signs_in_at).await {
                     Some(tcp) => adopted = Some(tcp),
                     None if self.policy.enabled => {}
                     None => break,
@@ -1789,19 +1779,17 @@ impl LinksShared {
                 retry.saturating_add(1)
             };
         }
-        drop(signing_in_guard);
         self.slot_stopped(id);
     }
 
     /// Dials replica `id` and binds the session there. If the bind finds the
     /// session gone and this task resets it, this task signs in on its new
     /// link, and it owes that sign-in until one succeeds.
-    async fn open<'a>(
-        &'a self,
+    async fn open(
+        &self,
         id: u8,
         endpoint: &str,
         signs_in_at: &mut Option<u64>,
-        signing_in_guard: &mut Option<SigningInGuard<'a>>,
     ) -> Option<Arc<Link>> {
         let owed = *signs_in_at;
         // An extra link has no use without a session.
@@ -1814,7 +1802,6 @@ impl LinksShared {
         let link = match self.dialer.dial(endpoint).await {
             Ok(link) => Arc::new(link),
             Err(error) => {
-                *signing_in_guard = None;
                 warn!("Failed to connect to replica {id} at {endpoint}: {error}");
                 return None;
             }
@@ -1824,7 +1811,6 @@ impl LinksShared {
             let error = match self.bind_session(&link).await {
                 Ok(()) => {
                     *signs_in_at = None;
-                    *signing_in_guard = None;
                     return self.install(id, link, Some(epoch.fence));
                 }
                 Err(error) => error,
@@ -1839,7 +1825,6 @@ impl LinksShared {
             };
             let Some(fence) = reset else {
                 *signs_in_at = None;
-                *signing_in_guard = None;
                 warn!("Failed to bind the session on replica {id} at {endpoint}: {error}");
                 link.close();
                 return None;
@@ -1848,22 +1833,18 @@ impl LinksShared {
             *signs_in_at = Some(fence);
         } else if *signs_in_at != Some(epoch.fence) {
             *signs_in_at = None;
-            *signing_in_guard = None;
             link.close();
             return None;
         }
-        let _: &mut SigningInGuard<'a> =
-            signing_in_guard.get_or_insert_with(|| SigningInGuard::new(self));
+        let _signing_in = SigningInGuard::new(self);
         let Some(link) = self.install(id, link, None) else {
             *signs_in_at = None;
-            *signing_in_guard = None;
             return None;
         };
         match self.sign_in(&link).await {
             Err(failure) if failure.link_lost => link.close(),
             _ => {
                 *signs_in_at = None;
-                *signing_in_guard = None;
             }
         }
         Some(link)

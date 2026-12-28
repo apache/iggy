@@ -187,7 +187,7 @@ impl IggyConsumer {
     /// another member advanced its stored offset, `FetchProgressUncertain` (14010) under
     /// `CommitPolicy.OnRead()` when a lost read cannot be separated from a retention trim after
     /// an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
-    /// partition has an unknown outcome (abandon its operation first), the errors of the read,
+    /// partition has an unknown outcome (resolve any offset write first), the errors of the read,
     /// lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
     /// also from its callback: seek after the run ends.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -241,8 +241,7 @@ impl IggyConsumer {
     /// for a running `consume_messages()` to end. Repeated calls are safe.
     /// Raises `IggyError` for a failed auto-commit drain store (with a non-zero
     /// `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
-    /// `PendingOperationError` for a partition with an unknown outcome: abandon its operation
-    /// before another consumer reads the partition. Raises `RuntimeError` in a
+    /// `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another consumer starts. Use `abandon_operation()` for an unresolved poll. Raises `RuntimeError` in a
     /// `consume_messages()` callback of this consumer, because the run waits for the callback:
     /// set the shutdown event or cancel the run instead.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -273,26 +272,7 @@ impl IggyConsumer {
                 Ok(shutdown) => shutdown.await,
                 Err(error) => Err(error),
             };
-            if let Err(error) = result {
-                if !body_failed {
-                    return Err(error);
-                }
-                // Even a failing log handler must leave the exception from the block intact.
-                drop(attach_unless_exiting(|python| {
-                    let logger = python
-                        .import("logging")?
-                        .call_method1("getLogger", ("apache_iggy",))?;
-                    let _: Bound<'_, PyAny> = logger.call_method1(
-                        "error",
-                        (
-                            "Consumer shutdown failed while handling an exception: %s",
-                            error.value(python),
-                        ),
-                    )?;
-                    Ok(())
-                }));
-            }
-            Ok(false)
+            finish_exit(result, body_failed, "Consumer shutdown")
         })
     }
 
@@ -323,9 +303,7 @@ impl IggyConsumer {
     /// ends the run once the running callback returns, with or without an event.
     /// Under `CommitPolicy.Auto`, a message counts before its callback with
     /// `CommitAfter.Delivery`, and after its callback returns with `CommitAfter.Processing`.
-    /// With `CommitAfter.Processing`, a callback that raises ends the run with its exception,
-    /// and its message stays uncounted, so the next run reads it again. Otherwise a callback
-    /// that raises is logged and the run goes on.
+    /// With `CommitAfter.Processing`, a callback exception ends the run and leaves the message uncounted. Continuing on the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit. Other policies log callback errors and continue.
     /// A failed read is logged, and the consumer retries by itself. The run raises `ReadError`
     /// if the client cannot go on without the caller, or if a read stops its partition until
     /// `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
@@ -333,9 +311,7 @@ impl IggyConsumer {
     /// `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
     /// If `ReadError.revoked` is true or `ReadError.lost` gives a range, call
     /// `consume_messages()` again without abandoning or seeking.
-    /// For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a
-    /// late binary reply already released the block, abandonment raises `PendingOperationError`
-    /// with kind `not_retained`. Still call `seek()`.
+    /// For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
     /// Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
     /// the callback.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -771,6 +747,46 @@ impl MessageConsumer for PyCallbackConsumer {
                 *failure = Some(error);
                 Err(IggyError::CannotReadMessage)
             }
+        }
+    }
+}
+
+pub fn finish_exit(result: PyResult<()>, body_failed: bool, action: &str) -> PyResult<bool> {
+    if let Err(error) = result {
+        if !body_failed {
+            return Err(error);
+        }
+        // Even a failing log handler must leave the exception from the block intact.
+        drop(attach_unless_exiting(|python| {
+            let logger = python
+                .import("logging")?
+                .call_method1("getLogger", ("apache_iggy",))?;
+            let _: Bound<'_, PyAny> = logger.call_method1(
+                "error",
+                (
+                    "%s failed while handling an exception: %s",
+                    action,
+                    error.value(python),
+                ),
+            )?;
+            Ok(())
+        }));
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_cleanup_error_when_exiting_should_preserve_an_active_exception() {
+        Python::initialize();
+        for action in ["Consumer shutdown", "Geo consumer shutdown", "Reader close"] {
+            let failure = || Err(PyRuntimeError::new_err("cleanup failed"));
+            assert!(finish_exit(failure(), false, action).is_err());
+            assert!(!finish_exit(failure(), true, action).unwrap());
+            assert!(!finish_exit(Ok(()), true, action).unwrap());
         }
     }
 }

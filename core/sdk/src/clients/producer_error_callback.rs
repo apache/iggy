@@ -104,6 +104,29 @@ pub struct ErrorCtx {
     pub committed: Arc<Vec<SendMessagesConfirmationResponse>>,
 }
 
+impl ErrorCtx {
+    /// Creates a callback context for a failed send. Replace struct literals with this constructor and set the public fields that differ from the defaults. The default has no partitioning override, uncertain messages or earlier confirmations.
+    #[must_use]
+    pub fn new(
+        cause: IggyError,
+        stream: Identifier,
+        topic: Identifier,
+        messages: Vec<IggyMessage>,
+    ) -> Self {
+        Self {
+            cause: Box::new(cause),
+            stream_name: stream.as_cow_str().into_owned(),
+            stream: Arc::new(stream),
+            topic_name: topic.as_cow_str().into_owned(),
+            topic: Arc::new(topic),
+            partitioning: None,
+            messages: Arc::new(messages),
+            uncertain: 0,
+            committed: Arc::default(),
+        }
+    }
+}
+
 /// Handles a background write failure after the queueing caller has returned.
 ///
 /// A [`background()`](crate::clients::producer_builder::IggyProducerBuilder::background) producer

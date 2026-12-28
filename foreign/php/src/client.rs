@@ -202,13 +202,9 @@ impl IggyClient {
         runtime().block_on(async move { inner.connect().await.map_err(to_php_exception) })
     }
 
-    /// Closes the connection and drops the sign-in. Repeated calls are safe. Requests fail until
-    /// you call `connect()` and `loginUser()` again. The client does not reconnect in the
-    /// background.
+    /// Closes binary connections and clears the session. Call `connect()` to reconnect. Configured credentials can sign the client in again. Without them, call `loginUser()` explicitly. HTTP keeps its token. Repeated calls are safe.
     ///
-    /// A pending `CommitPolicy::onRead()` poll can throw `FetchProgressUncertain` (14010). Its
-    /// partition stays blocked across reconnects until a definitive late binary reply or
-    /// `abandonOperation()` releases it.
+    /// A binary `CommitPolicy::onRead()` poll interrupted by disconnect throws `FetchProgressUncertain` (14010). The closed link cannot deliver a late reply. The partition stays blocked across reconnects with `PartitionLaneBlocked` (14009) until `abandonOperation()` releases it.
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })

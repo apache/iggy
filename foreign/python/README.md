@@ -726,33 +726,17 @@ async def read_batches(client: IggyClient):
         await reader.close()
 ```
 
-`consumer_group()` returns an `IggyConsumer`, which joins a consumer group and
-yields its messages one at a time. The `commit` of its `poll_options` says when
-offsets are stored. `CommitPolicy.Manual()`, the default, stores none: commit the
-checkpoint of a message after you process it. `CommitPolicy.OnRead()` makes the
-server store the offset of each read. A reader or a consumer with `OnRead` reads
-ahead. A crash, or an exit without `close()` or `shutdown()`, loses the batches
-that the server stored before the application took them. The loss is at most the
-effective prefetch budget, which holds at least 32 batches.
-`CommitPolicy.Auto(AutoCommit(...))` makes
-the consumer store the latest counted position at an `interval` or on a
-`CommitEvery` event, and on shutdown. A message counts after its processing with
-`CommitAfter.Processing`, when it is handed over with `CommitAfter.Delivery`, or
-when you call `mark(checkpoint)` with `CommitAfter.Marked`.
-`AutoCommit.default()` stores every 10,000 messages or 5 seconds after
-processing. With `CommitAfter.Processing`, a `consume_messages()` callback that
-raises ends the run with its exception, and its message is read again by the
-next run. A reader takes the same `commit`. Call `shutdown()` before you drop the
-consumer, or use it in `async with`, which shuts it down. Shutdown waits up to
-five seconds for pending automatic offset stores by default, and raises if a
-drain store fails or times out (`TransientNotCommitted`). Pass
-`offset_drain_timeout` to `consumer_group()` to change that wait; zero skips it.
-Closing the reader and leaving the group still run after the wait expires.
-This timeout is not a deadline for the entire shutdown. `shutdown()` also ends
-an `async for` that waits for a message. In a
-`consume_messages()` callback, `shutdown()`, iterating the consumer and a nested
-`consume_messages()` raise `RuntimeError`, because the run waits for the
-callback: set the shutdown event instead.
+`consumer_group()` returns an `IggyConsumer` that joins a group and yields one message at a time. A reader takes the same `commit` policy in `poll_options`. With the default `CommitPolicy.Manual()`, commit each checkpoint after processing. With `CommitPolicy.OnRead()`, the server stores the offset of each read. A crash or exit without `close()` or `shutdown()` can skip prefetched batches up to the effective budget, which holds at least 32 batches.
+
+`CommitPolicy.Auto(AutoCommit(...))` stores the latest counted position at an interval, on a `CommitEvery` event and on shutdown. `AutoCommit.default()` stores every 10,000 messages or five seconds after processing. `CommitAfter.Delivery` counts messages on delivery and `CommitAfter.Marked` counts them when you call `mark(checkpoint)`.
+
+With `CommitAfter.Processing`, a callback exception stops `consume_messages()` and leaves the message uncounted. Continuing with the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit.
+
+Call `shutdown()` before dropping the consumer or use `async with`. Shutdown waits up to five seconds by default for automatic offset stores. Set `offset_drain_timeout` on `consumer_group()` to change this wait. Zero skips it.
+
+A timeout before dispatch raises `TransientNotAccepted`. If a store may have committed, shutdown can raise `TransientNotCommitted` or, after the reader abandons an uncertain binary store, `PendingOperationError` with kind `uncertain`. Closing the reader and leaving the group still run after the wait expires.
+
+`shutdown()` ends a waiting `async for`. Calling it, iterating the consumer or starting a nested `consume_messages()` inside a callback raises `RuntimeError` because the run waits for the callback. Set the shutdown event instead.
 
 ```python
 from apache_iggy import IggyClient
@@ -775,16 +759,7 @@ itself. A partition that was deleted and created again stops with
 `HistoryUnavailable` (87) until `seek(partition_id, start)` picks a new start.
 `consume_messages()` then raises the error and stops. Call it again after the
 seek. If a message does not decode, pass `skip` to `seek()` to read past it.
-A skipped gap of offsets that this reader could not deliver after a lost read
-raises `FetchProgressUncertain` (14010) once. Its `lost` holds the first and
-last skipped offset as `(first, last)`, which can include offsets committed by
-the lost read that retention or a refusal prevented reading again as well as
-offsets another consumer group member processed after an owner change. This
-error stops nothing and needs no seek. A seek after it drops the batch that
-follows the range. If the reader stopped the partition, the error that stopped
-it comes after that batch. Earlier versions gave this error a `skip` after the
-range. Code that handles `FetchProgressUncertain` with an abandon and a
-`seek()` must now check `lost` first and do neither for this error.
+After a lost poll, `FetchProgressUncertain` (14010) can report the inclusive skipped range in `lost` as `(first, last)`. The gap can include offsets lost to retention or a refusal and offsets another member processed. If `revoked` is also true, the lost poll committed the range before a rebalance moved the partition and no member delivers it automatically. Read again without abandoning or seeking to receive any retained batch and then any error that stopped the partition.
 
 If `ReadError.revoked` is true, the unresolved read belongs to an assignment that
 ended. Resume consumption without abandoning or seeking. `first_missing` gives the
@@ -803,10 +778,7 @@ an unresolved write, and then call `seek()`. If a late binary reply or resolutio
 released the block first, abandonment raises `PendingOperationError` with kind
 `not_retained`. Still call `seek()`.
 
-An `async with` block calls `shutdown()` on exit. If both the block and shutdown
-fail, the consumer logs the shutdown failure to `logging.getLogger("apache_iggy")`
-and propagates the exception from the block. A shutdown failure alone propagates
-to the caller.
+An `async with` block calls `shutdown()` on an `IggyConsumer` or `IggyGeoConsumer` and `close()` on a `PartitionReader`. If both the block and cleanup fail, the SDK logs the cleanup error to `logging.getLogger("apache_iggy")` and propagates the block exception. A cleanup error alone propagates to the caller.
 
 ## Interpreter Exit
 

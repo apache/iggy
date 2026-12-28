@@ -402,32 +402,24 @@ impl SessionOwner {
         Ok(SignOut::Started(epoch))
     }
 
-    /// Completes or cancels an in-flight logout attempt. When `uncertain` is
-    /// true, the server may have committed the logout, so remembered
-    /// credentials are dropped and the session ends without an owed sign-in.
-    /// An explicit login that is logging out its old session keeps its own
-    /// lineage so it can proceed to Register.
-    pub(crate) fn end_sign_out(&self, lineage: u64, uncertain: bool, on_uncertain: impl FnOnce()) {
+    /// An uncertain logout or an unauthenticated reply ends the local session and disconnects its links. A login that initiated the logout keeps its lineage so it can register over a fresh connection.
+    pub(crate) fn end_sign_out(&self, lineage: u64, reset: bool, disconnect: impl FnOnce()) {
         let Ok(mut session) = self.session() else {
             return;
         };
         let blocked = {
             let mut sign_in = self.sign_in();
             sign_in.decrement_signing_out(lineage);
-            if uncertain && self.epoch().lineage == lineage {
+            if reset && self.epoch().lineage == lineage {
                 sign_in.signed_out = !sign_in.blocked;
                 sign_in.remembered = None;
                 sign_in.signing_out = None;
             }
             sign_in.blocked
         };
-        if uncertain && self.epoch().lineage == lineage {
-            if !blocked {
-                self.replace(&mut session, false, true);
-                on_uncertain();
-            } else if self.epoch().bound {
-                self.replace(&mut session, false, false);
-            }
+        if reset && self.epoch().lineage == lineage {
+            self.replace(&mut session, false, !blocked);
+            disconnect();
         }
     }
 

@@ -1045,15 +1045,16 @@ impl IggyConsumer {
     /// [`PartitionReader::close`]: the first failed store of the `OnRead` close,
     /// `FetchProgressUncertain` when an `OnRead` lost read cannot be separated from a retention
     /// trim after an owner change, or else `PartitionLaneBlocked` for a partition that another
-    /// call on the client left with an unknown outcome. Explicitly abandon that operation on the
-    /// client before starting a replacement consumer. Group-leave failures are logged.
+    /// call on the client left with an unknown outcome. Resolve a retained offset write or abandon a blocked committing poll before starting a replacement consumer. Group-leave failures are logged.
     pub async fn shutdown(&mut self) -> Result<(), IggyError> {
         if self.shutdown.swap(true, ORDERING) {
             return Ok(());
         }
         self.current = None;
         info!("Shutting down consumer: {}...", self.consumer_name);
-        self.count_uncounted();
+        if !self.offset_drain_timeout.is_zero() {
+            self.count_uncounted();
+        }
 
         let progress = &self.state.progress;
         let unstored = progress.unstored_delivered(None);

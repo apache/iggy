@@ -184,14 +184,7 @@ pub struct ReadError {
     /// of the partition reads it again.
     #[pyo3(get)]
     is_lasting_refusal: bool,
-    /// For a gap of offsets this reader skipped after a lost read and could not deliver: the
-    /// first and last skipped offset, as `(first, last)`. That gap can include offsets committed
-    /// by the lost read that retention or a refusal prevented reading again, as well as offsets
-    /// another consumer group member processed after an owner change. The error is then
-    /// `FetchProgressUncertain` (14010). `None` for every other error. This error stops nothing
-    /// and needs no `seek()`. A batch that the reader holds after the range comes next, and a
-    /// `seek()` before the application takes it drops it. If the reader stopped the partition,
-    /// the error that stopped it comes after that batch.
+    /// The inclusive range `(first, last)` skipped by this reader after a lost poll, or `None` for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
     #[pyo3(get)]
     lost: Option<(u64, u64)>,
 }
