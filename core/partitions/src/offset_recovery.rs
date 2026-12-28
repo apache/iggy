@@ -231,9 +231,17 @@ async fn load_offsets<S: DurableStorage, T>(
 /// A crashed atomic replacement leaves its sibling behind. The rename never
 /// landed, so the sibling is never authoritative. Removal needs no directory
 /// sync because a resurrected sibling is still ignored on the next load.
-async fn remove_stale_replacement<S: DurableStorage>(storage: &S, path: &Path, name: &str) {
-    match storage.remove_file(path).await {
+pub async fn remove_stale_replacement<S: DurableStorage>(storage: &S, path: &Path, name: &str) {
+    #[cfg(test)]
+    let outcome = match path.to_str().and_then(crate::io::test_file_op::held_unlink) {
+        Some(unlink) => unlink.await,
+        None => storage.remove_file(path).await,
+    };
+    #[cfg(not(test))]
+    let outcome = storage.remove_file(path).await;
+    match outcome {
         Ok(()) => trace!("Removed stale offset replacement file: '{name}'."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!(
             "{COMPONENT} (error: {e}) - could not remove stale offset replacement \
              file: '{name}', skipping."

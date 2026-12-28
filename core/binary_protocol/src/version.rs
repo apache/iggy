@@ -304,10 +304,14 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// converge to the same state. Earlier builds reject the flagged kinds and
 /// apply unflagged operations after retirement.
 ///
-/// Revision 25 adds partition command kind 17 for machine 9, which commits
+/// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
+/// segment delete reply and in the replicated truncate. Unmarked entries replay
+/// with the original zero-watermark rules.
+///
+/// Revision 28 adds partition command kind 17 for machine 9, which commits
 /// how far a `geo_link` partition that a peer holds may remove segments. The
 /// machine's trim point is part of the partition's state machine snapshot,
-/// so checkpoints and state transfers carry it. Revision 25 also keeps the
+/// so checkpoints and state transfers carry it. Revision 28 also keeps the
 /// link generation that a `StoreConsumerOffset` of an external group names
 /// in `owner_generation`. A partition refuses a store that names a lower
 /// generation than the one that stored the offset, and an apply leaves such
@@ -320,9 +324,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// of the partition, which earlier revisions take for a hold of nothing.
 /// A `CreateConsumerGroup` that names a topic revision commits
 /// `HistoryUnavailable` on a topic of another incarnation, where a server
-/// before client protocol 0.12.8 creates the group. Revisions 23 and 25
+/// before client protocol 0.12.8 creates the group. Revisions 26 and 28
 /// refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 25;
+pub const REPLICA_WIRE_REVISION: u32 = 28;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

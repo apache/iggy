@@ -339,6 +339,30 @@ async fn given_a_hold_inside_a_sealed_segment_when_the_primary_judges_a_trim_sho
 }
 
 #[compio::test]
+async fn given_a_copy_that_removed_its_front_when_no_trim_reached_it_should_trail_until_one_commits()
+ {
+    assert!(
+        !primary().link_trim_trails(9),
+        "a copy that keeps its front owes no trim for it"
+    );
+    let mut partition = primary_from(10, &[12]);
+    assert!(partition.link_trim_trails(9), "no trim committed yet");
+
+    let judged = partition.link_trim(9, &hold_of_link_group()).unwrap();
+    assert_eq!(judged, trim(9, None));
+    let request = partition.trim_linked_segments_request(&judged, 1).unwrap();
+    Box::pin(partition.on_request(request, None)).await;
+    assert!(
+        partition.link_trim_trails(9),
+        "a trim that waits to commit lets no backup remove the front"
+    );
+    commit_all(&mut partition).await;
+
+    assert_eq!(partition.link_trim_point(), Some(9));
+    assert!(!partition.link_trim_trails(9));
+}
+
+#[compio::test]
 async fn given_a_trim_in_flight_when_the_primary_judges_again_should_wait_for_it() {
     let mut partition = primary();
     let judged = partition.link_trim(9, &hold_of_link_group()).unwrap();

@@ -221,6 +221,10 @@ pub struct PartitionFollow {
     /// assembler holds came in.
     session: Option<PeerSession>,
     gap: Option<ProvenGap>,
+    /// The gap of the last step, which it reported. It outlives
+    /// [`Self::gap`] when the link stops trusting that, so an origin that
+    /// proves the same offsets gone again does not report them twice.
+    reported: Option<ProvenGap>,
     state: Option<PullState>,
     failures: u32,
     /// Handed over batches in a row that the partition did not commit. A
@@ -244,6 +248,7 @@ impl PartitionFollow {
             assembler: BatchAssembler::new(),
             session: None,
             gap: None,
+            reported: None,
             state: None,
             failures: 0,
             denials: 0,
@@ -371,21 +376,24 @@ impl PartitionFollow {
             let _: Option<FetchedBatch> = self.assembler.reset();
             return Step::without_batches(NextRead::Now);
         }
-        self.failures = 0;
         let at_log_end = requested == shadow_next && self.assembler.held().is_none();
         // The origin answers a read past its end as it answers a read at its
         // end, with nothing, so a lost tail looks like a quiet partition
         // until the shadow's last offset is read. Nor does the answer say
         // where the log of an origin that holds nothing ends, which is where
         // an empty shadow starts, also when a busy sibling ended the wait.
+        // A link failure forgot whether the origin lost the tail, so the
+        // first read after it probes too, whoever ended its wait.
         let probes = if shadow_next == 0 {
             self.start.is_none()
         } else {
-            waited
+            waited || self.state == Some(PullState::WaitingForLink)
         };
         if at_log_end && probes {
+            // The failures count on until the probe answers.
             return Step::without_batches(NextRead::Probe);
         }
+        self.failures = 0;
         if self.state != Some(PullState::OriginLostTail) {
             self.state = Some(PullState::Pulling);
         }
@@ -451,18 +459,24 @@ impl PartitionFollow {
     }
 
     /// An answer came in the link session `session`. A new session can
-    /// reach another node of the origin, whose log need not hold the rest of
-    /// a batch that the old one cut, so a piece held from another session
-    /// is dropped and the next read starts at the shadow's next offset.
+    /// reach another node of the origin, or an origin restored from a
+    /// backup, whose log need not hold the rest of a batch that the old one
+    /// cut and can hold offsets that the old one proved gone. So a piece
+    /// held and a gap proven in another session are dropped, and the next
+    /// read starts at the shadow's next offset.
     pub fn on_session(&mut self, session: PeerSession) {
         if self.session.replace(session) != Some(session) {
             let _: Option<FetchedBatch> = self.assembler.reset();
+            self.gap = None;
         }
     }
 
-    /// The whole fetch failed before any partition was read.
+    /// The whole fetch failed before any partition was read. The next
+    /// answer can come in another session, so the read after the backoff
+    /// starts at the shadow's next offset.
     pub fn on_link_failed(&mut self) -> NextRead {
         let _: Option<FetchedBatch> = self.assembler.reset();
+        self.gap = None;
         self.failures = self.failures.saturating_add(1);
         self.state = Some(PullState::WaitingForLink);
         NextRead::AfterBackoff
@@ -564,8 +578,12 @@ impl PartitionFollow {
         // A read gives the offsets it finds in order from where it started,
         // so whatever lies below the first record it returned is gone. Only
         // a read that did not continue a held piece starts at a gap.
-        let reported_to = self.resume_at(shadow_next);
-        let mut proven_to = reported_to;
+        let resumed = self.resume_at(shadow_next);
+        let reported_to = self
+            .reported
+            .filter(|gap| gap.from == shadow_next)
+            .map_or(resumed, |gap| gap.to.max(resumed));
+        let mut proven_to = resumed;
         let proves = !held_before && requested <= proven_to;
         if proves {
             proven_to = proven_to.max(lead);
@@ -633,6 +651,7 @@ impl PartitionFollow {
             from: log_next,
             to: cursor,
         });
+        self.reported = self.gap;
         skips.step
     }
 }
@@ -676,11 +695,11 @@ const REFUSAL_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 /// When the link stores the shadow's committed offset on the origin: once
 /// per `interval` at most, one store at a time, and only when it moved or
-/// when [`POSITION_REFRESH`] passed since the last try. A shadow that
-/// committed nothing stores [`LINK_NOTHING_PULLED`], so the origin keeps
-/// what it did not pull yet from the start. After a store that the origin
-/// refused, the wait doubles with each refusal in a row, up to
-/// [`POSITION_REFRESH`].
+/// when [`POSITION_REFRESH`], or `interval` when that is longer, passed
+/// since the last try. A shadow that committed nothing stores
+/// [`LINK_NOTHING_PULLED`], so the origin keeps what it did not pull yet
+/// from the start. After a store that the origin refused, the wait doubles
+/// with each refusal in a row, up to the same limit.
 #[derive(Debug, Default)]
 pub struct PositionPacer {
     stored: Option<u64>,

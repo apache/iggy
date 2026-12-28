@@ -202,7 +202,7 @@ pub struct Partition {
     pub epoch_view: u32,
     /// The move of this partition in progress, by operation id.
     pub transition: Option<u64>,
-    /// Retention trimmed offset 0 and nothing above it, which
+    /// A truncate removed offset 0 and nothing above it, which
     /// `deleted_up_to_offset` cannot say.
     pub first_offset_deleted: bool,
 }
@@ -250,9 +250,9 @@ impl Partition {
     /// Earliest offset allowed across a migration even when a consumer delays local trimming.
     #[must_use]
     pub const fn migration_start_offset(&self) -> u64 {
-        match self.deleted_up_to_offset {
-            0 => 0,
-            last => last.saturating_add(1),
+        match self.delete_watermark() {
+            None => 0,
+            Some(last) => last.saturating_add(1),
         }
     }
 
@@ -1665,8 +1665,12 @@ pub struct TruncatePartitionRequest {
     pub topic_id: WireIdentifier,
     /// Partition to truncate.
     pub partition_id: u32,
-    /// The new delete watermark.
+    /// The resolved inclusive offset. Unmarked client requests use zero for an empty result.
     pub up_to_offset: u64,
+    /// The owner resolved a client delete to a sealed segment ending at zero.
+    /// Apply requires a history guard and offset zero when set. Older
+    /// journal entries omit this marker and retain their original meaning.
+    pub delete_first_offset: bool,
     /// `created_revision` captured with the offset on its owner. Absent in
     /// unresolved-target rejections and owner-missing no-ops.
     pub expected_history: Option<u64>,
@@ -1679,6 +1683,7 @@ impl WireEncode for TruncatePartitionRequest {
             + 4
             + 8
             + self.expected_history.map_or(0, |_| size_of::<u64>())
+            + usize::from(self.delete_first_offset)
     }
 
     fn encode(&self, buf: &mut BytesMut) {
@@ -1688,6 +1693,9 @@ impl WireEncode for TruncatePartitionRequest {
         buf.put_u64_le(self.up_to_offset);
         if let Some(created_revision) = self.expected_history {
             buf.put_u64_le(created_revision);
+        }
+        if self.delete_first_offset {
+            buf.put_u8(1);
         }
     }
 }
@@ -1701,12 +1709,20 @@ impl WireDecode for TruncatePartitionRequest {
         pos += 4;
         let up_to_offset = read_u64_le(buf, pos)?;
         pos += 8;
-        let expected_history = if pos == buf.len() {
-            None
-        } else {
-            let history = read_u64_le(buf, pos)?;
-            pos += size_of::<u64>();
-            Some(history)
+        // Both suffixes are optional. A one-byte marker alone decodes so
+        // apply can reject an unguarded first-offset request consistently.
+        let (expected_history, delete_first_offset) = match &buf[pos..] {
+            [] => (None, false),
+            [1] => (None, true),
+            history if history.len() == size_of::<u64>() => (Some(read_u64_le(history, 0)?), false),
+            [history @ .., 1] if history.len() == size_of::<u64>() => {
+                (Some(read_u64_le(history, 0)?), true)
+            }
+            _ => {
+                return Err(iggy_binary_protocol::WireError::Validation(
+                    "invalid truncate suffix".into(),
+                ));
+            }
         };
         Ok((
             Self {
@@ -1714,9 +1730,10 @@ impl WireDecode for TruncatePartitionRequest {
                 topic_id,
                 partition_id,
                 up_to_offset,
+                delete_first_offset,
                 expected_history,
             },
-            pos,
+            buf.len(),
         ))
     }
 }
@@ -1759,6 +1776,11 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };
             let committed_partition = &committed_topic.partitions[index];
+            if self.delete_first_offset
+                && (self.up_to_offset != 0 || self.expected_history.is_none())
+            {
+                return ApplyReply::err(iggy_common::IggyError::InvalidCommand.as_code());
+            }
             if self.expected_history.is_some_and(|created_revision| {
                 created_revision != committed_partition.created_revision
             }) {
@@ -1769,11 +1791,10 @@ impl StateHandler for TruncatePartitionRequest {
                 committed_partition.created_revision,
                 skips_object_deletes,
             );
-            // Monotonic within the resolved history. A client's delete that
-            // found nothing to remove names offset 0 as well, so only
-            // retention trims it.
+            // A legacy client zero remains a no-op when replayed.
             if (self.up_to_offset > committed_partition.deleted_up_to_offset
-                || (from_retention && committed_partition.delete_watermark().is_none()))
+                || ((from_retention || self.delete_first_offset)
+                    && committed_partition.delete_watermark().is_none()))
                 && let Some(partition) = state
                     .items
                     .make_mut(stream_id, state.apply_context.metadata_op)
@@ -1781,7 +1802,7 @@ impl StateHandler for TruncatePartitionRequest {
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
                 partition.deleted_up_to_offset = self.up_to_offset;
-                partition.first_offset_deleted = from_retention && self.up_to_offset == 0;
+                partition.first_offset_deleted = self.up_to_offset == 0;
             }
             truncated
         };

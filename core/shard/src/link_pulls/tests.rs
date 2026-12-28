@@ -32,6 +32,7 @@ use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesRespon
 use iggy_binary_protocol::responses::partitions::PartitionEndResponse;
 use iggy_common::{GeoMode, IggyError, ResourceOptions, calculate_checksum};
 use partitions::{LINK_NOTHING_PULLED, LinkedAppendError};
+use peer_link::testing::peer_session;
 use peer_link::{FetchedBatch, FetchedPartition, LinkError};
 use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
@@ -900,6 +901,78 @@ fn given_a_held_piece_when_the_link_fails_should_read_again_from_the_shadows_nex
     assert_eq!(follow.on_link_failed(), NextRead::AfterBackoff);
 
     assert_eq!(follow.fetch_from(10), 10);
+}
+
+#[test]
+fn given_a_proven_gap_when_the_link_fails_should_read_again_from_the_shadows_next_offset() {
+    let mut follow = PartitionFollow::new();
+    read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    assert_eq!(follow.fetch_from(50), 80);
+
+    follow.on_link_failed();
+
+    assert_eq!(
+        follow.fetch_from(50),
+        50,
+        "the origin that answers next may serve the offsets again"
+    );
+}
+
+#[test]
+fn given_a_proven_gap_when_the_origin_proves_it_again_after_the_link_failed_should_report_it_once()
+{
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    assert_eq!(step.skipped(), 30);
+    follow.on_link_failed();
+
+    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+
+    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
+    assert_eq!(step.skips, [], "each offset is reported once");
+}
+
+#[test]
+fn given_a_proven_gap_when_the_link_session_changes_should_read_again_from_the_shadows_next_offset()
+{
+    let mut follow = PartitionFollow::new();
+    follow.on_session(peer_session(1, 1));
+    read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    follow.on_session(peer_session(1, 1));
+    assert_eq!(follow.fetch_from(50), 80, "the same session keeps the gap");
+
+    follow.on_session(peer_session(1, 2));
+
+    assert_eq!(
+        follow.fetch_from(50),
+        50,
+        "a restored origin may serve the offsets again"
+    );
+}
+
+#[test]
+fn given_a_link_that_failed_when_a_busy_sibling_ends_the_next_read_should_probe_the_shadows_last_offset()
+ {
+    let (min, max) = (Duration::from_millis(50), Duration::from_millis(300));
+    let mut follow = PartitionFollow::new();
+    follow.on_link_failed();
+    follow.on_link_failed();
+    let backoff = follow.backoff(min, max);
+    let from = follow.fetch_from(10);
+
+    let step = follow.on_not_read(10, from, false);
+
+    assert_eq!(step.next, NextRead::Probe);
+    assert_eq!(
+        follow.state(),
+        PullState::WaitingForLink,
+        "the shadow does not know yet whether the origin lost its tail"
+    );
+    assert_eq!(
+        follow.backoff(min, max),
+        backoff,
+        "a probe that fails waits as long as the next read after the link failed"
+    );
 }
 
 #[test]

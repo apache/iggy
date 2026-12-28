@@ -399,6 +399,20 @@ enum Event {
     GroupCreated(Result<(), LinkError>),
 }
 
+impl Event {
+    /// Whether handling the event can change what a partition reads next.
+    /// The answers to the stores of the positions and to the creation of the
+    /// group only pace the next store, and every idle partition gets one in
+    /// each period, so planning the reads of all partitions after each of
+    /// them would cost the square of their number.
+    const fn moves_reads(&self) -> bool {
+        !matches!(
+            self,
+            Self::PositionStored { .. } | Self::PositionDropped { .. } | Self::GroupCreated(_)
+        )
+    }
+}
+
 pub struct TopicPull<L: LinkedLogs> {
     logs: Rc<L>,
     key: TopicKey,
@@ -468,12 +482,16 @@ impl<L: LinkedLogs> TopicPull<L> {
         );
         self.refresh();
         self.push_tick();
+        let mut moves_reads = true;
         while !self.partitions.is_empty() {
-            self.schedule();
+            if moves_reads {
+                self.schedule();
+            }
             let event = futures::select! {
                 () = token.wait().fuse() => break,
                 event = self.events.select_next_some() => event,
             };
+            moves_reads = event.moves_reads();
             self.on_event(event);
         }
         for pulled in self.partitions.values() {
@@ -741,7 +759,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 self.on_fetched(
                     partition_id,
                     taken.requested,
-                    *fetched,
+                    fetched,
                     waited,
                     taken.chained,
                 );
@@ -1147,7 +1165,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 let _: bool = pulled.pipeline.answer(
                     seq,
                     Answer::Fetched {
-                        fetched: Box::new(fetched),
+                        fetched,
                         waited,
                         session: link.session(),
                     },

@@ -552,6 +552,7 @@ fn given_mismatched_created_revision_when_apply_truncate_should_return_history_c
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: 500,
+        delete_first_offset: false,
         expected_history: Some(created_revision.wrapping_sub(1)),
     };
     let revision_before = inner.revision;

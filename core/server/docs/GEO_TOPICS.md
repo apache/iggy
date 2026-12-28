@@ -1058,20 +1058,21 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).
 - `waiting_for_link`: the link, or the origin's partition, does not answer. The shadow keeps
   serving what it holds, and the link reads again after the wait above.
-- `origin_lost_tail`: the origin's partition ends below the shadow's end, so the origin lost
-  offsets that the shadow holds. The origin answers a read past its end like a read at its end,
-  with nothing, so the link finds a lost tail by reading the shadow's last offset whenever a read
-  that waited out `link_read_wait` brought nothing. A partition that holds no message reports its
-  last offset as 0, the same as one whose only message, offset 0, retention removed. So when that
-  read of offset 0 finds nothing, the link asks the origin where its log ends with
-  `GetPartitionEnd` (406). An origin older than that command refuses it, and against such an
-  origin a shadow that holds only offset 0 does not report the loss. The shadow is never
-  truncated: it pulls nothing, logs it, and checks again after a pause of one second. Each check
-  is a waiting read and then that read of the last offset. It pulls again once the origin's log
-  passes the shadow's end. The offsets in between keep what the shadow pulled before, which can
-  differ from what the origin wrote at them again. A batch of the origin that starts below the
-  shadow's end and reaches past it is skipped, because a partition appends whole batches only, and
-  its offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
+- `origin_lost_tail`: the origin's partition ends below the shadow's end, so the origin lost offsets
+  that the shadow holds. The origin answers a read past its end like a read at its end, with
+  nothing, so the link finds a lost tail by reading the shadow's last offset whenever a read that
+  waited out `link_read_wait` brought nothing, and after the link failed whenever the next read
+  brought nothing, also when it returned early with the messages of another partition. A partition
+  that holds no message reports its last offset as 0, the same as one whose only message, offset 0,
+  retention removed. So when that read of offset 0 finds nothing, the link asks the origin where its
+  log ends with `GetPartitionEnd` (406). An origin older than that command refuses it, and against
+  such an origin a shadow that holds only offset 0 does not report the loss. The shadow is never
+  truncated: it pulls nothing, logs it, and checks again after a pause of one second. Each check is
+  a waiting read and then that read of the last offset. It pulls again once the origin's log passes
+  the shadow's end. The offsets in between keep what the shadow pulled before, which can differ from
+  what the origin wrote at them again. A batch of the origin that starts below the shadow's end and
+  reaches past it is skipped, because a partition appends whole batches only, and its offsets above
+  the shadow's end count in `geo_link_skipped_offsets_total`.
 - `fenced`: the origin's partition is another incarnation than the one adopted, because the
   topic was deleted and created again. The link never pulls into that shadow partition again.
   The listing of the peer detaches the old shadow topic and adopts the new one, as
@@ -1143,8 +1144,9 @@ took the id of a deleted one in between. It refuses the request with `HistoryUna
 fences the reads of the link on that topic, and the link takes it for a refusal as described
 below. An older node would commit the incarnation unchecked, so it gets the request without it
 and creates the group on the topic that has the id.
-A position that did not move is stored again every 30 s, so a store that reached the origin
-late cannot keep the group below the shadow's position.
+A position that did not move is stored again every 30 s, or every `link_position_interval` when
+that is longer, so a store that reached the origin late cannot keep the group below the shadow's
+position.
 
 Each store names a link generation: the incarnation of the shadow partition, then the view in
 which the storing replica leads it. The link names it only to an origin node that negotiated
@@ -1155,9 +1157,10 @@ names a lower one, so a shadow primary that a view change deposed cannot move th
 with a store it decided before. Such a store that a newer one overtook in the origin's log
 commits without effect. A shadow topic adopted again later has a newer incarnation and stores as
 before. A shadow whose partitions come back with an older incarnation or lower views, such as
-one restored from a backup, is refused until the position is reset: delete the offsets of
-`__link_<origin of the peer>` on the topic, or the group, as a user that may manage the topic.
-The next store of the peer then starts the position over.
+one restored from a backup, is refused until the position is reset, and so is a shadow rolled
+back to a build on client protocol 0.12.7 or earlier, whose stores name no generation: delete
+the offsets of `__link_<origin of the peer>` on the topic, or the group, as a user that may
+manage the topic. The next store of the peer then starts the position over.
 
 The origin refuses a store for other reasons too: when the partition holds as many external group
 offsets as `[partition] consumer_offsets_max` allows, when the link's user may not manage the
@@ -1166,8 +1169,9 @@ the one that the link pulls, which also fences the next read of the link. The er
 For every refusal but a missing group, which the link creates, the shadow logs a warning with the
 group and the error when the first store of a partition is refused and at most every five minutes
 after, counts each refused store in `geo_link_refused_position_stores_total`, and doubles the wait
-between its stores with each refusal in a row, up to 30 s. The pulls go on, but the origin's
-retention does not wait for the peer on that partition until it takes a store.
+between its stores with each refusal in a row, up to 30 s or `link_position_interval`, whichever
+is longer. The pulls go on, but the origin's retention does not wait for the peer on that
+partition until it takes a store.
 
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
@@ -1216,17 +1220,18 @@ holds it applied stand, up to the cap judged with its own clock, and ends the tr
 sealed segment that may leave. It sends no trim while another waits to commit, or while a store
 of a held position waits in its pipeline. The log orders that trim after every position the peers
 stored before it. No replica removes a held segment, whether it applied the hold yet or not, and
-a deposed primary commits no trim at all. When it removes the segments, each replica also stops
-below the holds that it applied, up to the same cap judged with its own clock, and stops at any
-position of a group newer than the link groups it knew when the removal started. A client's
-`DeleteSegments` on the topic takes the same steps, so a hold within the cap keeps back the
-segments it names, as the origin's own consumers do. A truncation held back this way stays
-pending and goes ahead once the hold moves or passes the cap.
+a deposed primary commits no trim at all. When it removes the segments, each replica also keeps
+every segment that holds an offset above the holds that it applied, up to the same cap judged
+with its own clock, and stops at any position of a group newer than the link groups it knew when
+the removal started. A sealed segment that ends at a held position, or below it, can go, because
+the peer committed all of it. A client's `DeleteSegments` on the topic takes the same steps, so a
+hold within the cap keeps back the segments it names, as the origin's own consumers do. A
+truncation held back this way stays pending and goes ahead once the hold moves or passes the cap.
 
 While a peer is down:
 
-- The origin keeps every segment from the lowest held offset on, past `message_expiry` and past
-  `max_topic_size`, up to the cap.
+- The origin keeps every segment that holds an offset above the lowest held one, past
+  `message_expiry` and past `max_topic_size`, up to the cap.
 - With `tiered_storage` those segments are in the origin's bucket, and its local disk stays
   bounded: `local_retention_age` and `local_retention_size` still move the uploaded segments off.
 - Without `tiered_storage` they are on the local disk of each replica. Size the disks for what a

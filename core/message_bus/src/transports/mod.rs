@@ -128,8 +128,7 @@ pub trait TransportListener {
 /// messages) and the single consumer of `rx` (outbound consensus frames
 /// scheduled by the bus's `send_to_*` path). `shutdown` is a fused
 /// signal merged from the bus-wide shutdown and the per-connection
-/// shutdown that the installer triggers on insert-race; either firing
-/// must wake any blocked I/O the transport holds.
+/// shutdown that the installer triggers on insert-race.
 pub struct ActorContext {
     /// Inbound channel: the transport pushes one decoded
     /// [`Message<GenericHeader>`] per received frame. The receiver side
@@ -142,7 +141,9 @@ pub struct ActorContext {
     pub rx: BusReceiver,
     /// Cooperative cancellation. Fires on bus shutdown OR on
     /// per-connection shutdown (insert race); the transport must
-    /// observe it on every blocking await on the wire.
+    /// observe it on every blocking await on the wire, except that a
+    /// write that already started may finish. If the peer does not read,
+    /// the bus drops the task at the end of the drain budget.
     pub shutdown: FusedShutdown,
     /// Trigger handle for the per-connection shutdown that
     /// [`Self::shutdown`] folds in. Held by transports whose writer
@@ -193,9 +194,8 @@ pub trait TransportConn: 'static {
     ///   wire preserving that order; any short or failed write must
     ///   tear the connection down rather than continue on a partially
     ///   written batch.
-    /// - Observe [`ActorContext::shutdown`] on every blocking await so
-    ///   the bus's tear-down completes within the configured drain
-    ///   budget.
+    /// - Observe [`ActorContext::shutdown`] as its doc says, so the bus's
+    ///   tear-down completes within the configured drain budget.
     ///
     /// Returns when the connection has terminated. Errors are logged
     /// internally; the join handle's `Result<()>` is the bus's only

@@ -283,8 +283,8 @@ pub struct ReportedIdentity {
     pub checkpoint_written: u8,
     /// Partition checkpoint written after activation.
     pub checkpoint_activated: u8,
-    /// Partition checkpoint written while an external group's offset holds a
-    /// link generation. Older builds omit it.
+    /// Partition checkpoint that carries the link generation of an external
+    /// group's offset. Older builds omit it.
     #[serde(default)]
     pub checkpoint_linked: u8,
     /// The server's compiled compatibility row.
