@@ -82,7 +82,7 @@ pub fn DashboardLayout() -> Element {
 
     let _: Effect = use_effect(move || {
         if session.read().is_none() {
-            let _: Option<_> = navigator.replace(Route::SignIn {});
+            let _: Option<_> = navigator.replace(Route::SignIn { error: None });
         }
     });
 

@@ -63,7 +63,8 @@ pub(in crate::http) const LOGIN_PATH: &str = "/auth/login";
 pub(in crate::http) const CALLBACK_PATH: &str = "/auth/callback";
 pub(in crate::http) const SESSION_PATH: &str = "/auth/session";
 
-const UI_PATH: &str = "/ui";
+/// The page of the UI that calls [`take_session`].
+const UI_SSO_PATH: &str = "/ui/auth/sso";
 const UI_SIGN_IN_PATH: &str = "/ui/auth/sign-in";
 
 thread_local! {
@@ -108,7 +109,7 @@ pub(in crate::http) async fn finish_login(
     };
     match signed_in {
         Ok(token) => see_other(
-            UI_PATH,
+            UI_SSO_PATH,
             [
                 oidc.clear_cookie(StepCookie::Login),
                 oidc.set_cookie(StepCookie::Session, &token),
@@ -123,7 +124,7 @@ pub(in crate::http) async fn finish_login(
 
 /// `POST /auth/session`: give the UI the token of the sign-in that just
 /// finished, in the shape of `POST /users/login`, and clear its cookie.
-/// Answers 401 without one, which is not logged: the UI asks on every start.
+/// Answers 401 without one, which is not logged, because anyone can ask.
 pub(in crate::http) async fn take_session(
     State(state): State<HttpState>,
     Extension(oidc): Extension<Arc<OidcLogin>>,
@@ -287,9 +288,9 @@ mod tests {
 
     #[test]
     fn given_redirect_when_answering_should_keep_the_code_out_of_caches_and_the_referrer() {
-        let response = see_other("/ui", ["a=1".to_owned(), "b=2".to_owned()]);
+        let response = see_other(UI_SSO_PATH, ["a=1".to_owned(), "b=2".to_owned()]);
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers()[header::LOCATION], "/ui");
+        assert_eq!(response.headers()[header::LOCATION], UI_SSO_PATH);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(

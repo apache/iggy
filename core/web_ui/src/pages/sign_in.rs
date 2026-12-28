@@ -20,16 +20,19 @@ use dioxus::prelude::*;
 use crate::Route;
 use crate::api::ApiClient;
 use crate::auth::Session;
-use crate::components::{Logo, use_session};
+use crate::components::{Logo, SsoOffer, use_session};
 use crate::models::LoginUser;
+use crate::sso::SsoError;
 
+/// `error` says why a single sign-on came back without a session.
 #[component]
-pub fn SignIn() -> Element {
+pub fn SignIn(error: Option<SsoError>) -> Element {
     let mut session = use_session();
+    let SsoOffer(sso_offer) = use_context();
     let navigator = navigator();
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
-    let mut error = use_signal(|| None::<String>);
+    let mut failure = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
 
     let _: Effect = use_effect(move || {
@@ -54,9 +57,12 @@ pub fn SignIn() -> Element {
                 new_session.persist();
                 session.set(Some(new_session));
             }
-            Err(failure) => error.set(Some(failure.to_string())),
+            Err(error) => failure.set(Some(error.to_string())),
         }
     };
+
+    // A password attempt is newer than the sign-in that the link describes.
+    let message = failure().or_else(|| error.map(|error| error.message().to_owned()));
 
     rsx! {
         main { class: "auth",
@@ -83,10 +89,16 @@ pub fn SignIn() -> Element {
                         oninput: move |event| password.set(event.value()),
                     }
                 }
-                if let Some(message) = error() {
+                if let Some(message) = message {
                     p { class: "form-error", "{message}" }
                 }
                 button { r#type: "submit", disabled: submitting(), "Sign in" }
+                if let Some(offer) = &*sso_offer.read() {
+                    // A link and not a router link, because the server serves it.
+                    a { class: "sso-link", href: "{offer.login_url}",
+                        "Sign in with {offer.display_name}"
+                    }
+                }
             }
         }
     }

@@ -56,6 +56,7 @@ const PRIVATE_KEY: &[u8] = include_bytes!("../../../certs/iggy_key.pem");
 const JWKS: &str = include_str!("a2a_jwt/wiremock/__files/jwks.json");
 const USER: &str = "ana@acme.com";
 const ACCESS_TOKEN: &str = "provider-access-token";
+const UI_SSO_PATH: &str = "/ui/auth/sso";
 const LOGIN_COOKIE: &str = "iggy_oidc_login";
 const SESSION_COOKIE: &str = "iggy_oidc_session";
 const APPLY_BUDGET: Duration = Duration::from_secs(20);
@@ -471,7 +472,7 @@ async fn sign_in(provider: &FakeProvider, browser: &Browser, server: SocketAddr)
     let login = browser.start_login(server).await;
     let code = provider.grant(&login, &json!({}), Signature::Valid);
     let response = browser.finish_login(server, &login, &code).await;
-    assert_eq!(location(&response), "/ui");
+    assert_eq!(location(&response), UI_SSO_PATH);
     let session = cookie(&response, SESSION_COOKIE).expect("a session cookie");
     let response = browser
         .take_session(server, Some(&session), PUBLIC_URL)
@@ -506,7 +507,7 @@ async fn given_verified_user_when_signing_in_should_hand_the_ui_a_token_without_
     let code = provider.grant(&login, &json!({}), Signature::Valid);
     let response = browser.finish_login(server, &login, &code).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location(&response), "/ui");
+    assert_eq!(location(&response), UI_SSO_PATH);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["referrer-policy"], "no-referrer");
     assert_eq!(cookie(&response, LOGIN_COOKIE), None, "the attempt is used");
@@ -759,7 +760,7 @@ async fn given_foreign_callback_when_received_should_refuse_it_without_asking_th
     );
 
     let response = browser.finish_login(server, &login, &code).await;
-    assert_eq!(location(&response), "/ui", "the code was never used");
+    assert_eq!(location(&response), UI_SSO_PATH, "the code was never used");
 }
 
 #[tokio::test]
@@ -840,7 +841,7 @@ async fn given_required_claims_when_signing_in_should_read_userinfo_only_for_mis
     };
 
     let response = finish(json!({"hd": "acme.com", "groups": ["dev", "iggy"]})).await;
-    assert_eq!(location(&response), "/ui");
+    assert_eq!(location(&response), UI_SSO_PATH);
     let response = finish(json!({"hd": "evil.com", "groups": ["iggy"]})).await;
     assert_refused(&response, "claim_not_allowed", "another value");
     assert_eq!(provider.calls_to("/userinfo").await, 0);
@@ -857,7 +858,7 @@ async fn given_required_claims_when_signing_in_should_read_userinfo_only_for_mis
     let response = finish(json!({"hd": "acme.com", "email": null, "email_verified": null})).await;
     assert_eq!(
         location(&response),
-        "/ui",
+        UI_SSO_PATH,
         "userinfo holds the missing claims"
     );
     let response = finish(json!({"groups": ["iggy"]})).await;
@@ -884,7 +885,7 @@ async fn given_https_public_url_when_signing_in_should_only_take_cookies_of_the_
     assert_refused(&planted, "login_expired", "planted login cookie");
 
     let response = browser.finish_login(server, &login, &code).await;
-    assert_eq!(location(&response), "/ui");
+    assert_eq!(location(&response), UI_SSO_PATH);
     let session = browser
         .cookie(&response, SESSION_COOKIE)
         .expect("a session cookie");
@@ -1026,7 +1027,7 @@ async fn given_cluster_when_each_step_reaches_another_node_should_sign_in() {
         let login = browser.start_login(node(0)).await;
         let code = provider.grant(&login, &json!({}), Signature::Valid);
         let response = browser.finish_login(node(1), &login, &code).await;
-        assert_eq!(location(&response), "/ui");
+        assert_eq!(location(&response), UI_SSO_PATH);
         let session = cookie(&response, SESSION_COOKIE).unwrap();
         let response = browser
             .take_session(node(2), Some(&session), PUBLIC_URL)

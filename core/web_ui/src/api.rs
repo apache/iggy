@@ -117,6 +117,12 @@ impl ApiClient {
         decode(response).await
     }
 
+    /// Takes the session of the single sign-on that just finished. The server
+    /// holds it in a cookie that scripts cannot read, and gives it out once.
+    pub async fn take_sso_session(&self) -> Result<IdentityInfo, ApiError> {
+        decode(self.send(Request::post(&url("/auth/session"))).await?).await
+    }
+
     pub async fn logout(&self) -> Result<(), ApiError> {
         let response = self.send(Request::delete(&url("/users/logout"))).await?;
         check_status(response).await.map(drop)
