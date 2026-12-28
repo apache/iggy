@@ -127,7 +127,7 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 24 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary raises the partition's deletion floor to the offset below the lowest of them. Revision 23 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-24).
+Revision 27 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary raises the partition's deletion floor to the offset below the lowest of them. Revisions 23 and 26 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1698,7 +1698,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 26 when connecting to peers. To move from revision 23, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-26) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 27 when connecting to peers. Moving from revision 17 through 26 requires a coordinated restart of all voters and learners, which is [manual from revision 23 or 26](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27). Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1706,7 +1706,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 or 26 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 27. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 27.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

@@ -1240,7 +1240,7 @@ fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordina
 fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
 {
     let matrix = compiled_matrix().unwrap();
-    let candidate = ReleaseKey::parse("0.10.1-edge.17", 24).unwrap();
+    let candidate = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
     for edge in [4, 11, 12, 13, 14, 15, 16] {
         let wire = match edge {
             4 => 17,
@@ -1263,7 +1263,7 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
             panic!("missing evidence for {source}");
         };
         let expected = format!(
-            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_17_wire_24_should_reopen_all_three_disks"
+            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks"
         );
         assert!(evidence.contains(&expected), "{source}: {evidence:?}");
         assert_eq!(
@@ -1335,4 +1335,34 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
     assert!(matrix.steps().iter().all(|step| {
         step.to != target || step.from == target || step.qualification == Qualification::Unqualified
     }));
+}
+
+#[test]
+fn given_wire_23_or_26_when_assessing_the_candidate_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = crate::catalog::candidate_identity().unwrap().key;
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.17", 27).unwrap());
+    let request = request(
+        target,
+        &[
+            StepMode::Rolling,
+            StepMode::CoordinatedRestart,
+            StepMode::OnlineTransfer,
+        ],
+    );
+    for wire in [23, 26] {
+        let source = ReleaseKey::parse("0.10.1-edge.16", wire).unwrap();
+        assert!(matrix.identity(&source).is_some());
+        let snapshot = DeploymentObservation {
+            slots: slots(&source),
+            ..observation(17)
+        };
+        let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+        assert!(!assessment.is_executable(), "{}", assessment.explain());
+        assert!(
+            assessment.routes.feasible.is_empty(),
+            "{}",
+            assessment.explain()
+        );
+    }
 }
