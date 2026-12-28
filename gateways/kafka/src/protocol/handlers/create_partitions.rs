@@ -1293,7 +1293,6 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
         BridgeError::Iggy(error) => refusal_message(kafka_topic, error)
             .unwrap_or_else(|| internal_failure(kafka_topic, err)),
         other @ (BridgeError::InvalidConfig(_)
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }
@@ -2146,9 +2145,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn given_an_unknown_write_outcome_when_the_write_shows_later_should_answer_none() {
-        let errors: [fn() -> BridgeError; 8] = [
+        let errors: [fn() -> BridgeError; 7] = [
             || BridgeError::Timeout,
-            || BridgeError::SendLost(IggyError::Disconnected),
             || BridgeError::Iggy(IggyError::TransientNotCommitted),
             || BridgeError::Iggy(IggyError::Disconnected),
             || BridgeError::Iggy(IggyError::EmptyResponse),

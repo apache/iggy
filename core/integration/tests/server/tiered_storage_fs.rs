@@ -86,6 +86,27 @@ async fn given_a_tiered_topic_when_its_segments_leave_the_disk_should_read_them_
     );
 }
 
+#[tokio::test]
+async fn given_an_evicted_segment_without_its_index_when_restarting_should_read_every_message() {
+    let store = tempfile::tempdir().expect("a directory for the object store");
+    let (mut harness, stored) = Box::pin(single_node_with_evicted_segments(store.path())).await;
+    harness.server_mut().stop().expect("the server stops");
+
+    let log = files_named(store.path(), &stored[0]).remove(0);
+    let index = log.with_extension("index");
+    std::fs::remove_file(&index).expect("remove the remote index");
+    let name = index.file_name().unwrap().to_str().unwrap();
+    for path in files_named(&harness.server().data_path(), name) {
+        std::fs::remove_file(path).expect("remove the cached index");
+    }
+
+    harness.server_mut().start().expect("the server restarts");
+    let client = harness.tcp_root_client().await.expect("tcp root client");
+    let stream = Identifier::named(STREAM).expect("stream identifier");
+    let topic = Identifier::named(TOPIC).expect("topic identifier");
+    assert_reads_every_message(&client, &stream, &topic).await;
+}
+
 /// The test's messages fit the read cache of a shard at its defaults.
 #[tokio::test]
 async fn given_segments_read_once_from_the_store_when_reading_them_again_should_serve_them_from_the_read_cache()

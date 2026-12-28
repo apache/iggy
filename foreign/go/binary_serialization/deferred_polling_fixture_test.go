@@ -95,7 +95,7 @@ func TestFixture_DecodesEachFetchReplyOfTheSharedVectors(t *testing.T) {
 			body, err := hex.DecodeString(vector.BodyHex)
 			require.NoError(t, err)
 
-			sections, err := DeserializeFetchSections(body, iggcon.MESSAGE_COMPRESSION_NONE)
+			sections, err := DeserializeFetchSections(body)
 
 			require.NoError(t, err)
 			require.Len(t, sections, len(vector.Sections))
@@ -135,7 +135,7 @@ func TestFixture_RefusesEachRefusedFetchReplyOfTheSharedVectors(t *testing.T) {
 			body, err := hex.DecodeString(vector.BodyHex)
 			require.NoError(t, err)
 
-			sections, err := DeserializeFetchSections(body, iggcon.MESSAGE_COMPRESSION_NONE)
+			sections, err := DeserializeFetchSections(body)
 			if err == nil {
 				for _, section := range sections {
 					if _, decodeErr := DeserializeSectionMessages(section); decodeErr != nil && section.Err == nil {

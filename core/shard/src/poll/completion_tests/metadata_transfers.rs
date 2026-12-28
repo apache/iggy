@@ -130,7 +130,7 @@ async fn given_metadata_transfer_when_target_is_unavailable_should_retry_only_un
                     .as_ref()
                     .expect("checkpoint contention preserves the session");
                 assert_eq!(session.nonce, nonce);
-                assert_eq!(session.peer, PEER);
+                assert_eq!(session.node, PEER);
                 assert_eq!(session.idle_ticks, 0);
                 assert!(!session.target_accepted);
                 assert!(session.artifacts.is_empty());

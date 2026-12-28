@@ -1,0 +1,779 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::bucket::{BucketFaults, ClusterId, SimBucket};
+use crate::client::SimClient;
+use crate::deps::SimSuperblock;
+use crate::geo::SimGeo;
+use crate::membership_growth_tests::{
+    admit_and_bind, checkpointing_voters, drive_membership, drive_voters, initial_voters, manage,
+    streams, undriven_voters, wait,
+};
+use crate::metadata_read_frontier_tests::commit_write;
+use crate::packet::ProcessId;
+use crate::replica::read_bootstrap;
+use crate::workload::ops::manage_cluster::admission;
+use crate::{Simulator, disk_incarnation};
+use consensus::{BootstrapPhase, Consensus, MetadataHandle, VsrConsensus};
+use iggy_binary_protocol::requests::cluster::{WireClusterAction, WirePromoteMetadataVoters};
+use iggy_common::StorageIncarnation;
+use journal::Journal;
+use journal::superblock::SuperblockStore;
+use metadata::stm::cluster::{ClusterHistoryLimit, MetadataTransitionRecord, NodeBinding};
+use metadata::stm::placement_operation::PlacementPhase;
+use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+
+const PROMOTED: u8 = 3;
+const LAGGING: u8 = 2;
+const UNNAMED: u8 = 4;
+
+/// When the backup of the promoted node's disk is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupPoint {
+    BeforePromotion,
+    BeforeEntry,
+}
+
+#[test]
+fn given_a_promoted_voter_restored_from_a_backup_when_it_reenters_should_not_drop_a_committed_write()
+ {
+    for point in [BackupPoint::BeforePromotion, BackupPoint::BeforeEntry] {
+        let (mut sim, client) = initial_voters(24601);
+        start_learner(&mut sim, &client, PROMOTED);
+        let mut backup = (point == BackupPoint::BeforePromotion).then(|| {
+            settle(&mut sim, 2_000);
+            MetadataDisk::capture(&sim, PROMOTED)
+        });
+        promote(&mut sim, &client, 10, &[PROMOTED]);
+        let cut_op = wait_for_held_cut(&mut sim, PROMOTED);
+        let backup = backup
+            .take()
+            .unwrap_or_else(|| MetadataDisk::capture(&sim, PROMOTED));
+        wait_for_voters(&mut sim, 1, &[0, 1, 2, 3]);
+
+        split(&mut sim, &[0, PROMOTED], &[1, 2], false);
+        commit_write(
+            &mut sim,
+            client.client_id(),
+            0,
+            client.create_stream("acknowledged"),
+        );
+        let write = sim.replicas[0]
+            .metadata_journal
+            .last_header()
+            .expect("the acknowledged write");
+        assert!(write.op > cut_op, "{point:?}");
+        assert!(holds(&sim, PROMOTED, write.op, write.checksum), "{point:?}");
+        sim.replica_crash(0);
+        sim.replica_crash(PROMOTED);
+        backup.restore(&mut sim, PROMOTED);
+        split(&mut sim, &[0, PROMOTED], &[1, 2], true);
+        sim.replica_restart(PROMOTED);
+        drive_membership(&sim, PROMOTED);
+        wait(&mut sim, |sim| epoch(sim, PROMOTED) == 1);
+        assert!(
+            sim.metadata_consensus(usize::from(PROMOTED))
+                .is_some_and(VsrConsensus::awaits_recovery_view),
+            "{point:?}: the restored disk entered as a trusted voter"
+        );
+        for _ in 0..5_000 {
+            sim.step();
+            assert!(
+                (1..4usize).all(|node| {
+                    sim.metadata_consensus(node).is_none_or(|group| {
+                        group.configuration_epoch() == 0
+                            || !group.is_primary()
+                            || !group.is_normal()
+                    })
+                }),
+                "{point:?}: a view started without the only trusted holder of the write"
+            );
+        }
+
+        sim.replica_restart(0);
+        drive_membership(&sim, 0);
+        wait(&mut sim, |sim| {
+            (0..4).all(|node| holds(sim, node, write.op, write.checksum))
+                && settled(sim, 1, &[0, 1, 2, 3])
+        });
+        let leader = sim.metadata_primary_index().expect("target primary");
+        commit_write(
+            &mut sim,
+            client.client_id(),
+            leader,
+            client.create_stream("after-restore"),
+        );
+        wait(&mut sim, |sim| {
+            (0..4).all(|node| {
+                has_stream(sim, node, "acknowledged") && has_stream(sim, node, "after-restore")
+            })
+        });
+    }
+}
+
+#[test]
+fn given_a_restarted_learner_named_first_primary_when_a_voter_is_down_should_cut_once_the_target_can_elect()
+ {
+    let (mut sim, client) = initial_voters(24_601);
+    start_learner(&mut sim, &client, PROMOTED);
+    settle(&mut sim, 2_000);
+    sim.replica_crash(PROMOTED);
+    sim.replica_restart(PROMOTED);
+    drive_membership(&sim, PROMOTED);
+    wait_for_learner(&mut sim, &client, PROMOTED, "before-promotion");
+    sim.replica_crash(LAGGING);
+
+    let promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![PROMOTED],
+            primary_node: PROMOTED,
+        }),
+    );
+    settle(&mut sim, 5_000);
+    assert_eq!(
+        streams(&sim, 0).cluster_state().metadata_transitions[&promotion].phase,
+        BootstrapPhase::Authorized,
+        "the cut left a group of four in which only two voters can elect"
+    );
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("while-authorized"),
+    );
+
+    sim.replica_restart(LAGGING);
+    drive_membership(&sim, LAGGING);
+    wait_for_voters(&mut sim, 1, &[0, 1, 2, PROMOTED]);
+    let leader = sim.metadata_primary_index().expect("target primary");
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        leader,
+        client.create_stream("after-promotion"),
+    );
+}
+
+#[test]
+fn given_a_lost_cut_commit_when_the_primary_of_two_voters_is_removed_should_let_the_survivor_enter()
+{
+    for restarted in [false, true] {
+        let (mut sim, client) = initial_voters(31_005);
+        shrink_to_two(&mut sim, &client);
+        let removal = remove(&mut sim, &client, 11, 0, 1);
+        let cut_op = wait_for_applied_cut(&mut sim, 0, removal);
+        sim.network
+            .set_link_filter(ProcessId::Replica(0), ProcessId::Replica(1), false);
+        settle(&mut sim, 500);
+        let survivor = sim.metadata_consensus(1).expect("the survivor");
+        assert!(survivor.commit_min() < cut_op, "the commit was delivered");
+        assert!(
+            !sim.is_crashed(0),
+            "the removed primary left while only it knew that the cut committed"
+        );
+        if restarted {
+            sim.replica_crash(0);
+            sim.replica_restart(0);
+            drive_membership(&sim, 0);
+        }
+
+        sim.network
+            .set_link_filter(ProcessId::Replica(0), ProcessId::Replica(1), true);
+        wait(&mut sim, |sim| settled(sim, 2, &[1]) && sim.is_crashed(0));
+        commit_write(
+            &mut sim,
+            client.client_id(),
+            1,
+            client.create_stream("after-removal"),
+        );
+    }
+}
+
+#[test]
+fn given_a_survivor_that_crashes_on_the_cut_when_a_backup_of_two_voters_is_removed_should_let_it_enter()
+ {
+    let (mut sim, client) = initial_voters(31_006);
+    shrink_to_two(&mut sim, &client);
+    let removal = remove(&mut sim, &client, 11, 1, 0);
+    wait_for_applied_cut(&mut sim, 1, removal);
+    assert_eq!(epoch(&sim, 0), 1, "the survivor entered before the crash");
+    sim.replica_crash(0);
+    settle(&mut sim, 500);
+    assert!(
+        !sim.is_crashed(1),
+        "the removed backup left before the survivor recorded the cut"
+    );
+    sim.replica_restart(0);
+    drive_membership(&sim, 0);
+    wait(&mut sim, |sim| settled(sim, 2, &[0]) && sim.is_crashed(1));
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("after-removal"),
+    );
+}
+
+#[test]
+fn given_a_removed_voter_whose_questions_are_lost_when_the_target_confirms_should_still_leave() {
+    let (mut sim, client) = initial_voters(31_009);
+    let removal = remove(&mut sim, &client, 10, 2, 0);
+    wait_for_applied_cut(&mut sim, 2, removal);
+    for voter in [0, 1] {
+        sim.network
+            .set_link_filter(ProcessId::Replica(2), ProcessId::Replica(voter), false);
+    }
+    let confirmed = |sim: &Simulator, node: usize| {
+        streams(sim, node)
+            .cluster_state()
+            .metadata_transitions
+            .get(&removal)
+            .is_some_and(|record| matches!(record.phase, BootstrapPhase::Confirmed { .. }))
+    };
+    wait(&mut sim, |sim| confirmed(sim, 0) || confirmed(sim, 1));
+    split(&mut sim, &[0, 1], &[2], false);
+    wait(&mut sim, |sim| {
+        settled(sim, 1, &[0, 1]) && sim.is_crashed(2)
+    });
+}
+
+#[test]
+fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_should_enter_the_target()
+{
+    for evicted in [false, true] {
+        let _limit = ClusterHistoryLimit::new(4);
+        let directory = tempfile::tempdir().expect("a directory for the snapshots");
+        let (mut sim, client) = if evicted {
+            checkpointing_voters(24_611, directory.path())
+        } else {
+            initial_voters(24_611)
+        };
+        start_learner(&mut sim, &client, 3);
+        start_learner(&mut sim, &client, 4);
+        sim.replica_crash(LAGGING);
+        let promotion = promote(&mut sim, &client, 10, &[3, 4]);
+        let confirmed = |sim: &Simulator, nodes: &[u8], operation: u64| {
+            nodes.iter().all(|node| {
+                streams(sim, usize::from(*node))
+                    .cluster_state()
+                    .metadata_transitions
+                    .get(&operation)
+                    .is_some_and(MetadataTransitionRecord::is_confirmed)
+            })
+        };
+        wait(&mut sim, |sim| confirmed(sim, &[0, 1, 3, 4], promotion));
+        // The newest cut always stays, so a later one has to take its place.
+        let later_change = remove(&mut sim, &client, 11, 4, 0);
+        let live = [0u8, 1, 3];
+        wait(&mut sim, |sim| confirmed(sim, &live, later_change));
+        // A target behind the stopped voter holds at Authorized until it is cancelled.
+        for cycle in 0..6 {
+            let removal = remove(&mut sim, &client, 100 + 2 * cycle, 3, LAGGING);
+            let _cancelled = manage(
+                &mut sim,
+                &client,
+                101 + 2 * cycle,
+                WireClusterAction::CancelOperation {
+                    operation_id: removal,
+                },
+            );
+        }
+        wait(&mut sim, |sim| {
+            live.iter().all(|node| {
+                !streams(sim, usize::from(*node))
+                    .cluster_state()
+                    .metadata_transitions
+                    .contains_key(&promotion)
+            })
+        });
+        let missed = sim.replicas[usize::from(LAGGING)]
+            .metadata_journal
+            .last_op()
+            .expect("the ops before the crash");
+        if evicted {
+            sim.set_metadata_journal_slots(80);
+            for index in 0..40 {
+                commit_write(
+                    &mut sim,
+                    client.client_id(),
+                    0,
+                    client.create_stream(&format!("filler-{index}")),
+                );
+            }
+            wait(&mut sim, |sim| {
+                live.iter().all(|node| {
+                    sim.replicas[usize::from(*node)]
+                        .metadata_journal
+                        .snapshot_op()
+                        > missed + 1
+                })
+            });
+        }
+        sim.replica_restart(LAGGING);
+        drive_membership(&sim, LAGGING);
+        assert_eq!(epoch(&sim, LAGGING), 0);
+        wait(&mut sim, |sim| settled(sim, 2, &[0, 1, 2, 3]));
+        let leader = sim.metadata_primary_index().expect("target primary");
+        let write = commit_write(
+            &mut sim,
+            client.client_id(),
+            leader,
+            client.create_stream("after-catch-up"),
+        );
+        wait(&mut sim, |sim| {
+            sim.metadata_consensus(usize::from(LAGGING))
+                .is_some_and(|group| group.commit_min() >= write)
+        });
+        assert!(has_stream(&sim, LAGGING, "after-catch-up"));
+    }
+}
+
+#[test]
+fn given_a_learner_that_a_voter_change_does_not_name_when_it_commits_should_follow_the_new_voters()
+{
+    for (primary_node, stopped_before_entry) in [(0, false), (0, true), (PROMOTED, false)] {
+        let (mut sim, client) = initial_voters(24_601);
+        start_learner(&mut sim, &client, PROMOTED);
+        start_learner(&mut sim, &client, UNNAMED);
+        let _promotion = manage(
+            &mut sim,
+            &client,
+            10,
+            WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                nodes: vec![PROMOTED],
+                primary_node,
+            }),
+        );
+        if stopped_before_entry {
+            wait(&mut sim, |sim| {
+                let path = &sim.replicas[usize::from(UNNAMED)].system_path;
+                read_bootstrap(path, UNNAMED).is_some()
+            });
+            assert_eq!(epoch(&sim, UNNAMED), 0, "the learner entered already");
+            sim.replica_crash(UNNAMED);
+        }
+        wait_for_voters(&mut sim, 1, &[0, 1, 2, PROMOTED]);
+        if stopped_before_entry {
+            sim.replica_restart(UNNAMED);
+            drive_membership(&sim, UNNAMED);
+        }
+        wait_for_learner(&mut sim, &client, UNNAMED, "after-change");
+        assert_eq!(epoch(&sim, UNNAMED), 1);
+
+        sim.replica_crash(UNNAMED);
+        sim.replica_restart(UNNAMED);
+        drive_membership(&sim, UNNAMED);
+        assert_eq!(epoch(&sim, UNNAMED), 1, "the restart went back an epoch");
+        wait_for_learner(&mut sim, &client, UNNAMED, "after-restart");
+
+        promote(&mut sim, &client, 11, &[UNNAMED]);
+        wait_for_voters(&mut sim, 2, &[0, 1, 2, PROMOTED, UNNAMED]);
+    }
+}
+
+#[test]
+fn given_a_learner_that_stops_right_after_it_followed_when_the_voters_change_again_should_follow_them()
+ {
+    let (mut sim, client) = initial_voters(24_601);
+    start_learner(&mut sim, &client, PROMOTED);
+    start_learner(&mut sim, &client, UNNAMED);
+    promote(&mut sim, &client, 10, &[PROMOTED]);
+    wait(&mut sim, |sim| epoch(sim, UNNAMED) == 1);
+    sim.replica_crash(UNNAMED);
+    wait_for_voters(&mut sim, 1, &[0, 1, 2, PROMOTED]);
+
+    remove(&mut sim, &client, 11, LAGGING, 0);
+    wait_for_voters(&mut sim, 2, &[0, 1, PROMOTED]);
+
+    sim.replica_restart(UNNAMED);
+    drive_membership(&sim, UNNAMED);
+    wait_for_learner(&mut sim, &client, UNNAMED, "after-two-changes");
+    assert_eq!(epoch(&sim, UNNAMED), 2);
+}
+
+#[test]
+fn given_a_stopped_learner_when_every_voter_it_knows_is_replaced_should_follow_the_new_voters() {
+    for evicted in [false, true] {
+        let directory = tempfile::tempdir().expect("a directory for the snapshots");
+        let (mut sim, client) = if evicted {
+            checkpointing_voters(24_613, directory.path())
+        } else {
+            initial_voters(24_613)
+        };
+        start_learner(&mut sim, &client, PROMOTED);
+        start_learner(&mut sim, &client, UNNAMED);
+        wait_for_learner(&mut sim, &client, UNNAMED, "before-the-stop");
+        sim.replica_crash(UNNAMED);
+        let missed = sim.replicas[usize::from(UNNAMED)]
+            .metadata_journal
+            .last_op()
+            .expect("the ops before the crash");
+        promote(&mut sim, &client, 10, &[PROMOTED]);
+        wait_for_voters(&mut sim, 1, &[0, 1, 2, PROMOTED]);
+        for (index, voters) in [&[0, 1, PROMOTED][..], &[0, PROMOTED], &[PROMOTED]]
+            .into_iter()
+            .enumerate()
+        {
+            let removed = 2 - u8::try_from(index).expect("three voters");
+            let request = 11 + u128::from(removed);
+            remove(&mut sim, &client, request, removed, PROMOTED);
+            wait_for_voters(&mut sim, 2 + index as u64, voters);
+            wait(&mut sim, |sim| sim.is_crashed(removed));
+        }
+        if evicted {
+            sim.set_metadata_journal_slots(80);
+            for index in 0..40 {
+                let stream = client.create_stream(&format!("filler-{index}"));
+                commit_write(&mut sim, client.client_id(), PROMOTED, stream);
+            }
+            wait(&mut sim, |sim| {
+                sim.replicas[usize::from(PROMOTED)]
+                    .metadata_journal
+                    .snapshot_op()
+                    > missed + 1
+            });
+        }
+
+        sim.replica_restart(UNNAMED);
+        drive_membership(&sim, UNNAMED);
+        assert_eq!(epoch(&sim, UNNAMED), 0);
+        wait_for_learner(&mut sim, &client, UNNAMED, "after-the-swap");
+        assert_eq!(epoch(&sim, UNNAMED), 4);
+    }
+}
+
+#[test]
+fn given_a_departing_primary_when_the_claim_owner_is_evacuated_should_pass_the_claim_to_a_voter_that_stays()
+ {
+    let (mut sim, client) = undriven_voters(24_601);
+    let cluster = ClusterId(0);
+    let bucket = SimBucket::new(cluster, 1, BucketFaults::default());
+    sim.enable_geo(SimGeo::new("eu", cluster, bucket));
+    wait(&mut sim, |sim| claim_owner(sim, 1) == Some(0));
+    sim.replica_crash(0);
+    wait(&mut sim, |sim| sim.metadata_primary_index() == Some(1));
+    sim.replica_restart(0);
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(0)
+            .is_some_and(|group| group.is_normal() && !group.awaits_recovery_view())
+    });
+
+    let _removal = remove(&mut sim, &client, 10, 1, 2);
+    let _evacuation = manage(
+        &mut sim,
+        &client,
+        11,
+        WireClusterAction::EvacuateNode { node: 0 },
+    );
+    settle(&mut sim, 1_000);
+    drive_voters(&sim);
+
+    wait(&mut sim, |sim| {
+        streams(sim, 2)
+            .cluster_state()
+            .metadata_configuration()
+            .is_some_and(|voters| !voters.members.contains(&1))
+    });
+    assert_ne!(claim_owner(&sim, 2), Some(1), "the removed node claims");
+    wait(&mut sim, |sim| claim_owner(sim, 2) == Some(2));
+}
+
+#[test]
+fn given_a_released_disk_when_the_history_dropped_its_receipt_should_not_bind_its_old_slot() {
+    let _limit = ClusterHistoryLimit::new(4);
+    let (mut sim, client) = initial_voters(24_601);
+    let first = disk_incarnation(PROMOTED);
+    let [second, third] = [0xD2_u128, 0xD3].map(StorageIncarnation::from);
+    let mut request = 10;
+    let mut change = |sim: &mut Simulator, action| {
+        request += 1;
+        manage(sim, &client, request, action)
+    };
+    let mut receipts = Vec::new();
+    for disk in [first, second] {
+        let action = admission(PROMOTED, sim.realtime_micros());
+        let operation = change(&mut sim, action);
+        assert!(bind_disk(&mut sim, operation, disk));
+        let evacuation = change(&mut sim, WireClusterAction::EvacuateNode { node: PROMOTED });
+        wait(&mut sim, |sim| {
+            streams(sim, 0)
+                .cluster_state()
+                .placement(evacuation)
+                .is_some_and(|record| record.phase == PlacementPhase::Completed)
+        });
+        receipts.push(evacuation);
+    }
+    for _ in 0..4 {
+        let window = change(&mut sim, WireClusterAction::MaintainNode { node: LAGGING });
+        let _cancelled = change(
+            &mut sim,
+            WireClusterAction::CancelOperation {
+                operation_id: window,
+            },
+        );
+    }
+    let cluster = streams(&sim, 0).cluster_state();
+    assert!(
+        cluster.placement(receipts[0]).is_none(),
+        "the receipt stays"
+    );
+
+    let action = admission(PROMOTED, sim.realtime_micros());
+    let operation = change(&mut sim, action);
+    assert!(!bind_disk(&mut sim, operation, first), "a released disk");
+    assert!(!bind_disk(&mut sim, operation, second), "a released disk");
+    assert!(bind_disk(&mut sim, operation, third), "the intended disk");
+}
+
+/// What a file level backup of a node's metadata disk holds.
+struct MetadataDisk {
+    journal_head: u64,
+    superblock: Option<Vec<u8>>,
+    bootstrap: Option<Vec<u8>>,
+}
+
+impl MetadataDisk {
+    fn capture(sim: &Simulator, node: u8) -> Self {
+        let replica = &sim.replicas[usize::from(node)];
+        Self {
+            journal_head: replica.metadata_journal.last_op().unwrap_or_default(),
+            superblock: replica.superblock.read_latest_sync(),
+            bootstrap: std::fs::read(replica.system_path.join(METADATA_BOOTSTRAP_FILE)).ok(),
+        }
+    }
+
+    /// Put the disk of the stopped `node` back to this backup.
+    fn restore(&self, sim: &mut Simulator, node: u8) {
+        assert!(sim.is_crashed(node));
+        let replica = &mut sim.replicas[usize::from(node)];
+        let _removed: usize = futures::executor::block_on(
+            replica
+                .metadata_journal
+                .remove_range(self.journal_head + 1..=u64::MAX),
+        )
+        .expect("drop what the backup does not hold");
+        let superblock = Rc::new(SimSuperblock::default());
+        if let Some(bytes) = &self.superblock {
+            futures::executor::block_on(superblock.write(bytes)).expect("restore the superblock");
+        }
+        replica.superblock = superblock;
+        let path = replica.system_path.join(METADATA_BOOTSTRAP_FILE);
+        match &self.bootstrap {
+            Some(bytes) => std::fs::write(&path, bytes).expect("restore the bootstrap record"),
+            None if path.exists() => {
+                std::fs::remove_file(&path).expect("remove the bootstrap record");
+            }
+            None => {}
+        }
+    }
+}
+
+fn start_learner(sim: &mut Simulator, client: &SimClient, node: u8) {
+    let _admission = admit_and_bind(sim, client, node);
+    let checkpoints = sim.replicas[0]
+        .data_dir
+        .as_ref()
+        .and_then(|directory| directory.parent())
+        .map(Path::to_path_buf);
+    sim.start_replica(1, checkpoints.as_deref(), false);
+    drive_membership(sim, node);
+    assert!(
+        sim.metadata_consensus(usize::from(node))
+            .is_some_and(VsrConsensus::is_learner)
+    );
+}
+
+/// The node that holds the store claim, or that takes it over.
+fn claim_owner(sim: &Simulator, node: usize) -> Option<u8> {
+    let claim = streams(sim, node).cluster_state().store.claim?;
+    Some(claim.successor.unwrap_or(claim.node))
+}
+
+/// Whether the primary binds `disk` to the admission `operation`.
+fn bind_disk(sim: &mut Simulator, operation: u64, disk: StorageIncarnation) -> bool {
+    let primary = Rc::clone(&sim.replicas[0].shards[0]);
+    let bound = Rc::new(Cell::new(None));
+    let answer = Rc::clone(&bound);
+    sim.executor.spawn(async move {
+        let result = primary
+            .plane
+            .metadata()
+            .submit_bind_node_in_process(operation, disk, None)
+            .await;
+        answer.set(Some(matches!(result, Ok(NodeBinding::Bound(_)))));
+    });
+    wait(sim, |_| bound.get().is_some());
+    bound.get() == Some(true)
+}
+
+/// Commit a stream named `name` and step until the learner `node` applied it.
+fn wait_for_learner(sim: &mut Simulator, client: &SimClient, node: u8, name: &str) {
+    let leader = sim.metadata_primary_index().expect("a primary");
+    commit_write(sim, client.client_id(), leader, client.create_stream(name));
+    wait(sim, |sim| has_stream(sim, node, name));
+    assert!(
+        sim.metadata_consensus(usize::from(node))
+            .is_some_and(VsrConsensus::is_learner)
+    );
+}
+
+fn promote(sim: &mut Simulator, client: &SimClient, request_id: u128, nodes: &[u8]) -> u64 {
+    manage(
+        sim,
+        client,
+        request_id,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: nodes.to_vec(),
+            primary_node: 0,
+        }),
+    )
+}
+
+fn remove(
+    sim: &mut Simulator,
+    client: &SimClient,
+    request_id: u128,
+    node: u8,
+    primary_node: u8,
+) -> u64 {
+    manage(
+        sim,
+        client,
+        request_id,
+        WireClusterAction::RemoveMetadataVoter { node, primary_node },
+    )
+}
+
+/// Remove node 2, so nodes 0 and 1 vote at epoch 1 and node 0 leads them.
+fn shrink_to_two(sim: &mut Simulator, client: &SimClient) {
+    remove(sim, client, 10, 2, 0);
+    wait_for_voters(sim, 1, &[0, 1]);
+    wait(sim, |sim| sim.is_crashed(2));
+    assert_eq!(sim.metadata_primary_index(), Some(0));
+}
+
+/// Step until `node` applied the cut of transition `operation`.
+fn wait_for_applied_cut(sim: &mut Simulator, node: u8, operation: u64) -> u64 {
+    let cut = |sim: &Simulator| match streams(sim, usize::from(node))
+        .cluster_state()
+        .metadata_transitions
+        .get(&operation)?
+        .phase
+    {
+        BootstrapPhase::Cut { cut_op, .. } => Some(cut_op),
+        BootstrapPhase::Authorized
+        | BootstrapPhase::Confirmed { .. }
+        | BootstrapPhase::Cancelled => None,
+    };
+    wait(sim, |sim| cut(sim).is_some());
+    cut(sim).expect("the applied cut")
+}
+
+fn settle(sim: &mut Simulator, steps: u32) {
+    for _ in 0..steps {
+        sim.step();
+    }
+}
+
+/// Step until `node` holds the committed cut and has not entered the target.
+fn wait_for_held_cut(sim: &mut Simulator, node: u8) -> u64 {
+    let held = |sim: &Simulator| {
+        let group = sim.metadata_consensus(usize::from(node))?;
+        streams(sim, usize::from(node))
+            .cluster_state()
+            .metadata_transitions
+            .values()
+            .next_back()
+            .and_then(|record| match record.phase {
+                BootstrapPhase::Cut { cut_op, .. } if group.commit_min() == cut_op => Some(cut_op),
+                BootstrapPhase::Authorized
+                | BootstrapPhase::Cut { .. }
+                | BootstrapPhase::Confirmed { .. }
+                | BootstrapPhase::Cancelled => None,
+            })
+    };
+    wait(sim, |sim| held(sim).is_some());
+    assert_eq!(epoch(sim, node), 0);
+    held(sim).expect("the held cut")
+}
+
+fn wait_for_voters(sim: &mut Simulator, target_epoch: u64, voters: &[u8]) {
+    wait(sim, |sim| {
+        settled(sim, target_epoch, voters)
+            && voters.iter().all(|node| {
+                streams(sim, usize::from(*node))
+                    .cluster_state()
+                    .metadata_transitions
+                    .values()
+                    .next_back()
+                    .is_some_and(MetadataTransitionRecord::is_confirmed)
+            })
+    });
+}
+
+fn settled(sim: &Simulator, target_epoch: u64, voters: &[u8]) -> bool {
+    voters.iter().all(|node| {
+        sim.metadata_consensus(usize::from(*node))
+            .is_some_and(|group| {
+                group.configuration_epoch() == target_epoch
+                    && group.members().nodes() == voters
+                    && group.recovery_view_awaited() == 0
+                    && group.is_normal()
+                    && group.may_acknowledge()
+                    && !group.is_transferring()
+            })
+    })
+}
+
+fn epoch(sim: &Simulator, node: u8) -> u64 {
+    sim.metadata_consensus(usize::from(node))
+        .expect("metadata")
+        .configuration_epoch()
+}
+
+fn split(sim: &mut Simulator, left: &[u8], right: &[u8], connected: bool) {
+    for &from in left {
+        for &to in right {
+            let (from, to) = (ProcessId::Replica(from), ProcessId::Replica(to));
+            sim.network.set_link_filter(from, to, connected);
+            sim.network.set_link_filter(to, from, connected);
+        }
+    }
+}
+
+fn holds(sim: &Simulator, node: u8, op: u64, checksum: u128) -> bool {
+    sim.replicas[usize::from(node)]
+        .metadata_journal
+        .iter_headers_from(op)
+        .iter()
+        .any(|header| header.op == op && header.checksum == checksum)
+}
+
+fn has_stream(sim: &Simulator, node: u8, name: &str) -> bool {
+    streams(sim, usize::from(node)).read(|inner| {
+        inner
+            .items
+            .iter()
+            .any(|(_, stream)| stream.name.as_ref() == name)
+    })
+}

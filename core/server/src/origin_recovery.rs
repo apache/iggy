@@ -1921,7 +1921,8 @@ mod tests {
                 | ShadowTopicRequest::StartTiering { .. }
                 | ShadowTopicRequest::ProveTopics { .. }
                 | ShadowTopicRequest::FinishRecovery { .. }
-                | ShadowTopicRequest::AddPartitions { .. }) => {
+                | ShadowTopicRequest::AddPartitions { .. }
+                | ShadowTopicRequest::LegacyUnchecked(_)) => {
                     panic!("a restore of a topic: {other:?}")
                 }
             }

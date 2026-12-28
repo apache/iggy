@@ -714,8 +714,22 @@ where
             return None;
         }
         let current = self.stats.current_offset();
-        (offset > current || (current == 0 && self.stats.messages_count_inconsistent() == 0))
-            .then_some(IggyError::InvalidOffset(offset))
+        // Cleanup accounting can still include a retired message at offset 0.
+        let empty_at_zero = current == 0 && {
+            let local_contains_zero = self
+                .log
+                .segments()
+                .first()
+                .is_some_and(|segment| segment.start_offset == 0);
+            let long_term_contains_zero = self.keeps_long_term_log()
+                && self.long_term_trim_point().is_none()
+                && self
+                    .long_term_segments()
+                    .first()
+                    .is_some_and(|segment| segment.start_offset == 0);
+            !self.holds_committed_messages() || (!local_contains_zero && !long_term_contains_zero)
+        };
+        (offset > current || empty_at_zero).then_some(IggyError::InvalidOffset(offset))
     }
 
     pub(super) fn resynchronize_consumer_offset_reservations(&mut self) {
@@ -766,10 +780,12 @@ where
             self.discard_queued_auto_commits();
             self.mark_consumer_group_offsets_dirty();
         } else if truncated {
-            // A dropped install never publishes, so a latch on it refuses every
-            // later install. A truncation follows a view change, which empties
-            // the request queue, so the retained log alone re-arms the latch.
+            // A dropped install or history transition never publishes, so a
+            // latch on it refuses later admissions. A truncation follows a view
+            // change, which empties the request queue, so the retained log
+            // alone re-arms either latch.
             self.pending_owner_install.set(None);
+            self.pending_history_transition.set(None);
         }
 
         let from_op = self.consensus.commit_min().saturating_add(1);

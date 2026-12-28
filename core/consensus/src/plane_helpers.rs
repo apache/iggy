@@ -864,20 +864,7 @@ where
 {
     assert_eq!(header.command, Command::Prepare);
 
-    if consensus.status() != Status::Normal {
-        return false;
-    }
-
-    if consensus.is_learner()
-        || consensus.is_transferring()
-        || consensus.view_log_unproven()
-        || !consensus.history_certified()
-        || !consensus.may_acknowledge()
-    {
-        return false;
-    }
-
-    if !is_persisted {
+    if !consensus.sends_prepare_ok() || !is_persisted {
         return false;
     }
 

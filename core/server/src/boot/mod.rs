@@ -74,7 +74,7 @@ use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
-use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::join::{JoinError, JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
@@ -1380,6 +1380,7 @@ async fn recover_owner_metadata(
         None => {
             storage_identity::load_or_mint(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
+                .identity
         }
     };
     let storage_incarnation = disk_identity.storage_incarnation;
@@ -1837,30 +1838,30 @@ async fn wire_metadata_owner(
             node: admission.slot,
             incarnation: admission.storage_incarnation,
         });
+        let seed_directory: learners::SharedSeedDirectory = Rc::new(RefCell::new(
+            topology.admission.as_ref().and_then(|record| {
+                record.configuration.as_ref().map(|group| {
+                    learners::SeedDirectory::new(record.directory_revision, group, |slot| {
+                        record.voters.iter().any(|(voter, _)| *voter == slot)
+                    })
+                })
+            }),
+        ));
         learners::spawn_learner_sync(
             shard,
             bus,
-            learners::LearnerSync::new(
-                own,
-                topology.admission.as_ref().and_then(|record| {
-                    record.configuration.as_ref().map(|group| {
-                        (
-                            record.directory_revision,
-                            group.released_slots,
-                            group
-                                .members
-                                .iter()
-                                .filter(|peer| {
-                                    !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
-                                })
-                                .cloned()
-                                .collect(),
-                        )
-                    })
-                }),
-            ),
+            learners::LearnerSync::new(own, Rc::clone(&seed_directory)),
             Arc::clone(shutdown_flag),
         );
+        let join_seeds = if config.cluster.join.enabled {
+            config
+                .cluster
+                .join
+                .seed_addresses()
+                .map_err(JoinError::Config)?
+        } else {
+            Vec::new()
+        };
         let storage =
             storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
@@ -1899,6 +1900,14 @@ async fn wire_metadata_owner(
                 static_endpoints,
                 recorded,
                 PathBuf::from(config.get_system_path()),
+            )
+            .with_seeds(
+                topology
+                    .admission
+                    .as_ref()
+                    .map(|admission| admission.endpoint.clone()),
+                join_seeds,
+                seed_directory,
             ),
             config.cluster.nodes.clone(),
             Arc::clone(shutdown_flag),
