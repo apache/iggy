@@ -714,8 +714,22 @@ where
             return None;
         }
         let current = self.stats.current_offset();
-        (offset > current || (current == 0 && self.stats.messages_count_inconsistent() == 0))
-            .then_some(IggyError::InvalidOffset(offset))
+        // Cleanup accounting can still include a retired message at offset 0.
+        let empty_at_zero = current == 0 && {
+            let local_contains_zero = self
+                .log
+                .segments()
+                .first()
+                .is_some_and(|segment| segment.start_offset == 0);
+            let long_term_contains_zero = self.keeps_long_term_log()
+                && self.long_term_trim_point().is_none()
+                && self
+                    .long_term_segments()
+                    .first()
+                    .is_some_and(|segment| segment.start_offset == 0);
+            !self.holds_committed_messages() || (!local_contains_zero && !long_term_contains_zero)
+        };
+        (offset > current || empty_at_zero).then_some(IggyError::InvalidOffset(offset))
     }
 
     pub(super) fn resynchronize_consumer_offset_reservations(&mut self) {

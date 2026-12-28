@@ -2194,7 +2194,9 @@ pub struct CallFailure {
 }
 
 impl CallFailure {
-    /// The refusal that a later replay of the same request meets again.
+    /// The refusal that a later replay of the same request meets again. One of a batch out of the
+    /// sequence of its producer, `ProducerSequenceOutOfOrder` or `ProducerUnknown`, can end once
+    /// the batch before it arrived.
     pub(crate) fn refusal(&self) -> Option<&IggyError> {
         self.cause.as_deref().filter(|cause| {
             !matches!(
