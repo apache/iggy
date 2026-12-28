@@ -459,6 +459,59 @@ fn given_an_emptied_partition_when_the_sealed_suffix_skips_an_offset_should_refu
 }
 
 #[test]
+fn given_empty_offset_only_and_partially_trimmed_prefixes_when_finishing_should_bind_each_prefix() {
+    let mut partitions = descriptors(RetainedRange::Messages(
+        OffsetInterval::new(MessageOffset(40), MessageOffset(42)).expect("interval"),
+    ));
+    partitions[0].deleted_up_to_offset = 40;
+    assert_eq!(
+        Manifest::new(identity(), catalog(), partitions.clone()),
+        Err(RecordError::DeletedPrefix { key: key(1, 2, 0) })
+    );
+    partitions[0].deleted_up_to_offset = 39;
+    let manifest = Manifest::new(identity(), catalog(), partitions).expect("trimmed prefix");
+    let partition = key(1, 2, 0);
+    let chunk = chunk(
+        &manifest,
+        partition,
+        0,
+        genesis(manifest.digest, partition),
+        40,
+        3,
+    );
+    let record = final_manifest(&manifest, &chunk, &offsets(&manifest, partition));
+    assert_eq!(record.validate(&manifest), Ok(()));
+    let signed = record.fence_root().expect("root");
+    for (index, retained) in [
+        (
+            1,
+            RetainedRange::Emptied {
+                next_offset: MessageOffset(5),
+            },
+        ),
+        (2, RetainedRange::NeverWritten),
+        (
+            2,
+            RetainedRange::Emptied {
+                next_offset: MessageOffset(13),
+            },
+        ),
+    ] {
+        let mut moved = record.clone();
+        moved.partitions[index].retained = retained;
+        let moved = FinalManifest::new(moved.manifest, moved.partitions, moved.totals, moved.root);
+        assert_eq!(
+            moved.validate(&manifest),
+            Err(RecordError::FinalMismatch {
+                key: moved.partitions[index].key
+            }),
+            "{retained:?}"
+        );
+        assert_ne!(moved.fence_root().expect("root"), signed, "{retained:?}");
+    }
+}
+
+#[test]
 fn given_a_chain_that_did_not_reach_the_final_end_when_finishing_should_refuse_it() {
     let manifest = manifest();
     let partition = key(1, 2, 0);

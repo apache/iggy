@@ -23,7 +23,6 @@ import (
 	"math"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 )
@@ -123,12 +122,10 @@ func itShouldSuccessfullyUpdateTopic(streamId uint32, topicId uint32, expectedNa
 	itShouldNotReturnError(err)
 }
 
-func itShouldSuccessfullyDeleteTopic(streamId uint32, topicId uint32, client iggcon.Client) {
-	streamIdentifier, _ := iggcon.NewIdentifier(streamId)
-	topicIdentifier, _ := iggcon.NewIdentifier(topicId)
+func itShouldNotFindTopic(streamIdentifier, topicIdentifier iggcon.Identifier, client iggcon.Client) {
 	topic, err := client.GetTopic(context.Background(), streamIdentifier, topicIdentifier)
 
-	itShouldReturnSpecificError(err, ierror.ErrTopicIdNotFound)
+	itShouldNotReturnError(err)
 	ginkgo.It("should not return topic", func() {
 		gomega.Expect(topic).To(gomega.BeNil())
 	})

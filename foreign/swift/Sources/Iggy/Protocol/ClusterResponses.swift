@@ -58,7 +58,7 @@ extension Responses {
                 throw IggyError(.invalidFormat)
             }
             let placement = try extended && reader.flag() ? reader.placementStatus() : nil
-            let metadata = try extended && reader.flag() ? reader.metadataTransition() : nil
+            let metadata = try extended && reader.flag() ? reader.metadataTransition(version: version) : nil
             let activation = activating ? try reader.activationStatus() : nil
             if kind == .unknown { try reader.skipMigrationStatus() }
             let groups = try page(body[reader.offset...]) { try $0.groupProgress(extended: extended, activating: activating) }
@@ -179,10 +179,27 @@ private extension ByteReader {
         }
     }
 
-    mutating func metadataTransition() throws -> ClusterMetadataTransition {
-        try ClusterMetadataTransition(
-            phase: code(), targetEpoch: readUInt64(), sourceVoters: nodes(), targetVoters: nodes(), primaryNode: node(), stagedNodes: nodes(),
-            cutOp: readUInt64(), confirmOp: readUInt64())
+    mutating func metadataTransition(version: ProtocolVersion) throws -> ClusterMetadataTransition {
+        let phase: ClusterGroupMovePhase = try code()
+        let targetEpoch = try readUInt64()
+        let sourceVoters = try nodes()
+        let targetVoters = try nodes()
+        let primaryNode = try node()
+        let stagedNodes = try nodes()
+        let cutOp = try readUInt64()
+        let confirmOp = try readUInt64()
+        let requiredVoters: UInt8
+        let missingVoters: [UInt8]
+        if version >= .supervisedMigration {
+            requiredVoters = try readUInt8()
+            missingVoters = try nodes()
+        } else {
+            requiredVoters = 0
+            missingVoters = []
+        }
+        return ClusterMetadataTransition(
+            phase: phase, targetEpoch: targetEpoch, sourceVoters: sourceVoters, targetVoters: targetVoters, primaryNode: primaryNode,
+            stagedNodes: stagedNodes, cutOp: cutOp, confirmOp: confirmOp, requiredVoters: requiredVoters, missingVoters: missingVoters)
     }
 
     mutating func activationStatus() throws -> ClusterActivationStatus {

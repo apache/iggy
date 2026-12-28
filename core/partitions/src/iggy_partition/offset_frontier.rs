@@ -31,18 +31,30 @@ use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 #[cfg(any(test, feature = "simulator"))]
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyByteSize};
+use journal::local_gate::LocalGate;
 use journal::superblock::{
     SUPERBLOCK_RETRY_BACKOFF_BASE_MICROS, SUPERBLOCK_RETRY_BACKOFF_MAX_MICROS,
     SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
 };
 use message_bus::MessageBus;
 use server_common::Message;
-
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 #[cfg(any(test, feature = "simulator"))]
 use tracing::error;
+
+pub(super) fn start_install_superblock<SB: SuperblockStore + 'static>(
+    superblock: Rc<SB>,
+    gate: Rc<LocalGate>,
+    state: consensus::VsrState,
+) -> crate::state_transfer::InlineInstallJob {
+    Box::pin(async move {
+        let _guard = gate.acquire().await;
+        let job = crate::io::SuperblockIoJob { superblock, state };
+        crate::PartitionIoResult::Superblock(job.execute().await)
+    })
+}
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -54,7 +66,7 @@ where
     /// already says. Held messages, NOT [`Self::mint_frontier`], which stands a
     /// lease block above them after a reservation-seeded boot and names none of
     /// them.
-    fn advanced_frontier(&self, claim: u64) -> u64 {
+    pub(crate) fn advanced_frontier(&self, claim: u64) -> u64 {
         claim
             .max(self.held_offset_frontier())
             .max(self.durable_offset_frontier.get())
@@ -157,7 +169,32 @@ where
         if self.superblock_write_is_backed_off() && !intent.final_write() {
             return false;
         }
-        self.write_superblock_locked(superblock, intent).await
+        self.write_superblock_locked(&superblock.store, intent)
+            .await
+    }
+
+    pub(crate) const fn has_install_superblock(&self) -> bool {
+        self.superblock.is_some()
+    }
+
+    pub(crate) fn capture_isolated_install_frontier(
+        &self,
+        frontier: u64,
+    ) -> Result<Option<crate::state_transfer::InlineInstallJob>, ()> {
+        let Some(superblock) = self.superblock.as_ref() else {
+            return Ok(None);
+        };
+        if self.superblock_write_is_backed_off() {
+            return Err(());
+        }
+        // This runs only without a dispatcher, after the previous inline
+        // job settled. Own the gate so a caller cancellation keeps the
+        // single-writer lease with the job.
+        Ok(Some((superblock.start_install)(
+            Rc::clone(&superblock.store),
+            Rc::clone(&self.superblock_lock),
+            self.superblock_state(SuperblockIntent::Install(frontier)),
+        )))
     }
 
     /// Write `intent` under `superblock_lock`. The caller owns the backoff gate.
@@ -174,7 +211,7 @@ where
         self.accept_superblock(result, inside_backoff_window)
     }
 
-    pub(super) fn accept_superblock(
+    pub(crate) fn accept_superblock(
         &self,
         result: crate::io::SuperblockIoResult,
         inside_backoff_window: bool,
@@ -441,7 +478,20 @@ where
         self.ensure_materialization_recovery();
     }
 
-    /// Capture the ideal-storage simulator's durable state at process loss.
+    /// Whether no job and no WAL write of this partition runs, so a simulator
+    /// can unmount it and open its stores again.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn writers_idle(&self) -> bool {
+        !self.io_active.has_work()
+            && self
+                .persistence
+                .as_ref()
+                .is_none_or(|persistence| persistence.is_quiescent())
+    }
+
+    /// Capture the ideal-storage simulator's durable state at process loss, or
+    /// when its node unmounts it.
     #[cfg(any(test, feature = "simulator"))]
     pub fn take_retained_state(&mut self) -> crate::RetainedPartitionState {
         crate::RetainedPartitionState {
@@ -491,11 +541,15 @@ where
         reason = "a retained image whose retry protection `install_watermarks` refuses is a \
                   harness bug, and the `# Panics` section names it"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one restore of every field of `RetainedPartitionState`"
+    )]
     pub fn adopt_retained_log(&mut self, state: crate::RetainedPartitionState) {
         self.invalidate_poll_history();
         let crate::RetainedPartitionState {
             log,
-            head_op: _,
+            head_op,
             applied_op: _,
             prepare_checksum: _,
             retry_capacity,
@@ -533,6 +587,7 @@ where
             });
         }
         self.log = log;
+        self.observe_restored_timestamp(head_op);
         self.consumer_group_owners = consumer_group_owners;
         self.history_transition = history_transition;
         self.owner_retirement = owner_retirement;
@@ -611,7 +666,7 @@ where
             && matches!(persistence.certified_log_view(), None | Some(0));
         // As the open path fences the missing history of a barred member.
         if empty_wal
-            && self.consensus.replica_count() > 1
+            && (self.consensus.replica_count() > 1 || self.consensus.is_learner())
             && !self.consensus.recovery_election_allowed()
         {
             self.materialization_missing = true;
@@ -981,7 +1036,9 @@ where
             let Some(superblock) = self.superblock.as_ref() else {
                 return true;
             };
-            return self.write_superblock_locked(superblock, intent).await;
+            return self
+                .write_superblock_locked(&superblock.store, intent)
+                .await;
         }
         self.complete_superblock_intent(intent).await
     }

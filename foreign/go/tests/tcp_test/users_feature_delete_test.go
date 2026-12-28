@@ -34,7 +34,7 @@ var _ = ginkgo.Describe("DELETE USER:", func() {
 			err := client.DeleteUser(context.Background(), userIdentifier)
 
 			itShouldNotReturnError(err)
-			itShouldSuccessfullyDeleteUser(userId, client)
+			itShouldNotFindUser(userIdentifier, client)
 		})
 	})
 

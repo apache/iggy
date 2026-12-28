@@ -15,17 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable};
+use crate::migration_frame::PartitionReceipt;
+use crate::{
+    ConsumerAttachment, IggyShard, LifecycleFrame, MetadataSubmit, RestorableMetadataStm,
+    ShardFrame, ShardsTable, bus_timeout, channel,
+};
 use consensus::{MetadataHandle, PartitionsHandle};
-use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_binary_protocol::{Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader};
+use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::ActivationGroupKey;
 use metadata::stm::migration::{
-    ExportPhase, FrozenGroup, ImportPhase, MigrationOperation, MigrationRole,
+    ExportPhase, FrozenGroup, ImportPhase, LocalUnseal, MigrationOperation, MigrationRole,
 };
 use metadata::stm::stream::Partition;
 use partitions::IggyPartition;
@@ -43,6 +48,8 @@ const REPEAT_INTERVAL: Duration = Duration::from_millis(250);
 pub struct MigrationSealCoordinator {
     pass: Option<(u64, bool, Instant)>,
     partition_slot: usize,
+    unseal_ack_slot: usize,
+    unseal_ack_retry: Option<Instant>,
 }
 
 /// What this shard does next for one frozen partition it hosts.
@@ -74,6 +81,65 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
+    /// Ask the partition owner for an existing reply without submitting a write.
+    ///
+    /// # Errors
+    /// Returns the migration refusal for a cache miss or a transient error if the owner cannot answer.
+    pub async fn migration_receipt(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        attachment: Option<ConsumerAttachment>,
+        budget: Duration,
+    ) -> Result<Message<ReplyHeader>, IggyError> {
+        let namespace = IggyNamespace::from_raw(request.header().group);
+        let sender = self
+            .read_owner(namespace)
+            .and_then(|target| self.senders.get(usize::from(target)))
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let (reply, answer) = channel(1);
+        let frame = LifecycleFrame::MigrationReceipt(PartitionReceipt {
+            request,
+            attachment,
+            reply,
+        });
+        sender
+            .try_send(ShardFrame::lifecycle(frame))
+            .map_err(|_| IggyError::TransientNotAccepted)?;
+        match bus_timeout(&self.bus, budget, answer.recv()).await {
+            Some(Ok(result)) => result,
+            Some(Err(_)) | None => Err(IggyError::TransientNotAccepted),
+        }
+    }
+
+    pub(super) async fn on_migration_receipt(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        attachment: Option<ConsumerAttachment>,
+    ) -> Result<Message<ReplyHeader>, IggyError> {
+        let header = request.header();
+        let namespace = IggyNamespace::from_raw(header.group);
+        let committed = self
+            .stored_partition_revision(namespace)
+            .ok_or(IggyError::TransientNotAccepted)?;
+        if self.plane.partitions().is_tombstoned(&namespace) {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        self.authorize_partition_write(&request, attachment.as_ref())?;
+        if let Some(attachment) = attachment {
+            self.validate_partition_readiness(namespace, &attachment.metadata)?;
+        }
+        let partition = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .filter(|partition| partition.created_revision() == committed)
+            .ok_or(IggyError::TransientNotAccepted)?;
+        partition
+            .migration_receipt(request)
+            .await
+            .ok_or(IggyError::ClusterOperationActive)
+    }
+
     /// Seal every frozen partition this node holds while an export seals,
     /// report each durable seal, and unseal them after an abort.
     #[expect(
@@ -140,17 +206,19 @@ where
                         }
                         if operation.import().is_some() {
                             Some(SealStep::Fence { node, target })
-                        } else if partitions
-                            .get_by_ns(&namespace)
-                            .is_some_and(|copy| copy.migration_has_producers(target))
-                        {
+                        } else if partitions.get_by_ns(&namespace).is_some_and(|copy| {
+                            copy.migration_has_producers(target)
+                                && (!state.cluster.migration.transfers_producers()
+                                    || !copy.migration_producers_fit())
+                        }) {
                             (group.producer_slots & bit == 0)
                                 .then_some(SealStep::ProducerState { node, target })
                         } else {
                             Some(SealStep::Seal { node, target })
                         }
                     } else {
-                        group.unsealed_op.is_none().then_some(SealStep::Unseal {
+                        let bit = 1u32.checked_shl(u32::from(member.slot)).unwrap_or(0);
+                        (group.unsealed_slots & bit == 0).then_some(SealStep::Unseal {
                             node: member.slot,
                             target,
                         })
@@ -174,6 +242,82 @@ where
                     self.migration_unseal_partition(node, target).await;
                 }
             }
+        }
+        self.report_pending_unseal_acks(disk);
+    }
+
+    fn report_pending_unseal_acks(&self, disk: iggy_common::StorageIncarnation) {
+        let node = self.partition_consensus.self_replica_id;
+        if !self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.has_pending_unseal_acks())
+        {
+            return;
+        }
+        let now = self.bus.monotonic_now();
+        let partitions = self.plane.partitions();
+        let start = {
+            let mut coordinator = self.migration_seal.borrow_mut();
+            if coordinator.unseal_ack_slot == 0
+                && coordinator
+                    .unseal_ack_retry
+                    .is_some_and(|retry| now < retry)
+            {
+                return;
+            }
+            if coordinator.unseal_ack_slot == 0 {
+                coordinator.unseal_ack_retry = Some(now + REPEAT_INTERVAL);
+            }
+            let start = coordinator.unseal_ack_slot;
+            let next = start + PARTITION_BATCH;
+            coordinator.unseal_ack_slot = if next < partitions.slot_count() {
+                next
+            } else {
+                0
+            };
+            start
+        };
+        let local: Vec<LocalUnseal> = partitions
+            .slot_namespaces(start, PARTITION_BATCH)
+            .into_iter()
+            .flatten()
+            .filter_map(|namespace| {
+                let partition = partitions.get_by_ns(&namespace)?;
+                if !partition.local_state_machines_current() {
+                    return None;
+                }
+                let unsealed = partition.migration_unsealed()?;
+                Some(LocalUnseal {
+                    namespace: namespace.inner(),
+                    incarnation: partition.created_revision(),
+                    operation_id: unsealed.operation_id,
+                    op: unsealed.op,
+                })
+            })
+            .collect();
+        if local.is_empty() {
+            return;
+        }
+        let pending = self.plane.metadata().mux_stm.streams().read(|state| {
+            state
+                .cluster
+                .migration
+                .pending_unseal_acks_for(node, disk, &local, PARTITION_BATCH)
+        });
+        for (operation_id, key, unseal_op) in pending {
+            self.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::MigrationUnsealed {
+                    operation_id,
+                    namespace: key.namespace,
+                    incarnation: key.incarnation,
+                    configuration_epoch: key.configuration_epoch,
+                    node,
+                    unseal_op,
+                },
+            ));
         }
     }
 
@@ -297,7 +441,7 @@ where
             let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
                 return;
             };
-            if !partition.state_machines_current() {
+            if !partition.local_state_machines_current() {
                 return;
             }
             if let Some(unsealed) = partition
@@ -363,6 +507,48 @@ where
                     }
                 })
         })
+    }
+
+    pub(super) fn admits_evicted_migration_repair(&self, prepare: &Message<PrepareHeader>) -> bool {
+        let header = prepare.header();
+        if header.operation != Operation::StateMachineCommand
+            || header.client != AUTO_COMMIT_CLIENT_ID
+            || header.checksum == 0
+            || header.checksum_body == 0
+        {
+            return false;
+        }
+        let Ok(command) = MachineCommand::decode(prepare.body()) else {
+            return false;
+        };
+        let Some(target) = MigrationSealTarget::from_command(command) else {
+            return false;
+        };
+        let group = ActivationGroupKey {
+            namespace: header.group,
+            incarnation: header.partition_incarnation,
+            configuration_epoch: header.configuration_epoch,
+        };
+        if target.namespace != group.namespace
+            || target.incarnation != group.incarnation
+            || target.configuration_epoch != group.configuration_epoch
+        {
+            return false;
+        }
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
+            return false;
+        };
+        header.cluster == partition.consensus().cluster()
+            && header.configuration_epoch <= partition.consensus().configuration_epoch()
+            && partition
+                .repair()
+                .is_some_and(|session| header.op <= session.commit_to_op)
+            && self.plane.metadata().mux_stm.streams().read(|state| {
+                let migration = &state.cluster.migration;
+                migration.operation(target.operation_id).is_none()
+                    && !migration.issued_unseal(target.operation_id, group)
+            })
     }
 }
 

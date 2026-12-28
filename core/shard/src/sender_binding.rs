@@ -19,7 +19,8 @@ use crate::commit_batch;
 use crate::metrics::{frame_drop_reason, frame_drop_variant};
 use crate::{IggyShard, ParkProvenance, RestorableMetadataStm, ShardsTable};
 use consensus::{
-    GroupRole, MetadataHandle, PartitionsHandle, ReplicaSet, VsrConsensus, configuration_installs,
+    Consensus, GroupRole, MetadataHandle, PartitionsHandle, ReplicaSet, VsrConsensus,
+    configuration_installs,
 };
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitReplyEntry, Operation, PrepareHeader, PrepareProgressHeader,
@@ -53,6 +54,8 @@ pub enum Delivery {
     RefusedProbe { members: ReplicaSet, view: u32 },
     /// To the pulls a learner may make, answered at its link's node.
     LearnerPull,
+    /// A learner confirms staging without contributing a voter acknowledgement.
+    LearnerProgress { through: u64 },
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -81,6 +84,9 @@ where
             && !self.installed_after(Some(consensus), group, origin.queued_at, origin.link_node)
             && let Some(epoch) = message.sender_epoch()
         {
+            if epoch > consensus.configuration_epoch() {
+                self.note_node_past_metadata_epoch(origin.link_node);
+            }
             match &message {
                 MessageBag::RepairRangeReply(reply)
                     if epoch > consensus.configuration_epoch()
@@ -118,7 +124,7 @@ where
                         inner
                             .cluster
                             .removed_metadata_voter(origin.link_node)
-                            .is_some_and(|record| record.source.epoch == epoch)
+                            .is_some_and(|record| epoch <= record.source.epoch)
                     });
                     if leaving {
                         let probe = consensus.storage_view_probe().into_generic().into_frozen();
@@ -146,6 +152,15 @@ where
         match delivery {
             Delivery::LearnerPull => {
                 self.on_learner_pull(message, origin.link_node).await;
+            }
+            Delivery::LearnerProgress { through } => {
+                if let Some(partition) = self
+                    .plane
+                    .partitions()
+                    .get_by_ns(&IggyNamespace::from_raw(group))
+                {
+                    partition.note_staged(origin.link_node, through);
+                }
             }
             Delivery::Group => {
                 let provenance = self.parked_prepare_origin(&message, origin);
@@ -193,7 +208,7 @@ where
     /// Where a frame from a replica link goes, `None` when it is dropped. A
     /// voter frame must name the member index its link's node holds, so no
     /// node can vote or acknowledge in another member's slot. A learner may
-    /// only pull. Frames that name a node id must name the link's node.
+    /// pull and confirm its applied partition history.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "`MessageBag` has 25 variants; only a `Prepare` binds to the primary of its \
@@ -231,12 +246,7 @@ where
         }
         if let Some(epoch) = message.sender_epoch() {
             let local = consensus.configuration_epoch();
-            let metadata = self
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .is_some_and(|metadata| metadata.group() == group);
+            let metadata = group == METADATA_GROUP;
             if metadata
                 && epoch < local
                 && let MessageBag::PrepareProgress(probe) = message
@@ -260,12 +270,12 @@ where
                     })
                 });
             }
-            // A node that missed the metadata cut repairs up to it from the
-            // voters that already entered the next epoch.
+            // A node that missed the metadata cut (including a removed source
+            // voter learning its removal) repairs up to it from the voters that
+            // already entered a newer epoch.
             if metadata && epoch < local && is_learner_pull(message) {
-                return consensus
-                    .role_of(link_node)
-                    .is_some()
+                return self
+                    .follows_metadata_history(consensus, link_node, epoch)
                     .then_some(Delivery::LearnerPull);
             }
             if metadata
@@ -301,15 +311,33 @@ where
                 };
                 bound.then_some(Delivery::Group)
             }
-            Some(GroupRole::Learner { .. }) => {
-                is_learner_pull(message).then_some(Delivery::LearnerPull)
-            }
+            Some(GroupRole::Learner { .. }) => Self::learner_delivery(consensus, message),
             None => None,
         };
         if !self.bound_or_dropped(delivery.is_some(), message, link_node) {
             return None;
         }
         delivery
+    }
+
+    fn learner_delivery(consensus: &VsrConsensus<B>, message: &MessageBag) -> Option<Delivery> {
+        let MessageBag::PrepareProgress(reply) = message else {
+            return is_learner_pull(message).then_some(Delivery::LearnerPull);
+        };
+        let header = reply.header();
+        (header.group != METADATA_GROUP
+            && consensus.is_normal()
+            && consensus.is_primary()
+            && header.kind == PrepareProgressHeader::REPLY
+            && header.replica == u8::MAX
+            && header.cluster == consensus.cluster()
+            && header.partition_incarnation == consensus.partition_incarnation()
+            && header.view == consensus.view()
+            && header.ready == 1
+            && header.received_op <= consensus.commit_min())
+        .then_some(Delivery::LearnerProgress {
+            through: header.received_op,
+        })
     }
 
     #[expect(
@@ -325,7 +353,8 @@ where
         epoch: u64,
     ) -> bool {
         if self
-            .metadata_cut_pull
+            .metadata_cut
+            .pull
             .get()
             .is_none_or(|pull| pull.node != link_node || pull.transfer_epoch != Some(epoch))
         {
@@ -350,10 +379,7 @@ where
                 .metadata_transfer
                 .borrow()
                 .as_ref()
-                .is_some_and(|session| {
-                    session.nonce == nonce
-                        && consensus.members().node(session.peer) == Some(link_node)
-                })
+                .is_some_and(|session| session.nonce == nonce && session.node == link_node)
     }
 
     #[expect(

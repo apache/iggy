@@ -27,6 +27,7 @@ fn given_no_certificate_when_selecting_target_should_refuse() {
 fn given_a_selected_source_when_granting_should_refuse() {
     let source = MigrationStepState {
         intent: MigrationIntent {
+            deadline_us: None,
             generation: PlanGeneration(1),
             step: StepNumber(7),
             request: RequestKey(1),
@@ -34,6 +35,7 @@ fn given_a_selected_source_when_granting_should_refuse() {
             effect: MigrationEffect::SelectSource,
         },
         outcome: Some(MigrationOutcome::Source),
+        dispatched: true,
     };
     assert!(MigrationEffect::Grant.admit(&[source]).is_err());
 }
@@ -73,6 +75,7 @@ fn given_a_retention_policy_when_planning_should_refuse_before_copy() {
 #[test]
 fn given_a_pending_capture_when_admitting_should_only_abort_a_confirmed_operation() {
     let intent = MigrationIntent {
+        deadline_us: None,
         generation: PlanGeneration(1),
         step: StepNumber(2),
         request: RequestKey(2),
@@ -82,6 +85,7 @@ fn given_a_pending_capture_when_admitting_should_only_abort_a_confirmed_operatio
     let mut history = [
         MigrationStepState {
             intent: MigrationIntent {
+                deadline_us: None,
                 generation: PlanGeneration(1),
                 step: StepNumber(1),
                 request: RequestKey(1),
@@ -89,10 +93,12 @@ fn given_a_pending_capture_when_admitting_should_only_abort_a_confirmed_operatio
                 effect: MigrationEffect::Reserve,
             },
             outcome: Some(MigrationOutcome::Reserved),
+            dispatched: true,
         },
         MigrationStepState {
             intent: intent.clone(),
             outcome: None,
+            dispatched: true,
         },
     ];
     for outcome in [

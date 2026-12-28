@@ -49,6 +49,7 @@ import tools.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 class SystemHttpClient implements SystemClient {
 
@@ -121,9 +122,9 @@ class SystemHttpClient implements SystemClient {
     }
 
     @Override
-    public ClientInfoDetails getClient(Long clientId) {
+    public Optional<ClientInfoDetails> getClient(Long clientId) {
         var request = httpClient.prepareGetRequest(CLIENTS + "/" + clientId);
-        return httpClient.execute(request, ClientInfoDetails.class);
+        return httpClient.executeWithOptionalResponse(request, ClientInfoDetails.class);
     }
 
     @Override

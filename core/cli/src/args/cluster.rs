@@ -20,7 +20,7 @@ use clap::{ArgGroup, Args, Subcommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{
     AdvertisedAddress, ClusterNodeId, ClusterRequestId, ClusterUid, IggyDuration, JoinGrantSecret,
-    MAX_ADMISSION_TTL_US, MigrationDigest, MigrationId, ReplicaEndpointError,
+    MAX_ADMISSION_TTL_US, MigrationDigest, MigrationId, MigrationSignature, ReplicaEndpointError,
 };
 use std::net::IpAddr;
 
@@ -137,8 +137,9 @@ pub enum ClusterAction {
     /// Export this cluster to another cluster
     ///
     /// Examples
-    ///  iggy cluster migration begin 000000000000000000000000000000bb 1
-    ///  iggy cluster migration seal 12
+    ///  iggy cluster migration begin 000000000000000000000000000000bb 1 --verifier VERIFIER
+    ///  iggy cluster migration seal 12 --deadline-us 1800000000000000
+    ///  iggy cluster migration grant 12 --evidence DIGEST --final-manifest DIGEST --target-root DIGEST --proof SIGNATURE
     ///  iggy cluster migration abort 12
     ///  iggy cluster migration attest 12 CHALLENGE --node 1
     #[clap(verbatim_doc_comment, subcommand)]
@@ -151,7 +152,7 @@ pub enum ClusterMigrationAction {
     /// Freeze the catalog and start an export to the target cluster
     Begin(ClusterMigrationBeginArgs),
     /// Seal every partition of an export, stopping application writes
-    Seal(ClusterMigrationStepArgs),
+    Seal(ClusterMigrationSealArgs),
     /// Grant a sealed export to the prepared target cluster
     Grant(ClusterMigrationGrantArgs),
     /// Abort an export and unseal every partition
@@ -164,6 +165,9 @@ pub enum ClusterMigrationAction {
 #[derive(Debug, Clone, Args)]
 #[command(group = ArgGroup::new("migration_retry").arg("request_id").requires("migration_id"))]
 pub struct ClusterMigrationBeginArgs {
+    /// Ed25519 public key for the preparation proof, 64 hex characters
+    #[clap(long)]
+    pub(crate) verifier: MigrationDigest,
     /// Uid of the target cluster, 32 hex characters
     pub(crate) target_cluster: ClusterUid,
     /// Attempt number, above every finished attempt of this cluster
@@ -171,6 +175,18 @@ pub struct ClusterMigrationBeginArgs {
     /// Identity of the migration, 32 hex characters, generated when absent
     #[clap(long)]
     pub(crate) migration_id: Option<MigrationId>,
+    #[clap(flatten)]
+    pub(crate) retry: ClusterMigrationRetryArgs,
+}
+
+/// Arguments for sealing an export.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterMigrationSealArgs {
+    /// Id of the export operation
+    pub(crate) operation_id: u64,
+    /// Absolute write-pause deadline in Unix microseconds
+    #[clap(long)]
+    pub(crate) deadline_us: Option<u64>,
     #[clap(flatten)]
     pub(crate) retry: ClusterMigrationRetryArgs,
 }
@@ -187,6 +203,9 @@ pub struct ClusterMigrationStepArgs {
 /// Arguments for the grant of an export.
 #[derive(Debug, Clone, Args)]
 pub struct ClusterMigrationGrantArgs {
+    /// Signature of the destination preparation, 128 hex characters
+    #[clap(long)]
+    pub(crate) proof: MigrationSignature,
     /// Id of the export operation
     pub(crate) operation_id: u64,
     /// Digest of the archived grant evidence, 64 hex characters
@@ -733,11 +752,14 @@ mod tests {
     #[test]
     fn given_a_migration_begin_retry_when_parsing_should_require_the_original_migration_id() {
         const TARGET: &str = "000000000000000000000000000000bb";
+        const VERIFIER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
         let retry = [
             "migration",
             "begin",
             TARGET,
             "1",
+            "--verifier",
+            VERIFIER,
             "--request-id",
             REQUEST_ID,
             "--expected-revision",
@@ -764,11 +786,14 @@ mod tests {
     fn given_migration_steps_when_parsing_should_keep_the_operation_and_its_retry_identity() {
         const TARGET: &str = "000000000000000000000000000000bb";
         const DIGEST: &str = "0101010101010101010101010101010101010101010101010101010101010101";
-        let begin_action = parse(&["migration", "begin", TARGET, "3"]).expect("a begin parses");
+        const PROOF: &str = "02020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202";
+        let begin_action = parse(&["migration", "begin", TARGET, "3", "--verifier", DIGEST])
+            .expect("a begin parses");
         let ClusterAction::Migration(ClusterMigrationAction::Begin(begin)) = begin_action else {
             panic!("expected migration begin, got {begin_action:?}");
         };
         assert_eq!(begin.target_cluster.to_string(), TARGET);
+        assert_eq!(begin.verifier.to_string(), DIGEST);
         assert_eq!(begin.generation, 3);
         assert!(begin.migration_id.is_none());
         assert!(begin.retry.request_id.is_none());
@@ -777,6 +802,8 @@ mod tests {
             "migration",
             "seal",
             "12",
+            "--deadline-us",
+            "1800000000000000",
             "--request-id",
             REQUEST_ID,
             "--expected-revision",
@@ -787,8 +814,12 @@ mod tests {
             panic!("expected migration seal, got {seal_action:?}");
         };
         assert_eq!(
-            (seal.operation_id, seal.retry.expected_revision),
-            (12, Some(42))
+            (
+                seal.operation_id,
+                seal.deadline_us,
+                seal.retry.expected_revision
+            ),
+            (12, Some(1_800_000_000_000_000), Some(42))
         );
 
         let grant_action = parse(&[
@@ -801,12 +832,15 @@ mod tests {
             DIGEST,
             "--target-root",
             DIGEST,
+            "--proof",
+            PROOF,
         ])
         .expect("a grant parses");
         let ClusterAction::Migration(ClusterMigrationAction::Grant(grant)) = grant_action else {
             panic!("expected migration grant, got {grant_action:?}");
         };
         assert_eq!(grant.target_root.to_string(), DIGEST);
+        assert_eq!(grant.proof.to_string(), PROOF);
 
         let attest_action = parse(&["migration", "attest", "12", DIGEST, "--node", "1"])
             .expect("an attestation parses");
@@ -816,9 +850,21 @@ mod tests {
         assert_eq!((attest.operation_id, u8::from(attest.node)), (12, 1));
 
         for refused in [
-            &["migration", "begin", "bb", "3"][..],
+            &["migration", "begin", "bb", "3", "--verifier", DIGEST][..],
+            &["migration", "begin", TARGET, "3"],
             &["migration", "seal", "12", "--request-id", REQUEST_ID],
             &["migration", "grant", "12", "--evidence", DIGEST],
+            &[
+                "migration",
+                "grant",
+                "12",
+                "--evidence",
+                DIGEST,
+                "--final-manifest",
+                DIGEST,
+                "--target-root",
+                DIGEST,
+            ],
             &["migration", "attest", "12", "01", "--node", "1"],
             &["migration", "attest", "12", DIGEST],
         ] {

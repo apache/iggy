@@ -223,6 +223,119 @@ fn given_a_static_replacement_whose_store_fails_should_put_the_old_member_back()
     );
 }
 
+/// The leader got the new member id in its roster, so its assignment for `i-b` names that id,
+/// whether or not the takeover was stored.
+#[test]
+fn given_a_generation_formed_during_a_takeover_store_when_the_store_ends_should_keep_the_new_id() {
+    let config = config();
+    for stored in [Ok(()), Err(ERROR_COORDINATOR_NOT_AVAILABLE)] {
+        let mut groups = Groups::new();
+        let now = Instant::now();
+        let (leader, _) = stable_static_pair(&mut groups, &config, &["x"], now);
+        let returning = static_join("", "i-b", &["x"]);
+        let JoinStep::Store(_, replacement) =
+            join_or_store_step(&mut groups, &config, &returning, now, true)
+        else {
+            panic!("a replacement in Stable is stored first");
+        };
+        let closed = now + Duration::from_secs(6);
+        let formed = close_window_without_follower(&mut groups, &config, &leader, now, closed);
+        let new_id = formed
+            .members
+            .iter()
+            .find(|member| member.group_instance_id == Some(instance("i-b")))
+            .map(|member| member.member_id.clone())
+            .expect("an absent static member stays in the roster");
+
+        let answered = finish_replacement(
+            &mut groups,
+            &group_id(),
+            replacement,
+            stored,
+            ERROR_UNKNOWN_MEMBER_ID,
+            closed,
+        );
+
+        let assign = SyncRequest {
+            assignments: vec![
+                (leader.clone(), Bytes::from_static(b"a-2")),
+                (new_id.clone(), Bytes::from_static(b"b-2")),
+            ],
+            ..static_sync(&leader, "i-a", formed.generation_id)
+        };
+        assert_eq!(
+            error_of_sync(&sync_step(&mut groups, &config, &assign, closed)),
+            ERROR_NONE
+        );
+        let member = if let Err(refusal) = stored {
+            assert_eq!(answered.error, refusal);
+            assert!(answered.member_id.is_empty());
+            joined(join_step(&mut groups, &config, &returning, closed))
+        } else {
+            assert_eq!(answered.member_id, new_id);
+            answered
+        };
+        assert_eq!(member.error, ERROR_NONE);
+        assert_eq!(member.generation_id, formed.generation_id);
+        let Step::Respond(synced) = sync_step(
+            &mut groups,
+            &config,
+            &static_sync(&member.member_id, "i-b", member.generation_id),
+            closed,
+        ) else {
+            panic!("a Stable sync answers at once");
+        };
+        assert_eq!(synced.assignment, Bytes::from_static(b"b-2"));
+    }
+}
+
+#[test]
+fn given_a_rebalance_opened_during_a_takeover_store_when_the_store_ends_should_ask_for_a_new_join()
+{
+    let config = config();
+    for stored in [Ok(()), Err(ERROR_COORDINATOR_NOT_AVAILABLE)] {
+        let mut groups = Groups::new();
+        let now = Instant::now();
+        let (leader, _) = stable_static_pair(&mut groups, &config, &["x"], now);
+        let generation = groups[&group_id()].generation_id;
+        let returning = static_join("", "i-b", &["x"]);
+        let JoinStep::Store(_, replacement) =
+            join_or_store_step(&mut groups, &config, &returning, now, true)
+        else {
+            panic!("a replacement in Stable is stored first");
+        };
+        let parked = join_step(
+            &mut groups,
+            &config,
+            &static_join(leader.as_str(), "i-a", &["x"]),
+            now,
+        );
+        assert!(matches!(parked, Step::Wait { .. }));
+
+        let answered = finish_replacement(
+            &mut groups,
+            &group_id(),
+            replacement,
+            stored,
+            ERROR_UNKNOWN_MEMBER_ID,
+            now,
+        );
+
+        assert_eq!(
+            answered.error,
+            stored.err().unwrap_or(ERROR_UNKNOWN_MEMBER_ID)
+        );
+        assert!(answered.member_id.is_empty());
+        let rejoined = joined(join_step(&mut groups, &config, &returning, now));
+        assert_eq!(rejoined.error, ERROR_NONE);
+        assert_eq!(
+            rejoined.generation_id,
+            generation + 1,
+            "the leader waited for the static member in the open rebalance"
+        );
+    }
+}
+
 #[test]
 fn given_a_static_replacement_taken_over_again_during_its_store_should_be_fenced() {
     let config = config();
@@ -922,6 +1035,37 @@ fn given_a_follower_parked_in_sync_when_the_leader_answers_it_should_survive_the
     let group = &groups[&group_id()];
     assert!(group.members.contains_key(&follower));
     assert_eq!(group.phase, Phase::Stable);
+}
+
+/// Kafka answers the waiting `SyncGroup` of a replaced member with this code, a leader's too.
+#[test]
+fn given_a_static_leader_replaced_during_its_store_when_the_store_ends_should_be_fenced() {
+    let config = config();
+    let mut groups = Groups::new();
+    let now = Instant::now();
+    let leader = joined(join_step(
+        &mut groups,
+        &config,
+        &static_join("", "i-a", &["x"]),
+        now,
+    ));
+    let sync = static_sync(&leader.member_id, "i-a", leader.generation_id);
+    let SyncStep::Store(_, _waiting) = sync_or_store_step(&mut groups, &config, &sync, now, true)
+    else {
+        panic!("the leader's sync is stored first");
+    };
+    let returned = joined(join_step(
+        &mut groups,
+        &config,
+        &static_join("", "i-a", &["x"]),
+        now,
+    ));
+    assert_eq!(returned.generation_id, leader.generation_id + 1);
+
+    let answered = finish_store(&mut groups, &sync, Ok(()), ERROR_UNKNOWN_MEMBER_ID, now);
+
+    assert_eq!(answered.error, ERROR_FENCED_INSTANCE_ID);
+    assert_eq!(groups[&group_id()].phase, Phase::CompletingRebalance);
 }
 
 /// `stable_static_pair` with `i-b` replaced once.

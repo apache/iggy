@@ -10,10 +10,12 @@ The agent calls the generated cxx bridge, `iggy::ffi`, which `foreign/cpp/src/li
 `IggyBlockingClient` in `iggy.hpp` has no `SendMessages`, `Ping` or raw requests. It also cannot share its
 connection with the bridge. So each client of a test is one `iggy::ffi::Client`.
 
-The bridge gives error codes through `ErrorInfo` for writes, logins, polls, readers, consumers, raw requests and
-metadata changes. Other calls give the error message only: `get_stream`, `get_topic`, `get_consumer_group`,
-`get_user`, `describe_options`, `get_cluster_metadata`, `connect`, `disconnect` and `ping`. These reads also fail for
-a missing resource. The agent answers such an error with code 0, which no `IggyError` has, and the message of the SDK.
+The bridge gives the code of an SDK error through `ErrorInfo`. The agent answers an error without an Iggy code, such
+as an argument that the bridge refuses itself, with code 0 and its message. No `IggyError` has code 0.
+
+Six reads return an empty vector for a record that does not exist, because cxx has no `Option`: `get_stream`,
+`get_topic`, `get_consumer_group`, `get_user`, `get_client` and `get_consumer_offset`. The agent answers `null` for
+an empty vector, as the Rust SDK returns `None` there.
 
 ## Build
 

@@ -174,6 +174,7 @@ public sealed class MessageBatchGoldenVectorTests
             new Message(new UInt128(0, 1), "a"u8.ToArray()),
             new Message(new UInt128(0, 2), "b"u8.ToArray())
         };
+        messages[0].Header = messages[0].Header with { OriginTimestamp = 0 };
         messages[1].Header = messages[1].Header with { OriginTimestamp = (ulong)uint.MaxValue + 1 };
 
         Assert.Throws<ArgumentException>(() => TcpContracts.CreateMessage(new byte[1024], Identifier.Numeric(1),

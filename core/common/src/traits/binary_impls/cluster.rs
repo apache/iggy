@@ -48,7 +48,7 @@ use iggy_binary_protocol::responses::cluster::{
 use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
 use iggy_binary_protocol::version::{
-    MIGRATION_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH,
+    MIGRATION_PROTOCOL, RELEASE_ACTIVATION_PROTOCOL, ROUTES_BY_EPOCH, SUPERVISED_MIGRATION_PROTOCOL,
 };
 
 #[async_trait::async_trait]
@@ -269,7 +269,18 @@ async fn manage_cluster<B: BinaryClient>(
     client: &B,
     request: &ManageClusterRequest,
 ) -> Result<ClusterMutation, IggyError> {
-    if request.action.is_migration() {
+    if matches!(
+        request.action,
+        WireClusterAction::BeginMigration {
+            verifier: Some(_),
+            ..
+        } | WireClusterAction::SealMigration {
+            deadline_us: Some(_),
+            ..
+        } | WireClusterAction::DecideMigration { proof: Some(_), .. }
+    ) {
+        require_protocol(client, SUPERVISED_MIGRATION_PROTOCOL)?;
+    } else if request.action.is_migration() {
         require_protocol(client, MIGRATION_PROTOCOL)?;
     } else if matches!(request.action, WireClusterAction::ActivateRelease { .. }) {
         require_protocol(client, RELEASE_ACTIVATION_PROTOCOL)?;

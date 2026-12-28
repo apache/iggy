@@ -19,4 +19,9 @@
 
 package org.apache.iggy.system;
 
-public record ConsumerGroupInfo(Long streamId, Long topicId, Long consumerGroupId) {}
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+public record ConsumerGroupInfo(
+        Long streamId,
+        Long topicId,
+        @JsonProperty("group_id") Long consumerGroupId) {}

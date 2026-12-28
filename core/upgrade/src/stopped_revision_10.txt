@@ -1,1 +1,0 @@
-cluster::partition_move_storage::audit_stopped_three_voter_cluster

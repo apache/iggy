@@ -22,7 +22,7 @@ use crate::{
 use iggy_binary_protocol::consensus::{REJECTION_SECTION_LEN, write_rejection_section};
 use iggy_binary_protocol::{
     CHECKSUM_UNSEALED, Command, ConsensusHeader, GenericHeader, PrepareHeader, PrepareOkHeader,
-    ReplyHeader, RoutedRequestHeader, frame_body,
+    ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
 };
 use message_bus::{MessageBus, SendError};
 use server_common::{
@@ -248,6 +248,8 @@ where
     Ok(consensus.is_acting_primary()
         && !consensus.has_observed_newer_view()
         && !consensus.is_transferring()
+        // A prepare names the view, and a crash before the write lands would lose it.
+        && !consensus.needs_superblock_persist()
         && header.view == consensus.view())
 }
 
@@ -279,27 +281,37 @@ pub fn restamp_prepare_view(
 
 /// Recompute a prepare's integrity fields and report the first that disagrees.
 ///
-/// Everywhere else `checksum` is an opaque token: the pipeline, the merge, and the
-/// repair ingest compare it for equality without asking whether it describes the
-/// bytes it arrived with, so a corrupted frame is admitted whenever its flipped
-/// value satisfies those comparisons, then journaled and re-served to peers.
-///
-/// `frame` is the whole message. The body range comes from [`frame_body`], not the
-/// caller, so no ingress point can verify a different span than the producer sealed.
-/// [`CHECKSUM_UNSEALED`] skips the partition plane, which carries `batch_checksum`
-/// over the same bytes instead.
+/// A message prepare also needs a full batch decode before admission.
 ///
 /// # Errors
 /// Returns a static description of which field failed.
 pub fn verify_prepare_integrity(header: &PrepareHeader, frame: &[u8]) -> Result<(), &'static str> {
+    verify_prepare_header(header)?;
+    verify_prepare_body(header, frame)
+}
+
+/// Check the identity before using any header field for sequencing.
+///
+/// # Errors
+/// Returns an error if a sealed header disagrees with its identity.
+pub fn verify_prepare_header(header: &PrepareHeader) -> Result<(), &'static str> {
     if header.checksum != CHECKSUM_UNSEALED && header.identity_checksum() != header.checksum {
         return Err("prepare header does not match its own checksum");
     }
+    Ok(())
+}
+
+/// Check the body seal after the header passes the admission gates.
+///
+/// Older message prepares have no body seal. All received batches still
+/// require verification of the message checksums and the stamped fields.
+///
+/// # Errors
+/// Returns an error if the body disagrees with its seal.
+pub fn verify_prepare_body(header: &PrepareHeader, frame: &[u8]) -> Result<(), &'static str> {
     if header.checksum_body != 0
-        && u128::from(iggy_common::calculate_checksum(frame_body(
-            frame,
-            header.size,
-        ))) != header.checksum_body
+        && prepare_body_checksum(header.operation, header.client, frame, header.size)
+            != header.checksum_body
     {
         return Err("prepare body does not match its checksum");
     }
@@ -862,20 +874,7 @@ where
 {
     assert_eq!(header.command, Command::Prepare);
 
-    if consensus.status() != Status::Normal {
-        return false;
-    }
-
-    if consensus.is_learner()
-        || consensus.is_transferring()
-        || consensus.view_log_unproven()
-        || !consensus.history_certified()
-        || !consensus.may_acknowledge()
-    {
-        return false;
-    }
-
-    if !is_persisted {
+    if !consensus.sends_prepare_ok() || !is_persisted {
         return false;
     }
 

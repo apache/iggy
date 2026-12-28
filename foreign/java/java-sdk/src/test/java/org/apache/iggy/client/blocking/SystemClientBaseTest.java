@@ -83,7 +83,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public abstract class SystemClientBaseTest extends IntegrationTest {
 
-    private static final long ROOT_USER_ID = 0;
+    protected static final long ROOT_USER_ID = 0;
     private static final int FOLLOW_ATTEMPTS = 100;
     private static final long FOLLOW_INTERVAL_MILLIS = 100;
     private static final List<String> HIDDEN_OPTIONS =
@@ -96,6 +96,15 @@ public abstract class SystemClientBaseTest extends IntegrationTest {
         systemClient = client.system();
 
         login();
+    }
+
+    @Test
+    void shouldFindNoClientOfAnUnknownId() {
+        // when
+        var found = systemClient.getClient(4_000_000_000L);
+
+        // then
+        assertThat(found).isEmpty();
     }
 
     @Test

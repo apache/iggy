@@ -30,6 +30,7 @@ use iggy_binary_protocol::responses::cluster::{
     ClusterOperationResponse, MigrationAttestationResponse, WireMigrationStatus, WireOperationGroup,
 };
 use iggy_binary_protocol::responses::page::PageResponse;
+use iggy_binary_protocol::version::{ROUTES_BY_EPOCH, SUPERVISED_MIGRATION_PROTOCOL};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
@@ -222,6 +223,7 @@ pub fn migration_operation(
                     WireClusterOperationState::InProgress
                 }
                 ImportPhase::Opened => WireClusterOperationState::Completed,
+                ImportPhase::Aborted => WireClusterOperationState::Cancelled,
             },
         ),
     };
@@ -253,16 +255,27 @@ pub(super) fn write_placement(
     node: u8,
     operation: Operation,
     body: &[u8],
+    protocol_version: u32,
 ) -> Result<bool, IggyError> {
     let migration = &state.cluster.migration;
     if migration.refuses(operation) {
         return Err(migration.refusal());
     }
-    if operation == Operation::SendMessages && migration.exporting() && carries_producer(body) {
-        return Err(IggyError::ClusterMigrationProducerState);
+    let partition = state.committed_partition(namespace);
+    if operation == Operation::SendMessages && carries_producer(body) {
+        if migration.exporting() && !migration.transfers_producers() {
+            return Err(IggyError::ClusterMigrationProducerState);
+        }
+        // Pre-0.12.7 clients derive producer IDs as `session << 20`, which can
+        // collide with imported producer history on the destination cluster and
+        // receive a false commit reply without appending.
+        if protocol_version & !ROUTES_BY_EPOCH < SUPERVISED_MIGRATION_PROTOCOL
+            && partition.is_some_and(|partition| state.imported_partition(partition))
+        {
+            return Err(IggyError::ClusterMigrationProducerState);
+        }
     }
-    Ok(state
-        .committed_partition(namespace)
+    Ok(partition
         .and_then(|partition| partition.members)
         .is_none_or(|members| members.member(node).is_some()))
 }

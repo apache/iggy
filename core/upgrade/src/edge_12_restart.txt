@@ -1,1 +1,0 @@
-cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_13_wire_19_should_reopen_all_three_disks

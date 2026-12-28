@@ -23,8 +23,7 @@ use crate::cluster_control::{ClusterControl, SdkClusterControl};
 use crate::journal::MAX_FRAME_BYTES;
 use iggy::prelude::{
     Client, Consumer, Identifier, IdentityInfo, IggyError, IggyExpiry, MessageClient, PollOptions,
-    PollingStrategy, TcpClient, TcpClientConfig, TcpClientReconnectionConfig, TopicClient,
-    UserClient,
+    PollingStrategy, TcpClient, TopicClient, UserClient,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +35,6 @@ const POLL_PAGE: u32 = 1000;
 
 #[derive(Default)]
 pub(super) struct Observations {
-    pub(super) ready: BTreeSet<NodeSlot>,
     pub(super) existing: BTreeSet<NodeSlot>,
     pub(super) sample: Ledger,
     bytes: EncodedSize,
@@ -298,14 +296,7 @@ impl LocalRestartExecutor {
         let client = match observed.clients.entry(endpoint.slot) {
             Entry::Occupied(occupied) => occupied.into_mut(),
             Entry::Vacant(vacant) => {
-                let client = TcpClient::create(Arc::new(TcpClientConfig {
-                    server_address: endpoint.tcp.clone(),
-                    reconnection: TcpClientReconnectionConfig {
-                        enabled: false,
-                        ..TcpClientReconnectionConfig::default()
-                    },
-                    ..TcpClientConfig::default()
-                }))?;
+                let client = TcpClient::create(Arc::new(endpoint.tcp_config()))?;
                 self.canary_call(client.connect()).await?;
                 let _: IdentityInfo = self
                     .canary_call(client.login_user(

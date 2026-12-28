@@ -23,9 +23,12 @@
 //! agent. The result check decodes a result into its canonical type.
 
 use crate::canonical::{
-    ClusterMetadataResult, ConnectionInfoResult, ConsumerGroupResult, IdentityResult,
-    OptionSpecResult, PolledMessagesResult, RawResult, ReceivedMessageResult, StreamDetailsResult,
-    StreamResult, TopicDetailsResult, TopicResult, UserDetailsResult,
+    ClientInfoDetailsResult, ClientInfoResult, ClusterMetadataResult, ConnectionInfoResult,
+    ConsumerGroupResult, ConsumerGroupSummaryResult, ConsumerOffsetResult, IdentityResult,
+    OptionSpecResult, PageResult, PartitionResult, PersonalAccessTokenResult, PolledMessagesResult,
+    RawPersonalAccessTokenResult, RawResult, ReceivedMessageResult, StatsResult,
+    StreamDetailsResult, StreamResult, TopicDetailsResult, TopicResult, UserDetailsResult,
+    UserResult,
 };
 use crate::matcher;
 use crate::protocol::EntityKind;
@@ -79,19 +82,34 @@ pub enum Method {
     LogoutUser,
     GetStream,
     GetStreams,
+    GetStreamsPage,
     CreateStream,
     UpdateStream,
     DeleteStream,
     GetTopic,
     GetTopics,
+    GetTopicsPage,
     CreateTopic,
     UpdateTopic,
     DeleteTopic,
+    CreatePartitions,
+    DeletePartitions,
+    DeleteSegments,
+    GetPartitionsPage,
     SendMessages,
     PollMessages,
     CreateConsumerGroup,
     GetConsumerGroup,
     DeleteConsumerGroup,
+    StoreConsumerOffset,
+    GetConsumerOffset,
+    DeleteConsumerOffset,
+    StoreConsumerPosition,
+    DeleteConsumerPosition,
+    GetConsumerGroups,
+    GetConsumerGroupsPage,
+    JoinConsumerGroup,
+    LeaveConsumerGroup,
     BuildReader,
     BuildConsumer,
     ResolveOperation,
@@ -99,14 +117,28 @@ pub enum Method {
     SendBinaryRequest,
     SendBinaryRequestToReplica,
     DescribeOptions,
+    GetMe,
+    GetClient,
+    GetClients,
+    GetStats,
+    Snapshot,
     CreateUser,
     GetUser,
     UpdateUser,
     DeleteUser,
+    GetUsers,
+    GetUsersPage,
+    UpdatePermissions,
+    ChangePassword,
+    GetPersonalAccessTokens,
+    CreatePersonalAccessToken,
+    DeletePersonalAccessToken,
+    LoginWithPersonalAccessToken,
     GetMetadataChanges,
     GetConnectionInfo,
     GetClusterMetadata,
     GetClusterIdentity,
+    RetireGeoOrigin,
     GetClusterMembersPage,
     GetClusterOperation,
     AdmitClusterNode,
@@ -149,11 +181,27 @@ impl Method {
             | Self::CreateTopic
             | Self::UpdateTopic
             | Self::DeleteTopic
+            | Self::CreatePartitions
+            | Self::DeletePartitions
+            | Self::DeleteSegments
             | Self::SendMessages
             | Self::PollMessages
             | Self::CreateConsumerGroup
             | Self::GetConsumerGroup
             | Self::DeleteConsumerGroup
+            | Self::StoreConsumerOffset
+            | Self::GetConsumerOffset
+            | Self::DeleteConsumerOffset
+            | Self::StoreConsumerPosition
+            | Self::DeleteConsumerPosition
+            | Self::GetStreamsPage
+            | Self::GetTopicsPage
+            | Self::GetConsumerGroupsPage
+            | Self::GetUsersPage
+            | Self::GetPartitionsPage
+            | Self::GetConsumerGroups
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup
             | Self::BuildReader
             | Self::BuildConsumer
             | Self::ResolveOperation
@@ -161,10 +209,23 @@ impl Method {
             | Self::SendBinaryRequest
             | Self::SendBinaryRequestToReplica
             | Self::DescribeOptions
+            | Self::GetMe
+            | Self::GetClient
+            | Self::GetClients
+            | Self::GetStats
+            | Self::Snapshot
+            | Self::RetireGeoOrigin
             | Self::CreateUser
             | Self::GetUser
             | Self::UpdateUser
             | Self::DeleteUser
+            | Self::GetUsers
+            | Self::UpdatePermissions
+            | Self::ChangePassword
+            | Self::GetPersonalAccessTokens
+            | Self::CreatePersonalAccessToken
+            | Self::DeletePersonalAccessToken
+            | Self::LoginWithPersonalAccessToken
             | Self::GetMetadataChanges
             | Self::GetConnectionInfo
             | Self::GetClusterMetadata
@@ -205,20 +266,49 @@ impl Method {
             | Self::CreateTopic
             | Self::UpdateTopic
             | Self::DeleteTopic
+            | Self::CreatePartitions
+            | Self::DeletePartitions
+            | Self::DeleteSegments
             | Self::SendMessages
             | Self::PollMessages
             | Self::CreateConsumerGroup
             | Self::GetConsumerGroup
             | Self::DeleteConsumerGroup
+            | Self::StoreConsumerOffset
+            | Self::GetConsumerOffset
+            | Self::DeleteConsumerOffset
+            | Self::StoreConsumerPosition
+            | Self::DeleteConsumerPosition
+            | Self::GetStreamsPage
+            | Self::GetTopicsPage
+            | Self::GetConsumerGroupsPage
+            | Self::GetUsersPage
+            | Self::GetPartitionsPage
+            | Self::GetConsumerGroups
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup
             | Self::ResolveOperation
             | Self::AbandonOperation
             | Self::SendBinaryRequest
             | Self::SendBinaryRequestToReplica
             | Self::DescribeOptions
+            | Self::GetMe
+            | Self::GetClient
+            | Self::GetClients
+            | Self::GetStats
+            | Self::Snapshot
+            | Self::RetireGeoOrigin
             | Self::CreateUser
             | Self::GetUser
             | Self::UpdateUser
             | Self::DeleteUser
+            | Self::GetUsers
+            | Self::UpdatePermissions
+            | Self::ChangePassword
+            | Self::GetPersonalAccessTokens
+            | Self::CreatePersonalAccessToken
+            | Self::DeletePersonalAccessToken
+            | Self::LoginWithPersonalAccessToken
             | Self::GetMetadataChanges
             | Self::GetConnectionInfo
             | Self::GetClusterMetadata
@@ -282,15 +372,44 @@ impl Method {
             | Self::CreateTopic
             | Self::UpdateTopic
             | Self::DeleteTopic
+            | Self::CreatePartitions
+            | Self::DeletePartitions
+            | Self::DeleteSegments
             | Self::SendMessages
             | Self::PollMessages
             | Self::CreateConsumerGroup
             | Self::GetConsumerGroup
             | Self::DeleteConsumerGroup
+            | Self::StoreConsumerOffset
+            | Self::GetConsumerOffset
+            | Self::DeleteConsumerOffset
+            | Self::StoreConsumerPosition
+            | Self::DeleteConsumerPosition
+            | Self::GetStreamsPage
+            | Self::GetTopicsPage
+            | Self::GetConsumerGroupsPage
+            | Self::GetUsersPage
+            | Self::GetPartitionsPage
+            | Self::GetConsumerGroups
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup
             | Self::CreateUser
             | Self::GetUser
             | Self::UpdateUser
-            | Self::DeleteUser => None,
+            | Self::DeleteUser
+            | Self::GetMe
+            | Self::GetClient
+            | Self::GetClients
+            | Self::GetStats
+            | Self::Snapshot
+            | Self::RetireGeoOrigin
+            | Self::GetUsers
+            | Self::UpdatePermissions
+            | Self::ChangePassword
+            | Self::GetPersonalAccessTokens
+            | Self::CreatePersonalAccessToken
+            | Self::DeletePersonalAccessToken
+            | Self::LoginWithPersonalAccessToken => None,
         }
     }
 
@@ -308,7 +427,12 @@ impl Method {
             | Self::GetStreams
             | Self::GetConnectionInfo
             | Self::GetClusterMetadata
-            | Self::GetClusterIdentity => decode_args::<NoArgs>(args),
+            | Self::GetClusterIdentity
+            | Self::GetMe
+            | Self::GetClients
+            | Self::GetStats
+            | Self::GetUsers
+            | Self::GetPersonalAccessTokens => decode_args::<NoArgs>(args),
             Self::GetClusterMembersPage => decode_args::<PageQueryArgs>(args),
             Self::GetClusterOperation => decode_args::<GetClusterOperationArgs>(args),
             Self::AdmitClusterNode => decode_args::<AdmitClusterNodeArgs>(args),
@@ -325,9 +449,19 @@ impl Method {
             Self::SendBinaryRequest => decode_args::<BinaryRequestArgs>(args),
             Self::SendBinaryRequestToReplica => decode_args::<BinaryRequestToReplicaArgs>(args),
             Self::DescribeOptions => decode_args::<DescribeOptionsArgs>(args),
+            Self::GetClient => decode_args::<ClientArgs>(args),
+            Self::Snapshot => decode_args::<SnapshotArgs>(args),
+            Self::RetireGeoOrigin => decode_args::<RetireGeoOriginArgs>(args),
             Self::CreateUser => decode_args::<CreateUserArgs>(args),
             Self::GetUser | Self::DeleteUser => decode_args::<UserArgs>(args),
             Self::UpdateUser => decode_args::<UpdateUserArgs>(args),
+            Self::UpdatePermissions => decode_args::<UpdatePermissionsArgs>(args),
+            Self::ChangePassword => decode_args::<ChangePasswordArgs>(args),
+            Self::CreatePersonalAccessToken => decode_args::<CreatePersonalAccessTokenArgs>(args),
+            Self::DeletePersonalAccessToken => decode_args::<PersonalAccessTokenArgs>(args),
+            Self::LoginWithPersonalAccessToken => {
+                decode_args::<LoginWithPersonalAccessTokenArgs>(args)
+            }
             Self::GetMetadataChanges => decode_args::<MetadataChangesArgs>(args),
             Self::Next => decode_args::<NextArgs>(args),
             Self::LoginUser => decode_args::<LoginUserArgs>(args),
@@ -336,15 +470,31 @@ impl Method {
             }
             Self::CreateStream => decode_args::<CreateStreamArgs>(args),
             Self::UpdateStream => decode_args::<UpdateStreamArgs>(args),
-            Self::GetTopic | Self::DeleteTopic => decode_args::<TopicArgs>(args),
+            Self::GetTopic | Self::DeleteTopic | Self::GetConsumerGroups => {
+                decode_args::<TopicArgs>(args)
+            }
             Self::CreateTopic => decode_args::<CreateTopicArgs>(args),
             Self::UpdateTopic => decode_args::<UpdateTopicArgs>(args),
+            Self::CreatePartitions | Self::DeletePartitions => decode_args::<PartitionsArgs>(args),
+            Self::DeleteSegments => decode_args::<DeleteSegmentsArgs>(args),
             Self::SendMessages => decode_args::<SendMessagesArgs>(args),
             Self::PollMessages => decode_args::<PollMessagesArgs>(args),
             Self::CreateConsumerGroup => decode_args::<CreateConsumerGroupArgs>(args),
-            Self::GetConsumerGroup | Self::DeleteConsumerGroup => {
-                decode_args::<ConsumerGroupArgs>(args)
+            Self::GetConsumerGroup
+            | Self::DeleteConsumerGroup
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup => decode_args::<ConsumerGroupArgs>(args),
+            Self::StoreConsumerOffset => decode_args::<StoreConsumerOffsetArgs>(args),
+            Self::GetConsumerOffset | Self::DeleteConsumerOffset => {
+                decode_args::<ConsumerOffsetArgs>(args)
             }
+            Self::StoreConsumerPosition | Self::DeleteConsumerPosition => {
+                decode_args::<ConsumerPositionArgs>(args)
+            }
+            Self::GetStreamsPage | Self::GetUsersPage => decode_args::<NamedPageArgs>(args),
+            Self::GetTopicsPage => decode_args::<TopicsPageArgs>(args),
+            Self::GetConsumerGroupsPage => decode_args::<ConsumerGroupsPageArgs>(args),
+            Self::GetPartitionsPage => decode_args::<PartitionsPageArgs>(args),
             Self::BuildReader => decode_args::<BuildReaderArgs>(args),
             Self::ResolveOperation => decode_args::<ResolveOperationArgs>(args),
             Self::AbandonOperation => decode_args::<AbandonOperationArgs>(args),
@@ -365,8 +515,22 @@ impl Method {
                 | Self::GetTopics
                 | Self::PollMessages
                 | Self::GetConsumerGroup
+                | Self::GetConsumerOffset
+                | Self::GetConsumerGroups
+                | Self::GetStreamsPage
+                | Self::GetTopicsPage
+                | Self::GetConsumerGroupsPage
+                | Self::GetUsersPage
+                | Self::GetPartitionsPage
                 | Self::DescribeOptions
+                | Self::GetMe
+                | Self::GetClient
+                | Self::GetClients
+                | Self::GetStats
+                | Self::Snapshot
                 | Self::GetUser
+                | Self::GetUsers
+                | Self::GetPersonalAccessTokens
                 | Self::GetMetadataChanges
                 | Self::GetConnectionInfo
                 | Self::GetClusterMetadata
@@ -409,11 +573,27 @@ impl Method {
             | Self::CreateTopic
             | Self::UpdateTopic
             | Self::DeleteTopic
+            | Self::CreatePartitions
+            | Self::DeletePartitions
+            | Self::DeleteSegments
             | Self::SendMessages
             | Self::PollMessages
             | Self::CreateConsumerGroup
             | Self::GetConsumerGroup
             | Self::DeleteConsumerGroup
+            | Self::StoreConsumerOffset
+            | Self::GetConsumerOffset
+            | Self::DeleteConsumerOffset
+            | Self::StoreConsumerPosition
+            | Self::DeleteConsumerPosition
+            | Self::GetStreamsPage
+            | Self::GetTopicsPage
+            | Self::GetConsumerGroupsPage
+            | Self::GetUsersPage
+            | Self::GetPartitionsPage
+            | Self::GetConsumerGroups
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup
             | Self::BuildReader
             | Self::BuildConsumer
             | Self::ResolveOperation
@@ -421,10 +601,23 @@ impl Method {
             | Self::SendBinaryRequest
             | Self::SendBinaryRequestToReplica
             | Self::DescribeOptions
+            | Self::GetMe
+            | Self::GetClient
+            | Self::GetClients
+            | Self::GetStats
+            | Self::Snapshot
+            | Self::RetireGeoOrigin
             | Self::CreateUser
             | Self::GetUser
             | Self::UpdateUser
             | Self::DeleteUser
+            | Self::GetUsers
+            | Self::UpdatePermissions
+            | Self::ChangePassword
+            | Self::GetPersonalAccessTokens
+            | Self::CreatePersonalAccessToken
+            | Self::DeletePersonalAccessToken
+            | Self::LoginWithPersonalAccessToken
             | Self::GetConnectionInfo
             | Self::GetClusterMetadata
             | Self::Next => &wire::RESULT_FIELDS,
@@ -441,12 +634,23 @@ impl Method {
             Self::Next if kind == EntityKind::Consumer => {
                 decode_result::<ReceivedMessageResult>(result)
             }
-            Self::SendBinaryRequest | Self::SendBinaryRequestToReplica => {
+            Self::SendBinaryRequest | Self::SendBinaryRequestToReplica | Self::Snapshot => {
                 decode_result::<RawResult>(result)
             }
             Self::DescribeOptions => decode_result::<Vec<OptionSpecResult>>(result),
+            Self::GetMe => decode_result::<ClientInfoDetailsResult>(result),
+            Self::GetClient => decode_result::<Option<ClientInfoDetailsResult>>(result),
+            Self::GetClients => decode_result::<Vec<ClientInfoResult>>(result),
+            Self::GetStats => decode_result::<StatsResult>(result),
             Self::CreateUser => decode_result::<UserDetailsResult>(result),
             Self::GetUser => decode_result::<Option<UserDetailsResult>>(result),
+            Self::GetUsers => decode_result::<Vec<UserResult>>(result),
+            Self::GetPersonalAccessTokens => {
+                decode_result::<Vec<PersonalAccessTokenResult>>(result)
+            }
+            Self::CreatePersonalAccessToken => {
+                decode_result::<RawPersonalAccessTokenResult>(result)
+            }
             Self::GetMetadataChanges => round_trip::<MetadataChanges>(result),
             Self::GetConnectionInfo => decode_result::<ConnectionInfoResult>(result),
             Self::GetClusterMetadata => decode_result::<ClusterMetadataResult>(result),
@@ -463,7 +667,9 @@ impl Method {
             | Self::PromoteMetadataVoters
             | Self::RemoveMetadataVoter
             | Self::ActivateRelease => round_trip::<ClusterMutation>(result),
-            Self::LoginUser => decode_result::<IdentityResult>(result),
+            Self::LoginUser | Self::LoginWithPersonalAccessToken => {
+                decode_result::<IdentityResult>(result)
+            }
             Self::GetStream => decode_result::<Option<StreamDetailsResult>>(result),
             Self::GetStreams => decode_result::<Vec<StreamResult>>(result),
             Self::CreateStream => decode_result::<StreamDetailsResult>(result),
@@ -473,6 +679,15 @@ impl Method {
             Self::PollMessages | Self::Next => decode_result::<PolledMessagesResult>(result),
             Self::CreateConsumerGroup => decode_result::<ConsumerGroupResult>(result),
             Self::GetConsumerGroup => decode_result::<Option<ConsumerGroupResult>>(result),
+            Self::GetConsumerOffset => decode_result::<Option<ConsumerOffsetResult>>(result),
+            Self::GetConsumerGroups => decode_result::<Vec<ConsumerGroupSummaryResult>>(result),
+            Self::GetStreamsPage => decode_result::<PageResult<StreamResult>>(result),
+            Self::GetTopicsPage => decode_result::<PageResult<TopicResult>>(result),
+            Self::GetConsumerGroupsPage => {
+                decode_result::<PageResult<ConsumerGroupSummaryResult>>(result)
+            }
+            Self::GetUsersPage => decode_result::<PageResult<UserResult>>(result),
+            Self::GetPartitionsPage => decode_result::<PageResult<PartitionResult>>(result),
             Self::Connect
             | Self::Disconnect
             | Self::Ping
@@ -481,14 +696,27 @@ impl Method {
             | Self::DeleteStream
             | Self::UpdateTopic
             | Self::DeleteTopic
+            | Self::CreatePartitions
+            | Self::DeletePartitions
+            | Self::DeleteSegments
             | Self::SendMessages
             | Self::DeleteConsumerGroup
+            | Self::StoreConsumerOffset
+            | Self::DeleteConsumerOffset
+            | Self::StoreConsumerPosition
+            | Self::DeleteConsumerPosition
+            | Self::JoinConsumerGroup
+            | Self::LeaveConsumerGroup
             | Self::BuildReader
             | Self::BuildConsumer
             | Self::ResolveOperation
             | Self::AbandonOperation
             | Self::UpdateUser
-            | Self::DeleteUser => decode_result::<()>(result),
+            | Self::DeleteUser
+            | Self::RetireGeoOrigin
+            | Self::UpdatePermissions
+            | Self::ChangePassword
+            | Self::DeletePersonalAccessToken => decode_result::<()>(result),
         }
     }
 }
@@ -620,6 +848,26 @@ pub enum TopicSize {
 pub enum TopicSizeKeyword {
     Unlimited,
     ServerDefault,
+}
+
+/// The number of partitions to add at the end of a topic, or to remove from
+/// its end.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionsArgs {
+    pub stream_id: Id,
+    pub topic_id: Id,
+    pub partitions_count: u32,
+}
+
+/// The number of the oldest sealed segments of a partition to delete.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSegmentsArgs {
+    pub stream_id: Id,
+    pub topic_id: Id,
+    pub partition_id: u32,
+    pub segments_count: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -812,6 +1060,44 @@ pub struct ConsumerGroupArgs {
     pub group_id: Id,
 }
 
+/// The offset of one partition for a consumer or a consumer group.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerOffsetArgs {
+    pub consumer: ConsumerArg,
+    pub stream_id: Id,
+    pub topic_id: Id,
+    pub partition_id: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConsumerOffsetArgs {
+    pub consumer: ConsumerArg,
+    pub stream_id: Id,
+    pub topic_id: Id,
+    pub partition_id: u32,
+    pub offset: WireU64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerPositionArgs {
+    pub consumer: ConsumerArg,
+    pub stream_id: Id,
+    pub topic_id: Id,
+    pub checkpoint: CheckpointArg,
+}
+
+/// The checkpoint of message `message`, counted from 0, of the last
+/// `poll_messages` answer of the same client. An SDK builds a checkpoint only
+/// from a read.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointArg {
+    pub message: u32,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildReaderArgs {
@@ -871,6 +1157,48 @@ pub enum OptionsScope {
     Stream,
     Topic,
     User,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientArgs {
+    pub client_id: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotArgs {
+    pub compression: SnapshotCompressionArg,
+    pub snapshot_types: Vec<SnapshotTypeArg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotCompressionArg {
+    Stored,
+    Deflated,
+    Bzip2,
+    Zstd,
+    Lzma,
+    Xz,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotTypeArg {
+    FilesystemOverview,
+    ProcessList,
+    ResourceUsage,
+    Test,
+    ServerLogs,
+    ServerConfig,
+    All,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireGeoOriginArgs {
+    pub origin: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -935,6 +1263,41 @@ pub struct UpdateUserArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct UpdatePermissionsArgs {
+    pub user_id: Id,
+    /// Without it the user has no permissions after the update.
+    pub permissions: Option<PermissionsArg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangePasswordArgs {
+    pub user_id: Id,
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePersonalAccessTokenArgs {
+    pub name: String,
+    pub expiry: Expiry,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalAccessTokenArgs {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginWithPersonalAccessTokenArgs {
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetadataChangesArgs {
     pub start: MetadataStart,
     /// Groups such as `streams`. Empty means every group.
@@ -979,6 +1342,61 @@ pub enum PageOrderArg {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageQueryArgs {
+    #[serde(default)]
+    pub order: PageOrderArg,
+    #[serde(default)]
+    pub descending: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// One page of the streams or the users. `name` keeps the entries whose name
+/// holds the text.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedPageArgs {
+    #[serde(default)]
+    pub order: PageOrderArg,
+    #[serde(default)]
+    pub descending: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicsPageArgs {
+    pub stream_id: Id,
+    #[serde(default)]
+    pub order: PageOrderArg,
+    #[serde(default)]
+    pub descending: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerGroupsPageArgs {
+    pub stream_id: Id,
+    pub topic_id: Id,
+    #[serde(default)]
+    pub order: PageOrderArg,
+    #[serde(default)]
+    pub descending: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub name: Option<String>,
+}
+
+/// A partition has no name, so its page takes no name filter.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionsPageArgs {
+    pub stream_id: Id,
+    pub topic_id: Id,
     #[serde(default)]
     pub order: PageOrderArg,
     #[serde(default)]

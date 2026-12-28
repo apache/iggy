@@ -35,17 +35,12 @@ mod memory;
 pub mod metadata_transition;
 mod partition_preflight;
 mod recovery;
+pub(crate) mod rehearsal;
 mod storage_preflight;
 #[cfg(feature = "systemd")]
 pub mod systemd;
 mod threads;
 mod topology;
-
-pub use crate::dispatch::host::ServerHost;
-pub use credentials::{apply_default_root_credentials, initialize_root_user};
-pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
-pub use storage_preflight::storage_preflight;
-pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
 use crate::boot::credentials::{RootCredentials, load_replica_tls_ctx, resolve_root_credentials};
@@ -74,11 +69,12 @@ use crate::boot::topology::{
     warn_listener_bindings,
 };
 use crate::consumer_group::lease::ConsumerGroupLiveness;
+pub use crate::dispatch::host::ServerHost;
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
-use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::join::{JoinError, JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
@@ -103,6 +99,8 @@ use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
 use configs::sharding::ShardingConfig;
 use consensus::{Learner, MetadataBootstrap, MetadataHandle, PartitionsHandle};
+pub use credentials::{apply_default_root_credentials, initialize_root_user};
+pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{IggyDuration, StorageIncarnation, Validatable};
@@ -137,6 +135,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+pub use storage_preflight::storage_preflight;
+pub use threads::ShardHandles;
 use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
@@ -189,6 +189,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
         && config.cluster.enabled
         && let Some(node) = node
     {
+        rehearsal::configure(&mut config, node).map_err(ServerError::Config)?;
         let directory = Path::new(&config.path);
         let cluster = cluster_domain_id(&config.cluster.name);
         if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
@@ -222,6 +223,7 @@ pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerCon
                 }
             }
             config.cluster.nodes = formation;
+            rehearsal::remap_nodes(&mut config.cluster.nodes).map_err(ServerError::Config)?;
             if config.cluster.join.enabled
                 && let Some(admission) =
                     crate::join::inspect_join_record(&config, Some(node)).await?
@@ -1378,6 +1380,7 @@ async fn recover_owner_metadata(
         None => {
             storage_identity::load_or_mint(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
+                .identity
         }
     };
     let storage_incarnation = disk_identity.storage_incarnation;
@@ -1835,30 +1838,30 @@ async fn wire_metadata_owner(
             node: admission.slot,
             incarnation: admission.storage_incarnation,
         });
+        let seed_directory: learners::SharedSeedDirectory = Rc::new(RefCell::new(
+            topology.admission.as_ref().and_then(|record| {
+                record.configuration.as_ref().map(|group| {
+                    learners::SeedDirectory::new(record.directory_revision, group, |slot| {
+                        record.voters.iter().any(|(voter, _)| *voter == slot)
+                    })
+                })
+            }),
+        ));
         learners::spawn_learner_sync(
             shard,
             bus,
-            learners::LearnerSync::new(
-                own,
-                topology.admission.as_ref().and_then(|record| {
-                    record.configuration.as_ref().map(|group| {
-                        (
-                            record.directory_revision,
-                            group.released_slots,
-                            group
-                                .members
-                                .iter()
-                                .filter(|peer| {
-                                    !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
-                                })
-                                .cloned()
-                                .collect(),
-                        )
-                    })
-                }),
-            ),
+            learners::LearnerSync::new(own, Rc::clone(&seed_directory)),
             Arc::clone(shutdown_flag),
         );
+        let join_seeds = if config.cluster.join.enabled {
+            config
+                .cluster
+                .join
+                .seed_addresses()
+                .map_err(JoinError::Config)?
+        } else {
+            Vec::new()
+        };
         let storage =
             storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
@@ -1897,6 +1900,14 @@ async fn wire_metadata_owner(
                 static_endpoints,
                 recorded,
                 PathBuf::from(config.get_system_path()),
+            )
+            .with_seeds(
+                topology
+                    .admission
+                    .as_ref()
+                    .map(|admission| admission.endpoint.clone()),
+                join_seeds,
+                seed_directory,
             ),
             config.cluster.nodes.clone(),
             Arc::clone(shutdown_flag),

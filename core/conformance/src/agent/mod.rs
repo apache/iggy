@@ -32,9 +32,9 @@ use crate::protocol::{
 };
 use crate::sync::Unpoisoned;
 use iggy::prelude::{
-    Client, ClientWrapper, HttpClient, HttpClientConfig, Identifier, IggyClient, IggyConsumer,
-    IggyError, PartitionReader, QuicClient, QuicClientConfig, StreamClient, TcpClient,
-    TcpClientConfig, UserClient, WebSocketClient, WebSocketClientConfig,
+    Checkpoint, Client, ClientWrapper, HttpClient, HttpClientConfig, Identifier, IggyClient,
+    IggyConsumer, IggyError, PartitionReader, PolledMessages, QuicClient, QuicClientConfig,
+    StreamClient, TcpClient, TcpClientConfig, UserClient, WebSocketClient, WebSocketClientConfig,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -155,18 +155,48 @@ pub(crate) struct RustAgent {
     state: Arc<State>,
 }
 
-/// A background call, with the time from its start to its end.
-type TaskHandle = JoinHandle<(Reply, Duration)>;
+/// A background call, with the time from its start to its end, and its poll.
+type TaskHandle = JoinHandle<(Reply, Duration, Option<Polled>)>;
 
 #[derive(Default)]
 struct State {
-    clients: SyncMutex<HashMap<String, Arc<IggyClient>>>,
+    clients: SyncMutex<HashMap<String, Arc<AgentClient>>>,
     readers: SyncMutex<HashMap<String, Arc<Mutex<PartitionReader>>>>,
     consumers: SyncMutex<HashMap<String, Arc<Mutex<IggyConsumer>>>>,
     /// The tasks that no `await` or `cancel` took yet.
     tasks: SyncMutex<HashMap<String, TaskHandle>>,
     /// Every task, also one that an `await` waits for, so a reset cancels it.
     started: SyncMutex<Vec<AbortHandle>>,
+}
+
+/// A client entity, with the last `poll_messages` answer that it gave, whose
+/// checkpoints the position methods take. The answer stays on the client that
+/// polled, so a poll that ends after a close or a reset leaves nothing for a
+/// later client of the same name.
+struct AgentClient {
+    iggy: IggyClient,
+    last_poll: SyncMutex<Option<PolledMessages>>,
+}
+
+impl AgentClient {
+    /// The checkpoint of message `index` of the last poll.
+    fn checkpoint(&self, index: usize) -> Option<Checkpoint> {
+        self.last_poll.locked().as_ref()?.checkpoint_at(index)
+    }
+}
+
+/// A poll answer, which becomes the last poll of its client only when the
+/// caller takes the answer. A background poll that a test cancels so changes
+/// no checkpoint.
+struct Polled {
+    client: Arc<AgentClient>,
+    batch: PolledMessages,
+}
+
+impl Polled {
+    fn keep(self) {
+        *self.client.last_poll.locked() = Some(self.batch);
+    }
 }
 
 impl RustAgent {
@@ -199,8 +229,8 @@ impl RustAgent {
                 let agent = self.clone();
                 let handle = tokio::spawn(async move {
                     let started = Instant::now();
-                    let reply = agent.call(&entity, &method, args, None).await;
-                    (reply, started.elapsed())
+                    let (reply, polled) = calls::call(&agent, &entity, &method, args, None).await;
+                    (reply, started.elapsed(), polled)
                 });
                 {
                     let mut started = self.state.started.locked();
@@ -217,10 +247,17 @@ impl RustAgent {
                     return Reply::Failure(format!("no task {task:?}")).into();
                 };
                 match handle.await {
-                    Ok((reply, elapsed)) => Answer {
-                        reply,
-                        elapsed_ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
-                    },
+                    Ok((reply, elapsed, polled)) => {
+                        if let Some(polled) = polled {
+                            polled.keep();
+                        }
+                        Answer {
+                            reply,
+                            elapsed_ms: Some(
+                                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                            ),
+                        }
+                    }
                     Err(error) => Reply::Failure(format!("task {task:?}: {error}")).into(),
                 }
             }
@@ -250,7 +287,25 @@ impl RustAgent {
         args: Value,
         save_as: Option<String>,
     ) -> Reply {
-        calls::call(self, entity, method, args, save_as).await
+        let (reply, polled) = calls::call(self, entity, method, args, save_as).await;
+        if let Some(polled) = polled {
+            polled.keep();
+        }
+        reply
+    }
+
+    /// Calls a method of an entity as `call` does, but keeps no poll, so a
+    /// check of the orchestrator changes no checkpoint of a test.
+    pub async fn probe(&self, entity: &str, method: &str, args: Value) -> Reply {
+        calls::call(self, entity, method, args, None).await.0
+    }
+
+    /// Forgets the last poll of the client `entity`, so that the checkpoints of
+    /// a test come only from the polls of that test.
+    pub fn forget_poll(&self, entity: &str) {
+        if let Some(client) = self.client(entity) {
+            *client.last_poll.locked() = None;
+        }
     }
 
     async fn create_client(&self, entity: String, args: Value) -> Reply {
@@ -259,7 +314,11 @@ impl RustAgent {
             Err(error) => return Reply::Failure(format!("create arguments: {error}")),
         };
         match connect(args).await {
-            Ok(client) => {
+            Ok(iggy) => {
+                let client = AgentClient {
+                    iggy,
+                    last_poll: SyncMutex::default(),
+                };
                 let _previous = self.state.clients.locked().insert(entity, Arc::new(client));
                 Reply::Result(Value::Null)
             }
@@ -267,7 +326,7 @@ impl RustAgent {
         }
     }
 
-    fn client(&self, entity: &str) -> Option<Arc<IggyClient>> {
+    fn client(&self, entity: &str) -> Option<Arc<AgentClient>> {
         self.state.clients.locked().get(entity).cloned()
     }
 
@@ -307,7 +366,7 @@ impl RustAgent {
         }
         let client = self.state.clients.locked().remove(entity);
         if let Some(client) = client
-            && let Err(error) = client.shutdown().await
+            && let Err(error) = client.iggy.shutdown().await
         {
             tracing::warn!("Cannot shut down the client {entity}: {error}");
         }
@@ -322,6 +381,7 @@ impl RustAgent {
     pub async fn holdings(&self, entity: &str, keep_user: &str) -> Result<Vec<String>, IggyError> {
         let client = self.client(entity).ok_or(IggyError::NotConnected)?;
         let mut holdings: Vec<String> = client
+            .iggy
             .get_streams()
             .await?
             .into_iter()
@@ -329,6 +389,7 @@ impl RustAgent {
             .collect();
         holdings.extend(
             client
+                .iggy
                 .get_users()
                 .await?
                 .into_iter()
@@ -345,7 +406,8 @@ impl RustAgent {
     ///
     /// Returns the first SDK error.
     pub async fn purge(&self, entity: &str, keep_user: &str) -> Result<(), IggyError> {
-        let client = self.client(entity).ok_or(IggyError::NotConnected)?;
+        let owner = self.client(entity).ok_or(IggyError::NotConnected)?;
+        let client = &owner.iggy;
         for stream in client.get_streams().await? {
             client
                 .delete_stream(&Identifier::numeric(stream.id)?)
@@ -371,9 +433,10 @@ impl RustAgent {
         for (entity, consumer) in consumers {
             shut_down(&entity, &consumer).await;
         }
-        let clients: Vec<(String, Arc<IggyClient>)> = self.state.clients.locked().drain().collect();
+        let clients: Vec<(String, Arc<AgentClient>)> =
+            self.state.clients.locked().drain().collect();
         for (entity, client) in clients {
-            if let Err(error) = client.shutdown().await {
+            if let Err(error) = client.iggy.shutdown().await {
                 tracing::warn!("Cannot shut down the client {entity}: {error}");
             }
         }

@@ -181,6 +181,12 @@ func consumerOrDefault(c *consumer) iggcon.Consumer {
 	return c.value
 }
 
+// checkpointArg is {message: N}, the message at index N of the last poll of
+// the same client. The SDK makes a checkpoint only from a read.
+type checkpointArg struct {
+	Message uint32 `json:"message"`
+}
+
 // expiry is never, server_default or microseconds.
 type expiry struct {
 	value iggcon.Duration
@@ -249,6 +255,49 @@ func commitPolicy(commit string) (iggcon.CommitPolicy, error) {
 	}
 }
 
+// pageArgs are the page arguments of a list: order, direction, limit and the
+// cursor text of the page before.
+type pageArgs struct {
+	Order      string  `json:"order"`
+	Descending bool    `json:"descending"`
+	Limit      *uint32 `json:"limit"`
+	Cursor     *string `json:"cursor"`
+}
+
+func (args pageArgs) query() (iggcon.PageQuery, error) {
+	query := iggcon.NewPageQuery()
+	switch args.Order {
+	case "", "id":
+	case "created":
+		query.Order = iggcon.PageOrderCreated
+	default:
+		return query, fmt.Errorf("unknown page order %q", args.Order)
+	}
+	query.Descending = args.Descending
+	if args.Limit != nil {
+		query.Limit = *args.Limit
+	}
+	if args.Cursor != nil {
+		cursor, err := iggcon.ParsePageCursor(*args.Cursor)
+		if err != nil {
+			return query, err
+		}
+		query.Cursor = &cursor
+	}
+	return query, nil
+}
+
+// namedPageArgs add the name filter of a list of named entries.
+type namedPageArgs struct {
+	pageArgs
+	Name *string `json:"name"`
+}
+
+func (args namedPageArgs) namedQuery() (iggcon.NamedPageQuery, error) {
+	query, err := args.query()
+	return iggcon.NamedPageQuery{PageQuery: query, Name: args.Name}, err
+}
+
 // metadataStart is earliest, latest, {after: cursor} or {current: token or null}.
 type metadataStart struct {
 	value iggcon.MetadataChangeStart
@@ -300,6 +349,61 @@ func userStatus(status *string) (iggcon.UserStatus, error) {
 		return iggcon.Inactive, nil
 	}
 	return iggcon.Active, fmt.Errorf("unknown user status %q", *status)
+}
+
+// sdkPermissions is nil for absent permissions, which leaves a user with none.
+func sdkPermissions(permissions *permissionsArg) *iggcon.Permissions {
+	if permissions == nil {
+		return nil
+	}
+	global := permissions.Global
+	return &iggcon.Permissions{Global: iggcon.GlobalPermissions{
+		ManageServers: global.ManageServers, ReadServers: global.ReadServers,
+		ManageUsers: global.ManageUsers, ReadUsers: global.ReadUsers,
+		ManageStreams: global.ManageStreams, ReadStreams: global.ReadStreams,
+		ManageTopics: global.ManageTopics, ReadTopics: global.ReadTopics,
+		PollMessages: global.PollMessages, SendMessages: global.SendMessages,
+	}}
+}
+
+func snapshotCompression(name string) (iggcon.SnapshotCompression, error) {
+	switch name {
+	case "stored":
+		return iggcon.SnapshotCompressionStored, nil
+	case "deflated":
+		return iggcon.SnapshotCompressionDeflated, nil
+	case "bzip2":
+		return iggcon.SnapshotCompressionBzip2, nil
+	case "zstd":
+		return iggcon.SnapshotCompressionZstd, nil
+	case "lzma":
+		return iggcon.SnapshotCompressionLzma, nil
+	case "xz":
+		return iggcon.SnapshotCompressionXz, nil
+	default:
+		return 0, fmt.Errorf("unknown snapshot compression %q", name)
+	}
+}
+
+func snapshotType(name string) (iggcon.SystemSnapshotType, error) {
+	switch name {
+	case "filesystem_overview":
+		return iggcon.SystemSnapshotTypeFilesystemOverview, nil
+	case "process_list":
+		return iggcon.SystemSnapshotTypeProcessList, nil
+	case "resource_usage":
+		return iggcon.SystemSnapshotTypeResourceUsage, nil
+	case "test":
+		return iggcon.SystemSnapshotTypeTest, nil
+	case "server_logs":
+		return iggcon.SystemSnapshotTypeServerLogs, nil
+	case "server_config":
+		return iggcon.SystemSnapshotTypeServerConfig, nil
+	case "all":
+		return iggcon.SystemSnapshotTypeAll, nil
+	default:
+		return 0, fmt.Errorf("unknown snapshot type %q", name)
+	}
 }
 
 // milliseconds is the duration of a count of milliseconds, which fails when a

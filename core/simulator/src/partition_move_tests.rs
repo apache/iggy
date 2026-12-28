@@ -15,15 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::cell::Cell;
-use std::time::Instant;
-
+use crate::bus::SharedSimOutbox;
+use crate::client::SimClient;
+use crate::deps::SimSuperblock;
+use crate::metadata_read_frontier_tests::commit_write;
+use crate::moved_copies::STRANDED_COPY_GRACE_MICROS;
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
+use crate::partition_repair_driver_tests::{prepare_for, sized_cluster};
+use crate::stale_prepare_commit_tests::polled;
+use crate::unservable_op_view_change_tests::set_link_drops;
+use crate::{PartitionConsensusState, Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{MetadataHandle, PartitionsHandle, Sequencer, Status, VsrState};
 use iggy_binary_protocol::{
     Command, HEADER_SIZE, PrepareHeader, PrepareOkHeader, WireIdentifier, result_code,
 };
-use iggy_common::{ClusterNodeId, ClusterRequestId, IggyError, MoveClusterPartition};
+use iggy_common::{ClusterNodeId, ClusterRequestId, IggyByteSize, IggyError, MoveClusterPartition};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::placement_plan::group_movement;
 use metadata::stm::cluster::{MovePhase, MoveRecord};
@@ -31,18 +38,17 @@ use partitions::IggyPartition;
 use partitions::handover::{CUT_GROUP, Handover};
 use partitions::state_machine::MachineCommand;
 use server_common::sharding::IggyNamespace;
-use server_common::{Message, MessageBag};
+use server_common::{MemoryPool, MemoryPoolSettings, Message, MessageBag};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use strum::{EnumIter, IntoEnumIterator};
 
-use crate::bus::SharedSimOutbox;
-use crate::client::SimClient;
-use crate::deps::SimSuperblock;
-use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::{Packet, ProcessId};
-use crate::partition_repair_driver_tests::{prepare_for, sized_cluster};
-use crate::stale_prepare_commit_tests::polled;
-use crate::unservable_op_view_change_tests::set_link_drops;
-use crate::{PartitionConsensusState, Simulator, setup_reply_is_transient};
+mod cancellation;
+mod cut_report;
+mod epoch_entry;
+mod replacement;
+mod scaling;
 
 const STREAM: &str = "moves";
 const TOPIC: &str = "moved";
@@ -58,6 +64,11 @@ const DOWN_STEPS: usize = 1_500;
 const REBUILD_STEPS: usize = 200_000;
 const SENDS_BEFORE: usize = 3;
 const SENDS_AFTER: usize = 3;
+/// How long cut-off learners stay cut off past the stranded-copy grace.
+const STRANDED_MARGIN: Duration = Duration::from_secs(10);
+/// A stream created only to journal a metadata prepare after the move's
+/// last phase change.
+const FOLLOW_UP_STREAM: &str = "follow-up";
 
 thread_local! {
     static MOVED_GROUP: Cell<u64> = const { Cell::new(0) };
@@ -109,6 +120,21 @@ struct Moving {
     acks: Vec<Ack>,
     sends: usize,
     drain_deadline: Option<Instant>,
+}
+
+/// Which target member the move asks to lead the target first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requested {
+    Incoming,
+    /// The source member at this index, which the target keeps.
+    Retained(usize),
+}
+
+/// The configurations of one run and the source primary it stopped.
+struct Outage {
+    source: Vec<u8>,
+    target: Vec<u8>,
+    stopped: u8,
 }
 
 #[test]
@@ -194,6 +220,295 @@ fn given_a_reorder_when_a_member_misses_the_cut_should_rebuild_its_copy_in_the_t
     );
     moving.send_until_acked();
     moving.settle(Fault::None);
+}
+
+#[test]
+fn given_a_move_to_only_incoming_nodes_when_its_learners_miss_the_cut_past_the_grace_should_keep_their_copies()
+ {
+    keep_learners_past_grace(placed(DISJOINT_SEED, 6, &|_, idle| {
+        idle.iter().copied().take(3).collect()
+    }));
+}
+
+#[test]
+fn given_a_retained_voter_that_missed_the_cut_when_it_restarts_should_keep_learners_past_the_grace()
+{
+    keep_learners_past_grace(placed(SHARED_SEED, 5, &|source, idle| {
+        vec![source[2], idle[0], idle[1]]
+    }));
+}
+
+#[test]
+fn given_a_busy_source_when_a_learner_stages_should_move_under_continuous_writes() {
+    const WRITERS: u8 = 32;
+    const SEND_INTERVAL_STEPS: usize = 2;
+    const STAGING_STEPS: usize = 1_000;
+    let (mut moving, writers) = placed_with_writers(WRITERS);
+    let operation = moving.admit();
+    let record = moving.record(operation);
+    let primary = moving.source_primary(&record).expect("a source primary");
+    let mut payloads = HashMap::new();
+    let cut = (0..STAGING_STEPS)
+        .find_map(|step| {
+            for writer in writers
+                .iter()
+                .skip(step % SEND_INTERVAL_STEPS)
+                .step_by(SEND_INTERVAL_STEPS)
+            {
+                let client = writer.client_id();
+                let payload = format!("send-{client}-{step}");
+                let request =
+                    writer.send_messages(moving.namespace, &[Bytes::from(payload.clone())]);
+                payloads.insert((client, request.header().request), payload);
+                moving
+                    .sim
+                    .submit_request(client, primary, request.into_generic());
+            }
+            for reply in moving.sim.step() {
+                let header = reply.header();
+                if header.status == 0
+                    && !setup_reply_is_transient(&reply)
+                    && let Some(payload) = payloads.remove(&(header.client, header.request))
+                {
+                    moving.acks.push(Ack {
+                        payload,
+                        op: header.commit,
+                        epoch: record.source.epoch,
+                    });
+                }
+            }
+            match moving.record(operation).phase {
+                MovePhase::CutCommitted { cut_op, .. } | MovePhase::Confirmed { cut_op, .. } => {
+                    Some(cut_op)
+                }
+                MovePhase::Staging
+                | MovePhase::Cancelling
+                | MovePhase::Completed
+                | MovePhase::Abandoned => None,
+            }
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "move under load stalled: {:?} {:?}",
+                moving.record(operation),
+                moving.states()
+            )
+        });
+    assert!(
+        (0..MOVE_STEPS).any(|_| {
+            moving.sim.step();
+            moving.record(operation).phase == MovePhase::Completed
+        }),
+        "the move did not finish"
+    );
+    // Replies that arrive in one step come in no order.
+    moving.acks.sort_unstable_by_key(|ack| ack.op);
+    moving.send_until_acked();
+    moving.settle(Fault::None);
+    moving.check(Fault::None, cut, moving.record(operation).target.epoch);
+}
+
+#[test]
+fn given_two_copies_when_the_learner_is_down_across_the_cut_should_confirm_from_the_retained_voter()
+{
+    let mut moving =
+        placed_with_copies(SHARED_SEED, 3, 2, &|source, idle| vec![source[0], idle[0]]);
+    let retained = moving.target[0];
+    let incoming = moving.target[1];
+    moving.primary_node = retained;
+    moving.send_until_acked();
+    let operation = moving.admit();
+    let mut isolated = false;
+    let mut stopped = false;
+    let mut restarted = false;
+    for _ in 0..REBUILD_STEPS {
+        let record = moving.record(operation);
+        if !isolated {
+            isolated = moving.cut_off_learners_at_drain(&record);
+        }
+        if isolated
+            && !stopped
+            && moving.with_copy(retained, IggyPartition::sealed_source) == Some(true)
+        {
+            assert_eq!(
+                moving.with_copy(incoming, IggyPartition::committed_cut),
+                Some(None)
+            );
+            moving.sim.replica_crash(incoming);
+            stopped = true;
+        }
+        if stopped && !restarted && moving.recorded_epoch(retained) == Some(record.target.epoch) {
+            assert!(matches!(record.phase, MovePhase::CutCommitted { .. }));
+            moving.set_learner_drops(None);
+            moving.sim.replica_restart(incoming);
+            restarted = true;
+        }
+        if matches!(
+            record.phase,
+            MovePhase::Confirmed { .. } | MovePhase::Completed
+        ) {
+            assert!(restarted);
+            moving.send_until_acked();
+            moving.settle(Fault::None);
+            return;
+        }
+        moving.sim.step();
+    }
+    panic!(
+        "move stalled with stopped={stopped}, restarted={restarted}: {:?} {:?}",
+        moving.record(operation),
+        moving.states()
+    );
+}
+
+/// The simulator does not serve the state transfer a missed cut may need.
+fn keep_learners_past_grace(mut moving: Moving) {
+    moving.send_until_acked();
+    let operation_id = moving.admit();
+    let incoming = moving.incoming();
+    let retained = moving
+        .target
+        .iter()
+        .copied()
+        .find(|node| moving.source.contains(node));
+    let mut cut_off = false;
+    let mut staged = Vec::new();
+    let mut keep_until = None;
+    for step in 0..MOVE_STEPS {
+        let record = moving.record(operation_id);
+        if !cut_off {
+            cut_off = moving.cut_off_learners_at_drain(&record);
+            if cut_off && let Some(node) = retained {
+                moving.set_source_drops(node, Some(is_moved_group));
+            }
+        }
+        let now = moving.sim.executor.timer().monotonic_now();
+        if cut_off
+            && keep_until.is_none()
+            && let Some(cut_op) = moving
+                .source_primary(&record)
+                .and_then(|primary| moving.committed_cut(primary))
+        {
+            staged = incoming
+                .iter()
+                .map(|node| {
+                    moving
+                        .with_copy(*node, |copy| copy.consensus().commit_min())
+                        .expect("staged learner")
+                })
+                .collect();
+            if let Some(node) = retained {
+                moving.persist_applied_metadata(&[node]);
+                assert!(
+                    moving
+                        .with_copy(node, |copy| copy.consensus().commit_min())
+                        .is_some_and(|op| op < cut_op)
+                );
+                moving.sim.replica_crash(node);
+                moving.sim.replica_restart(node);
+            }
+            keep_until =
+                Some(now + Duration::from_micros(STRANDED_COPY_GRACE_MICROS) + STRANDED_MARGIN);
+        }
+        if keep_until.is_some_and(|at| now >= at) {
+            for (&node, &staged) in incoming.iter().zip(&staged) {
+                assert_eq!(
+                    moving.with_copy(node, |copy| (
+                        copy.consensus().is_learner(),
+                        copy.consensus().configuration_epoch(),
+                        copy.consensus().commit_min()
+                    )),
+                    Some((true, record.source.epoch, staged)),
+                    "node {node} must keep its staged learner copy while no target voter holds \
+                     the history: {:?}",
+                    moving.states()
+                );
+            }
+            return;
+        }
+        if step % 200 == 0 {
+            moving.try_send();
+        }
+        moving.sim.step();
+    }
+    panic!(
+        "the learners were never cut off past the grace: {:?}",
+        moving.record(operation_id)
+    );
+}
+
+/// A restarted learner pulls its history through a state transfer, which the
+/// simulator does not serve, so this test ends at the remount.
+#[test]
+fn given_a_move_to_only_incoming_nodes_when_its_learners_restart_after_the_cut_should_remount_their_learner_copies()
+ {
+    let mut moving = placed(DISJOINT_SEED, 6, &|_, idle| {
+        idle.iter().copied().take(3).collect()
+    });
+    moving.send_until_acked();
+    let operation_id = moving.admit();
+    let incoming = moving.incoming();
+    let mut cut_off = false;
+    let record = (0..MOVE_STEPS)
+        .find_map(|step| {
+            let record = moving.record(operation_id);
+            if !cut_off {
+                cut_off = moving.cut_off_learners_at_drain(&record);
+            }
+            if cut_off
+                && incoming.iter().all(|node| {
+                    moving
+                        .applied_record(*node, operation_id)
+                        .is_some_and(|record| {
+                            matches!(record.phase, MovePhase::CutCommitted { .. })
+                        })
+                })
+            {
+                return Some(record);
+            }
+            if step % 200 == 0 {
+                moving.try_send();
+            }
+            moving.sim.step();
+            None
+        })
+        .expect("each learner applies the cut while it is cut off");
+    moving.persist_applied_metadata(&incoming);
+    for &node in &incoming {
+        moving.sim.replica_crash(node);
+        moving.sim.replica_restart(node);
+        assert!(
+            moving
+                .applied_record(node, operation_id)
+                .is_some_and(|record| matches!(record.phase, MovePhase::CutCommitted { .. })),
+            "node {node} remounts from metadata that holds the cut"
+        );
+    }
+    let mut remounted = vec![None; incoming.len()];
+    for _ in 0..SETUP_STEPS {
+        if remounted.iter().all(Option::is_some) {
+            break;
+        }
+        moving.sim.step();
+        for (role, &node) in remounted.iter_mut().zip(&incoming) {
+            if role.is_none() {
+                *role = moving.with_copy(node, |copy| {
+                    (
+                        copy.consensus().is_learner(),
+                        copy.consensus().configuration_epoch(),
+                    )
+                });
+            }
+        }
+    }
+    for (role, &node) in remounted.iter().zip(&incoming) {
+        assert_eq!(
+            *role,
+            Some((true, record.source.epoch)),
+            "node {node} must restage from the source, which alone holds the cut: {:?}",
+            moving.states()
+        );
+    }
 }
 
 fn run_move(seed: u64, nodes: u8, fault: Fault, choose: impl Fn(&[u8], &[u8]) -> Vec<u8>) {
@@ -285,73 +600,11 @@ fn run_move(seed: u64, nodes: u8, fault: Fault, choose: impl Fn(&[u8], &[u8]) ->
         moving.send_until_acked();
     }
     moving.settle(fault);
-    moving.check(fault, cut_op);
+    moving.check(fault, cut_op, moving.record(operation_id).target.epoch);
 }
 
 fn placed(seed: u64, nodes: u8, choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>) -> Moving {
-    let (mut sim, client) = sized_cluster(seed, nodes, 1);
-    sim.bind_static_disks();
-    sim.register_client_with_primary(&client);
-    for request in [
-        client.create_stream(STREAM),
-        client.create_topic_with_factor(STREAM, TOPIC, 1, Some(COPIES)),
-    ] {
-        commit_write(&mut sim, client.client_id(), 0, request);
-    }
-    let namespace = sim.replicas[0].shards[0]
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .namespace_from_partition(
-            &WireIdentifier::named(STREAM).expect("stream name"),
-            &WireIdentifier::named(TOPIC).expect("topic name"),
-            0,
-        )
-        .expect("the topic has one partition");
-    // `init_partition` seeds a namespace a replica has not applied yet as
-    // stored on every node, so each replica applies the create first.
-    let created = |sim: &Simulator| {
-        sim.replicas.iter().all(|replica| {
-            let streams = replica.shards[0].plane.metadata().mux_stm.streams();
-            streams.created_revision_for_namespace(namespace).is_some()
-        })
-    };
-    for _ in 0..SETUP_STEPS {
-        if created(&sim) {
-            break;
-        }
-        sim.step();
-    }
-    assert!(created(&sim), "every replica applies the topic create");
-    let streams = sim.replicas[0].shards[0].plane.metadata().mux_stm.streams();
-    let source: Vec<u8> = streams
-        .members_for_namespace(namespace)
-        .flatten()
-        .expect("a placed partition lists its members")
-        .nodes()
-        .to_vec();
-    let idle: Vec<u8> = (0..nodes).filter(|node| !source.contains(node)).collect();
-    let target = choose(&source, &idle);
-    let primary_node = *target
-        .iter()
-        .find(|node| !source.contains(node))
-        .or_else(|| target.first())
-        .expect("the target names a node");
-    MOVED_GROUP.set(namespace.inner());
-    DONATED_CUT.set(false);
-    sim.init_partition(namespace);
-    Moving {
-        sim,
-        client,
-        namespace,
-        source,
-        target,
-        primary_node,
-        acks: Vec::new(),
-        sends: 0,
-        drain_deadline: None,
-    }
+    placed_with_copies(seed, nodes, COPIES, choose)
 }
 
 impl Held {
@@ -410,7 +663,11 @@ impl Moving {
     fn admit(&mut self) -> u64 {
         for _ in 0..SETUP_STEPS {
             let movement = MoveClusterPartition {
-                request_id: ClusterRequestId::generate().expect("request id"),
+                request_id: ClusterRequestId::try_from(
+                    (u128::from(self.namespace.inner()) << 64)
+                        | (u128::from(self.streams().cluster_revision()) + 1),
+                )
+                .expect("request id"),
                 expected_revision: self.streams().cluster_revision(),
                 stream_id: u32::try_from(self.namespace.stream_id()).expect("stream id"),
                 topic_id: u32::try_from(self.namespace.topic_id()).expect("topic id"),
@@ -680,6 +937,42 @@ impl Moving {
             .collect()
     }
 
+    /// Once the source drains, drop each frame of the moved group from the
+    /// source to the incoming nodes, so the cut commits while no learner holds
+    /// it. `true` once the drops are in place.
+    fn cut_off_learners_at_drain(&mut self, record: &MoveRecord) -> bool {
+        let drains = self.drains(record);
+        if drains {
+            self.set_learner_drops(Some(is_moved_group));
+        }
+        drains
+    }
+
+    fn committed_cut(&self, node: u8) -> Option<u64> {
+        self.with_copy(node, |copy| copy.committed_cut().map(|(cut, ..)| cut.op))
+            .flatten()
+    }
+
+    fn drains(&self, record: &MoveRecord) -> bool {
+        self.source_primary(record).is_some_and(|primary| {
+            self.with_copy(primary, |copy| copy.handover_drain_deadline().is_some()) == Some(true)
+        })
+    }
+
+    fn set_learner_drops(&mut self, drops: Option<fn(&Packet) -> bool>) {
+        for node in self.incoming() {
+            self.set_source_drops(node, drops);
+        }
+    }
+
+    fn set_source_drops(&mut self, node: u8, drops: Option<fn(&Packet) -> bool>) {
+        for &peer in &self.source {
+            if peer != node {
+                set_link_drops(&mut self.sim, peer, node, drops);
+            }
+        }
+    }
+
     fn witness_node(&self) -> u8 {
         *self
             .target
@@ -688,10 +981,19 @@ impl Moving {
             .expect("a target backup")
     }
 
-    fn check(&mut self, fault: Fault, cut_op: u64) {
-        let source_epoch = self.acks.first().map_or(0, |ack| ack.epoch);
+    fn check(&mut self, fault: Fault, cut_op: u64, target_epoch: u64) {
+        assert_eq!(
+            self.acks.last().map(|ack| ack.epoch),
+            Some(target_epoch),
+            "the new voters must acknowledge a write"
+        );
         for ack in &self.acks {
-            if ack.epoch == source_epoch {
+            assert!(
+                ack.epoch <= target_epoch,
+                "unexpected epoch {} above {target_epoch}",
+                ack.epoch
+            );
+            if ack.epoch < target_epoch {
                 assert!(
                     ack.op <= cut_op,
                     "{fault:?}: the source acknowledged {} at op {} past its cut at {cut_op}",
@@ -731,6 +1033,11 @@ impl Moving {
                     "{fault:?}: node {node} serves {served:?}, which loses or reorders an acknowledged send"
                 );
             }
+            assert_eq!(
+                served_acked.next(),
+                None,
+                "{fault:?}: node {node} duplicated an acknowledged send: {served:?}"
+            );
         }
         for node in self
             .source
@@ -824,6 +1131,33 @@ impl Moving {
         self.streams()
             .move_record(operation_id)
             .expect("metadata keeps the record of an admitted move")
+    }
+
+    /// The record as `node` applied it. A restarted node remounts its copies
+    /// from the metadata it replays, not from the cluster's newest view.
+    fn applied_record(&self, node: u8, operation_id: u64) -> Option<MoveRecord> {
+        self.sim.replicas[usize::from(node)].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .move_record(operation_id)
+    }
+
+    /// Journal one more metadata prepare on `nodes`. A restarted node replays
+    /// only through the commit point that its last journaled prepare carries.
+    fn persist_applied_metadata(&mut self, nodes: &[u8]) {
+        let request = self.client.create_stream(FOLLOW_UP_STREAM);
+        let write = commit_write(&mut self.sim, self.client.client_id(), 0, request);
+        let journaled = (0..SETUP_STEPS).any(|_| {
+            self.sim.step();
+            nodes.iter().all(|node| {
+                self.sim
+                    .metadata_consensus(usize::from(*node))
+                    .is_some_and(|consensus| consensus.commit_min() >= write)
+            })
+        });
+        assert!(journaled, "{nodes:?} never committed metadata op {write}");
     }
 
     fn streams(&self) -> &metadata::stm::stream::Streams {
@@ -941,4 +1275,434 @@ fn is_moved_prepare_ok(packet: &Packet) -> bool {
         )
         .group
             == MOVED_GROUP.get()
+}
+
+fn placed_with_copies(
+    seed: u64,
+    nodes: u8,
+    copies: u32,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Moving {
+    let (mut sim, client) = sized_cluster(seed, nodes, 1);
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    placed_in(sim, client, copies, choose)
+}
+
+/// Three copies that move one copy to a farther node, and `count` clients that
+/// write next to the one that moves it. Links deliver in one step, so the source
+/// commits more ops than any fixed lag before the learner can confirm them.
+fn placed_with_writers(count: u8) -> (Moving, Vec<SimClient>) {
+    const NODES: u8 = 4;
+    const LEARNER_DELAY_STEPS: u64 = 1;
+    MemoryPool::init_pool(&MemoryPoolSettings {
+        enabled: false,
+        size: IggyByteSize::default(),
+        bucket_capacity: 1,
+    });
+    let mut clients: Vec<SimClient> = (0..=u128::from(count))
+        .map(|id| SimClient::new(id + 1))
+        .collect();
+    let mut sim = Simulator::new(
+        usize::from(NODES),
+        clients.iter().map(SimClient::client_id),
+        PacketSimulatorOptions {
+            node_count: NODES,
+            client_count: count + 1,
+            seed: SHARED_SEED,
+            ordered: true,
+            ..PacketSimulatorOptions::default()
+        },
+    );
+    sim.bind_static_disks();
+    for client in &clients {
+        sim.register_client_with_primary(client);
+    }
+    let mover = clients.pop().expect("one client more than writers");
+    let mut moving = placed_in(sim, mover, COPIES, &|source, idle| {
+        vec![source[0], source[1], idle[0]]
+    });
+    for writer in &clients {
+        moving.sim.discover_partition_contexts(writer);
+    }
+    let learner = ProcessId::Replica(moving.target[2]);
+    for &node in &moving.source {
+        *moving
+            .sim
+            .network
+            .link_extra_delay(ProcessId::Replica(node), learner) = LEARNER_DELAY_STEPS;
+    }
+    (moving, clients)
+}
+
+fn placed_in(
+    mut sim: Simulator,
+    client: SimClient,
+    copies: u32,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Moving {
+    let nodes = sim.replica_count;
+    for request in [
+        client.create_stream(STREAM),
+        client.create_topic_with_factor(STREAM, TOPIC, 1, Some(copies)),
+    ] {
+        commit_write(&mut sim, client.client_id(), 0, request);
+    }
+    let namespace = sim.replicas[0].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .namespace_from_partition(
+            &WireIdentifier::named(STREAM).expect("stream name"),
+            &WireIdentifier::named(TOPIC).expect("topic name"),
+            0,
+        )
+        .expect("the topic has one partition");
+    let created = |sim: &Simulator| {
+        sim.replicas.iter().all(|replica| {
+            let streams = replica.shards[0].plane.metadata().mux_stm.streams();
+            streams.created_revision_for_namespace(namespace).is_some()
+        })
+    };
+    for _ in 0..SETUP_STEPS {
+        if created(&sim) {
+            break;
+        }
+        sim.step();
+    }
+    assert!(created(&sim), "every replica applies the topic create");
+    let streams = sim.replicas[0].shards[0].plane.metadata().mux_stm.streams();
+    let source: Vec<u8> = streams
+        .members_for_namespace(namespace)
+        .flatten()
+        .expect("a placed partition lists its members")
+        .nodes()
+        .to_vec();
+    let idle: Vec<u8> = (0..nodes).filter(|node| !source.contains(node)).collect();
+    let target = choose(&source, &idle);
+    let primary_node = *target
+        .iter()
+        .find(|node| !source.contains(node))
+        .or_else(|| target.first())
+        .expect("the target names a node");
+    MOVED_GROUP.set(namespace.inner());
+    DONATED_CUT.set(false);
+    sim.init_partition(namespace);
+    Moving {
+        sim,
+        client,
+        namespace,
+        source,
+        target,
+        primary_node,
+        acks: Vec::new(),
+        sends: 0,
+        drain_deadline: None,
+    }
+}
+
+fn verify_retained_primary_down_across_rotations(fault: Fault) {
+    for rotation in 0..3 {
+        let _: Outage =
+            serve_with_source_primary_down(fault, Requested::Incoming, &|source, idle| {
+                let mut target = source.to_vec();
+                target[2] = idle[0];
+                target.rotate_left(rotation);
+                target
+            });
+    }
+}
+
+/// Every departing slot, every target order and an incoming or retained
+/// first target primary, with the source primary stopped at `fault`. The
+/// stopped node is the departing one in some runs and a retained one in
+/// others.
+fn verify_every_departing_slot(fault: Fault) {
+    let (mut departing_down, mut retained_down) = (0, 0);
+    for departing in 0..3 {
+        let retained = [(departing + 1) % 3, (departing + 2) % 3];
+        for requested in [
+            Requested::Incoming,
+            Requested::Retained(retained[0]),
+            Requested::Retained(retained[1]),
+        ] {
+            for rotation in 0..3 {
+                let outage = serve_with_source_primary_down(fault, requested, &|source, idle| {
+                    let mut target = source.to_vec();
+                    target[departing] = idle[0];
+                    target.rotate_left(rotation);
+                    target
+                });
+                if outage.target.contains(&outage.stopped) {
+                    retained_down += 1;
+                } else {
+                    departing_down += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        departing_down > 0 && retained_down > 0,
+        "{fault:?}: {departing_down} runs stopped a departing primary, {retained_down} a retained one"
+    );
+}
+
+/// Stop the source primary at `fault` and require the surviving target
+/// quorum to acknowledge a write while it stays down, then restart it and
+/// require the move to complete with every acknowledged send in place.
+fn serve_with_source_primary_down(
+    fault: Fault,
+    requested: Requested,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Outage {
+    let mut moving = placed(SHARED_SEED, 4, choose);
+    if let Requested::Retained(index) = requested {
+        moving.primary_node = moving.source[index];
+    }
+    assert!(
+        moving.target.contains(&moving.primary_node),
+        "{requested:?} names node {} outside the target {:?}",
+        moving.primary_node,
+        moving.target
+    );
+    for _ in 0..SENDS_BEFORE {
+        moving.send_until_acked();
+    }
+    let operation_id = moving.admit();
+    let mut armed = false;
+    let mut stopped = None;
+    let mut served = false;
+    let mut cut_op = None;
+    for step in 0..MOVE_STEPS {
+        let record = moving.record(operation_id);
+        if let MovePhase::CutCommitted { cut_op: op, .. }
+        | MovePhase::Confirmed { cut_op: op, .. } = record.phase
+        {
+            cut_op = Some(op);
+        }
+        if !armed {
+            armed = moving.arm(fault, &record);
+        }
+        if armed
+            && stopped.is_none()
+            && let Some(fired) = moving.trigger(fault, &record)
+        {
+            let victim = fired.crashed[0];
+            moving.sim.replica_crash(victim);
+            stopped = Some(victim);
+            for from in 0..moving.sim.replica_count {
+                for to in 0..moving.sim.replica_count {
+                    set_link_drops(&mut moving.sim, from, to, None);
+                }
+            }
+        }
+        if step % 200 == 0
+            && moving.try_send()
+            && stopped.is_some()
+            && moving
+                .acks
+                .last()
+                .is_some_and(|ack| ack.epoch == record.target.epoch)
+        {
+            served = true;
+            break;
+        }
+        moving.sim.step();
+    }
+    let victim = stopped.expect("fault fired and crashed the source primary");
+    assert!(
+        served,
+        "{fault:?} {requested:?} source {:?} target {:?} primary {}: surviving target quorum never served while node {victim} stayed down; record={:?}, states={:?}",
+        moving.source,
+        moving.target,
+        moving.primary_node,
+        moving.record(operation_id),
+        moving.states()
+    );
+    moving.sim.replica_restart(victim);
+    let finished = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(operation_id).phase == MovePhase::Completed
+    });
+    assert!(
+        finished,
+        "{fault:?} {requested:?} target {:?}: move did not finish after restarting node {victim}; record={:?}, states={:?}",
+        moving.target,
+        moving.record(operation_id),
+        moving.states()
+    );
+    moving.send_until_acked();
+    moving.settle(Fault::None);
+    moving.check(
+        Fault::None,
+        cut_op.expect("cut committed"),
+        moving.record(operation_id).target.epoch,
+    );
+    Outage {
+        source: moving.source,
+        target: moving.target,
+        stopped: victim,
+    }
+}
+
+#[test]
+fn given_a_retained_primary_when_stopped_after_journaling_should_serve_on_survivors() {
+    verify_retained_primary_down_across_rotations(Fault::CutCommitUnknown);
+}
+
+#[test]
+fn given_a_retained_primary_when_stopped_after_cut_report_should_serve_on_survivors() {
+    verify_retained_primary_down_across_rotations(Fault::SourcePrimaryAfterCut);
+}
+
+#[test]
+fn given_any_departing_slot_when_the_source_primary_stops_after_journaling_should_serve_on_survivors()
+ {
+    verify_every_departing_slot(Fault::CutCommitUnknown);
+}
+
+#[test]
+fn given_any_departing_slot_when_the_source_primary_stops_after_cut_report_should_serve_on_survivors()
+ {
+    verify_every_departing_slot(Fault::SourcePrimaryAfterCut);
+}
+
+/// The schedule the review reported: [0, 1, 2] to [1, 3, 0] led first by 3,
+/// with retained node 0 down, and [0, 1, 3] as the control.
+#[test]
+fn given_the_reported_order_when_retained_node_zero_stays_down_should_serve_on_survivors() {
+    for fault in [Fault::CutCommitUnknown, Fault::SourcePrimaryAfterCut] {
+        for order in [[1, 3, 0], [0, 1, 3]] {
+            let outage =
+                serve_with_source_primary_down(fault, Requested::Incoming, &|_, _| order.to_vec());
+            assert_eq!(
+                (outage.source.as_slice(), outage.stopped),
+                (&[0, 1, 2][..], 0),
+                "{fault:?} {order:?}: the run must reproduce the reported source and stopped node"
+            );
+        }
+    }
+}
+
+#[test]
+fn given_one_copy_when_moving_quiet_and_under_load_should_complete_and_keep_messages() {
+    for send_every in [None, Some(5usize)] {
+        let mut moving = placed_with_copies(SHARED_SEED, 3, 1, &|_, idle| vec![idle[0]]);
+        for _ in 0..SENDS_BEFORE {
+            moving.send_until_acked();
+        }
+        let op = moving.admit();
+        let mut cut = None;
+        for step in 0..MOVE_STEPS {
+            let record = moving.record(op);
+            match record.phase {
+                MovePhase::CutCommitted { cut_op, .. } | MovePhase::Confirmed { cut_op, .. } => {
+                    cut = Some(cut_op);
+                }
+                MovePhase::Completed => break,
+                MovePhase::Staging => {}
+                MovePhase::Cancelling | MovePhase::Abandoned => {
+                    panic!("a single copy move was cancelled")
+                }
+            }
+            if let Some(interval) = send_every
+                && step % interval == 0
+            {
+                moving.try_send();
+            }
+            moving.sim.step();
+        }
+        assert_eq!(
+            moving.record(op).phase,
+            MovePhase::Completed,
+            "single-copy move (send_every={send_every:?}) did not complete: {:?}, states={:?}",
+            moving.record(op),
+            moving.states()
+        );
+        moving.send_until_acked();
+        moving.settle(Fault::None);
+        let cut_op = cut.expect("cut");
+        let target = moving.target[0];
+        let source_epoch = moving.acks.first().map_or(0, |ack| ack.epoch);
+        for ack in &moving.acks {
+            if ack.epoch <= source_epoch {
+                assert!(
+                    ack.op <= cut_op,
+                    "source acknowledged {} at op {} past cut {cut_op}",
+                    ack.payload,
+                    ack.op
+                );
+            } else {
+                assert!(
+                    ack.op > cut_op,
+                    "target acknowledged {} at op {} at or below cut {cut_op}",
+                    ack.payload,
+                    ack.op
+                );
+            }
+        }
+        assert_eq!(
+            moving.with_copy(target, |copy| copy
+                .handover()
+                .and_then(Handover::last_cut)
+                .map(|cut| cut.op)),
+            Some(Some(cut_op))
+        );
+        let max_acked_op = moving.acks.iter().map(|ack| ack.op).max().unwrap_or(0);
+        let target_commit = moving
+            .with_copy(target, |copy| copy.consensus().commit_min())
+            .unwrap_or(0);
+        assert!(
+            target_commit >= max_acked_op,
+            "target commit_min {target_commit} below max acked op {max_acked_op}"
+        );
+        for ack in &moving.acks {
+            let present = moving.with_copy(target, |copy| {
+                !copy
+                    .log
+                    .journal()
+                    .inner
+                    .repair_headers_in(ack.op..=ack.op)
+                    .is_empty()
+            });
+            assert_eq!(
+                present,
+                Some(true),
+                "target lost acknowledged op {} ({})",
+                ack.op,
+                ack.payload
+            );
+        }
+        assert_eq!(moving.state(moving.source[0]), None);
+    }
+}
+
+/// The sole copy keeps no evicted op for repair, and the simulator has no
+/// segment file to read one from, so the learner never catches up.
+#[test]
+fn given_one_copy_without_repair_retention_when_moving_should_never_stage_the_learner() {
+    let mut moving = placed_with_copies(SHARED_SEED, 3, 1, &|_, idle| vec![idle[0]]);
+    for _ in 0..SENDS_BEFORE {
+        moving.send_until_acked();
+    }
+    let source = moving.source[0];
+    let op = moving.admit();
+    for _ in 0..MOVE_STEPS / 3 {
+        let _: Option<()> = moving.with_copy(source, |copy| {
+            copy.log.journal().inner.set_repair_retention(false);
+        });
+        moving.sim.replicas[usize::from(source)]
+            .partition_shard(moving.namespace)
+            .plane
+            .partitions()
+            .wake_all();
+        moving.sim.step();
+    }
+    let record = moving.record(op);
+    assert_eq!(
+        (record.phase, record.staged_nodes),
+        (MovePhase::Staging, 0),
+        "the learner staged without a source of the evicted ops: {record:?}"
+    );
 }

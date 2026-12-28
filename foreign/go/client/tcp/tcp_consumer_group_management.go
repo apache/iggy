@@ -62,9 +62,8 @@ func (c *IggyTcpClient) GetConsumerGroup(ctx context.Context, streamId, topicId,
 		return nil, err
 	}
 	if len(buffer) == 0 {
-		return nil, ierror.ErrConsumerGroupIdNotFound
+		return nil, nil
 	}
-
 	return binaryserialization.DeserializeConsumerGroup(buffer)
 }
 

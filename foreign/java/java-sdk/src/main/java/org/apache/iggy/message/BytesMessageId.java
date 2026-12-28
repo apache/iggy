@@ -21,6 +21,7 @@ package org.apache.iggy.message;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import org.apache.commons.lang3.ArrayUtils;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 
 import java.math.BigInteger;
@@ -42,9 +43,15 @@ public class BytesMessageId implements MessageId {
         return new BigInteger(1, value);
     }
 
+    /**
+     * The id in the little-endian order of the wire. The constructor takes the bytes big-endian, as
+     * {@link #toBigInteger()} reads them.
+     */
     @Override
     public ByteBuf toBytes() {
-        return Unpooled.wrappedBuffer(value);
+        var littleEndian = value.clone();
+        ArrayUtils.reverse(littleEndian);
+        return Unpooled.wrappedBuffer(littleEndian);
     }
 
     @Override

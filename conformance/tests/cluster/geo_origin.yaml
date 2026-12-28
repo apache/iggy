@@ -1,0 +1,44 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An operator retires a geo origin, a datacenter that never returns, and only a user with the
+  permission to manage servers can do it.
+initial_data:
+  - name: create_user
+    arguments: {username: geo-plain, password: plain-password}
+
+tests:
+  # The cluster follows no origin, so the retire succeeds and changes nothing.
+  - description: A retire of an origin that the cluster never followed succeeds.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: retire_geo_origin
+        arguments: {origin: conformance-lost-origin}
+        expect_result: null
+
+  - description: A retire of a geo origin needs the permission to manage servers.
+    create_entities:
+      - client: {id: plain, login: {username: geo-plain, password: plain-password}}
+    operations:
+      - object: plain
+        name: retire_geo_origin
+        arguments: {origin: conformance-lost-origin}
+        expect_error: {name: unauthorized}

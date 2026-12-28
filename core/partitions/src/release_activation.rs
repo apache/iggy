@@ -17,6 +17,11 @@
 
 //! Release activation barriers and evidence of the release level reached by a partition.
 
+use crate::IggyPartition;
+use crate::state_machine::{
+    Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
+    SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
+};
 use consensus::le_cursor::LeCursor;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use journal::superblock::SuperblockStore;
@@ -24,18 +29,12 @@ use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
 
-use crate::IggyPartition;
-use crate::state_machine::{
-    Applied, CommandKind, MachineCommand, MachineId, MachineRestoreError, PartitionStateMachine,
-    SNAPSHOT_BYTES_MAX, StateMachineSnapshot,
-};
-
 /// Command kind that orders a release activation barrier on a partition.
 pub const RELEASE_ACTIVATION: CommandKind = CommandKind(12);
 pub(crate) const RELEASE_ACTIVATION_MACHINE: MachineId = MachineId(6);
 const BARRIER_BYTES: usize = 5 * size_of::<u64>() + 2 * size_of::<u32>() + 32;
 const CROSSING_BYTES: usize = BARRIER_BYTES + size_of::<u64>() + size_of::<u128>();
-const INITIALIZED_BYTES: usize = 4 * size_of::<u64>() + size_of::<u32>();
+pub(crate) const INITIALIZED_BYTES: usize = 4 * size_of::<u64>() + size_of::<u32>();
 
 /// Release change authorized by metadata for one partition configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,7 +470,7 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
             Some(PartitionReleaseFloor::Initialized(_)) => CROSSING_BYTES - INITIALIZED_BYTES,
             Some(PartitionReleaseFloor::Crossed(_)) => 0,
         };
-        self.state_machines.snapshot_size() + additional <= SNAPSHOT_BYTES_MAX
+        self.state_machines.snapshot_size_with_seal() + additional <= SNAPSHOT_BYTES_MAX
     }
 }
 
@@ -576,13 +575,18 @@ mod tests {
             ..legacy
         };
         let activated_bytes = activated.encode();
-        assert_eq!(&activated_bytes[..5], b"ICO1\x0a");
+        assert_eq!(&activated_bytes[..5], b"ICO1\x0c");
         assert_eq!(
             ConsumerOffsetsWire::decode(&activated_bytes).unwrap(),
             activated
         );
 
-        for (mut bytes, version) in [(legacy_bytes, 10), (activated_bytes, 9)] {
+        for (mut bytes, version) in [
+            (legacy_bytes.clone(), 10),
+            (legacy_bytes, 12),
+            (activated_bytes.clone(), 9),
+            (activated_bytes, 11),
+        ] {
             bytes[4] = version;
             let trailer = bytes.len() - size_of::<u64>();
             let checksum = consensus::state_artifact_checksum(&bytes[..trailer]);

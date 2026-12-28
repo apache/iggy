@@ -24,19 +24,30 @@ import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.cluster.ClusterNode;
 import org.apache.iggy.cluster.ClusterNodeRole;
 import org.apache.iggy.cluster.ClusterNodeStatus;
+import org.apache.iggy.consumergroup.ConsumerGroup;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.consumergroup.ConsumerGroupMember;
+import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.partition.Partition;
+import org.apache.iggy.personalaccesstoken.PersonalAccessTokenInfo;
 import org.apache.iggy.stream.StreamBase;
 import org.apache.iggy.stream.StreamDetails;
+import org.apache.iggy.system.ClientInfo;
+import org.apache.iggy.system.ClientInfoDetails;
+import org.apache.iggy.system.ConsumerGroupInfo;
 import org.apache.iggy.system.OptionSpec;
+import org.apache.iggy.system.Page;
+import org.apache.iggy.system.PageCursor;
+import org.apache.iggy.system.Snapshot;
+import org.apache.iggy.system.Stats;
 import org.apache.iggy.topic.Topic;
 import org.apache.iggy.topic.TopicDetails;
 import org.apache.iggy.user.GlobalPermissions;
+import org.apache.iggy.user.UserInfo;
 import org.apache.iggy.user.UserInfoDetails;
 import org.apache.iggy.user.UserStatus;
 import tools.jackson.databind.JsonNode;
@@ -74,6 +85,14 @@ final class Canonical {
         ArrayNode list = array();
         values.forEach(value -> list.add(form.apply(value)));
         return list;
+    }
+
+    /** The items of a page, and the cursor of the next page as its text, or null on the last page. */
+    static <T> ObjectNode page(Page<T> page, Function<T, ObjectNode> form) {
+        ObjectNode result = object();
+        result.set("items", list(page.items(), form));
+        result.put("next", page.next().map(PageCursor::toString).orElse(null));
+        return result;
     }
 
     static ObjectNode stream(StreamBase stream) {
@@ -124,6 +143,17 @@ final class Canonical {
         return details;
     }
 
+    static ObjectNode partition(Partition partition) {
+        ObjectNode result = object();
+        result.put("id", partition.id());
+        result.put("created_at", decimal(partition.createdAt()));
+        result.put("segments_count", partition.segmentsCount());
+        result.put("current_offset", decimal(partition.currentOffset()));
+        result.put("size_bytes", decimal(new BigInteger(partition.size())));
+        result.put("messages_count", decimal(partition.messagesCount()));
+        return result;
+    }
+
     static ObjectNode polled(PolledMessages polled) {
         ObjectNode result = object();
         result.put("partition_id", polled.partitionId());
@@ -150,19 +180,52 @@ final class Canonical {
         return result;
     }
 
-    static ObjectNode user(UserInfoDetails user) {
+    static ObjectNode consumerGroupSummary(ConsumerGroup group) {
         ObjectNode result = object();
-        result.put("id", user.id());
-        result.put("username", user.username());
-        result.put("status", status(user.status()));
-        result.put("created_at", decimal(user.createdAt()));
+        result.put("id", group.id());
+        result.put("name", group.name());
+        result.put("partitions_count", group.partitionsCount());
+        result.put("members_count", group.membersCount());
+        return result;
+    }
+
+    static ObjectNode consumerOffset(ConsumerOffsetInfo offset) {
+        ObjectNode result = object();
+        result.put("partition_id", offset.partitionId());
+        result.put("current_offset", decimal(offset.currentOffset()));
+        result.put("stored_offset", decimal(offset.storedOffset()));
+        return result;
+    }
+
+    static ObjectNode user(UserInfo user) {
+        return userFields(
+                user.id(),
+                user.username(),
+                user.status(),
+                user.createdAt(),
+                options(user.options(), user.derivedOptions()));
+    }
+
+    static ObjectNode userDetails(UserInfoDetails user) {
+        ObjectNode details = userFields(
+                user.id(),
+                user.username(),
+                user.status(),
+                user.createdAt(),
+                options(user.options(), user.derivedOptions()));
         // Format 1 has global permissions only.
-        result.set(
+        details.set(
                 "permissions",
                 user.permissions()
                         .<JsonNode>map(granted -> object().set("global", globalPermissions(granted.global())))
                         .orElse(NullNode.getInstance()));
-        result.set("options", options(user.options(), user.derivedOptions()));
+        return details;
+    }
+
+    static ObjectNode personalAccessToken(PersonalAccessTokenInfo token) {
+        ObjectNode result = object();
+        result.put("name", token.name());
+        result.put("expiry_at", token.expiryAt().map(Canonical::decimal).orElse(null));
         return result;
     }
 
@@ -176,6 +239,80 @@ final class Canonical {
         result.put("read_only", spec.readOnly());
         result.put("critical", spec.critical());
         return result;
+    }
+
+    static ObjectNode clientInfo(ClientInfo client) {
+        return clientFields(
+                client.clientId(),
+                client.userId().orElse(null),
+                client.address(),
+                client.transport(),
+                client.consumerGroupsCount());
+    }
+
+    static ObjectNode clientInfoDetails(ClientInfoDetails client) {
+        ObjectNode details = clientFields(
+                client.clientId(),
+                client.userId().orElse(null),
+                client.address(),
+                client.transport(),
+                client.consumerGroupsCount());
+        ArrayNode groups = details.putArray("consumer_groups");
+        for (ConsumerGroupInfo group : client.consumerGroups()) {
+            ObjectNode entry = groups.addObject();
+            entry.put("stream_id", group.streamId());
+            entry.put("topic_id", group.topicId());
+            entry.put("group_id", group.consumerGroupId());
+        }
+        return details;
+    }
+
+    static ObjectNode stats(Stats stats) {
+        ObjectNode result = object();
+        result.put("process_id", stats.processId());
+        result.put("cpu_usage", stats.cpuUsage());
+        result.put("total_cpu_usage", stats.totalCpuUsage());
+        result.put("memory_usage", decimal(new BigInteger(stats.memoryUsage())));
+        result.put("total_memory", decimal(new BigInteger(stats.totalMemory())));
+        result.put("available_memory", decimal(new BigInteger(stats.availableMemory())));
+        result.put("run_time", decimal(stats.runTime()));
+        result.put("start_time", decimal(stats.startTime()));
+        result.put("read_bytes", decimal(new BigInteger(stats.readBytes())));
+        result.put("written_bytes", decimal(new BigInteger(stats.writtenBytes())));
+        result.put("messages_size_bytes", decimal(new BigInteger(stats.messagesSizeBytes())));
+        result.put("streams_count", stats.streamsCount());
+        result.put("topics_count", stats.topicsCount());
+        result.put("partitions_count", stats.partitionsCount());
+        result.put("segments_count", stats.segmentsCount());
+        result.put("messages_count", decimal(stats.messagesCount()));
+        result.put("clients_count", stats.clientsCount());
+        result.put("consumer_groups_count", stats.consumerGroupsCount());
+        result.put("hostname", stats.hostname());
+        result.put("os_name", stats.osName());
+        result.put("os_version", stats.osVersion());
+        result.put("kernel_version", stats.kernelVersion());
+        result.put("iggy_server_version", stats.iggyServerVersion());
+        result.put("iggy_server_semver", stats.iggyServerSemver().orElse(null));
+        ArrayNode cacheMetrics = result.putArray("cache_metrics");
+        stats.cacheMetrics().forEach((key, metrics) -> {
+            ObjectNode entry = cacheMetrics.addObject();
+            entry.put("stream_id", key.streamId());
+            entry.put("topic_id", key.topicId());
+            entry.put("partition_id", key.partitionId());
+            entry.put("hits", decimal(metrics.hits()));
+            entry.put("misses", decimal(metrics.misses()));
+            entry.put("hit_ratio", metrics.hitRatio());
+        });
+        result.put("threads_count", stats.threadsCount());
+        result.put("free_disk_space", decimal(new BigInteger(stats.freeDiskSpace())));
+        result.put("total_disk_space", decimal(new BigInteger(stats.totalDiskSpace())));
+        result.put("open_files_count", decimal(stats.openFilesCount()));
+        result.put("open_files_limit", decimal(stats.openFilesLimit()));
+        return result;
+    }
+
+    static ObjectNode snapshot(Snapshot snapshot) {
+        return object().put("payload_hex", HexFormat.of().formatHex(snapshot.data()));
     }
 
     static ObjectNode clusterMetadata(ClusterMetadata metadata) {
@@ -265,15 +402,39 @@ final class Canonical {
         return topic;
     }
 
-    private static ObjectNode partition(Partition partition) {
-        ObjectNode result = object();
-        result.put("id", partition.id());
-        result.put("created_at", decimal(partition.createdAt()));
-        result.put("segments_count", partition.segmentsCount());
-        result.put("current_offset", decimal(partition.currentOffset()));
-        result.put("size_bytes", decimal(new BigInteger(partition.size())));
-        result.put("messages_count", decimal(partition.messagesCount()));
-        return result;
+    private static ObjectNode userFields(
+            long id, String username, UserStatus status, BigInteger createdAt, ObjectNode options) {
+        ObjectNode user = object();
+        user.put("id", id);
+        user.put("username", username);
+        user.put("status", status(status));
+        user.put("created_at", decimal(createdAt));
+        user.set("options", options);
+        return user;
+    }
+
+    /** A null user id stays null: the client has not signed in. */
+    private static ObjectNode clientFields(
+            long clientId, Long userId, String address, String transport, long consumerGroupsCount) {
+        ObjectNode client = object();
+        client.put("client_id", clientId);
+        client.put("user_id", userId);
+        client.put("address", address);
+        client.put("transport", transportName(transport));
+        client.put("consumer_groups_count", consumerGroupsCount);
+        return client;
+    }
+
+    /**
+     * The corpus name of a transport, such as {@code TCP} for the {@code Tcp} of the SDK. Other names pass through.
+     */
+    private static String transportName(String transport) {
+        return switch (transport) {
+            case "Tcp" -> "TCP";
+            case "Quic" -> "QUIC";
+            case "Ipc" -> "IPC";
+            default -> transport;
+        };
     }
 
     private static ObjectNode message(Message message) {
@@ -342,6 +503,7 @@ final class Canonical {
             case Stopping -> "stopping";
             case Unreachable -> "unreachable";
             case Maintenance -> "maintenance";
+            case Unknown -> "unknown";
         };
     }
 

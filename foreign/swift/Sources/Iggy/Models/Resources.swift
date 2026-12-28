@@ -563,6 +563,7 @@ public enum ClusterNodeStatus: UInt8, Sendable, Hashable {
     case stopping = 2
     case unreachable = 3
     case maintenance = 4
+    case unknown = 5
 }
 
 /// Ports a cluster node listens on; zero when a transport is disabled.

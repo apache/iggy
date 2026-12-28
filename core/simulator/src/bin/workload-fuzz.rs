@@ -186,8 +186,9 @@ struct Args {
     /// Committed messages whose applied data must have been compared on two live
     /// replicas, in a run that committed a send.
     ///
-    /// The partition op floors cannot stand in for it: a prepare identity leaves the
-    /// message batch out, so a run can compare every identity and no message.
+    /// The partition op floors cannot stand in for it: a prepare identity leaves out
+    /// the batch bytes that its primary stamps, so a run can compare every identity
+    /// and no message.
     /// Ignored below two live replicas. `0` opts out.
     #[arg(long, default_value_t = 1)]
     min_data_records_compared: usize,
@@ -409,6 +410,8 @@ enum Plane {
     /// Writes and offset polls, as consumers and as the fixture group, while
     /// clients join and leave that group. Requires `--shell`.
     Consumer,
+    /// Cluster membership and movement with partition traffic.
+    Scaling,
 }
 
 impl Plane {
@@ -420,6 +423,7 @@ impl Plane {
             Self::Uniform => ActionWeights::uniform(),
             Self::Lifecycle => ActionWeights::lifecycle(),
             Self::Consumer => ActionWeights::consumer(),
+            Self::Scaling => ActionWeights::scaling(),
         }
     }
 
@@ -427,7 +431,12 @@ impl Plane {
     const fn default_min_metadata_ops_compared(self) -> usize {
         match self {
             Self::Partition => 0,
-            Self::Metadata | Self::Mixed | Self::Uniform | Self::Lifecycle | Self::Consumer => 1,
+            Self::Metadata
+            | Self::Mixed
+            | Self::Uniform
+            | Self::Lifecycle
+            | Self::Consumer
+            | Self::Scaling => 1,
         }
     }
 }
@@ -1110,7 +1119,10 @@ fn build_cluster(
 
     let ns = IggyNamespace::new(1, 1, 0);
     sim.init_partition(ns);
-    if args.shell {
+    if args.plane == Plane::Scaling {
+        sim.bind_static_disks();
+    }
+    if args.shell || args.plane == Plane::Scaling {
         sim.seed_stream_topic_partition(ns);
     }
     for client in &sim_clients {

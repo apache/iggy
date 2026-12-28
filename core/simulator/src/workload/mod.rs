@@ -555,7 +555,7 @@ impl Workload {
         &mut self,
         client: &SimClient,
     ) -> Option<(u8, Message<RoutedRequestHeader>)> {
-        self.build_request_with(client, |_, input| ops::build_message(client, input))
+        self.build_request_with(client, None, |_, input| ops::build_message(client, input))
     }
 
     pub(crate) fn build_request_on(
@@ -563,7 +563,7 @@ impl Workload {
         client: &SimClient,
         sim: &Simulator,
     ) -> Option<(u8, Message<RoutedRequestHeader>)> {
-        self.build_request_with(client, |target, input| {
+        self.build_request_with(client, Some(sim), |target, input| {
             if let InFlightInput::ChangePassword(input) = input
                 && !client.shell_wire()
             {
@@ -582,6 +582,7 @@ impl Workload {
     fn build_request_with(
         &mut self,
         client: &SimClient,
+        sim: Option<&Simulator>,
         build: impl FnOnce(u8, &InFlightInput) -> Message<RoutedRequestHeader>,
     ) -> Option<(u8, Message<RoutedRequestHeader>)> {
         if !self.client_idle(client.client_id()) {
@@ -598,6 +599,14 @@ impl Workload {
             .copied()
             .unwrap_or(drawn);
         let outcome_id = self.pick_outcome(action);
+        if action == Action::ManageCluster
+            && let Err(violation) = self.shadow.cluster.observe(sim?, &self.options.namespaces)
+        {
+            panic!(
+                "cluster model contradicted: {violation} seed={:#x}",
+                self.options.seed
+            );
+        }
 
         let Some((input, outcome)) = ops::sample(
             action,
@@ -800,7 +809,24 @@ impl Workload {
         // only for a fully serial run (see `strict_outcome_oracle`); with several
         // clients a concurrent commit can flip it (a targeted duplicate races a
         // delete), so there the recognized-code check above is the only oracle.
-        if self.strict_outcome_oracle {
+        if let InFlightInput::ManageCluster(input) = &entry.input {
+            if committed_code == 0 {
+                self.shadow.cluster.accepted(input, header.op);
+            }
+            if matches!(
+                entry.outcome,
+                InFlightOutcome::ManageCluster(
+                    ops::manage_cluster::Outcome::RevisionChanged
+                        | ops::manage_cluster::Outcome::RequestMismatch
+                )
+            ) {
+                assert_ne!(
+                    committed_code, 0,
+                    "accepted a stale or conflicting cluster request {input:?} seed={:#x}",
+                    self.options.seed
+                );
+            }
+        } else if self.strict_outcome_oracle {
             assert_eq!(
                 classified, entry.outcome,
                 "outcome-first oracle: targeted {:?} but committed {classified:?} \

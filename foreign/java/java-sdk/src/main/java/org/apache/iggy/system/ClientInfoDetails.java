@@ -22,6 +22,7 @@ package org.apache.iggy.system;
 import java.util.List;
 import java.util.Optional;
 
+/** A connected client and the consumer groups that it joined. The fields are those of {@link ClientInfo}. */
 public record ClientInfoDetails(
         Long clientId,
         Optional<Long> userId,

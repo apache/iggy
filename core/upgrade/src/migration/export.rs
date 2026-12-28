@@ -58,6 +58,18 @@ const TRANSFER_CONSUMER: u32 = u32::MAX;
 /// Why a transfer step failed.
 #[derive(Debug, thiserror::Error)]
 pub enum TransferError {
+    /// A participant does not cover the promised source range.
+    #[error("{key} replica {replica} retains {actual:?}, expected coverage of {expected:?}")]
+    RangeConflict {
+        /// Partition in the source manifest.
+        key: PartitionKey,
+        /// Participant that supplied the range.
+        replica: u8,
+        /// Range frozen at capture.
+        expected: RetainedRange,
+        /// Range this disk can still serve.
+        actual: RetainedRange,
+    },
     /// The catalog or logical root differs from its manifest.
     #[error("the transfer differs from its final manifest")]
     ManifestMismatch,
@@ -281,12 +293,24 @@ impl<'c> ClusterLink<'c> {
             .await
     }
 
+    pub(crate) async fn producers(&self, key: PartitionKey) -> Result<Bytes, TransferError> {
+        let ImportPartitionResponse::Producers(table) = self
+            .partition_request(key, WireImportPartitionStep::ReadProducers)
+            .await?
+        else {
+            return Err(TransferError::UnexpectedReply { key });
+        };
+        Ok(table)
+    }
+
     pub(super) async fn start_fence(
         &self,
         expected: PartitionDescriptor,
         wait: bool,
+        producers: Bytes,
     ) -> Result<bool, TransferError> {
         let step = WireImportPartitionStep::Fence {
+            producers,
             start_offset: expected.retained.chain_start()?.0,
             next_offset: expected.retained.next_offset()?.0,
         };
@@ -428,6 +452,76 @@ impl<'c> ClusterLink<'c> {
         Err(last.into())
     }
 
+    pub(crate) async fn check_coverage(&self, manifest: &Manifest) -> Result<(), TransferError> {
+        if self.replicas.len() != 3
+            || self
+                .replicas
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != 3
+        {
+            return Err(TransferError::ManifestMismatch);
+        }
+        let mut checks = stream::iter(manifest.partitions.iter().copied())
+            .map(|expected| async move { self.check_partition_coverage(expected).await })
+            .buffer_unordered(PARALLEL_PARTITIONS);
+        while let Some(result) = checks.next().await {
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn check_partition_coverage(
+        &self,
+        expected: PartitionDescriptor,
+    ) -> Result<(), TransferError> {
+        let key = expected.key;
+        let _producer_table = self.producers(key).await?;
+        let payload = ImportPartitionRequest {
+            operation_id: self.binding.operation_id,
+            generation: self.binding.generation.0,
+            stream_id: key.stream.0,
+            topic_id: key.topic.0,
+            partition_id: key.partition.0,
+            step: WireImportPartitionStep::ReadLocalRange,
+        }
+        .to_bytes();
+        for &replica in &self.replicas {
+            let deadline = Instant::now() + PARTITION_REQUEST_PAUSE * PARTITION_REQUEST_ROUNDS;
+            loop {
+                let result = timeout_at(
+                    deadline,
+                    self.client.send_binary_request_to_replica_once(
+                        IMPORT_PARTITION_CODE,
+                        payload.clone(),
+                        replica,
+                    ),
+                )
+                .await
+                .map_err(|_| IggyError::TransientNotCommitted)?;
+                let response = match result {
+                    Err(error) if retries(&error) && Instant::now() < deadline => {
+                        sleep(PARTITION_REQUEST_PAUSE).await;
+                        continue;
+                    }
+                    other => other?,
+                };
+                let reply = ImportPartitionResponse::decode_from(&response)
+                    .map_err(|_| TransferError::UnexpectedReply { key })?;
+                let actual = descriptor(key, &reply)?;
+                if covered(expected, actual, replica)? {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(IggyError::TransientNotCommitted.into());
+                }
+                sleep(PARTITION_REQUEST_PAUSE).await;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn read_end(&self, key: PartitionKey) -> Result<u64, TransferError> {
         Ok(self.read_descriptor(key).await?.retained.next_offset()?.0)
     }
@@ -463,6 +557,7 @@ impl<'c> ClusterLink<'c> {
             ImportPartitionResponse::Appended { .. }
             | ImportPartitionResponse::Installed { .. }
             | ImportPartitionResponse::End { .. }
+            | ImportPartitionResponse::Producers(_)
             | ImportPartitionResponse::GroupCounter { .. } => {
                 Err(TransferError::UnexpectedReply { key })
             }
@@ -512,6 +607,7 @@ impl<'c> ClusterLink<'c> {
             ImportPartitionResponse::Appended { .. }
             | ImportPartitionResponse::Installed { .. }
             | ImportPartitionResponse::End { .. }
+            | ImportPartitionResponse::Producers(_)
             | ImportPartitionResponse::Offsets(_) => Err(TransferError::UnexpectedReply { key }),
         }
     }
@@ -631,6 +727,24 @@ pub async fn export_manifest(
     let partitions =
         in_catalog_order(catalog.partitions().map(|key| link.read_descriptor(key))).await?;
     Ok(Manifest::new(identity, catalog, partitions)?)
+}
+
+fn covered(
+    expected: PartitionDescriptor,
+    actual: PartitionDescriptor,
+    replica: u8,
+) -> Result<bool, TransferError> {
+    if actual.deleted_up_to_offset != expected.deleted_up_to_offset
+        || actual.retained.chain_start()? != expected.retained.chain_start()?
+    {
+        return Err(TransferError::RangeConflict {
+            key: expected.key,
+            replica,
+            expected: expected.retained,
+            actual: actual.retained,
+        });
+    }
+    Ok(actual.retained.next_offset()? >= expected.retained.next_offset()?)
 }
 
 fn descriptor(
@@ -808,7 +922,21 @@ pub(super) async fn readback(
     expected: Option<&FinalManifest>,
     mode: Readback,
 ) -> Result<(Digest, u64), TransferError> {
-    let mut payload_bytes = 0u64;
+    let (root, partitions) = readback_partitions(link, catalog, expected, mode).await?;
+    let payload_bytes = partitions
+        .iter()
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
+    Ok((root, payload_bytes))
+}
+
+/// The logical root and the payload bytes of each partition in catalog order.
+pub(super) async fn readback_partitions(
+    link: &ClusterLink<'_>,
+    catalog: &Catalog,
+    expected: Option<&FinalManifest>,
+    mode: Readback,
+) -> Result<(Digest, Vec<(PartitionKey, u64)>), TransferError> {
+    let mut payload_bytes = Vec::new();
     let mut builder = RootBuilder::new(catalog)?;
     let partitions = in_catalog_order(catalog.partitions().enumerate().map(
         |(index, key)| async move {
@@ -847,12 +975,12 @@ pub(super) async fn readback(
             {
                 return Err(TransferError::OffsetsDiffer { key });
             }
-            Ok((partition, bytes, offsets))
+            Ok((partition, bytes, offsets, key))
         })
         .buffered(PARALLEL_PARTITIONS);
-    while let Some((partition, bytes, offsets)) = reads.try_next().await? {
+    while let Some((partition, bytes, offsets, key)) = reads.try_next().await? {
         builder.read_partition(partition)?;
-        payload_bytes = payload_bytes.saturating_add(bytes);
+        payload_bytes.push((key, bytes));
         let _range = builder.end_partition(
             &offsets.consumers,
             &offsets.groups,

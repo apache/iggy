@@ -26,16 +26,15 @@
 //! `IndexSet` for state we sample randomly (O(1) `get_index`).
 //! `HashMap` for pure-lookup state.
 
+use crate::workload::effect::{ApplyResult, Effect};
+use crate::workload::ops::manage_cluster::Roster;
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use indexmap::IndexSet;
 use metadata::stm::stream::Streams;
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
-use std::collections::{BTreeMap, HashMap};
-
 use server_common::sharding::IggyNamespace;
-
-use crate::workload::effect::{ApplyResult, Effect};
+use std::collections::{BTreeMap, HashMap};
 
 /// Name of the consumer group a shell run keeps on every fixture topic. Outside
 /// the `wl-` prefix, so the entity oracle leaves it out.
@@ -233,6 +232,7 @@ impl FixtureTopic {
 /// commit leaves behind. Sampling draws request inputs from it, and the
 /// oracles compare the server with it.
 pub struct Shadow {
+    pub(crate) cluster: Roster,
     pub(crate) namespaces_live: IndexSet<IggyNamespace>,
 
     /// Live streams by name. `CreateStream` inserts; `DeleteStream` removes.
@@ -315,6 +315,7 @@ impl Shadow {
             });
         }
         Self {
+            cluster: Roster::default(),
             namespaces_live,
             stream_names: IndexSet::new(),
             topic_names: IndexSet::new(),
@@ -839,6 +840,7 @@ impl Shadow {
                     false
                 }
             }
+            Effect::ClusterChange { request_id, change } => self.cluster.expect(request_id, change),
         };
         ApplyResult { applied }
     }

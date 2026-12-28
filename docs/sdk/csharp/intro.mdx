@@ -141,6 +141,8 @@ for (var i = 0; i < 10; i++)
 
 ```
 
+> Unreleased: the `Message(Guid id, ...)` and `Message(UInt128 id, ...)` constructors set the origin timestamp to the current time in microseconds, as in the Rust SDK. In `0.10.0` they set 0. Over TCP, the origin timestamps of one batch can be at most `uint.MaxValue` microseconds (about 72 minutes) apart. If a send mixes these messages with a message whose origin timestamp is 0, the send fails. The background publisher starts a new batch before a queued send that goes past this limit. Over HTTP, the SDK does not send the origin timestamp, and the server sets its own time.
+
 ### Consumer
 
 ```csharp

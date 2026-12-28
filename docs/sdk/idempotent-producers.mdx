@@ -19,7 +19,7 @@ producer.send_one(IggyMessage::from_str("order-created")?).await?;
 producer.shutdown().await;
 ```
 
-The fragment assumes a connected `IggyClient` in an async function. Initialization obtains the producer ID. The producer selects each chunk's partition and sends chunks for that partition in sequence. The default producer does not enable this mode.
+The fragment assumes a connected `IggyClient` in an async function. Initialization draws a random nonzero 63-bit producer ID locally without contacting the server, avoiding overlap across sessions and cluster migrations. The producer selects each chunk's partition and sends chunks for that partition in sequence. The default producer does not enable this mode.
 
 Do not treat a message ID as a deduplication key. Recreating a producer or submitting the same business event as a new batch is not the same as retrying the original producer batch. Consumers still need application-level handling for repeated work.
 

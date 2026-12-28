@@ -163,4 +163,18 @@ public interface ConsumerOffsetsClient {
      */
     CompletableFuture<Void> deleteConsumerOffset(
             StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer);
+
+    /**
+     * Deletes the offset of the partition of {@code checkpoint} asynchronously, under the history of that partition, so
+     * the delete is refused once the partition was deleted and recreated or its owner changed. The client returns that
+     * refusal, 87 or 5009, and does not retry it. The offset of the checkpoint is not used.
+     *
+     * @param streamId The stream identifier
+     * @param topicId The topic identifier
+     * @param consumer The consumer
+     * @param checkpoint A checkpoint of a poll or a reader of the partition
+     * @return A CompletableFuture that completes when the operation is done
+     */
+    CompletableFuture<Void> deleteConsumerPosition(
+            StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint);
 }

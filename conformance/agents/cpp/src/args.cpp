@@ -19,6 +19,7 @@
 
 #include "args.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <limits>
@@ -49,10 +50,6 @@ std::pair<std::string, const Json *> Keyed(const Json &value, std::string_view w
         Refuse(what, value);
     }
     return {value.begin().key(), &value.begin().value()};
-}
-
-std::vector<std::uint8_t> TextBytes(const std::string &text) {
-    return {text.begin(), text.end()};
 }
 
 // A header key or value: {kind, value}, with the value in the reversible text of its kind.
@@ -203,6 +200,10 @@ rust::Vec<std::uint8_t> RustBytes(const std::vector<std::uint8_t> &bytes) {
         converted.push_back(byte);
     }
     return converted;
+}
+
+std::vector<std::uint8_t> TextBytes(const std::string &text) {
+    return {text.begin(), text.end()};
 }
 
 ffi::Identifier Identifier(const Json &value) {
@@ -413,6 +414,44 @@ rust::Vec<std::uint8_t> Groups(const Json *value) {
         codes.push_back(static_cast<std::uint8_t>(code + 1));
     }
     return codes;
+}
+
+std::string SnapshotCompression(const Json &value) {
+    static constexpr std::array<std::string_view, 6> kCompressions = {"stored", "deflated", "bzip2",
+                                                                      "zstd",   "lzma",     "xz"};
+    const auto name                                                = Text(value, "compression");
+    if (std::find(kCompressions.begin(), kCompressions.end(), name) == kCompressions.end()) {
+        Refuse("compression", value);
+    }
+    return name;
+}
+
+rust::Vec<rust::String> SnapshotTypes(const Json &value) {
+    static constexpr std::array<std::string_view, 7> kTypes = {
+        "filesystem_overview", "process_list", "resource_usage", "test", "server_logs", "server_config", "all"};
+    if (!value.is_array()) {
+        Refuse("snapshot_types", value);
+    }
+    rust::Vec<rust::String> types;
+    for (const auto &type : value) {
+        const auto name = Text(type, "snapshot type");
+        if (std::find(kTypes.begin(), kTypes.end(), name) == kTypes.end()) {
+            Refuse("snapshot type", type);
+        }
+        types.push_back(name);
+    }
+    return types;
+}
+
+ffi::PageOrder PageOrder(const Json *value) {
+    const auto order = value == nullptr ? std::string("id") : Text(*value, "order");
+    if (order == "id") {
+        return ffi::PageOrder::Id;
+    }
+    if (order == "created") {
+        return ffi::PageOrder::Created;
+    }
+    Refuse("order", *value);
 }
 
 }  // namespace agent

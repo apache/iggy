@@ -23,7 +23,10 @@ actor Agent {
     var clients: [String: IggyClient] = [:]
     var readers: [String: PartitionReader] = [:]
     var consumers: [String: IggyConsumer] = [:]
-    private var tasks: [String: Task<Reply, Never>] = [:]
+    /// The last `poll_messages` answer of each client that the orchestrator
+    /// took, whose messages give the checkpoints of the position methods.
+    var polls: [String: PolledMessages] = [:]
+    private var tasks: [String: Task<Answer, Never>] = [:]
     /// The number of the test that runs, which each reset raises.
     private var currentTest: UInt64 = 0
 
@@ -53,7 +56,9 @@ actor Agent {
             guard let entity = request.entity, let method = request.method else {
                 return .failure("a call needs an entity and a method")
             }
-            return await call(entity, method, request.args, saveAs: request.saveAs, test: test)
+            let answer = await call(entity, method, request.args, saveAs: request.saveAs, test: test)
+            keep(answer.polled)
+            return answer.reply
         case "start":
             guard let name = request.task, let entity = request.entity, let method = request.method else {
                 return .failure("start needs a task, an entity and a method")
@@ -61,8 +66,8 @@ actor Agent {
             tasks[name]?.cancel()
             tasks[name] = Task {
                 let began = ContinuousClock.now
-                let reply = await self.call(entity, method, request.args, saveAs: nil, test: test)
-                return .timed(reply, ContinuousClock.now - began)
+                let answer = await self.call(entity, method, request.args, saveAs: nil, test: test)
+                return Answer(reply: .timed(answer.reply, ContinuousClock.now - began), polled: answer.polled)
             }
             return .result(.null)
         case "await":
@@ -71,11 +76,13 @@ actor Agent {
             }
             // `tasks` no longer has the task, so a reset cancels it through
             // this request.
-            return await withTaskCancellationHandler {
+            let answer = await withTaskCancellationHandler {
                 await task.value
             } onCancel: {
                 task.cancel()
             }
+            keep(answer.polled)
+            return answer.reply
         case "cancel":
             guard let name = request.task, let task = tasks.removeValue(forKey: name) else {
                 return .failure("no task \(request.task ?? "")")
@@ -104,6 +111,7 @@ actor Agent {
             task.cancel()
         }
         tasks = [:]
+        polls = [:]
         for entity in Array(readers.keys) + Array(consumers.keys) + Array(clients.keys) {
             do {
                 try await close(entity)
@@ -153,6 +161,17 @@ actor Agent {
         try Task.checkCancellation()
     }
 
+    /// Makes the batch of an answer the last poll of its client, while the
+    /// entity still names that client. A cancel takes its task away, so no
+    /// await keeps the batch of a cancelled poll, and the batch of a closed
+    /// client does not reach a new client of the same name.
+    private func keep(_ polled: Polled?) {
+        guard let polled, clients[polled.entity] === polled.client else {
+            return
+        }
+        polls[polled.entity] = polled.batch
+    }
+
     /// A reader stores its pending offsets when it closes, so the close of a
     /// reader throws the error of that store.
     private func close(_ entity: String) async throws {
@@ -163,9 +182,24 @@ actor Agent {
             await consumer.shutdown()
         }
         if let client = clients.removeValue(forKey: entity) {
+            polls[entity] = nil
             await client.shutdown()
         }
     }
+}
+
+/// The answer of a call, with the batch of its poll, which the agent keeps
+/// when the orchestrator takes the answer.
+struct Answer: Sendable {
+    let reply: Reply
+    let polled: Polled?
+}
+
+/// The batch that a `poll_messages` call of a client read.
+struct Polled: Sendable {
+    let entity: String
+    let client: IggyClient
+    let batch: PolledMessages
 }
 
 /// The credentials of a client that signs in when it is created.

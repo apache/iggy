@@ -19,7 +19,9 @@ package command
 
 import (
 	"bytes"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -86,5 +88,61 @@ func TestSerialize_UpdateStream(t *testing.T) {
 	}
 	if request.Code() != UpdateResourceCode {
 		t.Errorf("Code = %d, want the generic update %d", request.Code(), UpdateResourceCode)
+	}
+}
+
+func TestStreamIdentifierCommandsMarshalBinary(t *testing.T) {
+	numericID, err := iggcon.NewIdentifier(uint32(0x01020304))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroID, err := iggcon.NewIdentifier(uint32(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxNumericID, err := iggcon.NewIdentifier(uint32(math.MaxUint32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	namedID, err := iggcon.NewIdentifier("orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxNamedID, err := iggcon.NewIdentifier(strings.Repeat("s", 255))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maxNamedWant := append([]byte{2, 255}, bytes.Repeat([]byte{'s'}, 255)...)
+
+	for _, test := range []struct {
+		name    string
+		request Command
+		code    Code
+		want    []byte
+	}{
+		{"GetStream numeric", &GetStream{StreamId: numericID}, 200, []byte{1, 4, 4, 3, 2, 1}},
+		{"GetStream numeric zero", &GetStream{StreamId: zeroID}, 200, []byte{1, 4, 0, 0, 0, 0}},
+		{"GetStream numeric max", &GetStream{StreamId: maxNumericID}, 200, []byte{1, 4, 255, 255, 255, 255}},
+		{"GetStream named", &GetStream{StreamId: namedID}, 200, []byte{2, 6, 'o', 'r', 'd', 'e', 'r', 's'}},
+		{"GetStream named max length", &GetStream{StreamId: maxNamedID}, 200, maxNamedWant},
+		{"DeleteStream numeric", &DeleteStream{StreamId: numericID}, 203, []byte{1, 4, 4, 3, 2, 1}},
+		{"DeleteStream numeric zero", &DeleteStream{StreamId: zeroID}, 203, []byte{1, 4, 0, 0, 0, 0}},
+		{"DeleteStream numeric max", &DeleteStream{StreamId: maxNumericID}, 203, []byte{1, 4, 255, 255, 255, 255}},
+		{"DeleteStream named", &DeleteStream{StreamId: namedID}, 203, []byte{2, 6, 'o', 'r', 'd', 'e', 'r', 's'}},
+		{"DeleteStream named max length", &DeleteStream{StreamId: maxNamedID}, 203, maxNamedWant},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.request.Code(); got != test.code {
+				t.Fatalf("command code = %d, want %d", got, test.code)
+			}
+			got, err := test.request.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, test.want) {
+				t.Fatalf("command body = % x, want % x", got, test.want)
+			}
+		})
 	}
 }

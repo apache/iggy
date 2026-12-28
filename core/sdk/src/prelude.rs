@@ -30,7 +30,7 @@ pub use crate::client_provider;
 pub use crate::client_provider::ClientProviderConfig;
 pub use crate::client_wrappers::client_wrapper::ClientWrapper;
 pub use crate::client_wrappers::connection_info::ConnectionInfo;
-pub use crate::clients::client::IggyClient;
+pub use crate::clients::client::{IggyClient, ReplayError};
 pub use crate::clients::client_builder::IggyClientBuilder;
 pub use crate::clients::consumer::{IggyConsumer, IggyConsumerState, ReceivedMessage};
 pub use crate::clients::consumer_builder::IggyConsumerBuilder;
@@ -62,15 +62,15 @@ pub use iggy_common::{
     CancelClusterOperation, ClusterActivationBlocker, ClusterActivationBlockerReason,
     ClusterActivationStatus, ClusterCommittedRole, ClusterGroupActivation, ClusterGroupMovePhase,
     ClusterGroupMovement, ClusterGroupProgress, ClusterIdentity, ClusterMember,
-    ClusterMemberIntent, ClusterMembers, ClusterMetadataTransition, ClusterMutation,
-    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation, ClusterObserverRole,
-    ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
-    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
-    ClusterReachability, ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode,
-    JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US, MaintainClusterNode,
-    MemberObservation, MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters,
-    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, ReplicaEndpoint,
-    ReplicaEndpointError, StorageIncarnation,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadataQuorum, ClusterMetadataTransition,
+    ClusterMutation, ClusterNodeEndpoint, ClusterNodeId, ClusterNodeStop, ClusterObservation,
+    ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationChoice,
+    ClusterOperationKind, ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase,
+    ClusterPlacementStatus, ClusterReachability, ClusterRequestId, ClusterStoreBlocker,
+    EvacuateClusterNode, JoinGrantSecret, JoinGrantVerifier, MAX_ADMISSION_TTL_US,
+    MaintainClusterNode, MemberObservation, MoveClusterPartition, PartitionStoreBlocker,
+    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ReplicaEndpoint, ReplicaEndpointError, StorageIncarnation,
 };
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,

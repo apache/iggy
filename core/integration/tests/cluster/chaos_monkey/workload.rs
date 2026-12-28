@@ -653,10 +653,11 @@ impl TryFrom<u128> for MessageKey {
 
     fn try_from(id: u128) -> Result<Self, Self::Error> {
         let producer = (id >> 64).checked_sub(1).ok_or(id)?;
+        let low = id & u128::from(u64::MAX);
         Ok(Self {
             producer: u32::try_from(producer).map_err(|_| id)?,
             // The low 64 bits are the sequence number.
-            seq: u64::try_from(id).unwrap(),
+            seq: u64::try_from(low).expect("masked low 64 bits fit in u64"),
         })
     }
 }
@@ -784,4 +785,68 @@ const fn is_forbidden(error: &IggyError) -> bool {
             | IggyError::InvalidCredentials
             | IggyError::Unauthorized
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_boundary_keys_when_round_tripping_message_id_should_preserve_producer_and_seq() {
+        let cases = [
+            MessageKey {
+                producer: 0,
+                seq: 0,
+            },
+            MessageKey {
+                producer: 0,
+                seq: 1,
+            },
+            MessageKey {
+                producer: 0,
+                seq: u64::MAX,
+            },
+            MessageKey {
+                producer: u32::MAX,
+                seq: 0,
+            },
+            MessageKey {
+                producer: u32::MAX,
+                seq: u64::MAX,
+            },
+            MessageKey {
+                producer: 42,
+                seq: 9_876_543_210,
+            },
+        ];
+        for key in cases {
+            let encoded = u128::from(key);
+            assert_ne!(encoded, 0, "encoded id for {key:?} must stay nonzero");
+            let decoded = MessageKey::try_from(encoded).expect("valid encoded key must decode");
+            assert_eq!(decoded, key, "round trip mismatch for {key:?}");
+            let payload = key.payload(64);
+            assert!(
+                decoded.payload_matches(&payload, 64),
+                "payload mismatch for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_malformed_message_ids_when_decoding_should_reject_without_panicking() {
+        let malformed = [
+            0u128,
+            u128::from(u64::MAX),
+            (u128::from(u32::MAX) + 2) << 64,
+            ((u128::from(u32::MAX) + 2) << 64) | u128::from(u64::MAX),
+            u128::MAX,
+        ];
+        for id in malformed {
+            assert_eq!(
+                MessageKey::try_from(id),
+                Err(id),
+                "malformed id {id:#x} must be rejected"
+            );
+        }
+    }
 }

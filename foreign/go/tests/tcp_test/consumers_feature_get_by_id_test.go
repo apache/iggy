@@ -85,14 +85,8 @@ var _ = ginkgo.Describe("GET CONSUMER GROUP BY ID:", func() {
 			topicId, _ := successfullyCreateTopic(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 			topicIdentifier, _ := iggcon.NewIdentifier(topicId)
-			_, err := client.GetConsumerGroup(
-				context.Background(),
-				streamIdentifier,
-				topicIdentifier,
-				randomU32Identifier(),
-			)
 
-			itShouldReturnSpecificError(err, ierror.ErrConsumerGroupIdNotFound)
+			itShouldNotFindConsumer(streamIdentifier, topicIdentifier, randomU32Identifier(), client)
 		})
 	})
 

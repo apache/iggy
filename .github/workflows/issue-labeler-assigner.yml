@@ -49,11 +49,16 @@ name: Issue Labeler / Assigner
 #    and `edited` it checks the reporter, because step 2 assigns with
 #    GITHUB_TOKEN, and an assignment made with GITHUB_TOKEN fires no event.
 #
-# Add-only by design: no step removes anything. Reporters rarely deselect, and
-# removing would fight maintainers who labeled or reassigned by hand. Steps 1-3
+# The four steps above only add labels and assignees. Removing them would
+# fight maintainers who labeled or reassigned by hand. Steps 1-3
 # skip `assigned`, so that step 2 does not add back a reporter whom a maintainer
 # replaced. The note carries a marker, so that it is posted once. Every other
 # API call is idempotent, so re-running on `edited` is harmless.
+#
+# Assignment status is separate. Read the issue after auto-assignment because
+# GITHUB_TOKEN changes do not trigger another run. PR Triage Apply calls the
+# same check for PR lifecycle changes. The hourly pass catches manual links,
+# edited PR descriptions and events GitHub held for approval.
 #
 # SECURITY: the issue body is attacker-controlled text. The label step parses
 # it only for exact matches against the fixed area allowlist in the script,
@@ -68,21 +73,27 @@ name: Issue Labeler / Assigner
 
 on:
   issues:
-    types: [opened, edited, assigned]
+    types: [opened, edited, assigned, unassigned, closed, reopened, labeled, unlabeled]
+  workflow_call:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
 
-permissions:
-  issues: write
-  contents: read
-
-concurrency:
-  # One run per issue at a time, so that the limit step sees the note of the
-  # run before it. Keep every pending event instead of replacing it.
-  group: issue-labeler-assigner-${{ github.event.issue.number }}
-  cancel-in-progress: false
-  queue: max
+permissions: {}
 
 jobs:
   triage:
+    if: >-
+      github.event_name == 'issues' &&
+      contains(fromJSON('["opened", "edited", "assigned"]'), github.event.action)
+    permissions:
+      issues: write
+      contents: read
+    concurrency:
+      # Serialize each issue so the limit step sees the previous run's note.
+      group: issue-labeler-assigner-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
@@ -253,3 +264,93 @@ jobs:
               ].join('\n'),
             });
             core.info(`${login}: noted ${list}`);
+
+  assignment-label:
+    needs: triage
+    if: >-
+      !cancelled() &&
+      (!contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) ||
+       github.event.label.name == 'postponed' || github.event.label.name == 'needs-assignment')
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    concurrency:
+      group: issue-assignment-label-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Sync needs-assignment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          retries: 3
+          script: |
+            const label = 'needs-assignment';
+            const { owner, repo } = context.repo;
+            const fields = `
+              number state
+              assignedActors(first: 1) { totalCount }
+              labels(first: 100) { nodes { name } }
+              closedByPullRequestsReferences(first: 100, includeClosedPrs: false) {
+                nodes { state }
+              }
+            `;
+            const change = issue => {
+              const labels = issue.labels.nodes.map(l => l.name.toLowerCase());
+              // GitHub can return merged links even with includeClosedPrs disabled.
+              const needed = issue.state === 'OPEN' && issue.assignedActors.totalCount === 0 &&
+                !labels.includes('postponed') &&
+                !issue.closedByPullRequestsReferences.nodes.some(pr => pr.state === 'OPEN');
+              return needed === labels.includes(label) ? null : needed;
+            };
+
+            const sync = async number => {
+              const { repository } = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) { issue(number: $number) { ${fields} } }
+                }`, { owner, repo, number });
+              const needed = change(repository.issue);
+              if (needed === null) return;
+              const target = { owner, repo, issue_number: number };
+              if (needed) {
+                await github.rest.issues.addLabels({ ...target, labels: [label] });
+              } else {
+                try {
+                  await github.rest.issues.removeLabel({ ...target, name: label });
+                } catch (error) {
+                  if (error.status === 404) return;
+                  throw error;
+                }
+              }
+              core.info(`#${number}: ${needed ? 'added' : 'removed'} ${label}`);
+            };
+
+            if (context.eventName === 'issues') {
+              return sync(context.payload.issue.number);
+            }
+
+            // A removed PR link no longer identifies its issue. Scan live data
+            // without reading any fork artifacts, then refresh only mismatches.
+            const candidates = [];
+            for (const state of ['OPEN', 'CLOSED']) {
+              let cursor = null;
+              do {
+                const { repository } = await github.graphql(`
+                  query($owner: String!, $repo: String!, $state: IssueState!,
+                        $labels: [String!], $cursor: String) {
+                    repository(owner: $owner, name: $repo) {
+                      issues(first: 100, after: $cursor, states: [$state], labels: $labels) {
+                        nodes { ${fields} }
+                        pageInfo { endCursor hasNextPage }
+                      }
+                    }
+                  }`, { owner, repo, state, labels: state === 'CLOSED' ? [label] : null, cursor });
+                const { nodes, pageInfo } = repository.issues;
+                for (const issue of nodes) {
+                  if (change(issue) !== null) candidates.push(issue.number);
+                }
+                cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+              } while (cursor);
+            }
+            for (const number of candidates) await sync(number);

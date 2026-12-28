@@ -47,6 +47,7 @@ pub mod delete_topic;
 pub mod delete_user;
 pub mod join_fixture_group;
 pub mod leave_fixture_group;
+pub(crate) mod manage_cluster;
 pub mod poll_messages;
 pub mod replace_fixture_topic;
 pub mod send_messages;
@@ -57,18 +58,17 @@ pub mod update_stream;
 pub mod update_topic;
 pub mod update_user;
 
+use crate::client::SimClient;
+use crate::workload::actions::Action;
+use crate::workload::effect::Effect;
+use crate::workload::options::WorkloadOptions;
+use crate::workload::shadow::{Replacements, Shadow};
 use iggy_binary_protocol::{
     KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, RoutedRequestHeader,
 };
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use server_common::Message;
-
-use crate::client::SimClient;
-use crate::workload::actions::Action;
-use crate::workload::effect::Effect;
-use crate::workload::options::WorkloadOptions;
-use crate::workload::shadow::{Replacements, Shadow};
 
 /// Draw a consumer kind for the four consumer-offset ops, as the WIRE
 /// discriminant.
@@ -217,4 +217,5 @@ op_dispatch! {
     StoreStaleOwnerOffset      => store_stale_owner_offset,
     PollMessages              => poll_messages,
     CreateKeyedStream          => create_keyed_stream,
+    ManageCluster               => manage_cluster,
 }

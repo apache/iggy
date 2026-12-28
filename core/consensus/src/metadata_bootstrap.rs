@@ -17,8 +17,10 @@
 
 use crate::{
     AuthorizedTransition, ConfigurationEpoch, ConfigurationMismatch, GroupAuthority,
-    GroupConfiguration, Learner, REPLICAS_MAX, RecordedConfiguration, ReplicaSet, RestoredRole,
+    GroupConfiguration, HistoryCertificate, Learner, REPLICAS_MAX, RecordedConfiguration,
+    ReplicaSet, RestoredRole, VsrState,
 };
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{ReplicaEndpoint, StorageIncarnation, calculate_checksum};
 use serde::{Deserialize, Serialize};
 use server_common::replica_endpoint::{MAX_ENDPOINT_LEN, decode_endpoint, encode_endpoint};
@@ -31,6 +33,9 @@ use strum::IntoStaticStr;
 const MAGIC: u32 = 0x4D42_5354;
 const IP_VERSION: u16 = 1;
 const VERSION: u16 = 2;
+/// Layout 2 with the cancelled phase, which readers of layouts 1 and 2 refuse
+/// as unsupported instead of reading phase 3 as damage.
+const CANCELLED_VERSION: u16 = 3;
 const METADATA_TARGET_CONTEXT: &str = "apache.iggy metadata target v1";
 /// Magic, version, cluster, node, operation, primary, phase, cut op, cut
 /// view, target view, confirm op and directory revision.
@@ -45,6 +50,7 @@ const CHECKSUM_LEN: usize = 8;
 const PHASE_AUTHORIZED: u8 = 0;
 const PHASE_CUT: u8 = 1;
 const PHASE_CONFIRMED: u8 = 2;
+const PHASE_CANCELLED: u8 = 3;
 const FAMILY_IPV4: u8 = 4;
 const FAMILY_IPV6: u8 = 6;
 
@@ -99,6 +105,8 @@ pub enum BootstrapPhase {
         /// Op at which the target confirmed the transition.
         confirm_op: u64,
     },
+    /// The authorized transition was cancelled before committing a cut.
+    Cancelled,
 }
 
 /// The replica endpoint of one target voter.
@@ -221,7 +229,7 @@ impl MetadataBootstrap {
     #[must_use]
     pub const fn in_force(&self) -> GroupConfiguration {
         match self.phase {
-            BootstrapPhase::Authorized => self.source,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => self.source,
             BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. } => self.target,
         }
     }
@@ -230,11 +238,85 @@ impl MetadataBootstrap {
     #[must_use]
     pub const fn replay_limit(&self) -> Option<u64> {
         match self.phase {
-            BootstrapPhase::Authorized => None,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => None,
             BootstrapPhase::Cut { cut_op, .. } | BootstrapPhase::Confirmed { cut_op, .. } => {
                 Some(cut_op)
             }
         }
+    }
+
+    /// The superblock record that this node left unwritten when it stopped right
+    /// after it entered the target, `None` when its disk does not prove the entry.
+    /// `recorded` is the record on disk, `checkpoint` the op and the checksum of
+    /// its snapshot, and `headers` its WAL.
+    ///
+    /// Only the target prepares past the cut, so a snapshot or an entry there
+    /// proves the entry. The views of `recorded` belong to the source. They can be
+    /// above every view of the target, where a log that claims one would outrank
+    /// the logs that hold what the target committed.
+    #[must_use]
+    pub fn interrupted_entry(
+        &self,
+        recorded: Option<&VsrState>,
+        checkpoint: (u64, u128),
+        headers: &[PrepareHeader],
+    ) -> Option<VsrState> {
+        let (cut_op, target_view) = match self.phase {
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => return None,
+            BootstrapPhase::Cut {
+                cut_op,
+                target_view,
+                ..
+            }
+            | BootstrapPhase::Confirmed {
+                cut_op,
+                target_view,
+                ..
+            } => (cut_op, target_view),
+        };
+        let (checkpoint_op, checkpoint_checksum) = checkpoint;
+        let target_epoch = u64::from(self.target.epoch());
+        let entered = checkpoint_op > cut_op
+            || headers
+                .iter()
+                .any(|header| header.op > cut_op && header.configuration_epoch == target_epoch);
+        if !entered {
+            return None;
+        }
+        // A WAL that lost the cut proves no log, so it stays without a certificate.
+        let certificate = if checkpoint_op >= cut_op {
+            Some(HistoryCertificate::new(target_view, checkpoint_op, 0))
+        } else {
+            headers
+                .iter()
+                .find(|header| header.op == cut_op)
+                .map(|cut| HistoryCertificate::new(target_view, cut_op, cut.checksum))
+        };
+        Some(
+            VsrState {
+                storage_recovering: recorded.is_some_and(|state| state.storage_recovering),
+                cluster: self.cluster,
+                replica_id: self.node,
+                replica_count: self.target.members().len(),
+                view: target_view,
+                log_view: target_view,
+                commit_max: recorded
+                    .map_or(0, |state| state.commit_max)
+                    .max(cut_op)
+                    .max(checkpoint_op),
+                checkpoint_op,
+                checkpoint_checksum,
+                offset_frontier: 0,
+                offset_reserved: 0,
+                adopted_view: None,
+                configuration: Some(Box::new(RecordedConfiguration {
+                    group: METADATA_GROUP,
+                    partition_incarnation: 0,
+                    configuration: self.target,
+                })),
+            }
+            .with_history_certificate(certificate),
+        )
     }
 
     /// The digest the source's terminal record carries for this target.
@@ -270,7 +352,7 @@ impl MetadataBootstrap {
                 cut_op: recorded_op,
                 ..
             } => (recorded_op, None),
-            BootstrapPhase::Authorized => {
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => {
                 return Err(MetadataBootstrapError::TerminalRecord { cut_op });
             }
         };
@@ -282,6 +364,49 @@ impl MetadataBootstrap {
             return Err(MetadataBootstrapError::TerminalRecord { cut_op });
         }
         Ok(())
+    }
+
+    fn restore_cancelled(
+        &self,
+        node: u8,
+        storage: StorageIncarnation,
+        recorded: Option<&RecordedConfiguration>,
+    ) -> Result<MetadataRestore, ConfigurationMismatch> {
+        if self.source.members().member(node).is_some() {
+            let authority = GroupAuthority {
+                group: METADATA_GROUP,
+                partition_incarnation: 0,
+                committed: self.source,
+                transition: None,
+            };
+            return Ok(match authority.restore(node, storage, recorded)? {
+                RestoredRole::Voter(configuration) => MetadataRestore::Voter {
+                    configuration,
+                    entry_view: None,
+                },
+                RestoredRole::Learner(source) => MetadataRestore::Learner {
+                    source,
+                    learner: Learner {
+                        node,
+                        incarnation: storage,
+                    },
+                    target_epoch: self.source.epoch(),
+                },
+                RestoredRole::Retiring => MetadataRestore::Retiring,
+            });
+        }
+        if self.target.members().member(node).is_some() {
+            self.target.binds(node, storage)?;
+            return Ok(MetadataRestore::Learner {
+                source: self.source,
+                learner: Learner {
+                    node,
+                    incarnation: storage,
+                },
+                target_epoch: self.source.epoch(),
+            });
+        }
+        Ok(MetadataRestore::Retiring)
     }
 
     /// The role this node takes in the metadata group, given the record of
@@ -324,8 +449,11 @@ impl MetadataBootstrap {
             });
         };
         let target = bootstrap.target;
+        if bootstrap.phase == BootstrapPhase::Cancelled {
+            return bootstrap.restore_cancelled(node, storage, recorded);
+        }
         let target_view = match bootstrap.phase {
-            BootstrapPhase::Authorized => None,
+            BootstrapPhase::Authorized | BootstrapPhase::Cancelled => None,
             BootstrapPhase::Cut { target_view, .. }
             | BootstrapPhase::Confirmed { target_view, .. } => Some(target_view),
         };
@@ -361,8 +489,29 @@ impl MetadataBootstrap {
                 recorded: recorded_epoch,
             });
         }
+        let named =
+            |configuration: &GroupConfiguration| configuration.members().member(node).is_some();
+        if !named(&bootstrap.source) && !named(&target) {
+            // A learner that only follows the voters.
+            let followed = if recorded_epoch == target.epoch() {
+                target
+            } else {
+                bootstrap.source
+            };
+            if recorded_epoch == followed.epoch() {
+                followed.matches(recorded.map(|recorded| &recorded.configuration))?;
+            }
+            return Ok(MetadataRestore::Learner {
+                source: followed,
+                learner: Learner {
+                    node,
+                    incarnation: storage,
+                },
+                target_epoch: target.epoch(),
+            });
+        }
         let _: RestoredRole = authority.restore(node, storage, recorded)?;
-        if target.members().member(node).is_none() {
+        if !named(&target) {
             return Ok(MetadataRestore::Retiring);
         }
         target.binds(node, storage)?;
@@ -416,6 +565,7 @@ impl MetadataBootstrap {
     pub fn to_bytes(&self) -> Vec<u8> {
         let (phase, cut_op, cut_view, target_view, confirm_op) = match self.phase {
             BootstrapPhase::Authorized => (PHASE_AUTHORIZED, 0, 0, 0, 0),
+            BootstrapPhase::Cancelled => (PHASE_CANCELLED, 0, 0, 0, 0),
             BootstrapPhase::Cut {
                 cut_op,
                 cut_view,
@@ -434,8 +584,13 @@ impl MetadataBootstrap {
                 + self.endpoints.len() * MAX_VOTER_LEN
                 + CHECKSUM_LEN,
         );
+        let version = if self.phase == BootstrapPhase::Cancelled {
+            CANCELLED_VERSION
+        } else {
+            VERSION
+        };
         bytes.extend_from_slice(&MAGIC.to_le_bytes());
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&self.cluster.to_le_bytes());
         bytes.push(self.node);
         bytes.extend_from_slice(&self.operation_id.to_le_bytes());
@@ -488,7 +643,7 @@ impl MetadataBootstrap {
             return Err(MetadataBootstrapError::Corrupt);
         }
         let version = reader.u16().ok_or(MetadataBootstrapError::Corrupt)?;
-        if !matches!(version, IP_VERSION | VERSION) {
+        if !matches!(version, IP_VERSION | VERSION | CANCELLED_VERSION) {
             return Err(MetadataBootstrapError::UnsupportedVersion { version });
         }
         Self::decode_fields(&mut reader, version)
@@ -508,6 +663,10 @@ impl MetadataBootstrap {
         let confirm_op = reader.u64()?;
         let directory_revision = reader.u64()?;
         let phase = match (phase, cut_op, cut_view, target_view, confirm_op) {
+            (PHASE_CANCELLED, 0, 0, 0, 0) if version == CANCELLED_VERSION => {
+                BootstrapPhase::Cancelled
+            }
+            _ if version == CANCELLED_VERSION => return None,
             (PHASE_AUTHORIZED, 0, 0, 0, 0) => BootstrapPhase::Authorized,
             (PHASE_CUT, _, _, _, 0) => BootstrapPhase::Cut {
                 cut_op,
@@ -701,7 +860,7 @@ impl fmt::Display for MetadataBootstrapError {
             Self::Corrupt => formatter.write_str("the metadata bootstrap record does not verify"),
             Self::UnsupportedVersion { version } => write!(
                 formatter,
-                "the metadata bootstrap record has version {version}, this release reads versions {IP_VERSION} and {VERSION}"
+                "the metadata bootstrap record has version {version}, this release reads versions {IP_VERSION}, {VERSION} and {CANCELLED_VERSION}"
             ),
             Self::Cluster { expected, found } => write!(
                 formatter,
@@ -758,6 +917,66 @@ mod tests {
     }
 
     #[test]
+    fn given_a_disk_past_the_cut_when_reading_an_interrupted_entry_should_need_proof_of_the_target()
+    {
+        let record = grow_to_7_and_31(cut());
+        let BootstrapPhase::Cut {
+            cut_op,
+            target_view,
+            ..
+        } = record.phase
+        else {
+            unreachable!("cut() is the cut phase");
+        };
+        let entry = |op: u64, epoch: ConfigurationEpoch| PrepareHeader {
+            op,
+            checksum: u128::from(op),
+            configuration_epoch: u64::from(epoch),
+            ..PrepareHeader::default()
+        };
+        let (source, target) = (record.source.epoch(), record.target.epoch());
+        let through_the_cut = [entry(cut_op - 1, source), entry(cut_op, source)];
+        let certificate = |state: Option<VsrState>| {
+            let state = state.expect("the disk proves the entry");
+            assert_eq!((state.view, state.log_view), (target_view, target_view));
+            state.history_certificate()
+        };
+
+        for headers in [
+            through_the_cut.to_vec(),
+            [through_the_cut.as_slice(), &[entry(cut_op + 1, source)]].concat(),
+        ] {
+            assert_eq!(record.interrupted_entry(None, (0, 0), &headers), None);
+        }
+        let past_the_cut = [through_the_cut.as_slice(), &[entry(cut_op + 1, target)]].concat();
+        assert_eq!(
+            certificate(record.interrupted_entry(None, (0, 0), &past_the_cut)),
+            Some(HistoryCertificate::new(
+                target_view,
+                cut_op,
+                u128::from(cut_op)
+            ))
+        );
+        assert_eq!(
+            certificate(record.interrupted_entry(None, (0, 0), &past_the_cut[2..])),
+            None,
+            "a WAL that lost the cut proves no log"
+        );
+        assert_eq!(
+            certificate(record.interrupted_entry(None, (cut_op + 1, 9), &[])),
+            Some(HistoryCertificate::new(target_view, cut_op + 1, 0))
+        );
+        assert_eq!(
+            grow_to_7_and_31(BootstrapPhase::Authorized).interrupted_entry(
+                None,
+                (0, 0),
+                &past_the_cut
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn given_a_record_in_each_phase_when_round_tripping_should_decode_it_whole() {
         for phase in phases() {
             let mut record = grow_to_7_and_31(phase);
@@ -802,14 +1021,92 @@ mod tests {
             Err(MetadataBootstrapError::Corrupt),
             "a trailing byte"
         );
-        let mut later = intact;
-        later[4..6].copy_from_slice(&(VERSION + 1).to_le_bytes());
-        let checksum_offset = later.len() - CHECKSUM_LEN;
-        let checksum = calculate_checksum(&later[..checksum_offset]);
-        later[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
         assert_eq!(
-            MetadataBootstrap::decode(&later),
-            Err(MetadataBootstrapError::UnsupportedVersion { version: 3 })
+            MetadataBootstrap::decode(&restamped(&intact, CANCELLED_VERSION + 1)),
+            Err(MetadataBootstrapError::UnsupportedVersion {
+                version: CANCELLED_VERSION + 1
+            })
+        );
+    }
+
+    #[test]
+    fn given_a_cancelled_record_when_encoding_should_stamp_a_layout_that_released_readers_refuse() {
+        // Layouts that every released reader accepts. Each refuses any other stamp as
+        // unsupported before it reads the phase byte.
+        const RELEASED_LAYOUTS: [u16; 2] = [IP_VERSION, VERSION];
+        let cancelled = grow_to_7_and_31(BootstrapPhase::Cancelled);
+        let bytes = cancelled.to_bytes();
+
+        assert_eq!(bytes[4..6], CANCELLED_VERSION.to_le_bytes());
+        assert!(!RELEASED_LAYOUTS.contains(&CANCELLED_VERSION));
+        assert_eq!(MetadataBootstrap::decode(&bytes), Ok(cancelled));
+        for phase in phases() {
+            assert_eq!(
+                grow_to_7_and_31(phase).to_bytes()[4..6],
+                VERSION.to_le_bytes(),
+                "{phase:?} keeps the layout released readers accept"
+            );
+        }
+        assert_eq!(
+            MetadataBootstrap::decode(&restamped(&bytes, VERSION)),
+            Err(MetadataBootstrapError::Corrupt),
+            "layout 2 never carries the cancelled phase"
+        );
+        let authorized = grow_to_7_and_31(BootstrapPhase::Authorized).to_bytes();
+        assert_eq!(
+            MetadataBootstrap::decode(&restamped(&authorized, CANCELLED_VERSION)),
+            Err(MetadataBootstrapError::Corrupt),
+            "layout 3 carries only the cancelled phase"
+        );
+        for offset in 0..bytes.len() {
+            let mut altered = bytes.clone();
+            altered[offset] ^= 0x20;
+            assert!(
+                MetadataBootstrap::decode(&altered).is_err(),
+                "a flip at byte {offset} must not verify"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_cancelled_record_when_restoring_should_keep_the_source_and_retire_no_voter() {
+        let record = grow_to_7_and_31(BootstrapPhase::Cancelled);
+        let restore = |node, storage, superblock: Option<RecordedConfiguration>| {
+            MetadataBootstrap::restore(Some(&record), node, storage, superblock.as_ref())
+        };
+        assert_eq!(record.in_force(), record.source);
+        assert_eq!(record.replay_limit(), None);
+        assert_eq!(
+            restore(0, disk(0x10), Some(recorded(&record.source))),
+            Ok(MetadataRestore::Voter {
+                configuration: record.source,
+                entry_view: None
+            })
+        );
+        assert_eq!(
+            restore(31, disk(0x2F), None),
+            Ok(MetadataRestore::Learner {
+                source: record.source,
+                learner: Learner {
+                    node: 31,
+                    incarnation: disk(0x2F)
+                },
+                target_epoch: record.source.epoch()
+            }),
+            "a cancelled learner waits for a later transition at the source epoch"
+        );
+        assert_eq!(
+            restore(31, disk(0x99), None),
+            Err(ConfigurationMismatch::ForeignDisk {
+                node: 31,
+                expected: disk(0x2F),
+                found: disk(0x99)
+            })
+        );
+        assert_eq!(
+            record.verify_terminal(40, 2, record.target_digest(), 6),
+            Err(MetadataBootstrapError::TerminalRecord { cut_op: 40 }),
+            "a cancelled record binds no terminal record"
         );
     }
 
@@ -905,7 +1202,24 @@ mod tests {
                 }),
                 "a voter that already entered keeps its own view"
             );
-            assert_eq!(restore(4, disk(0x14), None), Ok(MetadataRestore::Retiring));
+            for (superblock, followed) in [
+                (None, record.source),
+                (Some(recorded(&record.source)), record.source),
+                (Some(recorded(&record.target)), record.target),
+            ] {
+                assert_eq!(
+                    restore(4, disk(0x14), superblock),
+                    Ok(MetadataRestore::Learner {
+                        source: followed,
+                        learner: Learner {
+                            node: 4,
+                            incarnation: disk(0x14)
+                        },
+                        target_epoch: record.target.epoch()
+                    }),
+                    "a learner that neither configuration names follows the voters"
+                );
+            }
         }
     }
 
@@ -1044,6 +1358,15 @@ mod tests {
                 endpoint(31, 0x2F),
             ],
         }
+    }
+
+    fn restamped(bytes: &[u8], version: u16) -> Vec<u8> {
+        let mut restamped = bytes.to_vec();
+        restamped[4..6].copy_from_slice(&version.to_le_bytes());
+        let checksum_offset = restamped.len() - CHECKSUM_LEN;
+        let checksum = calculate_checksum(&restamped[..checksum_offset]);
+        restamped[checksum_offset..].copy_from_slice(&checksum.to_le_bytes());
+        restamped
     }
 
     fn phases() -> [BootstrapPhase; 3] {

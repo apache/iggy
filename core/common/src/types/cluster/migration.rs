@@ -160,6 +160,9 @@ impl<'de> Deserialize<'de> for MigrationId {
 /// Freeze the catalog and begin exporting to an independent cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeginMigration {
+    /// Public key pinned for the destination preparation proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<MigrationDigest>,
     /// Identity shared by all retries of this request.
     pub request_id: ClusterRequestId,
     /// Membership revision on which the request is based.
@@ -181,6 +184,9 @@ pub struct SealMigration {
     pub expected_revision: u64,
     /// Id of the export operation.
     pub operation_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Original deadline for the write pause, in Unix microseconds.
+    pub deadline_us: Option<u64>,
 }
 
 /// The one decision of an export.
@@ -203,6 +209,9 @@ pub enum MigrationDecision {
 /// Commit the grant or the abort of an export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideMigration {
+    /// Signature of the destination preparation bound to the source export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<MigrationSignature>,
     /// Identity shared by all retries of this request.
     pub request_id: ClusterRequestId,
     /// Membership revision on which the request is based.
@@ -285,6 +294,29 @@ pub struct MigrationOpening {
 }
 
 impl MigrationOpening {
+    /// Statement used solely to close a destination generation after a certified abort.
+    #[must_use]
+    pub fn revocation(
+        migration_id: MigrationId,
+        generation: u64,
+        source_cluster: ClusterUid,
+        target_cluster: ClusterUid,
+        operation_id: u64,
+        manifest: MigrationDigest,
+    ) -> Self {
+        Self {
+            migration_id,
+            generation,
+            source_cluster,
+            target_cluster,
+            operation_id,
+            manifest,
+            target_root: [0; 32].into(),
+            fence_root: [0; 32].into(),
+            evidence: [0; 32].into(),
+        }
+    }
+
     /// Bind each packed namespace to the first retained offset and exclusive end, in canonical order.
     #[must_use]
     pub fn fence_root(ranges: impl IntoIterator<Item = (u64, u64, u64)>) -> MigrationDigest {
@@ -373,6 +405,45 @@ impl MigrationOpening {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct MigrationSignature([u8; 64]);
+
+impl MigrationSignature {
+    /// Bind the source operation and the prepared destination to their exact transfer.
+    ///
+    /// # Errors
+    /// Refuses a zero seed or an invalid transfer identity.
+    pub fn sign_preparation(
+        seed: &[u8; 32],
+        transfer: &MigrationOpening,
+    ) -> Result<Self, IggyError> {
+        if !transfer.distinct_clusters() {
+            return Err(IggyError::InvalidConfiguration);
+        }
+        let signature = MigrationOpening::key(seed)?.sign(&Self::preparation(transfer));
+        signature
+            .as_ref()
+            .try_into()
+            .map(Self)
+            .map_err(|_| IggyError::InvalidConfiguration)
+    }
+
+    /// Check the preparation separately from permission to open an import.
+    #[must_use]
+    pub fn verifies_preparation(&self, key: MigrationDigest, transfer: &MigrationOpening) -> bool {
+        transfer.distinct_clusters()
+            && !key.is_zero()
+            && UnparsedPublicKey::new(&ED25519, key.as_bytes())
+                .verify(&Self::preparation(transfer), &self.0)
+                .is_ok()
+    }
+
+    fn preparation(transfer: &MigrationOpening) -> Vec<u8> {
+        [
+            b"apache.iggy destination preparation v1".as_slice(),
+            &transfer.statement(),
+        ]
+        .concat()
+    }
+}
 
 impl From<[u8; 64]> for MigrationSignature {
     fn from(bytes: [u8; 64]) -> Self {
@@ -555,6 +626,8 @@ pub enum ClusterMigrationBlockerReason {
     Unseal,
     /// Producer history on this copy cannot cross the migration.
     ProducerState,
+    /// Participants reported conflicting retained offset ranges for the same seal.
+    RangeConflict,
     /// A reason added by a newer HTTP server. Binary decoding refuses unrecognized codes.
     #[serde(other)]
     Unknown,
@@ -566,6 +639,7 @@ impl From<&BeginMigration> for ManageClusterRequest {
             request_id: request.request_id.into(),
             expected_revision: request.expected_revision,
             action: WireClusterAction::BeginMigration {
+                verifier: request.verifier.map(Into::into),
                 migration_id: request.migration_id.into(),
                 generation: request.generation,
                 target_cluster: request.target_cluster.into(),
@@ -580,6 +654,7 @@ impl From<&SealMigration> for ManageClusterRequest {
             request_id: request.request_id.into(),
             expected_revision: request.expected_revision,
             action: WireClusterAction::SealMigration {
+                deadline_us: request.deadline_us,
                 operation_id: request.operation_id,
             },
         }
@@ -592,6 +667,7 @@ impl From<&DecideMigration> for ManageClusterRequest {
             request_id: request.request_id.into(),
             expected_revision: request.expected_revision,
             action: WireClusterAction::DecideMigration {
+                proof: request.proof.map(Into::into),
                 operation_id: request.operation_id,
                 decision: WireMigrationDecision::from(request.decision),
             },
@@ -751,6 +827,9 @@ impl TryFrom<WireMigrationStatus> for ClusterMigrationStatus {
                         WireMigrationBlockerReason::Unseal => ClusterMigrationBlockerReason::Unseal,
                         WireMigrationBlockerReason::ProducerState => {
                             ClusterMigrationBlockerReason::ProducerState
+                        }
+                        WireMigrationBlockerReason::RangeConflict => {
+                            ClusterMigrationBlockerReason::RangeConflict
                         }
                     },
                     namespace: blocker.namespace,
@@ -936,6 +1015,7 @@ mod tests {
     #[test]
     fn given_a_grant_over_http_when_serializing_should_write_hex_digests_and_the_decision_tag() {
         let request = DecideMigration {
+            proof: None,
             request_id: ClusterRequestId::try_from(7).expect("request id"),
             expected_revision: 9,
             operation_id: 11,

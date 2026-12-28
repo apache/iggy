@@ -254,6 +254,8 @@ public struct ClusterMetadataTransition: Sendable, Hashable {
     public let stagedNodes: [UInt8]
     public let cutOp: UInt64
     public let confirmOp: UInt64
+    public let requiredVoters: UInt8
+    public let missingVoters: [UInt8]
 }
 
 public struct ClusterGroupProgress: Sendable, Hashable {

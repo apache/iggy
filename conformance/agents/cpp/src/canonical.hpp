@@ -37,13 +37,21 @@ Json StreamJson(const ffi::Stream &stream);
 Json StreamDetailsJson(const ffi::StreamDetails &stream);
 Json TopicJson(const ffi::Topic &topic);
 Json TopicDetailsJson(const ffi::TopicDetails &topic);
+Json PartitionJson(const ffi::Partition &partition);
 Json PolledJson(const ffi::PolledMessages &polled);
 Json MessageJson(const ffi::IggyMessagePolled &message);
 Json GroupJson(const ffi::ConsumerGroupDetails &group);
+Json GroupSummaryJson(const ffi::ConsumerGroup &group);
+Json ConsumerOffsetJson(const ffi::ConsumerOffsetInfo &offset);
 Json OptionSpecJson(const ffi::OptionSpec &spec);
 Json UserJson(const ffi::UserInfoDetails &user);
+Json UserSummaryJson(const ffi::UserInfo &user);
 Json GlobalPermissionsJson(const ffi::GlobalPermissions &global);
 std::string StatusName(ffi::UserStatus status);
+Json PersonalAccessTokenJson(const ffi::PersonalAccessTokenInfo &token);
+Json ClientJson(const ffi::ClientInfo &client);
+Json ClientDetailsJson(const ffi::ClientInfoDetails &client);
+Json StatsJson(const ffi::Stats &stats);
 Json ClusterMetadataJson(const ffi::ClusterMetadata &metadata);
 // The HTTP JSON form of metadata changes, as core/common/fixtures/metadata_changes.json names it
 // "expected".
@@ -87,6 +95,17 @@ std::string Hex(const Bytes &bytes) {
 template <typename Bytes>
 std::string Base64(const Bytes &bytes) {
     return Base64(bytes.data(), bytes.size());
+}
+
+// A page of a list: its items in the form that `item` writes, and the text of the cursor of the next page, or null
+// on the last page.
+template <typename Page, typename Item>
+Json PageJson(const Page &page, Item &&item) {
+    auto items = Json::array();
+    for (const auto &entry : page.items) {
+        items.push_back(item(entry));
+    }
+    return {{"items", std::move(items)}, {"next", page.has_next ? Json(std::string(page.next)) : Json(nullptr)}};
 }
 
 }  // namespace agent

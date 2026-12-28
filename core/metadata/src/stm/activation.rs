@@ -325,7 +325,8 @@ impl ActivationOperation {
                     && self.source_level == *source_level
                     && self.target_level == *target_level
             }
-            WireClusterAction::CancelAdmission { operation_id } => {
+            WireClusterAction::CancelAdmission { operation_id }
+            | WireClusterAction::CancelOperation { operation_id } => {
                 self.generation == *operation_id && self.cancellation == Some(request)
             }
             WireClusterAction::AdmitNode(_)
@@ -339,6 +340,7 @@ impl ActivationOperation {
             | WireClusterAction::BeginMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
+            | WireClusterAction::DecideSignedMigration { .. }
             | WireClusterAction::BeginImport { .. }
             | WireClusterAction::PrepareImport { .. }
             | WireClusterAction::OpenImport { .. }

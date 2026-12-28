@@ -498,7 +498,7 @@ PolledMessages polled = client.messages()
     .get();
 ```
 
-`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
+`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition` and deletes the offset of its partition with `deleteConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
 
 A poll of one partition refuses `CommitPolicy.auto(...)` with `INVALID_CONFIGURATION` (2), because it has nothing to count. A reader and a consumer accept it.
 
@@ -661,13 +661,18 @@ A call that spells the stream or topic differently and carries no context does n
 
 The HTTP client accepts a plain consumer only, because the server refuses a consumer group over HTTP. An interrupt of the calling thread ends a poll that stores nothing, also while it waits for the reply headers.
 
-The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87).
+The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87). An HTTP delete carries no context, so `deleteConsumerPosition` over HTTP deletes the offset of the partition that the server holds.
 
 ## Exception Handling
 
 The SDK's custom exception types inherit from `IggyException`. When you join a failed future, the cause can come back inside a `CompletionException`. The HTTP client's `close()` method declares `IOException`. Handle these two boundaries as well as the specific SDK errors.
 
-The HTTP client treats 503 `relay_refused` through Apache HttpClient's ordinary 429/503 retry strategy. That behavior does not provide retained-operation recovery over HTTP. A `pollMessages` with auto-commit is the `POST` above, which the client never sends again after the request may have reached the server, and whose unknown outcome fails with `FETCH_PROGRESS_UNCERTAIN` (14010).
+The HTTP client treats 503 `relay_refused` through Apache HttpClient's ordinary 429/503 retry strategy.
+A 507 with error `FREE_SPACE_RESERVE_REACHED` (4109) is a send that the partition primary refused for its free-space reserve, so the partition committed nothing of it.
+The client sends it again after a pause that doubles from 50 ms up to 1 s, until a resend would start past the request timeout, 30 s when none is set or it is zero.
+A topic in the `geo` mode stores the batch in the object store before the reserve check, so an origin recovery with `[geo] recover_unproven` can take back the refused batch and its resend.
+A 507 without that error is not the server's, because a proxy can answer 507 after the server stored the send, so the client does not resend it and throws `TRANSIENT_NOT_COMMITTED` (57).
+That behavior does not provide retained-operation recovery over HTTP. A `pollMessages` with auto-commit is the `POST` above, which the client never sends again after the request may have reached the server, and whose unknown outcome fails with `FETCH_PROGRESS_UNCERTAIN` (14010).
 
 On a multi-node cluster, an HTTP call often reaches a node that is not the
 partition primary. For message sends, polls and consumer offset calls, that

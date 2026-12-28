@@ -56,6 +56,19 @@ tests:
         arguments: {stream_id: orders, topic_id: events, group_id: {$$ref: readers_id}}
         expect_result: {id: {$$ref: readers_id}, name: readers, partitions_count: 2, members_count: 0, members: []}
 
+  # Only the group goes. A read in a missing stream or topic fails with 1009 or 2010.
+  - description: A lookup of a deleted group finds nothing.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: delete_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: {$$ref: readers_id}}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: {$$ref: readers_id}}
+        expect_result: null
+
   - description: A group lists its member with the partitions of the member.
     run_on:
       - capabilities: [consumer]

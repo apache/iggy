@@ -33,7 +33,6 @@
 //! tiered partition, and stays behind its group until then.
 
 pub use crate::free_space::TransferSlot;
-
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::{PartitionIoQuiescence, ReadWindow};
 use crate::journal::RepairTailLease;
@@ -42,7 +41,6 @@ use crate::partition_storage::{read_revision_record, write_revision_record};
 #[cfg(test)]
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
-
 use crate::segment_anchor::ANCHOR_SUFFIX;
 use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
 use crate::state_machine::{
@@ -52,7 +50,6 @@ use crate::types::OFFSETS_DIR;
 use compio::io::AsyncWriteAtExt;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
-
 use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
@@ -69,15 +66,12 @@ use iggy_binary_protocol::{
     batch::BatchProducer, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::ConsumerKind;
-
+use server_common::DISK_USAGE;
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
-
 use server_common::send_messages::decode_batch_slice;
-
-use server_common::DISK_USAGE;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -109,8 +103,10 @@ pub(crate) const CONSUMER_OFFSETS_MAGIC: [u8; 4] = *b"ICO1";
 /// Version 8 carries the op of the delete that emptied the offset table.
 /// Version 9 carries the producer table of idempotent producers.
 pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
+/// Unactivated partition checkpoint carrying extended handover decisions.
+pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
-pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 10;
+pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -1778,37 +1774,119 @@ pub(crate) async fn segment_dir_entries(partition_dir: &str) -> std::io::Result<
     .await
 }
 
-/// Remove physical tails outside the logical segment list after draining the WAL.
-/// The owner has settled its writers and published an install backup.
-pub(crate) async fn remove_public_segment_files(partition_dir: &str) -> std::io::Result<()> {
-    let directory = PathBuf::from(partition_dir);
-    run_blocking("iggy-segment-sweep", move || {
-        remove_public_segment_files_blocking(&directory)
-    })
-    .await
-}
+const SEGMENT_SWEEP_ENTRIES_PER_BATCH: usize = 64;
 
-fn remove_public_segment_files_blocking(directory: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.path();
-        if !entry.file_type()?.is_dir()
-            && name
-                .extension()
-                .is_some_and(|extension| extension == "log" || extension == "index")
-            && name
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.parse::<u64>().is_ok())
+/// Tracks failures only for sidecars already owned by the bounded retention
+/// queues. Other orphan files do not consume retry slots during a sweep.
+#[derive(Default)]
+pub struct InstallSidecarSweep(Vec<(u64, bool)>);
+
+impl InstallSidecarSweep {
+    pub(crate) fn new(starts: impl Iterator<Item = u64>) -> Self {
+        Self(starts.map(|start| (start, false)).collect())
+    }
+
+    pub(crate) fn note_failure(&mut self, start: Option<u64>) {
+        if let Some(start) = start
+            && let Some((_, failed)) = self.0.iter_mut().find(|(known, _)| *known == start)
         {
-            match std::fs::remove_file(&name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            *failed = true;
         }
     }
-    Ok(())
+
+    pub(crate) fn needs_retry(&self, start: u64) -> bool {
+        self.0
+            .iter()
+            .any(|&(known, failed)| known == start && failed)
+    }
+}
+
+/// Best-effort cleanup of retired sidecars, except at the exact names the
+/// install will reuse. A stale anchor at one of those names can vouch for
+/// the wrong history at boot.
+pub(crate) async fn remove_public_segment_files(
+    partition_dir: &str,
+    untracked_logs: bool,
+    sidecar_targets: Vec<u64>,
+    mut sidecars: InstallSidecarSweep,
+) -> std::io::Result<InstallSidecarSweep> {
+    let mut entries = None;
+    let mut targets = sidecar_targets;
+    loop {
+        let directory = PathBuf::from(partition_dir);
+        (entries, targets, sidecars) = run_blocking("iggy-segment-sweep", move || {
+            let entries = entries.map_or_else(|| std::fs::read_dir(directory), Ok)?;
+            let next =
+                sweep_public_segment_batch(entries, untracked_logs, &targets, &mut sidecars)?;
+            Ok((next, targets, sidecars))
+        })
+        .await?;
+        if entries.is_none() {
+            return Ok(sidecars);
+        }
+        // Keep the cursor, but let other shard work take the filesystem permit
+        // before we submit another batch.
+        yield_to_reactor().await;
+    }
+}
+
+fn sweep_public_segment_batch(
+    mut entries: std::fs::ReadDir,
+    untracked_logs: bool,
+    sidecar_targets: &[u64],
+    sidecars: &mut InstallSidecarSweep,
+) -> std::io::Result<Option<std::fs::ReadDir>> {
+    for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
+        let Some(entry) = entries.next().transpose()? else {
+            return Ok(None);
+        };
+        let name = entry.path();
+        let sidecar = is_segment_sidecar(&name);
+        if !(sidecar
+            || (untracked_logs
+                && name.extension().is_some_and(|extension| extension == "log")
+                && !entry.file_type()?.is_dir()))
+        {
+            continue;
+        }
+        if name
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_none_or(|stem| stem.parse::<u64>().is_err())
+        {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&name)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            let start = canonical_segment_stem(&name);
+            if !sidecar || start.is_some_and(|start| sidecar_targets.binary_search(&start).is_ok())
+            {
+                return Err(error);
+            }
+            sidecars.note_failure(start);
+            tracing::warn!(path = %name.display(), %error, "cannot sweep an orphan segment sidecar");
+        }
+    }
+    Ok(Some(entries))
+}
+
+pub(crate) fn is_segment_sidecar(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        // Mixed-case spellings can name the same file on a case-insensitive disk.
+        extension.eq_ignore_ascii_case("index")
+            || extension.eq_ignore_ascii_case(crate::segment_anchor::ANCHOR_EXTENSION)
+    })
+}
+
+/// An install publishes only zero-padded segment filenames.
+pub(crate) fn canonical_segment_stem(path: &Path) -> Option<u64> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() == 20 && !stem.starts_with('+') {
+        stem.parse().ok()
+    } else {
+        None
+    }
 }
 
 const MATERIALIZATION_MISSING: &str = "materialization.missing";
@@ -2054,8 +2132,11 @@ pub struct PlannedOffsetWrite {
     pub(crate) value: u64,
 }
 
+pub(crate) type InlineInstallJob =
+    futures::future::LocalBoxFuture<'static, crate::PartitionIoResult>;
+
 pub(crate) struct PendingInstall {
-    _floor: Option<crate::repair_memory::InstallFloor>,
+    floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
     queued_at_micros: u64,
     pub(crate) last_progress_micros: u64,
@@ -2072,6 +2153,8 @@ pub(crate) struct PendingInstall {
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
     phase: InstallPhase,
+    /// The previous history may have log files outside the live segment list.
+    sweep_untracked_logs: bool,
     drain: Option<crate::PersistenceDrain>,
     synced_files: BTreeSet<PathBuf>,
     directory_handle: Option<compio::fs::File>,
@@ -2082,8 +2165,19 @@ pub(crate) struct PendingInstall {
     retry_checkpoint: Vec<u8>,
     failure: Option<PartitionInstallError>,
     disposition: InstallDisposition,
+    /// The replacement history established on disk across isolated retries.
+    established: InstallFrontier,
+    /// The original rollback snapshot exists until its retirement is accepted.
+    backup_ready: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct InstallFrontier {
+    commit_op: u64,
+    next_offset: u64,
+}
+
+#[derive(Clone, Copy)]
 enum InstallDisposition {
     Prepared,
     Backup,

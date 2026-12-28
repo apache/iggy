@@ -84,6 +84,10 @@ pub(crate) struct Requirements {
     pub transports: Vec<Transport>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// A server that belongs to the run, for a test that counts what the whole
+    /// server holds.
+    #[serde(default)]
+    pub disposable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -106,6 +110,19 @@ pub enum Transport {
     Quic,
     /// The binary protocol over WebSocket.
     Websocket,
+}
+
+impl Transport {
+    /// The name that a client info of the server gives the transport.
+    #[must_use]
+    pub const fn server_name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Http => "HTTP",
+            Self::Quic => "QUIC",
+            Self::Websocket => "WebSocket",
+        }
+    }
 }
 
 /// One test of a file.

@@ -822,8 +822,18 @@ where
                 );
             }
             ParkOutcome::Deliver(request) => {
-                if let Some(attachment) = attachment
-                    && let Err(error) = self.validate_partition_attachment(&request, &attachment)
+                if let Err(error) =
+                    self.authorize_validated_partition_write(&request, attachment.as_ref())
+                {
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    return;
+                }
+                if let Some(attachment) = &attachment
+                    && let Err(error) = self.validate_partition_readiness(
+                        IggyNamespace::from_raw(request.header().group),
+                        &attachment.metadata,
+                    )
                 {
                     let _: bool =
                         Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
@@ -831,10 +841,13 @@ where
                 }
                 match self.route_send(request.header()) {
                     SendRoute::Place => {
-                        let _: bool = self.offer_routed_fresh_send(request, reply);
+                        let _: bool = self.offer_routed_fresh_send(request, reply, attachment);
                     }
-                    SendRoute::Hold => self.hold_send(request, reply),
-                    SendRoute::Direct => self.submit_paced_direct_send(request, reply).await,
+                    SendRoute::Hold => self.hold_send(request, reply, attachment),
+                    SendRoute::Direct => {
+                        self.submit_paced_direct_send(request, reply, attachment)
+                            .await;
+                    }
                 }
             }
             ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {

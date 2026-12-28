@@ -531,10 +531,62 @@ pub fn convert_request_message(
     message: Message<RoutedRequestHeader>,
     checksum: ChecksumMode,
 ) -> Result<Message<RoutedRequestHeader>, IggyError> {
-    let request_header = *message.header();
-    let total_size = request_header.size as usize;
-    let body = &message.as_slice()[std::mem::size_of::<RoutedRequestHeader>()..total_size];
+    let header_size = std::mem::size_of::<RoutedRequestHeader>();
+    let total_size = message.header().size as usize;
+    let body = message
+        .as_slice()
+        .get(header_size..total_size)
+        .ok_or(IggyError::InvalidCommand)?;
 
+    match validate_request_body(namespace, body)? {
+        RequestBodyForm::Canonical => Ok(message),
+        RequestBodyForm::Wire(admitted) => {
+            compact_wire_request(namespace, message, &admitted, checksum)
+        }
+    }
+}
+
+/// Validate a `SendMessages` request and return its prepared frame size in
+/// bytes without compacting or mutating the buffer.
+///
+/// Matches the validation of [`convert_request_message`] for both canonical
+/// and wire-form bodies.
+///
+/// # Errors
+/// See [`convert_request_message`].
+pub fn validated_request_size(
+    namespace: IggyNamespace,
+    message: &Message<RoutedRequestHeader>,
+) -> Result<usize, IggyError> {
+    let header_size = std::mem::size_of::<RoutedRequestHeader>();
+    let total_size = message.header().size as usize;
+    let body = message
+        .as_slice()
+        .get(header_size..total_size)
+        .ok_or(IggyError::InvalidCommand)?;
+
+    match validate_request_body(namespace, body)? {
+        RequestBodyForm::Canonical => Ok(message.as_slice().len()),
+        RequestBodyForm::Wire(admitted) => {
+            let converted_size = header_size
+                .checked_add(admitted.header.total_size())
+                .ok_or(IggyError::InvalidCommand)?;
+            let _: u32 = u32::try_from(converted_size).map_err(|_| IggyError::InvalidCommand)?;
+            Ok(converted_size)
+        }
+    }
+}
+
+/// Shape of a validated `SendMessages` body.
+enum RequestBodyForm {
+    Canonical,
+    Wire(AdmittedBatch),
+}
+
+fn validate_request_body(
+    namespace: IggyNamespace,
+    body: &[u8],
+) -> Result<RequestBodyForm, IggyError> {
     if let Ok(batch) = decode_batch_slice(body) {
         if batch.message_count() == 0
             || body.len() != batch.header.total_size()
@@ -543,11 +595,10 @@ pub fn convert_request_message(
         {
             return Err(IggyError::InvalidCommand);
         }
-        return Ok(message);
+        return Ok(RequestBodyForm::Canonical);
     }
 
-    let admitted = admit_wire_request(body)?;
-    compact_wire_request(namespace, message, &admitted, checksum)
+    admit_wire_request(body).map(RequestBodyForm::Wire)
 }
 
 /// A validated producer body: where its batch starts inside the body, and the
@@ -665,18 +716,12 @@ pub fn decode_prepare_slice(bytes: &[u8]) -> Result<BatchRef<'_>, IggyError> {
 /// Like [`decode_prepare_slice`] but skips the per-message checksum
 /// verification and batch-checksum recompute.
 ///
-/// It extracts only the header meta. Every cheap structural check (length, 16-byte alignment, `size` bounds, and
-/// `size` describing the batch exactly) is still enforced.
+/// It checks alignment, header fields and lengths without walking the frames.
 ///
-/// INVARIANT: `bytes` MUST be node-local self-stamped -
-/// [`stamp_prepare_for_persistence`] recomputed the batch checksum over the
-/// exact blob on the local node - or already integrity-checked at network
-/// ingress. The partition `PrepareHeader` identity covers only the header; its
-/// body checksum is zero. Replicated and repaired message batches are
-/// validated via [`decode_prepare_slice`] before the bytes reach any trusted
-/// decode. Calling this on unvalidated network bytes would let a corrupted blob
-/// pass undetected. The full-body per-message checksum pass dominates
-/// produce-path CPU, so trusted call sites that only read header meta skip it.
+/// Use only on batches this node admitted and stamped or already validated.
+/// The revision 27 prepare seal binds the stored message checksums. A
+/// receiver must also check those checksums against the payloads and verify
+/// the stamped batch before using this path, even for a sealed prepare.
 ///
 /// # Errors
 ///
@@ -963,7 +1008,9 @@ mod tests {
     use super::*;
     use bytes::BufMut;
     use iggy_binary_protocol::requests::messages::{RawMessage, SendMessagesEncoder};
-    use iggy_binary_protocol::{Command, Operation, WireEncode, WireIdentifier, WirePartitioning};
+    use iggy_binary_protocol::{
+        Command, Operation, WireEncode, WireIdentifier, WirePartitioning, prepare_body_checksum,
+    };
     use iggy_common::Aes256GcmEncryptor;
     use std::hash::Hasher;
 
@@ -1411,6 +1458,33 @@ mod tests {
     }
 
     #[test]
+    fn validated_request_size_matches_converted_size_without_mutating() {
+        let namespace = IggyNamespace::new(1, 1, 3);
+        let raw_wire = wire_send_messages_body(&sample_messages());
+        let wire = wire_request_message(&raw_wire);
+        let before = wire.as_slice().to_vec();
+
+        let predicted = validated_request_size(namespace, &wire).expect("wire validates");
+        assert_eq!(wire.as_slice(), before.as_slice());
+
+        let converted =
+            convert_request_message(namespace, wire, ChecksumMode::Compute).expect("wire converts");
+        assert_eq!(predicted, converted.as_slice().len());
+        assert_eq!(
+            validated_request_size(namespace, &converted).expect("canonical validates"),
+            converted.as_slice().len()
+        );
+
+        let mut tampered = raw_wire;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(matches!(
+            validated_request_size(namespace, &wire_request_message(&tampered)),
+            Err(IggyError::InvalidMessageChecksum(..))
+        ));
+    }
+
+    #[test]
     fn convert_request_message_rejects_tampered_wire_body() {
         // A flipped payload byte invalidates the producer's per-message
         // checksum; admission must refuse the batch instead of stamping it.
@@ -1664,6 +1738,37 @@ mod tests {
         assert_eq!(after.header.batch_length, before.header.batch_length);
         // Nothing that expects the blob after the header takes it for a batch.
         assert!(decode_prepare_slice(stamped.as_slice()).is_err());
+    }
+
+    #[test]
+    fn given_a_projected_send_when_its_primary_stamps_it_should_keep_its_body_checksum() {
+        let whole = prepare_with_messages(&sample_messages());
+        let placed = placed_prepare(&whole);
+        let whole = Message::try_from(whole).expect("prepare");
+        for projected in [whole, placed] {
+            let sealed = body_checksum(&projected);
+            let before = projected.as_slice().to_vec();
+
+            let (stamped, ..) =
+                stamp_prepare_for_persistence(projected, 900, 1_700_000_000_000_000)
+                    .expect("stamp");
+
+            assert_ne!(
+                stamped.as_slice(),
+                before.as_slice(),
+                "the stamp wrote nothing"
+            );
+            assert_eq!(body_checksum(&stamped), sealed);
+        }
+    }
+
+    fn body_checksum(prepare: &Message<PrepareHeader>) -> u128 {
+        prepare_body_checksum(
+            Operation::SendMessages,
+            prepare.header().client,
+            prepare.as_slice(),
+            prepare.header().size,
+        )
     }
 
     #[test]

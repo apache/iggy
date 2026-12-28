@@ -639,9 +639,7 @@ where
         || manage.action.is_migration()
     {
         authorize()?;
-        if matches!(manage.action, WireClusterAction::ImportCatalog(_))
-            && user_id != Some(DEFAULT_ROOT_USER_ID)
-        {
+        if manage.action.is_migration() && user_id != Some(DEFAULT_ROOT_USER_ID) {
             return Err(IggyError::Unauthorized);
         }
         if !cluster.enabled {
@@ -662,6 +660,8 @@ where
                 .operation_of_request(manage.request_id)
                 .is_none()
                 && state.stats_registry.has_producers()
+                && (matches!(manage.action,WireClusterAction::BeginMigration{verifier:None,..})
+                 ||matches!(manage.action,WireClusterAction::SealMigration{deadline_us,..} if deadline_us.is_none() || !state.cluster.migration.transfers_producers()))
         }) {
             return Err(IggyError::ClusterMigrationProducerState);
         }

@@ -58,6 +58,7 @@ pub const MIGRATION_REPLICATION_FACTOR: usize = 3;
 /// A digest of a migration manifest, root or evidence.
 pub type MigrationDigest = [u8; MIGRATION_DIGEST_SIZE];
 
+const MAX_REPAIR_GROUPS: usize = MAX_FROZEN_GROUPS * MIGRATION_HISTORY;
 const NO_DIGEST: MigrationDigest = [0; MIGRATION_DIGEST_SIZE];
 
 /// Identity and revision that distinguish a request from a conflicting retry.
@@ -89,6 +90,8 @@ pub enum ExportPhase {
 /// Where an import stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportPhase {
+    /// A signed abort permanently fences this generation.
+    Aborted,
     /// State is being installed and applications are refused.
     Closed,
     /// The target root is recorded and applications are still refused.
@@ -124,9 +127,33 @@ pub struct FrozenGroup {
     /// Participants whose producer history prevents a durable seal receipt.
     #[serde(default)]
     pub producer_slots: u32,
+    /// Participants whose reported seal range conflicted with the established seal.
+    #[serde(default)]
+    pub range_conflict_slots: u32,
+    /// Conflicting `(start_offset, end_offset)` reported per participant slot.
+    #[serde(default)]
+    pub range_conflicts: BTreeMap<u8, (u64, u64)>,
+    /// Bit mask of participant node slots that reported a durable unseal.
+    #[serde(default)]
+    pub unsealed_slots: u32,
 }
 
 impl FrozenGroup {
+    /// Bit mask of all participants of this frozen group.
+    #[must_use]
+    pub fn participant_mask(&self) -> u32 {
+        self.participants
+            .iter()
+            .filter_map(|member| slot_bit(member.slot))
+            .fold(0u32, |mask, bit| mask | bit)
+    }
+
+    /// Bit mask of participants that have not yet reported a durable unseal.
+    #[must_use]
+    pub fn pending_unseal_slots(&self) -> u32 {
+        self.participant_mask() & !self.unsealed_slots
+    }
+
     /// Whether every participant reported the same durable seal.
     #[must_use]
     pub fn all_sealed(&self) -> bool {
@@ -147,8 +174,22 @@ impl FrozenGroup {
         if receipt.seal.op == 0
             || receipt.seal.checksum == 0
             || receipt.seal.start_offset > receipt.seal.end_offset
-            || self.seal.is_some_and(|seal| seal != receipt.seal)
         {
+            return Err(MigrationError::ReceiptMismatch);
+        }
+        if let Some(existing) = self.seal
+            && existing != receipt.seal
+        {
+            if existing.op == receipt.seal.op
+                && existing.checksum == receipt.seal.checksum
+                && self.sealed_slots & bit == 0
+            {
+                self.range_conflict_slots |= bit;
+                let _previous = self.range_conflicts.insert(
+                    receipt.slot,
+                    (receipt.seal.start_offset, receipt.seal.end_offset),
+                );
+            }
             return Err(MigrationError::ReceiptMismatch);
         }
         if self.sealed_slots & bit != 0 {
@@ -156,6 +197,8 @@ impl FrozenGroup {
         }
         self.seal = Some(receipt.seal);
         self.producer_slots &= !bit;
+        self.range_conflict_slots &= !bit;
+        let _removed = self.range_conflicts.remove(&receipt.slot);
         self.sealed_slots |= bit;
         Ok(true)
     }
@@ -174,13 +217,23 @@ impl FrozenGroup {
                 fresh
             })
             && self.sealed_slots & !members == 0
+            && self.unsealed_slots & !members == 0
+            && (self.unsealed_op.is_some() || self.unsealed_slots == 0)
             && self.producer_slots & (!members | self.sealed_slots) == 0
-            && self.seal.map_or(self.sealed_slots == 0, |seal| {
-                seal.op != 0
-                    && seal.checksum != 0
-                    && seal.start_offset <= seal.end_offset
-                    && self.sealed_slots != 0
+            && self.range_conflict_slots & (!members | self.sealed_slots) == 0
+            && self.range_conflicts.iter().all(|(slot, &(start, end))| {
+                start <= end
+                    && slot_bit(*slot).is_some_and(|bit| self.range_conflict_slots & bit != 0)
             })
+            && self.seal.map_or(
+                self.sealed_slots == 0 && self.range_conflict_slots == 0,
+                |seal| {
+                    seal.op != 0
+                        && seal.checksum != 0
+                        && seal.start_offset <= seal.end_offset
+                        && self.sealed_slots != 0
+                },
+            )
             && self.unsealed_op.is_none_or(|op| op != 0)
     }
 }
@@ -231,12 +284,24 @@ pub struct ExportRecord {
     /// Groups that reported an unseal after the abort.
     #[serde(skip)]
     pub unsealed_groups: usize,
+    /// Groups whose participants all acknowledged the unseal, rebuilt on restore.
+    #[serde(skip)]
+    pub unseal_acked_groups: usize,
     /// Request that sealed the export.
     pub seal_request: Option<MigrationRequest>,
     /// Digest of the sealed groups, recorded with the last seal receipt.
     pub final_manifest: Option<MigrationDigest>,
     /// The one decision of the export.
     pub decision: Option<DecisionRecord>,
+    #[serde(default)]
+    /// Original deadline for the write pause, in Unix microseconds.
+    pub deadline_us: Option<u64>,
+    /// Preparation verification key frozen by the source at capture.
+    #[serde(default)]
+    pub verifier: Option<MigrationDigest>,
+    /// Signed preparation that authorized the grant.
+    #[serde(default)]
+    pub proof: Option<MigrationSignature>,
 }
 
 impl ExportRecord {
@@ -245,6 +310,7 @@ impl ExportRecord {
         for group in export.groups.values() {
             export.sealed_groups += usize::from(group.all_sealed());
             export.unsealed_groups += usize::from(group.unsealed_op.is_some());
+            export.unseal_acked_groups += usize::from(group.pending_unseal_slots() == 0);
         }
         Ok(export)
     }
@@ -276,6 +342,9 @@ pub struct ImportRecord {
     /// of import writes its participants reported.
     #[serde(default)]
     pub groups: BTreeMap<ActivationGroupKey, FrozenGroup>,
+    /// The signed abort that prevents opening after a source recovery.
+    #[serde(default)]
+    pub aborted: Option<(MigrationRequest, MigrationSignature)>,
 }
 
 /// The side of a migration this cluster plays.
@@ -308,6 +377,19 @@ pub struct MigrationOperation {
     pub updated_op: u64,
     /// Export or import record.
     pub role: MigrationRole,
+}
+
+/// Locally applied unseal on one partition copy hosted by a shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalUnseal {
+    /// Packed partition namespace.
+    pub namespace: u64,
+    /// Creation revision of the local copy.
+    pub incarnation: u64,
+    /// Latest export operation id unsealed by this copy.
+    pub operation_id: u64,
+    /// Partition op of that committed unseal.
+    pub op: u64,
 }
 
 /// Evidence one participant reports for its durable seal.
@@ -385,6 +467,25 @@ pub enum MigrationError {
     ReceiptMismatch,
 }
 
+/// Authorization rule for granting a migration export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantAuthorization {
+    /// Legacy `DecideMigration` replay: allow an unsigned grant only when the
+    /// export itself was captured without a verifier.
+    LegacyOrSigned,
+    /// `DecideSignedMigration`: always require a verified preparation signature.
+    SignedOnly,
+}
+
+/// Evicted aborted export group awaiting unseal confirmation from remaining participants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvictedAbortedGroup {
+    /// Whether the export had entered `Sealing` before aborting.
+    pub sealed: bool,
+    /// Bit mask of participants that have not yet reported a durable unseal.
+    pub pending_unseal_slots: u32,
+}
+
 /// Bounded history of migrations, the active one and the generation floor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationState {
@@ -393,15 +494,45 @@ pub struct MigrationState {
     operations: BTreeMap<u64, MigrationOperation>,
     active: Option<u64>,
     completed_or_aborted_generation_floor: u64,
+    /// Evicted aborts authorize unseal repair until every replica unseals or the
+    /// partition is deleted. Only a group that entered sealing can repair a seal.
+    /// Keyed by `(group, operation_id)` so per-partition range lookups avoid
+    /// scanning unrelated groups.
+    #[serde(default)]
+    evicted_aborted_groups: BTreeMap<(ActivationGroupKey, u64), EvictedAbortedGroup>,
 }
 
 impl MigrationState {
+    /// An expired, undecided export for the metadata primary to resolve.
+    #[must_use]
+    pub fn expired_export(&self, now_us: u64) -> Option<ReportClusterTransitionRequest> {
+        let operation = self.active()?;
+        let export = operation.export()?;
+        let deadline_us = export.deadline_us?;
+        (now_us >= deadline_us
+            && matches!(export.phase, ExportPhase::Sealed | ExportPhase::Sealing))
+        .then_some(ReportClusterTransitionRequest::MigrationExpired {
+            operation_id: operation.operation_id,
+            generation: operation.generation,
+            deadline_us,
+        })
+    }
+
+    /// Whether the active supervisor can preserve producer windows across handover.
+    #[must_use]
+    pub fn transfers_producers(&self) -> bool {
+        self.active()
+            .and_then(MigrationOperation::export)
+            .is_some_and(|export| export.verifier.is_some())
+    }
+
     /// Whether nothing was ever recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.operations.is_empty()
             && self.active.is_none()
             && self.completed_or_aborted_generation_floor == 0
+            && self.evicted_aborted_groups.is_empty()
     }
 
     /// The operation that holds the gate: an export not yet aborted or an
@@ -453,7 +584,9 @@ impl MigrationState {
                 ExportPhase::Aborted => MigrationGate::Open,
             },
             Some(MigrationRole::Import(import)) => match import.phase {
-                ImportPhase::Closed | ImportPhase::Prepared => MigrationGate::ImportClosed,
+                ImportPhase::Aborted | ImportPhase::Closed | ImportPhase::Prepared => {
+                    MigrationGate::ImportClosed
+                }
                 ImportPhase::Opened => MigrationGate::Open,
             },
         }
@@ -535,6 +668,10 @@ impl MigrationState {
     pub fn issued_seal(&self, operation_id: u64, group: ActivationGroupKey) -> bool {
         self.freezing(operation_id, group)
             .is_some_and(|export| export.seal_request.is_some())
+            || self
+                .evicted_aborted_groups
+                .get(&(group, operation_id))
+                .is_some_and(|entry| entry.sealed)
     }
 
     /// Whether export `operation_id` froze `group` and aborted, so it unseals.
@@ -542,7 +679,187 @@ impl MigrationState {
     pub fn issued_unseal(&self, operation_id: u64, group: ActivationGroupKey) -> bool {
         self.freezing(operation_id, group).is_some_and(|export| {
             matches!(export.phase, ExportPhase::Aborting | ExportPhase::Aborted)
-        })
+        }) || self
+            .evicted_aborted_groups
+            .contains_key(&(group, operation_id))
+    }
+
+    /// Whether any retained `Aborted` export or evicted aborted group still
+    /// waits for a participant unseal acknowledgement.
+    #[must_use]
+    pub fn has_pending_unseal_acks(&self) -> bool {
+        !self.evicted_aborted_groups.is_empty()
+            || self.operations.values().any(|operation| {
+                operation.export().is_some_and(|export| {
+                    export.phase == ExportPhase::Aborted
+                        && export.unseal_acked_groups < export.groups.len()
+                })
+            })
+    }
+
+    /// Aborted export groups matching `local` copies whose unseal `node`
+    /// (running `disk`) has not yet acknowledged to metadata, capped at `limit`.
+    #[must_use]
+    pub fn pending_unseal_acks_for(
+        &self,
+        node: u8,
+        disk: StorageIncarnation,
+        local: &[LocalUnseal],
+        limit: usize,
+    ) -> Vec<(u64, ActivationGroupKey, u64)> {
+        let Some(bit) = slot_bit(node) else {
+            return Vec::new();
+        };
+        if limit == 0 || local.is_empty() || !self.has_pending_unseal_acks() {
+            return Vec::new();
+        }
+        let mut pending = Vec::new();
+        for (&operation_id, operation) in &self.operations {
+            let Some(export) = operation.export() else {
+                continue;
+            };
+            if export.phase != ExportPhase::Aborted
+                || export.unseal_acked_groups >= export.groups.len()
+            {
+                continue;
+            }
+            for entry in local {
+                if entry.operation_id < operation_id {
+                    continue;
+                }
+                let first = ActivationGroupKey {
+                    namespace: entry.namespace,
+                    incarnation: entry.incarnation,
+                    configuration_epoch: 0,
+                };
+                for (&key, group) in export.groups.range(first..) {
+                    if key.namespace != entry.namespace || key.incarnation != entry.incarnation {
+                        break;
+                    }
+                    if group.unsealed_slots & bit == 0
+                        && group
+                            .participants
+                            .iter()
+                            .any(|member| (member.slot, member.disk) == (node, disk))
+                    {
+                        pending.push((operation_id, key, entry.op));
+                        if pending.len() >= limit {
+                            return pending;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.evicted_aborted_groups.is_empty() {
+            for entry in local {
+                let first = (
+                    ActivationGroupKey {
+                        namespace: entry.namespace,
+                        incarnation: entry.incarnation,
+                        configuration_epoch: 0,
+                    },
+                    0,
+                );
+                for (&(key, operation_id), evicted) in self.evicted_aborted_groups.range(first..) {
+                    if key.namespace != entry.namespace || key.incarnation != entry.incarnation {
+                        break;
+                    }
+                    if evicted.pending_unseal_slots & bit != 0 && entry.operation_id >= operation_id
+                    {
+                        pending.push((operation_id, key, entry.op));
+                        if pending.len() >= limit {
+                            return pending;
+                        }
+                    }
+                }
+            }
+        }
+        pending
+    }
+
+    /// Clear `node`'s pending unseal bit for `(namespace, incarnation)` once
+    /// that node released its copy during a partition move.
+    pub(crate) fn release_partition_copy(&mut self, namespace: u64, incarnation: u64, node: u8) {
+        let Some(bit) = slot_bit(node) else {
+            return;
+        };
+        let first = ActivationGroupKey {
+            namespace,
+            incarnation,
+            configuration_epoch: 0,
+        };
+        let mut cleared = Vec::new();
+        for (&entry_key, entry) in self.evicted_aborted_groups.range_mut((first, 0)..) {
+            if entry_key.0.namespace != namespace || entry_key.0.incarnation != incarnation {
+                break;
+            }
+            entry.pending_unseal_slots &= !bit;
+            if entry.pending_unseal_slots == 0 {
+                cleared.push(entry_key);
+            }
+        }
+        for entry_key in cleared {
+            let _removed = self.evicted_aborted_groups.remove(&entry_key);
+        }
+        for operation in self.operations.values_mut() {
+            let MigrationRole::Export(export) = &mut operation.role else {
+                continue;
+            };
+            if export.phase != ExportPhase::Aborted {
+                continue;
+            }
+            for (&key, group) in export.groups.range_mut(first..) {
+                if key.namespace != namespace || key.incarnation != incarnation {
+                    break;
+                }
+                if group.participants.iter().any(|member| member.slot == node) {
+                    let was_pending = group.pending_unseal_slots() != 0;
+                    group.unsealed_slots |= bit;
+                    if was_pending && group.pending_unseal_slots() == 0 {
+                        export.unseal_acked_groups += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove repair entries for a deleted partition incarnation so evicted
+    /// aborts do not accumulate forever once the partition is gone.
+    pub(crate) fn retire_partition(&mut self, namespace: u64, incarnation: u64) {
+        let first = ActivationGroupKey {
+            namespace,
+            incarnation,
+            configuration_epoch: 0,
+        };
+        let retired: Vec<_> = self
+            .evicted_aborted_groups
+            .range((first, 0)..)
+            .take_while(|&(&(key, _), _)| {
+                key.namespace == namespace && key.incarnation == incarnation
+            })
+            .map(|(&entry_key, _)| entry_key)
+            .collect();
+        for entry_key in retired {
+            let _removed = self.evicted_aborted_groups.remove(&entry_key);
+        }
+        for operation in self.operations.values_mut() {
+            let MigrationRole::Export(export) = &mut operation.role else {
+                continue;
+            };
+            if export.phase != ExportPhase::Aborted {
+                continue;
+            }
+            for (&key, group) in export.groups.range_mut(first..) {
+                if key.namespace != namespace || key.incarnation != incarnation {
+                    break;
+                }
+                let was_pending = group.pending_unseal_slots() != 0;
+                group.unsealed_slots = group.participant_mask();
+                if was_pending && group.pending_unseal_slots() == 0 {
+                    export.unseal_acked_groups += 1;
+                }
+            }
+        }
     }
 
     fn freezing(&self, operation_id: u64, group: ActivationGroupKey) -> Option<&ExportRecord> {
@@ -569,6 +886,15 @@ impl MigrationState {
 
     fn insert(&mut self, operation: MigrationOperation) -> Result<u64, MigrationError> {
         let added = operation.export().map_or(0, |export| export.groups.len());
+        if self
+            .evicted_aborted_groups
+            .len()
+            .saturating_add(self.retained_export_groups())
+            .saturating_add(added)
+            > MAX_REPAIR_GROUPS
+        {
+            return Err(MigrationError::HistoryFull);
+        }
         let remaining = MAX_FROZEN_GROUPS
             .checked_sub(added)
             .ok_or(MigrationError::HistoryFull)?;
@@ -582,7 +908,24 @@ impl MigrationState {
                 .find(|(_, old)| old.is_finished() && old.export().is_some())
                 .map(|(&id, _)| id)
                 .ok_or(MigrationError::HistoryFull)?;
-            let _dropped = self.operations.remove(&finished);
+            let dropped = self.operations.remove(&finished);
+            if let Some(dropped) = dropped
+                && let Some(export) = dropped.export()
+                && export.phase == ExportPhase::Aborted
+            {
+                for (&group, frozen) in &export.groups {
+                    let pending_unseal_slots = frozen.pending_unseal_slots();
+                    if pending_unseal_slots != 0 {
+                        let _previous = self.evicted_aborted_groups.insert(
+                            (group, finished),
+                            EvictedAbortedGroup {
+                                sealed: export.seal_request.is_some(),
+                                pending_unseal_slots,
+                            },
+                        );
+                    }
+                }
+            }
         }
         let operation_id = operation.operation_id;
         let _previous = self.operations.insert(operation_id, operation);
@@ -602,6 +945,8 @@ impl MigrationState {
         &mut self,
         operation_id: u64,
         request: MigrationRequest,
+        deadline_us: Option<u64>,
+        now_us: u64,
         metadata_op: u64,
     ) -> Result<u64, MigrationError> {
         let operation = self
@@ -613,6 +958,10 @@ impl MigrationState {
         };
         match export.phase {
             ExportPhase::Capturing => {
+                if deadline_us.is_some_and(|deadline| deadline <= now_us) {
+                    return Err(MigrationError::InvalidRequest);
+                }
+                export.deadline_us = deadline_us;
                 export.phase = ExportPhase::Sealing;
                 export.seal_request = Some(request);
             }
@@ -629,12 +978,16 @@ impl MigrationState {
     pub(crate) fn decide(
         &mut self,
         operation_id: u64,
+        proof: Option<MigrationSignature>,
         decision: DecisionRecord,
+        authorization: GrantAuthorization,
     ) -> Result<u64, MigrationError> {
         let operation = self
             .operations
             .get_mut(&operation_id)
             .ok_or(MigrationError::OperationNotFound)?;
+        let authorized =
+            operation.verifies_preparation(self.local_cluster, decision.decision, proof);
         let generation = operation.generation;
         let MigrationRole::Export(export) = &mut operation.role else {
             return Err(MigrationError::OperationNotFound);
@@ -657,6 +1010,13 @@ impl MigrationState {
                 {
                     return Err(MigrationError::ReceiptMismatch);
                 }
+                let legacy_unsigned = authorization == GrantAuthorization::LegacyOrSigned
+                    && export.verifier.is_none()
+                    && proof.is_none();
+                if !authorized && !legacy_unsigned {
+                    return Err(MigrationError::InvalidSignature);
+                }
+                export.proof = proof;
                 export.phase = ExportPhase::Granted;
             }
             (MigrationDecision::Grant { .. }, ExportPhase::Capturing | ExportPhase::Sealing) => {
@@ -666,6 +1026,9 @@ impl MigrationState {
                 MigrationDecision::Abort,
                 ExportPhase::Capturing | ExportPhase::Sealing | ExportPhase::Sealed,
             ) => {
+                if proof.is_some() {
+                    return Err(MigrationError::InvalidSignature);
+                }
                 export.phase = ExportPhase::Aborting;
             }
             (
@@ -763,34 +1126,55 @@ impl MigrationState {
         unseal_op: u64,
         metadata_op: u64,
     ) -> Result<(), MigrationError> {
-        let operation = self
-            .operations
-            .get_mut(&operation_id)
-            .ok_or(MigrationError::OperationNotFound)?;
-        let generation = operation.generation;
-        let MigrationRole::Export(export) = &mut operation.role else {
-            return Err(MigrationError::OperationNotFound);
-        };
-        if !matches!(export.phase, ExportPhase::Aborting | ExportPhase::Aborted) {
-            return Err(MigrationError::OutOfOrder);
-        }
-        let frozen = export
-            .groups
-            .get_mut(&group)
-            .ok_or(MigrationError::ReceiptMismatch)?;
-        if unseal_op == 0 || !frozen.participants.iter().any(|member| member.slot == node) {
-            return Err(MigrationError::ReceiptMismatch);
-        }
-        if frozen.unsealed_op.is_some() {
+        if let Some(operation) = self.operations.get_mut(&operation_id) {
+            let generation = operation.generation;
+            let MigrationRole::Export(export) = &mut operation.role else {
+                return Err(MigrationError::OperationNotFound);
+            };
+            if !matches!(export.phase, ExportPhase::Aborting | ExportPhase::Aborted) {
+                return Err(MigrationError::OutOfOrder);
+            }
+            let frozen = export
+                .groups
+                .get_mut(&group)
+                .ok_or(MigrationError::ReceiptMismatch)?;
+            let bit = frozen
+                .participants
+                .iter()
+                .find(|member| member.slot == node)
+                .and_then(|member| slot_bit(member.slot))
+                .ok_or(MigrationError::ReceiptMismatch)?;
+            if unseal_op == 0 {
+                return Err(MigrationError::ReceiptMismatch);
+            }
+            let was_pending = frozen.pending_unseal_slots() != 0;
+            frozen.unsealed_slots |= bit;
+            if was_pending && frozen.pending_unseal_slots() == 0 {
+                export.unseal_acked_groups += 1;
+            }
+            if frozen.unsealed_op.is_some() {
+                return Ok(());
+            }
+            frozen.unsealed_op = Some(unseal_op);
+            export.unsealed_groups += 1;
+            operation.updated_op = metadata_op;
+            if operation.complete_unseal() {
+                self.finish(operation_id, generation, false);
+            }
             return Ok(());
         }
-        frozen.unsealed_op = Some(unseal_op);
-        export.unsealed_groups += 1;
-        operation.updated_op = metadata_op;
-        if operation.complete_unseal() {
-            self.finish(operation_id, generation, false);
+        if let Some(entry) = self.evicted_aborted_groups.get_mut(&(group, operation_id)) {
+            if unseal_op == 0 {
+                return Err(MigrationError::ReceiptMismatch);
+            }
+            let bit = slot_bit(node).ok_or(MigrationError::ReceiptMismatch)?;
+            entry.pending_unseal_slots &= !bit;
+            if entry.pending_unseal_slots == 0 {
+                let _removed = self.evicted_aborted_groups.remove(&(group, operation_id));
+            }
+            return Ok(());
         }
-        Ok(())
+        Err(MigrationError::OperationNotFound)
     }
 
     pub(crate) fn prepare_import(
@@ -818,6 +1202,34 @@ impl MigrationState {
         import.prepared = Some((request, target_root));
         import.groups = groups;
         operation.updated_op = metadata_op;
+        Ok(operation_id)
+    }
+
+    fn abort_import(
+        &mut self,
+        operation_id: u64,
+        request: MigrationRequest,
+        signature: MigrationSignature,
+        op: u64,
+    ) -> Result<u64, MigrationError> {
+        let operation = self
+            .operations
+            .get_mut(&operation_id)
+            .ok_or(MigrationError::OperationNotFound)?;
+        if !operation.verifies_abort(self.local_cluster, signature) {
+            return Err(MigrationError::InvalidSignature);
+        }
+        let MigrationRole::Import(import) = &mut operation.role else {
+            return Err(MigrationError::OperationNotFound);
+        };
+        if !matches!(import.phase, ImportPhase::Closed | ImportPhase::Prepared) {
+            return Err(MigrationError::Decided);
+        }
+        import.phase = ImportPhase::Aborted;
+        import.aborted = Some((request, signature));
+        operation.updated_op = op;
+        let generation = operation.generation;
+        self.finish(operation_id, generation, true);
         Ok(operation_id)
     }
 
@@ -862,13 +1274,34 @@ impl MigrationState {
         let mut floor = 0;
         let valid = self.operations.len() <= MIGRATION_HISTORY
             && self.retained_export_groups() <= MAX_FROZEN_GROUPS
+            && self
+                .evicted_aborted_groups
+                .len()
+                .saturating_add(self.retained_export_groups())
+                <= MAX_REPAIR_GROUPS
+            && self
+                .evicted_aborted_groups
+                .iter()
+                .all(|((key, op), entry)| {
+                    *op != 0
+                        && *op <= cluster_revision
+                        && !self.operations.contains_key(op)
+                        && key.namespace != METADATA_GROUP
+                        && IggyNamespace::is_packable(key.namespace)
+                        && entry.pending_unseal_slots != 0
+                })
             && self.operations.iter().all(|(&operation_id, operation)| {
                 let consistent = operation_id == operation.operation_id
                     && operation.updated_op <= cluster_revision
                     && operation.is_valid(self.local_cluster)
                     && operation.request_ids().all(|id| requests.insert(id))
                     && (!operation.holds_gate() || active.replace(operation_id).is_none());
-                if operation.is_finished() || operation.is_granted() {
+                if operation.is_finished()
+                    || operation.is_granted()
+                    || operation
+                        .import()
+                        .is_some_and(|import| import.phase == ImportPhase::Aborted)
+                {
                     floor = floor.max(operation.generation);
                 }
                 consistent
@@ -877,6 +1310,9 @@ impl MigrationState {
             && floor <= self.completed_or_aborted_generation_floor
             && self.active().is_none_or(|operation| {
                 operation.is_granted()
+                    || operation
+                        .import()
+                        .is_some_and(|import| import.phase == ImportPhase::Aborted)
                     || operation.generation > self.completed_or_aborted_generation_floor
             });
         if !valid {
@@ -1005,51 +1441,37 @@ impl MigrationOperation {
         if !distinct_clusters(local_cluster, self.peer_cluster) {
             return false;
         }
+        if matches!(
+            action,
+            WireClusterAction::BeginMigration { .. } | WireClusterAction::BeginImport { .. }
+        ) {
+            return self.matches_begin(request, action);
+        }
         match (action, &self.role) {
             (
-                WireClusterAction::BeginMigration {
-                    migration_id,
-                    generation,
-                    target_cluster,
+                WireClusterAction::SealMigration {
+                    operation_id,
+                    deadline_us,
                 },
-                MigrationRole::Export(_),
+                MigrationRole::Export(export),
             ) => {
-                self.request == request
-                    && (self.migration_id, self.generation, self.peer_cluster)
-                        == (*migration_id, *generation, *target_cluster)
-            }
-            (
-                WireClusterAction::BeginImport {
-                    migration_id,
-                    generation,
-                    source_cluster,
-                    manifest,
-                    verification_key,
-                },
-                MigrationRole::Import(import),
-            ) => {
-                self.request == request
-                    && (self.migration_id, self.generation, self.peer_cluster)
-                        == (*migration_id, *generation, *source_cluster)
-                    && import.manifest == *manifest
-                    && import.verification_key == *verification_key
-            }
-            (WireClusterAction::SealMigration { operation_id }, MigrationRole::Export(export)) => {
-                *operation_id == self.operation_id && export.seal_request == Some(request)
+                *operation_id == self.operation_id
+                    && export.seal_request == Some(request)
+                    && export.deadline_us == *deadline_us
             }
             (
                 WireClusterAction::DecideMigration {
                     operation_id,
                     decision,
+                    proof,
+                }
+                | WireClusterAction::DecideSignedMigration {
+                    operation_id,
+                    decision,
+                    proof,
                 },
-                MigrationRole::Export(export),
-            ) => {
-                *operation_id == self.operation_id
-                    && export.decision.is_some_and(|record| {
-                        record.request == request
-                            && record.decision == MigrationDecision::from(*decision)
-                    })
-            }
+                role,
+            ) => self.matches_decision(request, *operation_id, *decision, *proof, role),
             (
                 WireClusterAction::PrepareImport {
                     operation_id,
@@ -1075,6 +1497,7 @@ impl MigrationOperation {
             (
                 WireClusterAction::AdmitNode(_)
                 | WireClusterAction::CancelAdmission { .. }
+                | WireClusterAction::CancelOperation { .. }
                 | WireClusterAction::MovePartition(_)
                 | WireClusterAction::EvacuateNode { .. }
                 | WireClusterAction::RedistributeNodes { .. }
@@ -1085,7 +1508,6 @@ impl MigrationOperation {
                 | WireClusterAction::ActivateRelease { .. }
                 | WireClusterAction::BeginMigration { .. }
                 | WireClusterAction::SealMigration { .. }
-                | WireClusterAction::DecideMigration { .. }
                 | WireClusterAction::BeginImport { .. }
                 | WireClusterAction::PrepareImport { .. }
                 | WireClusterAction::OpenImport { .. }
@@ -1093,6 +1515,67 @@ impl MigrationOperation {
                 MigrationRole::Export(_) | MigrationRole::Import(_),
             ) => false,
         }
+    }
+
+    fn matches_decision(
+        &self,
+        request: MigrationRequest,
+        operation_id: u64,
+        decision: WireMigrationDecision,
+        proof: Option<[u8; 64]>,
+        role: &MigrationRole,
+    ) -> bool {
+        if operation_id != self.operation_id {
+            return false;
+        }
+        match role {
+            MigrationRole::Export(export) => {
+                export.proof == proof.map(MigrationSignature::from)
+                    && export.decision.is_some_and(|record| {
+                        record.request == request
+                            && record.decision == MigrationDecision::from(decision)
+                    })
+            }
+            MigrationRole::Import(import) => {
+                decision == WireMigrationDecision::Abort
+                    && proof.is_some_and(|signature| {
+                        import.aborted == Some((request, MigrationSignature::from(signature)))
+                    })
+            }
+        }
+    }
+
+    fn matches_begin(&self, request: MigrationRequest, action: &WireClusterAction) -> bool {
+        if request != self.request {
+            return false;
+        }
+        if let WireClusterAction::BeginMigration {
+            migration_id,
+            generation,
+            target_cluster,
+            verifier,
+        } = action
+        {
+            return self
+                .export()
+                .is_some_and(|export| export.verifier == *verifier)
+                && (self.migration_id, self.generation, self.peer_cluster)
+                    == (*migration_id, *generation, *target_cluster);
+        }
+        if let WireClusterAction::BeginImport {
+            migration_id,
+            generation,
+            source_cluster,
+            manifest,
+            verification_key,
+        } = action
+        {
+            return self.import().is_some_and(|import| {
+                import.manifest == *manifest && import.verification_key == *verification_key
+            }) && (self.migration_id, self.generation, self.peer_cluster)
+                == (*migration_id, *generation, *source_cluster);
+        }
+        false
     }
 
     fn request_ids(&self) -> impl Iterator<Item = u128> + '_ {
@@ -1103,13 +1586,17 @@ impl MigrationOperation {
             ),
             MigrationRole::Import(import) => (
                 import.prepared.map(|(request, _)| request),
-                import.opened.map(|(request, _, _)| request),
+                import
+                    .opened
+                    .map(|(request, _, _)| request)
+                    .or_else(|| import.aborted.map(|(request, _)| request)),
             ),
         };
         std::iter::once(self.request)
             .chain(first)
             .chain(second)
             .map(|request| request.request_id)
+            .filter(|id| *id != 0)
     }
 
     fn complete_seal(&mut self) {
@@ -1161,7 +1648,22 @@ impl MigrationOperation {
             && self.updated_op >= self.operation_id;
         identity
             && match &self.role {
-                MigrationRole::Export(export) => self.export_is_valid(export),
+                MigrationRole::Export(export) => {
+                    self.export_is_valid(export)
+                        && match export.decision {
+                            Some(record)
+                                if matches!(record.decision, MigrationDecision::Grant { .. })
+                                    && export.verifier.is_some() =>
+                            {
+                                self.verifies_preparation(
+                                    local_cluster,
+                                    record.decision,
+                                    export.proof,
+                                )
+                            }
+                            _ => export.proof.is_none(),
+                        }
+                }
                 MigrationRole::Import(import) => {
                     let groups_valid = import.groups.iter().all(|(key, group)| {
                         key.namespace != METADATA_GROUP
@@ -1174,7 +1676,14 @@ impl MigrationOperation {
                         && import.verification_key != NO_DIGEST
                         && import.prepared.is_none_or(|(_, root)| root != NO_DIGEST)
                         && groups_valid
+                        && (import.phase == ImportPhase::Aborted) == import.aborted.is_some()
                         && match import.phase {
+                            ImportPhase::Aborted => {
+                                import.opened.is_none()
+                                    && import.aborted.is_some_and(|(_, proof)| {
+                                        self.verifies_abort(local_cluster, proof)
+                                    })
+                            }
                             ImportPhase::Closed => {
                                 import.prepared.is_none()
                                     && import.opened.is_none()
@@ -1193,6 +1702,74 @@ impl MigrationOperation {
                         }
                 }
             }
+    }
+
+    fn verifies_abort(&self, local_cluster: Option<u128>, signature: MigrationSignature) -> bool {
+        let (Some(import), Some(target), Ok(id)) = (
+            self.import(),
+            local_cluster,
+            MigrationId::try_from(self.migration_id),
+        ) else {
+            return false;
+        };
+        let statement = MigrationOpening::revocation(
+            id,
+            self.generation,
+            self.peer_cluster.into(),
+            target.into(),
+            self.operation_id,
+            import.manifest.into(),
+        );
+        signature.verifies_preparation(import.verification_key.into(), &statement)
+    }
+
+    fn verifies_preparation(
+        &self,
+        local_cluster: Option<u128>,
+        decision: MigrationDecision,
+        proof: Option<MigrationSignature>,
+    ) -> bool {
+        let (
+            Some(export),
+            Some(source),
+            Ok(id),
+            Some(signature),
+            MigrationDecision::Grant {
+                evidence,
+                final_manifest,
+                target_root,
+            },
+        ) = (
+            self.export(),
+            local_cluster,
+            MigrationId::try_from(self.migration_id),
+            proof,
+            decision,
+        )
+        else {
+            return false;
+        };
+        let Some(verifier) = export.verifier else {
+            return false;
+        };
+        let statement = MigrationOpening {
+            migration_id: id,
+            generation: self.generation,
+            source_cluster: source.into(),
+            target_cluster: self.peer_cluster.into(),
+            manifest: final_manifest.into(),
+            operation_id: self.operation_id,
+            target_root: target_root.into(),
+            fence_root: MigrationOpening::fence_root(export.groups.iter().filter_map(
+                |(key, group)| {
+                    group
+                        .seal
+                        .map(|seal| (key.namespace, seal.start_offset, seal.end_offset))
+                },
+            )),
+            evidence: evidence.into(),
+        };
+        signature.verifies_preparation(verifier.into(), &statement)
     }
 
     fn verifies_opening(
@@ -1252,6 +1829,9 @@ impl MigrationOperation {
             export.final_manifest.is_some() && export.final_manifest == self.final_manifest();
         let decision = export.decision.map(|record| record.decision);
         groups_valid
+            && export.deadline_us.is_none_or(|deadline| {
+                deadline > self.created_at_us && export.seal_request.is_some()
+            })
             && export.metadata.voters.len() == MIGRATION_REPLICATION_FACTOR
             && export.groups.len() <= MAX_FROZEN_GROUPS
             && export.decision.is_none_or(|record| {
@@ -1363,29 +1943,69 @@ impl ClusterState {
                 migration_id,
                 generation,
                 target_cluster,
+                verifier,
             } => self.begin_export(
                 partitions,
                 metadata_op,
                 migration_request,
-                (migration_id, generation, target_cluster),
+                (migration_id, generation, target_cluster, verifier),
                 roster,
                 now_us,
             ),
-            WireClusterAction::SealMigration { operation_id } => {
-                self.migration
-                    .seal(operation_id, migration_request, metadata_op)
+            WireClusterAction::SealMigration {
+                operation_id,
+                deadline_us,
+            } => self.migration.seal(
+                operation_id,
+                migration_request,
+                deadline_us,
+                now_us,
+                metadata_op,
+            ),
+            WireClusterAction::DecideMigration {
+                operation_id,
+                decision: WireMigrationDecision::Abort,
+                proof: Some(signature),
             }
+            | WireClusterAction::DecideSignedMigration {
+                operation_id,
+                decision: WireMigrationDecision::Abort,
+                proof: Some(signature),
+            } => self.migration.abort_import(
+                operation_id,
+                migration_request,
+                signature.into(),
+                metadata_op,
+            ),
             WireClusterAction::DecideMigration {
                 operation_id,
                 decision,
+                proof,
             } => self.migration.decide(
                 operation_id,
+                proof.map(MigrationSignature::from),
                 DecisionRecord {
                     request: migration_request,
                     decision: MigrationDecision::from(decision),
                     op: metadata_op,
                     checksum: context.prepare_checksum,
                 },
+                GrantAuthorization::LegacyOrSigned,
+            ),
+            WireClusterAction::DecideSignedMigration {
+                operation_id,
+                decision,
+                proof,
+            } => self.migration.decide(
+                operation_id,
+                proof.map(MigrationSignature::from),
+                DecisionRecord {
+                    request: migration_request,
+                    decision: MigrationDecision::from(decision),
+                    op: metadata_op,
+                    checksum: context.prepare_checksum,
+                },
+                GrantAuthorization::SignedOnly,
             ),
             WireClusterAction::BeginImport {
                 migration_id,
@@ -1432,6 +2052,7 @@ impl ClusterState {
             ),
             WireClusterAction::AdmitNode(_)
             | WireClusterAction::CancelAdmission { .. }
+            | WireClusterAction::CancelOperation { .. }
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::EvacuateNode { .. }
             | WireClusterAction::RedistributeNodes { .. }
@@ -1451,7 +2072,43 @@ impl ClusterState {
         })
     }
 
+    pub(crate) fn expire_migration(
+        &mut self,
+        report: &ReportClusterTransitionRequest,
+        context: &ApplyContext,
+        now_us: u64,
+    ) -> Result<(), ReportClusterTransitionResult> {
+        if self.migration.expired_export(now_us).as_ref() != Some(report) {
+            return Err(ReportClusterTransitionResult::TransitionMismatch);
+        }
+        let operation_id = self
+            .migration
+            .active()
+            .ok_or(ReportClusterTransitionResult::OperationNotFound)?
+            .operation_id;
+        let _operation = self.migration.decide(
+            operation_id,
+            None,
+            DecisionRecord {
+                request: MigrationRequest {
+                    request_id: 0,
+                    expected_revision: self.revision,
+                },
+                decision: MigrationDecision::Abort,
+                op: context.metadata_op,
+                checksum: context.prepare_checksum,
+            },
+            GrantAuthorization::SignedOnly,
+        )?;
+        self.revision = context.metadata_op;
+        Ok(())
+    }
+
     /// Apply a seal or unseal receipt of a frozen partition.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "every report kind is matched or refused in one exhaustive match"
+    )]
     pub(crate) fn migration_report(
         &mut self,
         report: &ReportClusterTransitionRequest,
@@ -1526,8 +2183,10 @@ impl ClusterState {
                     metadata_op,
                 ),
             ),
-            ReportClusterTransitionRequest::BindStaticDisk { .. }
+            ReportClusterTransitionRequest::MigrationExpired { .. }
+            | ReportClusterTransitionRequest::BindStaticDisk { .. }
             | ReportClusterTransitionRequest::CutCommitted { .. }
+            | ReportClusterTransitionRequest::MoveAbandoned { .. }
             | ReportClusterTransitionRequest::Confirmed { .. }
             | ReportClusterTransitionRequest::Released { .. }
             | ReportClusterTransitionRequest::BoundSourceReleased { .. }
@@ -1541,7 +2200,11 @@ impl ClusterState {
             | ReportClusterTransitionRequest::AuthorizeActivation { .. }
             | ReportClusterTransitionRequest::ActivationCrossed { .. }
             | ReportClusterTransitionRequest::FinishActivation { .. }
-            | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. } => {
+            | ReportClusterTransitionRequest::OrderMetadataActivationBarrier { .. }
+            | ReportClusterTransitionRequest::AbandonedDonorsReleased { .. }
+            | ReportClusterTransitionRequest::MetadataTransitionPruned { .. }
+            | ReportClusterTransitionRequest::ReleasedDiskRecorded { .. }
+            | ReportClusterTransitionRequest::StoreReleaseDropped { .. } => {
                 return Err(ReportClusterTransitionResult::InvalidCommand);
             }
         };
@@ -1561,11 +2224,14 @@ impl ClusterState {
         streams: &StreamsInner,
         operation_id: u64,
         request: MigrationRequest,
-        identity: (u128, u64, u128),
+        identity: (u128, u64, u128, Option<MigrationDigest>),
         roster: u32,
         now_us: u64,
     ) -> Result<u64, MigrationError> {
-        let (migration_id, generation, target_cluster) = identity;
+        let (migration_id, generation, target_cluster, verifier) = identity;
+        if verifier == Some(NO_DIGEST) {
+            return Err(MigrationError::InvalidRequest);
+        }
         self.admit_migration(generation, now_us)?;
         if migration_id == 0 || !distinct_clusters(self.migration.local_cluster, target_cluster) {
             return Err(MigrationError::InvalidRequest);
@@ -1621,12 +2287,16 @@ impl ClusterState {
             created_at_us: now_us,
             updated_op: operation_id,
             role: MigrationRole::Export(ExportRecord {
+                deadline_us: None,
+                verifier,
+                proof: None,
                 phase: ExportPhase::Capturing,
                 catalog_revision: streams.namespace_revision,
                 metadata,
                 groups,
                 sealed_groups: 0,
                 unsealed_groups: 0,
+                unseal_acked_groups: 0,
                 seal_request: None,
                 final_manifest: None,
                 decision: None,
@@ -1671,6 +2341,7 @@ impl ClusterState {
             created_at_us: now_us,
             updated_op: operation_id,
             role: MigrationRole::Import(ImportRecord {
+                aborted: None,
                 phase: ImportPhase::Closed,
                 manifest,
                 verification_key,
@@ -1844,13 +2515,20 @@ impl From<&MigrationOperation> for WireMigrationStatus {
                     status.groups_unsealed += u64::from(group.unsealed_op.is_some());
                     status.receipts_total += group.participants.len() as u64;
                     status.receipts_present += u64::from(group.sealed_slots.count_ones());
-                    if status.blocker.is_none()
-                        || (group.producer_slots != 0
-                            && status.blocker.is_some_and(|blocker| {
-                                blocker.reason == WireMigrationBlockerReason::Seal
-                            }))
-                    {
-                        status.blocker = migration_blocker(export.phase, *key, group);
+                    let next_blocker = migration_blocker(export.phase, *key, group);
+                    if let Some(candidate) = next_blocker {
+                        let rank = |reason: WireMigrationBlockerReason| match reason {
+                            WireMigrationBlockerReason::RangeConflict => 3,
+                            WireMigrationBlockerReason::ProducerState => 2,
+                            WireMigrationBlockerReason::Seal
+                            | WireMigrationBlockerReason::Unseal => 1,
+                        };
+                        if status
+                            .blocker
+                            .is_none_or(|current| rank(candidate.reason) > rank(current.reason))
+                        {
+                            status.blocker = Some(candidate);
+                        }
                     }
                 }
                 status.manifest = export.final_manifest.unwrap_or(NO_DIGEST);
@@ -1905,6 +2583,7 @@ impl From<ExportPhase> for WireMigrationPhase {
 impl From<ImportPhase> for WireMigrationPhase {
     fn from(phase: ImportPhase) -> Self {
         match phase {
+            ImportPhase::Aborted => Self::Aborted,
             ImportPhase::Closed => Self::Closed,
             ImportPhase::Prepared => Self::Prepared,
             ImportPhase::Opened => Self::Opened,
@@ -1974,6 +2653,12 @@ fn migration_blocker(
     group: &FrozenGroup,
 ) -> Option<WireMigrationBlocker> {
     let (reason, member) = match phase {
+        ExportPhase::Sealing if group.range_conflict_slots != 0 => (
+            WireMigrationBlockerReason::RangeConflict,
+            group.participants.iter().find(|member| {
+                slot_bit(member.slot).is_some_and(|bit| group.range_conflict_slots & bit != 0)
+            })?,
+        ),
         ExportPhase::Sealing if group.producer_slots != 0 => (
             WireMigrationBlockerReason::ProducerState,
             group.participants.iter().find(|member| {

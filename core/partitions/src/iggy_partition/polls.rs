@@ -44,7 +44,6 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
 use tracing::warn;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -198,9 +197,9 @@ where
         )
     }
 
-    /// The notifier runs inside partition mutations whenever [`Self::poll_visibility`]
-    /// or an installed group owner can change. It must only record the change,
-    /// and it must not re-enter the partition.
+    /// The notifier runs inside partition mutations whenever [`Self::poll_visibility`],
+    /// an installed group owner or the serving role can change. It must only
+    /// record the change, and it must not re-enter the partition.
     pub fn set_poll_notifier(&mut self, notifier: Option<Rc<dyn Fn()>>) {
         self.poll_notifier = notifier;
     }
@@ -262,6 +261,14 @@ where
     pub(crate) fn publish_poll_visibility(&self) {
         if let Some(notify) = &self.poll_notifier {
             notify();
+        }
+    }
+
+    /// A view change, or a view that is not durable yet, can end the role a
+    /// parked read was admitted under.
+    pub(crate) fn publish_poll_role_change(&self) {
+        if !self.consensus.is_normal() || self.consensus.needs_superblock_persist() {
+            self.publish_poll_visibility();
         }
     }
 

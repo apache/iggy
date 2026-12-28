@@ -161,13 +161,13 @@ func ensureStream(ctx context.Context, cli iggcon.Client, streamID iggcon.Identi
 }
 
 func ensureTopic(ctx context.Context, cli iggcon.Client, streamID, topicID iggcon.Identifier, stream, topic string) error {
-	_, err := cli.GetTopic(ctx, streamID, topicID)
-	switch {
-	case err == nil:
+	existing, err := cli.GetTopic(ctx, streamID, topicID)
+	if err != nil {
+		return fmt.Errorf("get topic %q in stream %q: %w", topic, stream, err)
+	}
+	if existing != nil {
 		log.Printf("Topic %q already exists in stream %q, reusing it.", topic, stream)
 		return nil
-	case !errors.Is(err, ierror.ErrTopicIdNotFound):
-		return fmt.Errorf("get topic %q in stream %q: %w", topic, stream, err)
 	}
 
 	_, err = cli.CreateTopic(ctx, streamID, topic, nil)

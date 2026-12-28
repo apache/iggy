@@ -105,6 +105,13 @@ describe('e2e -> consumer-group', async () => {
     }));
   });
 
+  it('e2e -> client::getMe names the joined group', async () => {
+    const joined = await c.group.get({ streamId: streamName, topicId: topicName, groupId: groupName });
+    const me = await c.client.getMe();
+    assert.equal(me.consumerGroupCount, 1);
+    assert.deepEqual(me.consumerGroups.map(({ groupId }) => groupId), [joined?.id]);
+  });
+
   it('e2e -> consumer-group::poll', async () => {
     const pollReq = {
       streamId: streamName,

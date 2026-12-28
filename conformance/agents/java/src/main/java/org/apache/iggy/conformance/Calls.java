@@ -29,11 +29,15 @@ import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.identifier.UserId;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.PollOptions;
+import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.stream.StreamOptions;
 import org.apache.iggy.stream.StreamUpdate;
 import org.apache.iggy.system.MetadataChangesQuery;
 import org.apache.iggy.system.OptionsScope;
+import org.apache.iggy.system.SnapshotCompression;
+import org.apache.iggy.system.SystemSnapshotType;
 import org.apache.iggy.topic.TopicOptions;
 import org.apache.iggy.topic.TopicUpdate;
 import org.apache.iggy.user.UserUpdate;
@@ -42,6 +46,8 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
@@ -92,6 +98,11 @@ final class Calls {
                 Args.of(raw);
                 yield Canonical.list(call.await(() -> client.streams().getStreams()), Canonical::stream);
             }
+            case "get_streams_page" -> {
+                Args args = Args.of(raw, "order", "descending", "limit", "cursor", "name");
+                yield Canonical.page(
+                        call.await(() -> client.streams().getStreamsPage(args.namedPage())), Canonical::stream);
+            }
             case "create_stream" -> createStream(call, client, Args.of(raw, "name", "encryption_key_hex"));
             case "update_stream" -> updateStream(call, client, Args.of(raw, "stream_id", "name", "reset"));
             case "delete_stream" -> {
@@ -109,6 +120,12 @@ final class Calls {
                 Args args = Args.of(raw, "stream_id");
                 yield Canonical.list(call.await(() -> client.topics().getTopics(streamId(args))), Canonical::topic);
             }
+            case "get_topics_page" -> {
+                Args args = Args.of(raw, "stream_id", "order", "descending", "limit", "cursor", "name");
+                yield Canonical.page(
+                        call.await(() -> client.topics().getTopicsPage(streamId(args), args.namedPage())),
+                        Canonical::topic);
+            }
             case "create_topic" ->
                 createTopic(
                         call,
@@ -123,6 +140,32 @@ final class Calls {
                 Args args = Args.of(raw, "stream_id", "topic_id");
                 call.await(() -> client.topics().deleteTopic(streamId(args), topicId(args)));
                 yield null;
+            }
+            case "create_partitions" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "partitions_count");
+                call.await(() -> client.partitions()
+                        .createPartitions(streamId(args), topicId(args), args.u32("partitions_count")));
+                yield null;
+            }
+            case "delete_partitions" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "partitions_count");
+                call.await(() -> client.partitions()
+                        .deletePartitions(streamId(args), topicId(args), args.u32("partitions_count")));
+                yield null;
+            }
+            case "delete_segments" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "partition_id", "segments_count");
+                call.await(() -> client.partitions()
+                        .deleteSegments(
+                                streamId(args), topicId(args), args.u32("partition_id"), args.u32("segments_count")));
+                yield null;
+            }
+            case "get_partitions_page" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "order", "descending", "limit", "cursor");
+                yield Canonical.page(
+                        call.await(() ->
+                                client.partitions().getPartitionsPage(streamId(args), topicId(args), args.page())),
+                        Canonical::partition);
             }
             case "send_messages" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id", "partitioning", "messages");
@@ -165,6 +208,77 @@ final class Calls {
                 Args args = Args.of(raw, "stream_id", "topic_id", "group_id");
                 call.await(() ->
                         client.consumerGroups().deleteConsumerGroup(streamId(args), topicId(args), groupId(args)));
+                yield null;
+            }
+            case "get_consumer_groups" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id");
+                yield Canonical.list(
+                        call.await(() -> client.consumerGroups().getConsumerGroups(streamId(args), topicId(args))),
+                        Canonical::consumerGroupSummary);
+            }
+            case "get_consumer_groups_page" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "order", "descending", "limit", "cursor", "name");
+                yield Canonical.page(
+                        call.await(() -> client.consumerGroups()
+                                .getConsumerGroupsPage(streamId(args), topicId(args), args.namedPage())),
+                        Canonical::consumerGroupSummary);
+            }
+            case "join_consumer_group" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "group_id");
+                call.await(
+                        () -> client.consumerGroups().joinConsumerGroup(streamId(args), topicId(args), groupId(args)));
+                yield null;
+            }
+            case "leave_consumer_group" -> {
+                Args args = Args.of(raw, "stream_id", "topic_id", "group_id");
+                call.await(
+                        () -> client.consumerGroups().leaveConsumerGroup(streamId(args), topicId(args), groupId(args)));
+                yield null;
+            }
+            case "store_consumer_offset" -> {
+                Args args = Args.of(raw, "consumer", "stream_id", "topic_id", "partition_id", "offset");
+                call.await(() -> client.consumerOffsets()
+                        .storeConsumerOffset(
+                                streamId(args),
+                                topicId(args),
+                                Optional.of(args.u32("partition_id")),
+                                args.consumer("consumer"),
+                                Args.u64(args.required("offset"), "offset")));
+                yield null;
+            }
+            case "get_consumer_offset" -> {
+                Args args = Args.of(raw, "consumer", "stream_id", "topic_id", "partition_id");
+                yield call.await(() -> client.consumerOffsets()
+                                .getConsumerOffset(
+                                        streamId(args),
+                                        topicId(args),
+                                        Optional.of(args.u32("partition_id")),
+                                        args.consumer("consumer")))
+                        .<JsonNode>map(Canonical::consumerOffset)
+                        .orElse(null);
+            }
+            case "delete_consumer_offset" -> {
+                Args args = Args.of(raw, "consumer", "stream_id", "topic_id", "partition_id");
+                call.await(() -> client.consumerOffsets()
+                        .deleteConsumerOffset(
+                                streamId(args),
+                                topicId(args),
+                                Optional.of(args.u32("partition_id")),
+                                args.consumer("consumer")));
+                yield null;
+            }
+            case "store_consumer_position" -> {
+                Args args = Args.of(raw, "consumer", "stream_id", "topic_id", "checkpoint");
+                Checkpoint checkpoint = checkpoint(entity, args);
+                call.await(() -> client.consumerOffsets()
+                        .storeConsumerPosition(streamId(args), topicId(args), args.consumer("consumer"), checkpoint));
+                yield null;
+            }
+            case "delete_consumer_position" -> {
+                Args args = Args.of(raw, "consumer", "stream_id", "topic_id", "checkpoint");
+                Checkpoint checkpoint = checkpoint(entity, args);
+                call.await(() -> client.consumerOffsets()
+                        .deleteConsumerPosition(streamId(args), topicId(args), args.consumer("consumer"), checkpoint));
                 yield null;
             }
             case "build_reader" ->
@@ -214,9 +328,36 @@ final class Calls {
                         call.await(() -> client.system().describeOptions(scope(args.text("scope")))),
                         Canonical::optionSpec);
             }
+            case "get_me" -> {
+                Args.of(raw);
+                yield Canonical.clientInfoDetails(
+                        call.await(() -> client.system().getMe()));
+            }
+            case "get_client" -> {
+                Args args = Args.of(raw, "client_id");
+                yield call.await(() -> client.system().getClient(args.u32("client_id")))
+                        .<JsonNode>map(Canonical::clientInfoDetails)
+                        .orElse(null);
+            }
+            case "get_clients" -> {
+                Args.of(raw);
+                yield Canonical.list(call.await(() -> client.system().getClients()), Canonical::clientInfo);
+            }
+            case "get_stats" -> {
+                Args.of(raw);
+                yield Canonical.stats(call.await(() -> client.system().getStats()));
+            }
+            case "snapshot" -> {
+                Args args = Args.of(raw, "compression", "snapshot_types");
+                List<SystemSnapshotType> types = args.texts("snapshot_types").stream()
+                        .map(Calls::snapshotType)
+                        .toList();
+                yield Canonical.snapshot(
+                        call.await(() -> client.system().snapshot(compression(args.text("compression")), types)));
+            }
             case "create_user" -> {
                 Args args = Args.of(raw, "username", "password", "status", "permissions");
-                yield Canonical.user(call.await(() -> client.users()
+                yield Canonical.userDetails(call.await(() -> client.users()
                         .createUser(
                                 args.text("username"),
                                 args.text("password"),
@@ -226,7 +367,7 @@ final class Calls {
             case "get_user" -> {
                 Args args = Args.of(raw, "user_id");
                 yield call.await(() -> client.users().getUser(userId(args)))
-                        .<JsonNode>map(Canonical::user)
+                        .<JsonNode>map(Canonical::userDetails)
                         .orElse(null);
             }
             case "update_user" -> {
@@ -243,6 +384,49 @@ final class Calls {
                 Args args = Args.of(raw, "user_id");
                 call.await(() -> client.users().deleteUser(userId(args)));
                 yield null;
+            }
+            case "get_users" -> {
+                Args.of(raw);
+                yield Canonical.list(call.await(() -> client.users().getUsers()), Canonical::user);
+            }
+            case "get_users_page" -> {
+                Args args = Args.of(raw, "order", "descending", "limit", "cursor", "name");
+                yield Canonical.page(call.await(() -> client.users().getUsersPage(args.namedPage())), Canonical::user);
+            }
+            case "update_permissions" -> {
+                Args args = Args.of(raw, "user_id", "permissions");
+                call.await(() -> client.users().updatePermissions(userId(args), args.permissions("permissions")));
+                yield null;
+            }
+            case "change_password" -> {
+                Args args = Args.of(raw, "user_id", "current_password", "new_password");
+                call.await(() -> client.users()
+                        .changePassword(userId(args), args.text("current_password"), args.text("new_password")));
+                yield null;
+            }
+            case "get_personal_access_tokens" -> {
+                Args.of(raw);
+                yield Canonical.list(
+                        call.await(() -> client.personalAccessTokens().getPersonalAccessTokens()),
+                        Canonical::personalAccessToken);
+            }
+            case "create_personal_access_token" -> {
+                Args args = Args.of(raw, "name", "expiry");
+                var token = call.await(() -> client.personalAccessTokens()
+                        .createPersonalAccessToken(
+                                args.text("name"), args.expiry("expiry").orElseThrow()));
+                yield Canonical.object().put("token", token.token());
+            }
+            case "delete_personal_access_token" -> {
+                Args args = Args.of(raw, "name");
+                call.await(() -> client.personalAccessTokens().deletePersonalAccessToken(args.text("name")));
+                yield null;
+            }
+            case "login_with_personal_access_token" -> {
+                Args args = Args.of(raw, "token");
+                var identity = call.await(
+                        () -> client.personalAccessTokens().loginWithPersonalAccessToken(args.text("token")));
+                yield Canonical.object().put("user_id", identity.userId());
             }
             case "get_metadata_changes" -> {
                 Args args = Args.of(raw, "start", "groups", "limit");
@@ -273,6 +457,11 @@ final class Calls {
             case "get_cluster_metadata" -> {
                 Args.of(raw);
                 yield Canonical.clusterMetadata(call.await(() -> client.system().getClusterMetadata()));
+            }
+            case "retire_geo_origin" -> {
+                Args args = Args.of(raw, "origin");
+                call.await(() -> client.system().retireGeoOrigin(args.text("origin")));
+                yield null;
             }
             default -> throw new Reply.NotSupported("the method " + method);
         };
@@ -326,16 +515,31 @@ final class Calls {
         return null;
     }
 
-    private static JsonNode pollMessages(Call call, AsyncIggyTcpClient client, Args args) {
+    private JsonNode pollMessages(Call call, AsyncIggyTcpClient client, Args args) {
         PollOptions options = pollOptions(args);
-        return Canonical.polled(call.await(() -> client.messages()
+        PolledMessages polled = call.await(() -> client.messages()
                 .pollMessages(
                         streamId(args),
                         topicId(args),
                         args.u32("partition_id"),
                         args.consumer("consumer"),
                         args.strategy("strategy"),
-                        options)));
+                        options));
+        entities.keepPoll(call, client, polled);
+        return Canonical.polled(polled);
+    }
+
+    /**
+     * The checkpoint of a message of the last poll of the client, which only the SDK can build. Without such a message
+     * the test is at fault, not the SDK.
+     */
+    private Checkpoint checkpoint(String entity, Args args) {
+        long message = Args.of(args.required("checkpoint"), "message").u32("message");
+        PolledMessages polled = entities.poll(entity);
+        if (polled == null || message >= polled.messages().size()) {
+            throw new IllegalArgumentException("the last poll of " + entity + " has no message " + message);
+        }
+        return polled.checkpointAt((int) message).orElseThrow();
     }
 
     private JsonNode buildReader(Call call, AsyncIggyTcpClient client, Args args, String saveAs) {
@@ -407,6 +611,31 @@ final class Calls {
             case "topic" -> OptionsScope.Topic;
             case "user" -> OptionsScope.User;
             default -> throw new IllegalArgumentException("unknown options scope " + scope);
+        };
+    }
+
+    private static SnapshotCompression compression(String compression) {
+        return switch (compression) {
+            case "stored" -> SnapshotCompression.Stored;
+            case "deflated" -> SnapshotCompression.Deflated;
+            case "bzip2" -> SnapshotCompression.Bzip2;
+            case "zstd" -> SnapshotCompression.Zstd;
+            case "lzma" -> SnapshotCompression.Lzma;
+            case "xz" -> SnapshotCompression.Xz;
+            default -> throw new IllegalArgumentException("unknown snapshot compression " + compression);
+        };
+    }
+
+    private static SystemSnapshotType snapshotType(String type) {
+        return switch (type) {
+            case "filesystem_overview" -> SystemSnapshotType.FilesystemOverview;
+            case "process_list" -> SystemSnapshotType.ProcessList;
+            case "resource_usage" -> SystemSnapshotType.ResourceUsage;
+            case "test" -> SystemSnapshotType.Test;
+            case "server_logs" -> SystemSnapshotType.ServerLogs;
+            case "server_config" -> SystemSnapshotType.ServerConfig;
+            case "all" -> SystemSnapshotType.All;
+            default -> throw new IllegalArgumentException("unknown snapshot type " + type);
         };
     }
 

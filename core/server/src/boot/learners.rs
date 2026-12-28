@@ -17,9 +17,10 @@
 
 use crate::shell::ServerShard;
 use consensus::{Learner, LearnerSet, MetadataHandle};
+use message_bus::replica::join::{JoinAcceptance, JoinVoters};
 use message_bus::{DirectoryPeer, IggyMessageBus};
 use metadata::impls::metadata::StreamsFrontend;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,50 @@ use tracing::{info, warn};
 /// How often shard 0 looks for a membership change it has not applied yet.
 const SYNC_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The voters that a seed named. This node links with them until its own
+/// metadata reaches the revision of the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::boot) struct SeedDirectory {
+    pub(in crate::boot) revision: u64,
+    released_slots: u32,
+    /// The voters outside the static roster.
+    pub(in crate::boot) voters: Vec<DirectoryPeer>,
+}
+
+impl SeedDirectory {
+    /// The voters of `group` that the static roster does not list.
+    pub(in crate::boot) fn new(
+        revision: u64,
+        group: &JoinVoters,
+        in_roster: impl Fn(u8) -> bool,
+    ) -> Self {
+        Self {
+            revision,
+            released_slots: group.released_slots,
+            voters: group
+                .members
+                .iter()
+                .filter(|peer| !in_roster(peer.slot))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// `None` while the static roster still votes, which every node knows.
+    pub(in crate::boot) fn from_answer(answer: &JoinAcceptance) -> Option<Self> {
+        let group = answer.configuration.as_ref()?;
+        Some(Self::new(answer.directory_revision, group, |slot| {
+            answer
+                .members
+                .iter()
+                .any(|member| member.slot == slot && !member.storage_incarnation.is_bound())
+        }))
+    }
+}
+
+/// The newest [`SeedDirectory`], shared with the driver that asks the seeds.
+pub(in crate::boot) type SharedSeedDirectory = Rc<RefCell<Option<SeedDirectory>>>;
+
 /// Keeps the metadata learners and the links to nodes outside the roster in
 /// step with committed admissions, whether a commit, a replay or a state
 /// transfer brought them.
@@ -36,25 +81,32 @@ pub(in crate::boot) struct LearnerSync {
     /// This node's own learner entry when it runs outside the roster. Its own
     /// admission may not have reached its metadata yet.
     own: Option<Learner>,
-    join_peers: Option<(u64, u32, Vec<DirectoryPeer>)>,
-    attempted: Cell<Option<(u64, u64)>>,
+    seed_directory: SharedSeedDirectory,
+    attempted: Cell<Option<SyncInputs>>,
+}
+
+/// What a sync depends on. It runs again only once one of them changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncInputs {
+    revision: u64,
+    installed_at: u64,
+    seed_revision: Option<u64>,
 }
 
 impl LearnerSync {
     pub(in crate::boot) const fn new(
         own: Option<Learner>,
-        join_peers: Option<(u64, u32, Vec<DirectoryPeer>)>,
+        seed_directory: SharedSeedDirectory,
     ) -> Self {
         Self {
             own,
-            join_peers,
+            seed_directory,
             attempted: Cell::new(None),
         }
     }
 
-    fn begin_sync(&self, revision: u64, installed_at: u64) -> bool {
-        let state = Some((revision, installed_at));
-        self.attempted.replace(state) != state
+    fn begin_sync(&self, inputs: SyncInputs) -> bool {
+        self.attempted.replace(Some(inputs)) != Some(inputs)
     }
 
     /// Apply the bound admissions when membership or the local configuration changes.
@@ -65,7 +117,12 @@ impl LearnerSync {
         };
         let streams = metadata.mux_stm.streams();
         let revision = streams.cluster_revision();
-        if !self.begin_sync(revision, consensus.installed_at()) {
+        let seed_directory = self.seed_directory.borrow();
+        if !self.begin_sync(SyncInputs {
+            revision,
+            installed_at: consensus.installed_at(),
+            seed_revision: seed_directory.as_ref().map(|directory| directory.revision),
+        }) {
             return;
         }
         let self_node = consensus.node_id();
@@ -77,7 +134,10 @@ impl LearnerSync {
             for admission in inner.cluster.bound_nodes() {
                 let slot = admission.slot.get();
                 if slot != self_node
-                    && let Some(endpoint) = admission.endpoint.replica_target()
+                    && let Some(endpoint) = admission
+                        .endpoint
+                        .replica_target()
+                        .and_then(|endpoint| super::rehearsal::replica(slot, endpoint))
                 {
                     peers.push(DirectoryPeer {
                         slot,
@@ -124,10 +184,10 @@ impl LearnerSync {
                 return;
             }
         }
-        if let Some((admission, join_released, peers)) = &self.join_peers
-            && revision < *admission
+        if let Some(directory) = seed_directory.as_ref()
+            && revision < directory.revision
         {
-            bus.set_placement_directory(peers.clone(), *join_released);
+            bus.set_placement_directory(directory.voters.clone(), directory.released_slots);
             return;
         }
         bus.set_placement_directory(directory_peers, released);
@@ -159,14 +219,34 @@ pub(in crate::boot) fn spawn_learner_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::LearnerSync;
+    use super::{LearnerSync, SyncInputs};
+    use std::rc::Rc;
 
     #[test]
     fn given_a_refused_learner_sync_when_polling_should_retry_only_after_its_inputs_change() {
-        let sync = LearnerSync::new(None, None);
-        assert!(sync.begin_sync(3, 1));
-        assert!(!sync.begin_sync(3, 1));
-        assert!(sync.begin_sync(3, 2));
-        assert!(sync.begin_sync(4, 2));
+        let sync = LearnerSync::new(None, Rc::default());
+        let first = SyncInputs {
+            revision: 3,
+            installed_at: 1,
+            seed_revision: None,
+        };
+        assert!(sync.begin_sync(first));
+        assert!(!sync.begin_sync(first));
+        for changed in [
+            SyncInputs {
+                installed_at: 2,
+                ..first
+            },
+            SyncInputs {
+                revision: 4,
+                ..first
+            },
+            SyncInputs {
+                seed_revision: Some(9),
+                ..first
+            },
+        ] {
+            assert!(sync.begin_sync(changed));
+        }
     }
 }

@@ -729,6 +729,7 @@ TEST(IggyBlockingClientTest, MovedFromOperationsThrow) {
     EXPECT_THROW(client.Disconnect(), iggy::IggyException);
     EXPECT_THROW(client.Shutdown(), iggy::IggyException);
     EXPECT_THROW(client.Login("iggy", "iggy"), iggy::IggyException);
+    EXPECT_THROW(client.LoginWithPersonalAccessToken("token"), iggy::IggyException);
     EXPECT_THROW(client.Logout(), iggy::IggyException);
     EXPECT_THROW((void)client.GetUser(stream), iggy::IggyException);
     EXPECT_THROW((void)client.GetUsers(), iggy::IggyException);

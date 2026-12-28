@@ -19,22 +19,27 @@
 // canonical form of the result.
 
 import {
-  commit, consumer, expiry, fields, hex, identifier, messages, metadataStart, millis, optional,
-  partitioning, permissions, scope, strategy, text, texts, topicSize, u32, u32s, u64, userStatus,
-  type Args
+  commit, consumer, expiry, fields, hex, identifier, messages, metadataStart, millis, namedPageQuery, optional,
+  pageQuery, partitioning, permissions, scope, snapshotCompression, snapshotTypes, strategy, text, texts, topicSize,
+  u32, u32s, u64, userStatus, type Args
 } from './args.js';
 import {
-  Failure, Unsupported, answerFor, clusterView, groupView, identityView, optionSpecView, polledView,
-  rawView, receivedView, streamDetailsView, streamView, topicDetailsView, topicView, userView, type Answer
+  Failure, Unsupported, answerFor, clientDetailsView, clientInfoView, clusterView, groupSummaryView, groupView,
+  identityView, offsetView, optionSpecView, pageView, partitionView, polledView, rawView, receivedView, statsView,
+  streamDetailsView, streamView, tokenView, topicDetailsView, topicView, userDetailsView, userView, type Answer
 } from './canonical.js';
 import {
-  PollingStrategy, StreamEncryptionKey, type Client, type MetadataChangeGroup
+  PollingStrategy, StreamEncryptionKey, type Checkpoint, type Client, type MetadataChangeGroup
 } from './iggy.js';
 import { changesView } from './metadata.js';
 import { clusterMethods } from './cluster.js';
-import type { Agent } from './main.js';
+import type { Agent, Polled } from './main.js';
 
-type Call = { agent: Agent, client: Client, args: Args, saveAs?: string, signal: AbortSignal };
+type Call = {
+  agent: Agent, entity: string, client: Client, args: Args, saveAs?: string, signal: AbortSignal,
+  /** The polls of the call, which the agent keeps when the orchestrator takes the answer. */
+  polls: Polled[]
+};
 
 export type Method = { args: readonly string[], run: (call: Call) => Promise<unknown> };
 
@@ -49,10 +54,11 @@ const DEFAULT_PARTITIONS_COUNT = 1;
 
 /**
  * Calls a method of an entity. The answer of the SDK, or of the agent, never a
- * rejection. A reset aborts `signal`, which ends a read that waits.
+ * rejection. A reset aborts `signal`, which ends a read that waits. A poll adds
+ * its batch to `polls`.
  */
 export const call = async (
-  agent: Agent, entity: string, name: string, args: unknown, signal: AbortSignal, saveAs?: string
+  agent: Agent, entity: string, name: string, args: unknown, signal: AbortSignal, polls: Polled[], saveAs?: string
 ): Promise<Answer> => {
   try {
     if (name === 'next') return { result: await next(agent, entity, args, signal) };
@@ -60,7 +66,9 @@ export const call = async (
     if (client === undefined) throw new Failure(`no client ${entity}`);
     if (!Object.hasOwn(METHODS, name)) throw new Unsupported(`the method ${name}`);
     const method = METHODS[name];
-    return { result: await method.run({ agent, client, args: fields(args, method.args), saveAs, signal }) };
+    return {
+      result: await method.run({ agent, entity, client, args: fields(args, method.args), saveAs, signal, polls })
+    };
   } catch (error) {
     return answerFor(error);
   }
@@ -89,6 +97,14 @@ const nullOr = <T, R>(value: T | null, view: (value: T) => R): R | null => value
 const saveAsOf = ({ saveAs }: Call): string => {
   if (saveAs === undefined) throw new Failure('a call that builds an entity needs save_as');
   return saveAs;
+};
+
+/** `{message: N}`, the checkpoint of message N of the last `poll_messages` answer of the client. */
+const checkpointOf = ({ agent, entity, client, args }: Call): Checkpoint => {
+  const message = u32(fields(args.checkpoint, ['message']).message);
+  const checkpoint = agent.checkpoint(client, message);
+  if (checkpoint === undefined) throw new Failure(`the last poll of ${entity} has no message ${message}`);
+  return checkpoint;
 };
 
 const METHODS: Record<string, Method> = {
@@ -123,6 +139,10 @@ const METHODS: Record<string, Method> = {
     args: [],
     run: async ({ client }) => (await client.stream.list()).map(streamView)
   },
+  get_streams_page: {
+    args: ['order', 'descending', 'limit', 'cursor', 'name'],
+    run: async ({ client, args }) => pageView(await client.stream.listPage(namedPageQuery(args)), streamView)
+  },
   create_stream: {
     args: ['name', 'encryption_key_hex'],
     run: async ({ client, args }) => streamDetailsView(await client.stream.create({
@@ -153,6 +173,12 @@ const METHODS: Record<string, Method> = {
   get_topics: {
     args: ['stream_id'],
     run: async ({ client, args }) => (await client.topic.list({ streamId: identifier(args.stream_id) })).map(topicView)
+  },
+  get_topics_page: {
+    args: ['stream_id', 'order', 'descending', 'limit', 'cursor', 'name'],
+    run: async ({ client, args }) => pageView(await client.topic.listPage({
+      streamId: identifier(args.stream_id), ...namedPageQuery(args)
+    }), topicView)
   },
   create_topic: {
     args: ['stream_id', 'name', 'partitions_count', 'message_expiry', 'max_topic_size'],
@@ -187,6 +213,46 @@ const METHODS: Record<string, Method> = {
       return null;
     }
   },
+  create_partitions: {
+    args: ['stream_id', 'topic_id', 'partitions_count'],
+    run: async ({ client, args }) => {
+      await client.partition.create({
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        partitionCount: u32(args.partitions_count)
+      });
+      return null;
+    }
+  },
+  delete_partitions: {
+    args: ['stream_id', 'topic_id', 'partitions_count'],
+    run: async ({ client, args }) => {
+      await client.partition.delete({
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        partitionCount: u32(args.partitions_count)
+      });
+      return null;
+    }
+  },
+  delete_segments: {
+    args: ['stream_id', 'topic_id', 'partition_id', 'segments_count'],
+    run: async ({ client, args }) => {
+      await client.segment.delete({
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        partitionId: u32(args.partition_id),
+        segmentsCount: u32(args.segments_count)
+      });
+      return null;
+    }
+  },
+  get_partitions_page: {
+    args: ['stream_id', 'topic_id', 'order', 'descending', 'limit', 'cursor'],
+    run: async ({ client, args }) => pageView(await client.partition.listPage({
+      streamId: identifier(args.stream_id), topicId: identifier(args.topic_id), ...pageQuery(args)
+    }), partitionView)
+  },
   send_messages: {
     args: ['stream_id', 'topic_id', 'partitioning', 'messages'],
     run: async ({ client, args }) => {
@@ -201,20 +267,25 @@ const METHODS: Record<string, Method> = {
   },
   poll_messages: {
     args: ['stream_id', 'topic_id', 'partition_id', 'consumer', 'strategy', 'count', 'commit', 'max_wait_ms', 'min_count'],
-    run: async ({ client, args, signal }) => polledView(await client.message.poll({
-      streamId: identifier(args.stream_id),
-      topicId: identifier(args.topic_id),
-      partitionId: u32(args.partition_id),
-      consumer: consumer(args.consumer),
-      strategy: strategy(args.strategy),
-      options: {
-        count: u32(args.count),
-        commit: commit(args.commit),
-        maxWait: optional(args.max_wait_ms, millis) ?? DEFAULT_MAX_WAIT_MS,
-        minCount: optional(args.min_count, u32) ?? DEFAULT_MIN_COUNT
-      },
-      signal
-    }))
+    run: async ({ client, args, signal, polls }) => {
+      const polled = await client.message.poll({
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        partitionId: u32(args.partition_id),
+        consumer: consumer(args.consumer),
+        strategy: strategy(args.strategy),
+        options: {
+          count: u32(args.count),
+          commit: commit(args.commit),
+          maxWait: optional(args.max_wait_ms, millis) ?? DEFAULT_MAX_WAIT_MS,
+          minCount: optional(args.min_count, u32) ?? DEFAULT_MIN_COUNT
+        },
+        signal
+      });
+      const view = polledView(polled);
+      polls.push({ client, batch: polled });
+      return view;
+    }
   },
   create_consumer_group: {
     args: ['stream_id', 'topic_id', 'name'],
@@ -233,6 +304,96 @@ const METHODS: Record<string, Method> = {
     run: async ({ client, args }) => {
       await client.group.delete({
         streamId: identifier(args.stream_id), topicId: identifier(args.topic_id), groupId: identifier(args.group_id)
+      });
+      return null;
+    }
+  },
+  get_consumer_groups: {
+    args: ['stream_id', 'topic_id'],
+    run: async ({ client, args }) => (await client.group.list({
+      streamId: identifier(args.stream_id), topicId: identifier(args.topic_id)
+    })).map(groupSummaryView)
+  },
+  get_consumer_groups_page: {
+    args: ['stream_id', 'topic_id', 'order', 'descending', 'limit', 'cursor', 'name'],
+    run: async ({ client, args }) => pageView(await client.group.listPage({
+      streamId: identifier(args.stream_id), topicId: identifier(args.topic_id), ...namedPageQuery(args)
+    }), groupSummaryView)
+  },
+  join_consumer_group: {
+    args: ['stream_id', 'topic_id', 'group_id'],
+    run: async ({ client, args }) => {
+      await client.group.join({
+        streamId: identifier(args.stream_id), topicId: identifier(args.topic_id), groupId: identifier(args.group_id)
+      });
+      return null;
+    }
+  },
+  leave_consumer_group: {
+    args: ['stream_id', 'topic_id', 'group_id'],
+    run: async ({ client, args }) => {
+      await client.group.leave({
+        streamId: identifier(args.stream_id), topicId: identifier(args.topic_id), groupId: identifier(args.group_id)
+      });
+      return null;
+    }
+  },
+  store_consumer_offset: {
+    args: ['consumer', 'stream_id', 'topic_id', 'partition_id', 'offset'],
+    run: async ({ client, args }) => {
+      await client.offset.store({
+        consumer: consumer(args.consumer),
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        partitionId: u32(args.partition_id),
+        offset: u64(args.offset)
+      });
+      return null;
+    }
+  },
+  get_consumer_offset: {
+    args: ['consumer', 'stream_id', 'topic_id', 'partition_id'],
+    run: async ({ client, args }) => nullOr(await client.offset.get({
+      consumer: consumer(args.consumer),
+      streamId: identifier(args.stream_id),
+      topicId: identifier(args.topic_id),
+      partitionId: u32(args.partition_id)
+    }), offsetView)
+  },
+  delete_consumer_offset: {
+    args: ['consumer', 'stream_id', 'topic_id', 'partition_id'],
+    run: async ({ client, args }) => {
+      await client.offset.delete({
+        consumer: consumer(args.consumer),
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        partitionId: u32(args.partition_id)
+      });
+      return null;
+    }
+  },
+  store_consumer_position: {
+    args: ['consumer', 'stream_id', 'topic_id', 'checkpoint'],
+    run: async (call) => {
+      const { client, args } = call;
+      await client.offset.storePosition({
+        consumer: consumer(args.consumer),
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        checkpoint: checkpointOf(call)
+      });
+      return null;
+    }
+  },
+  delete_consumer_position: {
+    args: ['consumer', 'stream_id', 'topic_id', 'checkpoint'],
+    run: async (call) => {
+      const { client, args } = call;
+      await client.offset.deletePosition({
+        consumer: consumer(args.consumer),
+        streamId: identifier(args.stream_id),
+        topicId: identifier(args.topic_id),
+        checkpoint: checkpointOf(call)
       });
       return null;
     }
@@ -302,9 +463,32 @@ const METHODS: Record<string, Method> = {
     run: async ({ client, args }) =>
       (await client.system.describeOptions({ scope: scope(args.scope) })).map(optionSpecView)
   },
+  get_me: {
+    args: [],
+    run: async ({ client }) => clientDetailsView(await client.client.getMe())
+  },
+  get_client: {
+    args: ['client_id'],
+    run: async ({ client, args }) =>
+      nullOr(await client.client.get({ clientId: u32(args.client_id) }), clientDetailsView)
+  },
+  get_clients: {
+    args: [],
+    run: async ({ client }) => (await client.client.list()).map(clientInfoView)
+  },
+  get_stats: {
+    args: [],
+    run: async ({ client }) => statsView(await client.system.getStats())
+  },
+  snapshot: {
+    args: ['compression', 'snapshot_types'],
+    run: async ({ client, args }) => rawView(await client.system.snapshot({
+      compression: snapshotCompression(args.compression), snapshotTypes: snapshotTypes(args.snapshot_types)
+    }))
+  },
   create_user: {
     args: ['username', 'password', 'status', 'permissions'],
-    run: async ({ client, args }) => userView(await client.user.create({
+    run: async ({ client, args }) => userDetailsView(await client.user.create({
       username: text(args.username),
       password: text(args.password),
       status: userStatus(args.status),
@@ -313,7 +497,8 @@ const METHODS: Record<string, Method> = {
   },
   get_user: {
     args: ['user_id'],
-    run: async ({ client, args }) => nullOr(await client.user.get({ userId: identifier(args.user_id) }), userView)
+    run: async ({ client, args }) =>
+      nullOr(await client.user.get({ userId: identifier(args.user_id) }), userDetailsView)
   },
   update_user: {
     args: ['user_id', 'username', 'status'],
@@ -330,6 +515,52 @@ const METHODS: Record<string, Method> = {
     args: ['user_id'],
     run: async ({ client, args }) => { await client.user.delete({ userId: identifier(args.user_id) }); return null; }
   },
+  get_users: {
+    args: [],
+    run: async ({ client }) => (await client.user.list()).map(userView)
+  },
+  get_users_page: {
+    args: ['order', 'descending', 'limit', 'cursor', 'name'],
+    run: async ({ client, args }) => pageView(await client.user.listPage(namedPageQuery(args)), userView)
+  },
+  update_permissions: {
+    args: ['user_id', 'permissions'],
+    run: async ({ client, args }) => {
+      await client.user.updatePermissions({
+        userId: identifier(args.user_id), permissions: optional(args.permissions, permissions)
+      });
+      return null;
+    }
+  },
+  change_password: {
+    args: ['user_id', 'current_password', 'new_password'],
+    run: async ({ client, args }) => {
+      const userId = identifier(args.user_id);
+      if (typeof userId !== 'number')
+        throw new Unsupported('a password change by user name, which the SDK takes only by numeric id');
+      await client.user.changePassword({
+        userId, currentPassword: text(args.current_password), newPassword: text(args.new_password)
+      });
+      return null;
+    }
+  },
+  get_personal_access_tokens: {
+    args: [],
+    run: async ({ client }) => (await client.token.list()).map(tokenView)
+  },
+  create_personal_access_token: {
+    args: ['name', 'expiry'],
+    run: async ({ client, args }) =>
+      ({ token: (await client.token.create({ name: text(args.name), expiry: expiry(args.expiry) })).token })
+  },
+  delete_personal_access_token: {
+    args: ['name'],
+    run: async ({ client, args }) => { await client.token.delete({ name: text(args.name) }); return null; }
+  },
+  login_with_personal_access_token: {
+    args: ['token'],
+    run: async ({ client, args }) => identityView(await client.session.loginWithToken({ token: text(args.token) }))
+  },
   get_metadata_changes: {
     args: ['start', 'groups', 'limit'],
     run: async ({ client, args }) => changesView(await client.system.getMetadataChanges({
@@ -345,5 +576,12 @@ const METHODS: Record<string, Method> = {
   get_cluster_metadata: {
     args: [],
     run: async ({ client }) => clusterView(await client.cluster.getClusterMetadata())
+  },
+  retire_geo_origin: {
+    args: ['origin'],
+    run: async ({ client, args }) => {
+      await client.cluster.retireGeoOrigin({ origin: text(args.origin) });
+      return null;
+    }
   }
 };

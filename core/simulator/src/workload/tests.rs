@@ -1852,3 +1852,79 @@ fn step_until_owner_installed(
             })
     })
 }
+
+#[test]
+fn given_consecutive_configuration_changes_when_the_source_leaves_before_its_last_heartbeat_should_recover_the_acked_prefix()
+ {
+    for (seed, shell) in [(7, false), (931, true)] {
+        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+            enabled: false,
+            size: iggy_common::IggyByteSize::from(0u64),
+            bucket_capacity: 1,
+        });
+        let network = PacketSimulatorOptions {
+            seed,
+            node_count: 3,
+            client_count: 2,
+            ..PacketSimulatorOptions::default()
+        };
+        let mut sim = if shell {
+            Simulator::with_shards_shell(3, 1, [1, 2].into_iter(), network)
+        } else {
+            Simulator::new(3, [1, 2].into_iter(), network)
+        };
+        let namespace = IggyNamespace::new(1, 1, 0);
+        sim.init_partition(namespace);
+        sim.bind_static_disks();
+        sim.seed_stream_topic_partition(namespace);
+        let clients = [SimClient::new(1), SimClient::new(2)];
+        for client in &clients {
+            if shell {
+                sim.shell_login(client);
+            } else {
+                sim.register_client_with_primary(client);
+            }
+        }
+        let mut options = WorkloadOptions::new(seed, 3, vec![namespace]);
+        options.client_count = 2;
+        options.weights = ActionWeights::scaling();
+        let mut workload = Workload::new(options);
+        let mut invariants = Invariants::new();
+        let replies = run(
+            &mut sim,
+            &mut workload,
+            &clients,
+            5000,
+            u64::MAX,
+            &mut invariants,
+        );
+        assert!(replies > 0);
+        assert!(
+            oracle::drive_to_quiesce(&mut sim, &mut workload, &clients, 50000, &mut invariants),
+            "{}",
+            oracle::quiesce_failure_report(&sim, &workload)
+        );
+        assert!(
+            oracle::settle_to_stable_view(&mut sim, &mut workload, 50000, &mut invariants),
+            "{}",
+            oracle::quiesce_failure_report(&sim, &workload)
+        );
+        let report = oracle::assert_converged(&sim, &mut workload);
+        assert!(report.data_records_compared > 0 && report.partition_ops_compared > 0);
+        assert!(workload.auditor.stats().commits(Action::ManageCluster) > 1);
+        assert!(
+            workload.shadow.cluster.verified() > 0,
+            "seed {seed}: the cluster model checked no accepted request"
+        );
+        assert!(workload.auditor.stats().commits(Action::SendMessages) > 0);
+        for replica in 0..3 {
+            let group = sim
+                .partition_consensus_state(replica, namespace)
+                .expect("all copies returned");
+            assert!(
+                group.epoch >= 2,
+                "seed {seed} never completed a second handover: {group:?}"
+            );
+        }
+    }
+}

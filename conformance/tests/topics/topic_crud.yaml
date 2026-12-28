@@ -113,3 +113,19 @@ tests:
       - name: get_stream
         arguments: {stream_id: orders}
         expect_result: {topics_count: 0, topics: []}
+
+  - description: Read a deleted topic.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_topic
+        arguments: {stream_id: orders, name: removed, partitions_count: 1}
+        expect_result: {id: {$$capture: topic_id}}
+      - object: client0
+        name: delete_topic
+        arguments: {stream_id: orders, topic_id: {$$ref: topic_id}}
+      - object: client0
+        name: get_topic
+        arguments: {stream_id: orders, topic_id: {$$ref: topic_id}}
+        expect_result: null

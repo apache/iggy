@@ -29,6 +29,9 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 use tokio::task::yield_now;
 
+mod decision;
+mod keys;
+
 #[tokio::test]
 async fn given_an_unusable_opening_key_when_fenced_should_still_allow_a_certified_abort() {
     for replacement in [None, Some(vec![1; 31]), Some(vec![2; 32])] {
@@ -523,12 +526,70 @@ struct Fake {
     grants: Vec<RequestKey>,
     decision: Option<ClusterMigrationDecision>,
     proof: Option<MigrationAttestation>,
+    source_clock: Option<Duration>,
+    prepare_seals: usize,
+    fail_prepare_seal: bool,
+    decision_reads: usize,
+    unknown_source: usize,
+    committed: Option<bool>,
+    lose_reply: Option<Effect>,
+    hang: Option<Effect>,
+}
+
+impl Fake {
+    fn commit(&mut self, plan: &Plan, grant: bool) -> Result<Outcome> {
+        let mut record = ClusterMigrationDecision {
+            grant,
+            op: 21,
+            checksum: 33,
+            digest: MigrationDigest::default(),
+        };
+        record.digest = plan.decision_digest(record)?;
+        self.decision = Some(record);
+        Ok(if grant {
+            Outcome::Granted(record)
+        } else {
+            Outcome::Aborted(record)
+        })
+    }
 }
 
 impl World for Fake {
     async fn capture_revision(&mut self, _plan: &Plan) -> Result<u64> {
         yield_now().await;
         Ok(self.revision)
+    }
+
+    async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {
+        yield_now().await;
+        self.prepare_seals += 1;
+        if self.fail_prepare_seal {
+            return Err(MigrationError::CopyLagging {
+                remaining: 100,
+                limit: 10,
+            });
+        }
+        Ok(())
+    }
+
+    async fn source_clock(&mut self, _plan: &Plan) -> Result<Duration> {
+        yield_now().await;
+        self.source_clock.map_or_else(now, Ok)
+    }
+
+    async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>> {
+        yield_now().await;
+        self.decision_reads += 1;
+        if self.unknown_source > 0 {
+            self.unknown_source -= 1;
+            return Err(MigrationError::Unreachable {
+                deployment: PathBuf::from("source"),
+                reason: "no primary".into(),
+            });
+        }
+        self.committed
+            .map(|grant| self.commit(plan, grant))
+            .transpose()
     }
 
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
@@ -545,6 +606,10 @@ impl World for Fake {
         }
         if intent.effect == Effect::Grant {
             self.grants.push(intent.request);
+        }
+        if self.hang == Some(intent.effect) {
+            self.hang = None;
+            std::future::pending::<()>().await;
         }
         if self.fail == Some(intent.effect) {
             self.fail = None;
@@ -576,19 +641,13 @@ impl World for Fake {
             Effect::Prepare => Outcome::Prepared,
             Effect::Fence => Outcome::Fenced(digest),
             Effect::Grant | Effect::Abort => {
-                let mut record = ClusterMigrationDecision {
-                    grant: intent.effect == Effect::Grant,
-                    op: 21,
-                    checksum: 33,
-                    digest: MigrationDigest::default(),
-                };
-                record.digest = plan.decision_digest(record)?;
-                self.decision = Some(record);
-                if record.grant {
-                    Outcome::Granted(record)
-                } else {
-                    Outcome::Aborted(record)
+                let grant = *self.committed.get_or_insert(intent.effect == Effect::Grant);
+                let outcome = self.commit(plan, grant)?;
+                if self.lose_reply == Some(intent.effect) {
+                    self.lose_reply = None;
+                    return Err(MigrationError::Pending);
                 }
+                outcome
             }
             Effect::Attest => {
                 let decision = self.decision.expect("decision");
@@ -634,6 +693,7 @@ fn given_a_new_transfer_when_replaying_a_retire_intent_should_refuse_it() {
     let mut journal = accepted(directory.path());
     let plan = journal.state().open_plan().unwrap();
     let intent = MigrationIntent {
+        deadline_us: None,
         generation: plan.generation,
         step: plan.next_migration_step(),
         request: RequestKey(1),
@@ -730,6 +790,8 @@ async fn given_a_verified_target_when_the_source_journal_disappears_should_remai
 
 fn voter(slot: u8, path: &Path) -> SlotSettings {
     SlotSettings {
+        tcp_tls: None,
+        http_tls: None,
         slot,
         executable: PathBuf::new(),
         data_directory: PathBuf::new(),

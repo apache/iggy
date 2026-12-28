@@ -114,6 +114,8 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `iggy::ffi::from_connection_string()` accepts these strings. `new_connection()` instead takes an `IggyClientConfig`: `{}` selects TCP at `127.0.0.1:8090` without automatic login, and its `server_address` field overrides that address. Binary clients authenticate from their connection string during `connect()`. HTTP requires an explicit `login_user()` call. See [connection strings](/docs/sdk/connection-strings) for the supported options and credential syntax.
 
+> Unreleased: an HTTP client can also sign in with an explicit `login_with_personal_access_token()` call in place of `login_user()`. `server-0.10.0` has no such call.
+
 ## Helper types
 
 Beyond the generated `lib.rs.h` FFI surface, `foreign/cpp/include/iggy.hpp` ships typed C++ helpers: `CompressionAlgorithm`, `MaxTopicSize`, `Expiry`, `PollingStrategy`, `IdKind`, `TopicOption`, `SnapshotCompression`, and `SystemSnapshotType`, plus the `IggyException` error type. They construct and validate the kind strings and values the raw FFI calls expect.
@@ -122,7 +124,9 @@ Beyond the generated `lib.rs.h` FFI surface, `foreign/cpp/include/iggy.hpp` ship
 
 The FFI bridge exposes command-level operations for streams, topics, partitions, and segments. Message sending and polling with user headers. Consumer groups and consumer offsets. Stats, client info, cluster metadata, and cluster identity. Snapshots. User create/get/update/delete, permission updates and password changes. Topic option discovery (`describe_options`). And raw binary requests (`send_binary_request`).
 
-The typed `IggyBlockingClient` also provides resource management, readers, consumers, offsets, user administration and client inspection. Personal access token creation is exposed by the bridge. Use `iggy.hpp` for typed `StreamCreateOptions`, `TopicCreateOptions`, update patches and `PollOptions`.
+The typed `IggyBlockingClient` also provides resource management, readers, consumers, offsets, user administration and client inspection. It creates, lists and deletes personal access tokens, and `LoginWithPersonalAccessToken` signs a connected client in with one. Use `iggy.hpp` for typed `StreamCreateOptions`, `TopicCreateOptions`, update patches and `PollOptions`.
+
+> Unreleased: `GetUser`, `GetConsumerOffset` and `GetClient` return `std::nullopt` for a user, an offset or a client that does not exist, as `GetStream` does. The Rust SDK returns `None` there. The bridge calls `get_user`, `get_consumer_offset` and `get_client` return an empty vector instead. `server-0.10.0` throws `IggyException` without an Iggy error code. `LoginWithPersonalAccessToken` is also unreleased.
 
 ## Readers and recovery
 

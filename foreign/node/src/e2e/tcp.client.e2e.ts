@@ -26,6 +26,8 @@ describe('e2e -> client', async () => {
   it('e2e -> client::getMe', async () => {
     const cli = await c.client.getMe();
     assert.ok(cli);
+    assert.equal(typeof cli.userId, 'number');
+    assert.deepEqual(cli.consumerGroups, []);
   });
 
   it('e2e -> client::get#id', async () => {
@@ -42,6 +44,22 @@ describe('e2e -> client', async () => {
 
   it('e2e -> client::cleanup', async () => {
     assert.ok(await c.session.logout());
+  });
+
+  it('e2e -> client::lifecycle events', async () => {
+    const lc = getTestClient();
+    const events: string[] = [];
+    lc
+      .on('connecting', () => events.push('connecting'))
+      .on('connected', () => events.push('connected'))
+      .on('end', () => events.push('end'));
+    try {
+      assert.ok(await lc.system.ping());
+      await lc.destroy();
+      assert.deepEqual(events, ['connecting', 'connected', 'end']);
+    } finally {
+      await lc.destroy();
+    }
   });
 
   after(() => {

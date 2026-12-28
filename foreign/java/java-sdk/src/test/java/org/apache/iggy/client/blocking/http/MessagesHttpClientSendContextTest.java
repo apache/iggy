@@ -23,10 +23,12 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hc.core5.http.HttpStatus;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
@@ -34,22 +36,30 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -74,9 +84,11 @@ class MessagesHttpClientSendContextTest {
     private static final PartitionContext ZERO_INCARNATION =
             new PartitionContext(BigInteger.ZERO, BigInteger.valueOf(9), BigInteger.valueOf(100));
     private static final int TRANSIENT_NOT_COMMITTED = 57;
+    private static final int FREE_SPACE_RESERVE_REACHED = 4109;
     private static final int FETCH_PROGRESS_UNCERTAIN = 14010;
     private static final int HISTORY_UNAVAILABLE = 87;
     private static final int UNAUTHORIZED = 41;
+    private static final int CONSUMER_OFFSET_NOT_FOUND = 3021;
 
     @Test
     void shouldFenceOnlyExplicitPartitionSendsWithTheContextTheTopicDetailsReport() throws IOException {
@@ -139,6 +151,264 @@ class MessagesHttpClientSendContextTest {
 
             assertThat(server.requests)
                     .containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES, GET_TOPIC, POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldResendASendRefusedBelowTheFreeSpaceReserveUntilSpaceReturns() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+
+            send(client, Partitioning.partitionId(3L));
+
+            assertThat(server.requests)
+                    .containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldReturnFreeSpaceReserveReachedWhenTheRefusalsOutlastTheRequestTimeout() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(1), null)) {
+            send(client, Partitioning.partitionId(3L));
+            for (int refusal = 0; refusal < 10; refusal++) {
+                server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            }
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(FREE_SPACE_RESERVE_REACHED));
+            // The pauses double from 50 ms. After 50 + 100 + 200 + 400 ms, the next pause of 800 ms passes 1 s, so the
+            // refused send takes at most five POSTs. A slow machine fits fewer, but more than the two of one resend.
+            List<String> refusedSend = server.requests.subList(2, server.requests.size());
+            assertThat(refusedSend).hasSizeBetween(3, 5).containsOnly(POST_MESSAGES);
+        }
+    }
+
+    /**
+     * A proxy can answer 507 after the server stored the send, so only the server's refusal with
+     * {@code FREE_SPACE_RESERVE_REACHED} allows a resend.
+     */
+    @ParameterizedTest(name = "a 507 with {0}")
+    @EnumSource(NotTheServers507.class)
+    void shouldReportAnUnknownOutcomeWhenASendGetsA507ThatIsNotTheServers(NotTheServers507 answer) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, 507, answer.body));
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldReportAnUnknownOutcomeWhenTheBodyOfA507EndsEarly() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.scriptedAnswers.add(exchange -> {
+                byte[] refusal = FakeServer.error(FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(507, refusal.length * 2L);
+                exchange.getResponseBody().write(refusal);
+                // The connection closes before the body reaches the length that the head announced.
+                exchange.close();
+            });
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED))
+                    .hasCauseInstanceOf(IOException.class);
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /** The server's refusal is a short object, so a longer body proves nothing, even one that starts as it. */
+    @ParameterizedTest(name = "announces its length: {0}")
+    @ValueSource(booleans = {true, false})
+    void shouldReportAnUnknownOutcomeWhenTheBodyOfA507IsTooLong(boolean announcesLength) throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            byte[] body = (FakeServer.error(FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached")
+                            + " ".repeat(4096))
+                    .getBytes(StandardCharsets.UTF_8);
+            server.scriptedAnswers.add(exchange -> {
+                // A length of zero sends the body in chunks.
+                exchange.sendResponseHeaders(507, announcesLength ? body.length : 0);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(body);
+                }
+            });
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /**
+     * Each byte of the body arrives within the request timeout, so only the deadline of the send ends the read. A
+     * body that is still arriving at the deadline proves nothing.
+     */
+    @Test
+    void shouldReportAnUnknownOutcomeWhenTheBodyOfA507ArrivesAfterTheDeadline() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(1), null)) {
+            send(client, Partitioning.partitionId(3L));
+            byte[] refusal = FakeServer.error(FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached")
+                    .getBytes(StandardCharsets.UTF_8);
+            server.scriptedAnswers.add(exchange -> {
+                exchange.sendResponseHeaders(507, refusal.length);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    for (byte next : refusal) {
+                        output.write(next);
+                        output.flush();
+                        Thread.sleep(100);
+                    }
+                } catch (InterruptedException interrupted) {
+                    throw new InterruptedIOException();
+                }
+            });
+
+            long start = System.nanoTime();
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED))
+                    .hasCauseInstanceOf(IOException.class);
+            // The whole body takes about 9 s to arrive.
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /** {@code close()} stops the timer of the client first, so a 507 that arrives then cannot bound its body read. */
+    @Test
+    void shouldReportAnUnknownOutcomeWhenA507ArrivesAfterTheTimerStopped() throws Exception {
+        try (var server = new FakeServer();
+                var client =
+                        new InternalHttpClient(server.url(), Optional.empty(), Optional.empty(), Optional.empty())) {
+            deadlineTimer(client).shutdownNow();
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+
+            assertThatThrownBy(() -> client.executeWithStringResponse(
+                            client.preparePostRequest("/streams/1/topics/2/messages", Map.of())))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED))
+                    .hasCauseInstanceOf(RejectedExecutionException.class);
+            assertThat(server.requests).containsExactly(POST_MESSAGES);
+        }
+    }
+
+    /** The name of an error proves nothing without the status and the numeric id the server sends it with. */
+    @ParameterizedTest
+    @CsvSource({
+        "504, 57, free_space_reserve_reached",
+        "504, 4109, free_space_reserve_reached",
+        "507, 57, free_space_reserve_reached",
+        "507, \"4109\", free_space_reserve_reached",
+        "504, 87, history_unavailable",
+        "507, 87, history_unavailable",
+        "400, 57, history_unavailable"
+    })
+    void shouldReportAnUnknownOutcomeWhenTheStatusOrTheIdDoesNotMatchTheRefusal(int status, String id, String code)
+            throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            String body = "{\"id\": " + id + ", \"code\": \"" + code + "\"}";
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, status, body));
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED))
+                    .hasMessageContaining("HTTP " + status + " with error " + code.toUpperCase(Locale.ROOT))
+                    .hasMessageContaining(id.startsWith("\"") ? "no numeric id" : "id " + id);
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES);
+        }
+    }
+
+    /** A request timeout of zero disables the timeout, so it leaves the default budget for the resend. */
+    @Test
+    void shouldResendUnderTheContextReadAgainWhenTheRequestTimeoutIsZero() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ZERO, null)) {
+            send(client, Partitioning.partitionId(3L));
+            server.recreatePartitions();
+
+            send(client, Partitioning.partitionId(3L));
+
+            assertThat(server.requests)
+                    .containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, GET_TOPIC, POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldKeepOneDeadlineWhenAHistoryRefusalIsFollowedByRefusalsBelowTheFreeSpaceReserve() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(4), null)) {
+            send(client, Partitioning.partitionId(3L));
+            server.answerNextRequestAfter(3000, 400, FakeServer.error(HISTORY_UNAVAILABLE, "history_unavailable"));
+            server.answerNextRequestAfter(0, 200, server.topicDetails());
+            for (int refusal = 0; refusal < 10; refusal++) {
+                server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+            }
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(FREE_SPACE_RESERVE_REACHED));
+            // 1 s of the 4 s remains, which fits the pauses of 50 + 100 + 200 + 400 ms. A fresh budget fits eight
+            // POSTs.
+            List<String> resends = server.requests.subList(4, server.requests.size());
+            assertThat(resends).hasSizeBetween(1, 5).containsOnly(POST_MESSAGES);
+        }
+    }
+
+    @Test
+    void shouldNotResendWhenTheContextReadAgainOutlivesTheDeadline() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url(), null, null, null, Duration.ofSeconds(3), null)) {
+            send(client, Partitioning.partitionId(3L));
+            server.answerNextRequestAfter(1600, 400, FakeServer.error(HISTORY_UNAVAILABLE, "history_unavailable"));
+            server.answerNextRequestAfter(1600, 200, server.topicDetails());
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(HISTORY_UNAVAILABLE));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, GET_TOPIC);
+        }
+    }
+
+    /** A 503 does not prove that the first attempt was not stored, so a refusal of the resend cannot settle it. */
+    @Test
+    void shouldReportAnUnknownOutcomeWhenTheResendAfterA503IsRefusedBelowTheFreeSpaceReserve() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            send(client, Partitioning.partitionId(3L));
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(exchange, HttpStatus.SC_SERVICE_UNAVAILABLE, ""));
+            server.refuseNextRequest(507, FREE_SPACE_RESERVE_REACHED, "free_space_reserve_reached");
+
+            assertThatThrownBy(() -> send(client, Partitioning.partitionId(3L)))
+                    .isInstanceOfSatisfying(
+                            IggyServerException.class,
+                            error -> assertThat(error.getRawErrorCode()).isEqualTo(TRANSIENT_NOT_COMMITTED));
+            assertThat(server.requests).containsExactly(GET_TOPIC, POST_MESSAGES, POST_MESSAGES, POST_MESSAGES);
         }
     }
 
@@ -393,6 +663,44 @@ class MessagesHttpClientSendContextTest {
         }
     }
 
+    @Test
+    void shouldReportTheDeleteOfAMissingOffsetAsConsumerOffsetNotFound() throws IOException {
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            server.scriptedAnswers.add(exchange -> FakeServer.reply(
+                    exchange, 404, FakeServer.error(CONSUMER_OFFSET_NOT_FOUND, "consumer_offset_not_found")));
+
+            assertThatThrownBy(() -> deleteOffset(client)).isInstanceOfSatisfying(IggyServerException.class, error -> {
+                assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.CONSUMER_OFFSET_NOT_FOUND);
+                assertThat(error.getRawErrorCode()).isEqualTo(CONSUMER_OFFSET_NOT_FOUND);
+            });
+            assertThat(server.requests).containsExactly(DELETE_OFFSET);
+        }
+    }
+
+    @Test
+    void shouldSendAnExplicitMessageIdAsTopLevelDecimalText() throws IOException {
+        var largest = BigInteger.ONE.shiftLeft(128).subtract(BigInteger.ONE);
+        try (var server = new FakeServer();
+                var client = new IggyHttpClient(server.url())) {
+            client.messages()
+                    .sendMessages(
+                            STREAM,
+                            TOPIC,
+                            Partitioning.balanced(),
+                            List.of(
+                                    Message.of(MessageId.from(BigInteger.valueOf(7)), new byte[] {1}, Map.of()),
+                                    Message.of(MessageId.from(largest), new byte[] {2}, Map.of()),
+                                    Message.of("generated")));
+
+            JsonNode messages = server.sends.get(0).get("messages");
+            assertThat(messages.get(0))
+                    .isEqualTo(MAPPER.readTree("{\"id\": \"7\", \"payload\": \"AQ==\", \"user_headers\": []}"));
+            assertThat(messages.get(1).get("id")).isEqualTo(MAPPER.readTree("\"" + largest + "\""));
+            assertThat(messages.get(2).has("id")).isFalse();
+        }
+    }
+
     private static void deleteOffset(IggyHttpClient client) {
         client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(1L), CONSUMER);
     }
@@ -416,8 +724,33 @@ class MessagesHttpClientSendContextTest {
                 .findFirst();
     }
 
+    private static ScheduledThreadPoolExecutor deadlineTimer(InternalHttpClient client)
+            throws ReflectiveOperationException {
+        Field field = InternalHttpClient.class.getDeclaredField("deadlines");
+        field.setAccessible(true);
+        return (ScheduledThreadPoolExecutor) field.get(client);
+    }
+
     private static JsonNode context(long incarnation) {
         return MAPPER.readTree("{\"incarnation\": " + incarnation + ", \"owner_generation\": 0, \"metadata_op\": 52}");
+    }
+
+    enum NotTheServers507 {
+        A_PROXY_HTML_PAGE("<html><body><h1>507 Insufficient Storage</h1></body></html>"),
+        NO_BODY(""),
+        // The server answers TRANSIENT_NOT_ACCEPTED with a 503, never with a 507.
+        A_SERVER_ERROR_OTHER_THAN_4109(FakeServer.error(58, "transient_not_accepted")),
+        AN_ID_THAT_APPEARS_TWICE("{\"id\": 57, \"id\": 4109, \"code\": \"free_space_reserve_reached\"}"),
+        A_CODE_OF_ANOTHER_ERROR("{\"id\": 4109, \"code\": \"other\"}"),
+        // IggyErrorCode.fromString reads both as error 4109, but the server sends only its snake case name.
+        THE_ID_AS_THE_CODE("{\"id\": 4109, \"code\": \"4109\"}"),
+        THE_ENUM_NAME_AS_THE_CODE("{\"id\": 4109, \"code\": \"FREE_SPACE_RESERVE_REACHED\"}");
+
+        private final String body;
+
+        NotTheServers507(String body) {
+            this.body = body;
+        }
     }
 
     enum LayoutChange {
@@ -480,6 +813,23 @@ class MessagesHttpClientSendContextTest {
             scriptedAnswers.add(exchange -> {
                 recreatePartitions();
                 reply(exchange, status, "");
+            });
+        }
+
+        /** Answers the next request with {@code status} and the error {@code id} in place of the server. */
+        void refuseNextRequest(int status, int id, String code) {
+            scriptedAnswers.add(exchange -> reply(exchange, status, error(id, code)));
+        }
+
+        /** Answers the next request in place of the server, after {@code delayMillis}. */
+        void answerNextRequestAfter(long delayMillis, int status, String body) {
+            scriptedAnswers.add(exchange -> {
+                try {
+                    Thread.sleep(delayMillis);
+                } catch (InterruptedException interrupted) {
+                    throw new InterruptedIOException();
+                }
+                reply(exchange, status, body);
             });
         }
 

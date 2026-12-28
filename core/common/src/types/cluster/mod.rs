@@ -60,12 +60,13 @@ pub type CancelClusterAdmission = CancelClusterOperation;
 pub use operation::{
     ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterActivationBlocker,
     ClusterActivationBlockerReason, ClusterActivationStatus, ClusterGroupActivation,
-    ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress, ClusterMetadataTransition,
-    ClusterMutation, ClusterNodeStop, ClusterOperation, ClusterOperationBlocker,
-    ClusterOperationChoice, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
-    ClusterPlacementPhase, ClusterPlacementStatus, ClusterRequestId, ClusterStoreBlocker,
-    EvacuateClusterNode, MaintainClusterNode, MoveClusterPartition, PartitionStoreBlocker,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ClusterGroupMovePhase, ClusterGroupMovement, ClusterGroupProgress, ClusterMetadataQuorum,
+    ClusterMetadataTransition, ClusterMutation, ClusterNodeStop, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationChoice, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterPlacementPhase, ClusterPlacementStatus,
+    ClusterRequestId, ClusterStoreBlocker, EvacuateClusterNode, MaintainClusterNode,
+    MoveClusterPartition, PartitionStoreBlocker, PromoteMetadataVoters, RedistributeClusterNodes,
+    RemoveMetadataVoter, ReplaceClusterNode,
 };
 pub use role::ClusterNodeRole;
 pub use status::ClusterNodeStatus;

@@ -34,18 +34,17 @@ use crate::poll_plan::DiskReadPlan;
 use crate::poll_plan::DiskSegment;
 use crate::poll_plan::PartitionDirResolution;
 use crate::poll_plan::PollContext;
-
 use crate::poll_plan::PollReadResult;
 use crate::poll_plan::PollTier;
 use crate::poll_plan::{DiskFault, DiskReadOutcome, SealedSegmentHandle, SegmentSource};
 use crate::producer_state::ProducerAdmission;
 use crate::producer_state::StampedBatch;
-
 use crate::state_transfer::PartitionTransferUnavailable;
 use crate::types::COMMIT_WALK_OPS_MAX;
 use crate::types::RepairConclusion;
 use crate::view_fence::ViewWindowVerdict;
 use crate::{IggyIndexWriter, MessagesWriter};
+use crate::{IggyPartition, PartitionsConfig};
 use bytes::{Bytes, BytesMut};
 use compio::io::AsyncWriteAtExt;
 use consensus::AutoCommitRequestContext;
@@ -61,7 +60,6 @@ use iggy_binary_protocol::AckLevel;
 use iggy_binary_protocol::PrepareOkHeader;
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
-
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
@@ -72,7 +70,6 @@ use iggy_binary_protocol::{
 use iggy_common::Aes256GcmEncryptor;
 use iggy_common::ConsumerGroupId;
 use iggy_common::Durability::{Persisted, Replicated};
-
 use journal::DurableAppend;
 use journal::Journal as _;
 use journal::durable_storage::{DiskStorage, DurableStorage, OpenMode, RegularFiles, StorageEntry};
@@ -82,7 +79,6 @@ use server_common::MESSAGE_ALIGN;
 use server_common::SegmentStorage;
 use server_common::iobuf::Owned;
 use server_common::send_messages::BatchHeader;
-
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
     decode_batch_slice,
@@ -90,14 +86,11 @@ use server_common::send_messages::{
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
-
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
-
-use crate::{IggyPartition, PartitionsConfig};
 
 const TEST_CLUSTER: u128 = 1;
 
@@ -106,7 +99,7 @@ const MESSAGE_LESS_GROUP_ID: u64 = 7;
 const MESSAGE_LESS_EXTERNAL_GROUP_ID: u32 = 5;
 const MESSAGE_LESS_EXTERNAL_OFFSET: u64 = 9;
 
-pub(super) fn checksummed_segment_prepare(
+pub fn checksummed_segment_prepare(
     op: u64,
     parent: u128,
     offset: u64,
@@ -548,6 +541,7 @@ pub fn poll_read_result<B: MessageBus>(
         truncated: false,
         read_error: None,
         first_batch_over_limit: false,
+        missing_remote_segment: None,
     }
 }
 
@@ -762,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 
@@ -1660,6 +1655,21 @@ async fn partition_with_committed_send(
     PartitionsConfig,
     u128,
 ) {
+    partition_with_committed_send_at(root, durability, replica_count, 0).await
+}
+
+/// [`partition_with_committed_send`] whose primary stamped op 1 at `timestamp`.
+async fn partition_with_committed_send_at(
+    root: &std::path::Path,
+    durability: iggy_common::Durability,
+    replica_count: u8,
+    timestamp: u64,
+) -> (
+    IggyPartition<RecordingBus>,
+    SentFrames,
+    PartitionsConfig,
+    u128,
+) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
@@ -1676,7 +1686,7 @@ async fn partition_with_committed_send(
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-    let prepare = checksummed_segment_prepare(1, 0, 0, b"first");
+    let prepare = stamped_segment_prepare(1, 0, 0, b"first", timestamp);
     let header = *prepare.header();
     persistence
         .append(prepare.clone().into_frozen(), durability.is_persisted())
@@ -1915,8 +1925,8 @@ fn file_len(path: &std::path::Path) -> u64 {
 }
 
 /// Runs the tick's superblock step between install steps, as the shard does.
-async fn finish_install_io<SB: SuperblockStore>(
-    partition: &mut IggyPartition<IggyMessageBus, SB>,
+async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
 ) -> Result<
     crate::state_transfer::PartitionInstallOutcome,
     crate::state_transfer::PartitionInstallError,
@@ -2205,6 +2215,7 @@ mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
 mod geo_positions;
+mod handover_recovery;
 mod history;
 mod journal_budget;
 mod link_hold;
@@ -2254,6 +2265,7 @@ mod state_transfer_offer;
 mod state_transfer_segments;
 mod superblock;
 mod tiering;
+mod timestamp_floor;
 mod topic_object;
 mod total_retention;
 mod transfer_ownership;

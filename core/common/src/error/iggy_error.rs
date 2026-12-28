@@ -969,6 +969,17 @@ pub enum IggyError {
     /// Only the root user may do that, and it can never make itself inactive.
     #[error("Cannot modify root user")]
     CannotModifyRootUser = 4108,
+    /// The free space on the data disk of the partition primary, minus the
+    /// space this batch needs, would be below `[node] free_space_reserve`, so
+    /// the primary refuses the batch. The partition commits nothing of it, so a
+    /// resend is safe. A topic in the `geo` mode stores the batch in the object
+    /// store before this check, so an origin recovery with
+    /// `[geo] recover_unproven` can take back the refused batch and its resend.
+    /// The refusal lasts until space is freed or the reserve is lowered.
+    #[error(
+        "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
+    )]
+    FreeSpaceReserveReached = 4109,
     /// The topic has no consumer group with this id. Holds the group and the
     /// topic identifiers.
     #[error("Consumer group with ID: {0} for topic with ID: {1} was not found.")]
@@ -1318,6 +1329,26 @@ pub enum IggyError {
         "Cluster node has no replica certificate pin, which this cluster requires of every voter"
     )]
     ClusterVoterCertificateUnpinned = 15046,
+    /// The metadata primary could not freshly confirm the voters that the next
+    /// configuration of a change of the metadata voters needs: the larger of
+    /// its replication and view-change quorums, its designated primary
+    /// included. The metadata primary refuses the request before it prepares
+    /// it, and the current voters keep committing. The server log names the
+    /// required count and the missing voters, and the members read shows each
+    /// node's reachability.
+    #[error("Metadata voter change needs a live quorum and primary among its target voters")]
+    ClusterMetadataQuorumUnavailable = 15047,
+    /// A cancellation names a change of the metadata voters or a partition
+    /// move whose cut already committed. The operation continues to its target
+    /// configuration and its status shows the committed phase.
+    #[error("Cluster operation already committed its cut and continues to its target")]
+    ClusterCutCommitted = 15048,
+    /// A voter promotion or a placement names a node whose disk a committed
+    /// change removed from the metadata group. That disk stays fenced. Release
+    /// the admission of its slot and bind a fresh disk there to name the slot
+    /// again.
+    #[error("Cluster node disk was removed from the metadata group and stays fenced")]
+    ClusterMetadataVoterRemoved = 15049,
     /// The node that a voter removal names still claims the root of the object
     /// store, and the claim has not moved to a successor yet.
     #[error("Cluster node claims the store root until the claim moves to a successor")]
@@ -1503,6 +1534,15 @@ mod tests {
         assert_eq!(error.as_code(), 3024);
         assert_eq!(IggyError::from_code(3024), error);
         assert_eq!(IggyError::from_code_as_string(3024), error.as_string());
+    }
+
+    #[test]
+    fn free_space_reserve_reached_round_trips_by_code() {
+        let error = IggyError::FreeSpaceReserveReached;
+        assert_eq!(error.as_code(), 4109);
+        assert_eq!(IggyError::from_code(4109), error);
+        assert_eq!(error.as_string(), "free_space_reserve_reached");
+        assert_eq!(IggyError::from_code_as_string(4109), error.as_string());
     }
 
     #[test]

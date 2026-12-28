@@ -84,3 +84,32 @@ func TestEnsureNoAccessFailsWhenANeighbourStreamIsMissing(t *testing.T) {
 		t.Fatalf("the failure should name the missing stream, got %v", err)
 	}
 }
+
+// noUsers holds no user, so it reads every user as no user and no error, as
+// the SDK does for a missing user.
+type noUsers struct {
+	iggcon.Client
+	created []string
+}
+
+func (c *noUsers) GetUser(_ context.Context, id iggcon.Identifier) (*iggcon.UserInfoDetails, error) {
+	_, err := id.String()
+	return nil, err
+}
+
+func (c *noUsers) CreateUser(_ context.Context, username, _ string, _ iggcon.UserStatus,
+	_ *iggcon.Permissions, _ *iggcon.UserOptions,
+) (*iggcon.UserInfoDetails, error) {
+	c.created = append(c.created, username)
+	return &iggcon.UserInfoDetails{}, nil
+}
+
+func TestEnsureUserCreatesAMissingUser(t *testing.T) {
+	users := &noUsers{}
+	if err := EnsureUser(t.Context(), users, "tenant_1_producer", "producer-password", nil); err != nil {
+		t.Fatalf("a missing user should be created: %v", err)
+	}
+	if len(users.created) != 1 || users.created[0] != "tenant_1_producer" {
+		t.Fatalf("created %v, want the missing user", users.created)
+	}
+}

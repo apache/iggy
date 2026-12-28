@@ -106,8 +106,9 @@ TEST_F(LowLevelE2E_Reader, ReadsEveryMessageAndCommitStoresTheOffset) {
     EXPECT_EQ(checkpoint.offset(), kMessagesCount - 1);
 
     ASSERT_NO_THROW(reader->commit(checkpoint, error_info));
-    const auto stored = client->get_consumer_offset(make_numeric_identifier(stream_id), make_numeric_identifier(0), 0,
-                                                    "consumer", make_numeric_identifier(1), error_info);
+    const auto stored =
+        require_found(client->get_consumer_offset(make_numeric_identifier(stream_id), make_numeric_identifier(0), 0,
+                                                  "consumer", make_numeric_identifier(1), error_info));
     EXPECT_EQ(stored.stored_offset, kMessagesCount - 1);
     ASSERT_NO_THROW(reader->close(error_info));
 }
@@ -256,8 +257,9 @@ TEST_F(LowLevelE2E_Reader, AutoCommitStoresTheMarkedPositionWhenTheReaderCloses)
     ASSERT_NO_THROW(reader->mark(*batch.checkpoint_at(1), error_info));
     ASSERT_NO_THROW(reader->close(error_info));
 
-    const auto stored = client->get_consumer_offset(make_numeric_identifier(stream_id), make_numeric_identifier(0), 0,
-                                                    "consumer", make_numeric_identifier(1), error_info);
+    const auto stored =
+        require_found(client->get_consumer_offset(make_numeric_identifier(stream_id), make_numeric_identifier(0), 0,
+                                                  "consumer", make_numeric_identifier(1), error_info));
     EXPECT_EQ(stored.stored_offset, 1u);
 
     auto manual =

@@ -315,7 +315,7 @@ pub async fn load(
     };
     let (result, bytes) = file.read_exact_at(vec![0; length], 0).await.into();
     result.map_err(io_error)?;
-    let record = MetadataBootstrap::decode(&bytes).map_err(refused)?;
+    let mut record = MetadataBootstrap::decode(&bytes).map_err(refused)?;
     if record.cluster != cluster {
         return Err(refused(MetadataBootstrapError::Cluster {
             expected: cluster,
@@ -327,6 +327,10 @@ pub async fn load(
             expected: node,
             found: record.node,
         }));
+    }
+    for peer in &mut record.endpoints {
+        peer.endpoint = crate::boot::rehearsal::replica(peer.slot, peer.endpoint.clone())
+            .ok_or_else(|| refused(MetadataBootstrapError::Corrupt))?;
     }
     Ok(Some(record))
 }
@@ -381,7 +385,7 @@ pub async fn record(
 const fn phase_rank(phase: BootstrapPhase) -> u8 {
     match phase {
         BootstrapPhase::Authorized => 0,
-        BootstrapPhase::Cut { .. } => 1,
+        BootstrapPhase::Cut { .. } | BootstrapPhase::Cancelled => 1,
         BootstrapPhase::Confirmed { .. } => 2,
     }
 }

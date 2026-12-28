@@ -186,6 +186,7 @@ func waitForGroupAssignment(
 	for {
 		group, err := connected.GetConsumerGroup(context.Background(), streamId, topicId, groupId)
 		require.NoError(t, err)
+		require.NotNil(t, group, "the group no longer exists")
 		if len(group.Members) == 1 && group.Members[0].PartitionsCount == group.PartitionsCount {
 			return
 		}

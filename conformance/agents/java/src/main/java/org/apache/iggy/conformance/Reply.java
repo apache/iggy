@@ -47,8 +47,8 @@ sealed interface Reply {
     }
 
     /**
-     * The answer for a call that threw. An SDK error carries its Iggy code. An error without one is a failure, as is
-     * any fault of the agent.
+     * The answer for a call that threw. An SDK error carries its Iggy code, or code 0 for an error of the SDK without
+     * one, such as an exception of its decoder. Any fault of the agent is a failure.
      */
     static Reply of(Throwable thrown) {
         Throwable error = unwrap(thrown);
@@ -65,7 +65,9 @@ sealed interface Reply {
             return new SdkError(0, OptionalLong.empty(), readPartition, String.valueOf(error.getMessage()));
         }
         if (!(error instanceof IggyServerException server)) {
-            return new Failure(error.toString());
+            return thrownBySdk(error)
+                    ? new SdkError(0, OptionalLong.empty(), readPartition, error.toString())
+                    : new Failure(error.toString());
         }
         OptionalLong operationId = OptionalLong.empty();
         OptionalLong partitionId = readPartition;
@@ -85,6 +87,25 @@ sealed interface Reply {
     private static long code(IggyServerException server) {
         IggyErrorCode code = server.getErrorCode();
         return code == IggyErrorCode.UNKNOWN ? server.getRawErrorCode() : code.getCode();
+    }
+
+    /**
+     * Whether the SDK threw the error and not the agent: the first frame in org.apache.iggy decides, and the agent is
+     * org.apache.iggy.conformance. The frames of the JDK and of libraries, such as Netty under the decoder of the SDK,
+     * run on behalf of their caller.
+     */
+    private static boolean thrownBySdk(Throwable error) {
+        String agent = Reply.class.getPackageName() + ".";
+        for (StackTraceElement frame : error.getStackTrace()) {
+            String type = frame.getClassName();
+            if (type.startsWith(agent)) {
+                return false;
+            }
+            if (type.startsWith("org.apache.iggy.")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Throwable unwrap(Throwable error) {

@@ -47,7 +47,7 @@ var _ = ginkgo.Describe("DELETE CONSUMER GROUP:", func() {
 			)
 
 			itShouldNotReturnError(err)
-			itShouldSuccessfullyDeletedConsumer(streamId, topicId, groupId, client)
+			itShouldNotFindConsumer(streamIdentifier, topicIdentifier, groupIdentifier, client)
 		})
 
 		ginkgo.Context("and tries to delete non-existing consumer group", func() {

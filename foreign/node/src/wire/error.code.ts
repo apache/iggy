@@ -246,6 +246,7 @@ export const translateErrorCode = (code: number): string => {
     case '4106': return "Stream encryption key requires a server encryption key";
     case '4107': return "Unsupported critical option: {0}";
     case '4108': return "Cannot modify root user";
+    case '4109': return "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica";
 
     // CONSUMER GROUP
     case '5000': return "Consumer group with ID: {0} for topic with ID: {1} was not found.";
@@ -326,6 +327,9 @@ export const translateErrorCode = (code: number): string => {
     case '15044': return "Partition move target is not yet a voter of the metadata group";
     case '15045': return "Cluster node still stores partition copies";
     case '15046': return "Cluster node has no replica certificate pin, which this cluster requires of every voter";
+    case '15047': return "Metadata voter change needs a live quorum and primary among its target voters";
+    case '15048': return "Cluster operation already committed its cut and continues to its target";
+    case '15049': return "Cluster node disk was removed from the metadata group and stays fenced";
     case '15051': return "Cluster node claims the store root until the claim moves to a successor";
     case '15052': return "Cluster node has store objects that it has not settled or handed to a successor";
     case '15053': return "This operation requires authenticated replica links";

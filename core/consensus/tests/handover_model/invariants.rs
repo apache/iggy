@@ -126,7 +126,7 @@ impl Model<'_> {
             }
             let kind = self.table.kind(header);
             let protected = match kind {
-                Kind::Handover | Kind::Confirm => true,
+                Kind::Handover | Kind::Abandon | Kind::Confirm => true,
                 Kind::User | Kind::LateUser => {
                     self.spec.user_durability == UserDurability::Persisted
                         || (cut_committed && op <= op_cut)
@@ -173,7 +173,7 @@ impl Model<'_> {
 
     /// The move finished: the confirmation committed and every source-only
     /// copy retired. Or a cancel request won the cut, so the source committed
-    /// an ordinary op there and kept serving.
+    /// an abandonment followed by an ordinary append.
     #[must_use]
     pub fn succeeded(&self, world: &World) -> bool {
         let committed = |op: u64| {
@@ -181,7 +181,8 @@ impl Model<'_> {
                 .map(|header| self.table.kind(header))
         };
         let op_cut = self.spec.op_cut();
-        let reopened = committed(op_cut) == Some(Kind::LateUser)
+        let reopened = committed(op_cut) == Some(Kind::Abandon)
+            && committed(self.spec.op_confirm()) == Some(Kind::LateUser)
             && world.history.committed_in[usize::try_from(op_cut - 1).expect("fits")]
                 == Some(SOURCE);
         if world.coordinator.cancelled && reopened {

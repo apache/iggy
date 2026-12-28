@@ -1234,16 +1234,17 @@ TEST_F(E2E_ConsumerGroup, StoreGetAndDeleteConsumerOffsetSucceeds) {
                                                iggy::Identifier::String(topic_name), 0, 0));
 
     const auto offset =
-        client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name));
+        client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name))
+            .value();
     EXPECT_EQ(offset.PartitionId(), 0u);
     EXPECT_EQ(offset.CurrentOffset(), 0u);
     EXPECT_EQ(offset.StoredOffset(), 0u);
 
     ASSERT_NO_THROW(client.DeleteConsumerOffset(consumer, iggy::Identifier::String(stream_name),
                                                 iggy::Identifier::String(topic_name), 0));
-    ASSERT_THROW(
-        client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name)),
-        iggy::IggyException);
+    ASSERT_FALSE(
+        client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name))
+            .has_value());
 }
 
 TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetOnEmptyPartitionThrows) {
@@ -1293,13 +1294,16 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetAcceptsOffsetsAtValidBounds) {
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         2u);
 
     ASSERT_NO_THROW(client.StoreConsumerOffset(consumer, iggy::Identifier::String(stream_name),
                                                iggy::Identifier::String(topic_name), 0, 4));
-    const auto current = client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                                  iggy::Identifier::String(topic_name), 0);
+    const auto current =
+        client
+            .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value();
     EXPECT_EQ(current.CurrentOffset(), 4u);
     EXPECT_EQ(current.StoredOffset(), 4u);
 }
@@ -1334,6 +1338,7 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetPastCurrentOffsetThrowsWithoutChang
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         2u);
 }
@@ -1439,6 +1444,7 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetUpdatesExistingOffset) {
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         3u);
 }
@@ -1473,11 +1479,13 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetKeepsConsumerOffsetsIndependent) {
     EXPECT_EQ(client
                   .GetConsumerOffset(first_consumer, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 0)
+                  .value()
                   .StoredOffset(),
               0u);
     EXPECT_EQ(client
                   .GetConsumerOffset(second_consumer, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 0)
+                  .value()
                   .StoredOffset(),
               2u);
 }
@@ -1519,6 +1527,7 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetForOwnedConsumerGroupPartitionSucce
     EXPECT_EQ(client
                   .GetConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 0)
+                  .value()
                   .StoredOffset(),
               0u);
 }
@@ -1552,9 +1561,10 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerGroupOffsetForUnownedPartitionThrows) {
     ASSERT_THROW(client.StoreConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
                                             iggy::Identifier::String(topic_name), 0, 0),
                  iggy::IggyException);
-    ASSERT_THROW(client.GetConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
+    ASSERT_FALSE(client
+                     .GetConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
+                                        iggy::Identifier::String(topic_name), 0)
+                     .has_value());
 }
 
 TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetForNonExistentConsumerGroupThrows) {
@@ -1618,11 +1628,13 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetSupportsNamedAndNumericIdentifiers)
     EXPECT_EQ(client
                   .GetConsumerOffset(named_consumer, iggy::Identifier::Numeric(stream.Id()),
                                      iggy::Identifier::Numeric(topic.Id()), 0)
+                  .value()
                   .StoredOffset(),
               0u);
     EXPECT_EQ(client
                   .GetConsumerOffset(numeric_consumer, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 0)
+                  .value()
                   .StoredOffset(),
               1u);
 }
@@ -1661,6 +1673,7 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerOffsetWithoutPermissionThrowsWithoutChang
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         1u);
 }
@@ -1689,16 +1702,18 @@ TEST_F(E2E_ConsumerGroup, GetConsumerOffsetReturnsAllFieldsForNonZeroPartition) 
     ASSERT_NO_THROW(client.StoreConsumerOffset(consumer, iggy::Identifier::String(stream_name),
                                                iggy::Identifier::String(topic_name), 1, 2));
 
-    const auto offset = client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                                 iggy::Identifier::String(topic_name), 1);
+    const auto offset =
+        client
+            .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 1)
+            .value();
     EXPECT_EQ(offset.PartitionId(), 1u);
     EXPECT_EQ(offset.CurrentOffset(), 4u);
     EXPECT_EQ(offset.StoredOffset(), 2u);
 }
 
-TEST_F(E2E_ConsumerGroup, GetConsumerOffsetWithoutStoredOffsetThrows) {
+TEST_F(E2E_ConsumerGroup, GetConsumerOffsetWithoutStoredOffsetReturnsNone) {
     iggy::ffi::ErrorInfo error_info{};
-    RecordProperty("description", "Rejects retrieving an offset that has not been stored for the consumer.");
+    RecordProperty("description", "Finds no offset for a consumer that has not stored one.");
     const std::string stream_name = GetRandomName();
     const std::string topic_name  = GetRandomName();
     auto client                   = GetLoggedInHighLevelClient();
@@ -1715,9 +1730,10 @@ TEST_F(E2E_ConsumerGroup, GetConsumerOffsetWithoutStoredOffsetThrows) {
                                                   make_string_identifier(topic_name), "partition_id",
                                                   partition_id_bytes(0), std::move(messages), error_info));
 
-    ASSERT_THROW(client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
+    ASSERT_FALSE(
+        client
+            .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .has_value());
 }
 
 TEST_F(E2E_ConsumerGroup, GetConsumerOffsetBeforeLoginThrows) {
@@ -1751,8 +1767,10 @@ TEST_F(E2E_ConsumerGroup, GetConsumerOffsetBeforeLoginThrows) {
                  iggy::IggyException);
     ASSERT_NO_THROW(client.Login("iggy", "iggy"));
     ASSERT_NO_THROW({
-        const auto offset = client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                                     iggy::Identifier::String(topic_name), 0);
+        const auto offset = client
+                                .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
+                                                   iggy::Identifier::String(topic_name), 0)
+                                .value();
         EXPECT_EQ(offset.StoredOffset(), 0u);
     });
     ASSERT_NO_THROW(client.Disconnect());
@@ -1852,16 +1870,17 @@ TEST_F(E2E_ConsumerGroup, GetConsumerGroupOffsetCanBeReadByNonMember) {
                                                      iggy::Identifier::String(topic_name), 0, 1));
 
     const auto numeric_group = iggy::Consumer::Group(iggy::Identifier::Numeric(group.Id()));
-    const auto offset        = reader_client.GetConsumerOffset(numeric_group, iggy::Identifier::String(stream_name),
-                                                               iggy::Identifier::String(topic_name), 0);
+    const auto offset        = reader_client
+                            .GetConsumerOffset(numeric_group, iggy::Identifier::String(stream_name),
+                                               iggy::Identifier::String(topic_name), 0)
+                            .value();
     EXPECT_EQ(offset.PartitionId(), 0u);
     EXPECT_EQ(offset.CurrentOffset(), 2u);
     EXPECT_EQ(offset.StoredOffset(), 1u);
 }
 
-TEST_F(E2E_ConsumerGroup, GetConsumerOffsetForNonExistentConsumerGroupThrows) {
-    RecordProperty("description",
-                   "Rejects retrieving offsets for named and numeric consumer groups that do not exist.");
+TEST_F(E2E_ConsumerGroup, GetConsumerOffsetForNonExistentConsumerGroupReturnsNone) {
+    RecordProperty("description", "Finds no offset for named and numeric consumer groups that do not exist.");
     const std::string stream_name = GetRandomName();
     const std::string topic_name  = GetRandomName();
     auto client                   = GetLoggedInHighLevelClient();
@@ -1874,9 +1893,10 @@ TEST_F(E2E_ConsumerGroup, GetConsumerOffsetForNonExistentConsumerGroupThrows) {
     const auto missing_by_name = iggy::Consumer::Group(iggy::Identifier::String(GetRandomName()));
     const auto missing_by_id   = iggy::Consumer::Group(iggy::Identifier::Numeric(999'999));
     for (const auto *consumer_group : {&missing_by_name, &missing_by_id}) {
-        ASSERT_THROW(client.GetConsumerOffset(*consumer_group, iggy::Identifier::String(stream_name),
-                                              iggy::Identifier::String(topic_name), 0),
-                     iggy::IggyException);
+        ASSERT_FALSE(client
+                         .GetConsumerOffset(*consumer_group, iggy::Identifier::String(stream_name),
+                                            iggy::Identifier::String(topic_name), 0)
+                         .has_value());
     }
 }
 
@@ -1912,8 +1932,10 @@ TEST_F(E2E_ConsumerGroup, GetConsumerOffsetReflectsAutoCommittedPoll) {
     EXPECT_EQ(polled->messages.front().offset, 0u);
     EXPECT_EQ(polled->messages.back().offset, 2u);
 
-    const auto offset = client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                                 iggy::Identifier::String(topic_name), 0);
+    const auto offset =
+        client
+            .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value();
     EXPECT_EQ(offset.PartitionId(), 0u);
     EXPECT_EQ(offset.CurrentOffset(), 4u);
     EXPECT_EQ(offset.StoredOffset(), 2u);
@@ -1952,6 +1974,7 @@ TEST_F(E2E_ConsumerGroup, StoreConsumerPositionStoresTheOffsetOfTheCheckpoint) {
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         2u);
 }
@@ -1990,9 +2013,10 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerPositionDeletesTheOffsetOfThePartition) 
     ASSERT_NO_THROW(client.DeleteConsumerPosition(consumer, iggy::Identifier::String(stream_name),
                                                   iggy::Identifier::String(topic_name), checkpoint));
 
-    EXPECT_THROW(client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
+    EXPECT_FALSE(
+        client
+            .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .has_value());
     try {
         client.DeleteConsumerPosition(consumer, iggy::Identifier::String(stream_name),
                                       iggy::Identifier::String(topic_name), checkpoint);
@@ -2073,17 +2097,20 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetRemovesOnlyRequestedConsumerAndPar
     ASSERT_NO_THROW(client.DeleteConsumerOffset(first_consumer, iggy::Identifier::String(stream_name),
                                                 iggy::Identifier::String(topic_name), 0));
 
-    ASSERT_THROW(client.GetConsumerOffset(first_consumer, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
+    ASSERT_FALSE(client
+                     .GetConsumerOffset(first_consumer, iggy::Identifier::String(stream_name),
+                                        iggy::Identifier::String(topic_name), 0)
+                     .has_value());
     EXPECT_EQ(client
                   .GetConsumerOffset(first_consumer, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 1)
+                  .value()
                   .StoredOffset(),
               2u);
     EXPECT_EQ(client
                   .GetConsumerOffset(second_consumer, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 0)
+                  .value()
                   .StoredOffset(),
               3u);
 }
@@ -2188,6 +2215,7 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetWithoutPermissionThrowsWithoutRemo
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         1u);
 }
@@ -2225,9 +2253,10 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetForOwnedConsumerGroupPartitionSucc
 
     ASSERT_NO_THROW(client.DeleteConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
                                                 iggy::Identifier::String(topic_name), 0));
-    ASSERT_THROW(client.GetConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
+    ASSERT_FALSE(client
+                     .GetConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
+                                        iggy::Identifier::String(topic_name), 0)
+                     .has_value());
 }
 
 TEST_F(E2E_ConsumerGroup, DeleteConsumerGroupOffsetForUnownedPartitionThrowsWithoutRemovingOffset) {
@@ -2271,6 +2300,7 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerGroupOffsetForUnownedPartitionThrowsWith
     EXPECT_EQ(owner_client
                   .GetConsumerOffset(consumer_group, iggy::Identifier::String(stream_name),
                                      iggy::Identifier::String(topic_name), 0)
+                  .value()
                   .StoredOffset(),
               1u);
 }
@@ -2327,12 +2357,14 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetSupportsNamedAndNumericIdentifiers
                                                 iggy::Identifier::Numeric(topic.Id()), 0));
     ASSERT_NO_THROW(client.DeleteConsumerOffset(numeric_consumer, iggy::Identifier::String(stream_name),
                                                 iggy::Identifier::String(topic_name), 0));
-    ASSERT_THROW(client.GetConsumerOffset(named_consumer, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
-    ASSERT_THROW(client.GetConsumerOffset(numeric_consumer, iggy::Identifier::Numeric(stream.Id()),
-                                          iggy::Identifier::Numeric(topic.Id()), 0),
-                 iggy::IggyException);
+    ASSERT_FALSE(client
+                     .GetConsumerOffset(named_consumer, iggy::Identifier::String(stream_name),
+                                        iggy::Identifier::String(topic_name), 0)
+                     .has_value());
+    ASSERT_FALSE(client
+                     .GetConsumerOffset(numeric_consumer, iggy::Identifier::Numeric(stream.Id()),
+                                        iggy::Identifier::Numeric(topic.Id()), 0)
+                     .has_value());
 }
 
 TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetRemovesAutoCommittedOffset) {
@@ -2366,12 +2398,14 @@ TEST_F(E2E_ConsumerGroup, DeleteConsumerOffsetRemovesAutoCommittedOffset) {
     EXPECT_EQ(
         client
             .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .value()
             .StoredOffset(),
         2u);
 
     ASSERT_NO_THROW(client.DeleteConsumerOffset(consumer, iggy::Identifier::String(stream_name),
                                                 iggy::Identifier::String(topic_name), 0));
-    ASSERT_THROW(client.GetConsumerOffset(consumer, iggy::Identifier::String(stream_name),
-                                          iggy::Identifier::String(topic_name), 0),
-                 iggy::IggyException);
+    ASSERT_FALSE(
+        client
+            .GetConsumerOffset(consumer, iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name), 0)
+            .has_value());
 }

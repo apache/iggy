@@ -108,6 +108,21 @@ where
         .read(|state| import_admission(state, &import, namespace))?
     {
         ImportAdmission::Reply(response) => return Ok(response),
+        ImportAdmission::VerifyFence {
+            start_offset,
+            next_offset,
+            deleted_up_to_offset,
+        } => {
+            return verify_completed_fence(
+                shard,
+                namespace,
+                import.step,
+                start_offset,
+                next_offset,
+                deleted_up_to_offset,
+            )
+            .await;
+        }
         ImportAdmission::Forward {
             floor,
             deleted_up_to_offset,
@@ -115,86 +130,176 @@ where
     };
     match import.step {
         WireImportPartitionStep::Fence {
+            producers,
             start_offset,
             next_offset,
         } => {
             let step = MigrationImportStep::Fence {
+                producers,
                 operation_id: import.operation_id,
                 start_offset,
                 next_offset,
             };
-            match shard.migration_import(namespace, step).await {
-                MigrationImportReply::Rejected(error) => Err(error),
-                MigrationImportReply::Appended { .. }
-                | MigrationImportReply::Resent { .. }
-                | MigrationImportReply::Installed { .. }
-                | MigrationImportReply::End { .. }
-                | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
-            }
+            fence_reply(shard.migration_import(namespace, step).await)
         }
-        WireImportPartitionStep::ReadEnd => {
-            match shard
-                .migration_import(namespace, MigrationImportStep::ReadEnd)
-                .await
-            {
-                MigrationImportReply::End {
-                    start_offset,
-                    next_offset,
-                } => {
-                    let start_offset = start_offset.max(floor);
-                    if start_offset > next_offset {
-                        return Err(IggyError::ClusterRequestMismatch);
-                    }
-                    Ok(ImportPartitionResponse::End {
-                        start_offset,
-                        next_offset,
-                        deleted_up_to_offset,
-                    })
-                }
-                MigrationImportReply::Rejected(error) => Err(error),
-                MigrationImportReply::Appended { .. }
-                | MigrationImportReply::Resent { .. }
-                | MigrationImportReply::Installed { .. }
-                | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
-            }
+        WireImportPartitionStep::ReadProducers => producer_reply(
+            shard
+                .migration_import(namespace, MigrationImportStep::ReadProducers)
+                .await,
+        ),
+        WireImportPartitionStep::ReadEnd | WireImportPartitionStep::ReadLocalRange => {
+            let step = if matches!(import.step, WireImportPartitionStep::ReadLocalRange) {
+                MigrationImportStep::ReadLocalRange(floor)
+            } else {
+                MigrationImportStep::ReadEnd
+            };
+            range_reply(
+                shard.migration_import(namespace, step).await,
+                floor,
+                deleted_up_to_offset,
+            )
         }
         WireImportPartitionStep::ReadGroupCounter => Err(IggyError::ClusterRequestMismatch),
         WireImportPartitionStep::Messages(messages) => {
             import_messages(shard, namespace, messages).await
         }
-        WireImportPartitionStep::Offsets(offsets) => {
-            match shard
+        WireImportPartitionStep::Offsets(offsets) => installed_reply(
+            shard
                 .migration_import(
                     namespace,
                     MigrationImportStep::Offsets(StoredOffsets::from(offsets)),
                 )
-                .await
-            {
-                MigrationImportReply::Installed { stored } => {
-                    Ok(ImportPartitionResponse::Installed { stored })
-                }
-                MigrationImportReply::Rejected(error) => Err(error),
-                MigrationImportReply::End { .. }
-                | MigrationImportReply::Appended { .. }
-                | MigrationImportReply::Resent { .. }
-                | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
-            }
-        }
-        WireImportPartitionStep::ReadOffsets => {
-            match shard
+                .await,
+        ),
+        WireImportPartitionStep::ReadOffsets => offsets_reply(
+            shard
                 .migration_import(namespace, MigrationImportStep::ReadOffsets)
-                .await
-            {
-                MigrationImportReply::Offsets(offsets) => {
-                    Ok(ImportPartitionResponse::Offsets(offsets.into()))
-                }
-                MigrationImportReply::Rejected(error) => Err(error),
-                MigrationImportReply::End { .. }
-                | MigrationImportReply::Appended { .. }
-                | MigrationImportReply::Resent { .. }
-                | MigrationImportReply::Installed { .. } => Err(IggyError::ShardCommunicationError),
-            }
+                .await,
+        ),
+    }
+}
+
+fn fence_reply(reply: MigrationImportReply) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::End { .. }
+        | MigrationImportReply::Producers(_)
+        | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
+    }
+}
+
+fn installed_reply(reply: MigrationImportReply) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::Installed { stored } => {
+            Ok(ImportPartitionResponse::Installed { stored })
         }
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::End { .. }
+        | MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Producers(_)
+        | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
+    }
+}
+
+fn offsets_reply(reply: MigrationImportReply) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::Offsets(offsets) => {
+            Ok(ImportPartitionResponse::Offsets(offsets.into()))
+        }
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::Producers(_)
+        | MigrationImportReply::End { .. }
+        | MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. } => Err(IggyError::ShardCommunicationError),
+    }
+}
+
+fn producer_reply(reply: MigrationImportReply) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::Producers(table) => Ok(ImportPartitionResponse::Producers(table)),
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Offsets(_)
+        | MigrationImportReply::End { .. } => Err(IggyError::ShardCommunicationError),
+    }
+}
+
+async fn verify_completed_fence<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    namespace: IggyNamespace,
+    step: WireImportPartitionStep,
+    start_offset: u64,
+    next_offset: u64,
+    deleted_up_to_offset: u64,
+) -> Result<ImportPartitionResponse, IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let WireImportPartitionStep::Fence { producers, .. } = step else {
+        return Err(IggyError::ClusterRequestMismatch);
+    };
+    if !partitions::migration_import::ImportFenceTarget::valid_producers(next_offset, &producers) {
+        return Err(IggyError::InvalidCommand);
+    }
+    let installed = match shard
+        .migration_import(namespace, MigrationImportStep::ReadProducers)
+        .await
+    {
+        MigrationImportReply::Producers(table) => table,
+        MigrationImportReply::Rejected(error) => return Err(error),
+        MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Offsets(_)
+        | MigrationImportReply::End { .. } => return Err(IggyError::ShardCommunicationError),
+    };
+    if installed != producers {
+        return Err(IggyError::ClusterRequestMismatch);
+    }
+    Ok(ImportPartitionResponse::End {
+        start_offset,
+        next_offset,
+        deleted_up_to_offset,
+    })
+}
+
+fn range_reply(
+    reply: MigrationImportReply,
+    floor: u64,
+    deleted_up_to_offset: u64,
+) -> Result<ImportPartitionResponse, IggyError> {
+    match reply {
+        MigrationImportReply::End {
+            start_offset,
+            next_offset,
+        } => {
+            let start_offset = start_offset.max(floor);
+            if start_offset > next_offset {
+                return Err(IggyError::ClusterRequestMismatch);
+            }
+            Ok(ImportPartitionResponse::End {
+                start_offset,
+                next_offset,
+                deleted_up_to_offset,
+            })
+        }
+        MigrationImportReply::Rejected(error) => Err(error),
+        MigrationImportReply::Appended { .. }
+        | MigrationImportReply::Resent { .. }
+        | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Producers(_)
+        | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
     }
 }
 
@@ -216,6 +321,11 @@ fn decode_import(
 
 enum ImportAdmission {
     Reply(ImportPartitionResponse),
+    VerifyFence {
+        start_offset: u64,
+        next_offset: u64,
+        deleted_up_to_offset: u64,
+    },
     Forward {
         floor: u64,
         deleted_up_to_offset: u64,
@@ -276,6 +386,7 @@ fn import_admission(
     let WireImportPartitionStep::Fence {
         start_offset,
         next_offset,
+        ..
     } = import.step
     else {
         return Ok(forward);
@@ -309,11 +420,11 @@ fn import_admission(
         return Err(IggyError::ClusterRequestMismatch);
     }
     if group.all_sealed() {
-        return Ok(ImportAdmission::Reply(ImportPartitionResponse::End {
+        return Ok(ImportAdmission::VerifyFence {
             start_offset,
             next_offset,
             deleted_up_to_offset,
-        }));
+        });
     }
     Ok(forward)
 }
@@ -355,6 +466,7 @@ where
         MigrationImportReply::Rejected(error) => return Err(error),
         MigrationImportReply::End { .. }
         | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Producers(_)
         | MigrationImportReply::Offsets(_) => {
             return Err(IggyError::ShardCommunicationError);
         }
@@ -388,6 +500,7 @@ where
         MigrationImportReply::Rejected(error) => Err(error),
         MigrationImportReply::End { .. }
         | MigrationImportReply::Installed { .. }
+        | MigrationImportReply::Producers(_)
         | MigrationImportReply::Offsets(_) => Err(IggyError::ShardCommunicationError),
     }
 }

@@ -42,7 +42,11 @@ func EnsureUser(ctx context.Context, cli iggcon.Client, username, password strin
 	if err != nil {
 		return err
 	}
-	if _, err := cli.GetUser(ctx, identifier); err != nil {
+	user, err := cli.GetUser(ctx, identifier)
+	if err != nil {
+		return fmt.Errorf("read user %q: %w", username, err)
+	}
+	if user == nil {
 		if _, err := cli.CreateUser(ctx, username, password, iggcon.Active, permissions, nil); err == nil {
 			log.Printf("Created user %q", username)
 			return nil

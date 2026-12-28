@@ -21,27 +21,34 @@
 //! (`docs/OFFSET_STORAGE.md`). The response has no top-level error, so a group answer goes on
 //! every partition.
 //!
-//! With the coordinator log, each offset is also appended to the log with its metadata, and the
-//! commit counts only once the log holds it. The log answers `OffsetFetch`. A partition that
-//! Iggy's change log shows appends at once with the Iggy store, as Kafka checks a commit against
-//! its metadata and writes once. Any other appends once Iggy stored it, since that store checks
-//! the topic and the partition, and once the change log shows the topic. So each logged offset
-//! names its topic's incarnation, and a late deletion of an older topic of that name leaves it.
+//! With the coordinator log, each offset goes to the log first, with its metadata, and to Iggy once
+//! the log holds it. The log answers `OffsetFetch`, and Iggy answers for a partition that the log
+//! holds nothing of. Only the log tells a gateway that it lost the group, so one that did changes
+//! nothing in Iggy.
+//!
+//! Each store in Iggy names the incarnation of the partition that the gateway read, so Iggy refuses
+//! it once the topic was created again. The gateway reads a topic from Iggy at its first commit and
+//! after such a refusal, and checks later commits against what it read, as Kafka checks a commit
+//! against its metadata. The request names no topic id, so an offset of the older topic goes to the
+//! new one when the gateway reads only that. Each logged offset names the incarnation of its topic,
+//! so a late deletion of an older topic leaves it.
 //!
 //! A principal commits only to topics it may read in Iggy (`commit_access`), checked against the
 //! change log's ids before any store. Elsewhere the partition gets `GROUP_AUTHORIZATION_FAILED`
-//! (30), as Kafka answers a principal without `READ` on the group.
+//! (30), as Kafka answers a principal without `READ` on the group. A principal that may read no
+//! topic gets it before the group is asked, because a member's commit refreshes its session.
 //!
 //! When the gateway serves `__consumer_offsets`, each partition that commits, or deletes with a
 //! negative offset, is then queued there as Kafka's own offset record, with its metadata. So
 //! metadata over Kafka's limit fails then too. The commit stands whatever that append does.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::join_all;
+use iggy::prelude::{IggyError, PartitionContext};
 use iggy_kafka_wire::consumer_offsets::{OffsetCommit, offset_commit_record, offset_commit_value};
 use kafka_protocol::messages::offset_commit_request::OffsetCommitRequestPartition;
 use kafka_protocol::messages::offset_commit_response::{
@@ -49,11 +56,10 @@ use kafka_protocol::messages::offset_commit_response::{
 };
 use kafka_protocol::messages::{OffsetCommitRequest, OffsetCommitResponse};
 use kafka_protocol::records::Record;
-use tokio::time::{Instant, timeout_at};
 
 use crate::auth::{AuthenticatedPrincipal, TopicReads};
 use crate::bridge::{
-    BridgeError, IggyBridge, OffsetCalls, OffsetGroupSource, TopicShape, TopicShapes, TopicTarget,
+    BridgeError, CommitTopic, IggyBridge, OffsetCalls, OffsetGroupSource, OffsetWrite, TopicTarget,
 };
 use crate::coordinator::record::CommittedOffset;
 use crate::coordinator::{Coordination, unix_millis};
@@ -68,7 +74,7 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_offset_commit_shape;
 use crate::protocol::handlers::{
-    CommitAccess, commit_access, decode_guarded, encode_message, offset_deadline,
+    CommitAccess, commit_access, decode_guarded, encode_message, group_refusal, offset_deadline,
     offset_refusal_cause, respond_or_close,
 };
 
@@ -117,10 +123,12 @@ pub async fn handle(
         }
     };
 
-    let validated = state
-        .groups
-        .validate_commit(&CommitRequest::from(&request))
-        .await;
+    if let Some(code) = group_refusal(state, principal, "OffsetCommit", &request.group_id.0) {
+        let topics = same_code(&request, code);
+        return respond_or_close(encode_response(api_version, topics), "OffsetCommit");
+    }
+    let committer = CommitRequest::from(&request);
+    let validated = state.groups.validate_commit(&committer).await;
     let topics = match (&state.bridge, validated) {
         (Some(bridge), Ok(commit)) => {
             // The commit stays counted until none of its Iggy calls can land, also past the
@@ -132,16 +140,18 @@ pub async fn handle(
             let keeps_metadata = coordination.is_some() || bridge.serves_consumer_offsets();
             let (mut topics, planned) = plan(&request, &targets, keeps_metadata);
             let access = commit_access(principal);
-            let planned = admit(bridge, &access, &request, planned, &mut topics, &calls).await;
+            let planned = admit(bridge, access, &request, planned, &mut topics, &calls).await;
             if let Some(principal) = principal {
                 log_refusal(principal, &request, &topics);
             }
-            let topics = if let Some(coordination) = coordination {
-                commit_logged(bridge, coordination, &request, &planned, topics, &calls).await
-            } else {
-                store_in_iggy(bridge, &request, &planned, &calls, &mut topics).await;
-                topics
+            let commits = Commits {
+                bridge,
+                coordination,
+                committer: &committer,
+                request: &request,
+                calls: &calls,
             };
+            commits.run(planned, &mut topics).await;
             append_to_consumer_offsets(bridge, &request, &topics);
             topics
         }
@@ -216,7 +226,7 @@ fn offset_record(
 /// clients retry, where the topic's ids are not known.
 async fn admit<'a>(
     bridge: &IggyBridge,
-    access: &CommitAccess,
+    access: CommitAccess<'_>,
     request: &OffsetCommitRequest,
     planned: Vec<Planned<'a>>,
     topics: &mut [OffsetCommitResponseTopic],
@@ -252,23 +262,25 @@ async fn read_codes(
     calls: &OffsetCalls,
 ) -> Vec<i16> {
     let mut codes = vec![ERROR_NONE; request.topics.len()];
-    let ids_per_topic: Vec<core::result::Result<Option<(u32, u32)>, BridgeError>> = if bridge
-        .offset_group_source()
-        == OffsetGroupSource::ChangeLog
-    {
-        let shapes = request_shapes(request, &bridge.topic_shapes().borrow());
-        wanted
-            .iter()
-            .map(|topic_at| Ok(shapes[*topic_at].map(|shape| (shape.stream_id, shape.topic_id))))
-            .collect()
-    } else {
-        join_all(
+    let ids_per_topic: Vec<core::result::Result<Option<(u32, u32)>, BridgeError>> =
+        if bridge.offset_group_source() == OffsetGroupSource::ChangeLog {
+            let shown = bridge.topic_shapes();
+            let shapes = shown.borrow();
             wanted
                 .iter()
-                .map(|topic_at| bridge.topic_ids(request.topics[*topic_at].name.0.as_str(), calls)),
-        )
-        .await
-    };
+                .map(|topic_at| {
+                    let shape = shapes.get(request.topics[*topic_at].name.0.as_str());
+                    Ok(shape.map(|shape| (shape.stream_id, shape.topic_id)))
+                })
+                .collect()
+        } else {
+            join_all(
+                wanted.iter().map(|topic_at| {
+                    bridge.topic_ids(request.topics[*topic_at].name.0.as_str(), calls)
+                }),
+            )
+            .await
+        };
     for (topic_at, ids) in wanted.iter().zip(ids_per_topic) {
         codes[*topic_at] = match ids {
             Ok(Some((stream, topic))) if reads.covers(stream, topic) => ERROR_NONE,
@@ -296,12 +308,8 @@ fn log_refusal(
     let Some(refused) = refused else {
         return;
     };
-    let cause = if principal.permissions_known {
-        "the principal may not read the topic in Iggy; grant it a read or manage permission on \
-         topics or streams, on the topic's stream, or on the topic"
-    } else {
-        "the principal's permissions could not be read at login"
-    };
+    let cause = "the principal may not read the topic in Iggy; grant it a read or manage \
+                 permission on topics or streams, on the topic's stream, or on the topic";
     let (principal, group, kafka_topic) = (
         principal.username.as_str(),
         request.group_id.0.as_str(),
@@ -325,104 +333,208 @@ fn log_refusal(
 }
 
 /// One requested partition that passed the gateway's own checks.
+#[derive(Clone, Copy)]
 struct Planned<'a> {
     /// Where its code goes: (topic, partition) in the answer.
     at: (usize, usize),
     target: &'a TopicTarget,
     index: u32,
+    /// The incarnation of the topic for the coordinator log, `None` when it is not known.
+    incarnation: Option<u64>,
+    /// The incarnation of the partition for the store in Iggy. A zero context names none.
+    context: PartitionContext,
 }
 
-/// Stores each offset of `plans` in Iggy and appends it to the coordinator log, with its
-/// metadata. A partition gets the log's code when the append fails, since the commit counts only
-/// in the log.
-async fn commit_logged(
-    bridge: &IggyBridge,
-    coordination: &Coordination,
-    request: &OffsetCommitRequest,
-    plans: &[Planned<'_>],
-    mut topics: Vec<OffsetCommitResponseTopic>,
-    calls: &OffsetCalls,
-) -> Vec<OffsetCommitResponseTopic> {
-    let group = request.group_id.0.as_str();
-    let shapes = request_shapes(request, &bridge.topic_shapes().borrow());
-    let (checked, unchecked): (Vec<&Planned<'_>>, Vec<&Planned<'_>>) =
-        plans.iter().partition(|planned| {
-            shapes[planned.at.0].is_some_and(|shape| planned.index < shape.partitions)
-        });
-    let commit_timestamp_ms = unix_millis();
-    let ((), logged) = tokio::join!(
-        store_in_iggy(bridge, request, plans, calls, &mut topics),
-        log_offsets(
-            coordination,
-            group,
-            logged_offsets(request, &checked, &shapes, commit_timestamp_ms),
-            calls
-        ),
-    );
-    if let Err(code) = logged {
-        set_code(&mut topics, &checked, code);
+impl Planned<'_> {
+    /// This partition with the incarnations of `topic`, `None` when `topic` has no such partition.
+    fn of(self, topic: &CommitTopic) -> Option<Self> {
+        Some(Self {
+            incarnation: topic.incarnation,
+            context: topic.partition(self.index)?,
+            ..self
+        })
     }
-    let stored: Vec<&Planned<'_>> = unchecked
-        .into_iter()
-        .filter(|planned| code_of(&topics, planned) == ERROR_NONE)
-        .collect();
-    // A change log that the bridge lost shows no new topic and reports no deletion, so an offset
-    // then logs without its topic's incarnation.
-    let follows = bridge.offset_group_source() == OffsetGroupSource::ChangeLog;
-    let shapes = if follows && !stored.is_empty() {
-        let waiting: Vec<usize> = stored.iter().map(|planned| planned.at.0).collect();
-        shown_shapes(bridge, request, &waiting, calls.deadline()).await
-    } else {
-        shapes
-    };
-    let (shown, unshown): (Vec<&Planned<'_>>, Vec<&Planned<'_>>) = stored
-        .into_iter()
-        .partition(|planned| !follows || shapes[planned.at.0].is_some());
-    set_code(&mut topics, &unshown, ERROR_COORDINATOR_LOAD_IN_PROGRESS);
-    let offsets = logged_offsets(request, &shown, &shapes, commit_timestamp_ms);
-    if let Err(code) = log_offsets(coordination, group, offsets, calls).await {
-        set_code(&mut topics, &shown, code);
+}
+
+/// The commits of one request, which go to the coordinator log, if there is one, and then to Iggy.
+struct Commits<'a> {
+    bridge: &'a IggyBridge,
+    coordination: Option<&'a Coordination>,
+    committer: &'a CommitRequest,
+    request: &'a OffsetCommitRequest,
+    calls: &'a OffsetCalls,
+}
+
+impl Commits<'_> {
+    /// Commits each offset of `plans`, and puts each failure's code in `topics`.
+    ///
+    /// The partitions of the topics that the gateway knows go first, so they do not wait for a read
+    /// of the others.
+    async fn run(&self, plans: Vec<Planned<'_>>, topics: &mut [OffsetCommitResponseTopic]) {
+        let mut answer = Answer {
+            topics,
+            unknown: UnknownFailures::default(),
+        };
+        let known: Vec<Option<CommitTopic>> = self
+            .request
+            .topics
+            .iter()
+            .map(|topic| self.bridge.commit_topic(topic.name.0.as_str()))
+            .collect();
+        let mut ready = Vec::with_capacity(plans.len());
+        let mut unknown = Vec::new();
+        for planned in plans {
+            match known[planned.at.0]
+                .as_ref()
+                .and_then(|topic| planned.of(topic))
+            {
+                Some(planned) => ready.push(planned),
+                None => unknown.push(planned),
+            }
+        }
+        self.log_then_store(&ready, &mut answer).await;
+        if !unknown.is_empty() {
+            let found = self.find_in_iggy(unknown, &mut answer).await;
+            self.log_then_store(&found, &mut answer).await;
+        }
+        answer.unknown.log(self.request);
     }
-    topics
+
+    /// Appends each offset of `plans` to the log, if there is one, and then stores it in Iggy. When
+    /// the log refuses them, each gets its code, and Iggy keeps what it holds. When Iggy fails, the
+    /// next commit of the same offset stores it there again.
+    async fn log_then_store(&self, plans: &[Planned<'_>], answer: &mut Answer<'_>) {
+        if plans.is_empty() {
+            return;
+        }
+        if let Some(coordination) = self.coordination {
+            let offsets = logged_offsets(self.request, plans, unix_millis());
+            // The log stops waiting where the Iggy stores do.
+            let logged = coordination
+                .commit_offsets(self.committer, offsets, self.calls.deadline())
+                .await;
+            if let Err(code) = logged {
+                for planned in plans {
+                    answer.set_code(planned.at, code);
+                }
+                return;
+            }
+        }
+        store_in_iggy(self.bridge, self.request, plans, self.calls, answer).await;
+    }
+
+    /// The partitions of `plans` that Iggy holds, with their incarnations. Each other one gets its
+    /// code in `answer`.
+    async fn find_in_iggy<'p>(
+        &self,
+        plans: Vec<Planned<'p>>,
+        answer: &mut Answer<'_>,
+    ) -> Vec<Planned<'p>> {
+        let wanted: BTreeSet<usize> = plans.iter().map(|planned| planned.at.0).collect();
+        let for_log = self.coordination.is_some();
+        let reads = join_all(wanted.iter().map(|topic_at| {
+            let kafka_topic = self.request.topics[*topic_at].name.0.as_str();
+            self.bridge
+                .read_commit_topic(kafka_topic, for_log, self.calls)
+        }))
+        .await;
+        let read: BTreeMap<usize, core::result::Result<Option<CommitTopic>, BridgeError>> =
+            wanted.into_iter().zip(reads).collect();
+        plans
+            .into_iter()
+            .filter_map(|planned| {
+                match &read[&planned.at.0] {
+                    Ok(topic) => {
+                        let found = topic.as_ref().and_then(|topic| planned.of(topic));
+                        if found.is_none() {
+                            answer.set_code(planned.at, ERROR_UNKNOWN_TOPIC_OR_PARTITION);
+                        }
+                        return found;
+                    }
+                    Err(error) => answer.refuse(planned.at, error),
+                }
+                None
+            })
+            .collect()
+    }
 }
 
-/// The change log's shape of each requested topic, in request order.
-fn request_shapes(request: &OffsetCommitRequest, shown: &TopicShapes) -> Vec<Option<TopicShape>> {
-    request
-        .topics
-        .iter()
-        .map(|topic| shown.get(topic.name.0.as_str()).copied())
-        .collect()
+/// The codes of one request's partitions, as its commits fill them in.
+struct Answer<'a> {
+    topics: &'a mut [OffsetCommitResponseTopic],
+    unknown: UnknownFailures,
 }
 
-/// [`request_shapes`] once the change log shows each requested topic at `waiting`, positions in
-/// the request, or at `deadline`. Iggy holds those topics, since it stored their offsets, and the
-/// change log shows a new topic about a second after Iggy creates it.
-async fn shown_shapes(
-    bridge: &IggyBridge,
-    request: &OffsetCommitRequest,
-    waiting: &[usize],
-    deadline: Instant,
-) -> Vec<Option<TopicShape>> {
-    let mut changes = bridge.topic_shapes();
-    loop {
-        let shapes = request_shapes(request, &changes.borrow_and_update());
-        let shown = waiting.iter().all(|topic_at| shapes[*topic_at].is_some());
-        if shown || !matches!(timeout_at(deadline, changes.changed()).await, Ok(Ok(()))) {
-            return shapes;
+impl Answer<'_> {
+    /// Gives the partition `at`, (topic, partition) in the request, the code of `error`.
+    fn refuse(&mut self, at: (usize, usize), error: &BridgeError) {
+        self.set_code(at, error.to_offset_error_code());
+        self.unknown.note(at, error);
+    }
+
+    fn set_code(&mut self, at: (usize, usize), code: i16) {
+        let (topic_at, partition_at) = at;
+        self.topics[topic_at].partitions[partition_at].error_code = code;
+    }
+}
+
+/// The partitions of one request that its client sees as `UNKNOWN_SERVER_ERROR` (-1).
+#[derive(Default)]
+struct UnknownFailures {
+    count: usize,
+    first: Option<UnknownFailure>,
+}
+
+struct UnknownFailure {
+    /// The partition: (topic, partition) in the request.
+    at: (usize, usize),
+    error: String,
+    cause: &'static str,
+}
+
+impl UnknownFailures {
+    /// Counts `error`, which refused the partition `at`, when the client sees no other code for it.
+    fn note(&mut self, at: (usize, usize), error: &BridgeError) {
+        if error.to_offset_error_code() != ERROR_UNKNOWN_SERVER_ERROR {
+            return;
+        }
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(UnknownFailure {
+                at,
+                error: error.to_string(),
+                cause: offset_refusal_cause(error),
+            });
         }
     }
+
+    /// Logs the first failure, and how many there are. One line per request: a full partition or an
+    /// old server refuses each commit, every few seconds.
+    fn log(&self, request: &OffsetCommitRequest) {
+        let Some(first) = &self.first else {
+            return;
+        };
+        let (topic_at, partition_at) = first.at;
+        let topic = &request.topics[topic_at];
+        tracing::error!(
+            group = request.group_id.0.as_str(),
+            kafka_topic = topic.name.0.as_str(),
+            partition = topic.partitions[partition_at].partition_index,
+            refused = self.count,
+            error = first.error,
+            cause = first.cause,
+            "Iggy refused Kafka offset commits"
+        );
+    }
 }
 
-/// The offset of each of `entries` as the coordinator log keeps it, with the incarnation of its
-/// topic from `shapes`.
+/// The offset of each of `plans` as the coordinator log keeps it.
 fn logged_offsets(
     request: &OffsetCommitRequest,
-    entries: &[&Planned<'_>],
-    shapes: &[Option<TopicShape>],
+    plans: &[Planned<'_>],
     commit_timestamp_ms: i64,
 ) -> Vec<(String, i32, CommittedOffset)> {
-    entries
+    plans
         .iter()
         .map(|planned| {
             let (topic_at, partition_at) = planned.at;
@@ -436,7 +548,7 @@ fn logged_offsets(
                     .as_ref()
                     .map(ToString::to_string),
                 commit_timestamp_ms,
-                topic_incarnation: shapes[topic_at].map(|shape| shape.incarnation),
+                topic_incarnation: planned.incarnation,
             };
             (
                 topic.name.0.to_string(),
@@ -486,6 +598,8 @@ fn plan<'a>(
                         at: (topic_at, partition_at),
                         target,
                         index,
+                        incarnation: None,
+                        context: PartitionContext::default(),
                     });
                     continue;
                 }
@@ -497,82 +611,42 @@ fn plan<'a>(
 }
 
 /// Stores the offset of each partition of `plans` in Iggy, and puts each failure's code in
-/// `topics`. The slots run at once, each one partition at a time, and a partition that the
-/// deadline leaves out answers 14 and makes no call.
+/// `answer`. The slots run at once, each one partition at a time, and a partition that the
+/// deadline leaves out answers 14 and makes no call. So does one that Iggy refuses because the topic
+/// was created again, and the next commit then goes to the new topic.
 async fn store_in_iggy(
     bridge: &IggyBridge,
     request: &OffsetCommitRequest,
     plans: &[Planned<'_>],
     calls: &OffsetCalls,
-    topics: &mut [OffsetCommitResponseTopic],
+    answer: &mut Answer<'_>,
 ) {
-    let group = request.group_id.0.as_str();
     let commits: Vec<_> = plans
         .iter()
         .map(|planned| {
             let (topic_at, partition_at) = planned.at;
-            let offset = request.topics[topic_at].partitions[partition_at].committed_offset;
-            (planned.target, planned.index, offset)
+            OffsetWrite {
+                topic: planned.target,
+                partition: planned.index,
+                offset: request.topics[topic_at].partitions[partition_at].committed_offset,
+                context: planned.context,
+            }
         })
         .collect();
-    let results = bridge.commit_group_offsets(group, &commits, calls).await;
-    let mut refused = 0_usize;
-    let mut first_refusal = None;
-    for (planned, result) in plans.iter().zip(results) {
+    let results = bridge
+        .commit_group_offsets(request.group_id.0.as_str(), &commits, calls)
+        .await;
+    for (planned, result) in plans.iter().zip(&results) {
         let Err(error) = result else {
             continue;
         };
-        let (topic_at, partition_at) = planned.at;
-        let code = error.to_offset_error_code();
-        topics[topic_at].partitions[partition_at].error_code = code;
-        if code == ERROR_UNKNOWN_SERVER_ERROR {
-            refused += 1;
-            if first_refusal.is_none() {
-                first_refusal = Some((topic_at, partition_at, error));
-            }
+        // The topic is gone, or another one has its name now.
+        if error.to_offset_error_code() == ERROR_UNKNOWN_TOPIC_OR_PARTITION
+            || matches!(error, BridgeError::Iggy(IggyError::HistoryUnavailable))
+        {
+            bridge.forget_commit_topic(request.topics[planned.at.0].name.0.as_str());
         }
-    }
-    // One line per request: a full partition or an old server refuses each commit, every few
-    // seconds.
-    if let Some((topic_at, partition_at, error)) = first_refusal {
-        let topic = &topics[topic_at];
-        tracing::error!(
-            group,
-            kafka_topic = topic.name.0.as_str(),
-            partition = topic.partitions[partition_at].partition_index,
-            refused,
-            %error,
-            cause = offset_refusal_cause(&error),
-            "Iggy refused Kafka offset commits"
-        );
-    }
-}
-
-/// Appends `offsets` to the coordinator log, until the deadline of `calls`, as the Iggy stores
-/// stop there.
-async fn log_offsets(
-    coordination: &Coordination,
-    group: &str,
-    offsets: Vec<(String, i32, CommittedOffset)>,
-    calls: &OffsetCalls,
-) -> core::result::Result<(), i16> {
-    if offsets.is_empty() {
-        return Ok(());
-    }
-    coordination
-        .commit_offsets(group, offsets, calls.deadline())
-        .await
-}
-
-fn code_of(topics: &[OffsetCommitResponseTopic], planned: &Planned<'_>) -> i16 {
-    let (topic_at, partition_at) = planned.at;
-    topics[topic_at].partitions[partition_at].error_code
-}
-
-fn set_code(topics: &mut [OffsetCommitResponseTopic], plans: &[&Planned<'_>], code: i16) {
-    for planned in plans {
-        let (topic_at, partition_at) = planned.at;
-        topics[topic_at].partitions[partition_at].error_code = code;
+        answer.refuse(planned.at, error);
     }
 }
 
@@ -617,26 +691,24 @@ pub fn encode_response(version: i16, topics: Vec<OffsetCommitResponseTopic>) -> 
 #[cfg(test)]
 #[expect(
     clippy::shadow_unrelated,
-    unused_results,
-    reason = "test code discards the results that it does not assert on and reuses names from one \
-              step to the next"
+    reason = "test code reuses names from one step to the next"
 )]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use bytes::BytesMut;
-    use iggy::prelude::{IggyError, Permissions, StreamPermissions};
+    use iggy::prelude::{Permissions, StreamPermissions};
     use kafka_protocol::messages::offset_commit_request::{
         OffsetCommitRequestPartition, OffsetCommitRequestTopic,
     };
     use kafka_protocol::messages::{GroupId, TopicName};
     use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+    use tokio::time::{Instant, advance};
 
     use super::*;
     use crate::auth::{TopicReads, UserKey};
-    use crate::bridge::BridgeError;
+    use crate::bridge::{TopicShape, TopicShapes};
+    use crate::group::{CONSUMER_PROTOCOL_TYPE, JoinRequest};
     use crate::protocol::acl::PrincipalPermissions;
     use crate::protocol::api::ERROR_UNKNOWN_MEMBER_ID;
 
@@ -659,6 +731,35 @@ mod tests {
             ])
     }
 
+    /// A partition can fail when the gateway reads its topic, and at either of two rounds of
+    /// stores. The log still gets one line for the whole request.
+    #[test]
+    fn given_partitions_refused_at_different_points_should_count_them_together() {
+        let mut topics = same_code(&request(1, "m"), ERROR_NONE);
+        let mut answer = Answer {
+            topics: &mut topics,
+            unknown: UnknownFailures::default(),
+        };
+
+        answer.refuse((0, 0), &BridgeError::Timeout);
+        assert!(answer.unknown.first.is_none(), "the client sees a 14");
+        answer.refuse(
+            (0, 1),
+            &BridgeError::Iggy(IggyError::TooManyConsumerOffsets),
+        );
+        answer.refuse((0, 0), &BridgeError::Iggy(IggyError::InvalidCommand));
+
+        let UnknownFailures { count, first } = answer.unknown;
+        assert_eq!(count, 2);
+        assert_eq!(first.map(|first| first.at), Some((0, 1)), "the first one");
+        let codes: Vec<i16> = topics[0]
+            .partitions
+            .iter()
+            .map(|partition| partition.error_code)
+            .collect();
+        assert_eq!(codes, [ERROR_UNKNOWN_SERVER_ERROR; 2]);
+    }
+
     fn body(version: i16, request: &OffsetCommitRequest) -> Bytes {
         let mut buf = BytesMut::new();
         request.encode(&mut buf, version).unwrap();
@@ -667,10 +768,26 @@ mod tests {
 
     async fn codes(version: i16, request: &OffsetCommitRequest) -> Vec<(String, i32, i16)> {
         let state = GatewayState::stub(8 * 1024 * 1024);
+        codes_for(&state, None, version, request).await
+    }
+
+    /// The code of each partition that `principal` commits with `request`.
+    async fn codes_for(
+        state: &GatewayState,
+        principal: Option<&AuthenticatedPrincipal>,
+        version: i16,
+        request: &OffsetCommitRequest,
+    ) -> Vec<(String, i32, i16)> {
         let connection = ConnectionState::default();
-        let mut response = handle(&state, &connection, None, version, body(version, request))
-            .await
-            .expect_response("OffsetCommit answers");
+        let mut response = handle(
+            state,
+            &connection,
+            principal,
+            version,
+            body(version, request),
+        )
+        .await
+        .expect_response("OffsetCommit answers");
         let response = OffsetCommitResponse::decode(&mut response, version).unwrap();
         response
             .topics
@@ -792,6 +909,7 @@ mod tests {
         let bridge = IggyBridge::offline_following();
         let shape = |stream_id| TopicShape {
             incarnation: 1,
+            created_at: 1,
             partitions: 1,
             stream_id,
             topic_id: 4,
@@ -819,7 +937,7 @@ mod tests {
 
         let principal = on_stream_1();
         let access = commit_access(Some(&principal));
-        let admitted = admit(&bridge, &access, &request, planned, &mut topics, &calls).await;
+        let admitted = admit(&bridge, access, &request, planned, &mut topics, &calls).await;
 
         assert_eq!(
             admitted
@@ -842,6 +960,56 @@ mod tests {
         );
     }
 
+    /// A commit of a member refreshes its session. A principal that may read no topic refreshes
+    /// none, and gets the same code whether the member exists or not.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_principal_that_may_read_no_topic_when_committing_should_not_ask_the_group() {
+        const SESSION: Duration = Duration::from_secs(10);
+        let state = GatewayState::stub(8 * 1024 * 1024);
+        let joined = state
+            .groups
+            .join(&JoinRequest {
+                group_id: StrBytes::from_static_str("g"),
+                session_timeout: SESSION,
+                rebalance_timeout: SESSION,
+                member_id: StrBytes::new(),
+                group_instance_id: None,
+                client_id: StrBytes::new(),
+                client_host: StrBytes::new(),
+                protocol_type: StrBytes::from_static_str(CONSUMER_PROTOCOL_TYPE),
+                protocols: vec![(StrBytes::from_static_str("range"), Bytes::new())],
+                require_known_member_id: false,
+                supports_skip_assignment: false,
+            })
+            .await;
+        let commit = request(joined.generation_id, "").with_member_id(joined.member_id.clone());
+        let ann = principal(false, true);
+        let mut refused = Vec::new();
+
+        for _ in 0..3 {
+            advance(SESSION / 3).await;
+            refused.extend(codes_for(&state, Some(&ann), 9, &commit).await);
+        }
+        refused.extend(codes_for(&state, Some(&ann), 9, &request(3, "m-1")).await);
+        advance(SESSION / 3).await;
+        let after_the_session = codes_for(&state, None, 9, &commit).await;
+
+        assert_eq!(joined.error, ERROR_NONE);
+        assert_eq!(refused.len(), 8);
+        assert!(
+            refused
+                .iter()
+                .all(|(_, _, code)| *code == ERROR_GROUP_AUTHORIZATION_FAILED),
+            "{refused:?}"
+        );
+        assert!(
+            after_the_session
+                .iter()
+                .all(|(_, _, code)| *code == ERROR_UNKNOWN_MEMBER_ID),
+            "the member left when its own session ended, {after_the_session:?}"
+        );
+    }
+
     #[tokio::test]
     async fn given_no_bridge_when_committing_should_answer_retriable_on_every_partition() {
         assert_eq!(
@@ -861,6 +1029,7 @@ mod tests {
             BridgeError::Iggy(IggyError::TransientNotCommitted),
             BridgeError::Iggy(IggyError::RequestTooOld),
             BridgeError::Iggy(IggyError::LaneBlocked(7)),
+            BridgeError::Iggy(IggyError::HistoryUnavailable),
         ] {
             assert_eq!(
                 retriable.to_offset_error_code(),
@@ -899,48 +1068,5 @@ mod tests {
                 .await
                 .is_close()
         );
-    }
-
-    /// Iggy stored the commit, so it holds the topic, but its change log can show the topic a
-    /// moment later. Logged before then, the offset would name no incarnation, and a late
-    /// deletion of an older topic of that name would remove it.
-    #[tokio::test(start_paused = true)]
-    async fn given_a_topic_the_change_log_shows_late_should_wait_for_its_incarnation() {
-        let bridge = Arc::new(IggyBridge::offline());
-        let request = request(1, "m").with_topics(vec![
-            OffsetCommitRequestTopic::default()
-                .with_name(TopicName(StrBytes::from_static_str("orders"))),
-            OffsetCommitRequestTopic::default()
-                .with_name(TopicName(StrBytes::from_static_str("payments"))),
-        ]);
-        let shape = TopicShape {
-            incarnation: 7,
-            partitions: 1,
-            stream_id: 1,
-            topic_id: 1,
-            geo: false,
-        };
-        let change_log = Arc::clone(&bridge);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            change_log.show_topic_shapes(TopicShapes::from([("orders".to_string(), shape)]));
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let shapes = shown_shapes(&bridge, &request, &[0], deadline).await;
-
-        assert_eq!(shapes, [Some(shape), None]);
-        assert!(Instant::now() < deadline, "it ends once the topic shows");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_topic_the_change_log_never_shows_should_stop_waiting_at_the_deadline() {
-        let bridge = IggyBridge::offline();
-        let deadline = Instant::now() + Duration::from_secs(1);
-
-        let shapes = shown_shapes(&bridge, &request(1, "m"), &[0], deadline).await;
-
-        assert_eq!(shapes, [None]);
-        assert!(Instant::now() >= deadline);
     }
 }

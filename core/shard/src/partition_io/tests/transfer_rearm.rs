@@ -15,9 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use server_common::tracing_capture::logged_events_while;
-
 use super::*;
+use server_common::tracing_capture::logged_events_while;
 
 async fn arm_missing_voter(
     owner: &IoTestShard,

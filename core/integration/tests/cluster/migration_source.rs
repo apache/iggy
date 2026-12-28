@@ -61,7 +61,6 @@ async fn given_an_activated_cluster_when_exporting_should_freeze_the_catalog_sea
             .expect_err("a frozen catalog refuses a new stream"),
         IggyError::ClusterOperationActive
     );
-    assert_producer_refused(&client, &stream, &topic).await;
     send(&client, &stream, &topic, 0, 8..10).await;
 
     seal(&client, first).await;
@@ -142,18 +141,6 @@ async fn given_an_activated_cluster_when_exporting_should_freeze_the_catalog_sea
     );
 }
 
-async fn assert_producer_refused(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
-    let producer = BatchProducer::new(7000, 2, 0).expect("producer");
-    let mut batch = vec![IggyMessage::from_str("producer during capture").expect("message")];
-    let rejected = client
-        .send_producer_messages(stream, topic, 0, producer, &mut batch)
-        .await;
-    assert_eq!(
-        rejected.expect_err("capture refuses producer history"),
-        IggyError::ClusterMigrationProducerState
-    );
-}
-
 async fn migration_cluster(key_path: &str) -> TestHarness {
     let settings = HashMap::from([
         ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
@@ -215,11 +202,16 @@ async fn migration_cluster(key_path: &str) -> TestHarness {
     harness
 }
 
+fn verifier() -> MigrationDigest {
+    MigrationOpening::verification_key(&ATTESTATION_KEY).unwrap()
+}
+
 async fn begin(client: &IggyClient, generation: u64) -> u64 {
     let migration_id = MigrationId::generate().expect("migration id");
     submit(client, async |request_id, expected_revision| {
         client
             .begin_migration(&BeginMigration {
+                verifier: Some(verifier()),
                 request_id,
                 expected_revision,
                 migration_id,
@@ -235,6 +227,7 @@ async fn seal(client: &IggyClient, operation_id: u64) {
     submit(client, async |request_id, expected_revision| {
         client
             .seal_migration(&SealMigration {
+                deadline_us: None,
                 request_id,
                 expected_revision,
                 operation_id,
@@ -245,9 +238,38 @@ async fn seal(client: &IggyClient, operation_id: u64) {
 }
 
 async fn decide(client: &IggyClient, operation_id: u64, decision: MigrationDecision) {
+    let proof = if let MigrationDecision::Grant {
+        evidence,
+        final_manifest,
+        target_root,
+    } = decision
+    {
+        let sealed = await_phase(client, operation_id, ClusterMigrationPhase::Sealed).await;
+        let source_cluster = client
+            .get_cluster_identity()
+            .await
+            .unwrap()
+            .cluster_uid
+            .unwrap();
+        let statement = MigrationOpening {
+            migration_id: sealed.migration_id,
+            generation: sealed.generation,
+            source_cluster,
+            target_cluster: TARGET_CLUSTER.into(),
+            operation_id,
+            target_root,
+            manifest: final_manifest,
+            evidence,
+            fence_root: MigrationOpening::fence_root([(0, 0, 11), (1, 0, 1)]),
+        };
+        Some(MigrationSignature::sign_preparation(&ATTESTATION_KEY, &statement).unwrap())
+    } else {
+        None
+    };
     submit(client, async |request_id, expected_revision| {
         client
             .decide_migration(&DecideMigration {
+                proof,
                 request_id,
                 expected_revision,
                 operation_id,
@@ -421,6 +443,7 @@ async fn given_an_idempotent_producer_when_starting_an_export_should_refuse_and_
         .revision;
     let refused = client
         .begin_migration(&BeginMigration {
+            verifier: None,
             request_id: ClusterRequestId::generate().expect("request"),
             expected_revision: revision,
             migration_id: MigrationId::generate().expect("migration"),
@@ -436,4 +459,33 @@ async fn given_an_idempotent_producer_when_starting_an_export_should_refuse_and_
         .create_stream("after-refusal", &StreamCreateOptions::default())
         .await
         .expect("catalog remains writable");
+
+    // A verified export transfers producer history during capture, but sealing
+    // without a bounded deadline is still refused while producer state exists.
+    let verified = begin(&client, 1).await;
+    await_phase(&client, verified, ClusterMigrationPhase::Capturing).await;
+    let next_producer = BatchProducer::new(7000, 2, 1).expect("next producer sequence");
+    let mut capture_messages =
+        vec![IggyMessage::from_str("producer during capture").expect("message")];
+    let _sent = client
+        .send_producer_messages(&stream, &topic, 0, next_producer, &mut capture_messages)
+        .await
+        .expect("verified export accepts producer writes during capture");
+    let seal_revision = client
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("membership")
+        .revision;
+    let unbounded_seal = client
+        .seal_migration(&SealMigration {
+            deadline_us: None,
+            request_id: ClusterRequestId::generate().expect("request"),
+            expected_revision: seal_revision,
+            operation_id: verified,
+        })
+        .await;
+    assert_eq!(
+        unbounded_seal.expect_err("unbounded seal refuses producer state"),
+        IggyError::ClusterMigrationProducerState
+    );
 }

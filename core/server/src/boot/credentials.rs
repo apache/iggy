@@ -23,6 +23,7 @@ use crate::server_error::ServerError;
 use crate::shell::ShellShard;
 use configs::cluster::{ClusterConfig, ClusterNodeConfig, ClusterTlsConfig};
 use configs::server::ServerConfig;
+use configs::tcp::ClientAuthMode;
 use consensus::{BootstrapEndpoint, MetadataBootstrap, MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
 use iggy_binary_protocol::PrepareHeader;
@@ -43,13 +44,14 @@ use message_bus::lifecycle::ShutdownToken;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::io as replica_io;
 use message_bus::transports::tls::{
-    REPLICA_ALPN, TlsServerCredentials, default_crypto_provider, load_ca_pem, load_pem,
-    self_signed_for_loopback,
+    ClientCertPolicy, REPLICA_ALPN, TlsServerCredentials, client_cert_verifier,
+    default_crypto_provider, load_ca_pem, load_pem, self_signed_for_loopback,
 };
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::RecoveryError;
 use metadata::impls::{METADATA_DIR, SNAPSHOT_FILE_NAME};
 use rustls::pki_types::ServerName;
+use rustls::server::danger::ClientCertVerifier;
 use server_common::crypto;
 use std::collections::HashMap;
 use std::env;
@@ -528,6 +530,32 @@ pub(in crate::boot) fn load_tcp_tls_server_credentials(
     })
 }
 
+/// The verifier of client certificates for the TCP TLS listener, or `None`
+/// while `tcp.tls.client_auth.mode` is `disabled`.
+pub(in crate::boot) fn load_tcp_tls_client_auth(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn ClientCertVerifier>>, ServerError> {
+    let client_auth = &config.tcp.tls.client_auth;
+    let Some(policy) = client_cert_policy(client_auth.mode) else {
+        return Ok(None);
+    };
+    let listener_error = |source| ServerError::ListenerCredentials {
+        transport: "tcp.tls.client_auth",
+        source,
+    };
+    let roots = load_ca_pem(Path::new(client_auth.ca_file.trim())).map_err(listener_error)?;
+    let verifier = client_cert_verifier(roots, policy).map_err(listener_error)?;
+    Ok(Some(verifier))
+}
+
+const fn client_cert_policy(mode: ClientAuthMode) -> Option<ClientCertPolicy> {
+    match mode {
+        ClientAuthMode::Disabled => None,
+        ClientAuthMode::Optional => Some(ClientCertPolicy::Optional),
+        ClientAuthMode::Required => Some(ClientCertPolicy::Required),
+    }
+}
+
 pub(in crate::boot) fn load_wss_server_credentials(
     config: &ServerConfig,
 ) -> Result<TlsServerCredentials, ServerError> {
@@ -641,6 +669,82 @@ mod tests {
             topology.replica_listen_addr.unwrap().ip().to_string(),
             "10.0.0.9"
         );
+    }
+
+    fn client_auth_config(mode: ClientAuthMode, ca_file: &str) -> ServerConfig {
+        let mut config: ServerConfig = toml::from_str(include_str!("../../config.toml")).unwrap();
+        config.tcp.tls.client_auth.mode = mode;
+        config.tcp.tls.client_auth.ca_file = ca_file.to_owned();
+        config
+    }
+
+    #[test]
+    fn given_disabled_client_auth_when_loading_the_verifier_should_ask_for_no_certificate() {
+        let config = client_auth_config(ClientAuthMode::Disabled, "");
+
+        assert!(load_tcp_tls_client_auth(&config).unwrap().is_none());
+    }
+
+    #[test]
+    fn given_a_checked_mode_when_loading_the_verifier_should_trust_the_ca_file() {
+        let ca_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../certs/iggy_ca_cert.pem");
+        for mode in [ClientAuthMode::Optional, ClientAuthMode::Required] {
+            let config = client_auth_config(mode, ca_file.to_str().unwrap());
+
+            assert!(load_tcp_tls_client_auth(&config).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn given_each_checked_mode_when_loading_the_verifier_should_mandate_a_certificate_only_for_required()
+     {
+        let ca_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../certs/iggy_ca_cert.pem");
+        for (mode, mandatory) in [
+            (ClientAuthMode::Optional, false),
+            (ClientAuthMode::Required, true),
+        ] {
+            let config = client_auth_config(mode, ca_file.to_str().unwrap());
+
+            let verifier = load_tcp_tls_client_auth(&config).unwrap().unwrap();
+
+            assert_eq!(verifier.client_auth_mandatory(), mandatory, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn given_a_padded_ca_file_path_when_loading_the_verifier_should_read_the_trimmed_path() {
+        let ca_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../certs/iggy_ca_cert.pem");
+        let padded = format!("  {}\n", ca_file.to_str().unwrap());
+        let config = client_auth_config(ClientAuthMode::Required, &padded);
+
+        assert!(load_tcp_tls_client_auth(&config).unwrap().is_some());
+    }
+
+    #[test]
+    fn given_a_missing_ca_file_when_loading_the_verifier_should_name_the_listener_and_the_file() {
+        let config = client_auth_config(ClientAuthMode::Required, "/nonexistent/iggy-ca.pem");
+
+        let Err(ServerError::ListenerCredentials { transport, source }) =
+            load_tcp_tls_client_auth(&config)
+        else {
+            panic!("a missing CA file must stop the boot");
+        };
+        assert_eq!(transport, "tcp.tls.client_auth");
+        assert!(source.to_string().contains("/nonexistent/iggy-ca.pem"));
+    }
+
+    #[test]
+    fn given_a_ca_file_without_certificates_when_loading_the_verifier_should_fail() {
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        let config = client_auth_config(ClientAuthMode::Required, ca_file.path().to_str().unwrap());
+
+        assert!(matches!(
+            load_tcp_tls_client_auth(&config),
+            Err(ServerError::ListenerCredentials {
+                transport: "tcp.tls.client_auth",
+                ..
+            })
+        ));
     }
 
     #[test]

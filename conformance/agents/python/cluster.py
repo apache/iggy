@@ -81,11 +81,15 @@ async def get_cluster_identity(client: SdkObject):
     )
 
 
+async def retire_geo_origin(client: SdkObject, *, origin):
+    await client.retire_geo_origin(origin)
+
+
 async def get_cluster_members_page(
     client: SdkObject, *, order="id", descending=False, limit=None, cursor=None
 ):
     page = await client.get_cluster_members_page(
-        order=_order(order), descending=descending, limit=limit, cursor=cursor
+        order=args.page_order(order), descending=descending, limit=limit, cursor=cursor
     )
     return {
         "cluster_id": page.cluster_id,
@@ -116,7 +120,7 @@ async def get_cluster_operation(
             raise Failure(f"unknown cluster operation selector {selector!r}")
     operation = await client.get_cluster_operation(
         selection,
-        order=_order(order),
+        order=args.page_order(order),
         descending=descending,
         limit=limit,
         cursor=cursor,
@@ -142,15 +146,6 @@ async def get_cluster_operation(
     if operation.activation is not None:
         result["activation"] = _activation(operation.activation)
     return result
-
-
-def _order(order):
-    match order:
-        case "id":
-            return iggy.PageOrder.Id
-        case "created":
-            return iggy.PageOrder.Created
-    raise Failure(f"unknown page order {order!r}")
 
 
 def _page(items, cursor):

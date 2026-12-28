@@ -130,6 +130,7 @@ A requirement set has these fields. A field that a set does not name always matc
 | `topology` | `single`, `no_quorum` or `cluster`. The run must have that deployment. |
 | `transports` | The transports on which the test can run, such as `[tcp]`. |
 | `capabilities` | The agent capabilities that the test needs, such as `[reader]`. |
+| `disposable` | `true` for a test that counts what the whole server holds. The run must have `--disposable`. |
 
 When no set matches, the test is a skip and the report gives the reason.
 
@@ -281,11 +282,13 @@ A reply succeeds only with a zero `status`. If its operation has a result sectio
 | `{$$gte: 1}`, `{$$lte: 9}` | A number at or above, or at or below, the bound. The bound can be a capture, such as `{$$lte: {$$ref: op}}`. |
 | `{$$unordered: [a, b]}` | A list of the same length in any order. |
 | `{$$contains: [a]}` | A list that has a distinct item for each expectation. |
+| `{$$zip: {name: a}}` | Hex text of a ZIP archive. Each member that the operand names exists, and its content, read as text, matches the expectation. |
 | `{$$capture: name}` | Any value but null. The test keeps it under the name. |
 | `{$$ref: name}` | The captured value. In `arguments`, the captured value replaces the operator. A name that nothing captured is an error of the test, also under `$$not`. |
 
-Each test starts with captures of the run: `root_username`, `root_password`, `server_address`, and in a run with a
-cluster `leader_address` and `follower_address`. A test reads them and never captures them.
+Each test starts with captures of the run: `root_username`, `root_password`, `server_address`, `transport`, and in a
+run with a cluster `leader_address` and `follower_address`. A test reads them and never captures them. `transport` is
+the name that a client info gives the transport of the run: `TCP`, `QUIC`, `HTTP` or `WebSocket`.
 
 ## Methods
 
@@ -298,19 +301,31 @@ An identifier is a JSON number for an id and JSON text for a name, also text of 
 | `login_user` | client | `username`, `password` | identity |
 | `get_stream` | client | `stream_id` | stream details or null |
 | `get_streams` | client | none | list of streams |
+| `get_streams_page` | client | `order`, `descending`, `limit`, `cursor`, `name` | page of streams |
 | `create_stream` | client | `name`, `encryption_key_hex` | stream details |
 | `update_stream` | client | `stream_id`, `name`, `reset` | null |
 | `delete_stream` | client | `stream_id` | null |
 | `get_topic` | client | `stream_id`, `topic_id` | topic details or null |
 | `get_topics` | client | `stream_id` | list of topics |
+| `get_topics_page` | client | `stream_id`, `order`, `descending`, `limit`, `cursor`, `name` | page of topics |
 | `create_topic` | client | `stream_id`, `name`, `partitions_count`, `message_expiry`, `max_topic_size` | topic details |
 | `update_topic` | client | `stream_id`, `topic_id`, `name`, `message_expiry`, `max_topic_size`, `reset` | null |
 | `delete_topic` | client | `stream_id`, `topic_id` | null |
+| `create_partitions`, `delete_partitions` | client | `stream_id`, `topic_id`, `partitions_count` | null |
+| `delete_segments` | client | `stream_id`, `topic_id`, `partition_id`, `segments_count` | null |
+| `get_partitions_page` | client | `stream_id`, `topic_id`, `order`, `descending`, `limit`, `cursor` | page of partitions |
 | `send_messages` | client | `stream_id`, `topic_id`, `partitioning`, `messages` | null |
 | `poll_messages` | client | `stream_id`, `topic_id`, `partition_id`, `consumer`, `strategy`, `count`, `commit`, `max_wait_ms`, `min_count` | polled messages |
 | `create_consumer_group` | client | `stream_id`, `topic_id`, `name` | consumer group |
 | `get_consumer_group` | client | `stream_id`, `topic_id`, `group_id` | consumer group or null |
 | `delete_consumer_group` | client | `stream_id`, `topic_id`, `group_id` | null |
+| `get_consumer_groups` | client | `stream_id`, `topic_id` | list of consumer group summaries, in id order |
+| `get_consumer_groups_page` | client | `stream_id`, `topic_id`, `order`, `descending`, `limit`, `cursor`, `name` | page of consumer group summaries |
+| `join_consumer_group`, `leave_consumer_group` | client | `stream_id`, `topic_id`, `group_id` | null |
+| `store_consumer_offset` | client | `consumer`, `stream_id`, `topic_id`, `partition_id`, `offset` | null |
+| `get_consumer_offset` | client | `consumer`, `stream_id`, `topic_id`, `partition_id` | consumer offset or null |
+| `delete_consumer_offset` | client | `consumer`, `stream_id`, `topic_id`, `partition_id` | null |
+| `store_consumer_position`, `delete_consumer_position` | client | `consumer`, `stream_id`, `topic_id`, `checkpoint` | null |
 | `build_reader` | client | `stream_id`, `topic_id`, `consumer`, `partitions`, `start`, `max_wait_ms`, `commit` | null, and a reader entity |
 | `build_consumer` | client | `stream_id`, `topic_id`, `group`, `max_wait_ms`, `count`, `commit` | null, and a consumer entity |
 | `resolve_operation` | client | `operation_id`, `deadline_ms` | null |
@@ -318,13 +333,27 @@ An identifier is a JSON number for an id and JSON text for a name, also text of 
 | `send_binary_request` | client | `code`, `payload_hex` | raw reply |
 | `send_binary_request_to_replica` | client | `code`, `payload_hex`, `replica` | raw reply |
 | `describe_options` | client | `scope` | list of option specs |
+| `get_me` | client | none | client info details |
+| `get_client` | client | `client_id` | client info details or null |
+| `get_clients` | client | none | list of client infos |
+| `get_stats` | client | none | stats |
+| `snapshot` | client | `compression`, `snapshot_types` | snapshot |
 | `create_user` | client | `username`, `password`, `status`, `permissions` | user details |
 | `get_user` | client | `user_id` | user details or null |
 | `update_user` | client | `user_id`, `username`, `status` | null |
 | `delete_user` | client | `user_id` | null |
+| `get_users` | client | none | list of users |
+| `get_users_page` | client | `order`, `descending`, `limit`, `cursor`, `name` | page of users |
+| `update_permissions` | client | `user_id`, `permissions` | null |
+| `change_password` | client | `user_id`, `current_password`, `new_password` | null |
+| `get_personal_access_tokens` | client | none | list of personal access tokens of the signed-in user |
+| `create_personal_access_token` | client | `name`, `expiry` | raw personal access token |
+| `delete_personal_access_token` | client | `name` | null |
+| `login_with_personal_access_token` | client | `token` | identity |
 | `get_metadata_changes` | client | `start`, `groups`, `limit` | metadata changes |
 | `get_connection_info` | client | none | connection info |
 | `get_cluster_metadata` | client | none | cluster metadata |
+| `retire_geo_origin` | client | `origin` | null |
 | `next` | reader | none | polled messages |
 | `next` | consumer | none | received message |
 
@@ -332,16 +361,20 @@ The argument forms are:
 
 | Argument | Forms |
 | --- | --- |
-| `message_expiry` | `never`, `server_default`, or microseconds |
+| `message_expiry`, `expiry` | `never`, `server_default`, or microseconds |
 | `max_topic_size` | `unlimited`, `server_default`, or bytes |
 | `partitioning` | `balanced`, `{partition_id: 0}` or `{messages_key: text}` |
 | `messages` | A list of `{id, payload}` or `{id, payload_hex}`, with optional `headers: [{key: {kind, value}, value: {kind, value}}]`. `id` is decimal text. |
-| `consumer` | `{consumer: 1}` or `{group: readers}`. Without it the consumer is `{consumer: 0}`, the default of the Rust SDK. |
+| `consumer` | `{consumer: 1}` or `{group: readers}`. `poll_messages` and `build_reader` can leave it out, and the consumer is then `{consumer: 0}`, the default of the Rust SDK. The offset and position methods require it. |
 | `strategy`, `start` | `first`, `last`, `next`, `{offset: 0}` or `{timestamp: microseconds}` |
+| `checkpoint` | `{message: N}`: the checkpoint of message N, counted from 0, of the last `poll_messages` answer of the same client. An SDK builds a checkpoint only from a read, so the agent keeps the last poll result of each client until `reset`. Once the agent answers a `cancel`, the cancelled poll changes no checkpoint. |
 | `commit` | `manual` (the default), `on_read`, or `after_processing`: a commit of each message once the caller takes the next one, and of the last one on close |
 | `reset` | Option keys to reset to their server defaults, such as `[max_topic_size]` |
 | `group` | The name of a consumer group that exists. `build_consumer` joins it and never creates it. The consumer builders of the SDKs take a group by its name. |
 | `scope` | `stream`, `topic` or `user` |
+| `compression` | `stored`, `deflated`, `bzip2`, `zstd`, `lzma` or `xz` |
+| `order`, `descending`, `limit`, `cursor`, `name` | A page query: `order` is `id` (the default) or `created`, `descending` is false by default, `limit` is 1 to the server maximum, `cursor` is the `next` text of the page before, and `name` keeps the entries whose name holds the text. Without `limit` the agent leaves the default of its SDK. |
+| `snapshot_types` | A list of `filesystem_overview`, `process_list`, `resource_usage`, `test`, `server_logs`, `server_config` or `all` |
 | `status` | `active` (the default) or `inactive` |
 | `permissions` | `{global: {manage_servers, read_servers, manage_users, read_users, manage_streams, read_streams, manage_topics, read_topics, poll_messages, send_messages}}`, each flag false by default. Without it the user has no permissions. |
 | `start` | `earliest`, `latest`, `{after: cursor}` or `{current: page token or null}`, with the cursor and the page token in their text forms |
@@ -388,13 +421,19 @@ Null and absent values:
   drops still needs `[]`.
 - `payload` is absent when the payload is not valid UTF-8. No other field of a form is ever absent.
 - `permissions` of a user is an object, or null for a user without permissions.
+- `expiry_at` of a personal access token is null for a token that never expires.
+- `user_id` of a client info is null for a client that has not signed in, and `iggy_server_semver` of the stats is
+  null for a version that is not a semantic version.
 - Every other field is never null, except where the metadata changes fixture has a null, such as `next`.
 
 - Field names follow the Rust SDK types.
 - Sizes are byte counts in `size_bytes`, and timestamps are microseconds.
 - Every u64 and u128 value is decimal text, because JavaScript and PHP round a JSON number above 2^53.
-  The u64 fields of the forms are `checksum`, `created_at`, `current_offset`, `messages_count`, `offset`,
-  `origin_timestamp`, `size_bytes` and `timestamp` (`RESULT_FIELDS` in `core/conformance/src/wire.rs`).
+  The u64 fields of the forms are `available_memory`, `checksum`, `created_at`, `current_offset`, `expiry_at`,
+  `free_disk_space`, `hits`, `memory_usage`, `messages_count`, `messages_size_bytes`, `misses`, `offset`,
+  `open_files_count`, `open_files_limit`, `origin_timestamp`, `read_bytes`, `run_time`, `size_bytes`, `start_time`,
+  `stored_offset`, `timestamp`, `total_disk_space`, `total_memory` and `written_bytes` (`RESULT_FIELDS` in
+  `core/conformance/src/wire.rs`).
   A message id is a u128, so it is decimal text too.
 - A message has `payload_hex`. If the payload is valid UTF-8, the message also has `payload` as text.
 - An option map uses the HTTP JSON form of `core/common/fixtures/resource_options.json`:
@@ -414,13 +453,34 @@ Null and absent values:
 | polled messages | `partition_id`, `current_offset`, `count`, `messages` |
 | message | `offset`, `id`, `timestamp`, `origin_timestamp`, `checksum`, `payload`, `payload_hex`, `headers` (`key`, `value`) |
 | consumer group | `id`, `name`, `partitions_count`, `members_count`, `members` (`id`, `partitions_count`, `partitions`) |
+| consumer group summary | `id`, `name`, `partitions_count`, `members_count` |
+| consumer offset | `partition_id`, `current_offset`, `stored_offset` |
 | raw reply | `payload_hex` |
 | option spec | `key`, `kind`, `updatable`, `resettable`, `secret`, `read_only`, `critical` |
 | user details | `id`, `username`, `status`, `created_at`, `permissions` (`global` only, or null), `options` |
+| user | `id`, `username`, `status`, `created_at`, `options` |
+| personal access token | `name`, `expiry_at` in microseconds |
+| raw personal access token | `token`, the secret that only the create returns |
 | received message | `partition_id`, `message` |
 | connection info | `server_address` |
+| client info | `client_id`, `user_id`, `address`, `transport`, `consumer_groups_count` |
+| client info details | the client info fields and `consumer_groups` (`stream_id`, `topic_id`, `group_id`) |
+| stats | the stats fields below the table |
+| snapshot | `payload_hex`, the archive that the server sent |
+| page | `items`, a list of the item form, and `next`, the cursor text of the next page or null on the last page |
 | cluster metadata | `name`, `nodes` (`replica_id`, `name`, `ip`, `endpoints` with `tcp`, `quic`, `http` and `websocket`, `role`, `status`). `role` is `leader` or `follower`, and `status` is the lowercase name of the node status, such as `healthy`. `ip` is the address that the node advertises to the client. |
 | metadata changes | The HTTP JSON form that `core/common/fixtures/metadata_changes.json` calls `expected` |
+
+The stats form has `process_id`, `cpu_usage`, `total_cpu_usage`, `memory_usage`, `total_memory`, `available_memory`,
+`run_time`, `start_time`, `read_bytes`, `written_bytes`, `messages_size_bytes`, `streams_count`, `topics_count`,
+`partitions_count`, `segments_count`, `messages_count`, `clients_count`, `consumer_groups_count`, `hostname`, `os_name`,
+`os_version`, `kernel_version`, `iggy_server_version`, `iggy_server_semver`, `cache_metrics`, `threads_count`,
+`free_disk_space`, `total_disk_space`, `open_files_count` and `open_files_limit`. Sizes are bytes, and `run_time` and
+`start_time` are microseconds. `cache_metrics` is a list in any order of `{stream_id, topic_id, partition_id, hits,
+misses, hit_ratio}`.
+
+The `transport` of a client info is `TCP`, `QUIC`, `HTTP`, `WebSocket`, `IPC` or `Unknown`. If an SDK spells these
+names another way, such as `tcp`, its agent writes them as the list gives them.
 
 A metadata changes answer writes its u64 fields as decimal text: `created_at`, `expiry`, `head_op`, `oldest_op`, `op`,
 `requested_op`, `retained_since`, `session`, `stream_created_op`, `timestamp`, `topic_created_op` and
@@ -474,10 +534,11 @@ milliseconds from the start of the task to its end:
 The time bounds of an `await` count `elapsed_ms`, so calls between the start and the await do not move them.
 
 Both sides write every u64 and u128 value of an argument or a result as decimal text, without a sign, padding or
-leading zeros. The u64 arguments are `deadline_ms`, `max_topic_size`, `max_wait_ms`, `message_expiry`, `offset`,
-`operation_id` and `timestamp`, as in `{offset: "7"}` (`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`).
-`message_expiry` and `max_topic_size` also take a keyword, which stays as it is. The orchestrator turns the text into
-numbers and back, so tests and captures keep a u64 as a number. It fails a result that has a number at a u64 field.
+leading zeros. The u64 arguments are `deadline_ms`, `expected_revision`, `expires_at_us`, `expiry`, `max_topic_size`,
+`max_wait_ms`, `message_expiry`, `offset`, `operation`, `operation_id` and `timestamp`, as in `{offset: "7"}`
+(`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`). `expiry`, `message_expiry` and `max_topic_size` also take a
+keyword, which stays as it is. The orchestrator turns the text into numbers and back, so tests and captures keep a u64
+as a number. It fails a result that has a number at a u64 field.
 The `id` and `elapsed_ms` of a line are JSON numbers, which stay far below 2^53.
 
 Rules for every agent:

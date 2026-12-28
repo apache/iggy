@@ -21,15 +21,19 @@ use crate::cluster_control::{ControlError, RequestKey};
 use crate::deployment::{self, Deployment, DeploymentError};
 use crate::ids::{ClusterLifetime, Digest, DiskIncarnation, NodeSlot, PlanGeneration};
 use crate::journal::{
-    ControlJournal, JournalEntry, JournalError, JournalState, PlanState, Terminal,
+    ControlJournal, JournalEntry, JournalError, JournalState, PlanState, Terminal, encode_frame,
+    single_frame,
 };
 use crate::migration::export::TransferError;
+use crate::migration::import::PartitionWork;
 use crate::migration::records::RecordError;
 use crate::restart::{COORDINATED_JOURNAL, CoordinatedPlan};
 use crate::rolling::RollingPlan;
 use crate::selection::{SelectionError, read_root_identity};
 use crate::supervisor::{SlotLaunch, SupervisorError};
-use iggy::prelude::{IggyError, MigrationDigest, MigrationId, MigrationOpening};
+use iggy::prelude::{
+    IggyError, MigrationDigest, MigrationId, MigrationOpening, MigrationSignature,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -38,8 +42,18 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
+use tokio::time::{Instant, sleep, timeout_at};
 use zeroize::Zeroizing;
 
+pub(super) const PAUSE_BUDGET: Duration = Duration::from_secs(60);
+// The source enforces the deadline on its own clock, so skew lengthens or shortens the pause.
+const CLOCK_SKEW_LIMIT: Duration = Duration::from_secs(15);
+const DECISION_ATTEMPTS: u32 = 8;
+const DECISION_BACKOFF: Duration = Duration::from_millis(250);
+const DECISION_BACKOFF_LIMIT: Duration = Duration::from_secs(4);
+const KEY_FORMAT: u32 = 1;
+const KEY_PAYLOAD_BYTES: usize = size_of::<u32>() + size_of::<u128>() + 32;
+const REVOCATION_FORMAT: u32 = 1;
 const POINTER: &str = "migration.guard";
 const DIRECTORY: &str = "migration";
 
@@ -52,6 +66,9 @@ pub enum Action {
     Resume,
     /// Cancel before the grant intent is durable.
     Abort,
+    /// Discard an undeliverable pending destination revocation after the
+    /// destination was wiped or rebuilt.
+    DiscardRevocation,
     /// Archive the source disks after verification.
     Retire,
 }
@@ -83,9 +100,7 @@ pub enum MigrationError {
     )]
     CaptureRejected(IggyError),
     /// The grant may already be committed, so an abort could contradict it.
-    #[error(
-        "the grant was already requested. Run resume to reconcile it and continue the migration"
-    )]
+    #[error("the source granted the migration. Run resume to complete the transfer")]
     GrantRequested,
     /// A local selector could not be verified.
     #[error(transparent)]
@@ -240,6 +255,61 @@ pub enum MigrationError {
     /// The remote outcome remains unknown and must be reconciled.
     #[error("the cluster has not confirmed the migration step. Resume to reconcile it")]
     Pending,
+    /// The pause deadline cannot bound the write pause.
+    #[error(transparent)]
+    Deadline(#[from] DeadlineRefusal),
+    /// The remaining work cannot fit the write pause.
+    #[error(
+        "the estimated pause of {estimated_ms} ms exceeds the {budget_ms} ms budget. Partition {stream}/{topic}/{partition} carries the most work with {suffix_bytes} suffix bytes and {readback_bytes} readback bytes. The source stays writable. Reduce its backlog and run resume"
+    )]
+    PauseBudget {
+        /// Stream id of the limiting partition.
+        stream: u32,
+        /// Topic id of the limiting partition.
+        topic: u32,
+        /// Partition id of the limiting partition.
+        partition: u32,
+        /// Sealed suffix bytes the limiting partition still has to copy.
+        suffix_bytes: u64,
+        /// Bytes the readback of the limiting partition verifies.
+        readback_bytes: u64,
+        /// Estimated pause for all partitions.
+        estimated_ms: u64,
+        /// The pause budget.
+        budget_ms: u64,
+    },
+}
+
+/// Why a pause deadline cannot bound the write pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeadlineRefusal {
+    /// A clock reads zero, or the recorded deadline is missing or zero.
+    #[error("the pause deadline or a clock reading is zero")]
+    Zero,
+    /// The deadline does not fit the clock range.
+    #[error("the pause deadline overflows the clock range")]
+    Overflow,
+    /// The host and the source primary disagree on the time.
+    #[error(
+        "the host clock differs from the source primary by {skew_ms} ms, above the {limit_ms} ms limit"
+    )]
+    Skewed {
+        /// Measured difference.
+        skew_ms: u64,
+        /// Largest accepted difference.
+        limit_ms: u64,
+    },
+    /// The host clock reads earlier than the instant the seal was sent.
+    #[error(
+        "the host clock moved back or differs from the sealing host. {remaining_ms} ms remain, more than the whole budget"
+    )]
+    RolledBack {
+        /// Time left before the deadline on this clock.
+        remaining_ms: u64,
+    },
+    /// The original deadline passed.
+    #[error("the pause deadline passed")]
+    Elapsed,
 }
 
 pub(super) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> MigrationError + '_ {
@@ -348,6 +418,30 @@ pub(super) fn history(path: &Path) -> Result<JournalState<Transfer>> {
     Ok(Journal::inspect(path)?)
 }
 
+/// Report a damaged journal suffix without advancing ownership.
+///
+/// # Errors
+/// Returns the first invalid checkpoint or unreadable file.
+pub fn diagnostic(deployment: &Deployment) -> Result<Option<String>> {
+    Ok(Journal::inspect_prefix(&deployment.journal.join(DIRECTORY))?.diagnostic())
+}
+
+/// Return the newest transfer and any damaged-suffix diagnostic from the
+/// verified prefix of the migration journal.
+///
+/// # Errors
+/// Returns the first invalid checkpoint or unreadable file.
+pub fn status_prefix(deployment: &Deployment) -> Result<(Option<impl Serialize>, Option<String>)> {
+    let path = deployment.journal.join(DIRECTORY);
+    if !path.try_exists().map_err(io_at(&path))? {
+        return Ok((None::<Plan>, None));
+    }
+    let inspected = Journal::inspect_prefix(&path)?;
+    let diagnostic = inspected.diagnostic();
+    let latest = inspected.state().latest_plan().cloned();
+    Ok((latest, diagnostic))
+}
+
 /// Return the newest transfer for structured status output.
 ///
 /// # Errors
@@ -369,25 +463,30 @@ pub fn summary(deployment: &Deployment) -> Result<Option<String>> {
     if !path.try_exists().map_err(io_at(&path))? {
         return Ok(None);
     }
-    Ok(Journal::inspect(&path)?.latest_plan().map(|plan| {
-        let step = plan
-            .migration
-            .last()
-            .map_or("accepted", |last| <&'static str>::from(last.intent.effect));
-        let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
-            " Capture did not start. Both reservations are released."
-        } else if plan.outstanding_migration().is_some() {
-            " Outcome pending. Run resume to reconcile it."
-        } else {
-            ""
-        };
-        format!(
-            "Migration {} generation {} is {}. Latest step {step}.{pending}",
-            plan.plan.id,
-            plan.generation.0,
-            plan.status()
-        )
-    }))
+    let Some(plan) = Journal::inspect(&path)?.latest_plan().cloned() else {
+        return Ok(None);
+    };
+    let step = plan
+        .migration
+        .last()
+        .map_or("accepted", |last| <&'static str>::from(last.intent.effect));
+    let pending = if plan.not_started() && plan.terminal == Some(Terminal::Cancelled) {
+        " Capture did not start. Both reservations are released."
+    } else if revocation_pending(&path, &plan)? {
+        " Destination revocation pending. Run resume to deliver it, or migrate --discard-revocation if the destination was wiped."
+    } else if plan.outstanding_migration().is_some() && plan.migration_prepared {
+        " Not sent yet. Run resume to continue it."
+    } else if plan.outstanding_migration().is_some() {
+        " Outcome pending. Run resume to reconcile it."
+    } else {
+        ""
+    };
+    Ok(Some(format!(
+        "Migration {} generation {} is {}. Latest step {step}.{pending}",
+        plan.plan.id,
+        plan.generation.0,
+        plan.status()
+    )))
 }
 
 /// Find the operation of the last verified destination.
@@ -484,6 +583,9 @@ fn check_available(directory: &Path, start: Option<(&Deployment, NodeSlot)>) -> 
         return Err(MigrationError::Reserved);
     }
     if (source || target) && cancelled {
+        if target && start.is_none() && revocation_pending(&guard.journal, plan)? {
+            return Err(MigrationError::Reserved);
+        }
         return Ok(());
     }
     if let Some((deployment, slot)) = start
@@ -545,29 +647,10 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
         source_link: None,
         target_link: None,
     };
-    if matches!(action, Action::Abort | Action::Resume) {
-        if journal.state().open_plan().is_none() {
-            return if matches!(action, Action::Resume) {
-                terminal(&journal)
-            } else {
-                Err(MigrationError::Missing)
-            };
-        }
-        if matches!(action, Action::Resume) && finish_released(&mut journal, source_input)? {
-            return Ok(Terminal::Completed);
-        }
-        let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
-        let abort =
-            matches!(action, Action::Abort) || plan.cancel_requested || plan.requires_abort();
-        if abort || plan.needs_certificate() {
-            if plan.plan.source_input != source_input {
-                return Err(MigrationError::InputChanged(source_path.to_owned()));
-            }
-            Box::pin(drive(&mut journal, &mut world, abort)).await?;
-            if abort {
-                return terminal(&journal);
-            }
-        }
+    if let Some(done) =
+        resume_source(source_path, source_input, &action, &mut journal, &mut world).await?
+    {
+        return Ok(done);
     }
     let previous = journal.state().latest_plan();
     let config = migration_config(&action, &source, &journal)?;
@@ -576,7 +659,14 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
     let resumed = previous.filter(|_| matches!(action, Action::Resume));
     let retiring =
         matches!(action, Action::Retire) || resumed.is_some_and(|plan| plan.plan.retire.is_some());
-    validate_paths(&source, &destination, retiring, resumed)?;
+    let after_open = resumed.is_some_and(|plan| {
+        plan.granted()
+            && plan
+                .migration
+                .iter()
+                .any(|step| step.intent.effect == MigrationEffect::Open)
+    });
+    validate_paths(&source, &destination, retiring || after_open, resumed)?;
     let target_lock = if retiring {
         None
     } else {
@@ -600,7 +690,10 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
         .await?;
     } else {
         let plan = previous.ok_or(MigrationError::Missing)?;
-        if source_input != plan.plan.source_input || (!retiring && inputs != plan.plan.inputs) {
+        if source_input != plan.plan.source_input
+            || (!retiring && !after_open && inputs != plan.plan.inputs)
+            || (after_open && destination.journal != plan.plan.target_journal)
+        {
             return Err(MigrationError::Changed(
                 "the migration settings or deployment files differ from the journal",
             ));
@@ -614,8 +707,84 @@ pub async fn execute(source_path: &Path, action: Action) -> Result<Terminal> {
         settings: &settings,
         lock: target_lock,
     });
+    if after_open
+        && let Some(opening) = journal.state().open_plan()
+        && inputs != opening.plan.inputs
+    {
+        world.verify_opened(opening).await?;
+    }
     Box::pin(drive(&mut journal, &mut world, false)).await?;
     terminal(&journal)
+}
+
+async fn resume_source(
+    source_path: &Path,
+    source_input: Digest,
+    action: &Action,
+    journal: &mut Journal,
+    world: &mut live::Deployments<'_>,
+) -> Result<Option<Terminal>> {
+    if matches!(action, Action::DiscardRevocation) {
+        if let Some(open) = journal.state().open_plan() {
+            return Err(MigrationError::PlanOpen {
+                kind: "migration",
+                generation: open.generation,
+            });
+        }
+        let plan = journal
+            .state()
+            .latest_plan()
+            .ok_or(MigrationError::Missing)?;
+        if plan.plan.source_input != source_input {
+            return Err(MigrationError::InputChanged(source_path.to_owned()));
+        }
+        if plan.terminal != Some(Terminal::Cancelled) {
+            return Err(MigrationError::Missing);
+        }
+        let revocation = read_revocation(journal.directory(), plan)?
+            .filter(|record| record.state == RevocationState::Pending)
+            .ok_or(MigrationError::Missing)?;
+        remove_signing_key(journal.directory(), plan.plan.id)?;
+        save_revocation(
+            journal.directory(),
+            plan,
+            &Revocation {
+                state: RevocationState::Discarded,
+                ..revocation
+            },
+        )?;
+        return Ok(Some(Terminal::Cancelled));
+    }
+    if matches!(action, Action::Abort | Action::Resume) {
+        if journal.state().open_plan().is_none() {
+            return if matches!(action, Action::Resume) {
+                if let Some(plan) = journal.state().latest_plan()
+                    && revocation_pending(journal.directory(), plan)?
+                {
+                    world.revoke_target(plan).await?;
+                }
+                terminal(journal).map(Some)
+            } else {
+                Err(MigrationError::Missing)
+            };
+        }
+        if matches!(action, Action::Resume) && finish_released(journal, source_input)? {
+            return Ok(Some(Terminal::Completed));
+        }
+        let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
+        let abort =
+            matches!(action, Action::Abort) || plan.cancel_requested || plan.requires_abort();
+        if abort || plan.needs_certificate() {
+            if plan.plan.source_input != source_input {
+                return Err(MigrationError::InputChanged(source_path.to_owned()));
+            }
+            Box::pin(drive(journal, world, abort)).await?;
+            if abort {
+                return terminal(journal).map(Some);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn migration_config(action: &Action, source: &Deployment, journal: &Journal) -> Result<PathBuf> {
@@ -636,11 +805,21 @@ fn migration_config(action: &Action, source: &Deployment, journal: &Journal) -> 
     fs::canonicalize(path).map_err(io_at(path))
 }
 
+pub(super) fn aborted_destination(plan: &Plan) -> Result<Deployment> {
+    let (settings, _) = Settings::load(&plan.plan.config)?;
+    let target = Deployment::load(&settings.destination)?;
+    if target.journal != plan.plan.target_journal {
+        return Err(MigrationError::Reserved);
+    }
+    Ok(target)
+}
+
 fn finish_released(journal: &mut Journal, source_input: Digest) -> Result<bool> {
     let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
     if plan.verified().is_none() || plan.plan.source_input != source_input {
         return Ok(false);
     }
+    remove_signing_key(journal.directory(), plan.plan.id)?;
     let destination = DeploymentJournal::inspect(&plan.plan.target_journal)?;
     if !release_recorded(journal.directory(), plan, &destination)? {
         return Ok(false);
@@ -755,10 +934,25 @@ fn next_generation(source: &Deployment, state: &JournalState<Transfer>) -> Resul
     Ok(next.max(PlanGeneration(successor)))
 }
 
+pub(super) fn remove_signing_key(directory: &Path, id: MigrationId) -> Result<()> {
+    let path = directory.join(format!("{id}.key"));
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_at(&path)(error)),
+    }
+    sync_directory(directory)
+}
+
 fn create_signing_key(directory: &Path, id: MigrationId) -> Result<MigrationDigest> {
     let mut seed = Zeroizing::new([0; 32]);
     getrandom::fill(seed.as_mut()).map_err(MigrationError::Random)?;
     let verification_key = MigrationOpening::verification_key(&seed)?;
+    let mut payload = Zeroizing::new(Vec::with_capacity(KEY_PAYLOAD_BYTES));
+    payload.extend_from_slice(&KEY_FORMAT.to_le_bytes());
+    payload.extend_from_slice(&u128::from(id).to_le_bytes());
+    payload.extend_from_slice(seed.as_ref());
+    let record = Zeroizing::new(encode_frame(&payload)?);
     let path = directory.join(format!("{id}.key"));
     let mut file = File::options()
         .write(true)
@@ -766,7 +960,7 @@ fn create_signing_key(directory: &Path, id: MigrationId) -> Result<MigrationDige
         .mode(0o600)
         .open(&path)
         .map_err(io_at(&path))?;
-    file.write_all(seed.as_ref())
+    file.write_all(&record)
         .and_then(|()| file.sync_all())
         .map_err(io_at(&path))?;
     sync_directory(directory)?;
@@ -782,10 +976,25 @@ pub(super) fn signing_key(directory: &Path, transfer: &Transfer) -> Result<Zeroi
             io_at(&path)(error)
         }
     })?);
+    let payload = single_frame(&bytes)
+        .filter(|payload| payload.len() == KEY_PAYLOAD_BYTES)
+        .ok_or(MigrationError::Changed(
+            "the signing key record is torn, damaged or of another length",
+        ))?;
+    let (format, rest) = payload.split_at(size_of::<u32>());
+    let (id, seed) = rest.split_at(size_of::<u128>());
+    if format != KEY_FORMAT.to_le_bytes() {
+        return Err(MigrationError::Changed(
+            "the signing key record has an unknown format",
+        ));
+    }
+    if id != u128::from(transfer.id).to_le_bytes() {
+        return Err(MigrationError::Changed(
+            "the signing key record belongs to another migration",
+        ));
+    }
     let seed = Zeroizing::new(
-        bytes
-            .as_slice()
-            .try_into()
+        <[u8; 32]>::try_from(seed)
             .map_err(|_| MigrationError::Changed("the signing key has the wrong length"))?,
     );
     if MigrationOpening::verification_key(&seed)? != transfer.verification_key {
@@ -794,6 +1003,124 @@ pub(super) fn signing_key(directory: &Path, transfer: &Transfer) -> Result<Zeroi
         ));
     }
     Ok(seed)
+}
+
+/// Whether a signed destination revocation still waits for delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RevocationState {
+    /// Signed and archived, not yet accepted by the destination.
+    Pending,
+    /// The destination recorded the abort.
+    Delivered,
+    /// Discarded by the operator after the destination was wiped or rebuilt.
+    Discarded,
+}
+
+/// The signed abort that refuses an obsolete opening on the destination, or a
+/// pending lookup by request id for a dispatched `Close` whose reply was lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Revocation {
+    format: u32,
+    migration: MigrationId,
+    generation: PlanGeneration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_request: Option<RequestKey>,
+    pub state: RevocationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<MigrationSignature>,
+}
+
+pub(super) fn save_revocation(directory: &Path, plan: &Plan, record: &Revocation) -> Result<()> {
+    archive(
+        &revocation_path(directory, plan),
+        &encode_frame(&serde_json::to_vec(record)?)?,
+    )
+}
+
+pub(super) fn write_revocation(
+    directory: &Path,
+    plan: &Plan,
+    state: RevocationState,
+    signature: MigrationSignature,
+) -> Result<()> {
+    let record = Revocation {
+        format: REVOCATION_FORMAT,
+        migration: plan.plan.id,
+        generation: plan.generation,
+        operation: Some(plan.target_operation()?),
+        close_request: None,
+        state,
+        signature: Some(signature),
+    };
+    save_revocation(directory, plan, &record)
+}
+
+pub(super) fn write_close_revocation(
+    directory: &Path,
+    plan: &Plan,
+    close_request: RequestKey,
+    operation: Option<u64>,
+    state: RevocationState,
+    signature: Option<MigrationSignature>,
+) -> Result<()> {
+    let record = Revocation {
+        format: REVOCATION_FORMAT,
+        migration: plan.plan.id,
+        generation: plan.generation,
+        operation,
+        close_request: Some(close_request),
+        state,
+        signature,
+    };
+    save_revocation(directory, plan, &record)
+}
+
+pub(super) fn read_revocation(directory: &Path, plan: &Plan) -> Result<Option<Revocation>> {
+    let path = revocation_path(directory, plan);
+    if !path.try_exists().map_err(io_at(&path))? {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).map_err(io_at(&path))?;
+    let record: Revocation = serde_json::from_slice(single_frame(&bytes).ok_or(
+        MigrationError::Changed("the revocation record is torn or damaged"),
+    )?)?;
+    if record.format != REVOCATION_FORMAT {
+        return Err(MigrationError::Changed(
+            "the revocation record has an unknown format",
+        ));
+    }
+    if record.migration != plan.plan.id || record.generation != plan.generation {
+        return Err(MigrationError::Changed(
+            "the revocation record belongs to another transfer",
+        ));
+    }
+    let valid = plan.target_operation().map_or_else(
+        |_| {
+            plan.dispatched_close_request()
+                .is_some_and(|close_request| {
+                    record.close_request == Some(close_request)
+                        && record.operation.is_some() == record.signature.is_some()
+                })
+        },
+        |operation| {
+            record.operation == Some(operation)
+                && record.close_request.is_none()
+                && record.signature.is_some()
+        },
+    );
+    if !valid {
+        return Err(MigrationError::Changed(
+            "the revocation record belongs to another transfer",
+        ));
+    }
+    Ok(Some(record))
+}
+
+fn revocation_path(directory: &Path, plan: &Plan) -> PathBuf {
+    directory.join(format!("g{}.revocation", plan.generation.0))
 }
 
 fn lock(deployment: &Deployment) -> Result<ControlJournal<RollingPlan>> {
@@ -1043,7 +1370,7 @@ pub(super) fn archive(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(parent)
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(io_at(path))
@@ -1054,90 +1381,62 @@ pub(super) async fn drive(
     world: &mut impl World,
     abort: bool,
 ) -> Result<()> {
+    let mut limit = None;
+    let mut copy_checked = false;
     loop {
         let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
         let generation = plan.generation;
-        if abort && plan.grant_requested() {
+        if abort && plan.granted() {
             return Err(MigrationError::GrantRequested);
         }
         if abort && plan.plan.retire.is_some() {
             return Err(MigrationRefusal.into());
         }
+        let paused = !plan.cancel_requested
+            && !plan.outcomes().any(|outcome| {
+                matches!(
+                    outcome,
+                    MigrationOutcome::Granted(_) | MigrationOutcome::Aborted(_)
+                )
+            });
+        if paused && let Some(seal) = plan.seal_intent() {
+            let spent = match pause_remaining(seal.deadline_us, now()?) {
+                Ok(remaining)
+                    if *limit.get_or_insert_with(|| Instant::now() + remaining)
+                        > Instant::now() =>
+                {
+                    None
+                }
+                Ok(_) => Some(DeadlineRefusal::Elapsed),
+                Err(refusal) => Some(refusal),
+            };
+            if let Some(refusal) = spent {
+                tracing::warn!(%refusal, "The write pause budget is spent. Requesting a source abort");
+                let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
+                continue;
+            }
+        }
         if (abort || plan.requires_abort()) && !plan.cancel_requested {
             let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
             continue;
         }
-        let intent = if let Some(intent) = plan.outstanding_migration() {
-            intent.clone()
-        } else {
-            let next = if plan.plan.retire.is_some() && plan.migration.is_empty() {
-                Some(MigrationEffect::Retire)
-            } else {
-                MigrationEffect::next(&plan.migration, plan.cancel_requested)?
-            };
-            let Some(effect) = next else {
-                if plan.verified().is_some() {
-                    world.release_target(plan)?;
-                }
-                let _sequence = journal.append(if plan.cancel_requested {
-                    JournalEntry::CancellationApplied { generation }
-                } else {
-                    JournalEntry::PlanCompleted { generation }
-                })?;
-                return Ok(());
-            };
-            if effect == MigrationEffect::SelectTarget && world.source_only() {
-                return Ok(());
-            }
-            if effect == MigrationEffect::Grant {
-                // A durable grant intent rules out abort even if the opening key is lost.
-                drop(signing_key(journal.directory(), &plan.plan)?);
-            }
-            let expected_revision = if effect == MigrationEffect::Capture {
-                Some(world.capture_revision(plan).await?)
-            } else {
-                None
-            };
-            let intent = MigrationIntent {
-                expected_revision,
-                generation,
-                step: plan.next_migration_step(),
-                request: RequestKey::generate()?,
-                effect,
-            };
-            let _sequence = journal.append(JournalEntry::MigrationIntended(intent.clone()))?;
-            intent
+        let Some(intent) = next_intent(journal, world, &mut limit, &mut copy_checked).await? else {
+            return Ok(());
         };
         let recorded = journal.state().open_plan().ok_or(MigrationError::Missing)?;
-        let outcome = if recorded.cancel_requested
-            && intent.effect.is_disruptive()
-            && !matches!(
-                intent.effect,
-                MigrationEffect::Reserve | MigrationEffect::Capture
-            ) {
-            MigrationOutcome::Withheld
+        let outcome = if let Some(outcome) = recorded.withheld(intent.effect) {
+            outcome
         } else {
-            match world.perform(recorded, &intent).await {
-                Err(MigrationError::CaptureRejected(error))
-                    if intent.effect == MigrationEffect::Capture =>
-                {
-                    let cancelling = recorded.cancel_requested;
-                    let _recorded = journal.append(JournalEntry::MigrationFinished {
-                        generation,
-                        step: intent.step,
-                        outcome: MigrationOutcome::NotStarted,
-                    })?;
-                    if !cancelling {
-                        let _requested =
-                            journal.append(JournalEntry::CancelRequested { generation })?;
-                    }
-                    let _finished =
-                        journal.append(JournalEntry::CancellationApplied { generation })?;
-                    return Err(MigrationError::CaptureRejected(error));
-                }
-                other => other?,
-            }
+            let Some(outcome) =
+                execute_intent(journal, world, generation, &intent, paused, limit).await?
+            else {
+                continue;
+            };
+            outcome
         };
+        if intent.effect == MigrationEffect::Copy && matches!(outcome, MigrationOutcome::Copied) {
+            copy_checked = true;
+        }
         let _sequence = journal.append(JournalEntry::MigrationFinished {
             generation,
             step: intent.step,
@@ -1146,7 +1445,294 @@ pub(super) async fn drive(
     }
 }
 
+async fn execute_intent(
+    journal: &mut Journal,
+    world: &mut impl World,
+    generation: PlanGeneration,
+    intent: &MigrationIntent,
+    paused: bool,
+    limit: Option<Instant>,
+) -> Result<Option<MigrationOutcome>> {
+    let before = journal.state().open_plan().ok_or(MigrationError::Missing)?;
+    let uncertain = !before.migration_prepared;
+    if before.migration_prepared && !(before.cancel_requested && intent.effect.is_disruptive()) {
+        let _sequence = journal.append(JournalEntry::MigrationDispatched {
+            generation,
+            step: intent.step,
+        })?;
+    }
+    let current = journal.state().open_plan().ok_or(MigrationError::Missing)?;
+    let started = Instant::now();
+    let reconcile = uncertain
+        && matches!(
+            intent.effect,
+            MigrationEffect::Grant | MigrationEffect::Abort
+        );
+    let performing = async {
+        if reconcile && let Some(outcome) = settle_decision(&mut *world, current).await? {
+            return Ok(outcome);
+        }
+        world.perform(current, intent).await
+    };
+    let result = if paused && let Some(deadline) = limit {
+        let Ok(result) = timeout_at(deadline, performing).await else {
+            let _sequence = journal.append(JournalEntry::CancelRequested { generation })?;
+            return Ok(None);
+        };
+        result
+    } else {
+        performing.await
+    };
+    tracing::info!(
+        effect = ?intent.effect,
+        elapsed_ms = started.elapsed().as_millis(),
+        success = result.is_ok(),
+        "Migration step finished"
+    );
+    match result {
+        Err(MigrationError::CaptureRejected(error))
+            if intent.effect == MigrationEffect::Capture =>
+        {
+            let cancelling = current.cancel_requested;
+            let id = current.plan.id;
+            let _recorded = journal.append(JournalEntry::MigrationFinished {
+                generation,
+                step: intent.step,
+                outcome: MigrationOutcome::NotStarted,
+            })?;
+            if !cancelling {
+                let _requested = journal.append(JournalEntry::CancelRequested { generation })?;
+            }
+            remove_signing_key(journal.directory(), id)?;
+            let _finished = journal.append(JournalEntry::CancellationApplied { generation })?;
+            Err(MigrationError::CaptureRejected(error))
+        }
+        Err(error) if error.should_abort(intent.effect) => {
+            tracing::warn!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
+            Ok(Some(MigrationOutcome::Withheld))
+        }
+        other => other.map(Some),
+    }
+}
+
+async fn next_intent(
+    journal: &mut Journal,
+    world: &mut impl World,
+    limit: &mut Option<Instant>,
+    copy_checked: &mut bool,
+) -> Result<Option<MigrationIntent>> {
+    let plan = journal.state().open_plan().ok_or(MigrationError::Missing)?;
+    let generation = plan.generation;
+    if let Some(intent) = plan.outstanding_migration() {
+        return Ok(Some(intent.clone()));
+    }
+
+    let next = if plan.plan.retire.is_some() && plan.migration.is_empty() {
+        Some(MigrationEffect::Retire)
+    } else {
+        MigrationEffect::next(&plan.migration, plan.cancel_requested)?
+    };
+    let Some(effect) = next else {
+        if plan.cancel_requested
+            && plan.target_operation().is_err()
+            && let Some(close_request) = plan.dispatched_close_request()
+            && read_revocation(journal.directory(), plan)?.is_none()
+        {
+            write_close_revocation(
+                journal.directory(),
+                plan,
+                close_request,
+                None,
+                RevocationState::Pending,
+                None,
+            )?;
+        }
+        if plan.plan.retire.is_none() && !revocation_needs_signing_key(journal.directory(), plan)? {
+            remove_signing_key(journal.directory(), plan.plan.id)?;
+        }
+        if plan.verified().is_some() {
+            world.release_target(plan)?;
+        }
+        let _sequence = journal.append(if plan.cancel_requested {
+            JournalEntry::CancellationApplied { generation }
+        } else {
+            JournalEntry::PlanCompleted { generation }
+        })?;
+        return Ok(None);
+    };
+    if effect == MigrationEffect::SelectTarget && world.source_only() {
+        return Ok(None);
+    }
+    if effect == MigrationEffect::Grant {
+        drop(signing_key(journal.directory(), &plan.plan)?);
+    }
+    let expected_revision = if effect == MigrationEffect::Capture {
+        Some(world.capture_revision(plan).await?)
+    } else {
+        None
+    };
+    let deadline_us = if effect == MigrationEffect::Seal {
+        let initial = seal_deadline(now()?, world.source_clock(plan).await?)?;
+        let deadline = if *copy_checked {
+            initial
+        } else {
+            world.prepare_seal(plan).await?;
+            *copy_checked = true;
+            seal_deadline(now()?, world.source_clock(plan).await?)?
+        };
+        *limit = Some(Instant::now() + PAUSE_BUDGET);
+        Some(deadline)
+    } else {
+        None
+    };
+    let intent = MigrationIntent {
+        deadline_us,
+        expected_revision,
+        generation,
+        step: plan.next_migration_step(),
+        request: RequestKey::generate()?,
+        effect,
+    };
+    let _sequence = journal.append(JournalEntry::MigrationPrepared(intent.clone()))?;
+    Ok(Some(intent))
+}
+
+/// The original pause deadline in Unix microseconds for a seal sent at `local`,
+/// refused when the source primary's clock disagrees beyond the skew limit.
+fn seal_deadline(local: Duration, source: Duration) -> std::result::Result<u64, DeadlineRefusal> {
+    if local.is_zero() || source.is_zero() {
+        return Err(DeadlineRefusal::Zero);
+    }
+    let skew = local.abs_diff(source);
+    if skew > CLOCK_SKEW_LIMIT {
+        return Err(DeadlineRefusal::Skewed {
+            skew_ms: u64::try_from(skew.as_millis()).unwrap_or(u64::MAX),
+            limit_ms: u64::try_from(CLOCK_SKEW_LIMIT.as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+    let end = local
+        .checked_add(PAUSE_BUDGET)
+        .ok_or(DeadlineRefusal::Overflow)?;
+    u64::try_from(end.as_micros()).map_err(|_| DeadlineRefusal::Overflow)
+}
+
+/// The pause budget left before `deadline_us` on the host clock at `local`.
+fn pause_remaining(
+    deadline_us: Option<u64>,
+    local: Duration,
+) -> std::result::Result<Duration, DeadlineRefusal> {
+    let deadline = deadline_us
+        .filter(|deadline| *deadline != 0)
+        .map(Duration::from_micros)
+        .ok_or(DeadlineRefusal::Zero)?;
+    let remaining = deadline
+        .checked_sub(local)
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(DeadlineRefusal::Elapsed)?;
+    if remaining > PAUSE_BUDGET {
+        return Err(DeadlineRefusal::RolledBack {
+            remaining_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+    Ok(remaining)
+}
+
+/// Read the committed source decision of a step whose reply may be lost.
+/// Retry an unknown source with bounded backoff and infer nothing from a failure.
+async fn settle_decision(world: &mut impl World, plan: &Plan) -> Result<Option<MigrationOutcome>> {
+    let mut delay = DECISION_BACKOFF;
+    let mut attempt = 1;
+    loop {
+        match world.source_decision(plan).await {
+            Ok(decision) => return Ok(decision),
+            Err(error) if attempt < DECISION_ATTEMPTS && error.source_unknown() => {
+                tracing::warn!(%error, attempt, "The source decision is unknown. Querying again");
+                sleep(delay).await;
+                delay = delay.saturating_mul(2).min(DECISION_BACKOFF_LIMIT);
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Check that the work measured before sealing fits the pause budget.
+///
+/// # Errors
+/// [`MigrationError::PauseBudget`] naming the partition with the most pause work.
+pub(super) fn check_pause_estimate(
+    measured: Duration,
+    work: &[PartitionWork],
+    budget: Duration,
+) -> Result<()> {
+    let sampled = work.iter().fold(0u64, |total, entry| {
+        total
+            .saturating_add(entry.readback_bytes)
+            .saturating_add(entry.suffix_bytes)
+    });
+    let required = work.iter().fold(0u64, |total, entry| {
+        total.saturating_add(entry.pause_bytes())
+    });
+    let estimated = measured
+        .as_nanos()
+        .saturating_mul(u128::from(required))
+        .checked_div(u128::from(sampled.max(1)))
+        .unwrap_or(u128::MAX);
+    if estimated < budget.as_nanos() {
+        return Ok(());
+    }
+    let Some(limiting) = work.iter().max_by_key(|entry| entry.pause_bytes()) else {
+        return Ok(());
+    };
+    Err(MigrationError::PauseBudget {
+        stream: limiting.key.stream.0,
+        topic: limiting.key.topic.0,
+        partition: limiting.key.partition.0,
+        suffix_bytes: limiting.suffix_bytes,
+        readback_bytes: limiting.readback_bytes,
+        estimated_ms: u64::try_from(estimated / 1_000_000).unwrap_or(u64::MAX),
+        budget_ms: u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 impl MigrationError {
+    const fn source_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable { .. } | Self::Pending | Self::Client(_)
+        )
+    }
+
+    fn should_abort(&self, effect: MigrationEffect) -> bool {
+        if effect == MigrationEffect::Export {
+            return matches!(
+                self,
+                Self::Transfer(
+                    TransferError::RangeConflict { .. }
+                        | TransferError::Client(
+                            IggyError::HistoryUnavailable
+                                | IggyError::ClusterMigrationUnsupportedProfile
+                        )
+                )
+            );
+        }
+        matches!(
+            effect,
+            MigrationEffect::Seal
+                | MigrationEffect::Finish
+                | MigrationEffect::Prepare
+                | MigrationEffect::Fence
+        ) && (matches!(
+            self,
+            Self::Changed(_) | Self::InputChanged(_) | Self::Transfer(_)
+        ) || matches!(
+            self,
+            Self::Client(
+                IggyError::ClusterOperationFinished | IggyError::ClusterMigrationUnsupportedProfile
+            )
+        ))
+    }
+
     pub(super) const fn from_capture(error: IggyError) -> Self {
         if matches!(
             error,
@@ -1166,17 +1752,66 @@ impl MigrationError {
 }
 
 impl Plan {
+    fn seal_intent(&self) -> Option<&MigrationIntent> {
+        self.migration
+            .iter()
+            .map(|step| &step.intent)
+            .find(|intent| intent.effect == MigrationEffect::Seal)
+    }
+
+    /// The local outcome of a step that cancellation keeps from sending.
+    const fn withheld(&self, effect: MigrationEffect) -> Option<MigrationOutcome> {
+        if !self.cancel_requested || !effect.is_disruptive() {
+            return None;
+        }
+        match effect {
+            // Reserve only reconciles existing guards once cancellation is requested.
+            MigrationEffect::Reserve => None,
+            MigrationEffect::Capture if self.migration_prepared => {
+                Some(MigrationOutcome::NotStarted)
+            }
+            // A capture or grant that may have been sent must be read back from the source.
+            MigrationEffect::Capture | MigrationEffect::Grant if !self.migration_prepared => None,
+            MigrationEffect::Capture
+            | MigrationEffect::Export
+            | MigrationEffect::Close
+            | MigrationEffect::Copy
+            | MigrationEffect::Seal
+            | MigrationEffect::Finish
+            | MigrationEffect::Prepare
+            | MigrationEffect::Fence
+            | MigrationEffect::Grant
+            | MigrationEffect::Abort
+            | MigrationEffect::Attest
+            | MigrationEffect::SelectSource
+            | MigrationEffect::SelectTarget
+            | MigrationEffect::Open
+            | MigrationEffect::Verify
+            | MigrationEffect::Retire => Some(MigrationOutcome::Withheld),
+        }
+    }
+
     fn grant_requested(&self) -> bool {
         self.migration
             .iter()
             .any(|step| step.intent.effect == MigrationEffect::Grant)
     }
 
+    fn granted(&self) -> bool {
+        self.outcomes()
+            .any(|value| matches!(value, MigrationOutcome::Granted(_)))
+    }
+
     fn requires_abort(&self) -> bool {
         self.not_started()
-            || self
-                .outcomes()
-                .any(|outcome| matches!(outcome, MigrationOutcome::CaptureAborting(_)))
+            || self.outcomes().any(|outcome| {
+                matches!(
+                    outcome,
+                    MigrationOutcome::CaptureAborting(_)
+                        | MigrationOutcome::Withheld
+                        | MigrationOutcome::Aborted(_)
+                ) && !self.granted()
+            })
     }
 
     fn not_started(&self) -> bool {
@@ -1222,6 +1857,13 @@ impl Plan {
             .ok_or(MigrationError::Missing)
     }
 
+    pub(super) fn dispatched_close_request(&self) -> Option<RequestKey> {
+        self.migration
+            .iter()
+            .find(|step| step.intent.effect == MigrationEffect::Close && step.dispatched)
+            .map(|step| step.intent.request)
+    }
+
     fn verified(&self) -> Option<Duration> {
         self.outcomes().find_map(|outcome| {
             let MigrationOutcome::Verified(time) = outcome else {
@@ -1232,14 +1874,41 @@ impl Plan {
     }
 }
 
+fn revocation_needs_signing_key(directory: &Path, plan: &Plan) -> Result<bool> {
+    if plan.target_operation().is_ok() || plan.dispatched_close_request().is_none() {
+        return Ok(false);
+    }
+    Ok(read_revocation(directory, plan)?.is_some_and(|record| {
+        record.state == RevocationState::Pending && record.signature.is_none()
+    }))
+}
+
+fn revocation_pending(directory: &Path, plan: &Plan) -> Result<bool> {
+    if plan.terminal != Some(Terminal::Cancelled)
+        || (plan.target_operation().is_err() && plan.dispatched_close_request().is_none())
+    {
+        return Ok(false);
+    }
+    Ok(read_revocation(directory, plan)?
+        .is_some_and(|record| record.state == RevocationState::Pending))
+}
+
 /// Check whether the migration journal holds an unfinished plan.
 ///
 /// # Errors
 /// Returns the first journal, deployment or migration failure.
 pub fn pending(deployment: &Deployment) -> Result<bool> {
     let directory = deployment.journal.join(DIRECTORY);
-    Ok(directory.try_exists().map_err(io_at(&directory))?
-        && Journal::inspect(&directory)?.open_plan().is_some())
+    if !directory.try_exists().map_err(io_at(&directory))? {
+        return Ok(false);
+    }
+    let state = Journal::inspect(&directory)?;
+    if state.open_plan().is_some() {
+        return Ok(true);
+    }
+    state
+        .latest_plan()
+        .map_or(Ok(false), |plan| revocation_pending(&directory, plan))
 }
 
 #[cfg(test)]

@@ -1,0 +1,177 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An SDK stores, reads and deletes the offset of a consumer and of a consumer group, directly and
+  as a position.
+initial_data:
+  - name: create_stream
+    arguments: {name: orders}
+  - name: create_topic
+    arguments: {stream_id: orders, name: events, partitions_count: 2, message_expiry: never}
+  - name: create_consumer_group
+    arguments: {stream_id: orders, topic_id: events, name: readers}
+  - name: send_messages
+    arguments:
+      stream_id: orders
+      topic_id: events
+      partitioning: {partition_id: 0}
+      messages:
+        - {payload: first}
+        - {payload: second}
+        - {payload: third}
+        - {payload: fourth}
+
+tests:
+  - description: A consumer without a stored offset reads none.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null
+
+  - description: A consumer reads back the offset that it stored.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: store_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0, offset: 2}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: {partition_id: 0, current_offset: 3, stored_offset: 2}
+
+  - description: A stored offset belongs to its consumer and its partition.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: store_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0, offset: 1}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 2}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 1}
+        expect_result: null
+
+  - description: A consumer reads no offset after it deletes the offset.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: store_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0, offset: 2}
+      - object: client0
+        name: delete_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null
+
+  - description: A delete of an offset that the consumer never stored fails.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: delete_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_error: {name: consumer_offset_not_found}
+
+  - description: A consumer group without a stored offset reads none.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {group: readers}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null
+
+  # Only the member that owns a partition stores the offset of its group. The membership tests
+  # store, read and delete the offset of a group as its member.
+  - description: A client outside a consumer group cannot store the offset of the group.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: store_consumer_offset
+        arguments: {consumer: {group: readers}, stream_id: orders, topic_id: events, partition_id: 0, offset: 3}
+        expect_error: {name: consumer_group_partition_not_owned}
+
+  # An SDK builds a checkpoint only from a read, so each position comes from a poll of the same
+  # client. A manual poll stores no offset.
+  - description: A stored position reads back as the offset of its message.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      # Message 1 of the batch has offset 2 and is not the last one, so a position
+      # that stores the index or the last offset reads back wrong.
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partition_id: 0
+          consumer: {consumer: 1}
+          strategy: {offset: 1}
+          count: 3
+        expect_result: {count: 3, messages: [{offset: 1}, {offset: 2}, {offset: 3}]}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null
+      - object: client0
+        name: store_consumer_position
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, checkpoint: {message: 1}}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: {partition_id: 0, current_offset: 3, stored_offset: 2}
+
+  - description: A consumer reads no offset after it deletes the position.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partition_id: 0
+          consumer: {consumer: 1}
+          strategy: {offset: 0}
+          count: 1
+        expect_result: {count: 1}
+      - object: client0
+        name: store_consumer_position
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, checkpoint: {message: 0}}
+      - object: client0
+        name: delete_consumer_position
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, checkpoint: {message: 0}}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {consumer: 1}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null

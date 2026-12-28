@@ -418,6 +418,16 @@ pub struct ClusterPlacementStatus {
     pub stop: Option<ClusterNodeStop>,
 }
 
+/// Live target voters that a metadata voter change still needs before cutting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMetadataQuorum {
+    /// Minimum live target voters required to replicate and elect a primary.
+    pub required_voters: u8,
+    /// Target voters that the metadata primary has not freshly confirmed, in
+    /// ascending order, including the designated target primary when unready.
+    pub missing_voters: Vec<ClusterNodeId>,
+}
+
 /// Where a change of the metadata group's own voters stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMetadataTransition {
@@ -437,6 +447,9 @@ pub struct ClusterMetadataTransition {
     pub cut_op: u64,
     /// The first op of the target, 0 before it is confirmed.
     pub confirm_op: u64,
+    /// Quorum shortfall reported by the metadata primary while waiting to cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum: Option<ClusterMetadataQuorum>,
 }
 
 /// Whether a node may stop. A removal is durable, an assessment holds only

@@ -19,7 +19,7 @@ use super::*;
 
 /// A message prepare whose batch of `count` messages from `offset` is
 /// placed in the object store, as a partition that places its batches
-/// replicates it: a zero body checksum and the placed batch as the body.
+/// replicates it: the placed batch as the body.
 fn placed_prepare(op: u64, parent: u128, offset: u64, count: u32) -> Message<PrepareHeader> {
     let blob = vec![u8::try_from(op).unwrap(); 4096];
     let mut batch = BatchHeader::new(42, 0, (BATCH_HEADER_SIZE + blob.len()) as u64, count);
@@ -29,11 +29,7 @@ fn placed_prepare(op: u64, parent: u128, offset: u64, count: u32) -> Message<Pre
     let template = sized_prepare(op, parent, size_of::<PrepareHeader>() + PLACED_BATCH_SIZE);
     let mut bytes = Owned::copy_from_slice(template.as_slice());
     placed.encode_into(&mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..]);
-    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
-    );
-    header.checksum_body = 0;
-    header.checksum = header.identity_checksum();
+    seal_prepare(bytes.as_mut_slice());
     Message::try_from(bytes).unwrap()
 }
 

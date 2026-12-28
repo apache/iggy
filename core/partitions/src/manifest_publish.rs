@@ -40,6 +40,12 @@
 //! cancelled finds the etag it was conditional on gone, and never replaces
 //! the newer manifest.
 //!
+//! Views compare only within one cluster lifetime. A manifest of another one
+//! is replaced only while the store identity object names this cluster, read
+//! after that manifest. So a cluster that recovered the bucket replaces the
+//! manifests of the one it retired, and a late put of the retired one leaves
+//! those of the owner.
+//!
 //! A partition that places its batches stores its manifest at most once a
 //! [`MANIFEST_STORE_INTERVAL`]: the changes of its long-term log within that
 //! time share the next store, which lists the latest of them. It says when it
@@ -62,24 +68,24 @@
 //! has no whole send queued, so the segments that manifest lists hold every
 //! whole batch the partition acknowledged.
 
-use std::cmp::Ordering;
-use std::time::Duration;
-
+use crate::IggyPartition;
+use crate::segment_chain::SegmentRecord;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ManifestError, ManifestSegment, ManifestWriter, ObjectStore, ObjectStoreError,
-    PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobCancelled, TierJobClass,
-    TierJobRequest, TierScope, TierScopeToken,
+    IdentityRead, KeyLayout, ManifestError, ManifestSegment, ManifestWriter, ObjectStore,
+    ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, StoreIdentity, TierExecutor,
+    TierJobCancelled, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use std::cmp::Ordering;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
-use crate::IggyPartition;
-use crate::segment_chain::SegmentRecord;
+pub const PRIOR_CONFIGURATION_END: &str = "prior-configuration-end";
 
 /// The shortest time between the starts of two stores of the manifest of a
 /// partition that places its batches.
@@ -109,10 +115,10 @@ pub const MANIFEST_RETRY_AFTER_MAX: Duration = Duration::from_mins(1);
 /// waits [`MANIFEST_RETRY_AFTER`] as any failure does.
 pub const MANIFEST_PUT_ATTEMPTS: u32 = 3;
 
-/// The result of a publish: the store's answer, or that the job's scope was
+/// The result of a publish: what it did, or that the job's scope was
 /// cancelled first.
 pub type ManifestPublishOutcome =
-    Result<Result<ManifestPublished, ObjectStoreError>, TierJobCancelled>;
+    Result<Result<ManifestPublished, ManifestPublishError>, TierJobCancelled>;
 
 /// What the primary knows of the manifest object in the store, which its
 /// next put is conditional on.
@@ -144,6 +150,35 @@ pub enum ManifestPublished {
     },
 }
 
+/// Why a publish stored no manifest.
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestPublishError {
+    /// A read or a put failed.
+    #[error(transparent)]
+    Store(#[from] ObjectStoreError),
+    /// The store holds a manifest of another cluster, and the bucket belongs
+    /// to another cluster than this one.
+    #[error(
+        "the bucket belongs to cluster {owner:032x} now, and this cluster does not replace the \
+         manifest that another one stored there. Stop this cluster for good if cluster \
+         {owner:032x} recovered its topics"
+    )]
+    OwnedByAnother {
+        /// The cluster that the store identity object names.
+        owner: u128,
+    },
+    /// The store holds a manifest of another cluster, and no store identity
+    /// object that says which of the two owns the bucket.
+    #[error(
+        "the bucket holds a manifest of cluster {found:032x}, and no store identity object that \
+         says which cluster owns the bucket"
+    )]
+    OwnerUnknown {
+        /// The cluster that wrote the stored manifest.
+        found: u128,
+    },
+}
+
 /// Stores the manifests of a shard's partitions, behind a pointer, so the
 /// shard does not carry the executor's type.
 pub trait ManifestPublisher {
@@ -156,6 +191,18 @@ pub trait ManifestPublisher {
         base: ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome>;
+
+    /// Publish with an upper bound on the committed offsets of earlier
+    /// configurations. Without the bound, former holders keep their batches.
+    fn publish_with_frontier(
+        &self,
+        manifest: PartitionManifest,
+        base: ManifestBase,
+        scope: TierScopeToken,
+        _prior_end: Option<u64>,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish(manifest, base, scope)
+    }
 }
 
 /// Publishes through a tier executor, in its upload class.
@@ -189,14 +236,25 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
         base: ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
-        let key = self.layout.manifest_key(&manifest.prefix);
+        self.publish_with_frontier(manifest, base, scope, None)
+    }
+
+    fn publish_with_frontier(
+        &self,
+        manifest: PartitionManifest,
+        base: ManifestBase,
+        scope: TierScopeToken,
+        prior_end: Option<u64>,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        let layout = self.layout.clone();
+        let key = layout.manifest_key(&manifest.prefix);
         let writer = manifest.writer;
         let body = Bytes::from(manifest.encode());
         let request =
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                put_manifest(&*store, &key, body, writer, base).await
+                put_with_frontier((&*store, &layout), &key, body, writer, base, prior_end).await
             })
             .boxed_local()
     }
@@ -214,60 +272,117 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
 /// trim point or its progress, stores nothing: a replica that has not caught
 /// up never takes segments back out of the store's listing.
 ///
+/// A read that finds a manifest of another cluster lifetime also reads the
+/// store identity object under `layout`, and stores nothing unless it names
+/// the cluster of `writer`.
+///
 /// # Errors
-/// [`ObjectStoreError::PreconditionFailed`] when every put failed its
-/// condition or the stored manifest is ahead of `body`,
-/// [`ObjectStoreError::Malformed`] when the stored manifest is of a format
-/// this build cannot read, and any other error of a read or a put.
+/// [`ManifestPublishError::OwnedByAnother`] and
+/// [`ManifestPublishError::OwnerUnknown`] when the store identity object does
+/// not allow this cluster to replace the manifest of another one. As
+/// [`ManifestPublishError::Store`]: [`ObjectStoreError::PreconditionFailed`]
+/// when every put failed its condition or the stored manifest is ahead of
+/// `body`, [`ObjectStoreError::Malformed`] when the stored manifest is of a
+/// format this build cannot read, and any other error of a read or a put.
 pub async fn put_manifest<S: ObjectStore>(
-    store: &S,
+    (store, layout): (&S, &KeyLayout),
+    key: &str,
+    body: Bytes,
+    writer: ManifestWriter,
+    base: ManifestBase,
+) -> Result<ManifestPublished, ManifestPublishError> {
+    put_with_frontier((store, layout), key, body, writer, base, None).await
+}
+
+async fn put_with_frontier<S: ObjectStore>(
+    (store, layout): (&S, &KeyLayout),
     key: &str,
     body: Bytes,
     writer: ManifestWriter,
     mut base: ManifestBase,
-) -> Result<ManifestPublished, ObjectStoreError> {
+    prior_end: Option<u64>,
+) -> Result<ManifestPublished, ManifestPublishError> {
     let crc32c = crc32c::crc32c(&body);
     let own = PartitionManifest::decode(&body).ok();
     for _ in 0..MANIFEST_PUT_ATTEMPTS {
         let mode = match std::mem::take(&mut base) {
             ManifestBase::Unread => match read_stored_manifest(store, key).await? {
                 StoredManifest::Absent => PutMode::IfAbsent,
-                StoredManifest::Present {
-                    stored: Some(stored),
-                    ..
-                } if writer.deposed_by(&stored.writer) => {
-                    return Ok(ManifestPublished::Deposed { by: stored.writer });
+                StoredManifest::Present { etag, stored } => {
+                    if let Some(stored) = stored {
+                        if writer.deposed_by(&stored.writer) {
+                            return Ok(ManifestPublished::Deposed { by: stored.writer });
+                        }
+                        check_owner(store, layout, writer, stored.writer).await?;
+                        // The ahead check holds back only a replica of this
+                        // writer's own cluster that has not caught up. A
+                        // manifest of a retired cluster the successor owns is
+                        // replaced even when it listed past the recovered
+                        // floor, so it never stays visible to peers.
+                        let same_cluster = stored.writer.cluster_uid == 0
+                            || stored.writer.cluster_uid == writer.cluster_uid;
+                        if same_cluster
+                            && own.as_ref().is_some_and(|own| stored_ahead(&stored, own))
+                        {
+                            return Err(precondition_failed(key).into());
+                        }
+                    }
+                    PutMode::IfMatch(etag)
                 }
-                StoredManifest::Present {
-                    stored: Some(stored),
-                    ..
-                } if own.as_ref().is_some_and(|own| stored_ahead(&stored, own)) => {
-                    return Err(ObjectStoreError::PreconditionFailed {
-                        key: key.to_owned(),
-                    });
-                }
-                StoredManifest::Present { etag, .. } => PutMode::IfMatch(etag),
             },
             ManifestBase::Absent => PutMode::IfAbsent,
             ManifestBase::Etag(etag) => PutMode::IfMatch(etag),
         };
-        let options = PutOptions {
+        let mut options = PutOptions {
             mode,
             crc32c: Some(crc32c),
             ..PutOptions::default()
         };
+        if let Some(end) = prior_end {
+            let _: Option<String> = options
+                .metadata
+                .insert(PRIOR_CONFIGURATION_END.to_owned(), end.to_string());
+        }
         match store
             .put(key, PutBody::from_bytes(body.clone()), &options)
             .await
         {
             Ok(stored) => return Ok(ManifestPublished::Stored { etag: stored.etag }),
             Err(ObjectStoreError::PreconditionFailed { .. }) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
-    Err(ObjectStoreError::PreconditionFailed {
+    Err(precondition_failed(key).into())
+}
+
+/// Whether `writer` may replace a manifest of `stored`. One of another
+/// cluster lifetime needs the store identity object to name the cluster of
+/// `writer`. A manifest without a writer, whose `cluster_uid` is zero, names
+/// no cluster to compare with.
+async fn check_owner<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    writer: ManifestWriter,
+    stored: ManifestWriter,
+) -> Result<(), ManifestPublishError> {
+    if stored.cluster_uid == 0 || stored.cluster_uid == writer.cluster_uid {
+        return Ok(());
+    }
+    match StoreIdentity::read(store, layout).await? {
+        IdentityRead::Found(identity) if identity.cluster_uid == writer.cluster_uid => Ok(()),
+        IdentityRead::Found(identity) => Err(ManifestPublishError::OwnedByAnother {
+            owner: identity.cluster_uid,
+        }),
+        IdentityRead::Missing | IdentityRead::Invalid => Err(ManifestPublishError::OwnerUnknown {
+            found: stored.cluster_uid,
+        }),
+    }
+}
+
+fn precondition_failed(key: &str) -> ObjectStoreError {
+    ObjectStoreError::PreconditionFailed {
         key: key.to_owned(),
-    })
+    }
 }
 
 /// Whether `stored`, a manifest of the same partition as `own`, lists past
@@ -340,9 +455,7 @@ async fn read_stored_manifest<S: ObjectStore>(
             Err(error) => return Err(error),
         }
     }
-    Err(ObjectStoreError::PreconditionFailed {
-        key: key.to_owned(),
-    })
+    Err(precondition_failed(key))
 }
 
 /// What a manifest says the store holds: its floor, its trim point and how
@@ -402,6 +515,9 @@ pub struct ManifestPublishes {
     /// The view this state belongs to, `None` until the replica acts as the
     /// primary.
     view: Option<u32>,
+    /// The configuration epoch this state belongs to.
+    configuration_epoch: u64,
+    prior_configuration_end: Option<u64>,
     /// What the last manifest this view stored holds.
     published: Option<ManifestProgress>,
     /// Where the mark of unpublished whole batches stands in this view.
@@ -588,9 +704,10 @@ where
     /// The writer of a manifest this replica builds: its view, in no cluster
     /// lifetime yet. The shard that publishes it names its own, see
     /// [`ManifestWriter::cluster_uid`].
-    const fn manifest_writer(&self) -> ManifestWriter {
+    fn manifest_writer(&self) -> ManifestWriter {
         ManifestWriter {
             cluster_uid: 0,
+            configuration_epoch: self.consensus().configuration_epoch(),
             view: self.consensus().view(),
         }
     }
@@ -723,21 +840,29 @@ where
         let marked = manifest.may_hold_unpublished_whole_batches;
         let paced = self.keeps_long_term_log();
         let view = self.consensus().view();
+        let configuration_epoch = manifest.writer.configuration_epoch;
+        let prior_configuration_end =
+            (paced && configuration_epoch != 0).then(|| self.offset_frontier());
         let publishes = self.manifest_publishes.get_or_insert_default();
-        if publishes.view != Some(view) {
+        if publishes.view != Some(view) || publishes.configuration_epoch != configuration_epoch {
+            // Reset whenever either the view or the configuration epoch moves.
+            // The first committed frontier bounds every placement before the move.
             **publishes = ManifestPublishes {
                 view: Some(view),
+                configuration_epoch,
+                prior_configuration_end,
                 ..ManifestPublishes::default()
             };
         }
-        // A failed store without the mark may have replaced the last one
-        // that had it, so the mark is stored again even when the last stored
-        // manifest carries it.
+        // A failed store may still have replaced the last one that was
+        // confirmed. So a pass that owes a retry stores a manifest that
+        // equals that one, and a mark that may be gone does not wait.
         let sets_mark = marked && !publishes.marks.in_store;
         if publishes.running.is_some()
             || publishes.deposed_in.is_some()
             || (publishes.published == Some(progress)
                 && publishes.marks.published == marked
+                && publishes.retry_at.is_none()
                 && !sets_mark
                 && !publishes.repeat_due(now))
             || (paced
@@ -757,6 +882,14 @@ where
         publishes.started_at = Some(now);
         publishes.marks.in_store &= marked;
         Some((id, manifest, publishes.base.clone(), token))
+    }
+
+    /// Exclusive upper bound on offsets committed before the current
+    /// configuration, captured by the first manifest pass of this view.
+    #[must_use]
+    pub fn prior_configuration_end(&self) -> Option<u64> {
+        self.manifest_publishes_in_current_view()?
+            .prior_configuration_end
     }
 
     /// Take the result of the publish numbered `id`. A result of a job this
@@ -840,9 +973,14 @@ where
                 false
             }
             Ok(Err(error)) => {
-                // Every put failed its condition, so the next one reads the
-                // stored manifest first.
-                if matches!(error, ObjectStoreError::PreconditionFailed { .. }) {
+                // The store holds another manifest than the last base, so the
+                // next publish reads it first.
+                if matches!(
+                    error,
+                    ManifestPublishError::Store(ObjectStoreError::PreconditionFailed { .. })
+                        | ManifestPublishError::OwnedByAnother { .. }
+                        | ManifestPublishError::OwnerUnknown { .. }
+                ) {
                     publishes.base = ManifestBase::Unread;
                 }
                 publishes.note_failure(now);
@@ -909,9 +1047,10 @@ where
     }
 
     fn manifest_publishes_in_current_view(&self) -> Option<&ManifestPublishes> {
-        self.manifest_publishes
-            .as_deref()
-            .filter(|publishes| publishes.view == Some(self.consensus().view()))
+        self.manifest_publishes.as_deref().filter(|publishes| {
+            publishes.view == Some(self.consensus().view())
+                && publishes.configuration_epoch == self.consensus().configuration_epoch()
+        })
     }
 }
 
@@ -921,25 +1060,50 @@ where
     reason = "test code stops at the first broken assumption"
 )]
 mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::ops::Range;
-    use std::pin::pin;
-
+    use super::*;
     use futures::channel::oneshot;
     use futures::poll;
     use iggy_object_store::{
         DeleteOutcome, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
         PutOutcome,
     };
-
-    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::ops::Range;
+    use std::pin::pin;
 
     const KEY: &str = "iggy/streams/1/topics/2/partitions/0/4096/manifest";
     const CLUSTER: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+    /// A cluster that recovered the bucket of [`CLUSTER`], or that
+    /// [`CLUSTER`] recovered.
+    const OTHER_CLUSTER: u128 = 7;
+
+    fn layout() -> KeyLayout {
+        KeyLayout::new("iggy").unwrap()
+    }
+
+    /// Make `cluster_uid` the owner of the bucket.
+    async fn claim(store: &impl ObjectStore, cluster_uid: u128) {
+        StoreIdentity { cluster_uid }
+            .replace(store, &layout())
+            .await
+            .unwrap();
+    }
+
+    /// The manifest of a primary of `view` of [`OTHER_CLUSTER`].
+    fn other_manifest(view: u32) -> (Bytes, ManifestWriter) {
+        let writer = ManifestWriter {
+            cluster_uid: OTHER_CLUSTER,
+            ..writer(view)
+        };
+        let mut manifest = PartitionManifest::decode(&manifest_of(view, 10)).unwrap();
+        manifest.writer = writer;
+        (Bytes::from(manifest.encode()), writer)
+    }
 
     fn writer(view: u32) -> ManifestWriter {
         ManifestWriter {
             cluster_uid: CLUSTER,
+            configuration_epoch: 0,
             view,
         }
     }
@@ -978,13 +1142,14 @@ mod tests {
 
     /// A store in memory whose first put waits for its gate before it
     /// reaches the store, as a put does that is still on the wire, and
-    /// which counts the puts it takes and loses the answer of the first
-    /// `lost_answers`.
+    /// which counts the puts and the reads it takes and loses the answer of
+    /// the first `lost_answers` puts.
     #[derive(Default)]
     struct Wire {
         store: MemoryStore,
         gate: RefCell<Option<oneshot::Receiver<()>>>,
         puts: Cell<u32>,
+        reads: Cell<u32>,
         lost_answers: Cell<u32>,
         /// A body that replaces the object right after the next read
         /// returns, as a put of another primary does that lands between a
@@ -1035,6 +1200,7 @@ mod tests {
             key: &str,
             range: Range<u64>,
         ) -> Result<ObjectRange, ObjectStoreError> {
+            self.reads.set(self.reads.get() + 1);
             let read = self.store.get_range(key, range).await;
             let replacement = self.replace_after_read.borrow_mut().take();
             if let Some(body) = replacement {
@@ -1077,7 +1243,7 @@ mod tests {
         wire.replace_after_read.replace(Some(manifest_of(2, 20)));
 
         let published = put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(1, 10),
             writer(1),
@@ -1101,8 +1267,9 @@ mod tests {
     async fn given_a_deposed_primary_s_put_that_lands_after_the_new_primary_s_store_when_publishing_should_refuse_it_and_keep_the_newer_manifest()
      {
         let (wire, open) = Wire::held();
+        let layout = layout();
         let mut deposed = pin!(put_manifest(
-            &wire,
+            (&wire, &layout),
             KEY,
             manifest_of(1, 10),
             writer(1),
@@ -1111,7 +1278,7 @@ mod tests {
         assert!(poll!(deposed.as_mut()).is_pending());
 
         let newer = put_manifest(
-            &wire,
+            (&wire, &layout),
             KEY,
             manifest_of(2, 20),
             writer(2),
@@ -1139,7 +1306,7 @@ mod tests {
      {
         let wire = Wire::default();
         put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(1, 10),
             writer(1),
@@ -1149,7 +1316,7 @@ mod tests {
         .unwrap();
         let read = etag_of(&wire).await;
         put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(1, 11),
             writer(1),
@@ -1159,7 +1326,7 @@ mod tests {
         .unwrap();
 
         let published = put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(2, 20),
             writer(2),
@@ -1185,7 +1352,7 @@ mod tests {
      {
         let wire = Wire::losing_answers(1);
         put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(1, 10),
             writer(1),
@@ -1196,7 +1363,7 @@ mod tests {
         assert_eq!(stored(&wire).await.trim_point, Some(10));
 
         let published = put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(1, 11),
             writer(1),
@@ -1217,26 +1384,18 @@ mod tests {
     /// one of the cluster it retired, is replaced: views restart with a
     /// lifetime.
     #[compio::test]
-    async fn given_a_manifest_of_another_cluster_lifetime_when_publishing_should_replace_it_whatever_its_view()
+    async fn given_a_manifest_of_another_cluster_lifetime_when_the_owner_publishes_should_replace_it_whatever_its_view()
      {
         let wire = Wire::default();
-        let retired = ManifestWriter {
-            cluster_uid: 7,
-            view: 40,
-        };
-        let mut body = PartitionManifest::decode(&manifest_of(40, 10)).unwrap();
-        body.writer = retired;
+        claim(&wire.store, CLUSTER).await;
+        let (retired, _) = other_manifest(40);
         wire.store
-            .put(
-                KEY,
-                PutBody::from_bytes(body.encode()),
-                &PutOptions::default(),
-            )
+            .put(KEY, PutBody::from_bytes(retired), &PutOptions::default())
             .await
             .unwrap();
 
         let published = put_manifest(
-            &wire,
+            (&wire, &layout()),
             KEY,
             manifest_of(0, 10),
             writer(0),
@@ -1249,6 +1408,169 @@ mod tests {
             "{published:?}"
         );
         assert_eq!(stored(&wire).await.writer, writer(0));
+    }
+
+    /// The retired cluster trimmed further than the successor that owns the
+    /// bucket now has. The ahead check guards only against a replica of the
+    /// successor's own cluster, so the successor still replaces the retired
+    /// manifest and it does not stay visible to peers.
+    #[compio::test]
+    async fn given_a_manifest_of_another_cluster_ahead_of_the_owner_when_publishing_should_replace_it()
+     {
+        let wire = Wire::default();
+        claim(&wire.store, CLUSTER).await;
+        let mut retired = PartitionManifest::decode(&manifest_of(40, 20)).unwrap();
+        retired.writer = ManifestWriter {
+            cluster_uid: OTHER_CLUSTER,
+            ..writer(40)
+        };
+        wire.store
+            .put(
+                KEY,
+                PutBody::from_bytes(Bytes::from(retired.encode())),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let published = put_manifest(
+            (&wire, &layout()),
+            KEY,
+            manifest_of(0, 10),
+            writer(0),
+            ManifestBase::Unread,
+        )
+        .await;
+
+        assert!(
+            matches!(published, Ok(ManifestPublished::Stored { .. })),
+            "{published:?}"
+        );
+        assert_eq!(stored(&wire).await.writer, writer(0));
+    }
+
+    /// The other cluster recovered the bucket and stored its first manifest
+    /// before a put of the retired cluster, which still runs, reaches the
+    /// store.
+    #[compio::test]
+    async fn given_a_store_that_another_cluster_took_over_when_a_retired_primary_s_put_lands_late_should_keep_the_owner_s_manifest()
+     {
+        let (wire, open) = Wire::held();
+        let layout = layout();
+        let mut retired = pin!(put_manifest(
+            (&wire, &layout),
+            KEY,
+            manifest_of(3, 10),
+            writer(3),
+            ManifestBase::Absent,
+        ));
+        assert!(poll!(retired.as_mut()).is_pending());
+        claim(&wire.store, OTHER_CLUSTER).await;
+        let (manifest, owner) = other_manifest(0);
+        put_manifest((&wire, &layout), KEY, manifest, owner, ManifestBase::Unread)
+            .await
+            .unwrap();
+
+        open.send(()).unwrap();
+        let late = retired.await;
+
+        assert!(
+            matches!(
+                late,
+                Err(ManifestPublishError::OwnedByAnother {
+                    owner: OTHER_CLUSTER
+                })
+            ),
+            "{late:?}"
+        );
+        assert_eq!(stored(&wire).await.writer, owner);
+        assert_eq!(wire.puts.get(), 2, "the retired primary put once");
+    }
+
+    #[compio::test]
+    async fn given_a_manifest_of_another_cluster_and_no_readable_identity_when_publishing_should_leave_it()
+     {
+        for identity in [None, Some(Bytes::from_static(b"other bytes"))] {
+            let wire = Wire::default();
+            let (manifest, other) = other_manifest(0);
+            let mut objects = vec![(KEY.to_owned(), manifest)];
+            objects.extend(identity.map(|bytes| (layout().identity_key(), bytes)));
+            for (key, bytes) in objects {
+                wire.store
+                    .put(&key, PutBody::from_bytes(bytes), &PutOptions::default())
+                    .await
+                    .unwrap();
+            }
+
+            let published = put_manifest(
+                (&wire, &layout()),
+                KEY,
+                manifest_of(3, 10),
+                writer(3),
+                ManifestBase::Unread,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    published,
+                    Err(ManifestPublishError::OwnerUnknown {
+                        found: OTHER_CLUSTER
+                    })
+                ),
+                "{published:?}"
+            );
+            assert_eq!(stored(&wire).await.writer, other);
+            assert_eq!(wire.puts.get(), 0);
+        }
+    }
+
+    /// The store identity object is read only for a manifest of another
+    /// cluster. A manifest of a build that stored no writer is replaced as
+    /// one of an earlier view is.
+    #[compio::test]
+    async fn given_no_manifest_of_another_cluster_when_publishing_should_not_read_the_identity() {
+        let mut without_writer = PartitionManifest::decode(&manifest_of(0, 9)).unwrap();
+        without_writer.writer = ManifestWriter::default();
+        for held in [
+            None,
+            Some(manifest_of(1, 9)),
+            Some(Bytes::from(without_writer.encode())),
+        ] {
+            let wire = Wire::default();
+            if let Some(held) = held {
+                wire.store
+                    .put(KEY, PutBody::from_bytes(held), &PutOptions::default())
+                    .await
+                    .unwrap();
+            }
+
+            let published = put_manifest(
+                (&wire, &layout()),
+                KEY,
+                manifest_of(2, 10),
+                writer(2),
+                ManifestBase::Unread,
+            )
+            .await
+            .unwrap();
+            assert_eq!(stored(&wire.store).await.writer, writer(2));
+            assert_eq!(wire.reads.get(), 1, "the stored manifest");
+
+            let ManifestPublished::Stored { etag: Some(etag) } = published else {
+                panic!("stored under an etag: {published:?}");
+            };
+            put_manifest(
+                (&wire, &layout()),
+                KEY,
+                manifest_of(2, 11),
+                writer(2),
+                ManifestBase::Etag(etag),
+            )
+            .await
+            .unwrap();
+            assert_eq!(wire.reads.get(), 1, "a put over a known etag reads nothing");
+        }
     }
 
     /// Another writer lands before every put: the publish gives up after
@@ -1301,7 +1623,7 @@ mod tests {
         let raced = Raced(Wire::default());
 
         let published = put_manifest(
-            &raced,
+            (&raced, &layout()),
             KEY,
             manifest_of(2, 20),
             writer(2),
@@ -1310,7 +1632,12 @@ mod tests {
         .await;
 
         assert!(
-            matches!(published, Err(ObjectStoreError::PreconditionFailed { .. })),
+            matches!(
+                published,
+                Err(ManifestPublishError::Store(
+                    ObjectStoreError::PreconditionFailed { .. }
+                ))
+            ),
             "{published:?}"
         );
         assert_eq!(raced.0.puts.get(), MANIFEST_PUT_ATTEMPTS);

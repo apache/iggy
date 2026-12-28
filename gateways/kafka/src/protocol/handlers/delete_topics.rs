@@ -48,8 +48,8 @@ use crate::protocol::api::{
 };
 use crate::protocol::bounds_guard::validate_delete_topics_shape;
 use crate::protocol::handlers::{
-    another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, log_undecoded_admin_request, respond_or_close,
+    clamp_request_timeout, decode_guarded, encode_message, handle_versioned_request, is_controller,
+    is_supported_version, log_undecoded_admin_request, respond_or_close,
     unsupported_version_response,
 };
 
@@ -112,14 +112,20 @@ pub async fn handle(
             );
         }
     };
-    if another_controller(state, &connection.brokers) {
+    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    if !is_controller(state, &connection.brokers, deadline).await {
         return respond_or_close(
             encode_inner(api_version, &req.topic_names, ERROR_NOT_CONTROLLER),
             "DeleteTopics",
         );
     }
 
-    if let Some(results) = authorize(principal, &req.topic_names) {
+    // Real Kafka (`ControllerApis.deleteTopics`) refuses a duplicate name with `INVALID_REQUEST`
+    // (42) before it authorizes the rest, and deletes nothing for it. Every occurrence gets the
+    // code here, the same choice this gateway's own `CreateTopics` already makes for a repeated
+    // topic name.
+    let duplicate_names = find_duplicate_names(&req.topic_names);
+    if let Some(results) = authorize(principal, &req.topic_names, &duplicate_names) {
         let resp = DeleteTopicsResponse::default().with_responses(results);
         return respond_or_close(encode_message(&resp, api_version, 256), "DeleteTopics");
     }
@@ -155,12 +161,6 @@ pub async fn handle(
         return respond_or_close(encode_message(&resp, api_version, 256), "DeleteTopics");
     }
 
-    // Real Kafka (`ControllerApis.deleteTopics`) refuses every occurrence of a duplicate name
-    // with `INVALID_REQUEST` (42) and deletes nothing for it, the same choice this gateway's own
-    // `CreateTopics` already makes for a repeated topic name.
-    let duplicate_names = find_duplicate_names(&req.topic_names);
-
-    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
     let results = delete_all_topics(
         bridge,
         &state.partition_growth,
@@ -177,9 +177,12 @@ pub async fn handle(
 /// its permissions could not be read. `None` means no listener of this gateway names principals,
 /// so there is nothing to enforce against; once one does, a connection that proved no identity
 /// carries [`AuthenticatedPrincipal::anonymous`] instead and is denied here.
+///
+/// A name in `duplicate_names` gets `INVALID_REQUEST`, as for a principal that is allowed to.
 fn authorize(
     principal: Option<&AuthenticatedPrincipal>,
     topic_names: &[TopicName],
+    duplicate_names: &HashSet<TopicName>,
 ) -> Option<Vec<DeletableTopicResult>> {
     let principal = principal?;
     if principal.permissions_known && principal.permissions.manage_topics {
@@ -199,6 +202,9 @@ fn authorize(
         topic_names
             .iter()
             .map(|name| {
+                if duplicate_names.contains(name) {
+                    return duplicate_result(name);
+                }
                 DeletableTopicResult::default()
                     .with_name(Some(name.clone()))
                     .with_error_code(ERROR_TOPIC_AUTHORIZATION_FAILED)
@@ -206,6 +212,14 @@ fn authorize(
             })
             .collect(),
     )
+}
+
+/// The answer to each occurrence of a topic name that the request repeats.
+fn duplicate_result(name: &TopicName) -> DeletableTopicResult {
+    DeletableTopicResult::default()
+        .with_name(Some(name.clone()))
+        .with_error_code(ERROR_INVALID_REQUEST)
+        .with_error_message(None)
 }
 
 /// Every topic name that appears more than once in `topic_names`, as in
@@ -246,12 +260,7 @@ async fn delete_all_topics(
     let mut deadline_exceeded = false;
     for name in topic_names {
         if duplicate_names.contains(name) {
-            results.push(
-                DeletableTopicResult::default()
-                    .with_name(Some(name.clone()))
-                    .with_error_code(ERROR_INVALID_REQUEST)
-                    .with_error_message(None),
-            );
+            results.push(duplicate_result(name));
             continue;
         }
         if deadline_exceeded || Instant::now() >= deadline {
@@ -378,7 +387,6 @@ fn bridge_error_result(
         other @ (BridgeError::InvalidConfig(_)
         | BridgeError::Iggy(_)
         | BridgeError::Timeout
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }

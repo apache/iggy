@@ -61,6 +61,10 @@ it('translates the shadow stream write refusal', () => {
   );
 });
 
+it('translates the free-space reserve refusal', () => {
+  assert.equal(translateErrorCode(4109), 'Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica');
+});
+
 it('translates the consumer-offset capacity error', () => {
   assert.equal(translateErrorCode(3024), 'Consumer offset limit reached for partition, raise [partition] consumer_offsets_max');
 });
@@ -137,6 +141,18 @@ it('translates the cluster membership error range', () => {
   assert.equal(translateErrorCode(15006), 'Joining a cluster requires replica authentication');
   assert.equal(translateErrorCode(15007), 'Cluster admission refused');
   assert.equal(translateErrorCode(15008), 'Cluster admission expiry is outside the allowed TTL window');
+  assert.equal(
+    translateErrorCode(15047),
+    'Metadata voter change needs a live quorum and primary among its target voters'
+  );
+  assert.equal(
+    translateErrorCode(15048),
+    'Cluster operation already committed its cut and continues to its target'
+  );
+  assert.equal(
+    translateErrorCode(15049),
+    'Cluster node disk was removed from the metadata group and stays fenced'
+  );
 });
 
 it('reports why release activation or cancellation was refused', () => {

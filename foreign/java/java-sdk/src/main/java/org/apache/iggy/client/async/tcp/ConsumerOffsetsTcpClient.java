@@ -25,6 +25,7 @@ import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.BytesSerializer;
@@ -124,6 +125,12 @@ public class ConsumerOffsetsTcpClient implements ConsumerOffsetsClient {
     CompletableFuture<Void> deleteConsumerOffset(
             StreamId streamId, TopicId topicId, Long partitionId, Consumer consumer, PartitionContext context) {
         return delete(streamId, topicId, Optional.of(partitionId), consumer, Optional.of(context));
+    }
+
+    @Override
+    public CompletableFuture<Void> deleteConsumerPosition(
+            StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint) {
+        return deleteConsumerOffset(streamId, topicId, checkpoint.partitionId(), consumer, checkpoint.context());
     }
 
     private CompletableFuture<Void> delete(

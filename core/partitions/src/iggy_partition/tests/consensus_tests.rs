@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::migration_seal::MigrationSealTarget;
+use consensus::verify_prepare_integrity;
 use server_common::disk_io::{DiskIo, direct_test_supported};
+use server_common::send_messages::BATCH_CHECKSUM_OFFSET;
 
 #[compio::test]
 async fn given_a_migration_seal_replicated_before_commit_when_the_backup_leads_should_refuse_sends()
@@ -361,9 +363,104 @@ fn send_request_for_client(
 }
 
 #[compio::test]
+async fn given_a_changed_batch_when_replicating_should_only_journal_the_intact_prepare() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    let request = send_request_for_client(primary.namespace(), 1);
+    let mut corrupted = request.deep_copy();
+    *corrupted.as_mut_slice().last_mut().unwrap() ^= 1;
+    primary.on_request(corrupted, None).await;
+    assert_eq!(primary.consensus.sequencer().current_sequence(), 0);
+
+    primary.on_request(request, None).await;
+    let prepare = retained_prepare(&primary, 1);
+    assert_ne!(prepare.header().checksum_body, 0);
+    let mut payload = prepare.deep_copy();
+    *payload.as_mut_slice().last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(payload.header(), payload.as_slice()),
+        Ok(())
+    );
+    let mut stamp = prepare.deep_copy();
+    stamp.as_mut_slice()[size_of::<PrepareHeader>() + BATCH_CHECKSUM_OFFSET] ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(stamp.header(), stamp.as_slice()),
+        Ok(())
+    );
+    let mut legacy = checksummed_segment_prepare(1, 0, 0, b"legacy");
+    assert_eq!(legacy.header().checksum_body, 0);
+    *legacy.as_mut_slice().last_mut().unwrap() ^= 1;
+
+    for replica in [0, 1] {
+        let (mut receiver, _) = recording_partition_at(replica, 3);
+        if receiver.consensus.is_primary() {
+            receiver
+                .consensus
+                .pipeline_message(PlaneKind::Partitions, &prepare);
+        }
+        let sent = receiver.consensus().message_bus().sent_to_replicas.clone();
+        for (damage, bad) in [
+            ("payload", &payload),
+            ("batch checksum", &stamp),
+            ("legacy payload", &legacy),
+        ] {
+            receiver.on_replicate(bad.clone()).await;
+            assert!(
+                !receiver.log.journal().inner.holds_op(1),
+                "{replica}: {damage}"
+            );
+            assert!(sent.borrow().is_empty(), "{replica}: {damage}");
+            assert!(receiver.fatal.is_none(), "{replica}: {damage}");
+        }
+
+        receiver.on_replicate(prepare.clone()).await;
+        assert_eq!(
+            retained_prepare(&receiver, 1).as_slice(),
+            prepare.as_slice()
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_gap_when_replicating_should_check_the_header_before_the_gap_and_the_body_after() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    for client in [1, 2] {
+        let request = send_request_for_client(primary.namespace(), client);
+        primary.on_request(request, None).await;
+    }
+    let second = retained_prepare(&primary, 2);
+    let bad_header = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.commit = 1;
+        });
+    let bad_body = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.checksum_body ^= 1;
+            header.checksum = header.identity_checksum();
+        });
+
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.on_replicate(bad_header).await;
+    assert_eq!(backup.consensus.commit_max(), 0);
+    assert_eq!(backup.prepare_gap_drops(), 0);
+    backup.on_replicate(bad_body.clone()).await;
+    assert_eq!(backup.prepare_gap_drops(), 1);
+
+    backup.on_replicate(retained_prepare(&primary, 1)).await;
+    backup.on_replicate(bad_body).await;
+    assert!(!backup.log.journal().inner.holds_op(2));
+    backup.on_replicate(second.clone()).await;
+    assert_eq!(retained_prepare(&backup, 2).as_slice(), second.as_slice());
+}
+
+#[compio::test]
 async fn given_in_flight_send_when_storing_committed_offset_should_admit_independent_requests() {
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let namespace = partition.namespace();
     partition
         .on_request(send_request_for_client(namespace, 1), None)
@@ -409,6 +506,7 @@ async fn given_unstaged_auto_commit_when_another_key_completes_should_admit_only
     install_test_owner(&mut partition, 7, 42).await;
     install_test_owner(&mut partition, 8, 42).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let namespace = partition.namespace();
     let request = send_request_for_client(namespace, 1).transmute_header(
         |mut header, next: &mut RoutedRequestHeader| {
@@ -857,6 +955,36 @@ async fn given_unflushed_wal_when_reporting_replication_progress_should_honor_to
             backup.replication_progress(),
             expected,
             "{durability:?}: ordinary materialization does not replace the held history"
+        );
+        assert_eq!(backup.durable_applied_op(), Some(0), "idle learner");
+        backup.consensus().advance_commit_max(header.op);
+        backup.consensus().advance_commit_min(header.op);
+        assert_eq!(backup.durable_applied_op(), None, "applied before WAL sync");
+        persistence.sync();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        assert_eq!(backup.durable_applied_op(), Some(header.op));
+
+        let next = checksummed_segment_prepare(2, header.checksum, 1, b"unsynced");
+        let op = next.header().op;
+        backup.consensus().sequencer().set_sequence(op);
+        backup
+            .log
+            .journal()
+            .inner
+            .append(next.clone().into_frozen())
+            .await
+            .unwrap();
+        persistence.append(next.into_frozen(), false).unwrap();
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        backup.consensus().advance_commit_max(op);
+        backup.consensus().advance_commit_min(op);
+        assert_eq!(persistence.durable_op(), header.op);
+        assert_eq!(
+            backup.durable_applied_op(),
+            Some(header.op),
+            "the unsynced tail cannot hide the durable prefix"
         );
     }
 }
