@@ -23,21 +23,25 @@ extension ClientConfiguration {
     ///
     /// ```text
     /// iggy://user:password@host:port?tls=true&tls_domain=localhost
-    /// iggy+tcp://<personal access token>@[::1]:8090?reconnection_retries=unlimited
+    /// iggy+tcp://<personal access token>@[::1]:8090?reconnection_max_retries=unlimited
     /// ```
     ///
     /// The credentials become ``autoLogin``. The options are `tls`,
-    /// `tls_domain`, `tls_ca_file`, `reconnection_retries` (a count or
-    /// `unlimited`), `reconnection_interval`, `reestablish_after`,
-    /// `heartbeat_interval` (durations such as `5s`, `500ms` or `1h 30m`),
-    /// `nodelay`, `max_pending_operations` and `max_pending_operation_bytes`.
-    /// An unknown option fails the parse. Swift does not yet accept the Rust
-    /// TCP options `reconnection_max_retries` and `tls_validate_certificate`.
-    /// Swift reports an invalid retry count as `invalidNumberValue`, while Rust
-    /// reports `InvalidConnectionString`. Cross-SDK compatibility is tracked in
-    /// [#4883](https://github.com/apache/iggy/issues/4883).
+    /// `tls_domain`, `tls_ca_file`, `tls_validate_certificate`,
+    /// `reconnection_max_retries` (a count or `unlimited`),
+    /// `reconnection_interval`, `reestablish_after`, `heartbeat_interval`
+    /// (durations such as `5s`, `500ms` or `1h 30m`), `nodelay`,
+    /// `max_pending_operations` and `max_pending_operation_bytes`. The
+    /// deprecated `reconnection_retries` is an alias of
+    /// `reconnection_max_retries`. An unknown option fails the parse, and so
+    /// does any malformed value, also one that a later value of the same option
+    /// replaces. When an option appears more than once, the last value wins.
     ///
-    /// Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
+    /// Swift and Rust both accept only `true` or `false` for `tls`,
+    /// `tls_validate_certificate` and `nodelay`. `tls_validate_certificate`
+    /// defaults to `true` and has no effect without `tls=true`. Setting it to
+    /// `false` turns off the check of the server certificate, so use it only
+    /// for testing.
     ///
     /// Some options read differently than in Rust:
     ///
@@ -158,10 +162,10 @@ enum ConnectionString {
     private static func parseOptions(_ text: Substring, into configuration: inout ClientConfiguration) throws {
         var tlsEnabled = false
         var tls = TLSOptions()
-        var retries = "unlimited"
-        var interval = "1s"
-        var reestablishAfter = "5s"
-        var heartbeatInterval = "5s"
+        var maxRetries: UInt32?
+        var interval = Duration.seconds(1)
+        var reestablishAfter = Duration.seconds(5)
+        var heartbeatInterval = Duration.seconds(5)
         for option in text.split(separator: "&", omittingEmptySubsequences: false) {
             let pair = option.split(separator: "=", omittingEmptySubsequences: false)
             guard pair.count == 2 else {
@@ -181,26 +185,25 @@ enum ConnectionString {
             case "tls": tlsEnabled = try flag(value, option: pair[0])
             case "tls_domain": tls.domain = value
             case "tls_ca_file": tls.caFile = value
-            case "reconnection_retries": retries = value
-            case "reconnection_interval": interval = value
-            case "reestablish_after": reestablishAfter = value
-            case "heartbeat_interval": heartbeatInterval = value
+            case "tls_validate_certificate": tls.validateCertificate = try flag(value, option: pair[0])
+            case "reconnection_max_retries", "reconnection_retries":
+                maxRetries = try retryCount(value, option: pair[0])
+            case "reconnection_interval":
+                interval = try duration(value, option: "reconnection_interval", nonZero: true)
+            case "reestablish_after":
+                reestablishAfter = try duration(value, option: "reestablish_after", nonZero: false)
+            case "heartbeat_interval":
+                heartbeatInterval = try duration(value, option: "heartbeat_interval", nonZero: true)
             case "nodelay": configuration.noDelay = try flag(value, option: pair[0])
             default: throw IggyError(.invalidConnectionString, context: "unknown option \(pair[0])")
             }
         }
 
         configuration.reconnection.enabled = true
-        if retries == "unlimited" {
-            configuration.reconnection.maxRetries = nil
-        } else if let count = UInt32(retries) {
-            configuration.reconnection.maxRetries = count
-        } else {
-            throw IggyError(.invalidNumberValue, context: "reconnection_retries must be a count or unlimited")
-        }
-        configuration.reconnection.interval = try duration(interval, option: "reconnection_interval", nonZero: true)
-        configuration.reconnection.reestablishAfter = try duration(reestablishAfter, option: "reestablish_after", nonZero: false)
-        configuration.heartbeatInterval = try duration(heartbeatInterval, option: "heartbeat_interval", nonZero: true)
+        configuration.reconnection.maxRetries = maxRetries
+        configuration.reconnection.interval = interval
+        configuration.reconnection.reestablishAfter = reestablishAfter
+        configuration.heartbeatInterval = heartbeatInterval
         if tlsEnabled {
             configuration.tls = tls
         }
@@ -213,6 +216,18 @@ enum ConnectionString {
         case "false": return false
         default: throw IggyError(.invalidConnectionString, context: "\(option) must be true or false")
         }
+    }
+
+    /// A retry count, or `nil` for `unlimited`. A malformed count is an
+    /// `invalidConnectionString`, the error Rust returns.
+    private static func retryCount(_ value: String, option: Substring) throws -> UInt32? {
+        if value == "unlimited" {
+            return nil
+        }
+        guard let count = UInt32(value) else {
+            throw IggyError(.invalidConnectionString, context: "\(option) must be a count or unlimited")
+        }
+        return count
     }
 
     /// Rust types the intervals as `NonZeroIggyDuration`, which refuses zero

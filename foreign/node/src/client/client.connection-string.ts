@@ -54,7 +54,8 @@ export const parseDuration = (value: string): number => {
  *
  * Supports `iggy://` and `iggy+tcp://`; the Node SDK implements TCP/TLS only.
  * Credentials are either `username:password` or a single personal access
- * token before the `@`. TLS is enabled with `tls=true`.
+ * token before the `@`. TLS is enabled with `tls=true`, and
+ * `tls_validate_certificate=false` turns off the server certificate check.
  */
 export const parseConnectionString = (connectionString: string): ClientConfig => {
   if (typeof connectionString !== 'string' || connectionString.length === 0)
@@ -147,6 +148,8 @@ type ParsedConnectionOptions = {
   servername?: string,
   /** Path stored for connect-time reading, match Rust SDK. */
   caFile?: string,
+  /** From tls_validate_certificate, unset to keep the Node default of true. */
+  rejectUnauthorized?: boolean,
   reconnect: ReconnectOption,
   heartbeatInterval?: number,
   maxPendingOperations?: number,
@@ -182,7 +185,16 @@ const parseConnectionOptions = (
         parsed.caFile = value;
         break;
 
+      case 'tls_validate_certificate':
+        // Maps to the Node TLS option. It has no effect without tls=true,
+        // as in the Rust SDK.
+        parsed.rejectUnauthorized = parseBoolean(name, value);
+        break;
+
+      case 'reconnection_max_retries':
       case 'reconnection_retries': {
+        // reconnection_retries is the deprecated alias of
+        // reconnection_max_retries, and the last occurrence wins.
         // Values above u32::MAX are rejected like the Rust SDK's u32
         // overflow; otherwise they would act as a second, undocumented
         // spelling of "unlimited".

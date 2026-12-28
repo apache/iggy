@@ -109,10 +109,48 @@ struct ConnectionStringTests {
         }
     }
 
-    @Test func aBadRetryCountIsANumberError() {
+    @Test(arguments: ["reconnection_max_retries", "reconnection_retries"])
+    func aBadRetryCountIsAConnectionStringError(_ option: String) {
         for value in ["many", "-1", "4294967296", ""] {
-            #expect(throws: IggyError(.invalidNumberValue), "\(value)") {
-                try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?reconnection_retries=\(value)")
+            #expect(throws: IggyError(.invalidConnectionString), "\(option)=\(value)") {
+                try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?\(option)=\(value)")
+            }
+        }
+    }
+
+    @Test func reconnectionMaxRetriesSharesTheLastValueWithItsAlias() throws {
+        let canonical = try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?reconnection_max_retries=4")
+        #expect(canonical.reconnection.maxRetries == 4)
+        let aliasLast = try ClientConfiguration(
+            connectionString: "iggy://user:secret@localhost:8090?reconnection_max_retries=4&reconnection_retries=unlimited")
+        #expect(aliasLast.reconnection.maxRetries == nil)
+        let canonicalLast = try ClientConfiguration(
+            connectionString: "iggy://user:secret@localhost:8090?reconnection_retries=2&reconnection_max_retries=9")
+        #expect(canonicalLast.reconnection.maxRetries == 9)
+    }
+
+    @Test(arguments: [
+        "reconnection_max_retries=many&reconnection_max_retries=3", "reconnection_retries=x&reconnection_max_retries=3",
+        "heartbeat_interval=soon&heartbeat_interval=5s", "reconnection_interval=0&reconnection_interval=1s",
+        "reestablish_after=5&reestablish_after=5s", "tls_validate_certificate=yes&tls_validate_certificate=true",
+    ])
+    func aMalformedValueFailsEvenWhenALaterOneIsValid(_ options: String) {
+        #expect(throws: IggyError(.invalidConnectionString), "\(options)") {
+            try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?\(options)")
+        }
+    }
+
+    @Test func tlsValidateCertificateSetsTheTLSOption() throws {
+        let off = try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?tls=true&tls_validate_certificate=false")
+        #expect(off.tls == TLSOptions(validateCertificate: false))
+        let on = try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?tls=true&tls_validate_certificate=true")
+        #expect(on.tls == TLSOptions(validateCertificate: true))
+        #expect(try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?tls=true").tls?.validateCertificate == true)
+        // Without tls=true the option does not turn TLS on.
+        #expect(try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?tls_validate_certificate=false").tls == nil)
+        for value in ["TRUE", "1", ""] {
+            #expect(throws: IggyError(.invalidConnectionString), "\(value)") {
+                try ClientConfiguration(connectionString: "iggy://user:secret@localhost:8090?tls=true&tls_validate_certificate=\(value)")
             }
         }
     }

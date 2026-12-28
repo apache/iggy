@@ -235,6 +235,45 @@ public sealed class ConnectionStringTests
     }
 
     [Theory]
+    [InlineData("reconnection_max_retries=3", true, 3)]
+    [InlineData("reconnection_max_retries=unlimited", true, 0)]
+    [InlineData("reconnection_max_retries=0", false, 0)]
+    [InlineData("reconnection_retries=3&reconnection_max_retries=5", true, 5)]
+    [InlineData("reconnection_max_retries=5&reconnection_retries=3", true, 3)]
+    public void FromConnectionString_WithReconnectionMaxRetries_SharesTheLastValueWithItsAlias(string options,
+        bool enabled, int maxRetries)
+    {
+        var config = IggyClientConfigurator.FromConnectionString($"iggy://iggy:secret@localhost:8090?{options}");
+
+        Assert.Equal(enabled, config.ReconnectionSettings.Enabled);
+        Assert.Equal(maxRetries, config.ReconnectionSettings.MaxRetries);
+    }
+
+    [Theory]
+    [InlineData("tls=true&tls_ca_file=/does/not/exist.pem&tls_validate_certificate=true", true)]
+    [InlineData("tls=true&tls_ca_file=/does/not/exist.pem&tls_validate_certificate=false&tls_validate_certificate=true",
+        true)]
+    [InlineData("tls_validate_certificate=false", false)]
+    public void FromConnectionString_WithTlsValidateCertificate_AcceptsWhatTheClientDoes(string options,
+        bool tlsEnabled)
+    {
+        var config = IggyClientConfigurator.FromConnectionString($"iggy://iggy:secret@localhost:8090?{options}");
+
+        Assert.Equal(tlsEnabled, config.TlsSettings.Enabled);
+    }
+
+    [Theory]
+    [InlineData("tls=true&tls_ca_file=/does/not/exist.pem&tls_validate_certificate=false")]
+    [InlineData("tls_validate_certificate=false&tls=true&tls_ca_file=/does/not/exist.pem")]
+    [InlineData("tls=true&tls_ca_file=/does/not/exist.pem&tls_validate_certificate=TRUE")]
+    [InlineData("tls_validate_certificate=1")]
+    public void FromConnectionString_WithTlsValidateCertificateTheClientCannotHonor_Throws(string options)
+    {
+        Assert.Throws<FormatException>(() =>
+            IggyClientConfigurator.FromConnectionString($"iggy://iggy:secret@localhost:8090?{options}"));
+    }
+
+    [Theory]
     [InlineData("2147483647")]
     [InlineData("2147483648")]
     [InlineData("4294967295")]
@@ -258,6 +297,8 @@ public sealed class ConnectionStringTests
     {
         Assert.Throws<FormatException>(() => IggyClientConfigurator.FromConnectionString(
             $"iggy://iggy:secret@localhost:8090?reconnection_retries={retries}"));
+        Assert.Throws<FormatException>(() => IggyClientConfigurator.FromConnectionString(
+            $"iggy://iggy:secret@localhost:8090?reconnection_max_retries={retries}"));
     }
 
     [Theory]
