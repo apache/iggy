@@ -85,7 +85,8 @@ func TestIggyConsumer_ShutdownWaitsForRunningHandlerAndCountsItsMessage(t *testi
 	t.Run("waits for running handler", func(t *testing.T) {
 		client := newFakeClient()
 		consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
-		go func() { client.nextRead(t).answer(section(1, 0, 1)) }()
+		read := client.nextRead(t)
+		read.answer(section(1, 0, 1))
 
 		inHandler := make(chan struct{})
 		release := make(chan struct{})
@@ -121,7 +122,8 @@ func TestIggyConsumer_ShutdownWaitsForRunningHandlerAndCountsItsMessage(t *testi
 	t.Run("handler calling shutdown with its context does not deadlock", func(t *testing.T) {
 		client := newFakeClient()
 		consumer := autoConsumer(t, client, iggcon.CommitAfterProcessing)
-		go func() { client.nextRead(t).answer(section(1, 0)) }()
+		read := client.nextRead(t)
+		read.answer(section(1, 0))
 
 		done := make(chan error, 1)
 		go func() {
@@ -157,6 +159,7 @@ func TestIggyConsumer_ReportsBothHandlerAndLeaveErrorsOnHandlerShutdown(t *testi
 	})
 	require.ErrorIs(t, err, handlerErr)
 	require.ErrorIs(t, err, client.leaveErr)
+	require.NoError(t, consumer.Shutdown(t.Context()), "subsequent Shutdown must not duplicate close error already reported by Consume")
 	require.Empty(t, client.recordedStores())
 	require.Equal(t, []string{"join", "leave"}, client.membership)
 }
@@ -221,6 +224,12 @@ func TestIggyConsumer_WaitsForTheCurrentHandlerWithAnEarlierContext(t *testing.T
 	shutdown := make(chan error, 1)
 	go func() { shutdown <- consumer.Shutdown(earlier) }()
 	require.Eventually(t, consumer.isStopping, testTimeout, time.Millisecond)
+	select {
+	case err := <-shutdown:
+		close(release)
+		t.Fatalf("Shutdown with an earlier handler context returned before current handler finished: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
 	close(release)
 	require.NoError(t, <-done)
 	require.NoError(t, <-shutdown)

@@ -111,7 +111,7 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 				errors.Is(err, ierror.ErrTransientNotCommitted) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 				err = ierror.ErrTransientNotAccepted
 			}
-			if signInLink != nil && !epoch.over() && !credentialRefused(err) {
+			if signInLink != nil && !epoch.over() && !errors.Is(err, context.Canceled) && !credentialRefused(err) {
 				c.links.markSignInFailed(signInLink.endpoint)
 			}
 			c.mtx.Lock()
@@ -174,12 +174,7 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 				logoutTimeout = max(half, 10*time.Millisecond)
 			}
 		}
-		logoutCtx, cancelLogout := context.WithTimeout(ctx, logoutTimeout)
-		_, logoutErr := c.readOnLink(logoutCtx, link, command.LogoutUserCode, nil, nil)
-		cancelLogout()
-		if logoutErr != nil && ctx.Err() == nil && errors.Is(logoutCtx.Err(), context.DeadlineExceeded) {
-			c.links.markSignInFailed(link.endpoint)
-		}
+		c.logoutBoundSession(ctx, link, logoutTimeout)
 		c.mtx.Lock()
 		if err = epoch.err(); err == nil {
 			err = ctx.Err()
@@ -432,6 +427,9 @@ func (c *IggyTcpClient) establishSession(ctx context.Context, link *tcpLink) err
 }
 
 func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
+	if fence := c.sessionFenceAtomic.Load(); fence != 0 && link.boundFenceAtomic.Load() == fence && c.session.Bound() {
+		return nil
+	}
 	select {
 	case link.bindGate <- struct{}{}:
 	case <-ctx.Done():
@@ -531,6 +529,7 @@ func (c *IggyTcpClient) resetSessionLocked(forget bool) {
 
 func (c *IggyTcpClient) invalidateSessionLocked() {
 	c.sessionFence++
+	c.sessionFenceAtomic.Store(c.sessionFence)
 	c.sessionProtocol = vsr.ProtocolVersionMin
 	c.operations.reset()
 	c.polls.reset()
@@ -622,7 +621,7 @@ func (c *IggyTcpClient) startRecoveryLocked() {
 			var postBind *postBindFailure
 			owed := unanswered(err) ||
 				errors.As(err, &refusal) && !credentialRefused(refusal.err) ||
-				errors.As(err, &postBind)
+				errors.As(err, &postBind) && (unanswered(postBind.err) || isSessionError(postBind.err))
 			if err == nil || !c.config.reconnection.enabled || !owed ||
 				c.pause(ctx, reconnectDelay(c.config.reconnection.interval, retry)) != nil {
 				return
@@ -710,6 +709,67 @@ func unanswered(err error) bool {
 	return retryBeforeAdmission(err) || errors.Is(err, ierror.ErrCannotEstablishConnection) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// logoutBoundSession attempts to log out the currently bound session before a
+// re-login replaces it. It tries the metadata primary first and then other
+// ready links within budget so a view change or silent node does not leave the
+// old session alive unnecessarily.
+func (c *IggyTcpClient) logoutBoundSession(ctx context.Context, preferred *tcpLink, budget time.Duration) {
+	candidates := make([]*tcpLink, 0, 4)
+	addCandidate := func(candidate *tcpLink) {
+		if candidate == nil {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == candidate {
+				return
+			}
+		}
+		candidates = append(candidates, candidate)
+	}
+	addCandidate(c.links.metadata())
+	addCandidate(preferred)
+	for _, peer := range c.links.rosterCandidates(nil) {
+		addCandidate(peer)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	deadline := time.Now().Add(budget)
+	for idx, candidate := range candidates {
+		remaining := time.Until(deadline)
+		if remaining <= 0 || ctx.Err() != nil {
+			return
+		}
+		share := remaining / time.Duration(len(candidates)-idx)
+		if share < 10*time.Millisecond {
+			share = remaining
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, share)
+		if candidate != preferred {
+			if bindErr := c.bindLink(attemptCtx, candidate); bindErr != nil {
+				timedOut := ctx.Err() == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+				cancelAttempt()
+				if timedOut {
+					c.links.markSignInFailed(candidate.endpoint)
+				}
+				if errors.Is(bindErr, ierror.ErrUnauthenticated) {
+					return
+				}
+				continue
+			}
+		}
+		_, logoutErr := c.readOnLink(attemptCtx, candidate, command.LogoutUserCode, nil, nil)
+		timedOut := logoutErr != nil && ctx.Err() == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+		cancelAttempt()
+		if timedOut {
+			c.links.markSignInFailed(candidate.endpoint)
+		}
+		if logoutErr == nil || errors.Is(logoutErr, ierror.ErrUnauthenticated) || !retryBeforeAdmission(logoutErr) {
+			return
+		}
+	}
+}
+
 func (c *IggyTcpClient) LogoutUser(ctx context.Context) error {
 	if ctx == nil {
 		return ierror.ErrNilContext
@@ -733,11 +793,14 @@ func (c *IggyTcpClient) LogoutUser(ctx context.Context) error {
 		marked = true
 	}
 	c.mtx.Unlock()
-	_, err := c.do(ctx, &command.LogoutUser{})
+	_, committed, err := c.doWithOutcome(ctx, &command.LogoutUser{})
 	if err == nil {
 		c.finishLogout(epoch)
 		return nil
 	}
+	// ErrUnauthenticated arrives here either from a committed server reply or
+	// as a local stamp refusal when LogoutUser ended automatic recovery on an
+	// already-unbound session. In both cases no server session remains bound.
 	if errors.Is(err, ierror.ErrUnauthenticated) {
 		if marked {
 			c.mtx.Lock()
@@ -750,24 +813,25 @@ func (c *IggyTcpClient) LogoutUser(ctx context.Context) error {
 		}
 		return err
 	}
-	if errors.Is(err, ierror.ErrTransientNotAccepted) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, ierror.ErrNotConnected) ||
-		errors.Is(err, ierror.ErrClientShutdown) {
-		if marked {
-			c.mtx.Lock()
-			if c.epoch.Load() == epoch && c.logoutInFlight > 0 {
-				c.logoutInFlight--
-				if c.logoutInFlight == 0 && !c.session.Bound() && !c.loggedOut && c.closeCtx.Err() == nil {
-					c.startRecoveryLocked()
-				}
-			}
-			c.mtx.Unlock()
-		}
+	var uncertain ierror.OperationUncertain
+	if committed || errors.Is(err, ierror.ErrTransientNotCommitted) || errors.As(err, &uncertain) {
+		c.finishLogout(epoch)
 		return err
 	}
-	c.finishLogout(epoch)
+	// The logout never committed and is not uncertain (for example
+	// ErrTransientNotAccepted, ErrLifecycleBusy, ErrFreeSpaceReserveReached,
+	// ErrNotConnected, ErrClientShutdown, LaneBlocked, or a context error),
+	// so keep the sign-in and restore automatic recovery if needed.
+	if marked {
+		c.mtx.Lock()
+		if c.epoch.Load() == epoch && c.logoutInFlight > 0 {
+			c.logoutInFlight--
+			if c.logoutInFlight == 0 && !c.session.Bound() && !c.loggedOut && c.closeCtx.Err() == nil {
+				c.startRecoveryLocked()
+			}
+		}
+		c.mtx.Unlock()
+	}
 	return err
 }
 

@@ -1342,17 +1342,48 @@ func TestDisconnect_ForgetsLoginAndDetachesLinksInOneCriticalSection(t *testing.
 	_, err := client.LoginUser(ctx, "forgotten", signInPassword)
 	require.NoError(t, err)
 
+	afterReset, releaseReset := make(chan struct{}), make(chan struct{})
+	var hookOnce sync.Once
+	client.testHookDisconnectReset = func() {
+		hookOnce.Do(func() {
+			close(afterReset)
+			<-releaseReset
+		})
+	}
 	ended := client.SessionDone(ctx)
 	disconnected := make(chan error, 1)
 	go func() { disconnected <- client.Disconnect() }()
+	receive(t, afterReset, "Disconnect to finish resetSessionLocked")
 	receive(t, ended, "the old session to end")
-	client.mtx.Lock()
-	rememberedAfterReset := client.rememberedLogin.enabled
-	linkAfterReset := client.links.any()
-	client.mtx.Unlock()
+
+	// If Disconnect released c.mtx between reset and detach, TryLock would
+	// succeed here while rememberedLogin and replica links are still live.
+	lockedBetween := client.mtx.TryLock()
+	if lockedBetween {
+		client.mtx.Unlock()
+	}
+	require.False(t, lockedBetween, "Disconnect must keep c.mtx held from reset through credential clear and link detach")
+
+	observed := make(chan struct {
+		remembered bool
+		link       *tcpLink
+	}, 1)
+	go func() {
+		client.mtx.Lock()
+		observed <- struct {
+			remembered bool
+			link       *tcpLink
+		}{
+			remembered: client.rememberedLogin.enabled,
+			link:       client.links.any(),
+		}
+		client.mtx.Unlock()
+	}()
+	close(releaseReset)
+	got := receive(t, observed, "observer to acquire c.mtx after Disconnect")
 	require.NoError(t, <-disconnected)
-	assert.False(t, rememberedAfterReset, "Disconnect must forget rememberedLogin before releasing c.mtx")
-	assert.Nil(t, linkAfterReset, "Disconnect must detach links before releasing c.mtx")
+	assert.False(t, got.remembered, "Disconnect must forget rememberedLogin before releasing c.mtx")
+	assert.Nil(t, got.link, "Disconnect must detach links before releasing c.mtx")
 	assert.False(t, sessionBound(client))
 }
 

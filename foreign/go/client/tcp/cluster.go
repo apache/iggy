@@ -205,7 +205,7 @@ func rosterLeader(metadata *iggcon.ClusterMetadata) (uint8, bool) {
 	var leader uint8
 	found := false
 	for _, node := range metadata.Nodes {
-		if node.Endpoints.Tcp == 0 {
+		if node.Endpoints.Tcp == 0 || node.Status != iggcon.Healthy {
 			continue
 		}
 		if node.Role == iggcon.RoleLeader {
@@ -219,26 +219,114 @@ func rosterLeader(metadata *iggcon.ClusterMetadata) (uint8, bool) {
 	return leader, found
 }
 
+type rosterWalkFlight struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	waiters     int
+	done        chan struct{}
+	err         error
+	winningLink *tcpLink
+}
+
 // refreshRosterWalk queries ready links in cursor order with a per-node
 // timeout, stopping as soon as accept reports true (or after the first good
 // roster when accept is nil). When wake closes and ready becomes true, the
 // current per-node read is cancelled early so the caller can use the link.
+// Concurrent walks with no deprioritized links share one in-flight walk.
 func (c *IggyTcpClient) refreshRosterWalk(ctx context.Context, deprioritized map[*tcpLink]struct{}, wake <-chan struct{}, ready, accept func() bool) error {
-	candidates := c.links.rosterCandidates(deprioritized)
-	if len(candidates) == 0 {
-		return ierror.ErrTransientNotAccepted
+	if ready != nil && ready() {
+		return nil
 	}
-	var lastErr error = ierror.ErrTransientNotAccepted
-	succeeded := false
-	for _, link := range candidates {
+	if len(deprioritized) > 0 {
+		_, err := c.runRosterWalk(ctx, deprioritized, wake, ready, accept)
+		return err
+	}
+	slot := 0
+	if accept != nil {
+		slot = 1
+	}
+	c.rosterWalkMu.Lock()
+	flight := c.rosterWalk[slot]
+	started := false
+	if flight == nil {
+		walkCtx, walkCancel := context.WithCancel(c.closeCtx)
+		flight = &rosterWalkFlight{
+			ctx:    walkCtx,
+			cancel: walkCancel,
+			done:   make(chan struct{}),
+		}
+		c.rosterWalk[slot] = flight
+		started = true
+	}
+	flight.waiters++
+	c.rosterWalkMu.Unlock()
+	if started {
+		go func() {
+			winning, err := c.runRosterWalk(flight.ctx, nil, nil, nil, accept)
+			flight.winningLink = winning
+			flight.err = err
+			c.rosterWalkMu.Lock()
+			if c.rosterWalk[slot] == flight {
+				c.rosterWalk[slot] = nil
+			}
+			c.rosterWalkMu.Unlock()
+			close(flight.done)
+		}()
+	}
+	defer func() {
+		c.rosterWalkMu.Lock()
+		flight.waiters--
+		last := flight.waiters == 0
+		if last {
+			if c.rosterWalk[slot] == flight {
+				c.rosterWalk[slot] = nil
+			}
+			flight.cancel()
+		}
+		c.rosterWalkMu.Unlock()
+		if last {
+			<-flight.done
+		}
+	}()
+	w := wake
+	for {
 		if ready != nil && ready() {
 			return nil
 		}
-		if ctx.Err() != nil {
-			if succeeded {
+		select {
+		case <-flight.done:
+			if ready != nil && !ready() && accept == nil && flight.winningLink != nil {
+				c.links.advanceRosterCursor(flight.winningLink)
+			}
+			if ready != nil && ready() {
 				return nil
 			}
+			return flight.err
+		case <-ctx.Done():
 			return ierror.ErrTransientNotAccepted
+		case <-w:
+			w = c.links.nextReadyLink()
+		}
+	}
+}
+
+func (c *IggyTcpClient) runRosterWalk(ctx context.Context, deprioritized map[*tcpLink]struct{}, wake <-chan struct{}, ready, accept func() bool) (*tcpLink, error) {
+	candidates := c.links.rosterCandidates(deprioritized)
+	if len(candidates) == 0 {
+		return nil, ierror.ErrTransientNotAccepted
+	}
+	var lastErr error = ierror.ErrTransientNotAccepted
+	succeeded := false
+	var winning *tcpLink
+	for _, link := range candidates {
+		if ready != nil && ready() {
+			return winning, nil
+		}
+		if ctx.Err() != nil {
+			if succeeded {
+				return winning, nil
+			}
+			return nil, ierror.ErrTransientNotAccepted
 		}
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, partitionLookupTimeout)
 		var stopWake chan struct{}
@@ -268,24 +356,25 @@ func (c *IggyTcpClient) refreshRosterWalk(ctx context.Context, deprioritized map
 		cancelAttempt()
 		if err == nil {
 			succeeded = true
+			winning = link
 			if accept == nil {
 				if ready != nil && !ready() {
 					c.links.advanceRosterCursor(link)
 				}
-				return nil
+				return winning, nil
 			}
 			if accept() {
-				return nil
+				return winning, nil
 			}
 			c.links.advanceRosterCursor(link)
 			continue
 		}
 		if ready != nil && ready() {
-			return nil
+			return winning, nil
 		}
 		lastErr = err
 		if isSessionError(err) && !errors.Is(err, ierror.ErrStaleClient) {
-			return err
+			return nil, err
 		}
 		c.links.advanceRosterCursor(link)
 		if timedOut && linkReady(link) {
@@ -293,9 +382,9 @@ func (c *IggyTcpClient) refreshRosterWalk(ctx context.Context, deprioritized map
 		}
 	}
 	if succeeded {
-		return nil
+		return winning, nil
 	}
-	return lastErr
+	return nil, lastErr
 }
 
 // installRoster installs metadata read under the session of fence, unless a

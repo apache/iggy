@@ -284,9 +284,9 @@ Crash durability follows the topic's `durability` policy: `replicated` confirms 
 
 The client exposes `CreateConsumerGroup`, `JoinConsumerGroup`, `LeaveConsumerGroup`, `GetConsumerGroups` and `SyncConsumerGroup`. A one-shot `PollMessages` reads an explicit partition. Use `reader.NewPartitionReader` or `reader.NewIggyConsumer` with `iggcon.NewGroupConsumer` to read the full assignment.
 
-> Unreleased: both group constructors require a comparable client after unwrapping. If your custom client contains a map or slice, pass a pointer to it. Passing a non-comparable value returns `ierror.ErrInvalidCommand`.
+> Unreleased: both group constructors require a comparable client after `Unwrap()`. If your custom client contains a map, slice or func field (or an interface field holding one), pass a pointer to it. Passing a non-comparable value returns `ierror.ErrInvalidCommand`.
 >
-> The same client can open only one reader or consumer for a given stream, topic and group. Both constructors return `ierror.ErrInvalidCommand` for a duplicate. A failed join or completed close releases the reservation. Use the same identifiers each time because the client treats names and numeric IDs as distinct.
+> In the Go SDK, the same client can open only one reader or consumer for a given stream, topic and group (this guard is Go-only). Both constructors return `ierror.ErrInvalidCommand` for a duplicate. A failed join or completed close releases the reservation. Use the same identifiers each time because the client treats names and numeric IDs as distinct.
 
 The reader joins, refreshes assignments and leaves on `Close`. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
 

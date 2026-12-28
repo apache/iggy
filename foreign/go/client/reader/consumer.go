@@ -22,6 +22,7 @@ import (
 	"errors"
 	"iter"
 	"sync"
+	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
@@ -70,13 +71,19 @@ type IggyConsumer struct {
 	handler         *handlerContext
 	handlerDone     chan struct{}
 	handlerShutdown context.Context
+	closeReported   bool
 }
 
-// NewIggyConsumer starts a reader with the options of NewPartitionReader. A group consumer joins its group before returning.
+// NewIggyConsumer starts a reader with the options of NewPartitionReader. A
+// group consumer joins its group before returning.
 //
-// Group consumers require a comparable client after unwrapping. Pass a pointer if your client contains a map or slice. A non-comparable value returns ierror.ErrInvalidCommand.
+// Group consumers require a comparable client after Unwrap(). Pass a pointer
+// if your client contains a map, slice or func field (or an interface field
+// holding one). A non-comparable value returns ierror.ErrInvalidCommand.
 //
-// A second reader or consumer on the same client with identical stream, topic and group identifiers also returns ierror.ErrInvalidCommand. A failed join or completed shutdown releases the reservation.
+// A second reader or consumer on the same client with identical stream, topic
+// and group identifiers also returns ierror.ErrInvalidCommand. A failed join
+// or completed shutdown releases the reservation. This guard is Go-only.
 func NewIggyConsumer(
 	ctx context.Context,
 	client iggcon.Client,
@@ -147,6 +154,9 @@ func (c *IggyConsumer) handle(handler func(context.Context, ReceivedMessage) err
 		}
 		shutdown := c.handlerShutdown
 		c.handlerShutdown = nil
+		if shutdown != nil {
+			c.closeReported = true
+		}
 		c.mu.Unlock()
 		if shutdown != nil {
 			if closeErr := c.reader.Close(shutdown); closeErr != nil {
@@ -195,11 +205,18 @@ func (c *IggyConsumer) Partitions() []uint32 {
 	return c.reader.Partitions()
 }
 
-// Shutdown stops the consumer and closes the reader. Under every commit policy it waits for an active Consume handler to return or ctx to end.
+// Shutdown stops the consumer and closes the reader. Under every commit policy
+// it waits for an active Consume handler to return or ctx to end.
 //
-// Under CommitAfterProcessing, Shutdown counts the last message from Next or Messages. Consume counts a message only when its handler succeeds.
+// Under CommitAfterProcessing, Shutdown counts the last message from Next or
+// Messages. Consume counts a message only when its handler succeeds.
 //
-// Inside a handler, pass the handler's context or one derived from it. Shutdown then returns immediately. Consume closes the reader after the handler returns and reports any close error. An unrelated context makes the handler wait for itself until that context ends. Calling Shutdown(context.Background()) inside the handler deadlocks.
+// Inside a handler, pass the handler's context or one derived from it.
+// Shutdown then returns immediately. Consume closes the reader after the
+// handler returns and reports any close error, and a later Shutdown returns
+// nil once that close finishes. An unrelated context makes the handler wait
+// for itself until that context ends; calling Shutdown(context.Background())
+// inside the handler deadlocks and logs a warning after the close budget.
 func (c *IggyConsumer) Shutdown(ctx context.Context) error {
 	caller, _ := ctx.Value(handlerContextKey{}).(*handlerContext)
 	c.mu.Lock()
@@ -207,7 +224,7 @@ func (c *IggyConsumer) Shutdown(ctx context.Context) error {
 	if c.handler != nil {
 		if caller == c.handler {
 			if c.handlerShutdown == nil {
-				c.handlerShutdown = ctx
+				c.handlerShutdown = context.WithoutCancel(ctx)
 			}
 			c.mu.Unlock()
 			return nil
@@ -220,12 +237,35 @@ func (c *IggyConsumer) Shutdown(ctx context.Context) error {
 	c.countUncountedLocked()
 	c.mu.Unlock()
 	if done != nil {
+		timer := time.NewTimer(closeBudget)
 		select {
 		case <-done:
+			timer.Stop()
 		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+			c.reader.config.logger.Warn(
+				"Shutdown is still waiting for the active Consume handler to return; pass the handler context or one derived from it when calling Shutdown from inside a handler",
+			)
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
 		}
 	}
-	return c.reader.Close(ctx)
+	err := c.reader.Close(ctx)
+	c.mu.Lock()
+	reported := c.closeReported
+	c.mu.Unlock()
+	if reported {
+		select {
+		case <-c.reader.closeDone:
+			return nil
+		default:
+			return err
+		}
+	}
+	return err
 }
 
 func (c *IggyConsumer) isStopping() bool {

@@ -444,10 +444,11 @@ func (g *IggyGeoConsumer) Seek(ctx context.Context, origin GeoOrigin, partitionI
 
 // Shutdown shuts down the consumer of each topic, see IggyConsumer.Shutdown,
 // also of the shadow topics that still join or leave. Each topic shuts down
-// whatever the others return, ctx bounds their owner-lookup retries, and the
-// first Shutdown waits for all leaves before returning the first error, that
-// of the topic in this cluster first. A later Shutdown returns the same
-// result, or the error of its own ctx when that ends first.
+// whatever the others return, and ctx bounds their owner-lookup retries.
+// Shutdown returns the first error (that of the topic in this cluster first)
+// once all leaves finish, or ctx.Err() at the deadline while the leaves finish
+// in the background. A later Shutdown returns the same result, or the error of
+// its own ctx when that ends first.
 func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 	g.mu.Lock()
 	first := !g.closing
@@ -484,10 +485,6 @@ func (g *IggyGeoConsumer) Shutdown(ctx context.Context) error {
 		}()
 	}
 	g.mu.Unlock()
-	if first {
-		<-g.closed
-		return g.closeErr
-	}
 	select {
 	case <-g.closed:
 		return g.closeErr

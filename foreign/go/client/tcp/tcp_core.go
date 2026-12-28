@@ -44,43 +44,50 @@ type Options struct{ config config }
 func GetDefaultOptions() Options { return Options{config: defaultTcpClientConfig()} }
 
 type IggyTcpClient struct {
-	mtx               sync.Mutex
-	connectMu         sync.Mutex
-	connectionAttempt *connectAttempt
-	recovery          context.Context
-	recoveryCancel    context.CancelFunc
-	registerGate      chan struct{}
-	closed            chan struct{}
-	closeCtx          context.Context
-	closeCancel       context.CancelFunc
-	closeOnce         sync.Once
-	config            config
-	logger            *slog.Logger
-	session           *vsr.Session
-	sessionFence      uint64
-	sessionProtocol   uint32
-	sessionUserID     uint32
-	loggedOut         bool
-	autoLoginBlocked  bool
-	logoutInFlight    int
-	rememberedLogin   AutoLogin
-	epoch             atomic.Pointer[signInEpoch]
-	metadataWatermark atomic.Uint64
-	operations        *operationRegistry
-	links             *replicaLinks
-	polls             pollRouter
-	groups            groupAssignmentCache
-	topics            topicCache
+	mtx                sync.Mutex
+	connectMu          sync.Mutex
+	connectionAttempt  *connectAttempt
+	recovery           context.Context
+	recoveryCancel     context.CancelFunc
+	registerGate       chan struct{}
+	closed             chan struct{}
+	closeCtx           context.Context
+	closeCancel        context.CancelFunc
+	closeOnce          sync.Once
+	isClosed           atomic.Bool
+	rosterWalkMu       sync.Mutex
+	rosterWalk         [2]*rosterWalkFlight
+	config             config
+	logger             *slog.Logger
+	session            *vsr.Session
+	sessionFence       uint64
+	sessionFenceAtomic atomic.Uint64
+	sessionProtocol    uint32
+	sessionUserID      uint32
+	loggedOut          bool
+	autoLoginBlocked   bool
+	logoutInFlight     int
+	rememberedLogin    AutoLogin
+	epoch              atomic.Pointer[signInEpoch]
+	metadataWatermark  atomic.Uint64
+	operations         *operationRegistry
+	links              *replicaLinks
+	polls              pollRouter
+	groups             groupAssignmentCache
+	topics             topicCache
 	// deferred holds one slot for each deferred poll and fetch
 	// in flight.
 	deferred chan struct{}
-	// Close interrupts committing requests waiting for queue space and waits for queued requests to settle.
+	// commits tracks committing requests that entered the write queue. Close
+	// interrupts those waiting for queue space and waits for queued ones to
+	// settle.
 	commits sync.WaitGroup
 	// testHookPause, when set, turns the drawn length of each pause into the
 	// length the client waits, so a test sees a pause start and can hold it.
-	testHookPause          func(drawn time.Duration) time.Duration
-	testHookCountLookup    func()
-	testHookWaitForConnect func()
+	testHookPause           func(drawn time.Duration) time.Duration
+	testHookCountLookup     func()
+	testHookWaitForConnect  func()
+	testHookDisconnectReset func()
 }
 
 type config struct {
@@ -279,6 +286,7 @@ func NewIggyTcpClient(logger *slog.Logger, options ...Option) *IggyTcpClient {
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	client := &IggyTcpClient{config: opts.config, logger: logger, session: vsr.NewSession(), sessionFence: 1, registerGate: make(chan struct{}, 1), closed: make(chan struct{}), closeCtx: closeCtx, closeCancel: closeCancel, deferred: make(chan struct{}, maxDeferredRequests)}
+	client.sessionFenceAtomic.Store(1)
 	client.operations = newOperationRegistry(opts.config.maxPendingOperations, opts.config.maxPendingBytes)
 	client.links = newReplicaLinks(client)
 	client.epoch.Store(newSignInEpoch())
@@ -302,20 +310,161 @@ const (
 // keeps.
 type operationScope struct{ client *IggyTcpClient }
 
-func (c *IggyTcpClient) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx.Value(operationScope{c}) != nil {
-		return ctx, func() {}
-	}
-	timed, cancel := context.WithTimeout(ctx, responseReadTimeout)
-	return context.WithValue(timed, operationScope{c}, c.epoch.Load()), cancel
+var opContextPool = sync.Pool{
+	New: func() any { return &opContext{} },
 }
+
+// opContext is a lightweight, pooled context.Context for internal client calls.
+// It avoids allocating a timerCtx, a time.Timer, a valueCtx and a Done channel
+// on the uncontended fast path, materializing Done() lazily only when needed.
+type opContext struct {
+	parent   context.Context
+	client   *IggyTcpClient
+	epoch    *signInEpoch
+	deadline time.Time
+
+	materialized atomic.Bool
+	mu           sync.Mutex
+	done         chan struct{}
+	err          error
+	timer        *time.Timer
+	stopParent   func() bool
+}
+
+func (o *opContext) Deadline() (time.Time, bool) {
+	return o.deadline, true
+}
+
+func (o *opContext) Done() <-chan struct{} {
+	o.mu.Lock()
+	if o.done != nil {
+		ch := o.done
+		o.mu.Unlock()
+		return ch
+	}
+	ch := make(chan struct{})
+	o.done = ch
+	o.materialized.Store(true)
+	if err := o.parent.Err(); err != nil {
+		o.err = err
+		close(ch)
+		o.mu.Unlock()
+		return ch
+	}
+	remaining := time.Until(o.deadline)
+	if remaining <= 0 {
+		o.err = context.DeadlineExceeded
+		close(ch)
+		o.mu.Unlock()
+		return ch
+	}
+	o.timer = time.AfterFunc(remaining, func() {
+		o.finish(context.DeadlineExceeded)
+	})
+	if o.parent.Done() != nil {
+		o.stopParent = context.AfterFunc(o.parent, func() {
+			o.finish(o.parent.Err())
+		})
+	}
+	o.mu.Unlock()
+	return ch
+}
+
+func (o *opContext) finish(err error) {
+	o.mu.Lock()
+	if o.err == nil && o.done != nil {
+		if err == nil {
+			err = context.Canceled
+		}
+		o.err = err
+		if o.timer != nil {
+			o.timer.Stop()
+			o.timer = nil
+		}
+		if o.stopParent != nil {
+			o.stopParent()
+			o.stopParent = nil
+		}
+		close(o.done)
+	}
+	o.mu.Unlock()
+}
+
+func (o *opContext) Err() error {
+	if o.materialized.Load() {
+		o.mu.Lock()
+		err := o.err
+		o.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	if err := o.parent.Err(); err != nil {
+		return err
+	}
+	if time.Now().After(o.deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (o *opContext) Value(key any) any {
+	if key == (operationScope{o.client}) {
+		return o.epoch
+	}
+	return o.parent.Value(key)
+}
+
+func (o *opContext) release() {
+	if o.materialized.Load() {
+		o.finish(context.Canceled)
+		return
+	}
+	o.parent = nil
+	o.client = nil
+	o.epoch = nil
+	opContextPool.Put(o)
+}
+
+func (c *IggyTcpClient) beginOp(ctx context.Context) (context.Context, *opContext) {
+	if op, ok := ctx.(*opContext); ok && op.client == c {
+		return ctx, nil
+	}
+	if ctx.Value(operationScope{c}) != nil {
+		return ctx, nil
+	}
+	deadline := time.Now().Add(responseReadTimeout)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	op := opContextPool.Get().(*opContext)
+	op.parent = ctx
+	op.client = c
+	op.epoch = c.epoch.Load()
+	op.deadline = deadline
+	return op, op
+}
+
+func (c *IggyTcpClient) operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, op := c.beginOp(ctx)
+	if op == nil {
+		return ctx, noopCancel
+	}
+	return ctx, op.release
+}
+
+func noopCancel() {}
 
 // OperationContext starts a call before the client gets it, for a wrapper
 // that has work to do first, such as encrypting the messages. A call made with
 // the returned context keeps the sign-in that was current here and the request
 // timeout that starts here. Call cancel once the call returns.
 func (c *IggyTcpClient) OperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return c.operationContext(ctx)
+	if ctx.Value(operationScope{c}) != nil {
+		return ctx, noopCancel
+	}
+	timed, cancel := context.WithTimeout(ctx, responseReadTimeout)
+	return context.WithValue(timed, operationScope{c}, c.epoch.Load()), cancel
 }
 
 // DeferredContext is OperationContext for a poll, which has a request timeout
@@ -374,6 +523,9 @@ func (c *IggyTcpClient) deferredContext(ctx context.Context, timeout time.Durati
 
 // callEpoch is the sign-in epoch that the call of ctx started in.
 func (c *IggyTcpClient) callEpoch(ctx context.Context) *signInEpoch {
+	if op, ok := ctx.(*opContext); ok && op.client == c {
+		return op.epoch
+	}
 	if epoch, ok := ctx.Value(operationScope{c}).(*signInEpoch); ok {
 		return epoch
 	}
@@ -414,6 +566,53 @@ func (c *IggyTcpClient) do(ctx context.Context, cmd command.Command) ([]byte, er
 	return c.doCaptured(ctx, cmd, nil, nil)
 }
 
+var queryBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 64)
+		return &buf
+	},
+}
+
+func acquireQueryBuf() *[]byte {
+	return queryBufPool.Get().(*[]byte)
+}
+
+func releaseQueryBuf(bp *[]byte) {
+	if cap(*bp) > 1024 {
+		return
+	}
+	*bp = (*bp)[:0]
+	queryBufPool.Put(bp)
+}
+
+// doWithOutcome is do, and also reports whether the server returned a
+// committed reply for cmd.
+func (c *IggyTcpClient) doWithOutcome(ctx context.Context, cmd command.Command) ([]byte, bool, error) {
+	if ctx == nil {
+		return nil, false, ierror.ErrNilContext
+	}
+	ctx, op := c.beginOp(ctx)
+	if op != nil {
+		defer op.release()
+	}
+	bp := acquireRequestBuf()
+	defer func() {
+		if bp != nil {
+			releaseRequestBuf(bp)
+		}
+	}()
+	frame, err := appendCommandFrame(*bp, cmd)
+	if frame != nil {
+		*bp = frame
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var committed bool
+	body, err := c.driveWithOptions(ctx, cmd.Code(), nil, frame, &bp, nil, nil, nil, &committed)
+	return body, committed, err
+}
+
 // doCaptured is do for a partition command that carries captured, a context
 // the caller holds, instead of the context its route names, and for a command
 // sent to the replica the caller chose.
@@ -421,10 +620,16 @@ func (c *IggyTcpClient) doCaptured(ctx context.Context, cmd command.Command, cap
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
-	ctx, cancel := c.operationContext(ctx)
-	defer cancel()
+	ctx, op := c.beginOp(ctx)
+	if op != nil {
+		defer op.release()
+	}
 	bp := acquireRequestBuf()
-	defer releaseRequestBuf(bp)
+	defer func() {
+		if bp != nil {
+			releaseRequestBuf(bp)
+		}
+	}()
 	frame, err := appendCommandFrame(*bp, cmd)
 	if frame != nil {
 		*bp = frame
@@ -433,10 +638,13 @@ func (c *IggyTcpClient) doCaptured(ctx context.Context, cmd command.Command, cap
 		return nil, err
 	}
 	if isPartitionCommand(cmd.Code()) {
-		query, err := partitionQuery(cmd.Code(), frame[vsr.HeaderSize:])
+		qp := acquireQueryBuf()
+		defer releaseQueryBuf(qp)
+		query, err := appendPartitionQuery((*qp)[:0], cmd.Code(), frame[vsr.HeaderSize:])
 		if err != nil {
 			return nil, err
 		}
+		*qp = query
 		if poll, ok := cmd.(*command.PollMessages); ok && poll.Strategy.Context != nil {
 			captured = poll.Strategy.Context
 		}
@@ -445,9 +653,9 @@ func (c *IggyTcpClient) doCaptured(ctx context.Context, cmd command.Command, cap
 			// of judging the targets on older group state. Each target keeps its own fence.
 			captured = &iggcon.PartitionContext{MetadataOp: c.metadataWatermark.Load()}
 		}
-		return c.drive(ctx, cmd.Code(), query, frame, captured, nil)
+		return c.driveWithOptions(ctx, cmd.Code(), query, frame, &bp, captured, nil, nil, nil)
 	}
-	return c.drive(ctx, cmd.Code(), nil, frame, nil, replica)
+	return c.driveWithOptions(ctx, cmd.Code(), nil, frame, &bp, nil, replica, nil, nil)
 }
 
 // rawRequest carries a SendBinaryRequest through do, so a raw partition
@@ -655,7 +863,8 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 		}
 		if err == nil {
 			c.links.clearSignInFailed()
-		} else if link != nil && !epoch.over() && (!errors.As(err, &refusal) || !credentialRefused(refusal.err)) {
+		} else if link != nil && !epoch.over() && !errors.Is(err, context.Canceled) &&
+			(!errors.As(err, &refusal) || !credentialRefused(refusal.err)) {
 			c.links.markSignInFailed(link.endpoint)
 		}
 		c.connectMu.Lock()
@@ -728,6 +937,9 @@ func (c *IggyTcpClient) AbandonOperation(ctx context.Context, operationID uint64
 func (c *IggyTcpClient) Disconnect() error {
 	c.mtx.Lock()
 	c.resetSessionLocked(false)
+	if c.testHookDisconnectReset != nil {
+		c.testHookDisconnectReset()
+	}
 	// Forget credentials and detach links in the same critical section as the
 	// reset, so a concurrent Connect or LoginUser cannot observe an unbound
 	// session with remembered credentials or stale replica slots.
@@ -751,6 +963,7 @@ func (c *IggyTcpClient) Disconnect() error {
 func (c *IggyTcpClient) Close() error {
 	c.mtx.Lock()
 	c.closeOnce.Do(func() {
+		c.isClosed.Store(true)
 		c.closeCancel()
 		close(c.closed)
 	})
@@ -759,15 +972,42 @@ func (c *IggyTcpClient) Close() error {
 	return errors.Join(c.Disconnect(), c.operations.unresolvedFetch())
 }
 
-// closeBoundContext derives a context from ctx that also cancels as soon as
-// Close starts, for work that runs before a committing request is sent.
-func (c *IggyTcpClient) closeBoundContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	derived, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.closeCtx, cancel)
-	return derived, func() { stop(); cancel() }
+type closeBoundKey struct{ client *IggyTcpClient }
+
+type closeBoundCtx struct {
+	context.Context
+	client *IggyTcpClient
+	caller context.Context
 }
 
-// Register before Close can start waiting, then release the lock so the sender can wait its turn on the link.
+func (b *closeBoundCtx) Value(key any) any {
+	if key == (closeBoundKey{b.client}) {
+		return b
+	}
+	return b.Context.Value(key)
+}
+
+// closeBoundContext derives a context from ctx that also cancels as soon as
+// Close starts, for work that runs before a committing request is sent. It
+// reuses an existing bound context for the same client and skips allocation
+// when ctx or Close is already done.
+func (c *IggyTcpClient) closeBoundContext(ctx context.Context) (context.Context, context.Context, context.CancelFunc) {
+	if existing, ok := ctx.Value(closeBoundKey{c}).(*closeBoundCtx); ok {
+		return ctx, existing.caller, func() {}
+	}
+	if ctx.Err() != nil {
+		return ctx, ctx, func() {}
+	}
+	if c.closeCtx.Err() != nil {
+		return c.closeCtx, ctx, func() {}
+	}
+	derived, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.closeCtx, cancel)
+	return &closeBoundCtx{Context: derived, client: c, caller: ctx}, ctx, func() { stop(); cancel() }
+}
+
+// beginCommit registers a committing request before Close can start waiting,
+// then releases the lock so the sender can wait its turn on the link.
 func (c *IggyTcpClient) beginCommit(ctx context.Context, link *tcpLink) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()

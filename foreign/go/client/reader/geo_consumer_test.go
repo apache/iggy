@@ -662,7 +662,7 @@ func TestIggyGeoConsumer_ShutdownEndsNextAndReturnsTheErrorOfTheTopicInThisClust
 	}
 }
 
-func TestIggyGeoConsumer_ShutdownCancelsChildrenWithDeadlineAndWaitsForLeaves(t *testing.T) {
+func TestIggyGeoConsumer_ShutdownReturnsDeadlineWhileLeavesFinish(t *testing.T) {
 	local, shadow := newFakeLog(), newFakeLog()
 	local.shutdownRelease, shadow.shutdownRelease = make(chan struct{}), make(chan struct{})
 	consumer := startGeo(t, newFakeCatalog(local, map[string]*fakeLog{"dc-b": shadow}), GeoSourcesBoth)
@@ -693,13 +693,14 @@ func TestIggyGeoConsumer_ShutdownCancelsChildrenWithDeadlineAndWaitsForLeaves(t 
 
 	select {
 	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded, "first Shutdown must return ctx.Err() at the deadline while leaves finish")
+	case <-time.After(testTimeout):
 		releaseAll()
-		t.Fatalf("Shutdown returned before children finished leaving: %v", err)
-	case <-time.After(30 * time.Millisecond):
+		t.Fatal("Shutdown did not return at its deadline")
 	}
 
 	releaseAll()
-	require.NoError(t, <-done, "Shutdown must return the children's result after waiting for their leaves")
+	require.NoError(t, consumer.Shutdown(context.Background()), "a later Shutdown must wait for leaves and return their result")
 	for _, log := range []*fakeLog{local, shadow} {
 		_, _, _, shutdowns := log.counts()
 		assert.Equal(t, 1, shutdowns)
@@ -835,10 +836,23 @@ func TestIggyGeoConsumer_CancelsEarlierDemandContextAfterSeekUnderOnRead(t *test
 	go func() { _, err := consumer.Next(context.Background()); nextDone <- err }()
 
 	// First demand finds item 0, Seek drops it before takeHeld, triggering a second demandLocked.
-	<-local.holdStarted
-	<-local.holdStarted
+	select {
+	case <-local.holdStarted:
+	case <-time.After(testTimeout):
+		t.Fatal("first demand did not start")
+	}
+	select {
+	case <-local.holdStarted:
+	case <-time.After(testTimeout):
+		t.Fatal("second demand did not start")
+	}
 	local.push(uint32(1))
-	require.NoError(t, <-nextDone)
+	select {
+	case err := <-nextDone:
+		require.NoError(t, err)
+	case <-time.After(testTimeout):
+		t.Fatal("Next did not return")
+	}
 
 	local.mu.Lock()
 	ctxs := append([]context.Context(nil), local.holdCtxs...)

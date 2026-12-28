@@ -146,6 +146,10 @@ func (r *replicaLinks) connect(ctx context.Context) (*tcpLink, error) {
 			}
 			return link, err
 		}
+		if r.client.callEpoch(ctx).over() {
+			r.mu.Unlock()
+			return nil, ierror.ErrNotConnected
+		}
 		if r.ctx == nil {
 			r.ctx, r.cancel = context.WithCancel(context.Background())
 			r.tasks = &sync.WaitGroup{}

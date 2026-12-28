@@ -68,10 +68,16 @@ func TestTopologyChanges_DropTheCachedDiscoveryOfEveryAlias(t *testing.T) {
 	topicName, err := iggcon.NewIdentifier("eu")
 	require.NoError(t, err)
 	// One topic, cached once under its numeric ids and once under its names.
-	aliases := []topicKey{newTopicKey(streamId, topicId), newTopicKey(streamName, topicName)}
+	numericKey := newTopicKey(streamId, topicId)
+	namedKey := newTopicKey(streamName, topicName)
+	numericRouteKey := string(routeQuery(append([]byte(numericKey.stream), numericKey.topic...), 0))
+	namedRouteKey := string(routeQuery(append([]byte(namedKey.stream), namedKey.topic...), 0))
+	aliases := []topicKey{numericKey, namedKey}
 	changes := []struct {
 		name      string
 		operation vsr.Operation
+		namedOnly bool
+		keepAll   bool
 		apply     func(client *IggyTcpClient) error
 	}{
 		{name: "stream delete", operation: vsr.OperationDeleteStream,
@@ -82,15 +88,20 @@ func TestTopologyChanges_DropTheCachedDiscoveryOfEveryAlias(t *testing.T) {
 			apply: func(client *IggyTcpClient) error { return client.CreatePartitions(ctx, streamId, topicId, 1) }},
 		{name: "partition delete", operation: vsr.OperationDeletePartitions,
 			apply: func(client *IggyTcpClient) error { return client.DeletePartitions(ctx, streamId, topicId, 1) }},
-		{name: "topic rename", operation: vsr.OperationUpdateResource,
+		{name: "topic rename", operation: vsr.OperationUpdateResource, namedOnly: true,
 			apply: func(client *IggyTcpClient) error {
 				renamed := "renamed-topic"
 				return client.UpdateTopic(ctx, streamId, topicId, iggcon.TopicUpdate{Name: &renamed})
 			}},
-		{name: "stream rename", operation: vsr.OperationUpdateResource,
+		{name: "stream rename", operation: vsr.OperationUpdateResource, namedOnly: true,
 			apply: func(client *IggyTcpClient) error {
 				renamed := "renamed-stream"
 				return client.UpdateStream(ctx, streamId, iggcon.StreamUpdate{Name: &renamed})
+			}},
+		{name: "topic expiry update keeps cache", operation: vsr.OperationUpdateResource, keepAll: true,
+			apply: func(client *IggyTcpClient) error {
+				expiry := iggcon.Duration(time.Hour)
+				return client.UpdateTopic(ctx, streamId, topicId, iggcon.TopicUpdate{MessageExpiry: &expiry})
 			}},
 		{name: "raw partition create", operation: vsr.OperationCreatePartitions,
 			apply: func(client *IggyTcpClient) error {
@@ -110,17 +121,43 @@ func TestTopologyChanges_DropTheCachedDiscoveryOfEveryAlias(t *testing.T) {
 			})
 			for _, key := range aliases {
 				client.topics.setPartitionsCount(key, 3, 0)
-				client.polls.routes = map[string]pollRoute{"cached": {}}
+			}
+			numericLane := laneKey{incarnation: 1, partition: 0}
+			namedLane := laneKey{incarnation: 2, partition: 0}
+			client.polls.hints = map[laneKey]routeHint{
+				numericLane: {fence: client.sessionFence, generation: 1},
+				namedLane:   {fence: client.sessionFence, generation: 1},
+			}
+			client.polls.routes = map[string]pollRoute{
+				numericRouteKey: {fence: client.sessionFence, key: numericLane, generation: 1},
+				namedRouteKey:   {fence: client.sessionFence, key: namedLane, generation: 1},
 			}
 
 			require.NoError(t, change.apply(client))
 
-			for _, key := range aliases {
-				_, cached := client.topics.partitionsCount(key)
-				assert.False(t, cached, "the count cached under %+v", key)
-				for _, route := range client.polls.routes {
-					assert.NotEqual(t, client.polls.cleared, route.cleared, "the route is stale")
-				}
+			_, numericCached := client.topics.partitionsCount(numericKey)
+			_, namedCached := client.topics.partitionsCount(namedKey)
+			routeFresh := func(routeKey string) bool {
+				route := client.polls.routes[routeKey]
+				hint := client.polls.hints[route.key]
+				return route.cleared == client.polls.cleared && route.generation == hint.generation
+			}
+			switch {
+			case change.keepAll:
+				assert.True(t, numericCached, "non-rename update must keep numeric count")
+				assert.True(t, namedCached, "non-rename update must keep named count")
+				assert.True(t, routeFresh(numericRouteKey), "non-rename update must keep numeric route fresh")
+				assert.True(t, routeFresh(namedRouteKey), "non-rename update must keep named route fresh")
+			case change.namedOnly:
+				assert.True(t, numericCached, "rename must keep numeric count")
+				assert.False(t, namedCached, "rename must invalidate named count")
+				assert.True(t, routeFresh(numericRouteKey), "rename must keep numeric route fresh")
+				assert.False(t, routeFresh(namedRouteKey), "rename must stale named route")
+			default:
+				assert.False(t, numericCached, "topology change must drop numeric count")
+				assert.False(t, namedCached, "topology change must drop named count")
+				assert.False(t, routeFresh(numericRouteKey), "topology change must stale numeric route")
+				assert.False(t, routeFresh(namedRouteKey), "topology change must stale named route")
 			}
 		})
 	}
@@ -509,4 +546,32 @@ func TestBalancedSendDoesNotReselectAfterUncertaintyThenUnprovedMissingPartition
 	require.Equal(t, 1, requestCount(server.recorded(), command.GetPartitionRouteCode))
 	_, cached := client.topics.partitionsCount(newTopicKey(stream, topic))
 	require.True(t, cached)
+}
+
+func TestTopicCache_EvictsZeroedEntriesFirstAndSeedsEvictedFloor(t *testing.T) {
+	cache := topicCache{}
+	zeroed := topicKey{stream: "s", topic: "zeroed"}
+	cache.setPartitionsCount(zeroed, 4, 50)
+	cache.forgetCount(zeroed)
+
+	for i := 1; i < maxCachedTopics; i++ {
+		cache.setPartitionsCount(topicKey{stream: "s", topic: fmt.Sprint(i)}, 4, 10)
+	}
+	require.Len(t, cache.partitionsCounts, maxCachedTopics)
+
+	// Inserting one more topic must evict the zeroed entry rather than any live topic.
+	fresh := topicKey{stream: "s", topic: "fresh"}
+	entry, count := cache.setPartitionsCount(fresh, 6, 55)
+	require.NotNil(t, entry)
+	assert.Equal(t, uint32(6), count)
+	assert.Equal(t, uint64(50), cache.metadataFloor(topicKey{stream: "s", topic: "unseen"}))
+	for i := 1; i < maxCachedTopics; i++ {
+		_, ok := cache.partitionsCount(topicKey{stream: "s", topic: fmt.Sprint(i)})
+		require.True(t, ok, "live topic %d must survive eviction while a zeroed entry exists", i)
+	}
+
+	// A late lookup below the evicted floor must be rejected.
+	staleEntry, staleCount := cache.setPartitionsCount(zeroed, 4, 40)
+	assert.Nil(t, staleEntry)
+	assert.Zero(t, staleCount)
 }

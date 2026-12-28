@@ -229,12 +229,21 @@ type partition struct {
 	// write. Unlike a read, that write can move the stored offset back or delete
 	// it, so until a batch arrives Close restores this point: the offset after
 	// the stored offset from before the write, or 0 without one.
-	restore    *uint64
-	counted    *iggcon.Checkpoint
-	sinceStore uint64
+	restore      *uint64
+	counted      *iggcon.Checkpoint
+	sinceStore   uint64
+	flushSkipped bool
 }
 
 func (p *partition) recordDelivered(checkpoint iggcon.Checkpoint, first uint64) {
+	if p.delivered != nil && checkpoint.Context().Incarnation != p.delivered.Context().Incarnation {
+		p.firstDelivered = nil
+		p.delivered = nil
+		p.deliveredOwners = nil
+		if p.context.Incarnation != checkpoint.Context().Incarnation {
+			p.received = nil
+		}
+	}
 	if p.firstDelivered == nil {
 		p.firstDelivered = &first
 	}
@@ -455,10 +464,11 @@ type PartitionReader struct {
 	// committing counts the committing reads in flight of each partition, also
 	// of a generation that left the assignment, which a seek waits for.
 	committing map[uint32]int
-	// offsetWriting marks each partition with an offset store, delete or
+	// offsetWriting tracks each partition with an offset store, delete or
 	// OnRead seek write in flight, so writes of one partition never overtake
-	// one another. Callers wait on changed so their wait stays cancellable.
-	offsetWriting map[uint32]bool
+	// one another. Each channel closes when that partition's write ends,
+	// waking only waiters of that partition.
+	offsetWriting map[uint32]chan struct{}
 
 	storeDue chan struct{}
 	wake     chan struct{}
@@ -478,9 +488,13 @@ type PartitionReader struct {
 // join does not block the metadata writes of the client. If that join landed,
 // the client stays a member of the group until its session ends.
 //
-// Group readers require a comparable client after unwrapping. Pass a pointer if your client contains a map or slice. A non-comparable value returns ierror.ErrInvalidCommand.
+// Group readers require a comparable client after Unwrap(). Pass a pointer
+// if your client contains a map, slice or func field (or an interface field
+// holding one). A non-comparable value returns ierror.ErrInvalidCommand.
 //
-// A second reader or consumer on the same client with identical stream, topic and group identifiers also returns ierror.ErrInvalidCommand. A failed join or completed Close releases the reservation.
+// A second reader or consumer on the same client with identical stream, topic
+// and group identifiers also returns ierror.ErrInvalidCommand. A failed join
+// or completed Close releases the reservation. This guard is Go-only.
 func NewPartitionReader(
 	ctx context.Context,
 	client iggcon.Client,
@@ -511,7 +525,7 @@ func NewPartitionReader(
 		partitions: make(map[uint32]*partition), changed: make(chan struct{}), regroup: true,
 		seekGenerations: make(map[uint32]uint64), seeking: make(map[uint32]int), committing: make(map[uint32]int),
 		storeDue: make(chan struct{}, 1), wake: make(chan struct{}, 1), run: run, stop: stop,
-		loopDone: make(chan struct{}), closeDone: make(chan struct{}), offsetWriting: make(map[uint32]bool),
+		loopDone: make(chan struct{}), closeDone: make(chan struct{}), offsetWriting: make(map[uint32]chan struct{}),
 	}
 	if cfg.options.Commit.Kind == iggcon.CommitAuto {
 		auto := cfg.options.Commit.Auto
@@ -688,9 +702,18 @@ func (r *PartitionReader) Mark(checkpoint iggcon.Checkpoint) error {
 // reader does not read. If a store has an unknown outcome, Commit abandons it
 // and returns its error. A retry can then store the checkpoint.
 //
-// Before storing a checkpoint under a different owner, Commit checks the group offset and skips the store if the group has already reached the checkpoint.
+// Before storing a checkpoint under a different owner, Commit reads the
+// committed group offset and skips the store if the group has already reached
+// the checkpoint. This check is best effort because a previous owner's store
+// that is still replicating is not yet visible. If reading the group offset
+// fails, Commit returns that lookup error. If the partition leaves the
+// assignment while waiting for an earlier write or while checking the group
+// offset, Commit returns ierror.ErrConsumerGroupPartitionNotOwned.
 //
-// After an ownership refusal, Commit reads the partition for the installed owner and retries the store once. It retries transient read failures until ctx ends or Close starts, then returns the original refusal.
+// After an ownership refusal, Commit reads the partition for the installed
+// owner and retries the store once. It retries transient read failures until
+// ctx ends or Close starts, then returns the original refusal; if the retry's
+// group-offset lookup fails, it returns that lookup error.
 func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoint) error {
 	r.mu.Lock()
 	if r.closed {
@@ -708,11 +731,15 @@ func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoi
 		return ierror.ErrInvalidCommand
 	}
 	generation := p.generation
-	for r.offsetWriting[id] && !r.closed {
-		changed := r.changed
+	for !r.closed {
+		done := r.offsetWriting[id]
+		if done == nil {
+			break
+		}
 		r.mu.Unlock()
 		select {
-		case <-changed:
+		case <-done:
+		case <-r.run.Done():
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -722,7 +749,11 @@ func (r *PartitionReader) Commit(ctx context.Context, checkpoint iggcon.Checkpoi
 		r.mu.Unlock()
 		return ierror.ErrClientShutdown
 	}
-	if r.partitions[id] != p || p.generation != generation || !p.deliveredHere(checkpoint) || p.stored(checkpoint.Offset()) {
+	if r.partitions[id] != p {
+		r.mu.Unlock()
+		return ierror.ErrConsumerGroupPartitionNotOwned
+	}
+	if p.generation != generation || !p.deliveredHere(checkpoint) || p.stored(checkpoint.Offset()) {
 		r.mu.Unlock()
 		return nil
 	}
@@ -745,7 +776,7 @@ func (p *partition) stored(offset uint64) bool {
 }
 
 func (r *PartitionReader) beginStoreLocked(p *partition, offset uint64) uint64 {
-	r.offsetWriting[p.id] = true
+	r.offsetWriting[p.id] = make(chan struct{})
 	if p.counted == nil || offset < p.counted.Offset() {
 		return 0
 	}
@@ -754,7 +785,10 @@ func (r *PartitionReader) beginStoreLocked(p *partition, offset uint64) uint64 {
 	return count
 }
 
-// Another member may have advanced the group offset before the partition came back. Check on each attempt because an ownership refusal can change the owner on retry.
+// storeCheckpoint writes checkpoint under current. Before storing a checkpoint
+// from an older owner, it reads the committed group offset on each attempt
+// (because an ownership refusal can change the owner on retry) and skips the
+// write if another member already reached the checkpoint.
 func (r *PartitionReader) storeCheckpoint(ctx, retry context.Context, p *partition, checkpoint iggcon.Checkpoint, current iggcon.PartitionContext) (uint64, error) {
 	position := checkpointPosition(checkpoint)
 	owner := position.Context.OwnerGeneration
@@ -795,9 +829,18 @@ func (r *PartitionReader) finishStore(p *partition, id uint32, generation, offse
 		} else if !p.stored(offset) {
 			p.storedOffset = &offset
 		}
+		if r.auto != nil && p.flushSkipped && p.counted != nil && !p.stored(p.counted.Offset()) {
+			p.flushSkipped = false
+			select {
+			case r.storeDue <- struct{}{}:
+			default:
+			}
+		}
 	}
-	delete(r.offsetWriting, id)
-	r.broadcastLocked()
+	if done := r.offsetWriting[id]; done != nil {
+		delete(r.offsetWriting, id)
+		close(done)
+	}
 }
 
 // Seek sets the next read position of a partition and starts a new generation
@@ -813,7 +856,10 @@ func (r *PartitionReader) finishStore(p *partition, id uint32, generation, offse
 // finds the first message at it with a read that stores nothing. Then it seeks
 // to the offset of that message. Without such a message it stores nothing. The
 // seek moves only after these writes succeed. A failed seek returns the error
-// and leaves the partition as it was. After a write with an unknown outcome,
+// and leaves the partition as it was, except when the partition leaves the
+// assignment after an OnRead seek write has already landed, in which case Seek
+// returns ierror.ErrConsumerGroupPartitionNotOwned while the stored offset may
+// have moved. After a write with an unknown outcome,
 // the reader reads again what a jump of the stored offset skips. Close then
 // restores the close point from before the write: the last delivered message,
 // or the offset before the first message that the reader read and did not
@@ -909,10 +955,12 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, ass
 		return err
 	}
 	r.mu.Lock()
-	for r.partitions[partitionID] == assigned && (r.committing[partitionID] > 0 || r.offsetWriting[partitionID]) {
+	for r.partitions[partitionID] == assigned && (r.committing[partitionID] > 0 || r.offsetWriting[partitionID] != nil) {
+		done := r.offsetWriting[partitionID]
 		changed := r.changed
 		r.mu.Unlock()
 		select {
+		case <-done:
 		case <-changed:
 		case <-ctx.Done():
 			return ctx.Err()
@@ -923,11 +971,13 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, ass
 		r.mu.Unlock()
 		return ierror.ErrInvalidCommand
 	}
-	r.offsetWriting[partitionID] = true
+	r.offsetWriting[partitionID] = make(chan struct{})
 	defer func() {
 		r.mu.Lock()
-		delete(r.offsetWriting, partitionID)
-		r.broadcastLocked()
+		if done := r.offsetWriting[partitionID]; done != nil {
+			delete(r.offsetWriting, partitionID)
+			close(done)
+		}
 		r.mu.Unlock()
 	}()
 	p := assigned
@@ -1038,7 +1088,7 @@ func (r *PartitionReader) writeSeek(ctx context.Context, partitionID uint32, ass
 		return ok
 	})
 	if !ok {
-		return ierror.ErrInvalidCommand
+		return ierror.ErrConsumerGroupPartitionNotOwned
 	}
 	return nil
 }
@@ -1149,7 +1199,7 @@ func (r *PartitionReader) Close(ctx context.Context) error {
 		}
 	}
 	if r.auto != nil {
-		if err := r.flush(detached, retry); err != nil && failure == nil {
+		if err := r.flush(detached, retry, true); err != nil && failure == nil {
 			failure = err
 		}
 	}
@@ -1483,6 +1533,16 @@ func (r *PartitionReader) readLocked(targets []iggcon.FetchMessagesTarget, count
 				r.abandonLost(sections, err)
 			}
 		}
+		var decoded []decodedSection
+		if !finds && err == nil && len(sections) > 0 {
+			decoded = make([]decodedSection, len(sections))
+			for idx, section := range sections {
+				if section.Err == nil {
+					polled, decodeErr := binaryserialization.DeserializeSectionMessages(section)
+					decoded[idx] = decodedSection{polled: polled, err: decodeErr}
+				}
+			}
+		}
 		r.mu.Lock()
 		r.reads--
 		if single {
@@ -1505,7 +1565,7 @@ func (r *PartitionReader) readLocked(targets []iggcon.FetchMessagesTarget, count
 			case err != nil:
 				r.refuseLocked(generations, err)
 			default:
-				r.acceptLocked(generations, commit, sections)
+				r.acceptLocked(generations, commit, sections, decoded)
 			}
 		case commit:
 			r.settleOnCloseLocked(generations, sections, err)
@@ -1732,10 +1792,15 @@ func (r *PartitionReader) prepareRead(targets []iggcon.FetchMessagesTarget, gene
 	return prepared, nil
 }
 
-func (r *PartitionReader) acceptLocked(generations map[uint32]uint64, commit bool, sections []iggcon.FetchMessagesSection) {
+type decodedSection struct {
+	polled *iggcon.PolledMessage
+	err    error
+}
+
+func (r *PartitionReader) acceptLocked(generations map[uint32]uint64, commit bool, sections []iggcon.FetchMessagesSection, decoded []decodedSection) {
 	now := time.Now()
 	answered := make(map[uint32]bool, len(sections))
-	for _, section := range sections {
+	for idx, section := range sections {
 		answered[section.PartitionId] = true
 		lost := errors.Is(section.Err, ierror.FetchProgressUncertain{})
 		p := r.partitions[section.PartitionId]
@@ -1743,9 +1808,13 @@ func (r *PartitionReader) acceptLocked(generations map[uint32]uint64, commit boo
 		if !read || !r.keepsLocked(section.PartitionId, generation) {
 			continue
 		}
+		var pre decodedSection
+		if idx < len(decoded) {
+			pre = decoded[idx]
+		}
 		if commit && (p == nil || p.generation != generation) {
 			// The server stored this read, so a partition that left the assignment still hands it over.
-			r.receiveStoredLocked(section, generation)
+			r.receiveStoredLocked(section, generation, pre)
 			continue
 		}
 		if p == nil || p.generation != generations[section.PartitionId] {
@@ -1763,8 +1832,13 @@ func (r *PartitionReader) acceptLocked(generations map[uint32]uint64, commit boo
 		}
 		r.unauthReported = false
 		p.lastingRefusals = 0
+		if p.context.Incarnation != 0 && section.Context.Incarnation != 0 && section.Context.Incarnation != p.context.Incarnation {
+			p.received = nil
+			p.baseline = nil
+			p.probed = false
+		}
 		p.takeContext(section.Context)
-		r.receiveLocked(p, section, commit, now)
+		r.receiveLocked(p, section, commit, now, pre)
 	}
 	for id := range generations {
 		if p := r.partitions[id]; p != nil && !answered[id] && r.config.options.MaxWait == 0 {
@@ -1786,7 +1860,7 @@ func (r *PartitionReader) resumeAfterSingle(p *partition, next uint64) {
 	p.fromRead = true
 }
 
-func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessagesSection, commit bool, now time.Time) {
+func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessagesSection, commit bool, now time.Time, pre decodedSection) {
 	// An empty partition reports a current offset of 0.
 	p.backlogged = section.NextOffset <= section.CurrentOffset && (section.MessageCount > 0 || section.CurrentOffset > 0)
 	expected := p.baseline
@@ -1794,7 +1868,10 @@ func (r *PartitionReader) receiveLocked(p *partition, section iggcon.FetchMessag
 		next := *p.received + 1
 		expected = &next
 	}
-	polled, err := binaryserialization.DeserializeSectionMessages(section)
+	polled, err := pre.polled, pre.err
+	if polled == nil && err == nil {
+		polled, err = binaryserialization.DeserializeSectionMessages(section)
+	}
 	if err != nil {
 		r.refuseUndecodedLocked(p, section, commit, expected, err)
 		return
@@ -1944,11 +2021,14 @@ func (r *PartitionReader) refuseUndecodedLocked(p *partition, section iggcon.Fet
 }
 
 // receiveStoredLocked queues the messages of a stored read of a partition that left the assignment.
-func (r *PartitionReader) receiveStoredLocked(section iggcon.FetchMessagesSection, generation uint64) {
+func (r *PartitionReader) receiveStoredLocked(section iggcon.FetchMessagesSection, generation uint64, pre decodedSection) {
 	if section.Err != nil {
 		return
 	}
-	polled, err := binaryserialization.DeserializeSectionMessages(section)
+	polled, err := pre.polled, pre.err
+	if polled == nil && err == nil {
+		polled, err = binaryserialization.DeserializeSectionMessages(section)
+	}
 	if err == nil && len(polled.Messages) > 0 {
 		r.queue = append(r.queue, entry{partition: int64(section.PartitionId), generation: generation, batch: polled})
 	}
@@ -2421,7 +2501,7 @@ func (r *PartitionReader) flushInBackground() <-chan struct{} {
 		defer close(flushed)
 		// The reader is the caller of these stores, so Close ends the read of a
 		// store refused as not the owner, but no store itself.
-		if err := r.flush(context.WithoutCancel(r.run), r.run); err != nil {
+		if err := r.flush(context.WithoutCancel(r.run), r.run, false); err != nil {
 			r.config.logger.Error("Failed to store the counted offsets of a reader", "error", err)
 		}
 	}()
@@ -2430,10 +2510,12 @@ func (r *PartitionReader) flushInBackground() <-chan struct{} {
 
 // flush stores the retired positions, then each counted position ahead of its
 // last store, one at a time, and returns the first failure. retry bounds the
-// read of a store refused as not the owner, see writePosition. The loop and
-// Close never run two flushes at once, so an older position never overwrites
-// a newer one.
-func (r *PartitionReader) flush(ctx, retry context.Context) error {
+// read of a store refused as not the owner, see writePosition. When wait is
+// false (background flush), a partition whose write is held by a concurrent
+// Commit is skipped so other partitions are not stalled, and finishStore wakes
+// the next flush once that write ends. The loop and Close never run two
+// flushes at once, so an older position never overwrites a newer one.
+func (r *PartitionReader) flush(ctx, retry context.Context, wait bool) error {
 	type pendingStore struct {
 		id         uint32
 		generation uint64
@@ -2454,10 +2536,20 @@ func (r *PartitionReader) flush(ctx, retry context.Context) error {
 	for _, pending := range stores {
 		id := pending.id
 		r.mu.Lock()
-		for r.offsetWriting[id] {
-			changed := r.changed
+		if r.offsetWriting[id] != nil && !wait {
+			if p := r.partitions[id]; p != nil {
+				p.flushSkipped = true
+			}
 			r.mu.Unlock()
-			<-changed
+			continue
+		}
+		for {
+			done := r.offsetWriting[id]
+			if done == nil {
+				break
+			}
+			r.mu.Unlock()
+			<-done
 			r.mu.Lock()
 		}
 		current := r.partitions[id]
@@ -2506,14 +2598,17 @@ func (r *PartitionReader) rewind(ctx, retry context.Context) error {
 		undelivered := queued || p.lostRead || (p.readStarted && p.delivered == nil) ||
 			(p.received != nil && (p.delivered == nil || *p.received > p.delivered.Offset()))
 		started := p.baseline != nil && p.readStarted
-		if started {
-			// The first committing read of the generation started at the baseline.
+		if started && (!queued || *p.baseline < first) {
+			// The first committing read of the generation started at the baseline,
+			// unless an earlier pre-loss batch is still queued.
 			first = *p.baseline
 		}
 		known := queued || p.received != nil || p.probed
+		deliveredValid := p.delivered != nil && (!p.ownerLost(p.delivered.Context()) || p.lostRead) &&
+			(p.context.Incarnation == 0 || p.delivered.Context().Incarnation == p.context.Incarnation)
 		switch {
 		case !undelivered:
-		case p.delivered != nil:
+		case deliveredValid:
 			delivered := checkpointPosition(*p.delivered)
 			delivered.Context = r.writeContext(p, delivered.Context)
 			positions = append(positions, pendingWrite{p, delivered})
@@ -2717,6 +2812,17 @@ func (r *PartitionReader) loseOwnersLocked() {
 	r.retiring = nil
 	for _, p := range r.partitions {
 		p.loseCurrentOwner()
+		if r.onRead && !p.lostRead {
+			// Ignore pre-loss close-point bounds so the first read after
+			// rejoin seeds them again, while any pre-loss batch still queued
+			// keeps its lower bound in rewind.
+			p.delivered = nil
+			p.baseline = nil
+			p.received = nil
+			p.probed = false
+			p.readStarted = false
+			p.restore = nil
+		}
 	}
 }
 

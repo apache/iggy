@@ -36,27 +36,57 @@ func newTopicKey(streamId, topicId iggcon.Identifier) topicKey {
 	return topicKey{stream: string(stream), topic: string(topic)}
 }
 
+func appendTopicKey(dst []byte, streamId, topicId iggcon.Identifier) []byte {
+	dst, _ = streamId.AppendBinary(dst)
+	dst, _ = topicId.AppendBinary(dst)
+	return dst
+}
+
+func (k topicKey) wire() string {
+	return k.stream + k.topic
+}
+
 // topicCache holds partition counts and the producer round-robin cursors.
 const maxCachedTopics = 4096
 
 type cachedPartitionCount struct {
 	count uint32
-	// Every lookup must respect metadataOp. Only a count change invalidates sibling routes.
+	// metadataOp is the highest metadata op observed for this topic. Every
+	// lookup must respect it; only a count change advances countOp to
+	// invalidate sibling routes.
 	metadataOp uint64
-	countOp    uint64
-	evicted    bool
+	// countOp and evicted are read by consumerRoute under polls.mu only. That
+	// is race-free because the sole writer, setPartitionsCount via
+	// acceptLookup, holds both c.mtx and polls.mu in addition to topics.mtx.
+	countOp uint64
+	evicted bool
 }
 
 type topicCache struct {
 	mtx              sync.Mutex
-	partitionsCounts map[topicKey]*cachedPartitionCount
-	balancedCursors  map[topicKey]uint32
+	partitionsCounts map[string]*cachedPartitionCount
+	balancedCursors  map[string]uint32
+	// zeroedCount tracks entries in partitionsCounts with count == 0 so
+	// eviction reclaims zeroed entries before evicting a live topic.
+	zeroedCount int
+	// evictedFloor is the highest metadataOp among evicted entries. New
+	// entries start at this floor so a late lookup cannot restore an old count.
+	evictedFloor uint64
 }
 
 func (c *topicCache) partitionsCount(key topicKey) (uint32, bool) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	if entry := c.partitionsCounts[key]; entry != nil && entry.count != 0 {
+	if entry := c.partitionsCounts[key.wire()]; entry != nil && entry.count != 0 {
+		return entry.count, true
+	}
+	return 0, false
+}
+
+func (c *topicCache) partitionsCountBytes(rawKey []byte) (uint32, bool) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if entry := c.partitionsCounts[string(rawKey)]; entry != nil && entry.count != 0 {
 		return entry.count, true
 	}
 	return 0, false
@@ -65,35 +95,44 @@ func (c *topicCache) partitionsCount(key topicKey) (uint32, bool) {
 func (c *topicCache) metadataFloor(key topicKey) uint64 {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	if entry := c.partitionsCounts[key]; entry != nil {
+	if entry := c.partitionsCounts[key.wire()]; entry != nil {
 		return entry.metadataOp
 	}
-	return 0
+	return c.evictedFloor
 }
 
 func (c *topicCache) setPartitionsCount(key topicKey, count uint32, metadataOp uint64) (*cachedPartitionCount, uint32) {
+	wireKey := key.wire()
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	entry := c.partitionsCounts[key]
+	entry := c.partitionsCounts[wireKey]
+	wasZeroed := entry != nil && entry.count == 0
 	if entry == nil {
+		if metadataOp < c.evictedFloor {
+			return nil, 0
+		}
 		if c.partitionsCounts == nil {
-			c.partitionsCounts = make(map[topicKey]*cachedPartitionCount)
+			c.partitionsCounts = make(map[string]*cachedPartitionCount)
 		}
 		if len(c.partitionsCounts) >= maxCachedTopics {
-			for old, value := range c.partitionsCounts {
-				value.evicted = true
-				delete(c.partitionsCounts, old)
-				break
-			}
+			c.evictOneLocked()
 		}
-		entry = &cachedPartitionCount{}
-		c.partitionsCounts[key] = entry
+		entry = &cachedPartitionCount{metadataOp: c.evictedFloor}
+		c.partitionsCounts[wireKey] = entry
+		if count == 0 {
+			c.zeroedCount++
+		}
 	}
 	if metadataOp < entry.metadataOp {
 		if entry.count == 0 {
 			return nil, 0
 		}
 		return entry, entry.count
+	}
+	if wasZeroed && count != 0 {
+		c.zeroedCount--
+	} else if !wasZeroed && entry.count != 0 && count == 0 {
+		c.zeroedCount++
 	}
 	if entry.count != count {
 		entry.count = count
@@ -103,11 +142,33 @@ func (c *topicCache) setPartitionsCount(key topicKey, count uint32, metadataOp u
 	return entry, count
 }
 
+func (c *topicCache) evictOneLocked() {
+	if c.zeroedCount > 0 {
+		for old, value := range c.partitionsCounts {
+			if value.count == 0 {
+				value.evicted = true
+				c.evictedFloor = max(c.evictedFloor, value.metadataOp)
+				delete(c.partitionsCounts, old)
+				c.zeroedCount--
+				return
+			}
+		}
+		c.zeroedCount = 0
+	}
+	for old, value := range c.partitionsCounts {
+		value.evicted = true
+		c.evictedFloor = max(c.evictedFloor, value.metadataOp)
+		delete(c.partitionsCounts, old)
+		return
+	}
+}
+
 func (c *topicCache) forgetCount(key topicKey) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	if entry := c.partitionsCounts[key]; entry != nil {
+	if entry := c.partitionsCounts[key.wire()]; entry != nil && entry.count != 0 {
 		entry.count = 0
+		c.zeroedCount++
 	}
 }
 
@@ -117,7 +178,52 @@ func (c *topicCache) invalidateAll() {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	for _, entry := range c.partitionsCounts {
-		entry.count = 0
+		if entry.count != 0 {
+			entry.count = 0
+			c.zeroedCount++
+		}
+	}
+}
+
+// invalidateNamedStreams zeroes counts and restarts balanced cursors for keys
+// whose stream identifier is a string name, leaving numeric stream keys intact.
+func (c *topicCache) invalidateNamedStreams() {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	for key, entry := range c.partitionsCounts {
+		if len(key) > 0 && key[0] == byte(iggcon.StringId) && entry.count != 0 {
+			entry.count = 0
+			c.zeroedCount++
+		}
+	}
+	for key := range c.balancedCursors {
+		if len(key) > 0 && key[0] == byte(iggcon.StringId) {
+			delete(c.balancedCursors, key)
+		}
+	}
+}
+
+// invalidateNamedTopics zeroes counts and restarts balanced cursors for keys
+// whose topic identifier is a string name, leaving numeric topic keys intact.
+func (c *topicCache) invalidateNamedTopics() {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	for key, entry := range c.partitionsCounts {
+		if len(key) >= fieldPrefixSize {
+			streamEnd := fieldPrefixSize + int(key[1])
+			if streamEnd < len(key) && key[streamEnd] == byte(iggcon.StringId) && entry.count != 0 {
+				entry.count = 0
+				c.zeroedCount++
+			}
+		}
+	}
+	for key := range c.balancedCursors {
+		if len(key) >= fieldPrefixSize {
+			streamEnd := fieldPrefixSize + int(key[1])
+			if streamEnd < len(key) && key[streamEnd] == byte(iggcon.StringId) {
+				delete(c.balancedCursors, key)
+			}
+		}
 	}
 }
 
@@ -125,7 +231,7 @@ func (c *topicCache) invalidateAll() {
 // count.
 func (c *topicCache) drop(key topicKey) {
 	c.mtx.Lock()
-	delete(c.balancedCursors, key)
+	delete(c.balancedCursors, key.wire())
 	c.mtx.Unlock()
 	c.invalidateAll()
 }
@@ -135,7 +241,7 @@ func (c *topicCache) drop(key topicKey) {
 func (c *topicCache) dropStream(stream string) {
 	c.mtx.Lock()
 	for key := range c.balancedCursors {
-		if key.stream == stream {
+		if len(key) >= len(stream) && key[:len(stream)] == stream {
 			delete(c.balancedCursors, key)
 		}
 	}
@@ -149,19 +255,46 @@ func (c *topicCache) nextBalanced(key topicKey, partitionsCount uint32) uint32 {
 	if partitionsCount == 0 {
 		return 0
 	}
+	wireKey := key.wire()
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	if c.balancedCursors == nil {
-		c.balancedCursors = make(map[topicKey]uint32)
+		c.balancedCursors = make(map[string]uint32)
 	}
-	if _, found := c.balancedCursors[key]; !found && len(c.balancedCursors) >= maxCachedTopics {
+	if _, found := c.balancedCursors[wireKey]; !found && len(c.balancedCursors) >= maxCachedTopics {
 		for old := range c.balancedCursors {
 			delete(c.balancedCursors, old)
 			break
 		}
 	}
-	partition := c.balancedCursors[key] % partitionsCount
-	c.balancedCursors[key]++
+	partition := c.balancedCursors[wireKey] % partitionsCount
+	c.balancedCursors[wireKey]++
+	return partition
+}
+
+// nextBalancedBytes is nextBalanced without allocating a string key on hit.
+func (c *topicCache) nextBalancedBytes(rawKey []byte, partitionsCount uint32) uint32 {
+	if partitionsCount == 0 {
+		return 0
+	}
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.balancedCursors == nil {
+		c.balancedCursors = make(map[string]uint32)
+	}
+	cursor, found := c.balancedCursors[string(rawKey)]
+	if !found {
+		if len(c.balancedCursors) >= maxCachedTopics {
+			for old := range c.balancedCursors {
+				delete(c.balancedCursors, old)
+				break
+			}
+		}
+		c.balancedCursors[string(rawKey)] = 1
+		return 0
+	}
+	partition := cursor % partitionsCount
+	c.balancedCursors[string(rawKey)] = cursor + 1
 	return partition
 }
 
@@ -174,4 +307,6 @@ func (c *topicCache) clearCounts() {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	clear(c.partitionsCounts)
+	c.zeroedCount = 0
+	c.evictedFloor = 0
 }

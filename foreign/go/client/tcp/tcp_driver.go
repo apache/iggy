@@ -43,8 +43,14 @@ func (c *IggyTcpClient) drive(ctx context.Context, code command.Code, query, fra
 }
 
 func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code, query, frame []byte, exact *iggcon.PartitionContext, replica *uint8, replyProtocol *uint32) (result []byte, resultErr error) {
-	ctx, cancel := c.operationContext(ctx)
-	defer cancel()
+	return c.driveWithOptions(ctx, code, query, frame, nil, exact, replica, replyProtocol, nil)
+}
+
+func (c *IggyTcpClient) driveWithOptions(ctx context.Context, code command.Code, query, frame []byte, ownedBuf **[]byte, exact *iggcon.PartitionContext, replica *uint8, replyProtocol *uint32, replyCommitted *bool) (result []byte, resultErr error) {
+	ctx, op := c.beginOp(ctx)
+	if op != nil {
+		defer op.release()
+	}
 	epoch := c.callEpoch(ctx)
 	_, mutation := vsr.ReplicatedOperation(uint32(code))
 	progress := isProgressPoll(code, frame[vsr.HeaderSize:])
@@ -61,10 +67,15 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 	// partitions until the caller abandons it when its outcome is unknown.
 	committing := storesOnRead(code, frame[vsr.HeaderSize:])
 	var ticket *laneTicket
+	defer func() {
+		if ticket != nil {
+			ticket.recycle()
+		}
+	}()
 	caller := ctx
 	if committing {
 		var stop context.CancelFunc
-		ctx, stop = c.closeBoundContext(ctx)
+		ctx, caller, stop = c.closeBoundContext(ctx)
 		defer stop()
 		defer func() {
 			if resultErr != nil && c.closeCtx.Err() != nil && (ticket == nil || ticket.operation == nil) {
@@ -88,7 +99,11 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 	}
 	lifecycleDelay := replayInterval
 	lookupDelay := replayInterval
+	var reusableOwned *operationFrame
 	defer func() {
+		if reusableOwned != nil {
+			reusableOwned.release()
+		}
 		if ticket != nil {
 			ticket.finish(false)
 		}
@@ -192,9 +207,21 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 				return nil, err
 			}
 		}
-		// The operation owns a copy of the frame, because each attempt stamps it
-		// and a replay sends it again.
-		owned := copyFrame(frame)
+		// Transfer ownership of the caller's pooled request buffer directly
+		// into the operationFrame when possible, avoiding a full-frame copy.
+		var owned *operationFrame
+		var transferred bool
+		switch {
+		case reusableOwned != nil:
+			owned = reusableOwned
+			reusableOwned = nil
+			transferred = true
+		case ownedBuf != nil && *ownedBuf != nil:
+			owned = takeOwnedFrame(frame, ownedBuf)
+			transferred = *ownedBuf == nil
+		default:
+			owned = copyFrame(frame)
+		}
 		frozen := owned.data
 		c.mtx.Lock()
 		fence := c.sessionFence
@@ -211,18 +238,29 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		}
 		c.mtx.Unlock()
 		if err != nil {
-			// No operation took the copy.
-			owned.release()
 			if c.sessionRecovers(ctx, err) {
 				if ticket != nil {
 					ticket.releaseOperation()
 				}
+				if transferred {
+					reusableOwned = owned
+				} else {
+					owned.release()
+				}
 				continue
 			}
+			// No operation took the copy.
+			owned.release()
 			if ticket != nil {
 				ticket.finish(false)
 			}
 			return nil, err
+		}
+		var held *operationFrame
+		if transferred {
+			// Keep a ref while driveOperation runs so a rare retry can reuse
+			// or clone the bytes before they return to requestBufPool.
+			held = owned.acquire()
 		}
 		var operation *pendingOperation
 		if ticket != nil {
@@ -232,30 +270,59 @@ func (c *IggyTcpClient) driveWithProtocol(ctx context.Context, code command.Code
 		}
 		operation.budget = budget
 		operation.replyProtocol = replyProtocol
+		operation.replyCommitted = replyCommitted
 		operation.frame.uncancellable = committing
 		response, err := c.driveOperation(ctx, caller, operation, ticket, false, mutation)
 		var completed *completedResultError
 		if errors.As(err, &completed) {
+			if held != nil {
+				held.release()
+			}
 			return nil, completed.err
 		}
 		if c.sessionRecovers(ctx, err) {
+			reusableOwned, frame = retainHeldForRetry(held, frame)
 			continue
 		}
 		if errors.Is(err, ierror.ErrLifecycleBusy) {
 			if waitErr := c.pause(ctx, lifecycleDelay); waitErr != nil {
+				if held != nil {
+					held.release()
+				}
 				return nil, ierror.ErrLifecycleBusy
 			}
 			lifecycleDelay = min(lifecycleDelay*2, lifecycleRetryMaxInterval)
+			reusableOwned, frame = retainHeldForRetry(held, frame)
 			continue
 		}
 		if errors.Is(err, ierror.ErrHistoryUnavailable) && code == command.SendMessagesCode && exact == nil && !historyRefreshed {
-			ticket = nil
+			if ticket != nil {
+				ticket.finish(false)
+				ticket.recycle()
+				ticket = nil
+			}
 			historyRefreshed = true
 			keptContext = nil
+			reusableOwned, frame = retainHeldForRetry(held, frame)
 			continue
+		}
+		if held != nil {
+			held.release()
 		}
 		return response, err
 	}
+}
+
+func retainHeldForRetry(held *operationFrame, frame []byte) (*operationFrame, []byte) {
+	if held == nil {
+		return nil, frame
+	}
+	if held.refs.Load() == 1 && held.reservation == nil {
+		return held, frame
+	}
+	cloned := append([]byte(nil), held.data...)
+	held.release()
+	return nil, cloned
 }
 
 func (c *IggyTcpClient) driveRetained(ctx context.Context, ticket *laneTicket) ([]byte, error) {
@@ -278,7 +345,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 	var refreshedEpoch map[uint8]rosterRefreshRecord
 	var refusedLinks map[*tcpLink]struct{}
 	var refusedReplicas map[uint8]struct{}
-	metadataRefused := false
+	var walkedLeaders map[uint8]struct{}
 	notPrimarySeen := false
 	missConfirmed := false
 	lookupDelay := replayInterval
@@ -317,11 +384,12 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 		case err == nil:
 			ticket.prove(nil)
 		case errors.As(err, &completed):
+			fence := operation.fence
 			ticket.prove(completed.err)
 			// Only after the proof: the reset releases the operation, so a
 			// concurrent resolver that misses it must find its outcome recorded.
 			if isSessionError(completed.err) {
-				c.recoverSession(operation.fence)
+				c.recoverSession(fence)
 			}
 		default:
 			ticket.finish(retain)
@@ -353,9 +421,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			c.commits.Done()
 			counted = false
 		}
-		c.mtx.Lock()
-		current := c.sessionFence == operation.fence
-		c.mtx.Unlock()
+		current := c.sessionFenceAtomic.Load() == operation.fence
 		if ticket != nil {
 			current = current && ticket.current()
 		}
@@ -445,9 +511,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			err = nil
 			continue
 		}
-		c.mtx.Lock()
 		bound := c.session.Bound()
-		c.mtx.Unlock()
 		if bound {
 			if err = c.bindLink(ctx, link); err != nil {
 				select {
@@ -502,9 +566,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 		if !sent && errors.Is(reply.err, ierror.ErrClientShutdown) && !uncertain && !possiblySent {
 			return nil, ierror.ErrClientShutdown
 		}
-		c.mtx.Lock()
-		current = c.sessionFence == operation.fence
-		c.mtx.Unlock()
+		current = c.sessionFenceAtomic.Load() == operation.fence
 		if ticket != nil {
 			current = current && ticket.current()
 		}
@@ -583,6 +645,9 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 				}
 				continue
 			}
+			if operation.replyCommitted != nil && outcome.Committed {
+				*operation.replyCommitted = true
+			}
 			if committing {
 				if operation.code == command.FetchMessagesCode {
 					if err = classifyFetchReply(ctx, operation, ticket, outcome.Body); err != nil {
@@ -597,6 +662,9 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 				*operation.replyProtocol = protocol
 			}
 			return outcome.Body, nil
+		}
+		if operation.replyCommitted != nil && outcome.Committed {
+			*operation.replyCommitted = true
 		}
 		if committing {
 			if !fetchRefusedBeforeAdmission(outcome.Err, false) {
@@ -618,7 +686,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 		}
 		err = outcome.Err
 		switch {
-		case operation.code == command.LogoutUserCode && errors.Is(err, ierror.ErrUnauthenticated):
+		case operation.code == command.LogoutUserCode && errors.Is(err, ierror.ErrUnauthenticated) && (outcome.Committed || !bound):
 			return nil, err
 		case errors.Is(err, ierror.ErrTransientNotCommitted):
 			if progress {
@@ -629,7 +697,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			if operation.query != nil {
 				c.polls.invalidate(route, false)
 			} else if operation.code != command.GetClusterMetadataCode && operation.replica == nil {
-				c.refreshAfterMetadataRefusal(ctx, link, &metadataRefused, &refusedLinks, &refusedReplicas)
+				c.refreshAfterMetadataRefusal(ctx, link, &refusedLinks, &refusedReplicas, &walkedLeaders)
 			}
 		case errors.Is(err, ierror.ErrDeferredPollCapacityExceeded),
 			errors.Is(err, ierror.ErrFreeSpaceReserveReached):
@@ -653,7 +721,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			if operation.query != nil {
 				c.polls.invalidate(route, true)
 			} else {
-				c.refreshAfterMetadataRefusal(ctx, link, &metadataRefused, &refusedLinks, &refusedReplicas)
+				c.refreshAfterMetadataRefusal(ctx, link, &refusedLinks, &refusedReplicas, &walkedLeaders)
 			}
 			if firstRefusal {
 				err = nil
@@ -674,9 +742,9 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 				err = nil
 				continue
 			}
-			_, otherLeader := c.peerLeader(ctx, link)
+			_, otherLeader, peerErr := c.peerLeader(ctx, link)
 			c.polls.relookup(route)
-			if otherLeader {
+			if otherLeader || peerErr != nil {
 				break
 			}
 			if uncertain && mutation {
@@ -700,6 +768,13 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			}
 			return nil, err
 		}
+		if counted {
+			// A definitive refusal ended this attempt; release the count
+			// before waiting in backoff so Close returns ErrClientShutdown
+			// instead of waiting for the sleep or reporting the refusal.
+			c.commits.Done()
+			counted = false
+		}
 		if waitErr := c.pause(ctx, nextLookupBackoff(&lookupDelay)); waitErr != nil {
 			return nil, outOfTime()
 		}
@@ -712,29 +787,46 @@ const frameOffsetOperationValue = 176
 func (c *IggyTcpClient) refreshAfterMetadataRefusal(
 	ctx context.Context,
 	link *tcpLink,
-	metadataRefused *bool,
 	refusedLinks *map[*tcpLink]struct{},
 	refusedReplicas *map[uint8]struct{},
+	walkedLeaders *map[uint8]struct{},
 ) {
 	if *refusedLinks == nil {
 		*refusedLinks = make(map[*tcpLink]struct{})
 	}
 	(*refusedLinks)[link] = struct{}{}
+	var refusedBefore bool
 	if id, known := c.links.replicaID(link); known {
 		if *refusedReplicas == nil {
 			*refusedReplicas = make(map[uint8]struct{})
 		}
+		_, refusedBefore = (*refusedReplicas)[id]
 		(*refusedReplicas)[id] = struct{}{}
 	}
-	if !*metadataRefused {
-		*metadataRefused = true
-		attempt, cancel := context.WithTimeout(ctx, partitionLookupTimeout)
-		err := c.refreshRoster(attempt, link)
-		timedOut := errors.Is(attempt.Err(), context.DeadlineExceeded)
-		cancel()
-		if err == nil || !timedOut || ctx.Err() != nil {
+	attempt, cancel := context.WithTimeout(ctx, partitionLookupTimeout)
+	metadata, err := c.refreshRosterMetadata(attempt, link)
+	timedOut := errors.Is(attempt.Err(), context.DeadlineExceeded)
+	cancel()
+	if err == nil {
+		leader, named := rosterLeader(metadata)
+		if !named {
 			return
 		}
+		if _, refused := (*refusedReplicas)[leader]; !refused {
+			return
+		}
+		if !refusedBefore {
+			return
+		}
+		if _, walked := (*walkedLeaders)[leader]; walked {
+			return
+		}
+		if *walkedLeaders == nil {
+			*walkedLeaders = make(map[uint8]struct{})
+		}
+		(*walkedLeaders)[leader] = struct{}{}
+	} else if !timedOut || ctx.Err() != nil {
+		return
 	}
 	c.links.invalidateMetadataPrimary(link)
 	_ = c.refreshRosterWalk(ctx, *refusedLinks, nil, nil, func() bool {
@@ -881,13 +973,29 @@ func (c *IggyTcpClient) acceptOperationReply(epoch *signInEpoch, operation *pend
 			switch operation.code {
 			case command.DeleteStreamCode:
 				c.topics.dropStream(string(payload))
+				c.polls.clearRoutes()
 			case command.DeleteTopicCode:
 				stream, topic, _ := splitIdentifier(payload)
 				c.topics.drop(topicKey{stream: stream, topic: string(topic)})
+				c.polls.clearRoutes()
+			case command.UpdateResourceCode:
+				scope, renames, ok := updateResourceRenameScope(payload)
+				switch {
+				case !ok:
+					c.topics.invalidateAll()
+					c.polls.clearRoutes()
+				case !renames:
+				case scope == iggcon.OptionsScopeStream:
+					c.topics.invalidateNamedStreams()
+					c.polls.staleNamedRoutes(iggcon.OptionsScopeStream)
+				case scope == iggcon.OptionsScopeTopic:
+					c.topics.invalidateNamedTopics()
+					c.polls.staleNamedRoutes(iggcon.OptionsScopeTopic)
+				}
 			default:
 				c.topics.invalidateAll()
+				c.polls.clearRoutes()
 			}
-			c.polls.clearRoutes()
 		}
 	}
 	return true
@@ -903,6 +1011,55 @@ func invalidatesTopologyCache(code command.Code, payload []byte) bool {
 	default:
 		return false
 	}
+}
+
+// updateResourceRenameScope reports whether a stream or topic UpdateResource
+// payload changes the resource name. Changes that only touch expiry, size or
+// other options keep all cached topic counts and partition routes valid.
+func updateResourceRenameScope(payload []byte) (iggcon.OptionsScope, bool, bool) {
+	if len(payload) == 0 {
+		return 0, false, false
+	}
+	scope := iggcon.OptionsScope(payload[0])
+	rest := payload[1:]
+	switch scope {
+	case iggcon.OptionsScopeStream:
+		var ok bool
+		if _, rest, ok = splitIdentifier(rest); !ok {
+			return scope, false, false
+		}
+	case iggcon.OptionsScopeTopic:
+		var ok bool
+		if _, rest, ok = splitIdentifier(rest); !ok {
+			return scope, false, false
+		}
+		if _, rest, ok = splitIdentifier(rest); !ok {
+			return scope, false, false
+		}
+	default:
+		return scope, false, true
+	}
+	if len(rest) == 0 {
+		return scope, false, false
+	}
+	resetCount := int(rest[0])
+	rest = rest[1:]
+	for range resetCount {
+		var ok bool
+		if _, rest, ok = splitName(rest); !ok {
+			return scope, false, false
+		}
+	}
+	options, err := iggcon.DeserializeHeaders(rest)
+	if err != nil {
+		return scope, false, false
+	}
+	for _, entry := range options {
+		if entry.Key.Kind == iggcon.String && string(entry.Key.Value) == string(iggcon.TopicOptionName) {
+			return scope, true, true
+		}
+	}
+	return scope, false, true
 }
 
 func (c *IggyTcpClient) observeMetadataFor(fence uint64, header *[vsr.HeaderSize]byte) bool {

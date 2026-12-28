@@ -260,7 +260,18 @@ operation, like any other committed rejection.
 
 The client registers a new session with the credentials of the last explicit sign-in. After a successful session, `Disconnect` makes the client forget that sign-in. If automatic sign-in is allowed and the client has no remembered sign-in, it uses the `WithAutoLogin` credentials.
 
-After `LogoutUser`, only an explicit sign-in or a `Connect` after `Disconnect` registers a new session. If the logout reply is lost, the client signs out locally and returns the error. A logout that never left the client preserves the sign-in and any automatic recovery in progress.
+After `LogoutUser`, only an explicit sign-in or a `Connect` after `Disconnect`
+registers a new session. `LogoutUser` signs out locally on success, on a
+committed server outcome, on an uncertain outcome (`OperationUncertain`), or
+when stopping an automatic recovery on an already-unbound session (returning
+`nil`). Pre-admission and uncommitted refusals (`ErrTransientNotAccepted`,
+`ErrLifecycleBusy`, `ErrFreeSpaceReserveReached`, `ErrNotConnected`,
+`ErrClientShutdown`, `ErrPendingOperationsFull`, `ErrPendingOperationTooLarge`,
+`LaneBlocked`, `context.Canceled`, `context.DeadlineExceeded`) keep the sign-in
+and any automatic recovery. When `LoginUser` or `LoginWithPersonalAccessToken`
+replaces a bound session, it tries to log out the old session across ready links
+within a bounded timeout; if no node answers within that cap, the old session
+can linger until its lease expires.
 
 When a password change or a rename of the signed-in user commits, the client updates its credentials. This applies to typed calls, `SendBinaryRequest` and `ResolveOperation`. A rejected change leaves the credentials unchanged.
 
@@ -399,9 +410,9 @@ It regroups after a primary moves, keeps a prefetch, and stays usable after an e
 
 A standalone consumer names its partitions with `reader.WithPartitions`. A consumer group reader joins its group, follows its assignment and leaves the group in `Close`.
 
-For consumer groups, `reader.NewPartitionReader` and `reader.NewIggyConsumer` require a comparable client after unwrapping. If your custom client contains a map or slice, pass a pointer to it. Passing a non-comparable value returns `ierror.ErrInvalidCommand`.
+For consumer groups, `reader.NewPartitionReader` and `reader.NewIggyConsumer` require a comparable client after `Unwrap()`. If your custom client contains a map, slice or func field (or an interface field holding one), pass a pointer to it. Passing a non-comparable value returns `ierror.ErrInvalidCommand`.
 
-One client can open only one reader or consumer for the same stream, topic and group. A second open returns `ierror.ErrInvalidCommand`. A failed join or a completed close releases the reservation. Use the same identifiers each time. The client treats a name and a numeric ID as distinct, even if they identify the same resource.
+In the Go SDK, one client can open only one reader or consumer for the same stream, topic and group (this guard is Go-only). A second open returns `ierror.ErrInvalidCommand`. A failed join or a completed close releases the reservation. Use the same identifiers each time. The client treats a name and a numeric ID as distinct, even if they identify the same resource.
 
 The server refuses a missing group with `ierror.ErrConsumerGroupIdNotFound` (5000). The reader reports `ierror.ErrConsumerGroupNameNotFound` (5003) and wraps the server error. If the group disappears later, `Next` returns the same error in a `reader.ReadError`.
 
@@ -442,7 +453,7 @@ err = partitionReader.Close(ctx)
   Then it seeks to the offset of that message. Without such a message it stores nothing.
   Other seek strategies store nothing. A seek to `Last` reads by offset until it finishes the last `Count` messages, even across several replies. It then resumes at `Next`.
 
-  The seek moves only after its writes succeed. A store or delete refused as not the owner first goes once more, as described for `errors.ErrConsumerGroupPartitionNotOwned` below. A refused store, lookup, delete or read fails the seek and leaves the partition as it was.
+  The seek moves only after its writes succeed. A store or delete refused as not the owner first goes once more, as described for `errors.ErrConsumerGroupPartitionNotOwned` below. A refused store, lookup, delete or read fails the seek and leaves the partition as it was. If the partition leaves the assignment after the `OnRead` write already landed, `Seek` returns `errors.ErrConsumerGroupPartitionNotOwned` and the stored offset may have moved.
 
   After a write with an unknown outcome, the reader abandons it and reads again what a jump of the stored offset skips.
   `Close` then restores the close point from before the write:
@@ -481,7 +492,7 @@ A refusal that a retry does not change is retried with a doubling wait and stops
 
 The reader reports `errors.ErrUnauthenticated` once for the whole reader, including during partition discovery. It keeps retrying and resumes when the client signs in again.
 
-If a partition stays assigned across an ownership change, `Commit` and automatic stores check the group offset before writing a checkpoint from the previous owner. They skip the write if the group has already reached or passed that checkpoint. If the lookup fails, the reader leaves the offset unchanged.
+If a partition stays assigned across an ownership change, `Commit` and automatic stores read the committed group offset before writing a checkpoint from the previous owner. They skip the write if the group has already reached or passed that checkpoint. This check is best effort because a previous owner's store that is still replicating is not yet visible. If the lookup fails, the reader leaves the offset unchanged and `Commit` returns the lookup error.
 
 A store or delete refused as not the owner, of a partition that the reader still reads, is no leave either.
 The reader reads the partition once without a store, for the owner that the server installed,
@@ -501,7 +512,7 @@ At the end of the context of the first `Close`, or 10 s after its start, `Close`
 
 Under every commit policy, `Shutdown` waits for an active `Consume` handler to return or the shutdown context to end. If the deadline expires first, the handler's message can be delivered again. On close, the reader flushes pending automatic commits or restores the `OnRead` close point. A group reader then leaves its group.
 
-Inside a handler, call `Shutdown(ctx)` with the handler's context or one derived from it. The call returns immediately. Once the handler returns, `Consume` closes the reader and reports any close error. With an unrelated context, the handler waits for itself until that context ends. Using `context.Background()` deadlocks.
+Inside a handler, call `Shutdown(ctx)` with the handler's context or one derived from it. The call returns immediately. Once the handler returns, `Consume` closes the reader and reports any close error, and a later `Shutdown` returns `nil` once that close finishes. With an unrelated context, the handler waits for itself until that context ends. Using `context.Background()` deadlocks and logs a warning after the close budget.
 
 ```go
 options := iggcon.WaitPollOptions(5 * time.Second)

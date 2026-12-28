@@ -88,9 +88,6 @@ func TestManagedLinks_BootstrapAliasRotatesToHealthyReplicasWhenLeaderStops(t *t
 	var nodes [5]*testListener
 	makeHandler := func(replica int) func(int, int, request) []byte {
 		return func(_, _ int, read request) []byte {
-			if replica == 0 && split.Load() {
-				return nil
-			}
 			addrs := []string{nodes[0].address(), nodes[1].address(), nodes[2].address(), nodes[3].address(), nodes[4].address()}
 			switch {
 			case read.operation() == vsr.OperationRegister:
@@ -103,9 +100,11 @@ func TestManagedLinks_BootstrapAliasRotatesToHealthyReplicasWhenLeaderStops(t *t
 					leader = 2
 				}
 				return clusterMetadataFrame(t, leader, addrs...)
+			case read.code() == uint32(command.PingCode):
+				return replyFrame(read.operation(), nil)
 			default:
 				if replica == 2 && split.Load() {
-					return replyFrame(read.operation(), nil)
+					return replyFrame(read.operation(), resultSection())
 				}
 				return statusReplyFrame(read.operation(), uint32(ierror.NotPrimaryCode), nil)
 			}
@@ -131,9 +130,10 @@ func TestManagedLinks_BootstrapAliasRotatesToHealthyReplicasWhenLeaderStops(t *t
 		return client.links.replica(2) != nil && client.links.replica(3) != nil && client.links.replica(4) != nil
 	}, managedLinkTestBudget, managedLinkPoll)
 
-	pingCtx, cancelPing := context.WithTimeout(ctx, time.Second)
-	defer cancelPing()
-	require.NoError(t, client.Ping(pingCtx), "Ping must discover the new leader through healthy slots instead of sticking to bootstrap")
+	opCtx, cancelOp := context.WithTimeout(ctx, time.Second)
+	defer cancelOp()
+	require.NoError(t, client.DeleteStream(opCtx, numericIdentifier(t, 1)),
+		"metadata mutation must discover the new leader through healthy slots instead of sticking to bootstrap")
 }
 
 func TestManagedLinks_KeepHeartbeatsOnHealthyReplicasAfterPrimaryLoss(t *testing.T) {
@@ -1526,7 +1526,7 @@ func TestSessionRecovery_PostBindRefusalResetsSessionAndRetries(t *testing.T) {
 	}{
 		{name: "bind_unauthenticated", phase: command.BindSessionCode, status: uint32(ierror.UnauthenticatedCode)},
 		{name: "roster_stale_client", phase: command.GetClusterMetadataCode, status: uint32(ierror.StaleClientCode)},
-		{name: "roster_feature_unavailable", phase: command.GetClusterMetadataCode, status: uint32(ierror.FeatureUnavailableCode)},
+		{name: "roster_transient_not_accepted", phase: command.GetClusterMetadataCode, status: uint32(ierror.TransientNotAcceptedCode)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var registrations atomic.Int32
@@ -1560,6 +1560,44 @@ func TestSessionRecovery_PostBindRefusalResetsSessionAndRetries(t *testing.T) {
 			require.NoError(t, client.Ping(ctx))
 		})
 	}
+
+	t.Run("terminal_roster_failure_stops_recovery", func(t *testing.T) {
+		var registrations atomic.Int32
+		var server *testListener
+		server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrameAt(7, managedLinkSession+uint64(registrations.Add(1)), vsr.PlacementStatusProtocol)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode) && registrations.Load() >= 2:
+				// Return a truncated roster body that UnmarshalBinary cannot decode.
+				return replyFrame(read.operation(), []byte{0xff})
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, server.address())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+		client := newDialingClient(t, server.address(),
+			WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+		ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+		defer cancel()
+		require.NoError(t, client.Connect(ctx))
+
+		recoverNow(client)
+		client.mtx.Lock()
+		recovery := client.recovery
+		client.mtx.Unlock()
+		require.NotNil(t, recovery)
+		select {
+		case <-recovery.Done():
+		case <-time.After(managedLinkTestBudget):
+			t.Fatal("terminal roster decode failure must stop recovery")
+		}
+		require.Equal(t, int32(2), registrations.Load(), "terminal post-bind failure must not keep registering sessions")
+		require.False(t, sessionBound(client))
+	})
 
 	t.Run("direct_connect_roster_refusal_discards_session", func(t *testing.T) {
 		var registrations atomic.Int32

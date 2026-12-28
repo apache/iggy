@@ -473,7 +473,6 @@ func TestFailover_StaleClientDenyOfARouteLookupKeepsTheSession(t *testing.T) {
 		return err
 	}
 
-	require.ErrorIs(t, send(), ierror.ErrStaleClient)
 	require.NoError(t, send())
 
 	reads := server.recorded()

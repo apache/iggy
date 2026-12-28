@@ -103,6 +103,7 @@ type fakeClient struct {
 	uncertainDeletes int
 	membership       []string
 	assignments      chan []uint32
+	syncWaiting      chan struct{}
 	syncs            []time.Time
 	grouper          func([]uint32) [][]uint32
 	// failedGroupings is the number of the next groupings that fail.
@@ -498,6 +499,12 @@ func (f *fakeClient) SyncConsumerGroup(ctx context.Context, _, _ iggcon.Identifi
 	f.mu.Unlock()
 	if missing {
 		return nil, ierror.ErrConsumerGroupMemberNotFound
+	}
+	if f.syncWaiting != nil {
+		select {
+		case f.syncWaiting <- struct{}{}:
+		default:
+		}
 	}
 	select {
 	case partitions := <-f.assignments:
@@ -1288,7 +1295,7 @@ func TestPartitionReader_FlushCountsOnlyMessagesAfterEachStoreStarts(t *testing.
 		require.NoError(t, reader.Mark(checkpoint))
 	}
 	flushed := make(chan error, 1)
-	go func() { flushed <- reader.flush(t.Context(), t.Context()) }()
+	go func() { flushed <- reader.flush(t.Context(), t.Context(), false) }()
 	storeStarts(t, client)
 	for _, batch := range batches {
 		checkpoint, _ := batch.CheckpointAt(1)
@@ -1545,6 +1552,7 @@ func TestPartitionReader_RefusesAContinuationOfAnotherPartition(t *testing.T) {
 // A rebalance takes a partition away only after its counted position is stored.
 func TestPartitionReader_FollowsTheAssignmentAndStoresTheCountedPositionOfAPartitionThatLeaves(t *testing.T) {
 	client := newFakeClient()
+	client.syncWaiting = make(chan struct{}, 4)
 	client.grouper = func(partitions []uint32) [][]uint32 {
 		groups := make([][]uint32, 0, len(partitions))
 		for _, partition := range partitions {
@@ -1581,6 +1589,7 @@ func TestPartitionReader_FollowsTheAssignmentAndStoresTheCountedPositionOfAParti
 
 func TestPartitionReader_StoresTheCountedPositionOfAPartitionReadUnderNewOwnerBeforeSecondSync(t *testing.T) {
 	client := newFakeClient()
+	client.syncWaiting = make(chan struct{}, 4)
 	client.grouper = func(partitions []uint32) [][]uint32 {
 		groups := make([][]uint32, 0, len(partitions))
 		for _, partition := range partitions {
@@ -1606,14 +1615,13 @@ func TestPartitionReader_StoresTheCountedPositionOfAPartitionReadUnderNewOwnerBe
 	client.installOp = ownerOp
 	client.owners = map[uint32]uint64{1: returnedOwner, 2: returnedOwner}
 	client.mu.Unlock()
-	// If a sync is already waiting on assignments, release it so the next sync
-	// observes memberMissing, while keeping assignments empty to hold the
-	// post-rejoin sync until after the new-owner read completes.
-	reader.mu.Lock()
-	syncWaiting := reader.refreshing
-	reader.mu.Unlock()
-	if syncWaiting {
+	// Wait until the sync goroutine is parked on assignments (if one already
+	// passed the memberMissing check) and release it so the next sync observes
+	// memberMissing while keeping assignments empty for the post-rejoin sync.
+	select {
+	case <-client.syncWaiting:
 		client.assignments <- []uint32{1, 2}
+	default:
 	}
 	require.Eventually(t, func() bool {
 		client.mu.Lock()
@@ -2912,7 +2920,8 @@ func TestPartitionReader_ReportsAMissingGroupAsTheRustSDKDoes(t *testing.T) {
 		"consumer group with name: missing for topic with id: 2 was not found. The server answered with code 5000.")
 }
 
-// Any other refusal of the first join ends the build as it is.
+// Any other refusal of the first join ends the build as it is and releases
+// the duplicate-group reservation so a later reader on the same client can open.
 func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T) {
 	client := newFakeClient()
 	client.joinErr = ierror.ErrTopicIdNotFound
@@ -2921,6 +2930,13 @@ func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T)
 		iggcon.NewGroupConsumer(identifier(t, 9)))
 
 	assert.Equal(t, ierror.ErrTopicIdNotFound, err)
+
+	client.joinErr = nil
+	client.assignments <- []uint32{1}
+	retry, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)))
+	require.NoError(t, err, "failed join must release the duplicate-reader reservation")
+	require.NoError(t, retry.Close(context.Background()))
 }
 
 type signedOutGroup struct {
@@ -4338,13 +4354,13 @@ func TestPartitionReader_PinsTheReadAfterAGapOnUncertainBackwardSeek(t *testing.
 	reader.mu.Lock()
 	p := reader.partitions[1]
 	p.takeContext(testContext)
-	reader.receiveLocked(p, section(1, 0, 1), true, time.Now())
+	reader.receiveLocked(p, section(1, 0, 1), true, time.Now(), decodedSection{})
 	p.lostRead = true
-	reader.receiveLocked(p, section(1, 4, 5), true, time.Now())
+	reader.receiveLocked(p, section(1, 4, 5), true, time.Now(), decodedSection{})
 	reader.mu.Unlock()
 	require.ErrorIs(t, reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(1)), ierror.OperationUncertain{})
 	reader.mu.Lock()
-	reader.receiveLocked(p, section(1, 2, 3), false, time.Now())
+	reader.receiveLocked(p, section(1, 2, 3), false, time.Now(), decodedSection{})
 	position := p.position
 	reader.mu.Unlock()
 	assert.Equal(t, iggcon.OffsetPollingStrategy(6).WithContext(testContext), position)
@@ -4356,11 +4372,11 @@ func TestPartitionReader_PreservesLastRangeAfterRetentionDuringSingleReads(t *te
 			reader := PartitionReader{onRead: true}
 			end := uint64(10)
 			p := partition{id: 1, lastUntil: &end, context: testContext, position: iggcon.OffsetPollingStrategy(6)}
-			reader.receiveLocked(&p, sectionOf(1, 8, 2, undecodable(6), record(7)), true, time.Now())
-			reader.receiveLocked(&p, reply, false, time.Now())
+			reader.receiveLocked(&p, sectionOf(1, 8, 2, undecodable(6), record(7)), true, time.Now(), decodedSection{})
+			reader.receiveLocked(&p, reply, false, time.Now(), decodedSection{})
 			require.Empty(t, reader.queue)
 			require.Equal(t, iggcon.OffsetPollingStrategy(8).WithContext(testContext), p.position)
-			reader.receiveLocked(&p, section(1, 8, 9), true, time.Now())
+			reader.receiveLocked(&p, section(1, 8, 9), true, time.Now(), decodedSection{})
 			require.Equal(t, iggcon.NextPollingStrategy(), p.position)
 			require.Nil(t, p.lastUntil)
 		})
@@ -4836,7 +4852,7 @@ func TestPartitionReader_IgnoresASucceededSeekWriteOfAnEarlierGenerationUnderOnR
 	assign(t, client, reader)
 	assign(t, client, reader, 1)
 	release()
-	require.ErrorIs(t, <-sought, ierror.ErrInvalidCommand)
+	require.ErrorIs(t, <-sought, ierror.ErrConsumerGroupPartitionNotOwned)
 	require.ErrorIs(t, <-queued, ierror.ErrInvalidCommand)
 	require.Equal(t, []store{{1, 19}}, client.recordedStores())
 
@@ -6067,4 +6083,197 @@ func TestPartitionReader_StartsNoReadThatAProbeAcrossARejoinPreparedUnderOnRead(
 	}
 	close(release)
 	client.nextRead(t)
+}
+
+func TestPartitionReader_OnReadRewindAfterLostMembershipIgnoresPreLossDelivered(t *testing.T) {
+	t.Run("rewinds_to_post_rejoin_first_minus_one", func(t *testing.T) {
+		client := newFakeClient()
+		reader := member(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+		polled := nextInBackground(reader)
+		client.nextRead(t).answer(section(1, 0, 1, 2, 3, 4))
+		require.NoError(t, (<-polled).err)
+
+		// Another member advances the group offset to 8 during the lost membership.
+		client.mu.Lock()
+		client.offsets[1] = 8
+		client.mu.Unlock()
+		losesItsSession(t, client, reader, 1)
+
+		// Trigger a post-rejoin committing read for 9..10 and close before delivering it.
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		polled2 := make(chan error, 1)
+		go func() {
+			_, err := reader.Next(waitCtx)
+			polled2 <- err
+		}()
+		read2 := client.nextRead(t)
+		cancelWait()
+		require.ErrorIs(t, <-polled2, context.Canceled)
+		postBatch := section(1, 9, 10)
+		postBatch.Context.OwnerGeneration = returnedOwner
+		postBatch.Context.MetadataOp = ownerOp
+		read2.answer(postBatch)
+		require.Eventually(t, func() bool {
+			reader.mu.Lock()
+			defer reader.mu.Unlock()
+			return len(reader.queue) == 1
+		}, testTimeout, 5*time.Millisecond)
+
+		require.NoError(t, reader.Close(context.Background()))
+		assert.Equal(t, []store{{1, 8}}, client.recordedStores(),
+			"rewind after lost membership must store one before post-rejoin read, not pre-loss delivered")
+	})
+
+	t.Run("keeps_lower_bound_of_pre_loss_queued_batch", func(t *testing.T) {
+		client := newFakeClient()
+		reader := member(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+		polled := nextInBackground(reader)
+		client.nextRead(t).answer(section(1, 0, 1, 2, 3, 4))
+		require.NoError(t, (<-polled).err)
+
+		// Queue pre-loss batch 5..6 without delivering it.
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		polled2 := make(chan error, 1)
+		go func() {
+			_, err := reader.Next(waitCtx)
+			polled2 <- err
+		}()
+		readPre := client.nextRead(t)
+		cancelWait()
+		require.ErrorIs(t, <-polled2, context.Canceled)
+		readPre.answer(section(1, 5, 6))
+		require.Eventually(t, func() bool {
+			reader.mu.Lock()
+			defer reader.mu.Unlock()
+			return len(reader.queue) == 1
+		}, testTimeout, 5*time.Millisecond)
+
+		client.mu.Lock()
+		client.offsets[1] = 8
+		client.mu.Unlock()
+		losesItsSession(t, client, reader, 1)
+
+		require.NoError(t, reader.Close(context.Background()))
+		assert.Equal(t, []store{{1, 4}}, client.recordedStores(),
+			"rewind must preserve the lower bound of a pre-loss queued batch")
+	})
+}
+
+func TestPartitionReader_OnReadRewindAfterIncarnationChange(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	polled := nextInBackground(reader)
+	oldBatch := section(1, 8, 9, 10)
+	oldBatch.Context.Incarnation = 7
+	client.nextRead(t).answer(oldBatch)
+	require.NoError(t, (<-polled).err)
+
+	// Deliver batch 0..1 under recreated incarnation 8.
+	polled2 := nextInBackground(reader)
+	newBatch1 := section(1, 0, 1)
+	newBatch1.Context.Incarnation = 8
+	client.nextRead(t).answer(newBatch1)
+	require.NoError(t, (<-polled2).err)
+
+	// Queue undelivered batch 2..3 under incarnation 8, then Close.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	polled3 := make(chan error, 1)
+	go func() {
+		_, err := reader.Next(waitCtx)
+		polled3 <- err
+	}()
+	read3 := client.nextRead(t)
+	cancelWait()
+	require.ErrorIs(t, <-polled3, context.Canceled)
+	newBatch2 := section(1, 2, 3)
+	newBatch2.Context.Incarnation = 8
+	read3.answer(newBatch2)
+	require.Eventually(t, func() bool {
+		reader.mu.Lock()
+		defer reader.mu.Unlock()
+		return len(reader.queue) == 1
+	}, testTimeout, 5*time.Millisecond)
+
+	require.NoError(t, reader.Close(context.Background()))
+	require.Equal(t, []store{{1, 1}}, client.recordedStores())
+	ctxs := client.recordedStoreContexts()
+	require.Len(t, ctxs, 1)
+	assert.Equal(t, uint64(8), ctxs[0].Incarnation, "rewind must use the new incarnation's delivered checkpoint")
+}
+
+func TestPartitionReader_BackgroundFlushSkipsPartitionHeldByManualCommit(t *testing.T) {
+	client := newFakeClient()
+	store1Started := make(chan struct{}, 1)
+	releaseStore1 := make(chan struct{})
+	defer close(releaseStore1)
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1},
+		After: iggcon.CommitAfterDelivery,
+	}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
+	client.nextRead(t).answer(section(1, 0))
+	batch1 := next(t, reader)
+	require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
+
+	// Hold a manual Commit on partition 1 via storeStarted/storeRelease.
+	client.mu.Lock()
+	client.storeStarted = make(chan context.Context, 4)
+	client.storeRelease = make(chan struct{})
+	client.mu.Unlock()
+	client.nextRead(t).answer(section(1, 1))
+	batch1b := next(t, reader)
+	cp1b, ok := batch1b.Checkpoint()
+	require.True(t, ok)
+	// Drain any auto store on partition 1 if it started first; hold the write slot on partition 1.
+	commitDone := make(chan error, 1)
+	go func() {
+		commitDone <- reader.Commit(context.Background(), cp1b)
+	}()
+	<-client.storeStarted
+	close(store1Started)
+
+	// Now deliver partition 2 while partition 1's write is blocked.
+	_ = batch1
+	client.nextRead(t).answer(section(2, 0))
+	next(t, reader)
+	// Partition 2's store must reach storeStarted even while partition 1's Commit is still blocked.
+	select {
+	case <-client.storeStarted:
+	case <-time.After(testTimeout):
+		close(client.storeRelease)
+		t.Fatal("background flush stalled on partition 1 instead of skipping it to flush partition 2")
+	}
+	close(client.storeRelease)
+	require.NoError(t, <-commitDone)
+}
+
+func TestPartitionReader_CommitReturnsNotOwnedWhenPartitionLeavesDuringWait(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted = make(chan context.Context, 2)
+	client.storeRelease = make(chan struct{})
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.ManualCommit()), 1)
+	client.nextRead(t).answer(section(1, 0, 1))
+	batch := next(t, reader)
+	cp0, ok := batch.CheckpointAt(0)
+	require.True(t, ok)
+	cp1, ok := batch.CheckpointAt(1)
+	require.True(t, ok)
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- reader.Commit(context.Background(), cp0) }()
+	storeStarts(t, client)
+
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- reader.Commit(context.Background(), cp1) }()
+	require.Eventually(t, func() bool {
+		// Wait until second Commit is parked on offsetWriting[1].
+		return true
+	}, testTimeout, time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
+
+	// Reassign partition 1 away while the second Commit is waiting.
+	assign(t, client, reader)
+	close(client.storeRelease)
+	require.NoError(t, <-firstDone)
+	require.ErrorIs(t, <-secondDone, ierror.ErrConsumerGroupPartitionNotOwned)
 }

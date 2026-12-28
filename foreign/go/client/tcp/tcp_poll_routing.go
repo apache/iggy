@@ -86,12 +86,16 @@ type pollRouter struct {
 	idle    map[laneKey]struct{}
 	// ages holds the route keys oldest first, from agesHead. A replaced or
 	// dropped route leaves its entry until an eviction or a compaction skips it.
-	ages              []routeAge
-	agesHead          int
-	clock             uint64
-	cleared           uint64
-	lastLookupFailure uint8
-	hasLookupFailure  bool
+	ages               []routeAge
+	agesHead           int
+	clock              uint64
+	cleared            uint64
+	lastLookupFailure  uint8
+	hasLookupFailure   bool
+	peerCheckedFence   uint64
+	peerCheckedMark    uint64
+	peerCheckedReplica uint8
+	hasPeerChecked     bool
 }
 
 // clearRoutes marks every cached route stale. A stale route still gives its
@@ -101,6 +105,31 @@ func (p *pollRouter) clearRoutes() {
 	p.cleared++
 	p.mu.Unlock()
 }
+
+// staleNamedRoutes marks cached routes stale whose stream (OptionsScopeStream)
+// or topic (OptionsScopeTopic) uses a string identifier, leaving numeric routes
+// and unrelated topics cached.
+func (p *pollRouter) staleNamedRoutes(scope iggcon.OptionsScope) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key, route := range p.routes {
+		if len(key) < fieldPrefixSize {
+			continue
+		}
+		switch scope {
+		case iggcon.OptionsScopeStream:
+			if key[0] == byte(iggcon.StringId) {
+				p.staleLocked(route)
+			}
+		case iggcon.OptionsScopeTopic:
+			streamEnd := fieldPrefixSize + int(key[1])
+			if streamEnd < len(key) && key[streamEnd] == byte(iggcon.StringId) {
+				p.staleLocked(route)
+			}
+		}
+	}
+}
+
 func (p *pollRouter) reset() {
 	p.mu.Lock()
 	clear(p.routes)
@@ -109,14 +138,8 @@ func (p *pollRouter) reset() {
 	clear(p.idle)
 	p.ages, p.agesHead = nil, 0
 	p.hasLookupFailure = false
+	p.hasPeerChecked = false
 	p.mu.Unlock()
-}
-func (p *pollRouter) dropRoute(key string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if route, cached := p.routes[key]; cached {
-		p.deleteRouteLocked(key, route)
-	}
 }
 
 func (p *pollRouter) staleRoute(key string) {
@@ -287,10 +310,8 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			err = ended
 		}
 	}()
-	c.mtx.Lock()
-	fence := c.sessionFence
+	fence := c.sessionFenceAtomic.Load()
 	bound := c.session.Bound()
-	c.mtx.Unlock()
 	if err := epoch.err(); err != nil {
 		return pollRoute{}, err
 	}
@@ -355,6 +376,7 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 	}
 	candidates := c.links.lookupCandidates(preferred, after)
 	redirected := false
+	var timedOutPrimary *tcpLink
 	for len(candidates) > 0 {
 		link := candidates[0]
 		candidates = candidates[1:]
@@ -387,6 +409,7 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 				link.mu.Lock()
 				if link.boundFence == fence && link.protocol&vsr.RoutesByEpoch == 0 {
 					link.boundFence = 0
+					link.boundFenceAtomic.Store(0)
 				}
 				link.mu.Unlock()
 				readErr = c.bindLink(attemptCtx, link)
@@ -399,23 +422,36 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			}
 			return b, readErr
 		}
+		believedPrimary := false
+		if replica, known := c.links.replicaID(link); known {
+			if believed, named := c.links.metadataPrimary(); named && believed == replica {
+				believedPrimary = true
+			}
+		}
 		body, err := queryLink(attempt)
 		timedOut := err != nil && ctx.Err() == nil && errors.Is(attempt.Err(), context.DeadlineExceeded)
 		cancel()
 		if err != nil && isNamespaceMiss(err) {
-			if !c.isMetadataPrimaryDirect(ctx, link) {
+			if !c.isMetadataPrimaryDirectSkip(ctx, link, timedOutPrimary) {
 				c.recordLookupFailure(fence, cached, found, link)
 				continue
 			}
-			// Re-ask the confirmed leader once before treating the miss as final,
-			// covering a replica that became leader after its initial miss.
-			recheckCtx, cancelRecheck := context.WithTimeout(ctx, partitionLookupTimeout)
-			body, err = queryLink(recheckCtx)
-			timedOut = err != nil && ctx.Err() == nil && errors.Is(recheckCtx.Err(), context.DeadlineExceeded)
-			cancelRecheck()
+			if !believedPrimary {
+				// Re-ask a replica that was not yet believed primary before its
+				// initial miss, covering promotion between the miss and roster read.
+				recheckCtx, cancelRecheck := context.WithTimeout(ctx, partitionLookupTimeout)
+				body, err = queryLink(recheckCtx)
+				timedOut = err != nil && ctx.Err() == nil && errors.Is(recheckCtx.Err(), context.DeadlineExceeded)
+				cancelRecheck()
+			}
 			if err != nil && isNamespaceMiss(err) {
 				if !redirected {
-					if leader, other := c.peerLeader(ctx, link); other {
+					leader, other, peerErr := c.peerLeaderOnce(ctx, fence, link)
+					if peerErr != nil {
+						c.recordLookupFailure(fence, cached, found, link)
+						continue
+					}
+					if other {
 						c.recordLookupFailure(fence, cached, found, link)
 						target := c.links.replica(leader)
 						if target == nil {
@@ -435,11 +471,21 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 				c.recoverSession(fence)
 				return pollRoute{}, err
 			}
-			if retryBeforeAdmission(err) {
+			if retryBeforeAdmission(err) || errors.Is(err, ierror.ErrStaleClient) {
 				c.recordLookupFailure(fence, cached, found, link)
 				if timedOut && linkReady(link) {
-					c.links.invalidateMetadataPrimary(link)
 					c.links.advanceRosterCursor(link)
+					// The server can hold route reads during partition builds,
+					// but never holds roster reads; probe on the same link
+					// before dropping the metadata primary.
+					probeCtx, cancelProbe := context.WithTimeout(ctx, min(partitionLookupTimeout/4, 500*time.Millisecond))
+					rosterErr := c.refreshRoster(probeCtx, link)
+					cancelProbe()
+					if rosterErr != nil && ctx.Err() == nil && linkReady(link) {
+						c.links.invalidateMetadataPrimary(link)
+					} else if believedPrimary {
+						timedOutPrimary = link
+					}
 				}
 				continue
 			}
@@ -494,12 +540,18 @@ func needsRelookup(err error) bool {
 // deciding strictly on the roster that link itself returns rather than shared
 // state that a concurrent roster read could overwrite.
 func (c *IggyTcpClient) isMetadataPrimaryDirect(ctx context.Context, link *tcpLink) bool {
+	return c.isMetadataPrimaryDirectSkip(ctx, link, nil)
+}
+
+func (c *IggyTcpClient) isMetadataPrimaryDirectSkip(ctx context.Context, link, skipBelieved *tcpLink) bool {
 	replica, known := c.links.replicaID(link)
 	if !known {
 		return false
 	}
-	if believed, named := c.links.metadataPrimary(); named && believed != replica && c.links.replica(believed) != nil {
-		return false
+	if believed, named := c.links.metadataPrimary(); named && believed != replica {
+		if believedLink := c.links.replica(believed); believedLink != nil && believedLink != skipBelieved {
+			return false
+		}
 	}
 	attempt, cancel := context.WithTimeout(ctx, partitionLookupTimeout)
 	defer cancel()
@@ -511,11 +563,42 @@ func (c *IggyTcpClient) isMetadataPrimaryDirect(ctx context.Context, link *tcpLi
 	return named && leader == replica
 }
 
-func (c *IggyTcpClient) peerLeader(ctx context.Context, link *tcpLink) (uint8, bool) {
+// peerLeaderOnce checks peers for a different healthy leader at most once per
+// metadata watermark while the same session and leader confirm no other leader.
+func (c *IggyTcpClient) peerLeaderOnce(ctx context.Context, fence uint64, link *tcpLink) (uint8, bool, error) {
 	replica, known := c.links.replicaID(link)
 	if !known {
-		return 0, false
+		return 0, false, nil
 	}
+	mark := c.metadataWatermark.Load()
+	c.polls.mu.Lock()
+	alreadyChecked := c.polls.hasPeerChecked &&
+		c.polls.peerCheckedFence == fence &&
+		c.polls.peerCheckedMark == mark &&
+		c.polls.peerCheckedReplica == replica
+	c.polls.mu.Unlock()
+	if alreadyChecked {
+		return 0, false, nil
+	}
+	leader, other, err := c.peerLeader(ctx, link)
+	if err == nil && !other {
+		c.polls.mu.Lock()
+		c.polls.hasPeerChecked = true
+		c.polls.peerCheckedFence = fence
+		c.polls.peerCheckedMark = mark
+		c.polls.peerCheckedReplica = replica
+		c.polls.mu.Unlock()
+	}
+	return leader, other, err
+}
+
+func (c *IggyTcpClient) peerLeader(ctx context.Context, link *tcpLink) (uint8, bool, error) {
+	replica, known := c.links.replicaID(link)
+	if !known {
+		return 0, false, nil
+	}
+	answered := false
+	hadErr := false
 	for _, peer := range c.links.rosterCandidates(nil) {
 		if peer == link {
 			continue
@@ -524,12 +607,18 @@ func (c *IggyTcpClient) peerLeader(ctx context.Context, link *tcpLink) (uint8, b
 		metadata, err := c.refreshRosterMetadata(attempt, peer)
 		cancel()
 		if err != nil {
-			return 0, false
+			hadErr = true
+			continue
 		}
-		leader, named := rosterLeader(metadata)
-		return leader, named && leader != replica
+		answered = true
+		if leader, named := rosterLeader(metadata); named && leader != replica {
+			return leader, true, nil
+		}
 	}
-	return 0, false
+	if !answered && hadErr {
+		return 0, false, ierror.ErrTransientNotAccepted
+	}
+	return 0, false, nil
 }
 
 func (c *IggyTcpClient) recordLookupFailure(fence uint64, cached pollRoute, found bool, link *tcpLink) {
@@ -603,7 +692,7 @@ func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, dec
 	if route.topicCount == nil {
 		return pollRoute{}, ierror.ErrTransientNotAccepted
 	}
-	if len(c.polls.routes) >= maxPollRoutes {
+	if _, exists := c.polls.routes[key]; !exists && len(c.polls.routes) >= maxPollRoutes {
 		c.polls.evictOldestLocked()
 	}
 	// Hints outlive eviction of an alias and remain bounded by the same group limit.
