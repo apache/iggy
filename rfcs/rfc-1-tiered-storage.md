@@ -37,8 +37,8 @@ The expected outcomes are:
 - Retention expressed in total data rather than local disk size, with a separate, smaller local
   retention envelope.
 - Local disk usage bounded by the local envelope, independent of total retention.
-- Reads of tiered data served through a cache, with one small object store request on a cold
-  poll's path (two when the segment's index is not local) and none for a warm one.
+- Reads of tiered data served through a cache. A cold poll with a local index can fetch just the
+  requested log range. A shard that lacks the index fetches or rebuilds it once.
 - A bucket layout that is self-describing enough to be the foundation for backups and restores.
 - The same tier service, provider layer, key layout and cache reusable by any later storage mode.
 
@@ -116,12 +116,11 @@ retryable `TransientNotAccepted` (58) instead of a full disk.
 ### For client developers
 
 Nothing changes on the wire. A poll for a range that spans remote and local segments returns one
-response, exactly as today. The only visible effect is latency: a poll that touches a segment
-nobody has read recently pays one small object store request (two if the segment's index is not
-local), typically 30 to 100 ms in-region, after which neighbouring polls are warm. Polls are served
-by the partition primary, so that is where cold reads happen. If the store is slow, the poll
-returns what it read within a bounded wait, or `TransientNotAccepted` (58) if it read nothing, and
-the SDKs retry 58. A store failure no retry can fix (rejected credentials, an archived or missing
+response, exactly as today. With a local index a cold poll can fetch just the needed log ranges.
+A missing local index costs additional requests to check and fetch the remote hint or to rebuild
+it from the log. Concurrent polls share that work on the partition primary. If the store is slow,
+the poll returns what it read within a bounded wait, or `TransientNotAccepted` (58) if it read
+nothing, and the SDKs retry 58. A store failure no retry can fix (rejected credentials, an archived or missing
 object) answers a new non-retryable error, `TieredReadFailed`.
 
 Consumer offsets, consumer groups, auto-commit and time-based polls behave the same. A segment that
@@ -131,9 +130,10 @@ of external consumer groups, which never hold retention.
 
 ### For contributors
 
-A tiered segment is a normal segment whose location is `Remote` instead of `Local`: its `.log` is
-gone, its `.index` is kept or fetched on first use, and a marker in the partition's chain file lets
-boot rebuild it without the network. The poll plan resolves a local or remote source per segment.
+A tiered segment has location `Remote`. Its `.log` has left the disk. The first poll that needs the
+index uses the retained `.index`, fetches the hint or rebuilds it from the remote log. A marker in
+the partition's chain file lets boot restore the segment metadata without the network. The poll plan
+resolves a local or remote source per segment.
 Remote segments are read through a read cache that the shard's own tier tasks fill with ranged
 GETs, and a walk crosses into the next segment at byte zero, whatever its source.
 
@@ -199,8 +199,8 @@ gained the state-machine facility this RFC adds.
 ```
 
 Stream, topic and partition ids are reused after deletion, so `created_revision`, unique across the
-cluster, identifies the partition incarnation. Offsets never restart within an incarnation, so keys
-never repeat within one cluster lifetime, and a prefix belongs to exactly one. The cluster claims
+cluster, identifies the partition incarnation. The segment key names its first offset. A replacement
+segment starting there uses the same key. The cluster claims
 its prefix through the store identity object, which carries `cluster_uid`, the id of the metadata
 change log: the checksum of its first committed operation, which differs between two clusters of
 the same name. Master's `cluster_id` cannot serve, since it is
@@ -213,11 +213,10 @@ partition builds every key from the prefix its chain file records (see
 [The local marker](#the-local-marker)), never from its local ids at read time. The zero-padded stem
 matches the on-disk name, so a listing sorts by offset.
 
-Objects are immutable. The `.log` object is canonical and identical whichever replica produced it,
-and for an encrypted stream it is the same ciphertext the segment holds. The `.index` object is the
-uploader's sparse index, valid for lookups on any replica, and its length is known only from the
-object. User metadata on the `.log` object carries the segment's offsets, timestamps, size and
-checksum, so a listing plus HEAD rebuilds segment metadata without a download.
+The `.log` object holds the canonical bytes of a sealed segment, including the original ciphertext
+for an encrypted stream. Its user metadata carries the offsets, timestamps, size and log hash, so a
+listing plus HEAD rebuilds segment metadata without a download. New `.index` objects carry the same
+segment metadata. Their own length depends on the uploader's sparse index stride.
 
 ### The local marker
 
@@ -293,9 +292,16 @@ working if retention unlinks the file. It validates every batch checksum and com
 hash with the commit-path hash, so a primary's media fault fails the upload and raises an alarm
 instead of reaching the store. The store verifies a body checksum, and the upload counts only when
 it matches. A `.log` key that already exists counts as uploaded only after a HEAD shows the same
-size and checksum, and a difference raises a divergence alarm and leaves the floor. An existing
-`.index` key needs only to hold whole index entries, since sparse indexes differ per replica. If the primary's barrier-clamped removal retired the segment during the upload, its objects
-are scheduled for deletion and no advance covers it. The watermark alone never deletes an object.
+size, checksum and segment metadata. Before publishing the local index, the uploader matches each
+entry's position, offset and timestamp to a batch in that same log traversal. If the store declines
+the log PUT early, the uploader finishes the traversal before writing the hint. An index can start
+at a later batch or repeat an identical entry. A lookup before its first entry starts at byte zero.
+The hint size is bounded by the maximum number of batch headers in the largest legal segment,
+times the index entry size. An existing whole index within that bound can be reused when its
+segment metadata matches the log record. A legacy or stale whole index is replaced with the uploader's index using
+the observed index ETag. A concurrent change forces a retry from the log. The uploader rechecks the
+log before reporting success. If retention retired the segment during upload, its objects are
+scheduled for deletion and no advance covers it. The watermark alone never deletes an object.
 
 On success the primary commits `AdvanceTieredFloor { start, up_to, hash }` through the partition's
 state-machine log: the first offset the advance covers, the segment's last offset and its
@@ -313,7 +319,8 @@ Eviction follows the retention pattern: a pass on the pump picks the segments an
 I/O lane runs one eviction job per segment, so eviction never holds the lane ahead of
 materialization and never reads or hashes a segment. A pass is staged when the floor rises, as
 truncation enforcement is today, and by the cleaner's timer for segments that age out of the local
-envelope with no floor change.
+envelope with no floor change. Each pass replaces the queued cutoff so a wider local envelope can
+keep logs whose eviction has not started.
 
 The eligible run starts at the front and stops at the first of: the active segment, the WAL tail
 segment, the WAL checkpoint-cursor segment, a segment that ends above the floor, a segment whose
@@ -406,7 +413,7 @@ life of the partition incarnation.
 | Active | `.log` (written by the WAL), `.index` | none | rotation seals it |
 | Sealed, local | `.log`, `.index` | none | primary upload succeeds |
 | Uploaded | `.log`, `.index`, a marker if a crash interrupted eviction | `.log`, `.index` | floor committed, hash checked, local retention exceeded |
-| Remote | marker, `.index` (optional) | `.log`, `.index` | total retention raises `deleted_up_to_offset` |
+| Remote | marker, `.index` (optional) | `.log`, recoverable `.index` | total retention raises `deleted_up_to_offset` |
 | Retired | none | deleted | terminal |
 
 A segment never moves back from Remote to Sealed-local in the first delivery.
@@ -468,10 +475,19 @@ cache is lost on restart, and a cache of zero size reads each walk's range strai
 
 #### Indexes for remote segments
 
-A remote segment's index is the local `.index` when one is usable, and otherwise the `.index` object,
-fetched on first use, checked to ascend inside the segment's size and written to disk crash-safely.
-Its length comes from the object itself, never from segment metadata: sparse indexes differ per
-replica, and after a primary move the `.index` object may come from a different uploader.
+A cold reader uses the local sparse index when available. For a key named by start offset alone,
+the reader checks the remote index's segment metadata against the log before downloading the index.
+Each ranged GET must match the observed index ETag and size. If a replacement makes a previously
+valid range start past the end, the poll retries. An accepted index has entries that ascend inside
+the log.
+
+If the hint is missing, oversized, unbound or belongs to a different log, the reader rebuilds a local sparse
+index by walking the recorded length of the log. It reads at most 1 MiB per GET, checks that all
+ranges come from one object version and verifies batch checksums and offsets. It publishes the
+completed index through the same staging file and rename as a normal fetch. A cold read of legacy
+data can therefore cost one scan per local index rebuild. If retention retires the segment while
+the fetch is reading it, waiting polls receive a retryable result. The fetch stops after the
+outstanding request.
 
 #### Latency, timeouts and errors
 
@@ -526,7 +542,12 @@ Deletion is two-phase: an object becomes deletable only a grace period after the
 retired it was accepted, and no housekeeping job deletes an object younger than the grace period,
 whatever the reason. The grace covers a cold poll that resolved a key just before the truncation,
 and a freshly uploaded object whose floor command has not landed yet. Deletion is idempotent and
-bounded per pass. The partition's size statistic keeps meaning total retained bytes.
+bounded per pass. For keys named by start offset the delete checks the log's recorded range,
+then deletes the observed index and log under their respective ETags. The store has no atomic
+two-key delete. Identical index bytes may keep their ETag when the log widens. If only the hint
+is deleted, cold readers can rebuild it. A late bound hint left without its log can be reclaimed
+when its recorded range is eligible. A legacy orphan with no range stays until key reuse or
+incarnation deletion. The partition's size statistic keeps meaning total retained bytes.
 
 ### Tier service and backends
 
@@ -628,8 +649,8 @@ This RFC keeps both follow-ups possible:
 - **The manifest as a contract.** It lists the floor, the trim point and the remote segments with
   their checksums, in a versioned format. A follower trusts nothing else: an object that no manifest
   lists is not committed data.
-- **Both objects per segment.** The floor covers a segment only once its `.index` object is stored
-  too, since a reader without the uploader's local index needs it.
+- **Recoverable sparse index.** Upload publishes the hint before advancing the floor. If retention
+  later races that hint, the canonical log still supplies the cold reader's index.
 - **Ranges, not segments.** A remote source in the poll plan names an object and a byte range in
   it, so data a later mode stores in objects other than whole segments can be read through the same
   plan, cache and deadline.
@@ -678,9 +699,10 @@ admission records explicitly set critical keys as well.
    commit-path hash equals the advance's. The floor advances only after the primary stored both
    objects with every upload check passed (see [Roles](#roles)). No replica ever drops the last
    copy of committed data.
-2. Object keys are unique per cluster lifetime and partition incarnation, objects are immutable,
-   and `.log` bytes are identical from any replica. An existing `.log` key counts as a duplicate
-   upload only when its size and checksum match.
+2. Replicas of the same sealed segment produce identical `.log` bytes. An uploader creates the log
+   conditionally and verifies an existing log against the segment record. A replacement segment can
+   reuse the first offset after the previous log is retired. An index bound to the old record is
+   then rebuilt or replaced.
 3. Local eviction never touches the active segment, the WAL tail or checkpoint-cursor segment, or a
    sealed segment not yet uploaded. Tiered segments are always a prefix of the chain.
 4. Boot accepts a chain whose prefix is markers and refuses every other missing `.log`, every
@@ -713,7 +735,7 @@ admission records explicitly set critical keys as well.
 | Store unreachable during upload | Uploads retry with backoff, the floor stays and eviction waits. Producers and consumers are unaffected while the disk has room, and the upload lag gauge rises. Producers are refused before the free-space reserve, and eviction frees the space once the store returns. |
 | Store unreachable during a cold poll | The poll returns what it read within its deadline, or 58. Fetches keep running past the deadline, so retries hit the cache, and the cold admission cap keeps warm polls serving. |
 | Store refuses for a permanent reason | `TieredReadFailed`, which no SDK retries, and an alarm naming the cause. |
-| Primary dies or is moved mid-upload | The old primary cancels its uploads. The new one starts from the latest committed floor, lists the prefix, truncates to a verified trim point if needed and re-uploads. An existing `.log` key counts only after a size and checksum match, and an existing `.index` only needs to be valid. |
+| Primary dies or is moved mid-upload | The old primary cancels its uploads. The new one starts from the latest committed floor, lists the prefix, truncates to a verified trim point if needed and re-uploads. An existing `.log` key counts only after a size and checksum match, and an existing `.index` is reused only for the same log record. |
 | Upload lands after its segment was deleted | The uploader schedules the object's deletion. The listing on becoming primary catches what a lost primary left. |
 | Primary's stream hash or a batch checksum fails during upload | The upload fails, the floor stays and an alarm rises. The other replicas still hold good copies. |
 | Replica's hash differs from the advance's | That replica never evicts the segment and raises a divergence alarm. |
@@ -721,7 +743,7 @@ admission records explicitly set critical keys as well.
 | Undecodable chain record, or chain front above its trim point | Boot refuses the partition and it is rebuilt from its peers, so a lost front never reaches the front truncation. |
 | Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for. The rebuilt trim point drives no truncation or deletion until verified. |
 | Single-replica re-anchor gap | The `.anchor` stays beside the segment, and the segment's advance carries `start = floor + 1`, so the floor and eviction keep moving. |
-| Object missing on GET | Below what the primary's removal reached: retire locally. A primary whose metadata trails the latest watermark treats it as transient. Otherwise data loss: `TieredReadFailed` and a metric. |
+| Log object missing on GET | Below what the primary's removal reached: retire locally. A primary whose metadata trails the latest watermark treats it as transient. Otherwise data loss: `TieredReadFailed` and a metric. |
 | Replica behind in the partition's op sequence | It evicts less until it applies the latest floor. Reads are unaffected. |
 | Replica restarts or is rebuilt by state transfer | Markers rebuild segment metadata, fetched indexes stay on disk and the read cache starts empty. The floor comes back from the machines' snapshot at the checkpoint and the commands above it, or with the install's snapshot. |
 | State-machine log or checkpoint unreadable | Boot refuses the partition and it is rebuilt from its peers, as for the data log. |

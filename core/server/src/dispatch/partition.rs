@@ -2279,6 +2279,7 @@ pub(in crate::dispatch) async fn handle_delete_segments_request<B, MJ, S, SB>(
                     topic_id: WireIdentifier::numeric(0),
                     partition_id: 0,
                     up_to_offset: 0,
+                    delete_first_offset: false,
                     expected_history: None,
                 },
             );
@@ -2429,7 +2430,8 @@ where
             stream_id: WireIdentifier::numeric(namespace.stream_id() as u32),
             topic_id: WireIdentifier::numeric(namespace.topic_id() as u32),
             partition_id: namespace.partition_id() as u32,
-            up_to_offset,
+            up_to_offset: up_to_offset.unwrap_or(0),
+            delete_first_offset: up_to_offset == Some(0),
             expected_history,
         },
     ))

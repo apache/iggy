@@ -44,6 +44,8 @@ esac
 # Pin the source tree, which stays identical when a squash changes only history.
 # Once tagged, use the published tree even if the development commit is gone.
 if [[ "$partition" != storage ]]; then
+  # The edge.16 release tag is wire 22; pin a known wire 23 build separately.
+  revision_23=1b88e7db8b912c089a05e2ee7632ab8eccb13738
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
   revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
@@ -126,6 +128,7 @@ growth_geo=server::geo_grow_partitions_fs::given_an_existing_shadow_with_growth_
 activation=cluster::release_activation
 stopped_voters=$(catalog_test STOPPED_VOTERS_EVIDENCE)
 chain=$(catalog_test STOPPED_CHAIN_EVIDENCE)
+candidate_chain=$(catalog_test CANDIDATE_CHAIN_EVIDENCE)
 coordinated_restore=$(catalog_test COORDINATED_RESTORE_EVIDENCE)
 coordinated_restore=${coordinated_restore##*::}
 protocol_restart=$(catalog_test PROTOCOL_RESTART_EVIDENCE)
@@ -333,9 +336,10 @@ run_case() {
       require_lines "$description" "$log" 1 'three entry nodes recovered the WAL tail'
       require_lines "$description" "$log" 1 'reopened cluster accepted offset 20'
     fi
-    if [[ "$selector" == "$chain" ]]; then
-      check_chain_evidence "$description" "$log"
-    fi
+    case "$selector" in
+      "$chain") check_chain_evidence "$description" "$log" 23 ;;
+      "$candidate_chain") check_chain_evidence "$description" "$log" CANDIDATE ;;
+    esac
   fi
 }
 
@@ -351,8 +355,8 @@ require_lines() {
 
 # Each boot line names the executable and configuration every slot ran, so a pass from other builds fails.
 check_chain_evidence() {
-  local description="$1" log="$2" boot=0 release label wire slot server config
-  for release in 14 15 16 17 CANDIDATE CANDIDATE 15; do
+  local description="$1" log="$2" destination="$3" boot=0 release label wire slot server config
+  for release in 14 15 16 17 "$destination" "$destination" 15; do
     server="AUDIT_CHAIN_${release}_SERVER"
     config="AUDIT_CHAIN_${release}_CONFIG"
     label="revision $release"
@@ -411,9 +415,9 @@ candidate_case() {
   set +m
 }
 
+build_historical 10 "$revision_10"
+build_historical 12 "$revision_12"
 if [[ "$partition" != upgrade ]]; then
-  build_historical 10 "$revision_10"
-  build_historical 12 "$revision_12"
   build_historical 13 "$revision_13"
   use_baseline 10 seed-10
   serial_case 'Revision 10 seed' "$scratch/10" "$history/10" "$seed"
@@ -449,6 +453,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 20 "$revision_edge_14" edge14
   build_historical 21 "$revision_edge_15" edge15
   build_historical 22 "$revision_edge_16" edge16
+  build_historical 23 "$revision_23"
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -504,7 +509,7 @@ use_pair() {
 
 use_chain() {
   local build
-  for build in 14 15 16 17 candidate; do
+  for build in 14 15 16 17 23 candidate; do
     select_build "CHAIN_${build^^}" "$build"
   done
 }
@@ -613,13 +618,18 @@ select_build OLD edge11 18
 select_build NEW edge12 18
 candidate_case 'Wire 18 edge.11 to edge.12 protocol restart' "$protocol_restart" ignored evidence
 use_chain
-candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$chain" ignored evidence
+candidate_case 'One history through revisions 14, 15, 16, 17 and 23 with a revision 15 restore' "$chain" ignored evidence
+candidate_case 'One history through revisions 14, 15, 16, 17 and the candidate with a revision 15 restore' "$candidate_chain" ignored evidence
 use_pair 14 15
 candidate_case 'Revision 15 preflight and restart of stopped revision 14 voters' "$stopped_voters" ignored evidence
 use_pair 15 16
 candidate_case 'Revision 16 preflight and restart of stopped revision 15 voters' "$stopped_voters" ignored evidence
 use_pair 16 17
 candidate_case 'Revision 17 preflight and restart of stopped revision 16 voters' "$stopped_voters" ignored evidence
+use_pair 10 23
+candidate_case 'Revision 10 to wire 23 stopped voter restart' "$voters" ignored evidence
+use_pair 12 23
+candidate_case 'Wire 23 preflight and restart of stopped revision 12 voters' "$stopped_voters" ignored evidence
 for edge in 4 11 12 13 14 15 16; do
   case "$edge" in
     4) select_build OLD 17 ;;
@@ -630,14 +640,20 @@ for edge in 4 11 12 13 14 15 16; do
     15) select_build OLD edge15 21 ;;
     16) select_build OLD edge16 22 ;;
   esac
+  if [[ "$edge" != 16 ]]; then
+    select_build NEW 23
+    restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
+    candidate_case "Edge.$edge to wire 23 edge.16 stopped restart" "$restart" ignored evidence
+  fi
   select_build NEW candidate
-  restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 25 edge.18 stopped restart" "$restart" ignored evidence
+  restart=$(catalog_test "EDGE_${edge}_CANDIDATE_RESTART_EVIDENCE")
+  candidate_case "Edge.$edge to wire 28 edge.18 stopped restart" "$restart" ignored evidence
 done
-use_pair edge9 candidate
-candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
-use_pair edge10 candidate
-candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
+use_pair edge9 23
+candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 23
+candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
+# The regular Rust CI runs SAME_BUILD_RESTART_EVIDENCE through the upgrade supervisor.
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
 use_chain
@@ -649,8 +665,8 @@ build_rolling_pair
 candidate_case 'Isolated two-build rolling restart and rollback' 'cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger' ignored evidence
 wait_for_cases
 
-if [[ $evidence_cases != 17 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 17 cases passed" >&2
+if [[ $evidence_cases != 26 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 26 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (17 exact test executions including the wire 18 protocol change and nine stopped builds restarting on wire 25).'
+report 'Upgrade evidence passed (26 exact test executions including ten stopped builds restarting on wire 23, seven restarting on the candidate and separate release chains to wire 23 and the candidate).'

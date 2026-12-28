@@ -105,10 +105,11 @@ mod segment_upload;
 pub use object_delete::{
     ClaimReadOutcome, DeletedIncarnations, ExecutorDeleter, INCARNATION_DELETE_RETRY,
     IncarnationSettled, ListedSegment, MAX_QUEUED_INCARNATIONS, MAX_QUEUED_ORPHANS,
-    ObjectDeleteDone, ObjectDeleteJob, ObjectDeleteOutcome, ObjectDeleteStart, ObjectDeleteWork,
-    ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome, SweptObjects, UploadSweepOutcome,
-    delete_incarnation, delete_long_term_segments, delete_objects, delete_segments,
-    list_segment_starts, sweep_long_term, sweep_segments, sweepable,
+    ObjectDeleteDone, ObjectDeleteJob, ObjectDeleteOutcome, ObjectDeleteProgress,
+    ObjectDeleteStart, ObjectDeleteWork, ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome,
+    SweptObjects, UploadSweepOutcome, delete_incarnation, delete_long_term_segments,
+    delete_objects, delete_segments, list_segment_starts, sweep_long_term, sweep_segments,
+    sweepable,
 };
 mod orphan_sweep;
 pub use orphan_sweep::{
