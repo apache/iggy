@@ -70,7 +70,10 @@ func BenchmarkSendMessage(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		streamIdent, _ := iggcon.NewIdentifier(stream.Id)
+		streamIdent, err := iggcon.NewIdentifier(streamName)
+		if err != nil {
+			b.Fatalf("Error while getting identifier for stream %s, %v", streamName, err)
+		}
 		b.Cleanup(func() {
 			err := value.DeleteStream(context.Background(), streamIdent)
 			if err != nil {
