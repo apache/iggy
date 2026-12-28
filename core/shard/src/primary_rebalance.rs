@@ -34,7 +34,7 @@ use crate::commit_batch;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame, ShardsTable};
 use consensus::{
     Consensus, GroupRole, HeartbeatSchedule, Learner, MetadataHandle, PartitionsHandle,
-    QUORUM_REPLICATION_MAX, ReplicaSet, VsrConsensus,
+    QUORUM_REPLICATION_MAX, ReplicaSet, Status, VsrConsensus,
 };
 pub use iggy_binary_protocol::primitives::cluster::WireReachability as PeerReachability;
 use iggy_binary_protocol::primitives::partition_status::{
