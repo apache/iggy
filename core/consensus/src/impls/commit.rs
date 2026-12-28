@@ -487,11 +487,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // (drop → Canceled), but a future refactor that moves senders
         // out-of-band could silently lose the wake-up. Explicit cancel
         // pins the contract.
-        {
-            let mut pipeline = self.pipeline.borrow_mut();
-            pipeline.cancel_all_subscribers();
-            pipeline.clear();
-        }
+        self.pipeline.borrow_mut().cancel_all_subscribers();
+        self.clear_pipeline();
         // Stale PrepareOk messages from the old view must not leak into the new view.
         // `reset_view_change_state` handles this for view-number advances (SVC/DVC/SV),
         // but this path fires within the current view after DVC quorum -- so we clear
