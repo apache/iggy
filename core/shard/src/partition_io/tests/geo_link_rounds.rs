@@ -35,6 +35,9 @@ const PEER_CREATED_REVISION: u64 = 41;
 /// The revision of the partitions here, which an in-memory partition starts
 /// at.
 const LOCAL_CREATED_REVISION: u64 = 0;
+/// The node's publish interval, which each round here waits out, because
+/// the monotonic clock paces the rounds.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(1);
 
 /// The log of the linked shadow topic of [`linked_shadow_metadata`].
 fn link() -> LinkLog {
@@ -65,7 +68,7 @@ fn linked_owner(board: &LinkPositions) -> IoTestShard {
     owner.set_geo_positions(Some(GeoPositionSettings {
         origin: "dc-b".to_owned(),
         peers: Vec::new(),
-        publish_interval: Duration::from_secs(1),
+        publish_interval: PUBLISH_INTERVAL,
         offset_upload_interval: None,
         resume_timeout: Duration::from_secs(3600),
         link_peers: vec![ORIGIN.to_owned()],
@@ -145,19 +148,20 @@ fn metadata_of(
     IggyMetadata::new(None, None, None, None, metadata, None)
 }
 
-/// Run a round of every log at `now` through the frames that the shard's
-/// pump would take.
-async fn run_round(owner: &IoTestShard, now: IggyTimestamp) {
-    let reports = scan_round(owner, now).await;
+/// Run a round of every log through the frames that the shard's pump would
+/// take.
+async fn run_round(owner: &IoTestShard) {
+    let reports = scan_round(owner).await;
     for report in reports {
         owner.on_geo_positions_reported(report);
     }
 }
 
-/// Start a round of every log at `now` and let the shard answer it, with
-/// the answers it sent shard 0 left to the caller.
-async fn scan_round(owner: &IoTestShard, now: IggyTimestamp) -> Vec<GeoPositionsReport> {
-    owner.start_geo_positions_round(now);
+/// Start a round of every log once the publish interval passed and let the
+/// shard answer it, with the answers it sent shard 0 left to the caller.
+async fn scan_round(owner: &IoTestShard) -> Vec<GeoPositionsReport> {
+    compio::time::sleep(2 * PUBLISH_INTERVAL).await;
+    owner.start_geo_positions_round(IggyTimestamp::now());
     let mut reports = Vec::new();
     while let Ok(frame) = owner.inbox.try_recv() {
         if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions { round, scope }) = frame {
@@ -180,19 +184,13 @@ fn answered_partitions(board: &LinkPositions) -> Vec<u32> {
         .collect()
 }
 
-/// The time of the round after the one at `now`, past the publish interval.
-fn next_round(now: IggyTimestamp) -> IggyTimestamp {
-    IggyTimestamp::from(now.as_micros() + 2_000_000)
-}
-
 #[compio::test]
 async fn given_a_replica_restarted_into_its_view_probe_when_a_round_ends_should_answer_not_ready_until_a_round_reads_it()
  {
     let board = LinkPositions::default();
     let owner = restarted_owner(&board);
-    let started = IggyTimestamp::now();
 
-    run_round(&owner, started).await;
+    run_round(&owner).await;
 
     assert_eq!(
         board.answer(&link(), 0, 0),
@@ -207,7 +205,7 @@ async fn given_a_replica_restarted_into_its_view_probe_when_a_round_ends_should_
         .unwrap()
         .consensus()
         .join(JoinMode::Init);
-    run_round(&owner, next_round(started)).await;
+    run_round(&owner).await;
 
     assert_eq!(answered_partitions(&board), [0]);
 }
@@ -229,9 +227,8 @@ async fn given_an_owned_replica_that_is_not_mounted_when_a_round_ends_should_ans
                 None
             },
         );
-        let started = IggyTimestamp::now();
 
-        run_round(&owner, started).await;
+        run_round(&owner).await;
 
         assert_eq!(
             board.answer(&link(), 0, 0),
@@ -248,7 +245,7 @@ async fn given_an_owned_replica_that_is_not_mounted_when_a_round_ends_should_ans
                 .unwrap()
                 .set_created_revision(LOCAL_CREATED_REVISION),
         }
-        run_round(&owner, next_round(started)).await;
+        run_round(&owner).await;
 
         assert_eq!(answered_partitions(&board), [0], "{mounted:?}");
     }
@@ -261,9 +258,8 @@ async fn given_storage_under_verification_when_a_round_ends_should_answer_not_re
     let owner = linked_owner(&board);
     let frontier = Arc::clone(owner.plane.metadata().applied_frontier());
     frontier.begin_storage_verification();
-    let started = IggyTimestamp::now();
 
-    run_round(&owner, started).await;
+    run_round(&owner).await;
 
     assert_eq!(
         board.answer(&link(), 0, 0),
@@ -272,7 +268,7 @@ async fn given_storage_under_verification_when_a_round_ends_should_answer_not_re
     );
 
     frontier.finish_storage_verification();
-    run_round(&owner, next_round(started)).await;
+    run_round(&owner).await;
 
     assert_eq!(answered_partitions(&board), [0]);
 }
@@ -286,9 +282,8 @@ async fn given_a_linked_topic_applied_while_a_round_runs_when_it_ends_should_ans
         &mut owner.plane.inner_mut().0,
         metadata_of(StreamsInner::default()),
     );
-    let started = IggyTimestamp::now();
 
-    let reports = scan_round(&owner, started).await;
+    let reports = scan_round(&owner).await;
     owner.plane.inner_mut().0 = linked;
     for report in reports {
         owner.on_geo_positions_reported(report);
@@ -300,7 +295,7 @@ async fn given_a_linked_topic_applied_while_a_round_runs_when_it_ends_should_ans
         "the shard did not scan the log"
     );
 
-    run_round(&owner, next_round(started)).await;
+    run_round(&owner).await;
 
     assert_eq!(answered_partitions(&board), [0]);
 }
