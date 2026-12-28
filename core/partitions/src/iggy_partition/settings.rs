@@ -397,20 +397,29 @@ where
         !placed || self.keeps_long_term_log()
     }
 
-    /// The batch of a message prepare this replica did not stamp, checked in
-    /// full. The prepare must carry what this partition's segments may hold:
-    /// the whole batch, or a placed one. It must come from where this partition's
-    /// log does: a link, the clients of this cluster, or both after an import.
+    /// Repairs and legacy prepares need the full per-message checksum pass.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
     ) -> Result<PrepareBatch, IggyError> {
-        let batch = decode_prepare_batch(message.as_slice())?;
+        self.check_received_batch(
+            message.header().op,
+            decode_prepare_batch(message.as_slice())?,
+        )
+    }
+
+    /// A received batch must match the partition's storage and origin. An import
+    /// fence separates batches from the source cluster from later local sends.
+    pub(super) fn check_received_batch(
+        &self,
+        op: u64,
+        batch: PrepareBatch,
+    ) -> Result<PrepareBatch, IggyError> {
         let accepted_origin = if let Some(start) = batch.linked
             && let Some(fence) = self.import_fence()
         {
-            message.header().op < fence.op
-                || (message.header().op > fence.op
+            op < fence.op
+                || (op > fence.op
                     && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
                     && batch.header.base_offset == fence.target.next_offset)
         } else {

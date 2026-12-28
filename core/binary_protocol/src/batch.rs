@@ -41,6 +41,12 @@ pub const BATCH_HEADER_SIZE: usize = 256;
 /// Size of a message frame header inside the blob.
 pub const BATCH_MESSAGE_HEADER_SIZE: usize = 48;
 
+/// Byte offset of `base_offset` inside the batch header.
+pub const BATCH_BASE_OFFSET_OFFSET: usize = 8;
+
+/// Byte offset of `base_timestamp` inside the batch header.
+pub const BATCH_BASE_TIMESTAMP_OFFSET: usize = 16;
+
 /// Byte offset of `batch_checksum` inside the batch header.
 pub const BATCH_CHECKSUM_OFFSET: usize = 40;
 
@@ -906,26 +912,39 @@ fn decode_producer(bytes: &[u8]) -> Result<Option<BatchProducer>, WireError> {
 /// [`WireError::InvalidMessageChecksum`] on the first per-message mismatch;
 /// [`WireError::Validation`] if the frames do not tile `message_count` exactly.
 pub fn verify_and_recompute_batch_checksum(batch: &BatchRef<'_>) -> Result<u64, WireError> {
+    checked_batch_checksum(batch, true)
+}
+
+/// Recompute the stamped checksum when a verified prepare seal already
+/// covers the message bytes and their stored checksums. The primary must
+/// have checked those messages before sealing the batch.
+///
+/// # Errors
+/// [`WireError::Validation`] if the frames do not tile `message_count` exactly.
+pub fn recompute_sealed_batch_checksum(batch: &BatchRef<'_>) -> Result<u64, WireError> {
+    checked_batch_checksum(batch, false)
+}
+
+fn checked_batch_checksum(batch: &BatchRef<'_>, verify_messages: bool) -> Result<u64, WireError> {
     let blob = batch.blob();
     let mut hasher = XxHash3_64::new();
     write_batch_header_fields(&mut hasher, &batch.header);
     let mut verified = 0u32;
     let mut covered = 0usize;
     for framed in batch.iter_with_offsets() {
-        // Cover (`frame[8..48] || payload || user_headers`) hashed raw from the
-        // blob, byte-exact with the encoder's, so a flipped body byte fails even
-        // when the stored checksum field is left intact.
-        let stored = framed.message.header.checksum;
-        let expected = XxHash3_64::oneshot(&blob[framed.start + 8..framed.end]);
-        if expected != stored {
-            return Err(WireError::InvalidMessageChecksum {
-                stored,
-                computed: expected,
-                offset: batch
-                    .header
-                    .base_offset
-                    .saturating_add(u64::from(framed.message.header.offset_delta)),
-            });
+        if verify_messages {
+            let stored = framed.message.header.checksum;
+            let expected = XxHash3_64::oneshot(&blob[framed.start + 8..framed.end]);
+            if expected != stored {
+                return Err(WireError::InvalidMessageChecksum {
+                    stored,
+                    computed: expected,
+                    offset: batch
+                        .header
+                        .base_offset
+                        .saturating_add(u64::from(framed.message.header.offset_delta)),
+                });
+            }
         }
         hasher.write(&blob[framed.start..framed.start + 8]);
         verified += 1;
@@ -1154,9 +1173,15 @@ mod tests {
             (&single, 2, "one frame short of the count"),
             (&trailing, 1, "bytes past the last frame"),
         ] {
+            let bytes = stamped_batch(blob, message_count);
+            assert!(
+                matches!(decode_batch_slice(&bytes), Err(WireError::Validation(_))),
+                "{broken}"
+            );
+            let batch = BatchRef::new(BatchHeader::decode(&bytes).unwrap(), blob);
             assert!(
                 matches!(
-                    decode_batch_slice(&stamped_batch(blob, message_count)),
+                    recompute_sealed_batch_checksum(&batch),
                     Err(WireError::Validation(_))
                 ),
                 "{broken}"

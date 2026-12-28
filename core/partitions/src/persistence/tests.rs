@@ -156,6 +156,74 @@ async fn truncating_beyond_the_head_does_not_create_an_operation_gap() {
     assert!(persistence.failure().is_none());
 }
 
+/// A cut queued before the writer runs keeps an earlier queued cut, because
+/// the queued replacement of the earlier cut's op extends only the shorter log.
+#[compio::test]
+async fn given_a_queued_truncation_when_a_later_op_is_truncated_should_keep_the_earlier_cut() {
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    write(&persistence, &[(&first, true), (&second, true)]).await;
+
+    let replaced = replacement(prepare(2, first.header().checksum));
+    let third = prepare(3, replaced.header().checksum);
+    persistence.truncate_from(2);
+    persistence
+        .append(replaced.clone().into_frozen(), true)
+        .unwrap();
+    persistence.append(third.into_frozen(), true).unwrap();
+    persistence.truncate_from(3);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(
+        persistence.failure().is_none(),
+        "{:?}",
+        persistence.failure()
+    );
+    drop(persistence);
+
+    let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    assert_eq!(ops(&prepares), [1, 2]);
+    assert_eq!(persistence.checksum(2), Some(replaced.header().checksum));
+}
+
+/// A cut queued before the writer runs keeps a queued reset below it, because
+/// the queued appends below the cut extend the reset log.
+#[compio::test]
+async fn given_a_queued_reset_when_a_later_op_is_truncated_should_keep_the_reset() {
+    const BASE: u64 = 5;
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    write(&persistence, &[(&first, true)]).await;
+
+    let anchor = prepare(BASE, 0).header().checksum;
+    let kept = prepare(BASE + 1, anchor);
+    let cut = prepare(BASE + 2, kept.header().checksum);
+    persistence.reset(BASE, Some(anchor));
+    persistence
+        .append(kept.clone().into_frozen(), true)
+        .unwrap();
+    persistence.append(cut.into_frozen(), true).unwrap();
+    persistence.truncate_from(BASE + 2);
+    assert!(persistence.checkpoint_pending());
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(
+        persistence.failure().is_none(),
+        "{:?}",
+        persistence.failure()
+    );
+    drop(persistence);
+
+    let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    assert_eq!(ops(&prepares), [BASE + 1]);
+    assert_eq!(persistence.checksum(BASE + 1), Some(kept.header().checksum));
+}
+
 #[compio::test]
 async fn checkpoint_tracks_only_dirty_files_and_preserves_committed_barriers_on_truncation() {
     let directory = tempdir().unwrap();
@@ -641,6 +709,32 @@ async fn given_a_certified_data_log_when_the_first_command_arrives_should_keep_t
     assert_eq!(persistence.certified_log_view(), Some(VIEW));
 }
 
+/// The first command creates the state-machine log directory before any of
+/// its files, so a crash in between leaves the directory empty. The boot that
+/// publishes the missing frontier must name the data log's view, as the first
+/// command would have.
+#[compio::test]
+async fn given_a_state_machine_log_without_a_frontier_when_reopened_should_keep_the_certificate() {
+    const VIEW: u32 = 3;
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let first = in_view(prepare(1, 0), VIEW);
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    assert!(!persistence.certify_log_view(VIEW, 0, 0));
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    write(&persistence, &[(&first, true)]).await;
+    assert_eq!(persistence.certified_log_view(), Some(VIEW));
+    drop(persistence);
+    std::fs::create_dir(wal.join(STATE_MACHINE_LOG_DIRECTORY)).unwrap();
+
+    for _ in 0..2 {
+        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+        assert_eq!(ops(&prepares), vec![1]);
+        assert_eq!(persistence.certified_log_view(), Some(VIEW));
+    }
+}
+
 /// The view that [`crash_between_command_barriers`] certifies.
 const COMMAND_CRASH_VIEW: u32 = 1;
 
@@ -836,6 +930,15 @@ async fn open_raw_log(directory: &Path) -> PartitionPrepareJournal<crate::WalSto
 fn in_view(prepare: Message<PrepareHeader>, view: u32) -> Message<PrepareHeader> {
     prepare.transmute_header(|mut header, next: &mut PrepareHeader| {
         header.view = view;
+        header.checksum = header.identity_checksum();
+        *next = header;
+    })
+}
+
+/// `prepare` from another client: another identity at the same op.
+fn replacement(prepare: Message<PrepareHeader>) -> Message<PrepareHeader> {
+    prepare.transmute_header(|mut header, next: &mut PrepareHeader| {
+        header.client += 1;
         header.checksum = header.identity_checksum();
         *next = header;
     })

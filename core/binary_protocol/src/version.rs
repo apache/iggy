@@ -296,7 +296,12 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
 /// segment delete reply and in the replicated truncate. Unmarked entries replay
 /// with the original zero-watermark rules.
-pub const REPLICA_WIRE_REVISION: u32 = 26;
+///
+/// Revision 27 includes the batch in the identity of a `SendMessages` prepare.
+/// The seal covers linked imports in full. For local sends it excludes fields
+/// the primary stamps after projection. Earlier replicas write a zero body
+/// seal for message batches and cannot replay the new sealed entries.
+pub const REPLICA_WIRE_REVISION: u32 = 27;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

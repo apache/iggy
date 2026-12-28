@@ -22,7 +22,7 @@ use crate::{
 use iggy_binary_protocol::consensus::{REJECTION_SECTION_LEN, write_rejection_section};
 use iggy_binary_protocol::{
     CHECKSUM_UNSEALED, Command, ConsensusHeader, GenericHeader, PrepareHeader, PrepareOkHeader,
-    ReplyHeader, RoutedRequestHeader, frame_body,
+    ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
 };
 use message_bus::{MessageBus, SendError};
 use server_common::{
@@ -286,10 +286,11 @@ pub fn restamp_prepare_view(
 /// bytes it arrived with, so a corrupted frame is admitted whenever its flipped
 /// value satisfies those comparisons, then journaled and re-served to peers.
 ///
-/// `frame` is the whole message. The body range comes from [`frame_body`], not the
-/// caller, so no ingress point can verify a different span than the producer sealed.
-/// [`CHECKSUM_UNSEALED`] skips the partition plane, which carries `batch_checksum`
-/// over the same bytes instead.
+/// `frame` is the whole message. The covered bytes come from
+/// [`prepare_body_checksum`], not the caller, so no ingress point can verify a
+/// different span than the producer sealed. [`CHECKSUM_UNSEALED`] marks a header
+/// no producer sealed. A zero `checksum_body` is a `SendMessages` prepare that an
+/// older build journaled, whose `batch_checksum` stands in for it.
 ///
 /// # Errors
 /// Returns a static description of which field failed.
@@ -298,10 +299,7 @@ pub fn verify_prepare_integrity(header: &PrepareHeader, frame: &[u8]) -> Result<
         return Err("prepare header does not match its own checksum");
     }
     if header.checksum_body != 0
-        && u128::from(iggy_common::calculate_checksum(frame_body(
-            frame,
-            header.size,
-        ))) != header.checksum_body
+        && prepare_body_checksum(header.operation, frame, header.size) != header.checksum_body
     {
         return Err("prepare body does not match its checksum");
     }

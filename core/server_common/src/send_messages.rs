@@ -710,31 +710,28 @@ fn compact_wire_request(
 /// batch exactly, or frames that do not tile the batch;
 /// `InvalidBatchChecksum` / `InvalidMessageChecksum` on an integrity mismatch.
 pub fn decode_prepare_slice(bytes: &[u8]) -> Result<BatchRef<'_>, IggyError> {
-    decode_prepare_slice_inner(bytes, true)
+    decode_prepare_slice_inner(bytes, PrepareChecks::Full)
 }
 
 /// Like [`decode_prepare_slice`] but skips the per-message checksum
 /// verification and batch-checksum recompute.
 ///
-/// It extracts only the header meta. Every cheap structural check (length, 16-byte alignment, `size` bounds, and
-/// `size` describing the batch exactly) is still enforced.
+/// It checks alignment, header fields and lengths without walking the frames.
 ///
-/// INVARIANT: `bytes` MUST be node-local self-stamped -
-/// [`stamp_prepare_for_persistence`] recomputed the batch checksum over the
-/// exact blob on the local node - or already integrity-checked at network
-/// ingress. The partition `PrepareHeader` identity covers only the header; its
-/// body checksum is zero. Replicated and repaired message batches are
-/// validated via [`decode_prepare_slice`] before the bytes reach any trusted
-/// decode. Calling this on unvalidated network bytes would let a corrupted blob
-/// pass undetected. The full-body per-message checksum pass dominates
-/// produce-path CPU, so trusted call sites that only read header meta skip it.
+/// Use only on batches this node admitted and stamped or already validated.
+/// Since replica revision 24, the prepare identity covers the message bytes
+/// through `checksum_body`. The seal covers linked imports in full. For local
+/// sends it excludes the base offset, base timestamp, batch checksum, linked
+/// mark and gap start that the primary can stamp after projection. Received
+/// batches still need their framing and stamps checked. Older prepares with
+/// a zero body checksum need full validation, including each message checksum.
 ///
 /// # Errors
 ///
 /// Same structural errors as [`decode_prepare_slice`], minus
 /// `InvalidBatchChecksum` and `InvalidMessageChecksum`.
 pub fn decode_prepare_slice_trusted(bytes: &[u8]) -> Result<BatchRef<'_>, IggyError> {
-    decode_prepare_slice_inner(bytes, false)
+    decode_prepare_slice_inner(bytes, PrepareChecks::Trusted)
 }
 
 /// What a message prepare says about its batch, whether it carries the whole
@@ -765,7 +762,19 @@ pub struct PrepareBatch {
 /// As [`decode_prepare_slice`], and [`IggyError::InvalidCommand`] for a
 /// placed batch that fails its checks or does not fill the prepare exactly.
 pub fn decode_prepare_batch(bytes: &[u8]) -> Result<PrepareBatch, IggyError> {
-    decode_prepare_batch_inner(bytes, true)
+    decode_prepare_batch_inner(bytes, PrepareChecks::Full)
+}
+
+/// Check the framing and stamped batch or placement checksum of a live prepare.
+///
+/// The caller must have verified the nonzero prepare body checksum over these
+/// exact bytes. The primary verified the messages at admission, and the seal
+/// covers both their contents and their stored checksums.
+///
+/// # Errors
+/// As [`decode_prepare_batch`], except for [`IggyError::InvalidMessageChecksum`].
+pub fn decode_sealed_prepare_batch(bytes: &[u8]) -> Result<PrepareBatch, IggyError> {
+    decode_prepare_batch_inner(bytes, PrepareChecks::Sealed)
 }
 
 /// [`decode_prepare_batch`] without the checksum passes over a whole batch.
@@ -778,19 +787,26 @@ pub fn decode_prepare_batch(bytes: &[u8]) -> Result<PrepareBatch, IggyError> {
 /// As [`decode_prepare_slice_trusted`], and [`IggyError::InvalidCommand`] for
 /// a placed batch that fails its checks or does not fill the prepare exactly.
 pub fn decode_prepare_batch_trusted(bytes: &[u8]) -> Result<PrepareBatch, IggyError> {
-    decode_prepare_batch_inner(bytes, false)
+    decode_prepare_batch_inner(bytes, PrepareChecks::Trusted)
+}
+
+#[derive(Clone, Copy)]
+enum PrepareChecks {
+    Full,
+    Sealed,
+    Trusted,
 }
 
 fn decode_prepare_batch_inner(
     bytes: &[u8],
-    validate_checksum: bool,
+    checks: PrepareChecks,
 ) -> Result<PrepareBatch, IggyError> {
     let header_size = std::mem::size_of::<PrepareHeader>();
     let Some(body) = bytes.get(header_size..) else {
         return Err(IggyError::InvalidCommand);
     };
     if !placement::is_placed(body) {
-        let batch = decode_prepare_slice_inner(bytes, validate_checksum)?;
+        let batch = decode_prepare_slice_inner(bytes, checks)?;
         return Ok(PrepareBatch {
             header: batch.header,
             placement: None,
@@ -817,7 +833,7 @@ fn decode_prepare_batch_inner(
 
 fn decode_prepare_slice_inner(
     bytes: &[u8],
-    validate_checksum: bool,
+    checks: PrepareChecks,
 ) -> Result<BatchRef<'_>, IggyError> {
     let header_size = std::mem::size_of::<PrepareHeader>();
     if bytes.len() < header_size {
@@ -860,16 +876,18 @@ fn decode_prepare_slice_inner(
 
     let blob = &body[COMMAND_HEADER_SIZE..COMMAND_HEADER_SIZE + blob_len];
     let batch = BatchRef::new(header, blob);
-    if validate_checksum {
-        let expected_checksum = batch::verify_and_recompute_batch_checksum(&batch)
-            .map_err(|error| batch_error(&error))?;
-        if header.batch_checksum != expected_checksum {
-            return Err(IggyError::InvalidBatchChecksum(
-                header.batch_checksum,
-                expected_checksum,
-                header.base_offset,
-            ));
-        }
+    let expected_checksum = match checks {
+        PrepareChecks::Full => batch::verify_and_recompute_batch_checksum(&batch),
+        PrepareChecks::Sealed => batch::recompute_sealed_batch_checksum(&batch),
+        PrepareChecks::Trusted => return Ok(batch),
+    }
+    .map_err(|error| batch_error(&error))?;
+    if header.batch_checksum != expected_checksum {
+        return Err(IggyError::InvalidBatchChecksum(
+            header.batch_checksum,
+            expected_checksum,
+            header.base_offset,
+        ));
     }
 
     Ok(batch)
@@ -1014,7 +1032,9 @@ mod tests {
     use super::*;
     use bytes::BufMut;
     use iggy_binary_protocol::requests::messages::{RawMessage, SendMessagesEncoder};
-    use iggy_binary_protocol::{Command, Operation, WireEncode, WireIdentifier, WirePartitioning};
+    use iggy_binary_protocol::{
+        Command, Operation, WireEncode, WireIdentifier, WirePartitioning, prepare_body_checksum,
+    };
     use iggy_common::Aes256GcmEncryptor;
     use std::hash::Hasher;
 
@@ -1742,6 +1762,36 @@ mod tests {
         assert_eq!(after.header.batch_length, before.header.batch_length);
         // Nothing that expects the blob after the header takes it for a batch.
         assert!(decode_prepare_slice(stamped.as_slice()).is_err());
+    }
+
+    #[test]
+    fn given_a_projected_send_when_its_primary_stamps_it_should_keep_its_body_checksum() {
+        let whole = prepare_with_messages(&sample_messages());
+        let placed = placed_prepare(&whole);
+        let whole = Message::try_from(whole).expect("prepare");
+        for projected in [whole, placed] {
+            let sealed = body_checksum(&projected);
+            let before = projected.as_slice().to_vec();
+
+            let (stamped, ..) =
+                stamp_prepare_for_persistence(projected, 900, 1_700_000_000_000_000)
+                    .expect("stamp");
+
+            assert_ne!(
+                stamped.as_slice(),
+                before.as_slice(),
+                "the stamp wrote nothing"
+            );
+            assert_eq!(body_checksum(&stamped), sealed);
+        }
+    }
+
+    fn body_checksum(prepare: &Message<PrepareHeader>) -> u128 {
+        prepare_body_checksum(
+            Operation::SendMessages,
+            prepare.as_slice(),
+            prepare.header().size,
+        )
     }
 
     #[test]

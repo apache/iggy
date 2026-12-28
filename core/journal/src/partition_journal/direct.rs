@@ -16,14 +16,13 @@
 // under the License.
 
 use std::cell::Cell;
-use std::hash::Hasher;
 use std::io;
 
 use iggy_binary_protocol::batch::BatchVerifier;
+use iggy_binary_protocol::{BodyChecksum, PrepareHeader};
 use server_common::disk_io::{BLOCK_SIZE, ByteBudget, covering_extent};
 use server_common::iobuf::{Frozen, Owned};
 use server_common::send_messages::{BatchRef, decode_prepare_slice, decode_prepare_slice_trusted};
-use twox_hash::XxHash3_64;
 
 use super::invalid;
 use crate::durable_storage::{DIRECT_BYTES_PER_TURN, DurableFile, yield_direct_io};
@@ -176,17 +175,19 @@ impl Tail {
 }
 
 pub(super) async fn checksum(bytes: &[u8], direct: bool) -> u64 {
-    if !direct || bytes.len() <= DIRECT_BYTES_PER_TURN {
-        return XxHash3_64::oneshot(bytes);
+    checksum_in_turns(BodyChecksum::new(bytes), direct).await
+}
+
+pub(super) async fn body_checksum(header: &PrepareHeader, frame: &[u8], direct: bool) -> u128 {
+    let checksum = BodyChecksum::for_prepare(header.operation, frame, header.size);
+    u128::from(checksum_in_turns(checksum, direct).await)
+}
+
+async fn checksum_in_turns(mut checksum: BodyChecksum<'_>, direct: bool) -> u64 {
+    while direct && checksum.take_chunk(DIRECT_BYTES_PER_TURN) {
+        yield_direct_io().await;
     }
-    let mut hasher = XxHash3_64::new();
-    for (index, chunk) in bytes.chunks(DIRECT_BYTES_PER_TURN).enumerate() {
-        if index != 0 {
-            yield_direct_io().await;
-        }
-        hasher.write(chunk);
-    }
-    hasher.finish()
+    checksum.finish()
 }
 
 pub(super) async fn verify_messages(bytes: &[u8], direct: bool) -> io::Result<()> {

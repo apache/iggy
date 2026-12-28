@@ -32,17 +32,25 @@ use consensus::{
     replicate_preflight, restamp_prepare_view, verify_prepare_integrity,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
-use iggy_binary_protocol::{Operation, PrepareHeader, PrepareOkHeader, WireDecode};
+use iggy_binary_protocol::{
+    CHECKSUM_UNSEALED, Operation, PrepareHeader, PrepareOkHeader, WireDecode,
+};
 use iggy_common::{IggyByteSize, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
 use server_common::iobuf::Frozen;
-use server_common::send_messages::BatchHeader;
+use server_common::send_messages::{BatchHeader, decode_sealed_prepare_batch};
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 use journal::Journal;
+
+#[derive(Clone, Copy)]
+pub(super) enum PrepareSource {
+    Projected,
+    Received,
+}
 
 pub enum ReplicatedOperation {
     Append,
@@ -126,6 +134,14 @@ where
     /// sequencer: journaling it would make the next op assignment collide,
     /// which is unrecoverable in place.
     pub async fn on_replicate(&mut self, message: Message<PrepareHeader>) {
+        self.replicate(message, PrepareSource::Received).await;
+    }
+
+    pub(super) async fn replicate(
+        &mut self,
+        message: Message<PrepareHeader>,
+        source: PrepareSource,
+    ) {
         if self.refuses_prepares() {
             self.notify_io();
             return;
@@ -133,10 +149,12 @@ where
 
         self.resynchronize_consumer_offset_reservations();
         let header = *message.header();
-        // Same reason as the metadata plane: `checksum` is compared as an opaque token
-        // downstream, so a corrupted frame passes whenever its flipped value satisfies
-        // those comparisons.
-        if let Err(reason) = verify_prepare_integrity(&header, message.as_slice()) {
+        // Only projection just sealed this buffer. A primary can also receive
+        // a retransmit and must verify it like any other replica.
+        let just_sealed = matches!(source, PrepareSource::Projected)
+            && header.operation == Operation::SendMessages
+            && self.consensus().is_primary();
+        if !just_sealed && let Err(reason) = verify_prepare_integrity(&header, message.as_slice()) {
             emit_partition_diag(
                 tracing::Level::WARN,
                 &PartitionDiagEvent::new(
@@ -1144,7 +1162,13 @@ where
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
         }
-        let received = self.decode_received_batch(&message)?;
+        // Live replication verified the seal before sequencing. Older
+        // prepares have no such proof of the message bytes.
+        let received = if header.checksum != CHECKSUM_UNSEALED && header.checksum_body != 0 {
+            self.check_received_batch(header.op, decode_sealed_prepare_batch(message.as_slice())?)?
+        } else {
+            self.decode_received_batch(&message)?
+        };
         let validated = received.header;
         if validated.message_count == 0 {
             return Err(IggyError::InvalidCommand);

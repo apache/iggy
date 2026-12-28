@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::migration_seal::MigrationSealTarget;
+use consensus::verify_prepare_integrity;
 use server_common::disk_io::{DiskIo, direct_test_supported};
+use server_common::send_messages::BATCH_CHECKSUM_OFFSET;
 
 #[compio::test]
 async fn given_a_migration_seal_replicated_before_commit_when_the_backup_leads_should_refuse_sends()
@@ -358,6 +360,46 @@ fn send_request_for_client(
     send.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
         .copy_from_slice(&build_segment_record(namespace, 0));
     send
+}
+
+#[compio::test]
+async fn given_a_changed_batch_when_replicating_should_only_journal_the_intact_prepare() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    let request = send_request_for_client(primary.namespace(), 1);
+    let mut corrupted = request.deep_copy();
+    *corrupted.as_mut_slice().last_mut().unwrap() ^= 1;
+    primary.on_request(corrupted, None).await;
+    assert_eq!(primary.consensus.sequencer().current_sequence(), 0);
+
+    primary.on_request(request, None).await;
+    let prepare = retained_prepare(&primary, 1);
+    assert_ne!(prepare.header().checksum_body, 0);
+    let mut payload = prepare.deep_copy();
+    *payload.as_mut_slice().last_mut().unwrap() ^= 1;
+    let mut stamp = prepare.deep_copy();
+    stamp.as_mut_slice()[size_of::<PrepareHeader>() + BATCH_CHECKSUM_OFFSET] ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(stamp.header(), stamp.as_slice()),
+        Ok(())
+    );
+    let mut legacy = checksummed_segment_prepare(1, 0, 0, b"legacy");
+    assert_eq!(legacy.header().checksum_body, 0);
+    *legacy.as_mut_slice().last_mut().unwrap() ^= 1;
+
+    let (mut backup, _) = recording_partition_at(1, 3);
+    let sent = backup.consensus().message_bus().sent_to_replicas.clone();
+    for (damage, bad) in [
+        ("payload", payload),
+        ("batch checksum", stamp),
+        ("legacy payload", legacy),
+    ] {
+        backup.on_replicate(bad).await;
+        assert!(!backup.log.journal().inner.holds_op(1), "{damage}");
+        assert!(sent.borrow().is_empty(), "{damage}");
+    }
+
+    backup.on_replicate(prepare.clone()).await;
+    assert_eq!(retained_prepare(&backup, 1).as_slice(), prepare.as_slice());
 }
 
 #[compio::test]
