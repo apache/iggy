@@ -2167,9 +2167,11 @@ one starts from the position its peers hold.
    If replica 0 is lost before the first topic is restored, remove it from the metadata
    voters with `RemoveMetadataVoter`, issued while another voter leads metadata. The lowest
    voter that stays then runs the recovery in its place. Once a topic is restored, replica 0
-   owes the claim of the bucket: its removal fails with `ClusterStoreClaimHeld` (15051), and
-   the moves of its evacuation wait for the recovery, so the recovery waits until replica 0
-   comes back with its disk.
+   owes the claim of the bucket, and every metadata primary refuses a new removal, evacuation
+   or replacement of replica 0 with `ClusterOriginRecoveryPending` (15065), so the recovery
+   waits until replica 0 comes back with its disk. Only one that a primary admitted before
+   its check saw the restore gets further: the removal fails with `ClusterStoreClaimHeld`
+   (15051), and the moves of the evacuation wait for the recovery.
 5. The recovery is done when `object_store_identity_verified` is 1 on every node, and replica
    0 logs `the retired cluster's geo topics are recovered and this cluster owns the store`.
    Each restored topic carries a mark in metadata that names the lost cluster, so every node
@@ -2200,9 +2202,7 @@ Each attempt finds what an earlier one stored and goes on. It refuses a topic of
 `[geo] origin`, a cluster that already holds streams, and a bucket that another cluster
 recovered already. It also refuses a bucket with a topic object that this build cannot read,
 damaged or in a format it does not know, so that it never recovers only some of the topics.
-The log names the object and its format marker, the first 8 bytes, such as `IGGYTOP3`. A
-`geo_link` partition that a linked peer does not answer for stops the whole recovery the same
-way, unless `recover_accept_link_loss` is set.
+The log names the object and its format marker, the first 8 bytes, such as `IGGYTOP3`.
 
 Such a refusal lasts until an operator changes the bucket, the metadata or the configuration,
 so replica 0 then admits cluster changes again until an attempt gets further. The other
@@ -2210,6 +2210,13 @@ nodes that name the lost cluster still hold them off. To give the recovery up, r
 `recover_cluster_uid` from every node and restart each one. A node whose metadata holds
 topics the recovery restored holds cluster changes off until those topics are deleted or the
 recovery ends.
+
+A `geo_link` partition that a linked peer does not answer for also stops the whole recovery,
+unless `recover_accept_link_loss` is set. That failure needs no operator, as with a bucket
+that does not answer: an attempt goes on once every peer answers, and until then replica 0
+and the other nodes that name the lost cluster still hold cluster changes off. To go on
+without the peers that stay silent, set `recover_accept_link_loss` and lose what they hold
+past the longest tail of the others.
 
 ### What it writes
 
