@@ -99,7 +99,8 @@ impl From<PartitionEpochRouteResponse> for PartitionRoute {
 pub struct LookupHint {
     /// The replica that refused as not primary. It has seen the newer view.
     pub(crate) ask_first: Option<u8>,
-    /// The replica that did not answer. It goes last.
+    /// The replica that did not answer, or that answered by fencing the
+    /// request as another history, see `RouteCache::fenced`. It goes last.
     pub(crate) ask_last: Option<u8>,
 }
 
