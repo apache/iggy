@@ -60,9 +60,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use consensus::{Consensus, MetadataHandle, PartitionsHandle};
-use crossfire::RecvError;
 use futures::future::join_all;
-use iggy_binary_protocol::{GenericHeader, PrepareHeader};
+use iggy_binary_protocol::{PrepareHeader, ReplyHeader};
 use iggy_common::{ConsumerKind, IggyError, IggyTimestamp, is_link_group_name};
 use iggy_object_store::{
     GeoLog, GeoPosition, PositionHolder, PositionsKey, PositionsObject, TierScope, TierScopeToken,
@@ -160,10 +159,12 @@ pub struct GeoPositionsReport {
     /// leads, whose positions go to [`LinkPositions`] instead of the store.
     pub linked: Vec<PartitionPositions>,
     /// The logs of `geo_link` topics that the shard read every replica of:
-    /// on verified storage, each replica that the shard owns of them is
-    /// built at the current revision of its partition, and is the primary
-    /// of a running view or a backup in one, see [`LinkPositions::record`].
-    /// A replica that recovery refused at that revision does not count.
+    /// on verified storage, each committed replica that the shard owns of them
+    /// is built at the current revision of its partition, and is either a
+    /// current primary with its commits folded, a normal follower, or a copy
+    /// awaiting state transfer for missing local data, see
+    /// [`LinkPositions::record`]. A replica that recovery refused at that
+    /// revision does not count.
     pub(crate) read_links: BTreeSet<LinkLog>,
 }
 
@@ -192,6 +193,30 @@ struct LogRound {
 #[derive(Debug, Clone, Default)]
 struct RoundSummary {
     logs: BTreeMap<GeoLog, LogRound>,
+}
+
+/// A `geo_link` partition primary that already had no commits to fold at round
+/// start or committed its fold in this round: `(namespace, created revision, view)`.
+pub(crate) type FoldedPrimary = (IggyNamespace, u64, u32);
+
+/// What a shard gathered for a round of positions.
+struct CollectedPositions {
+    led: LedPositions,
+    proposals: Vec<GeoProposal>,
+    clean_primaries: BTreeSet<FoldedPrimary>,
+}
+
+/// The round waiting for a shard's proposed folds to end.
+struct PendingGeoFold {
+    round: u64,
+    scope: Option<Vec<(usize, usize)>>,
+    folded: BTreeSet<FoldedPrimary>,
+}
+
+/// Snapshot of logs and per-topic group state read from metadata for a round.
+struct RoundMetadata {
+    logs: Vec<(LocalLog, Option<LinkLog>)>,
+    groups: BTreeMap<(usize, usize), (Vec<LocalGroup>, u64)>,
 }
 
 /// The positions of the partitions that a shard leads.
@@ -926,14 +951,18 @@ where
         let Some(settings) = self.geo_settings() else {
             return;
         };
-        let (led, proposals) = self.collect_geo_positions(&settings, scope.as_deref());
-        if proposals.is_empty() {
-            self.send_geo_positions_report(round, scope.as_deref(), led);
+        let collected = self.collect_geo_positions(&settings, scope.as_deref(), None);
+        if collected.proposals.is_empty() {
+            self.send_geo_positions_report(round, scope.as_deref(), collected.led);
             return;
         }
-        let folded =
-            ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositionsFolded { round, scope });
-        self.propose_geo_commands(proposals, Some(folded)).await;
+        let pending = PendingGeoFold {
+            round,
+            scope,
+            folded: collected.clean_primaries,
+        };
+        self.propose_geo_commands(collected.proposals, Some(pending))
+            .await;
     }
 
     /// Answer a round once the folds this shard proposed for it ended.
@@ -941,14 +970,15 @@ where
         &self,
         round: u64,
         scope: Option<&[(usize, usize)]>,
+        folded: &BTreeSet<FoldedPrimary>,
     ) where
         M: RestorableMetadataStm,
     {
         let Some(settings) = self.geo_settings() else {
             return;
         };
-        let (led, _) = self.collect_geo_positions(&settings, scope);
-        self.send_geo_positions_report(round, scope, led);
+        let collected = self.collect_geo_positions(&settings, scope, Some(folded));
+        self.send_geo_positions_report(round, scope, collected.led);
     }
 
     /// Send shard 0 the positions that the shard read just now, and mark the
@@ -986,46 +1016,18 @@ where
         &self,
         settings: &GeoPositionSettings,
         scope: Option<&[(usize, usize)]>,
-    ) -> (LedPositions, Vec<GeoProposal>)
+        folded: Option<&BTreeSet<FoldedPrimary>>,
+    ) -> CollectedPositions
     where
         M: RestorableMetadataStm,
     {
-        let own_cluster_uid = self.own_cluster_uid();
-        let (logs, groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
-            let logs: Vec<(LocalLog, Option<LinkLog>)> = local_logs(inner, &settings.origin)
-                .into_iter()
-                .map(|local| (local, None))
-                .chain(
-                    link_logs(inner, &settings.origin, own_cluster_uid)
-                        .into_iter()
-                        .map(|linked| (linked.local, Some(linked.link))),
-                )
-                .collect();
-            let groups: BTreeMap<(usize, usize), (Vec<LocalGroup>, u64)> = logs
-                .iter()
-                .filter_map(|(local, link)| {
-                    let topic = inner
-                        .items
-                        .get(local.stream_id)?
-                        .topics
-                        .get(local.topic_id)?;
-                    let mut groups = topic_groups(topic);
-                    if link.is_some() {
-                        groups.retain(|group| !is_link_group_name(&group.name));
-                    }
-                    Some((
-                        (local.stream_id, local.topic_id),
-                        (groups, topic.next_consumer_group_id),
-                    ))
-                })
-                .collect();
-            (logs, groups)
-        });
-        // A replica may hold less than the cluster until the storage of the
-        // node is verified.
+        // Read the barrier before metadata so observing `true` happens-after
+        // every commit published before storage verification finished.
         let storage_verified = self.plane.metadata().applied_frontier().storage_verified();
+        let RoundMetadata { logs, groups } = self.round_logs_and_groups(settings);
         let mut led = LedPositions::default();
         let mut proposals = Vec::new();
+        let mut clean_primaries = BTreeSet::new();
         let partitions = self.plane.partitions();
         let in_flight = self.geo_positions.in_flight.borrow();
         for (local, link) in &logs {
@@ -1052,15 +1054,38 @@ where
                 let Some(positions) = partition.geo_positions() else {
                     continue;
                 };
-                if !partition.state_machines_current() {
-                    // A replica that looks for its view, as after a restart,
-                    // may lead the partition once it finds it.
-                    read = read && partition.consensus().is_normal_backup();
+                if self.stored_partition_revision(*namespace) != Some(*created_revision) {
+                    // A staging learner or a retained donor copy outside the
+                    // committed replica set cannot lead the partition.
                     continue;
                 }
-                if !in_flight.contains(namespace) {
+                if !partition.state_machines_current() {
+                    // A replica that looks for its view, as after a restart,
+                    // may lead the partition once it finds it. A normal
+                    // follower already has a primary on another node, and a
+                    // copy awaiting state transfer for missing local data
+                    // cannot elect or lead until transfer finishes.
+                    let consensus = partition.consensus();
+                    read = read
+                        && (partition.requires_state_transfer()
+                            || (consensus.is_normal() && consensus.is_follower()));
+                    continue;
+                }
+                let primary_key = (*namespace, *created_revision, partition.consensus().view());
+                if in_flight.contains(namespace) {
+                    // A fold or peer adoption is already running for this
+                    // partition, so its positions do not hold that commit yet.
+                    read = false;
+                } else {
                     let notes = partition.geo_notes(local_groups, next_group_id);
-                    if !notes.is_empty() {
+                    if notes.is_empty() {
+                        if link.is_some() {
+                            let _: bool = clean_primaries.insert(primary_key);
+                        }
+                    } else {
+                        if folded.is_some_and(|folded| !folded.contains(&primary_key)) {
+                            read = false;
+                        }
                         proposals.push((*namespace, NOTE_GEO_POSITIONS, encode_notes(&notes)));
                     }
                 }
@@ -1084,7 +1109,50 @@ where
                 let _: bool = led.read_links.insert(link.clone());
             }
         }
-        (led, proposals)
+        CollectedPositions {
+            led,
+            proposals,
+            clean_primaries,
+        }
+    }
+
+    /// Snapshot every geo and `geo_link` log held here with each topic's
+    /// local groups and `next_consumer_group_id` from one metadata read.
+    fn round_logs_and_groups(&self, settings: &GeoPositionSettings) -> RoundMetadata
+    where
+        M: RestorableMetadataStm,
+    {
+        let own_cluster_uid = self.own_cluster_uid();
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            let logs: Vec<(LocalLog, Option<LinkLog>)> = local_logs(inner, &settings.origin)
+                .into_iter()
+                .map(|local| (local, None))
+                .chain(
+                    link_logs(inner, &settings.origin, own_cluster_uid)
+                        .into_iter()
+                        .map(|linked| (linked.local, Some(linked.link))),
+                )
+                .collect();
+            let groups = logs
+                .iter()
+                .filter_map(|(local, link)| {
+                    let topic = inner
+                        .items
+                        .get(local.stream_id)?
+                        .topics
+                        .get(local.topic_id)?;
+                    let mut groups = topic_groups(topic);
+                    if link.is_some() {
+                        groups.retain(|group| !is_link_group_name(&group.name));
+                    }
+                    Some((
+                        (local.stream_id, local.topic_id),
+                        (groups, topic.next_consumer_group_id),
+                    ))
+                })
+                .collect();
+            RoundMetadata { logs, groups }
+        })
     }
 
     /// Whether this shard builds a replica of the partition of `namespace`
@@ -1289,9 +1357,10 @@ where
     /// keep each partition from another proposal, and its group polls from
     /// the end of their resume wait, until its replies come or time out.
     ///
-    /// `then` goes to this shard's pump once every partition's replies came
-    /// or timed out, at once when there was nothing to propose.
-    async fn propose_geo_commands(&self, proposals: Vec<GeoProposal>, then: Option<ShardFrame>)
+    /// When `then` is given, it goes to this shard's pump once every
+    /// partition's replies came or timed out, carrying the primaries whose
+    /// fold committed, at once when there was nothing to propose.
+    async fn propose_geo_commands(&self, proposals: Vec<GeoProposal>, then: Option<PendingGeoFold>)
     where
         B: Clone,
         MJ: JournalHandle,
@@ -1346,11 +1415,34 @@ where
             // Through the bus, not the runtime directly: the simulator
             // supplies its own executor.
             self.bus.spawn(async move {
+                let mut all_committed = true;
+                let mut committed_key = None;
                 for receiver in replies {
-                    // Only the wait matters: a reply, a closed channel and a
-                    // timeout all end it.
-                    let _: Option<Result<Option<Message<GenericHeader>>, RecvError>> =
-                        bus_timeout(&bus, COMMAND_REPLY_TIMEOUT, receiver.recv()).await;
+                    // Any reply, closed channel or timeout ends the wait, but
+                    // only committed replies mark the partition folded.
+                    let outcome = bus_timeout(&bus, COMMAND_REPLY_TIMEOUT, receiver.recv()).await;
+                    let committed = match outcome {
+                        Some(Ok(Some(reply))) => reply
+                            .try_into_typed::<ReplyHeader>()
+                            .ok()
+                            .filter(|reply| reply.header().has_committed_result())
+                            .map(|reply| {
+                                let header = reply.header();
+                                (namespace, header.partition_incarnation, header.view)
+                            }),
+                        _ => None,
+                    };
+                    if let Some(key) = committed {
+                        committed_key = Some(key);
+                    } else {
+                        all_committed = false;
+                    }
+                }
+                if all_committed
+                    && let Some(key) = committed_key
+                    && let Some(pending) = then.borrow_mut().as_mut()
+                {
+                    let _: bool = pending.folded.insert(key);
                 }
                 let _: bool = in_flight.borrow_mut().remove(&namespace);
                 release(&remaining, &then, own.as_ref());
@@ -1555,15 +1647,20 @@ type GeoProposal = (
 /// pump with the last one.
 fn release(
     remaining: &Cell<usize>,
-    then: &RefCell<Option<ShardFrame>>,
+    then: &RefCell<Option<PendingGeoFold>>,
     own: Option<&TaggedSender>,
 ) {
     remaining.set(remaining.get().saturating_sub(1));
     if remaining.get() == 0
-        && let (Some(frame), Some(sender)) = (then.borrow_mut().take(), own)
+        && let (Some(pending), Some(sender)) = (then.borrow_mut().take(), own)
     {
         // Only a round's report waits here: shard 0 replaces a round that
         // waited `ROUND_TIMEOUT` for it.
+        let frame = ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositionsFolded {
+            round: pending.round,
+            scope: pending.scope,
+            folded: pending.folded,
+        });
         let _: Option<()> = sender.try_send(frame).ok();
     }
 }

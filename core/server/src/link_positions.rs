@@ -1455,13 +1455,64 @@ mod tests {
             "no node read the partition since it started"
         );
 
+        let all_empty = FakePeer::new(|_, _| {
+            Ok(GeoPositionsResponse::Positions {
+                marker: 22,
+                partitions: Vec::new(),
+                next_partition_id: None,
+            })
+        });
+        let pass = read_peer(&all_empty, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let held = peer_holds(&pass.answers, &shadow_link());
+        assert!(held, "nodes answered Positions even with no led partitions");
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()], held, 0),
+            None,
+            "an empty Positions answer keeps the resume wait open"
+        );
+
+        let empty_led = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 33,
+                    partitions: vec![GeoPartitionPositions {
+                        partition_id: 0,
+                        entries: Vec::new(),
+                    }],
+                    next_partition_id: None,
+                })
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&empty_led, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let held = peer_holds(&pass.answers, &shadow_link());
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()], held, 0),
+            Some(BTreeMap::new()),
+            "a led partition with no positions closes its resume wait"
+        );
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()], held, 1),
+            None
+        );
+
         let peer = FakePeer::new(|_, _| Ok(GeoPositionsResponse::NotHeld));
         let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
             .await
             .unwrap();
-        assert!(!peer_holds(&pass.answers, &shadow_link()));
+        let held = peer_holds(&pass.answers, &shadow_link());
+        assert!(!held);
         assert_eq!(
-            handed_positions(&pass.covered[&shadow_link()], false, 1),
+            handed_positions(&pass.covered[&shadow_link()], held, 1),
             Some(BTreeMap::new()),
             "the peer holds no positions of the log"
         );

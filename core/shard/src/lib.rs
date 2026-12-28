@@ -1962,6 +1962,9 @@ pub enum LifecycleFrame {
         round: u64,
         /// The topics to report, by stream and topic id. `None` reports every log.
         scope: Option<Vec<(usize, usize)>>,
+        /// The primaries of `geo_link` topics whose commits were already clean
+        /// at round start or folded with a committed reply in this round.
+        folded: std::collections::BTreeSet<geo_positions::FoldedPrimary>,
     },
     /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
     GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),

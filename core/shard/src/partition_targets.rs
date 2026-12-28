@@ -523,6 +523,7 @@ where
         M: StreamsFrontend,
     {
         let node = self.partition_consensus.self_replica_id;
+        let replica_count = self.partition_consensus.replica_count;
         self.plane
             .metadata()
             .mux_stm
@@ -530,7 +531,9 @@ where
             .with_committed_partition(namespace, |partition| {
                 partition
                     .members
-                    .is_none_or(|members| members.member(node).is_some())
+                    .map_or(node < replica_count, |members| {
+                        members.member(node).is_some()
+                    })
                     .then_some(partition.created_revision)
             })
             .flatten()

@@ -1678,12 +1678,13 @@ stored in a bucket, and a peer that has only a bucket gets none.
   of a log once since it started, it answers the peers' requests for that log with
   `TransientNotAccepted` (58), so they ask again rather than take nothing. It has read them once
   a round found its storage verified and each of its replicas of the log built at the current
-  revision of its partition and leading a running view or following one. So a replica that boot
-  has not built yet, or that still looks for its view after a restart, keeps the answer back, and
-  so does a log that the node's metadata gained while the round ran. A replica that recovery
-  refused at the current revision of its partition does not, because it stays down until a
-  repair and the partition's primary on another node answers for it. A partition that no node of
-  a peer answers for keeps its group polls waiting, until the timeout.
+  revision of its partition and leading a running view with its commits folded or following one.
+  So a replica that boot has not built yet, or that still looks for its view or folds its commits
+  after a restart, keeps the answer back, and so does a log that the node's metadata gained while
+  the round ran. A replica that recovery refused at the current revision of its partition, or that
+  awaits state transfer after losing local data, does not, because it cannot lead until repaired
+  and the partition's primary on another node answers for it. A partition that no node of a peer
+  answers for keeps its group polls waiting, until the timeout.
 - A peer that has no link settings gets no positions of `geo_link` topics. The node that adopted
   shadow topics of such a peer logs it once and counts them in `geo_shadow_topics_unlinked`.
 

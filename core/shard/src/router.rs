@@ -1587,8 +1587,12 @@ where
             LifecycleFrame::ReportGeoPositions { round, scope } => {
                 self.on_report_geo_positions(round, scope).await;
             }
-            LifecycleFrame::ReportGeoPositionsFolded { round, scope } => {
-                self.on_report_geo_positions_folded(round, scope.as_deref());
+            LifecycleFrame::ReportGeoPositionsFolded {
+                round,
+                scope,
+                folded,
+            } => {
+                self.on_report_geo_positions_folded(round, scope.as_deref(), &folded);
             }
             LifecycleFrame::GeoPositionsReported(report) => {
                 self.on_geo_positions_reported(*report);
