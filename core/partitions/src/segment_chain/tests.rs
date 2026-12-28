@@ -467,3 +467,43 @@ fn given_a_long_confirmed_history_when_asked_for_unconfirmed_segments_should_not
         "{PASSES} passes over {SEGMENTS} confirmed segments took {elapsed:?}"
     );
 }
+
+/// A power loss can leave a sealed record that reaches past its segment, and
+/// the chain then records the segment again, shorter. Retention through the
+/// end of the shorter record retires the segment, the longer record too.
+#[test]
+fn given_a_shorter_record_that_replaced_a_segment_when_the_trim_point_reaches_it_should_retire_the_segment()
+ {
+    let longer = SegmentRecord {
+        start_offset: 2,
+        end_offset: 3,
+        ..segment(2, HashSource::CommitPath)
+    };
+    let shorter = SegmentRecord {
+        end_offset: 2,
+        hash: [8; 32],
+        ..longer
+    };
+    let after = segment(3, HashSource::CommitPath);
+    let records = vec![
+        ChainRecord::Sealed(longer),
+        ChainRecord::Sealed(shorter),
+        ChainRecord::Remote(after),
+        ChainRecord::TrimPoint(2),
+    ];
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    };
+
+    assert_eq!(
+        chain.live_segments().into_keys().collect::<Vec<_>>(),
+        [3],
+        "the record the shorter one replaced came back"
+    );
+    let live = LiveChain::new(&chain);
+    assert_eq!(live.sealed.keys().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(live.remote_segments(), [after]);
+}

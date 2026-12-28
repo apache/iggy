@@ -584,6 +584,42 @@ async fn given_records_the_trim_point_retired_when_recovering_should_drop_them()
     );
 }
 
+/// A power loss can leave a sealed record that reaches past its segment, and
+/// the chain then records the segment again, shorter. Retention through the
+/// end of the shorter record retires the segment, and the longer record does
+/// not come back to stand below the front.
+#[compio::test]
+async fn given_a_shorter_record_that_replaced_a_retired_segment_when_recovering_should_drop_both() {
+    let fixture = fixture();
+    let shorter = fixture.record(0);
+    let longer = SegmentRecord {
+        end_offset: shorter.end_offset + 2,
+        ..shorter
+    };
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(longer),
+            ChainRecord::Sealed(shorter),
+            ChainRecord::TrimPoint(shorter.end_offset),
+        ])
+        .await;
+    fixture.unlink_log(0);
+    fs::remove_file(fixture.index_path(0)).unwrap();
+
+    let recovered = fixture
+        .recover(None, &PartitionStats::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        layout(&recovered),
+        [
+            (3, 5, SegmentLocation::Local),
+            (6, 8, SegmentLocation::Local)
+        ]
+    );
+}
+
 /// A partition that follows another cluster's log keeps no `.log` and no
 /// chain, and its polls fetch the `.index` of the peer's segments under
 /// names of one offset or of both. A manifest applied after the start lists

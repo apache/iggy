@@ -419,17 +419,24 @@ impl Chain {
 
     /// The latest record of every segment the trim point has not retired, by
     /// start offset.
+    ///
+    /// The trim point retires a segment by its latest record: a shorter one
+    /// that replaced an earlier record may sit at or below the trim point,
+    /// and the record it replaced must not come back.
     #[must_use]
     pub fn live_segments(&self) -> BTreeMap<u64, ChainRecord> {
         let trim_point = self.trim_point();
         let mut live = BTreeMap::new();
         for record in &self.records {
-            if let Some(segment) = record.segment()
-                && trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
-            {
+            if let Some(segment) = record.segment() {
                 let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
             }
         }
+        live.retain(|_, record| {
+            record.segment().is_some_and(|segment| {
+                trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
+            })
+        });
         live
     }
 }
@@ -734,20 +741,23 @@ impl LiveChain {
             .records
             .iter()
             .filter_map(|record| {
-                let segment = record.segment()?;
-                trim_point
-                    .is_none_or(|trim_point| segment.end_offset > trim_point)
-                    .then_some((segment, matches!(record, ChainRecord::Remote(_))))
+                record
+                    .segment()
+                    .map(|segment| (segment, matches!(record, ChainRecord::Remote(_))))
             })
             .collect();
         // Sorted and deduplicated up front, so both collections below are
         // built in one linear pass instead of an insert per record. The sort
         // is stable and the walk is reversed, so the record kept for a start
-        // offset is the last the chain holds for it.
+        // offset is the last the chain holds for it. The trim point retires a
+        // segment by that record only, see [`Chain::live_segments`].
         latest.sort_by_key(|(segment, _)| segment.start_offset);
         latest.reverse();
         latest.dedup_by_key(|(segment, _)| segment.start_offset);
         latest.reverse();
+        latest.retain(|(segment, _)| {
+            trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
+        });
         Self {
             prefix: chain.prefix,
             valid_len: chain.valid_len,
