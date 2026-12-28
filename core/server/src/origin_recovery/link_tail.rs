@@ -48,7 +48,7 @@
 //! [`answer_of_served`]. The recovery still reads what such a copy
 //! committed, which can be the only copy of the tail.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -79,10 +79,14 @@ const READ_COUNT: u32 = 100_000;
 const PROBE_COUNT: u32 = 1;
 /// The consumer the reads name. They store no offset.
 const READ_CONSUMER: u32 = 1;
-/// How long after its last questions a [`FenceRenewal`] asks the peers
-/// again. What is left of [`RECOVERY_PROBE_FENCE`] covers the read of a
-/// tail or the store of its page that runs when the time is up.
+/// How long after its last successful renewal a [`FenceRenewal`] asks a peer
+/// again. What is left of [`RECOVERY_PROBE_FENCE`] covers the read of a tail
+/// or the store of its page that runs when the time is up.
 const RENEW_AFTER: Duration = RECOVERY_PROBE_FENCE.saturating_sub(Duration::from_mins(5));
+/// Backoff before retrying a failed fence renewal to a peer, short enough to
+/// recover well before [`RECOVERY_PROBE_FENCE`] lapses without spinning on
+/// every batch.
+const RENEW_RETRY_AFTER: Duration = Duration::from_secs(15);
 
 /// The partition of a retired `geo_link` topic whose tail a recovery reads.
 #[derive(Debug, Clone)]
@@ -294,10 +298,45 @@ pub(super) fn replaces_in_report(answer: &PeerAnswer, first: &PeerAnswer, cutove
         || confirmation(first, cutover, true) != Confirmation::LossAccepted
 }
 
-/// What the questions that a recovery asks every peer again before its
-/// record found of each peer so far. A peer whose link is down holds each
-/// question behind the check of its link until the request times out, so
-/// every question to the peer waits for the outcome of the first one.
+/// What one probe of a peer returned, distinguishing a peer-wide link or
+/// transport failure from a partition-local `NoAnswer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProbeOutcome {
+    pub answer: PeerAnswer,
+    pub link_failed: bool,
+}
+
+impl ProbeOutcome {
+    pub(super) const fn answered(answer: PeerAnswer) -> Self {
+        Self {
+            answer,
+            link_failed: false,
+        }
+    }
+
+    pub(super) const fn link_down(reason: String) -> Self {
+        Self {
+            answer: PeerAnswer::NoAnswer(reason),
+            link_failed: true,
+        }
+    }
+}
+
+/// Whether `error` indicates a peer-wide link or transport outage rather than
+/// a partition-local refusal.
+const fn is_link_failure(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::Unreachable | LinkError::ConnectionLost | LinkError::Timeout
+    )
+}
+
+/// What the questions of one round found of each peer so far. A peer whose
+/// link is down holds each question behind the check of its link until the
+/// request times out, so every question to a peer waits for the first one and
+/// once a link-level failure hits that peer, remaining questions reuse that
+/// failure immediately without re-dialling. Partition-local refusals never
+/// mark the peer down.
 #[derive(Debug, Default)]
 pub(super) struct AskedAgain {
     peers: RefCell<BTreeMap<String, Rc<PeerHeard>>>,
@@ -308,28 +347,27 @@ struct PeerHeard {
     /// Held by the question that finds out whether the peer answers, while
     /// no question of the round to the peer came back yet.
     finding: futures::lock::Mutex<()>,
-    heard: Cell<Heard>,
+    heard: RefCell<Heard>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Heard {
     #[default]
     Nothing,
     Answers,
-    /// A question of the round got no answer.
-    Silent,
+    /// A link-level failure hit the peer during this round.
+    LinkDown(String),
 }
 
 impl AskedAgain {
-    /// Ask the peer `origin` again with `question`, given `first`, its
-    /// answer to the probe. Once a question of the round got no answer from
-    /// the peer, a partition that it gave no answer for at the probe either
-    /// gets `first` again, and `question` is not asked.
+    /// Ask the peer `origin` with `question`. Once a link-level failure hits
+    /// `origin` in this round, remaining questions immediately return
+    /// [`PeerAnswer::NoAnswer`] with that failure reason without polling
+    /// `question`.
     pub(super) async fn ask(
         &self,
         origin: &str,
-        first: &PeerAnswer,
-        question: impl Future<Output = PeerAnswer>,
+        question: impl Future<Output = ProbeOutcome>,
     ) -> PeerAnswer {
         let peer = Rc::clone(
             self.peers
@@ -337,37 +375,44 @@ impl AskedAgain {
                 .entry(origin.to_owned())
                 .or_default(),
         );
-        if peer.heard.get() == Heard::Nothing {
+        if let Heard::LinkDown(reason) = &*peer.heard.borrow() {
+            return PeerAnswer::NoAnswer(reason.clone());
+        }
+        if *peer.heard.borrow() == Heard::Nothing {
             let _finding = peer.finding.lock().await;
-            if peer.heard.get() == Heard::Nothing {
+            if let Heard::LinkDown(reason) = &*peer.heard.borrow() {
+                return PeerAnswer::NoAnswer(reason.clone());
+            }
+            if *peer.heard.borrow() == Heard::Nothing {
                 return peer.note(question.await);
             }
-        }
-        if peer.heard.get() == Heard::Silent && matches!(first, PeerAnswer::NoAnswer(_)) {
-            return first.clone();
         }
         peer.note(question.await)
     }
 }
 
 impl PeerHeard {
-    /// Note `answer`, the answer to a question of the round, and return it.
-    fn note(&self, answer: PeerAnswer) -> PeerAnswer {
-        if matches!(answer, PeerAnswer::NoAnswer(_)) {
-            self.heard.set(Heard::Silent);
-        } else if self.heard.get() == Heard::Nothing {
-            self.heard.set(Heard::Answers);
+    /// Note `outcome`, the result of a question of the round, and return its
+    /// [`PeerAnswer`]. Only a link-level failure marks the peer down.
+    fn note(&self, outcome: ProbeOutcome) -> PeerAnswer {
+        let mut heard = self.heard.borrow_mut();
+        if outcome.link_failed {
+            if let PeerAnswer::NoAnswer(reason) = &outcome.answer {
+                *heard = Heard::LinkDown(reason.clone());
+            }
+        } else if *heard == Heard::Nothing {
+            *heard = Heard::Answers;
         }
-        answer
+        outcome.answer
     }
 }
 
 /// Ask the peer `origin` where it holds the shadow of `target`, and where
 /// that shadow ends.
-pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) -> PeerAnswer {
+pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) -> ProbeOutcome {
     let verified = match links.verified(origin).await {
         Ok(verified) => verified,
-        Err(unusable) => return PeerAnswer::NoAnswer(unusable.to_string()),
+        Err(unusable) => return ProbeOutcome::link_down(unusable.to_string()),
     };
     let replies = match verified
         .link()
@@ -377,85 +422,167 @@ pub(super) async fn probe(links: &PeerLinks, origin: &str, target: &TailTarget) 
         Ok(replies) => replies,
         Err(error) => {
             links.note_failure(origin, &error);
-            return PeerAnswer::NoAnswer(error.to_string());
+            return ProbeOutcome::link_down(error.to_string());
         }
     };
-    let answer = match held_of(&replies) {
-        Ok(None) => PeerAnswer::Holds {
-            end: target.store_end,
-            shadow: None,
-        },
+    let (answer, link_failed) = match held_of(&replies) {
+        Ok(None) => (
+            PeerAnswer::Holds {
+                end: target.store_end,
+                shadow: None,
+            },
+            false,
+        ),
         Ok(Some(shadow)) => {
             let request = target.request(shadow, target.store_end, PROBE_COUNT);
             match verified.link().fetch_served(&request).await {
-                Ok(partitions) => partitions.first().map_or_else(
-                    || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
-                    |read| answer_of_served(&replies, read, target.store_end, shadow),
+                Ok(partitions) => (
+                    partitions.first().map_or_else(
+                        || PeerAnswer::NoAnswer("the peer answered for no partition".to_owned()),
+                        |read| answer_of_served(&replies, read, target.store_end, shadow),
+                    ),
+                    false,
                 ),
                 Err(error) => {
                     links.note_failure(origin, &error);
-                    failed(&error, target.store_end)
+                    (failed(&error, target.store_end), is_link_failure(&error))
                 }
             }
         }
         Err(HeldError::Link(error)) => {
             links.note_failure(origin, &error);
-            PeerAnswer::NoAnswer(error.to_string())
+            (
+                PeerAnswer::NoAnswer(error.to_string()),
+                is_link_failure(&error),
+            )
         }
-        Err(error @ HeldError::Disagree) => PeerAnswer::NoAnswer(error.to_string()),
+        Err(error @ HeldError::Disagree) => (PeerAnswer::NoAnswer(error.to_string()), false),
     };
     if verified.is_current() {
-        answer
+        ProbeOutcome {
+            answer,
+            link_failed,
+        }
     } else {
-        PeerAnswer::NoAnswer("the link changed its session during the read".to_owned())
+        ProbeOutcome::answered(PeerAnswer::NoAnswer(
+            "the link changed its session during the read".to_owned(),
+        ))
     }
 }
 
-/// The questions that a recovery asks the peers again while it pulls the
-/// tails, so that no shadow takes more of the retired cluster from its
-/// bucket once the fence of the probes would lapse: a tail past a damaged
-/// segment of the store can take longer to pull than the fence lasts, and
-/// a shadow that passes the cutover meanwhile costs the attempt.
+/// One peer tracked by [`FenceRenewal`], with its own next renewal deadline
+/// so an earlier probe or a transient failure on one peer does not slip its
+/// renewal past [`RECOVERY_PROBE_FENCE`].
 #[derive(Debug)]
+struct RenewalPeer {
+    origin: String,
+    question: GetShadowPartitionRequest,
+    confirmed_shadow: bool,
+    next_at: Instant,
+}
+
+/// The questions that a recovery asks the peers again while it probes, pulls
+/// tails, stores plans, and restores metadata, so that no shadow takes more
+/// of the retired cluster from its bucket once the fence of the probes would
+/// lapse.
+#[derive(Debug, Default)]
 pub(super) struct FenceRenewal {
-    /// The peer and the shadow partition to ask it about, one for each peer.
-    questions: Vec<(String, GetShadowPartitionRequest)>,
-    asked_at: Instant,
+    peers: Vec<RenewalPeer>,
 }
 
 impl FenceRenewal {
-    /// The renewal of `questions`, which the probes asked just now.
-    pub(super) fn new(questions: Vec<(String, GetShadowPartitionRequest)>) -> Self {
-        Self {
-            questions,
-            asked_at: Instant::now(),
-        }
+    /// An empty renewal tracker for recoveries with no linked peers yet.
+    pub(super) const fn empty() -> Self {
+        Self { peers: Vec::new() }
     }
 
-    /// Whether the questions are due at `now`, see [`RENEW_AFTER`].
-    fn due(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.asked_at) >= RENEW_AFTER
-    }
-
-    /// Ask each peer its question again once it is due. Each node of the
-    /// peer that holds the shadow notes the question, whatever it answers,
-    /// so the answers are left unread.
-    pub(super) async fn keep(&mut self, links: &PeerLinks) {
-        let now = Instant::now();
-        if !self.due(now) {
+    /// Record that `origin` was probed at `at` for `question`, keeping the
+    /// earliest probe deadline while upgrading a `NoAnswer` question to one
+    /// where the peer confirmed holding a shadow.
+    pub(super) fn record_probe(
+        &mut self,
+        origin: &str,
+        question: &GetShadowPartitionRequest,
+        answer: &PeerAnswer,
+        at: Instant,
+    ) {
+        if matches!(answer, PeerAnswer::Holds { shadow: None, .. }) {
             return;
         }
-        self.asked_at = now;
-        for (origin, question) in &self.questions {
-            let Ok(verified) = links.verified(origin).await else {
+        let confirmed_shadow = !matches!(answer, PeerAnswer::NoAnswer(_));
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.origin == origin) {
+            if confirmed_shadow && !peer.confirmed_shadow {
+                peer.question = question.clone();
+                peer.confirmed_shadow = true;
+            }
+            peer.next_at = peer.next_at.min(at + RENEW_AFTER);
+        } else {
+            self.peers.push(RenewalPeer {
+                origin: origin.to_owned(),
+                question: question.clone(),
+                confirmed_shadow,
+                next_at: at + RENEW_AFTER,
+            });
+        }
+    }
+
+    /// Advance every tracked peer's next renewal deadline after a full round
+    /// of confirmation probes started at `at`.
+    pub(super) fn mark_all_asked(&mut self, at: Instant) {
+        for peer in &mut self.peers {
+            peer.next_at = at + RENEW_AFTER;
+        }
+    }
+
+    /// Ask each due peer its question again. A peer whose renewal succeeded on
+    /// every node waits [`RENEW_AFTER`]; a peer that failed retries after
+    /// [`RENEW_RETRY_AFTER`].
+    pub(super) async fn keep(&mut self, links: &PeerLinks) {
+        let now = Instant::now();
+        self.keep_with(
+            now,
+            async |origin: &str, question: &GetShadowPartitionRequest| {
+                let Ok(verified) = links.verified(origin).await else {
+                    return false;
+                };
+                let asked: Result<Vec<NodeReply>, LinkError> = verified
+                    .link()
+                    .call_each_node(GET_SHADOW_PARTITION_CODE, |_| question.clone())
+                    .await;
+                match asked {
+                    Ok(replies) => {
+                        !replies.is_empty()
+                            && replies.iter().all(|(_, reply)| {
+                                matches!(
+                                    reply,
+                                    Ok(ShadowPartitionResponse::Held { .. }
+                                        | ShadowPartitionResponse::Unsettled { .. })
+                                )
+                            })
+                    }
+                    Err(error) => {
+                        links.note_failure(origin, &error);
+                        false
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    pub(super) async fn keep_with(
+        &mut self,
+        now: Instant,
+        ask: impl AsyncFn(&str, &GetShadowPartitionRequest) -> bool,
+    ) {
+        for peer in &mut self.peers {
+            if now < peer.next_at {
                 continue;
-            };
-            let asked: Result<Vec<NodeReply>, LinkError> = verified
-                .link()
-                .call_each_node(GET_SHADOW_PARTITION_CODE, |_| question.clone())
-                .await;
-            if let Err(error) = asked {
-                links.note_failure(origin, &error);
+            }
+            if ask(&peer.origin, &peer.question).await {
+                peer.next_at = now + RENEW_AFTER;
+            } else {
+                peer.next_at = now + RENEW_RETRY_AFTER;
             }
         }
     }
@@ -898,12 +1025,25 @@ mod tests {
 
     #[test]
     fn given_a_renewal_of_the_probes_when_time_passes_should_ask_again_before_the_fence_lapses() {
-        let renewal = FenceRenewal::new(Vec::new());
-        let asked = renewal.asked_at;
+        let asked = Instant::now();
+        let mut renewal = FenceRenewal::empty();
+        let question = GetShadowPartitionRequest {
+            origin: "dc-a".to_owned(),
+            stream_id: 1,
+            topic_id: 2,
+            created_revision: 7,
+            origin_cluster_uid: 0xa,
+            successor_cluster_uid: 0xb,
+            partition_id: 0,
+        };
+        renewal.record_probe("dc-b", &question, &holds(STORE_END + 10), asked);
+        let due = |at: Instant| renewal.peers.iter().any(|peer| at >= peer.next_at);
 
-        assert!(!renewal.due(asked));
-        assert!(!renewal.due(asked + RENEW_AFTER.saturating_sub(Duration::from_secs(1))));
-        assert!(renewal.due(asked + RENEW_AFTER));
+        assert!(!due(asked));
+        assert!(!due(
+            asked + RENEW_AFTER.saturating_sub(Duration::from_secs(1))
+        ));
+        assert!(due(asked + RENEW_AFTER));
         assert!(RENEW_AFTER + Duration::from_mins(4) < RECOVERY_PROBE_FENCE);
     }
 

@@ -161,7 +161,7 @@ fn ask_again(
         (&[], &mut linked),
         async |origin: &str, _: &TailTarget| {
             assert_eq!(origin, PEER);
-            answer.clone()
+            ProbeOutcome::answered(answer.clone())
         },
     ))
 }
@@ -265,9 +265,9 @@ fn given_a_peer_whose_gap_past_the_cutover_the_operator_accepted_when_it_gives_n
         (&[], &mut linked),
         async |origin: &str, _: &TailTarget| {
             if origin == PEER {
-                holds(CUTOVER)
+                ProbeOutcome::answered(holds(CUTOVER))
             } else {
-                PeerAnswer::NoAnswer("timed out".to_owned())
+                ProbeOutcome::link_down("timed out".to_owned())
             }
         },
     ))
@@ -334,7 +334,7 @@ fn given_many_partitions_and_peers_that_answer_when_asking_again_should_ask_the_
             most_in_flight_overall.set(most_in_flight_overall.get().max(overall));
             yield_now().await;
             *in_flight.borrow_mut().get_mut(origin).unwrap() -= 1;
-            holds(CUTOVER)
+            ProbeOutcome::answered(holds(CUTOVER))
         },
     ))
     .unwrap();
@@ -388,9 +388,9 @@ fn given_many_partitions_and_a_silent_peer_whose_loss_the_first_question_accepte
             yield_now().await;
             in_flight.set(in_flight.get() - 1);
             if origin == SILENT {
-                PeerAnswer::NoAnswer("timed out".to_owned())
+                ProbeOutcome::link_down("timed out".to_owned())
             } else {
-                holds(CUTOVER)
+                ProbeOutcome::answered(holds(CUTOVER))
             }
         },
     ))
@@ -522,7 +522,7 @@ fn linked_topic() -> RetiredTopic {
 fn shard_links(config: &GeoConfig) -> PeerLinks {
     let entries = node_links(config)
         .expect("the links of the node")
-        .entries(&PeerStores::<()>::default());
+        .entries(&PeerStores::<()>::default(), true);
     PeerLinks::new(entries, ShardMetrics::for_shard())
 }
 
@@ -608,7 +608,9 @@ fn given_a_recover_link_that_reaches_no_address_when_asking_should_give_no_answe
     let layout = KeyLayout::new("iggy").unwrap();
     let target = target(prefix(0));
 
-    let answer = block_on(ask_peer((&links, &layout), PEER, &target));
+    let outcome = block_on(ask_peer((&links, &layout), PEER, &target));
+    assert!(outcome.link_failed, "missing address is a link failure");
+    let answer = outcome.answer;
 
     let PeerAnswer::NoAnswer(reason) = &answer else {
         panic!("{answer:?}");
@@ -715,4 +717,267 @@ fn given_the_time_the_second_question_took_when_checking_it_should_refuse_one_th
         Err(OriginRecoveryError::LinkFenceLapsed { .. })
     ));
     assert!(ASK_AGAIN_MAX + Duration::from_mins(2) < RECOVERY_PROBE_FENCE);
+}
+
+#[test]
+fn given_a_partition_local_no_answer_when_asking_again_should_still_ask_other_partitions_of_the_peer()
+ {
+    const FLAKY: &str = "dc-c";
+    let mut linked = vec![
+        linked_of(
+            0,
+            vec![
+                (PEER.to_owned(), holds(CUTOVER)),
+                (
+                    FLAKY.to_owned(),
+                    PeerAnswer::NoAnswer("not built yet".to_owned()),
+                ),
+            ],
+        ),
+        linked_of(
+            1,
+            vec![
+                (PEER.to_owned(), holds(CUTOVER)),
+                (
+                    FLAKY.to_owned(),
+                    PeerAnswer::NoAnswer("not built yet".to_owned()),
+                ),
+            ],
+        ),
+    ];
+    let asked = RefCell::new(Vec::<u32>::new());
+    let store = MemoryStore::new();
+    let layout = KeyLayout::new("iggy").unwrap();
+
+    // Partition 0 returns a partition-local NoAnswer (link_failed == false);
+    // partition 1 has since grown past CUTOVER and must still be asked.
+    let result = block_on(recovery(true).confirm_and_fence(
+        (&store, &layout),
+        (SUCCESSOR, IggyTimestamp::from(1)),
+        (&FreshScan::default(), &[]),
+        (&[], &mut linked),
+        async |origin: &str, target: &TailTarget| {
+            if origin != FLAKY {
+                return ProbeOutcome::answered(holds(CUTOVER));
+            }
+            asked.borrow_mut().push(target.shadow.partition_id);
+            if target.shadow.partition_id == 0 {
+                ProbeOutcome::answered(PeerAnswer::NoAnswer("transient refusal".to_owned()))
+            } else {
+                ProbeOutcome::answered(holds(CUTOVER + 25))
+            }
+        },
+    ));
+
+    assert!(
+        matches!(
+            result,
+            Err(OriginRecoveryError::LinkTailMoved {
+                cutover: CUTOVER,
+                ..
+            })
+        ),
+        "partition 1 moved past CUTOVER and must abort confirmation: {result:?}"
+    );
+    assert_eq!(asked.borrow().len(), 2, "both partitions must be probed");
+    assert_eq!(stored_cutover(&store), None);
+}
+
+#[test]
+fn given_a_peer_that_drops_after_answering_first_round_when_asking_again_should_short_circuit_remaining_partitions()
+ {
+    const DROPPED: &str = "dc-c";
+    const PARTITIONS: usize = 3 * ASK_AGAIN_AT_ONCE;
+    let mut linked: Vec<LinkedRecovery> = (0..PARTITIONS as u64)
+        .map(|partition_id| {
+            linked_of(
+                partition_id,
+                vec![
+                    (PEER.to_owned(), holds(CUTOVER)),
+                    (DROPPED.to_owned(), holds(CUTOVER)),
+                ],
+            )
+        })
+        .collect();
+    let asked = RefCell::new(BTreeMap::<String, usize>::new());
+    let store = MemoryStore::new();
+    let layout = KeyLayout::new("iggy").unwrap();
+
+    let report = block_on(recovery(true).confirm_and_fence(
+        (&store, &layout),
+        (SUCCESSOR, IggyTimestamp::from(1)),
+        (&FreshScan::default(), &[]),
+        (&[], &mut linked),
+        async |origin: &str, _: &TailTarget| {
+            *asked.borrow_mut().entry(origin.to_owned()).or_default() += 1;
+            yield_now().await;
+            if origin == DROPPED {
+                ProbeOutcome::link_down("timed out".to_owned())
+            } else {
+                ProbeOutcome::answered(holds(CUTOVER))
+            }
+        },
+    ))
+    .unwrap();
+
+    assert_eq!(asked.borrow()[PEER], PARTITIONS);
+    assert_eq!(
+        asked.borrow()[DROPPED],
+        1,
+        "a peer whose link went down must be short-circuited even when Round 1 answered"
+    );
+    assert!(
+        report
+            .linked_partitions
+            .iter()
+            .all(|partition| partition.link_loss_accepted
+                && partition.peers[1].reason.as_deref() == Some("timed out"))
+    );
+}
+
+#[test]
+fn given_a_peer_with_no_answer_before_a_held_shadow_when_renewing_fence_should_prefer_the_confirmed_shadow_and_retry_failures_promptly()
+ {
+    let probed = |partition_id, peers: Vec<(&str, PeerAnswer)>| ProbedPartition {
+        prefix: prefix(partition_id),
+        walk: walk(),
+        target: target(prefix(partition_id)),
+        peers: peers
+            .into_iter()
+            .map(|(origin, answer)| (origin.to_owned(), answer))
+            .collect(),
+        choice: TailChoice::Nothing,
+    };
+    let partitions = [
+        probed(
+            0,
+            vec![(PEER, PeerAnswer::NoAnswer("not adopted".to_owned()))],
+        ),
+        probed(1, vec![(PEER, holds(CUTOVER))]),
+    ];
+    let questions = renewal_questions(&partitions);
+    assert_eq!(
+        questions
+            .iter()
+            .map(|(origin, question)| (origin.as_str(), question.partition_id))
+            .collect::<Vec<_>>(),
+        vec![(PEER, 1)],
+        "must prefer the confirmed held shadow partition over an earlier NoAnswer partition"
+    );
+
+    let t0 = Instant::now();
+    let mut renewal = FenceRenewal::empty();
+    renewal.record_probe(
+        PEER,
+        &partitions[0].target.shadow,
+        &partitions[0].peers[0].1,
+        t0,
+    );
+    renewal.record_probe(
+        PEER,
+        &partitions[1].target.shadow,
+        &partitions[1].peers[0].1,
+        t0 + Duration::from_mins(2),
+    );
+    let asked = RefCell::new(Vec::<u32>::new());
+    let should_succeed = Cell::new(false);
+    // Due at t0 + 5 min (earliest probe time, not t0 + 2m + 5m), asking partition 1.
+    block_on(
+        renewal.keep_with(t0 + Duration::from_mins(5), async |origin, question| {
+            assert_eq!(origin, PEER);
+            asked.borrow_mut().push(question.partition_id);
+            should_succeed.get()
+        }),
+    );
+    assert_eq!(*asked.borrow(), vec![1]);
+
+    // Because the first renewal failed, it must retry after 15s, not wait 5 minutes.
+    should_succeed.set(true);
+    block_on(renewal.keep_with(
+        t0 + Duration::from_mins(5) + Duration::from_secs(15),
+        async |_, question| {
+            asked.borrow_mut().push(question.partition_id);
+            should_succeed.get()
+        },
+    ));
+    assert_eq!(*asked.borrow(), vec![1, 1]);
+
+    // After success, it stays quiet until 5 minutes later.
+    block_on(renewal.keep_with(
+        t0 + Duration::from_mins(5) + Duration::from_mins(4),
+        async |_, question| {
+            asked.borrow_mut().push(question.partition_id);
+            true
+        },
+    ));
+    assert_eq!(*asked.borrow(), vec![1, 1]);
+}
+
+#[test]
+fn given_a_won_record_when_a_peer_moved_past_the_pinned_cutover_should_fail_closed_unless_loss_accepted()
+ {
+    let key = TopicKey {
+        stream_id: 1,
+        topic_id: 2,
+        created_revision: 7,
+    };
+    let topic = RetiredTopic {
+        key,
+        stream_name: "stream".to_owned(),
+        topic_name: "topic".to_owned(),
+        partition_count: 1,
+        origin: "dc-a".to_owned(),
+        geo_mode: TopicGeoMode::GeoLink,
+        compression: TopicCompression::None,
+        message_expiry: u64::MAX,
+        max_topic_size: u64::MAX,
+        deleted_at: None,
+        described_at: 1,
+        tombstone_grace: 0,
+        read_cache_size: None,
+        read_ahead: None,
+    };
+    let record = RecoveryRecord {
+        retired_cluster_uid: RETIRED,
+        successor_cluster_uid: SUCCESSOR,
+        recovered_at: 1,
+        adopted_unproven: false,
+        partitions: vec![RecoveredCutover {
+            prefix: prefix(0),
+            published_end: 100,
+            proven_end: CUTOVER,
+            cutover: CUTOVER,
+        }],
+    };
+    let pullers = BTreeMap::from([(key, vec![PEER.to_owned()])]);
+
+    let refused = block_on(recovery(false).confirm_won_linked_with(
+        SUCCESSOR,
+        &record,
+        std::slice::from_ref(&topic),
+        &pullers,
+        async |_, _| ProbeOutcome::answered(holds(CUTOVER + 10)),
+    ));
+    assert!(
+        matches!(
+            refused,
+            Err(OriginRecoveryError::LinkTailMoved {
+                cutover: CUTOVER,
+                ..
+            })
+        ),
+        "won-record retry must fail closed if a peer overtook the pinned cutover: {refused:?}"
+    );
+
+    let accepted = block_on(recovery(true).confirm_won_linked_with(
+        SUCCESSOR,
+        &record,
+        &[topic],
+        &pullers,
+        async |_, _| ProbeOutcome::answered(holds(CUTOVER + 10)),
+    ));
+    assert!(
+        accepted.is_ok(),
+        "with accept_link_loss set, won-record retry warns and continues: {accepted:?}"
+    );
 }

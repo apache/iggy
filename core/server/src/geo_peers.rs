@@ -658,6 +658,7 @@ impl<S: ObjectStore> PeerChecker<S> {
     async fn judge(&mut self, found: u128) -> PeerCheck {
         let Some(&recorded) = self.expected.first() else {
             self.status.set_succession(None);
+            self.check_probed_recovery_record(found).await;
             return PeerCheck::read(PeerRead::Found(found));
         };
         if self.expected.contains(&found) {
@@ -665,6 +666,7 @@ impl<S: ObjectStore> PeerChecker<S> {
             // recovery retired gets the records when its primary reads a
             // manifest of the claim, which also covers a restart.
             self.status.set_succession(None);
+            self.check_probed_recovery_record(found).await;
             return PeerCheck::read(PeerRead::Found(found));
         }
         let proof = match self.proof.take() {
@@ -699,6 +701,39 @@ impl<S: ObjectStore> PeerChecker<S> {
             },
         };
         PeerCheck::read(read)
+    }
+
+    /// While a recovery probe is active for `found`, check whether a
+    /// [`RecoveryRecord`] already retired `found` before `StoreIdentity`
+    /// changed hands. Once the record exists, bucket catch-up for `found`
+    /// stays stopped permanently so a slow metadata restore or replica-0
+    /// restart past [`RECOVERY_PROBE_FENCE`] cannot let shadows overtake
+    /// the pinned cutover.
+    async fn check_probed_recovery_record(&self, found: u128) {
+        if !self
+            .status
+            .needs_recovery_record_check(found, Instant::now())
+        {
+            return;
+        }
+        let read = RecoveryRecord::read(&self.store, &self.layout, found);
+        match compio::time::timeout(self.timeout, read).await {
+            Ok(Ok(RecoveryRead::Found(record))) => {
+                self.status.mark_recovery_retired(found);
+                warn!(
+                    origin = %self.origin,
+                    retired_cluster_uid = uid(found),
+                    successor_cluster_uid = uid(record.successor_cluster_uid),
+                    "the peer's store holds a recovery record retiring the cluster whose shadows \
+                     a successor asked about; bucket catch-up for that cluster stays stopped \
+                     until the root changes hands"
+                );
+            }
+            Ok(Ok(RecoveryRead::Missing)) => {}
+            Ok(Ok(RecoveryRead::Invalid(_)) | Err(_)) | Err(_) => {
+                self.status.extend_recovery_probe(found, Instant::now());
+            }
+        }
     }
 
     fn no_answer(&self, what: &str) -> ObjectStoreError {
@@ -1868,6 +1903,32 @@ mod tests {
                 recorded: DC_B,
                 found: OTHER,
             }
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_probed_cluster_with_a_recovery_record_when_checked_should_permanently_fence_bucket_catch_up()
+     {
+        let store = root(DC_B, &[(DC_B, DC_B_RECOVERED)]).await;
+        let status = SharedPeerStatus::default();
+        let asked = Instant::now();
+        assert!(status.note_recovery_probe(DC_B, asked));
+        let mut checker = PeerChecker::new(
+            "dc-b".to_owned(),
+            store,
+            layout(),
+            Duration::from_secs(5),
+            status.clone(),
+        );
+        checker.expected = BTreeSet::from([DC_B]);
+        let metrics = ShardMetrics::for_shard();
+
+        checker.step(OWN, &metrics).await;
+
+        assert!(
+            status.recovery_probed(DC_B, asked + shard::peers::RECOVERY_PROBE_FENCE * 10),
+            "once PeerChecker sees a RecoveryRecord for the probed cluster, bucket catch-up must \
+             stay fenced past RECOVERY_PROBE_FENCE"
         );
     }
 

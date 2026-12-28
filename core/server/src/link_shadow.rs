@@ -65,7 +65,7 @@ pub async fn build_shadow_partition_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
     user_id: Option<u32>,
-) -> Result<ShadowPartitionResponse, IggyError>
+) -> Result<(ShadowPartitionResponse, Option<IggyNamespace>), IggyError>
 where
     B: ShellBus,
     MJ: JournalHandle + 'static,
@@ -82,7 +82,7 @@ where
         incarnation,
     } = response
     else {
-        return Ok(response);
+        return Ok((response, None));
     };
     let namespace = IggyNamespace::new(
         usize::try_from(stream_id).map_err(|_| IggyError::InvalidCommand)?,
@@ -97,18 +97,21 @@ where
         incarnation,
         stores_partition(shard, namespace),
     ) {
-        CopyState::Settled => Ok(response),
+        CopyState::Settled => Ok((response, Some(namespace))),
         CopyState::Unsettled => {
             debug!(
                 namespace_raw = namespace.inner(),
                 "the copy of a shadow partition that a recovery asks about may hold a batch it \
                  did not commit"
             );
-            Ok(ShadowPartitionResponse::Unsettled {
-                stream_id,
-                topic_id,
-                incarnation,
-            })
+            Ok((
+                ShadowPartitionResponse::Unsettled {
+                    stream_id,
+                    topic_id,
+                    incarnation,
+                },
+                Some(namespace),
+            ))
         }
         CopyState::Unknown => {
             debug!(
@@ -125,21 +128,24 @@ where
 /// copy, see [`copy_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyState {
-    /// A read at the node ends where the shadow ends, or the node stores no
-    /// copy and never serves the read.
+    /// A read at the node ends where the shadow ends.
     Settled,
-    /// The copy holds batches that it did not commit or apply yet, so a
-    /// read at the node ends where the shadow ends at least.
+    /// The copy may hold batches that it did not commit or apply yet, or this
+    /// node does not currently lead a settled copy of the partition (including
+    /// backups and nodes that store no copy, which can gain a copy after a
+    /// voter move before the follow-up read), so a read at the node ends where
+    /// the shadow ends at least.
     Unsettled,
-    /// The node cannot tell what its copy holds.
+    /// The node stores a copy it cannot answer for yet.
     Unknown,
 }
 
 /// What a node whose metadata names the shadow partition at `incarnation`
 /// can say of its copy, given `reply`, the answer of the partition's owner
 /// to [`PartitionRead::Uncommitted`], and whether metadata says the node
-/// `stores` a copy. A node that stores none never serves the read of the
-/// asker. One that stores a copy that is not built yet, or another
+/// `stores` a copy. A node that stores none still names the shadow as
+/// unsettled so it cannot vouch for a read if a voter move elects it primary
+/// before the read. One that stores a copy that is not built yet, or another
 /// incarnation of it, cannot tell what it holds.
 const fn copy_state(
     reply: Option<&PartitionReadReply>,
@@ -147,7 +153,7 @@ const fn copy_state(
     stores: bool,
 ) -> CopyState {
     match reply {
-        Some(PartitionReadReply::NotFound) if !stores => CopyState::Settled,
+        Some(PartitionReadReply::NotFound) if !stores => CopyState::Unsettled,
         Some(PartitionReadReply::Uncommitted {
             pending,
             created_revision,
@@ -428,8 +434,8 @@ mod tests {
         }
         assert_eq!(
             copy_state(Some(&not_found), REVISION, false),
-            CopyState::Settled,
-            "the node stores no copy"
+            CopyState::Unsettled,
+            "the node stores no copy, so it cannot vouch as settled if a move elects it"
         );
         assert_eq!(
             copy_state(Some(&not_found), REVISION, true),

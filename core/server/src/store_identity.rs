@@ -374,6 +374,9 @@ impl<S: ObjectStore> IdentityChecker<S> {
         });
         self.unrestored_claim = check.foreign_uid().filter(|_| !awaits_recovery);
         let verified = matches!(check, IdentityCheck::Verified { .. });
+        if verified {
+            shard.peer_links().close_recovery_links();
+        }
         let delay = self.record(
             check,
             cluster_uid,

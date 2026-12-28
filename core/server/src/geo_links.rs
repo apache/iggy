@@ -325,10 +325,16 @@ impl NodeLinks {
     }
 
     /// The entries of a shard's [`PeerLinks`], each with the identity
-    /// checks of the peer's store when `stores` holds one.
-    pub(crate) fn entries<B>(&self, stores: &PeerStores<B>) -> Vec<PeerLinkEntry> {
+    /// checks of the peer's store when `stores` holds one. Recovery-only
+    /// links belong on shard 0 alone, which runs origin recovery.
+    pub(crate) fn entries<B>(
+        &self,
+        stores: &PeerStores<B>,
+        include_recovery_only: bool,
+    ) -> Vec<PeerLinkEntry> {
         self.peers
             .iter()
+            .filter(|peer| include_recovery_only || !peer.recovery_only)
             .map(|peer| PeerLinkEntry {
                 origin: peer.origin.clone(),
                 dial: peer.dial.clone(),
@@ -344,15 +350,18 @@ impl NodeLinks {
     }
 }
 
-/// Give `shard` its links to the geo peers and build each one whose
-/// addresses are resolved, before the shard serves. Shard 0 exports the
-/// first state of every link.
+/// Give `shard` its links to the geo peers and build each regular one whose
+/// addresses are resolved, before the shard serves. Shard 0 also takes any
+/// recovery-only links and exports the first state of every link.
 pub fn start(shard: &Rc<ServerShard>, links: &NodeLinks) {
     if links.peers.is_empty() {
         return;
     }
     // The stores come first, see `geo_peers::start`.
-    let entries = links.entries(&shard.peer_stores());
+    let entries = links.entries(&shard.peer_stores(), shard.id == 0);
+    if entries.is_empty() {
+        return;
+    }
     shard.set_peer_links(PeerLinks::new(entries, shard.metrics().clone()));
     shard.peer_links().build();
     if shard.id != 0 {
@@ -493,6 +502,13 @@ fn start_resolver(mut peers: Vec<ResolvedPeer>, wake: ResolverWake) -> Result<()
             .spawn(move || {
                 let mut first_round = Some(first_round);
                 loop {
+                    peers.retain(|peer| !peer.addresses.is_retired());
+                    if peers.is_empty() {
+                        if let Some(done) = first_round.take() {
+                            let _: Option<()> = done.send(()).ok();
+                        }
+                        return;
+                    }
                     let mut unresolved = false;
                     for peer in &mut peers {
                         unresolved |= peer.round(resolve_host);
@@ -794,7 +810,7 @@ mod tests {
 
         let links = node_links(&config).expect("links");
 
-        let entries = links.entries(&PeerStores::<()>::default());
+        let entries = links.entries(&PeerStores::<()>::default(), true);
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|entry| entry.store_status.is_none()));
         assert!(entries[0].dial.is_some());
@@ -827,12 +843,12 @@ mod tests {
             ..recovering.clone()
         };
 
-        let entries = node_links(&recovering)
-            .expect("links")
-            .entries(&PeerStores::<()>::default());
+        let recovered = node_links(&recovering).expect("links");
+        let entries = recovered.entries(&PeerStores::<()>::default(), true);
+        let worker_entries = recovered.entries(&PeerStores::<()>::default(), false);
         let idle = node_links(&not_recovering)
             .expect("links")
-            .entries(&PeerStores::<()>::default());
+            .entries(&PeerStores::<()>::default(), true);
 
         let roles = |built: &[PeerLinkEntry]| -> Vec<(String, bool)> {
             built
@@ -843,6 +859,11 @@ mod tests {
         assert_eq!(
             roles(&entries),
             [("dc-b".to_owned(), false), ("dc-q".to_owned(), true)]
+        );
+        assert_eq!(
+            roles(&worker_entries),
+            [("dc-b".to_owned(), false)],
+            "non-zero shards omit recovery-only links"
         );
         assert!(entries[1].dial.is_some());
         assert_eq!(
