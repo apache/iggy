@@ -23,6 +23,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -84,7 +86,9 @@ func (c *IggyTcpClient) readNodes(ctx context.Context, key topicKey, partitions 
 
 // replicaFor is the replica in the rack of the client that reads every
 // target of fetch, unless a target reads from its primary or the fetch needs
-// the primaries, as mayReadReplica tells.
+// the primaries, as mayReadReplica tells. Targets that no longer read on one
+// node move the destinations of the topic, so that a reader that grouped
+// them groups its partitions again.
 func (c *IggyTcpClient) replicaFor(ctx context.Context, fetch fetchRequest) (uint8, bool) {
 	if !c.mayReadReplica(fetch) {
 		return 0, false
@@ -92,23 +96,17 @@ func (c *IggyTcpClient) replicaFor(ctx context.Context, fetch fetchRequest) (uin
 	rack := c.config.clientRack
 	key := topicKeyOf(fetch.topic)
 	c.refreshRacks(ctx, key)
-	count := (len(fetch.body) - fetch.targets) / fetchTargetSize
-	partitions := make([]uint32, 0, count)
-	nodes := make([]uint8, 0, count)
-	for offset := fetch.targets; offset < len(fetch.body); offset += fetchTargetSize {
-		partition := binary.LittleEndian.Uint32(fetch.body[offset:])
-		primary, cached := c.polls.cachedPrimary(routeQuery(fetch.topic, partition))
-		if !cached {
-			return 0, false
-		}
-		partitions = append(partitions, partition)
-		nodes = append(nodes, primary)
+	partitions := fetch.partitions()
+	primaries := make([]uint8, len(partitions))
+	if !c.polls.cachedPrimaries(fetch.topic, partitions, primaries) {
+		return 0, false
 	}
-	primaries := append([]uint8(nil), nodes...)
+	nodes := slices.Clone(primaries)
 	c.racks.readNodes(rack, key, partitions, nodes, time.Now())
 	offPrimary := false
 	for index, node := range nodes {
 		if node != nodes[0] {
+			c.racks.moveDestinations(key)
 			return 0, false
 		}
 		offPrimary = offPrimary || node != primaries[index]
@@ -284,12 +282,29 @@ func (c *IggyTcpClient) balancedPartitions(ctx context.Context, key topicKey, co
 	refresh, cancel := context.WithTimeout(ctx, racksRefreshBudget)
 	awaitLookup(refresh, c.lookUpNodeRacks(refresh))
 	cancel()
+	c.mtx.Lock()
+	fence := c.sessionFence
+	c.mtx.Unlock()
+	watermark := c.metadataWatermark.Load()
 	query := routeQuery([]byte(key.stream+key.topic), 0)
 	now := time.Now()
 	return c.racks.balancedPartitions(rack, key, count, now, func(partition uint32) (uint8, bool) {
 		binary.LittleEndian.PutUint32(query[len(query)-partitionIdSize:], partition)
-		return c.polls.confirmedPrimary(query, now)
+		return c.polls.confirmedPrimary(query, fence, watermark, now)
 	})
+}
+
+// DestinationsGeneration is a generation of the nodes that read the
+// partitions of a topic. It moves when one of them may have changed without
+// a refusal: the racks of the nodes or the in-sync replicas of the topic
+// changed, or the partitions of one fetch no longer read on one node. A
+// reader groups its partitions again when it moves. It stays 0 for a client
+// without a rack.
+func (c *IggyTcpClient) DestinationsGeneration(streamId, topicId iggcon.Identifier) uint64 {
+	if c.config.clientRack == "" {
+		return 0
+	}
+	return c.racks.destinations(newTopicKey(streamId, topicId))
 }
 
 // refreshRacks looks the racks of the nodes and the in-sync replicas of the
@@ -476,6 +491,12 @@ type rackCache struct {
 	nodesDue    time.Time
 	topics      map[topicKey]*topicRacks
 	pausedNodes map[uint8]time.Time
+	// clock counts the moves of the destinations, so that a move of the racks
+	// of the nodes and one of a topic never give a topic a generation that it
+	// had before, also after an eviction of the topic.
+	clock uint64
+	// nodesMoved is the clock when the racks of the nodes last changed.
+	nodesMoved uint64
 }
 
 type topicRacks struct {
@@ -486,6 +507,9 @@ type topicRacks struct {
 	// paused holds the partitions that read from their primary until then.
 	paused   map[uint32]time.Time
 	balanced *balancedPartitions
+	// moved is the clock when the nodes that read the partitions of the topic
+	// last moved.
+	moved uint64
 }
 
 type balancedPartitions struct {
@@ -506,6 +530,10 @@ func (r *rackCache) claimNodes(now time.Time) bool {
 func (r *rackCache) setNodes(nodes map[uint8]string) {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
+	if !maps.Equal(r.nodes, nodes) {
+		r.clock++
+		r.nodesMoved = r.clock
+	}
 	r.nodes = nodes
 	for _, topic := range r.topics {
 		topic.balanced = nil
@@ -579,7 +607,35 @@ func (r *rackCache) claimTopic(key topicKey, now time.Time) bool {
 func (r *rackCache) setTopic(key topicKey, inSync map[uint32][]uint8) {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
-	r.topicLocked(key).inSync = inSync
+	topic := r.topicLocked(key)
+	if !maps.EqualFunc(topic.inSync, inSync, slices.Equal) {
+		r.moveLocked(topic)
+	}
+	topic.inSync = inSync
+}
+
+// destinations is the generation of the nodes that read the partitions of
+// the topic, which moves with the racks of the nodes and with the topic.
+func (r *rackCache) destinations(key topicKey) uint64 {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	if topic := r.topics[key]; topic != nil {
+		return max(r.nodesMoved, topic.moved)
+	}
+	return r.nodesMoved
+}
+
+// moveDestinations moves the destinations of the topic, whose partitions
+// read on other nodes than a reader may have grouped them by.
+func (r *rackCache) moveDestinations(key topicKey) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.moveLocked(r.topicLocked(key))
+}
+
+func (r *rackCache) moveLocked(topic *topicRacks) {
+	r.clock++
+	topic.moved = r.clock
 }
 
 // retryTopic keeps the in-sync replicas of the topic after a failed lookup,
@@ -700,6 +756,8 @@ func (r *rackCache) topicLocked(key topicKey) *topicRacks {
 		}
 	}
 	topic := &topicRacks{}
+	// A topic that comes back after an eviction lost its in-sync replicas.
+	r.moveLocked(topic)
 	r.topics[key] = topic
 	return topic
 }

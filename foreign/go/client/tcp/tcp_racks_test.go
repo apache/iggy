@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -710,7 +711,10 @@ func TestBalancedSend_RelearnsAPrimaryUnconfirmedForTheRacksTTL(t *testing.T) {
 		rawSendPayload(t, stream, topic, iggcon.PartitionId(1)))
 	require.NoError(t, err)
 	primaryOf := func() (uint8, bool) {
-		return fixture.client.polls.confirmedPrimary(query, time.Now())
+		fixture.client.mtx.Lock()
+		fence := fixture.client.sessionFence
+		fixture.client.mtx.Unlock()
+		return fixture.client.polls.confirmedPrimary(query, fence, fixture.client.metadataWatermark.Load(), time.Now())
 	}
 	primary, known := primaryOf()
 	require.True(t, known)
@@ -725,6 +729,122 @@ func TestBalancedSend_RelearnsAPrimaryUnconfirmedForTheRacksTTL(t *testing.T) {
 	require.NoError(t, err)
 	_, known = primaryOf()
 	assert.True(t, known, "the reply of the primary confirms the route")
+}
+
+// A primary whose route NotPrimary invalidated, or whose route the metadata
+// that the session saw since then left behind, counts as unknown within
+// racksTTL too, so the sends go to its partition again and learn whether the
+// partition moved into the rack.
+func TestBalancedSend_CountsAnInvalidatedPrimaryAsUnknown(t *testing.T) {
+	client, _ := newPipeClient(t)
+	client.config.clientRack = testRack
+	require.True(t, client.racks.claimNodes(time.Now()))
+	client.racks.setNodes(map[uint8]string{0: "zone-b", 1: testRack, 2: "zone-b"})
+	key := testTopicKey(t)
+	topic := []byte(key.stream + key.topic)
+	var remote pollRoute
+	// Partition 3 has no route, so the set is not kept and each send computes it.
+	for partition, primary := range map[uint32]uint8{0: 1, 1: 2, 2: 1} {
+		query := routeQuery(topic, partition)
+		route, err := client.acceptLookup(client.sessionFence, string(query), query,
+			iggcon.PartitionRoute{Incarnation: 17, PartitionsCount: 4, PrimaryReplica: primary}, 0)
+		require.NoError(t, err)
+		if partition == 1 {
+			remote = route
+		}
+	}
+	ctx := context.Background()
+	require.Equal(t, []uint32{0, 2, 3}, client.balancedPartitions(ctx, key, 4))
+
+	client.polls.invalidate(remote, true)
+	assert.Equal(t, []uint32{0, 1, 2, 3}, client.balancedPartitions(ctx, key, 4),
+		"a primary that refused with NotPrimary is unknown")
+
+	client.metadataWatermark.Store(1)
+	assert.Empty(t, client.balancedPartitions(ctx, key, 4),
+		"routes older than the metadata of the session name no primary in the rack, so the sends spread")
+}
+
+// The primaries of the cached routes of one topic come under one lock from
+// one query, also those of stale routes, and none without a route for every
+// partition.
+func TestPollRouter_CachedPrimariesReadsEachPartitionOfATopicFromOneQuery(t *testing.T) {
+	client, _ := newPipeClient(t)
+	key := testTopicKey(t)
+	topic := []byte(key.stream + key.topic)
+	var stale pollRoute
+	for partition, primary := range map[uint32]uint8{0: 1, 1: 2, 2: 0} {
+		query := routeQuery(topic, partition)
+		route, err := client.acceptLookup(client.sessionFence, string(query), query,
+			iggcon.PartitionRoute{Incarnation: 17, PartitionsCount: 4, PrimaryReplica: primary}, 0)
+		require.NoError(t, err)
+		if partition == 1 {
+			stale = route
+		}
+	}
+	client.polls.invalidate(stale, true)
+	partitions := []uint32{2, 0, 1}
+	primaries := make([]uint8, len(partitions))
+
+	require.True(t, client.polls.cachedPrimaries(topic, partitions, primaries))
+	assert.Equal(t, []uint8{0, 1, 2}, primaries, "a stale route still names its primary")
+	assert.False(t, client.polls.cachedPrimaries(topic, []uint32{0, 3}, make([]uint8, 2)), "partition 3 has no route")
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(100, func() { client.polls.cachedPrimaries(topic, partitions, primaries) })
+		assert.LessOrEqual(t, allocs, 1.0, "one query serves every partition")
+	}
+}
+
+// The destinations of a topic move when the racks of the nodes or the
+// in-sync replicas of the topic change, or when a fetch finds its partitions
+// on more than one node, and stay through a lookup that changes nothing.
+func TestRackCache_MovesTheDestinationsOnlyWhenAReadingNodeMayChange(t *testing.T) {
+	racks := testRacks(t)
+	key := testTopicKey(t)
+	other := topicKey{stream: key.stream, topic: "other"}
+	nodes := map[uint8]string{0: "zone-b", 1: testRack, 2: testRack, 3: "zone-c"}
+	inSync := func(partition1 []uint8) map[uint32][]uint8 {
+		return map[uint32][]uint8{0: {0, 1, 2, 3}, 1: partition1, 2: {0, 1, 2, 3}, 3: {0, 1, 2, 3}}
+	}
+	initial := racks.destinations(key)
+	initialOther := racks.destinations(other)
+
+	racks.setNodes(maps.Clone(nodes))
+	racks.setTopic(key, inSync([]uint8{0, 1, 2, 3}))
+	assert.Equal(t, initial, racks.destinations(key), "an identical lookup moves nothing")
+
+	racks.setTopic(key, inSync([]uint8{0, 2, 3}))
+	changed := racks.destinations(key)
+	assert.NotEqual(t, initial, changed, "partition 1 left an in-sync replica in the rack")
+	assert.Equal(t, initialOther, racks.destinations(other), "the in-sync replicas of another topic did not change")
+
+	racks.moveDestinations(key)
+	split := racks.destinations(key)
+	assert.NotEqual(t, changed, split, "a fetch found its partitions on more than one node")
+
+	nodes[3] = testRack
+	racks.setNodes(nodes)
+	assert.NotEqual(t, split, racks.destinations(key), "node 3 moved into the rack")
+	assert.NotEqual(t, initialOther, racks.destinations(other), "the racks of the nodes move every topic")
+}
+
+// A fetch whose partitions read on more than one node moves the destinations
+// of its topic, as a pause that starts or ends does to the partitions of a
+// group, and one whose partitions read on one node does not.
+func TestFetchMessages_AFetchOnMoreThanOneNodeMovesTheDestinations(t *testing.T) {
+	fixture := newRackFixture(t, func(read request) []byte {
+		return replyFrame(vsr.OperationNonReplicated, fetchSectionsOf(t, read))
+	})
+	_, err := fixture.client.ReadinessGroups(context.Background(), fixture.streamId, fixture.topicId, []uint32{0, 1, 2, 3})
+	require.NoError(t, err)
+	generation := fixture.client.DestinationsGeneration(fixture.streamId, fixture.topicId)
+
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 1)
+	assert.Equal(t, generation, fixture.client.DestinationsGeneration(fixture.streamId, fixture.topicId))
+
+	fixture.fetch(t, iggcon.OffsetPollingStrategy(5), false, 0, 3)
+	assert.NotEqual(t, generation, fixture.client.DestinationsGeneration(fixture.streamId, fixture.topicId),
+		"partition 3 reads from its primary and partition 0 from the replica")
 }
 
 func TestTopicKey_LogsItsIdentifiersAsTheCallerSpelledThem(t *testing.T) {

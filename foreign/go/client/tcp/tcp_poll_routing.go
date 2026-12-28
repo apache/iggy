@@ -114,24 +114,51 @@ func (p *pollRouter) reset() {
 	p.mu.Unlock()
 }
 
-// cachedPrimary is the primary of the cached route of query, also of a stale
-// one. A read in the rack of the client takes it only as a hint, because the
-// call itself routes by its own lookup.
-func (p *pollRouter) cachedPrimary(query []byte) (uint8, bool) {
+// cachedPrimaries fills primaries with the primary of the cached route of
+// each of partitions of topic, also of a stale one, under one lock and with
+// one query. It reports false when a partition has no cached route. A read
+// in the rack of the client takes them only as hints, because the call
+// itself routes by its own lookup.
+func (p *pollRouter) cachedPrimaries(topic []byte, partitions []uint32, primaries []uint8) bool {
+	query := routeQuery(topic, 0)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	route, cached := p.routes[string(query)]
-	return route.primary, cached
+	for index, partition := range partitions {
+		binary.LittleEndian.PutUint32(query[len(query)-partitionIdSize:], partition)
+		route, cached := p.routes[string(query)]
+		if !cached {
+			return false
+		}
+		primaries[index] = route.primary
+	}
+	return true
 }
 
-// confirmedPrimary is cachedPrimary for a balanced send, which counts a
-// primary unconfirmed for racksTTL as unknown, so that a send goes there
-// again and learns whether the partition moved into the rack.
-func (p *pollRouter) confirmedPrimary(query []byte, now time.Time) (uint8, bool) {
+// confirmedPrimary is the primary of the cached route of query for a balanced
+// send, while that route is usable for the session of fence at the metadata
+// watermark and its primary was confirmed within racksTTL. An invalidated or
+// unconfirmed route counts as unknown, so that a send goes there again and
+// learns whether the partition moved into the rack.
+func (p *pollRouter) confirmedPrimary(query []byte, fence, watermark uint64, now time.Time) (uint8, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	route, cached := p.routes[string(query)]
-	return route.primary, cached && now.Sub(route.confirmed) <= racksTTL
+	return route.primary, cached && p.usableLocked(route, p.hints[route.key], fence, watermark) &&
+		now.Sub(route.confirmed) <= racksTTL
+}
+
+// usableLocked reports whether route, whose partition history has hint, still
+// routes a call of the session of fence: no clear, invalidation or newer
+// view replaced it, and it saw the metadata watermark of the session and the
+// metadata of its hint.
+func (p *pollRouter) usableLocked(route pollRoute, hint routeHint, fence, watermark uint64) bool {
+	if hint.fence == fence {
+		watermark = max(watermark, hint.metadataOp)
+	}
+	return route.cleared == p.cleared && route.generation == hint.generation &&
+		route.fence == fence && route.context.MetadataOp >= watermark &&
+		route.configurationEpoch == hint.configurationEpoch && route.view == hint.view &&
+		route.primary == hint.primary && hint.atFloor(route)
 }
 
 // confirm records that the primary of route answered a request of its
@@ -330,19 +357,16 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 	watermark := c.metadataWatermark.Load()
 	c.polls.mu.Lock()
 	cached, found := c.polls.routes[string(query)]
+	hint := c.polls.hints[cached.key]
+	if found && c.polls.usableLocked(cached, hint, fence, watermark) {
+		c.polls.mu.Unlock()
+		return cached, nil
+	}
 	if found && cached.fence == fence {
 		watermark = max(watermark, cached.context.MetadataOp)
 	}
-	hint := c.polls.hints[cached.key]
 	if found && hint.fence == fence {
 		watermark = max(watermark, hint.metadataOp)
-	}
-	if found && cached.cleared == c.polls.cleared && cached.generation == hint.generation &&
-		cached.fence == fence && cached.context.MetadataOp >= watermark &&
-		cached.configurationEpoch == hint.configurationEpoch && cached.view == hint.view &&
-		cached.primary == hint.primary && hint.atFloor(cached) {
-		c.polls.mu.Unlock()
-		return cached, nil
 	}
 	var preferred, after *uint8
 	if c.polls.hasLookupFailure {

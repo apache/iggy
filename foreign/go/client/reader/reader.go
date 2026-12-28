@@ -102,6 +102,15 @@ type transport interface {
 	MetadataWatermark() uint64
 }
 
+// destinationTracker is a transport whose reads of a partition can move to
+// another node without a refusal, as those of a client with a rack move
+// between an in-sync replica in its rack and the primary. The generation of
+// a topic moves when the node that reads one of its partitions may have
+// changed, so that the reader groups its partitions again.
+type destinationTracker interface {
+	DestinationsGeneration(streamId, topicId iggcon.Identifier) uint64
+}
+
 // Option configures a PartitionReader.
 type Option func(*config)
 
@@ -388,6 +397,12 @@ type PartitionReader struct {
 	// closeDone closes when the first Close ends, with its result in closeErr.
 	closeDone chan struct{}
 	closeErr  error
+
+	// tracker is the transport when it is a destinationTracker, else nil.
+	tracker destinationTracker
+	// groupedDestinations is the destinations generation of the topic when
+	// the last grouping started, under mu.
+	groupedDestinations uint64
 }
 
 // NewPartitionReader starts a reader. A consumer group reader joins its group
@@ -432,6 +447,7 @@ func NewPartitionReader(
 		auto := cfg.options.Commit.Auto
 		r.auto = &auto
 	}
+	r.tracker, _ = fetcher.(destinationTracker)
 	if group {
 		if err := r.join(ctx); err != nil {
 			// No reader remains to resolve a join with an unknown outcome later.
@@ -1047,9 +1063,17 @@ func (r *PartitionReader) pumpLocked() time.Duration {
 		r.inFlight.Add(1)
 		go r.refreshAssignment()
 	}
+	// No refusal tells that a partition of a group now reads on another node,
+	// and a fetch of a group that no longer reads on one node goes to the
+	// primaries, so a group of quiet partitions would stay there.
+	destinations := r.destinationsGeneration()
+	if destinations != r.groupedDestinations {
+		r.regroup = true
+	}
 	if r.regroup && !r.grouping && len(r.partitions) > 0 && !now.Before(r.regroupAt) {
 		r.grouping = true
 		r.regroup = false
+		r.groupedDestinations = destinations
 		ids := make([]uint32, 0, len(r.partitions))
 		for id := range r.partitions {
 			ids = append(ids, id)
@@ -2226,6 +2250,15 @@ func (r *PartitionReader) rewind(ctx, retry context.Context) error {
 		fail(r.writePosition(ctx, retry, r.client.StoreConsumerPosition, pending.p, pending.position))
 	}
 	return failure
+}
+
+// destinationsGeneration is the destinations generation of the topic, 0 for
+// a transport whose reads move to another node only after a refusal.
+func (r *PartitionReader) destinationsGeneration() uint64 {
+	if r.tracker == nil {
+		return 0
+	}
+	return r.tracker.DestinationsGeneration(r.stream, r.topic)
 }
 
 func (r *PartitionReader) regroupPartitions(ids []uint32) {

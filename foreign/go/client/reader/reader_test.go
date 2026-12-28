@@ -161,6 +161,10 @@ type fakeClient struct {
 	// storeContexts holds the context of each store that the fake got, also of
 	// a refused one.
 	storeContexts []iggcon.PartitionContext
+
+	// destinations is the destinations generation of the topic, which a client
+	// with a rack moves when a partition reads on another node.
+	destinations uint64
 }
 
 func (f *fakeClient) ownedLocked(position iggcon.ConsumerPosition) error {
@@ -332,6 +336,12 @@ func (f *fakeClient) ReadinessGroups(_ context.Context, _, _ iggcon.Identifier, 
 		return nil, errors.New("no route to the partition yet")
 	}
 	return f.grouper(partitions), nil
+}
+
+func (f *fakeClient) DestinationsGeneration(_, _ iggcon.Identifier) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.destinations
 }
 
 func (f *fakeClient) StoreConsumerPosition(ctx context.Context, _ iggcon.Consumer, _, _ iggcon.Identifier, position iggcon.ConsumerPosition) error {
@@ -1449,6 +1459,35 @@ func TestPartitionReader_WaitsTheRetryIntervalBeforeItGroupsAgainAfterAFailedGro
 	assert.GreaterOrEqual(t, groupings[2].Sub(groupings[1]), testRetryInterval)
 	read.answer(section(1, 0))
 	assert.Equal(t, []uint64{0}, offsets(next(t, reader)))
+}
+
+// A client with a rack moves the destinations of a topic when a partition
+// reads on another node without a refusal, as when it leaves the in-sync
+// replicas in the rack. The reader groups its partitions again, so the other
+// partitions of its group read together from the replica again.
+func TestPartitionReader_GroupsAgainWhenTheDestinationsOfTheTopicMove(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, waitOneSecond, 1, 2, 3)
+	read := client.nextRead(t)
+	require.ElementsMatch(t, []uint32{1, 2, 3}, partitionsOf(read))
+
+	client.mu.Lock()
+	client.grouper = func([]uint32) [][]uint32 { return [][]uint32{{1, 3}, {2}} }
+	client.destinations++
+	client.mu.Unlock()
+	require.Eventually(t, func() bool { return len(client.recordedGroupings()) == 2 }, testTimeout, 5*time.Millisecond,
+		"the reader groups its partitions again")
+	read.answer(section(1, 0), section(2, 0), section(3, 0))
+	for range 3 {
+		next(t, reader)
+	}
+
+	reads := [][]uint32{partitionsOf(client.nextRead(t)), partitionsOf(client.nextRead(t))}
+	for _, partitions := range reads {
+		slices.Sort(partitions)
+	}
+	assert.ElementsMatch(t, [][]uint32{{1, 3}, {2}}, reads)
+	assert.Len(t, client.recordedGroupings(), 2, "an unchanged generation groups nothing again")
 }
 
 // A failed lookup keeps the last good groups, so the partitions read on with
