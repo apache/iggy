@@ -57,16 +57,16 @@ class PartitionReaderCommitOrderTest {
             PolledMessages batch = reader.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             transport.storeReply = new CompletableFuture<>();
             CompletableFuture<Void> first = reader.commit(batch.checkpointAt(0).orElseThrow());
+            CompletableFuture<Void> middle = reader.commit(batch.checkpointAt(1).orElseThrow());
             CompletableFuture<Void> cancelled =
-                    reader.commit(batch.checkpointAt(1).orElseThrow());
-            CompletableFuture<Void> last = reader.commit(batch.checkpointAt(2).orElseThrow());
+                    reader.commit(batch.checkpointAt(2).orElseThrow());
             reader.waitingCalls().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
             assertThat(transport.sent).containsExactly(new Store(1, 0));
             assertThat(cancelled.cancel(false)).isTrue();
             transport.storeReply.complete(null);
-            CompletableFuture.allOf(first, last).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            assertThat(transport.sent).containsExactly(new Store(1, 0), new Store(1, 2));
+            CompletableFuture.allOf(first, middle).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.sent).containsExactly(new Store(1, 0), new Store(1, 1));
             assertThat(transport.stores).containsExactlyElementsOf(transport.sent);
         }
     }

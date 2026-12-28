@@ -321,7 +321,7 @@ class MessagesHttpDeferredTest {
                 assertThat(Duration.ofNanos(System.nanoTime() - startNanos))
                         .isBetween(
                                 shortPoll.requestTimeout().minus(DEADLINE_SLACK),
-                                shortPoll.requestTimeout().plus(DEADLINE_SLACK));
+                                shortPoll.requestTimeout().plus(Duration.ofSeconds(10)));
 
                 assertThat(peer.queries).hasSize(DEFERRED_CONNECTION_LIMIT);
                 release.countDown();

@@ -331,6 +331,7 @@ class IggyConsumerRevocationTest {
     @ParameterizedTest
     @MethodSource("commitModes")
     void shouldStillStoreOffsetWhenRebalanceRacesWithHandover(PollOptions options) throws Exception {
+        int deliveredDuringRace = 0;
         for (int round = 0; round < 150; round++) {
             FakeTransport transport = new FakeTransport(true);
             IggyConsumer consumer = member(transport, options);
@@ -353,6 +354,7 @@ class IggyConsumerRevocationTest {
                 revoking.join();
 
                 if (second.isPresent()) {
+                    deliveredDuringRace++;
                     assertThat(second.get().checkpoint().offset()).isEqualTo(BigInteger.ONE);
                     if (options.autoCommit().isPresent()) {
                         await(() -> Long.valueOf(1L).equals(transport.offsets.get(1L)));
@@ -366,6 +368,9 @@ class IggyConsumerRevocationTest {
                 consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             }
         }
+        assertThat(deliveredDuringRace)
+                .as("at least one round must deliver the message while revocation races")
+                .isPositive();
     }
 
     private static IggyConsumer member(FakeTransport transport, PollOptions options) throws Exception {

@@ -76,13 +76,16 @@ public class VsrFrameDecoder extends ByteToMessageDecoder {
             int readable = cumulation.readableBytes();
             int incoming = in.readableBytes();
             int targetCapacity = Math.max(expectedFrameSize, readable + incoming);
-            ByteBuf expanded = alloc.buffer(targetCapacity, Integer.MAX_VALUE);
+            ByteBuf expanded = null;
             try {
+                expanded = alloc.buffer(targetCapacity, Integer.MAX_VALUE);
                 expanded.writeBytes(cumulation, cumulation.readerIndex(), readable);
                 expanded.writeBytes(in, in.readerIndex(), incoming);
                 in.readerIndex(in.writerIndex());
             } catch (RuntimeException | Error error) {
-                expanded.release();
+                if (expanded != null) {
+                    expanded.release();
+                }
                 throw error;
             } finally {
                 cumulation.release();

@@ -27,11 +27,15 @@ import org.apache.iggy.client.async.tcp.vsr.VsrHeaders;
 import org.apache.iggy.client.async.tcp.vsr.VsrResponseHandler;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.CommitErrorScope;
+import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
+import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
@@ -39,10 +43,12 @@ import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -75,6 +81,8 @@ final class FetchMessages {
     static final int STRATEGY_KIND_OFFSET = Integer.BYTES;
     static final int TARGET_MAX_BYTES_OFFSET = STRATEGY_KIND_OFFSET + Byte.BYTES + Long.BYTES;
     static final int INCARNATION_OFFSET = TARGET_MAX_BYTES_OFFSET + Integer.BYTES;
+    private static final int FETCH_SECTIONS_COUNT_BYTES = Integer.BYTES;
+    private static final int FETCH_SECTION_BYTES = 4 * Integer.BYTES + 2 * Long.BYTES + PartitionContext.ENCODED_SIZE;
 
     private FetchMessages() {}
 
@@ -137,7 +145,7 @@ final class FetchMessages {
     }
 
     @SuppressWarnings("checkstyle:ParameterNumber")
-    private static void dispatchDecodedReply(
+    static void dispatchDecodedReply(
             PollRouter router,
             byte[] topic,
             AsyncTcpConnection.TransientFailoverState state,
@@ -179,8 +187,7 @@ final class FetchMessages {
             OptionalLong recoveryOp = state.ticket() != null && state.ticket().commitsOnRead()
                     ? OptionalLong.of(state.ticket().operationId())
                     : OptionalLong.empty();
-            List<ReaderTransport.DecodedSection> sections =
-                    BytesDeserializer.readDecodedFetchedMessages(body, recoveryOp);
+            List<ReaderTransport.DecodedSection> sections = readDecodedFetchedMessages(body, recoveryOp);
             markMovedDecoded(router, topic, sections);
             result.complete(sections);
         } catch (RuntimeException | Error decodeError) {
@@ -225,12 +232,11 @@ final class FetchMessages {
     }
 
     static void classifyReply(AsyncTcpConnection.TransientFailoverState state, ByteBuf body) {
-        List<BytesDeserializer.FetchSectionStatus> sections =
-                BytesDeserializer.readFetchSectionStatuses(body.duplicate());
+        List<FetchSectionStatus> sections = readFetchSectionStatuses(body.duplicate());
         var requested = new HashSet<Long>();
         state.lanes().forEach(lane -> requested.add(lane.partition()));
         List<Long> uncertain = new ArrayList<>();
-        for (BytesDeserializer.FetchSectionStatus section : sections) {
+        for (FetchSectionStatus section : sections) {
             if (!requested.remove(section.partitionId())) {
                 throw new IggyInvalidArgumentException("Fetch reply contains an unexpected or duplicate partition");
             }
@@ -240,6 +246,132 @@ final class FetchMessages {
             }
         }
         state.ticket().settleFetch(uncertain);
+    }
+
+    static List<ReaderTransport.DecodedSection> readDecodedFetchedMessages(
+            ByteBuf response, OptionalLong recoveryOperationId) {
+        int sectionsCount = readFetchSectionsCount(response);
+        int tableBytes = sectionsCount * FETCH_SECTION_BYTES;
+        ByteBuf records = response.duplicate().skipBytes(tableBytes);
+        List<ReaderTransport.DecodedSection> sections = new ArrayList<>(sectionsCount);
+        for (int section = 0; section < sectionsCount; section++) {
+            sections.add(readDecodedFetchSection(response, records, recoveryOperationId));
+        }
+        if (records.isReadable()) {
+            throw new IggyMalformedResponseException(
+                    "fetch reply has " + records.readableBytes() + " bytes past its sections");
+        }
+        response.skipBytes(response.readableBytes());
+        return sections;
+    }
+
+    static List<FetchSectionStatus> readFetchSectionStatuses(ByteBuf response) {
+        int sectionsCount = readFetchSectionsCount(response);
+        long remainingRecords = response.readableBytes() - (long) sectionsCount * FETCH_SECTION_BYTES;
+        List<FetchSectionStatus> sections = new ArrayList<>(sectionsCount);
+        for (int section = 0; section < sectionsCount; section++) {
+            var partitionId = response.readUnsignedIntLE();
+            var status = response.readUnsignedIntLE();
+            // Skip currentOffset (8), messagesCount (4), context (24), nextOffset (8).
+            response.skipBytes(Long.BYTES + Integer.BYTES + PartitionContext.ENCODED_SIZE + Long.BYTES);
+            var recordsLength = response.readUnsignedIntLE();
+            validateFetchSectionRecords(partitionId, status, recordsLength, remainingRecords);
+            remainingRecords -= recordsLength;
+            sections.add(new FetchSectionStatus(partitionId, status));
+        }
+        if (remainingRecords != 0) {
+            throw new IggyMalformedResponseException(
+                    "fetch reply has " + remainingRecords + " bytes past its sections");
+        }
+        response.skipBytes(response.readableBytes());
+        return sections;
+    }
+
+    private static int readFetchSectionsCount(ByteBuf response) {
+        if (response.readableBytes() < FETCH_SECTIONS_COUNT_BYTES) {
+            throw new IggyMalformedResponseException(
+                    "fetch reply has " + response.readableBytes() + " bytes, too few for its count");
+        }
+        long sectionsCount = response.readUnsignedIntLE();
+        if (sectionsCount > MAX_PARTITIONS_PER_REQUEST) {
+            throw new IggyMalformedResponseException(
+                    "fetch reply has " + sectionsCount + " sections, more than a request has targets");
+        }
+        int tableBytes = (int) sectionsCount * FETCH_SECTION_BYTES;
+        if (response.readableBytes() < tableBytes) {
+            throw new IggyMalformedResponseException("fetch reply ends inside its section table");
+        }
+        return (int) sectionsCount;
+    }
+
+    private static ReaderTransport.DecodedSection readDecodedFetchSection(
+            ByteBuf response, ByteBuf records, OptionalLong recoveryOperationId) {
+        var partitionId = response.readUnsignedIntLE();
+        var status = response.readUnsignedIntLE();
+        var currentOffset = unsignedLong(response.readLongLE());
+        var messagesCount = response.readUnsignedIntLE();
+        var context = new PartitionContext(
+                unsignedLong(response.readLongLE()),
+                unsignedLong(response.readLongLE()),
+                unsignedLong(response.readLongLE()));
+        var nextOffset = unsignedLong(response.readLongLE());
+        var recordsLength = response.readUnsignedIntLE();
+        validateFetchSectionRecords(partitionId, status, recordsLength, records.readableBytes());
+        ByteBuf slice = records.readSlice((int) recordsLength);
+        OptionalLong sectionRecovery = sectionRecovery(status, recoveryOperationId);
+        List<Message> messages = List.of();
+        Optional<DecodeFailure> malformed = Optional.empty();
+        if (status == FetchedMessages.STATUS_OK && sectionRecovery.isEmpty() && recordsLength > 0) {
+            int capacity = (int) Math.min(Math.max(0, messagesCount), recordsLength / MessageHeader.SIZE);
+            messages = new ArrayList<>(capacity);
+            malformed = BytesDeserializer.readMessagesUntilMalformed(slice, messages);
+        }
+        return new ReaderTransport.DecodedSection(
+                partitionId,
+                status,
+                currentOffset,
+                messagesCount,
+                context,
+                nextOffset,
+                messages,
+                malformed,
+                sectionRecovery);
+    }
+
+    private static void validateFetchSectionRecords(
+            long partitionId, long status, long recordsLength, long remainingRecords) {
+        if (status != FetchedMessages.STATUS_OK && recordsLength != 0) {
+            throw new IggyMalformedResponseException(
+                    "fetch section of partition " + partitionId + " has status " + status + " and records");
+        }
+        if (recordsLength > remainingRecords) {
+            throw new IggyMalformedResponseException(
+                    "fetch section records of partition " + partitionId + " run past the reply");
+        }
+    }
+
+    private static OptionalLong sectionRecovery(long status, OptionalLong recoveryOperationId) {
+        return recoveryOperationId.isPresent()
+                        && status != FetchedMessages.STATUS_OK
+                        && !CommitErrorScope.SECTION.provesNothingStored(status)
+                ? recoveryOperationId
+                : OptionalLong.empty();
+    }
+
+    private static BigInteger unsignedLong(long value) {
+        if (value >= 0) {
+            return BigInteger.valueOf(value);
+        }
+        return new BigInteger(1, new byte[] {
+            (byte) (value >>> 56),
+            (byte) (value >>> 48),
+            (byte) (value >>> 40),
+            (byte) (value >>> 32),
+            (byte) (value >>> 24),
+            (byte) (value >>> 16),
+            (byte) (value >>> 8),
+            (byte) value
+        });
     }
 
     private static List<FetchedMessages> attachRecovery(
@@ -551,4 +683,6 @@ final class FetchMessages {
         });
         return payload;
     }
+
+    record FetchSectionStatus(long partitionId, long status) {}
 }

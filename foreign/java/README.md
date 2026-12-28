@@ -533,7 +533,7 @@ The reader retries a transient refusal of that read after the retry interval. If
 
 A seek write and an automatic store run in the background, so `closeAsync()` ends the retry of their read, and their refusal stands. A `commit()` retries until its caller cancels the future, its 10 s owner-read budget expires, or `closeAsync()` starts. Then the refusal stands: the commit fails with it and sends no further store.
 The writes of `closeAsync()` itself retry until a cancel of the future of the first `closeAsync()`. They retry for at most 10 s after the close started. Then the refusal stands, and each write of the close that was not sent yet still goes once, bounded by the request timeout.
-The close sends its stores one at a time. So during an outage, a close can take about one request timeout for each partition with a pending store. A read in flight at that point can still get an answer, but that answer leads to no write.
+Under `Auto`, the close sends pending stores concurrently (up to 16 in flight), each bounded by the request timeout of the client. Under `OnRead`, rollback writes still run one partition at a time. A read in flight at that point can still get an answer, but that answer leads to no write.
 The leave and the stop of the reader still run. A later `closeAsync()` waits for the end of the close, and a cancel of it does not end the close. The blocking reader turns an interrupt into such a cancel, and so does `close()` of the async reader. A cancel of `IggyConsumer.shutdown()` cancels its close.
 
 ```java

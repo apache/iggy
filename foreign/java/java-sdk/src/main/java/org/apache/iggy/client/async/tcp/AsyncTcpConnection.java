@@ -161,7 +161,7 @@ public class AsyncTcpConnection {
     private volatile boolean authenticated = false;
     private volatile long authenticatedUserId;
     private final Object authWaitLock = new Object();
-    private CompletableFuture<Void> authStateChanged = new CompletableFuture<>();
+    private final Set<Runnable> authWaiters = new HashSet<>();
     private final SessionProtocol protocol = new SessionProtocol();
 
     public AsyncTcpConnection(
@@ -425,37 +425,67 @@ public class AsyncTcpConnection {
     }
 
     private void signalAuthStateChanged() {
-        CompletableFuture<Void> signal;
+        List<Runnable> waiters;
         synchronized (authWaitLock) {
-            signal = authStateChanged;
-            authStateChanged = new CompletableFuture<>();
+            if (authWaiters.isEmpty()) {
+                return;
+            }
+            waiters = List.copyOf(authWaiters);
+            authWaiters.clear();
         }
-        signal.complete(null);
+        waiters.forEach(Runnable::run);
+    }
+
+    private void removeAuthWaiter(Runnable waiter) {
+        synchronized (authWaitLock) {
+            authWaiters.remove(waiter);
+        }
     }
 
     CompletableFuture<Void> awaitAuthenticated(long lineage, long deadline) {
         CompletableFuture<Void> result = new CompletableFuture<>();
-        awaitAuthenticatedLoop(lineage, result);
+        ConsensusSession owner = consensusSession.owner();
+        Runnable[] wakeHolder = new Runnable[1];
+        wakeHolder[0] = () -> {
+            if (result.isDone()) {
+                return;
+            }
+            try {
+                eventLoop.execute(() -> checkAuthenticatedWaiter(owner, lineage, result, wakeHolder[0]));
+            } catch (RejectedExecutionException stopped) {
+                result.completeExceptionally(stopped);
+            }
+        };
+        Runnable wake = wakeHolder[0];
+        checkAuthenticatedWaiter(owner, lineage, result, wake);
         if (result.isDone()) {
             return result;
         }
+        ScheduledFuture<?> timer;
         try {
-            var timer = eventLoop.schedule(
+            timer = eventLoop.schedule(
                     () -> result.completeExceptionally(notAccepted()),
                     Math.max(0, deadline - System.nanoTime()),
                     TimeUnit.NANOSECONDS);
-            result.whenComplete((ignored, error) -> timer.cancel(false));
         } catch (RejectedExecutionException stopped) {
+            removeAuthWaiter(wake);
+            owner.removeLineageWaiter(wake);
             result.completeExceptionally(stopped);
+            return result;
         }
+        result.whenComplete((ignored, error) -> {
+            timer.cancel(false);
+            removeAuthWaiter(wake);
+            owner.removeLineageWaiter(wake);
+        });
         return result;
     }
 
-    private void awaitAuthenticatedLoop(long lineage, CompletableFuture<Void> result) {
+    private void checkAuthenticatedWaiter(
+            ConsensusSession owner, long lineage, CompletableFuture<Void> result, Runnable wake) {
         if (result.isDone()) {
             return;
         }
-        CompletableFuture<Void> authSignal;
         synchronized (authWaitLock) {
             if (authenticated) {
                 result.complete(null);
@@ -465,24 +495,17 @@ public class AsyncTcpConnection {
                 result.completeExceptionally(new IggyNotConnectedException("Connection closed before authentication"));
                 return;
             }
-            authSignal = authStateChanged;
+            authWaiters.add(wake);
         }
-        ConsensusSession owner = consensusSession.owner();
-        if (owner.lineage() != lineage) {
+        if (!owner.addLineageWaiter(lineage, wake)) {
+            removeAuthWaiter(wake);
             result.completeExceptionally(owner.lineageEnded(lineage, null));
             return;
         }
-        CompletableFuture<Void> sessionSignal = owner.lineageChanged(lineage);
-        CompletableFuture.anyOf(authSignal, sessionSignal)
-                .thenRunAsync(
-                        () -> {
-                            try {
-                                awaitAuthenticatedLoop(lineage, result);
-                            } catch (RuntimeException error) {
-                                result.completeExceptionally(error);
-                            }
-                        },
-                        eventLoop);
+        if (result.isDone()) {
+            removeAuthWaiter(wake);
+            owner.removeLineageWaiter(wake);
+        }
     }
 
     /** The address that the last channel of this connection connected to, kept after the channel closes. */
@@ -808,15 +831,19 @@ public class AsyncTcpConnection {
             return;
         }
         Throwable cause = unwrap(error);
-        if (failoverState.heartbeat && cause instanceof IggyTimeoutException) {
+        notifyOnRequestError(channel, failoverState, cause);
+        completeFailedRequest(
+                new Call(commandCode, failoverPayload, requestDeadlineNanos, callerFuture, failoverState), error);
+    }
+
+    private void notifyOnRequestError(Channel channel, TransientFailoverState failoverState, Throwable cause) {
+        if (failoverState.heartbeat && cause instanceof IggyTimeoutException && channel.isOpen()) {
             channel.close();
             notifyConnectionFailure(new IggyConnectionException("The heartbeat reply timed out", cause));
         }
         if (cause instanceof IggyConnectionException || cause instanceof IOException) {
             notifyConnectionFailure(cause);
         }
-        completeFailedRequest(
-                new Call(commandCode, failoverPayload, requestDeadlineNanos, callerFuture, failoverState), error);
     }
 
     /**
@@ -1172,17 +1199,25 @@ public class AsyncTcpConnection {
         Channel channel = exchange.channel();
         VsrResponseHandler handler = exchange.handler();
         CompletableFuture<ByteBuf> responseFuture = exchange.responseFuture();
-        if (exchange.requestDeadlineNanos() - System.nanoTime() <= 0) {
+        if (exchange.requestDeadlineNanos() - System.nanoTime() <= 0
+                || exchange.callerFuture().isDone()) {
             IggyTimeoutException timeout = responseTimeout(exchange.commandCode());
-            releaseFrame(exchange, retainedFrame);
+            exchange.releaseFrame(retainedFrame);
             responseFuture.completeExceptionally(preserveUncertainOutcome(timeout, uncertain));
+            return;
+        }
+        if (!channel.isWritable() && !exchange.failoverState().heartbeat) {
+            exchange.awaitWritable(
+                    retainedFrame,
+                    uncertain,
+                    () -> writeVsrFrame(exchange, retainedFrame, uncertain, lifecycleRetryIntervalMs));
             return;
         }
         ByteBuf frame;
         try {
             frame = exchange.frameForAttempt(retainedFrame, maxReplyBody);
         } catch (RuntimeException error) {
-            releaseFrame(exchange, retainedFrame);
+            exchange.releaseFrame(retainedFrame);
             responseFuture.completeExceptionally(preserveUncertainOutcome(error, uncertain));
             return;
         }
@@ -1197,7 +1232,7 @@ public class AsyncTcpConnection {
                 FetchMessages.configureResponse(pending, frame);
             }
         } catch (RuntimeException error) {
-            releaseFrame(exchange, frame);
+            exchange.releaseFrame(frame);
             responseFuture.completeExceptionally(error);
             return;
         }
@@ -1209,6 +1244,9 @@ public class AsyncTcpConnection {
         }
         CompletableFuture<Boolean> writeFinished = new CompletableFuture<>();
         AtomicBoolean writeFailedSnapshot = new AtomicBoolean();
+        long progressBeforeWrite = handler.writeProgress();
+        AtomicLong writableAfterWrite = new AtomicLong(channel.bytesBeforeWritable());
+        AtomicLong unwritableAfterWrite = new AtomicLong(channel.bytesBeforeUnwritable());
         BiConsumer<ByteBuf, Throwable> onAttemptDone = CommittingRead.settling(
                 exchange.failoverState().ticket,
                 (response, error) -> completeAttempt(
@@ -1220,33 +1258,21 @@ public class AsyncTcpConnection {
                         response,
                         error,
                         writeFailedSnapshot.get()));
-        attempt.whenComplete((response, error) -> {
-            if (writeFinished.isDone()) {
-                writeFailedSnapshot.set(Boolean.TRUE.equals(writeFinished.getNow(false)));
-                onAttemptDone.accept(response, error);
-            } else if (pending.isFailedByLink() && !channel.eventLoop().isShuttingDown()) {
-                writeFinished.whenComplete((failed, ignoredErr) -> {
-                    writeFailedSnapshot.set(Boolean.TRUE.equals(failed));
-                    onAttemptDone.accept(response, error);
-                });
-            } else {
-                // Keep writeFailedSnapshot false while the write is still pending in Netty's outbound buffer so the
-                // attempt stays uncertain. Close the wedged link on timeout so dead links and close() settle promptly.
-                if (error instanceof IggyTimeoutException) {
-                    handler.closeChannel(channel, error);
-                }
-                onAttemptDone.accept(response, error);
-            }
-        });
+        attempt.whenComplete((response, error) -> exchange.settleAttemptOutcome(
+                pending,
+                writeFinished,
+                writeFailedSnapshot,
+                progressBeforeWrite,
+                writableAfterWrite,
+                unwritableAfterWrite,
+                this::notifyConnectionFailure,
+                onAttemptDone,
+                response,
+                error));
         exchange.callerFuture()
                 .whenComplete((response, error) -> CommittingRead.onCallerCancel(exchange, pending, attempt, channel));
         if (attempt.isDone()) {
             writeFinished.complete(true);
-            return;
-        }
-        if (!channel.isWritable() && !exchange.failoverState().heartbeat) {
-            writeFinished.complete(true);
-            attempt.completeExceptionally(notAccepted());
             return;
         }
         ConsensusSession.Ticket writerTicket = exchange.failoverState().ticket;
@@ -1271,6 +1297,9 @@ public class AsyncTcpConnection {
                 writerTicket.finishWrite();
             }
             boolean failedWrite = !future.isSuccess();
+            if (!failedWrite) {
+                handler.noteWriteProgress();
+            }
             writeFinished.complete(failedWrite);
             if (failedWrite) {
                 log.error("Failed to send frame: {}", future.cause().getMessage());
@@ -1279,43 +1308,9 @@ public class AsyncTcpConnection {
                 handler.closeChannel(channel, future.cause());
             }
         });
+        writableAfterWrite.set(channel.bytesBeforeWritable());
+        unwritableAfterWrite.set(channel.bytesBeforeUnwritable());
         pending.sent(channel);
-    }
-
-    private boolean prepareInPlaceRetry(VsrExchange exchange, ByteBuf frame, boolean uncertain) {
-        TransientFailoverState state = exchange.failoverState();
-        ConsensusSession.Ticket ticket = state.ticket;
-        if (ticket == null) {
-            if (state.signedOut()) {
-                releaseFrame(exchange, frame);
-                exchange.responseFuture()
-                        .completeExceptionally(preserveUncertainOutcome(state.lineageEnded(null), uncertain));
-                return false;
-            }
-            return true;
-        }
-        try {
-            if (ticket.prepareWrite(exchange.channel().isActive(), state.lineage)) {
-                state.renewRequestId();
-                releaseFrame(exchange, frame);
-                exchange.responseFuture().completeExceptionally(preserveUncertainOutcome(notAccepted(), uncertain));
-                return false;
-            }
-            return true;
-        } catch (RuntimeException error) {
-            releaseFrame(exchange, frame);
-            Throwable outcome =
-                    error instanceof IggyOperationException ? error : preserveUncertainOutcome(error, uncertain);
-            exchange.responseFuture().completeExceptionally(outcome);
-            return false;
-        }
-    }
-
-    private static void releaseFrame(VsrExchange exchange, ByteBuf frame) {
-        frame.release();
-        if (exchange.failoverState().ticket != null) {
-            exchange.failoverState().ticket.finishWrite();
-        }
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity", "checkstyle:ParameterNumber"})
@@ -1335,9 +1330,9 @@ public class AsyncTcpConnection {
         RuntimeException fetchFailure =
                 FetchMessages.completeAttempt(exchange, response, error, pending.isFailedByLink(), unsentWriteFailure);
         if (fetchFailure != null) {
-            releaseFrame(exchange, frame);
+            exchange.releaseFrame(frame);
             releaseIfPresent(response);
-            closeIfDetached(exchange, pending, serverError);
+            exchange.closeIfDetached(pending, serverError);
             exchange.responseFuture().completeExceptionally(fetchFailure);
             return;
         }
@@ -1348,7 +1343,7 @@ public class AsyncTcpConnection {
         exchange.failoverState().replyCommit = pending.replyCommit();
         exchange.failoverState().linkFailed = pending.isFailedByLink() && !unsentWriteFailure;
         exchange.failoverState().detachedSession = pending.isSessionDetached();
-        closeIfDetached(exchange, pending, serverError);
+        exchange.closeIfDetached(pending, serverError);
         // An eviction fails every request on its link and names none of them, so the server can have admitted
         // this one, unlike a reply that refuses it with the same code. A failed write promise proves the frame
         // never left as a whole, so it does not turn an unsent attempt uncertain.
@@ -1381,14 +1376,14 @@ public class AsyncTcpConnection {
                 && scheduleTrackedRetry(
                         channel.eventLoop(),
                         () -> {
-                            if (prepareInPlaceRetry(exchange, frame, nextUncertain)) {
+                            if (exchange.prepareInPlaceRetry(frame, nextUncertain)) {
                                 writeVsrFrame(exchange, frame, nextUncertain, lifecycleRetryIntervalMs);
                             }
                         },
                         TRANSIENT_RETRY_INTERVAL_MS,
                         TimeUnit.MILLISECONDS,
                         () -> {
-                            releaseFrame(exchange, frame);
+                            exchange.releaseFrame(frame);
                             exchange.responseFuture()
                                     .completeExceptionally(preserveUncertainOutcome(error, nextUncertain));
                         })) {
@@ -1404,7 +1399,7 @@ public class AsyncTcpConnection {
         if (error == null && !nextUncertain) {
             refreshCredentials(exchange.commandCode(), frame);
         }
-        releaseFrame(exchange, frame);
+        exchange.releaseFrame(frame);
         ConsensusSession.Ticket ticket = exchange.failoverState().ticket;
         if (ticket != null && nextUncertain) {
             releaseIfPresent(response);
@@ -1426,20 +1421,6 @@ public class AsyncTcpConnection {
             } else {
                 completeWithResponse(exchange.responseFuture(), response);
             }
-        }
-    }
-
-    /** Closes a detached link before its caller retries by binding or registering on a replacement. */
-    private static void closeIfDetached(
-            VsrExchange exchange, VsrResponseHandler.PendingRequest pending, IggyServerException serverError) {
-        if (serverError != null
-                && serverError.getRawErrorCode() == STALE_CLIENT
-                && !pending.isFailedByLink()
-                && exchange.commandCode() != CommandCode.System.BIND_SESSION.getValue()) {
-            exchange.handler()
-                    .closeChannel(
-                            exchange.channel(),
-                            new IggyConnectionException("The server detached this connection from its session"));
         }
     }
 
@@ -1472,7 +1453,7 @@ public class AsyncTcpConnection {
                 lifecycleRetryIntervalMs,
                 TimeUnit.MILLISECONDS,
                 () -> {
-                    releaseFrame(exchange, refusedFrame);
+                    exchange.releaseFrame(refusedFrame);
                     exchange.responseFuture().completeExceptionally(refusal);
                 });
     }
@@ -1492,11 +1473,11 @@ public class AsyncTcpConnection {
         if (exchange.requestDeadlineNanos() - System.nanoTime() <= 0
                 || !channel.isActive()
                 || exchange.callerFuture().isDone()) {
-            releaseFrame(exchange, refusedFrame);
+            exchange.releaseFrame(refusedFrame);
             exchange.responseFuture().completeExceptionally(refusal);
             return;
         }
-        if (!prepareInPlaceRetry(exchange, refusedFrame, uncertain)) {
+        if (!exchange.prepareInPlaceRetry(refusedFrame, uncertain)) {
             return;
         }
         ByteBuf nextFrame = refusedFrame;
@@ -1521,7 +1502,7 @@ public class AsyncTcpConnection {
                                 TimeUnit.MILLISECONDS)
                         .addListener(retry -> {
                             if (retry.isCancelled()) {
-                                releaseFrame(exchange, refusedFrame);
+                                exchange.releaseFrame(refusedFrame);
                                 exchange.responseFuture().completeExceptionally(refusal);
                             }
                         });
@@ -1535,7 +1516,7 @@ public class AsyncTcpConnection {
                     false,
                     Math.min(lifecycleRetryIntervalMs * 2, LIFECYCLE_RETRY_MAX_INTERVAL_MS));
         } catch (RuntimeException error) {
-            releaseFrame(exchange, nextFrame);
+            exchange.releaseFrame(nextFrame);
             exchange.responseFuture().completeExceptionally(error);
         }
     }

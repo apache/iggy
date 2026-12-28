@@ -458,20 +458,28 @@ public class MessagesTcpClient implements MessagesClient {
                 new Partitioning(partitioning.kind(), partitioning.value().clone());
         ByteBuf batch = freezeMessages(messages);
         CallCancellation cancellation = new CallCancellation();
-        CompletableFuture<SendMessagesResponse> result;
+        CompletableFuture<SendMessagesResponse> inner;
         try {
-            result = sendResolved(streamId, topicId, frozenPartitioning, batch, deadline, false, cancellation, state);
+            inner = sendResolved(streamId, topicId, frozenPartitioning, batch, deadline, false, cancellation, state);
         } catch (RuntimeException | Error error) {
             batch.release();
             throw error;
         }
-        result.whenComplete((response, error) -> {
-            batch.release();
-            if (result.isCancelled()) {
+        CompletableFuture<SendMessagesResponse> caller = new CompletableFuture<>();
+        caller.whenComplete((response, error) -> {
+            if (caller.isCancelled()) {
                 cancellation.cancel();
             }
         });
-        return pollRouter.onClientLoop(result);
+        inner.whenComplete((response, error) -> {
+            batch.release();
+            if (error == null) {
+                caller.complete(response);
+            } else {
+                caller.completeExceptionally(error);
+            }
+        });
+        return pollRouter.onClientLoop(caller);
     }
 
     @SuppressWarnings("checkstyle:ParameterNumber")

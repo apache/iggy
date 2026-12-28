@@ -28,9 +28,15 @@ import org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.Counti
 import org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.ManualTimers;
 import org.apache.iggy.client.async.tcp.PollRouterRerouteAndFreshnessTest.OfflineCoordinator;
 import org.apache.iggy.client.async.tcp.vsr.VsrRequestEncoder;
+import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterNode;
+import org.apache.iggy.cluster.ClusterNodeRole;
+import org.apache.iggy.cluster.ClusterNodeStatus;
+import org.apache.iggy.cluster.TransportEndpoints;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyTimeoutException;
 import org.apache.iggy.serde.BytesDeserializer;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.AfterEach;
@@ -38,8 +44,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigInteger;
 import java.net.InetAddress;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -291,14 +299,17 @@ class PollRouterFailureTest {
         assertThat(poll.activeExchange.isCancelled()).isEqualTo(replacementMoved);
         assertThat(poll.consumeMovedExchange()).isEqualTo(replacementMoved);
         assertThat(poll.consumeMovedExchange()).isFalse();
+        AtomicInteger unexpectedLookups = new AtomicInteger();
         lookup = () -> {
-            throw new AssertionError("an obsolete exchange triggered another probe");
+            unexpectedLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(routeBody(1, 1, 3, 0));
         };
         assertThat(router.probeMovedRoute(poll, current, first)).isCompletedWithValue(false);
         first.cancel(false);
         assertThat(router.probeMovedRoute(poll, current, first)).isCompletedWithValue(false);
         poll.result.cancel(false);
         assertThat(router.probeMovedRoute(poll, current, poll.activeExchange)).isCompletedWithValue(false);
+        assertThat(unexpectedLookups).hasValue(0);
     }
 
     @Test
@@ -306,13 +317,103 @@ class PollRouterFailureTest {
         observeRoster();
         router.markClosed();
         observeRoster();
+        AtomicInteger unexpectedLookups = new AtomicInteger();
         lookup = () -> {
-            throw new AssertionError("closed router queried a replica");
+            unexpectedLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(routeBody(1, 1, 1, 0));
         };
         RoutedPoll poll = pendingWrite();
         assertThat(router.probeMovedRoute(poll, route(0, 0, 0), poll.activeExchange))
                 .isCompletedWithValue(false);
+        assertThat(unexpectedLookups).hasValue(0);
         assertThat(poll.activeExchange).isNotDone();
+    }
+
+    @Test
+    void shouldKeepMaintenanceLeaderAsMetadataPrimaryWhileExcludingItFromProbeTargets() {
+        var maintenanceLeader = new ClusterMetadata(
+                "test",
+                List.of(
+                        new ClusterNode(
+                                0,
+                                "node-0",
+                                "127.0.0.1",
+                                new TransportEndpoints(PRIMARY, 0, 0, 0),
+                                ClusterNodeRole.Leader,
+                                ClusterNodeStatus.Maintenance),
+                        new ClusterNode(
+                                1,
+                                "node-1",
+                                "127.0.0.1",
+                                new TransportEndpoints(BACKUP, 0, 0, 0),
+                                ClusterNodeRole.Follower,
+                                ClusterNodeStatus.Healthy)));
+        router.observeTopology(maintenanceLeader);
+        assertThat(router.metadataPrimary()).isEqualTo(new ConnectionInfo("127.0.0.1", PRIMARY));
+
+        // When the route sits on the healthy follower, the Maintenance leader is NOT probed.
+        AtomicInteger probeCalls = new AtomicInteger();
+        lookup = () -> {
+            probeCalls.incrementAndGet();
+            return CompletableFuture.completedFuture(routeBody(1, 1, 2, 0));
+        };
+        RoutedPoll poll = pendingWrite();
+        PollRouter.Route followerRoute = new PollRouter.Route(
+                new ConnectionInfo("127.0.0.1", BACKUP),
+                route(0, 0, 0).attachment(),
+                route(0, 0, 0).parent(),
+                route(0, 0, 0).generation(),
+                route(0, 0, 0).bindSecret(),
+                route(0, 0, 0).context(),
+                1,
+                false,
+                1,
+                BigInteger.ZERO,
+                0,
+                0,
+                0,
+                false,
+                null,
+                System.nanoTime());
+        assertThat(router.probeMovedRoute(poll, followerRoute, poll.activeExchange))
+                .isCompletedWithValue(false);
+        assertThat(probeCalls).hasValue(0);
+    }
+
+    @Test
+    void shouldRetryCommittingReadFollowerWhenShortDeadlineLeaderLookupTimesOut() throws Exception {
+        observeRoster();
+        CompletableFuture<ByteBuf> firstLookup = new CompletableFuture<>();
+        AtomicInteger lookups = new AtomicInteger();
+        lookup = () ->
+                lookups.incrementAndGet() == 1 ? firstLookup : CompletableFuture.completedFuture(routeBody(1, 1, 1, 0));
+        long now = System.nanoTime();
+        CompletableFuture<ByteBuf> shortLeader = router.partitionRequest(
+                CommandCode.Messages.POLL.getValue(),
+                committingPoll(),
+                Optional.empty(),
+                now + Duration.ofMillis(10).toNanos(),
+                router.startCall());
+        CompletableFuture<ByteBuf> committingFollower = router.partitionRequest(
+                CommandCode.Messages.POLL.getValue(),
+                committingPoll(),
+                Optional.empty(),
+                now + Duration.ofSeconds(5).toNanos(),
+                router.startCall());
+        assertThat(lookups).hasValue(1);
+
+        // Leader lookup times out; follower must treat that as 58 and retry to succeed on its own budget.
+        firstLookup.completeExceptionally(new IggyTimeoutException("leader lookup timed out"));
+        assertThatThrownBy(() -> shortLeader.get(5, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(IggyTimeoutException.class);
+        timers.runLast();
+        ByteBuf reply = committingFollower.get(5, TimeUnit.SECONDS);
+        try {
+            assertThat(reply).isNotNull();
+            assertThat(lookups).hasValue(2);
+        } finally {
+            reply.release();
+        }
     }
 
     private void observeRoster() {

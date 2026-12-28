@@ -23,7 +23,6 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.util.internal.PlatformDependent;
 import org.apache.commons.lang3.ArrayUtils;
-import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
 import org.apache.iggy.cluster.ClusterNode;
@@ -38,7 +37,6 @@ import org.apache.iggy.consumergroup.ConsumerGroupMember;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
-import org.apache.iggy.message.CommitErrorScope;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.HeaderKey;
@@ -91,7 +89,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -423,121 +420,6 @@ public final class BytesDeserializer {
         if (records.isReadable()) {
             throw new IggyMalformedResponseException(
                     "fetch reply has " + records.readableBytes() + " bytes past its sections");
-        }
-        response.skipBytes(response.readableBytes());
-        return sections;
-    }
-
-    /**
-     * Reads a fetch reply directly into decoded sections, avoiding an intermediate byte array copy
-     * of each section's records.
-     */
-    public static List<ReaderTransport.DecodedSection> readDecodedFetchedMessages(
-            ByteBuf response, OptionalLong recoveryOperationId) {
-        int sectionsCount = readFetchSectionsCount(response);
-        int tableBytes = sectionsCount * FETCH_SECTION_BYTES;
-        ByteBuf records = response.duplicate().skipBytes(tableBytes);
-        List<ReaderTransport.DecodedSection> sections = new ArrayList<>(sectionsCount);
-        for (int section = 0; section < sectionsCount; section++) {
-            sections.add(readDecodedFetchSection(response, records, recoveryOperationId));
-        }
-        if (records.isReadable()) {
-            throw new IggyMalformedResponseException(
-                    "fetch reply has " + records.readableBytes() + " bytes past its sections");
-        }
-        response.skipBytes(response.readableBytes());
-        return sections;
-    }
-
-    private static int readFetchSectionsCount(ByteBuf response) {
-        if (response.readableBytes() < FETCH_SECTIONS_COUNT_BYTES) {
-            throw new IggyMalformedResponseException(
-                    "fetch reply has " + response.readableBytes() + " bytes, too few for its count");
-        }
-        long sectionsCount = response.readUnsignedIntLE();
-        if (sectionsCount > MAX_FETCH_SECTIONS) {
-            throw new IggyMalformedResponseException(
-                    "fetch reply has " + sectionsCount + " sections, more than a request has targets");
-        }
-        int tableBytes = (int) sectionsCount * FETCH_SECTION_BYTES;
-        if (response.readableBytes() < tableBytes) {
-            throw new IggyMalformedResponseException("fetch reply ends inside its section table");
-        }
-        return (int) sectionsCount;
-    }
-
-    private static ReaderTransport.DecodedSection readDecodedFetchSection(
-            ByteBuf response, ByteBuf records, OptionalLong recoveryOperationId) {
-        var partitionId = response.readUnsignedIntLE();
-        var status = response.readUnsignedIntLE();
-        var currentOffset = readU64AsBigInteger(response);
-        var messagesCount = response.readUnsignedIntLE();
-        var context = readPartitionContext(response);
-        var nextOffset = readU64AsBigInteger(response);
-        var recordsLength = response.readUnsignedIntLE();
-        validateFetchSectionRecords(partitionId, status, recordsLength, records.readableBytes());
-        ByteBuf slice = records.readSlice((int) recordsLength);
-        OptionalLong sectionRecovery = sectionRecovery(status, recoveryOperationId);
-        List<Message> messages = List.of();
-        Optional<DecodeFailure> malformed = Optional.empty();
-        if (status == FetchedMessages.STATUS_OK && sectionRecovery.isEmpty() && recordsLength > 0) {
-            int capacity = (int) Math.min(Math.max(0, messagesCount), recordsLength / MessageHeader.SIZE);
-            messages = new ArrayList<>(capacity);
-            malformed = readMessagesUntilMalformed(slice, messages);
-        }
-        return new ReaderTransport.DecodedSection(
-                partitionId,
-                status,
-                currentOffset,
-                messagesCount,
-                context,
-                nextOffset,
-                messages,
-                malformed,
-                sectionRecovery);
-    }
-
-    private static void validateFetchSectionRecords(
-            long partitionId, long status, long recordsLength, long remainingRecords) {
-        if (status != FetchedMessages.STATUS_OK && recordsLength != 0) {
-            throw new IggyMalformedResponseException(
-                    "fetch section of partition " + partitionId + " has status " + status + " and records");
-        }
-        if (recordsLength > remainingRecords) {
-            throw new IggyMalformedResponseException(
-                    "fetch section records of partition " + partitionId + " run past the reply");
-        }
-    }
-
-    private static OptionalLong sectionRecovery(long status, OptionalLong recoveryOperationId) {
-        return recoveryOperationId.isPresent()
-                        && status != FetchedMessages.STATUS_OK
-                        && !CommitErrorScope.SECTION.provesNothingStored(status)
-                ? recoveryOperationId
-                : OptionalLong.empty();
-    }
-
-    /**
-     * Validates a fetch reply's section table and record lengths without copying any record bytes,
-     * returning the partition id and status of each section.
-     */
-    public static List<FetchSectionStatus> readFetchSectionStatuses(ByteBuf response) {
-        int sectionsCount = readFetchSectionsCount(response);
-        long remainingRecords = response.readableBytes() - (long) sectionsCount * FETCH_SECTION_BYTES;
-        List<FetchSectionStatus> sections = new ArrayList<>(sectionsCount);
-        for (int section = 0; section < sectionsCount; section++) {
-            var partitionId = response.readUnsignedIntLE();
-            var status = response.readUnsignedIntLE();
-            // Skip currentOffset (8), messagesCount (4), context (24), nextOffset (8).
-            response.skipBytes(Long.BYTES + Integer.BYTES + PartitionContext.ENCODED_SIZE + Long.BYTES);
-            var recordsLength = response.readUnsignedIntLE();
-            validateFetchSectionRecords(partitionId, status, recordsLength, remainingRecords);
-            remainingRecords -= recordsLength;
-            sections.add(new FetchSectionStatus(partitionId, status));
-        }
-        if (remainingRecords != 0) {
-            throw new IggyMalformedResponseException(
-                    "fetch reply has " + remainingRecords + " bytes past its sections");
         }
         response.skipBytes(response.readableBytes());
         return sections;
@@ -1264,7 +1146,4 @@ public final class BytesDeserializer {
     }
 
     private record UserHeaderField(HeaderKind kind, byte[] value) {}
-
-    /** Partition id and wire status of one validated fetch section. */
-    public record FetchSectionStatus(long partitionId, long status) {}
 }

@@ -22,6 +22,7 @@ package org.apache.iggy.client.async.reader;
 import org.apache.iggy.client.async.reader.FakeTransport.Store;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyTimeoutException;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitAfter;
 import org.apache.iggy.message.PollOptions;
@@ -97,7 +98,7 @@ class PartitionOffsetStoreTest {
     }
 
     @Test
-    void shouldFailAQueuedCommitIfTheReaderClosesBeforeItCanStart() {
+    void shouldFailAQueuedCommitIfTheReaderClosesBeforeItCanStart() throws Exception {
         PartitionOffsetStore store = offsets(IggyConsumerTest.auto(CommitAfter.DELIVERY));
         var previous = new CompletableFuture<Void>();
         partition.storing = previous;
@@ -110,6 +111,7 @@ class PartitionOffsetStoreTest {
         previous.complete(null);
         assertThatThrownBy(() -> result.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCauseInstanceOf(IggyClientException.class);
+        loop.submit(() -> {}).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.sent).isEmpty();
         assertThat(partition.storing).isNull();
     }
@@ -266,12 +268,14 @@ class PartitionOffsetStoreTest {
 
         CompletableFuture<Void> commit = store.commit(partition, checkpoint, new CompletableFuture<>());
         // Answer owner re-read polls with transient refusals until the commit budget expires.
-        while (!commit.isDone()) {
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (!commit.isDone() && System.nanoTime() - deadline < 0) {
             FakeTransport.Read poll = transport.reads.poll(20, TimeUnit.MILLISECONDS);
             if (poll != null) {
                 poll.answer(FakeTransport.refused(1, IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode()));
             }
         }
+        assertThat(commit).isDone();
         assertThatThrownBy(() -> commit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                 .hasCause(refusal);
 
@@ -279,6 +283,51 @@ class PartitionOffsetStoreTest {
         partition.counted = checkpoint;
         store.flushThen().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(partition.committed).isEqualTo(checkpoint.offset());
+    }
+
+    @Test
+    void shouldBoundAutoStoreOwnerReReadAndFailQueuedCommitAtDeadline() throws Exception {
+        PartitionOffsetStore store = new PartitionOffsetStore(
+                transport,
+                IggyConsumerTest.auto(CommitAfter.DELIVERY),
+                IggyConsumerTest.auto(CommitAfter.DELIVERY).autoCommit(),
+                loop,
+                Duration.ofMillis(10).toNanos(),
+                assigned,
+                left,
+                () -> open,
+                () -> true,
+                ignored -> {});
+        store.commitOwnerReadBudget(Duration.ofMillis(60));
+        var refusal = serverError(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED);
+        transport.storeFailures.add(refusal);
+        partition.counted = checkpoint;
+
+        // Auto store starts, hits 5009, and re-reads owner until its bounded deadline expires.
+        CompletableFuture<Void> autoFlush = store.flushThen();
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (!autoFlush.isDone() && System.nanoTime() - deadline < 0) {
+            FakeTransport.Read poll = transport.reads.poll(20, TimeUnit.MILLISECONDS);
+            if (poll != null) {
+                poll.answer(FakeTransport.refused(1, IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode()));
+            }
+        }
+        assertThat(autoFlush).isDone();
+        assertThatThrownBy(() -> autoFlush.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCause(refusal);
+        loop.submit(() -> {}).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(partition.storing).isNull();
+
+        // A queued manual commit behind an in-flight store fails once its own deadline elapses.
+        CompletableFuture<Void> heldStore = new CompletableFuture<>();
+        partition.storing = heldStore;
+        CompletableFuture<Void> queuedCommit = store.commit(partition, checkpoint, new CompletableFuture<>());
+        assertThatThrownBy(() -> queuedCommit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                .hasCauseInstanceOf(IggyTimeoutException.class);
+        assertThat(partition.pendingCommits).isEmpty();
+        heldStore.complete(null);
+        loop.submit(() -> {}).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        assertThat(partition.storing).isNull();
     }
 
     @Test

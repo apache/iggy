@@ -443,10 +443,10 @@ public final class PartitionReader implements AutoCloseable {
      * outcome stays unknown fails the close, which releases it in the client for a later reader. The close belongs to
      * its first caller: a cancel of the future of the first call ends the owner reads of the writes of the close, and
      * so does the end of the close budget, 10 s after the close started. Their refusal then stands, and each write of
-     * the close that was not sent yet still goes once. The close sends its writes one at a time, each bounded by the
-     * request timeout of the client. So during an outage, a close can take about one request timeout for each partition
-     * with a pending store. The leave and the stop of the reader still run. A later call completes when the close ends,
-     * and its cancel does not end the close.
+     * the close that was not sent yet still goes once. Under {@code Auto}, the close sends pending stores concurrently
+     * (up to 16 in flight), each bounded by the request timeout of the client. Under {@code OnRead}, rollback writes
+     * still run one partition at a time. The leave and the stop of the reader still run. A later call completes when
+     * the close ends, and its cancel does not end the close.
      *
      * @return a future that fails with the first failed store
      */

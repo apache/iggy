@@ -35,8 +35,10 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
@@ -98,7 +100,7 @@ public final class ConsensusSession {
     // request ids never repeat within a client.
     private final ArrayDeque<ProvedOutcome> proved = new ArrayDeque<>();
     private CompletableFuture<Void> admissionChanged = new CompletableFuture<>();
-    private CompletableFuture<Void> lineageChanged = new CompletableFuture<>();
+    private final Set<Runnable> lineageWaiters = new HashSet<>();
     private int maxPendingOperations = DEFAULT_MAX_PENDING_OPERATIONS;
     private long maxPendingBytes = DEFAULT_MAX_PENDING_OPERATION_BYTES;
     private int pendingOperations;
@@ -276,19 +278,19 @@ public final class ConsensusSession {
             long clientLow, long clientHigh, boolean keepLiveLanes, boolean endLineage, long expectedLineage) {
         ConsensusSession owner = owner();
         List<Ticket> ended;
-        CompletableFuture<Void> lineageSignal = null;
+        List<Runnable> lineageSignals = List.of();
         synchronized (owner) {
             if (owner.clientIdLow != clientLow || owner.clientIdHigh != clientHigh) {
                 return false;
             }
             ended = owner.clearIdentity(keepLiveLanes);
             if (endLineage && (expectedLineage < 0 || owner.lineage == expectedLineage)) {
-                lineageSignal = owner.advanceLineageLocked();
+                lineageSignals = owner.advanceLineageLocked();
             }
         }
         ended.forEach(Ticket::complete);
-        if (lineageSignal != null) {
-            lineageSignal.complete(null);
+        if (!lineageSignals.isEmpty()) {
+            lineageSignals.forEach(Runnable::run);
             owner.changed();
         }
         return true;
@@ -373,24 +375,24 @@ public final class ConsensusSession {
     /** Ends the lineage as a sign-in or a sign-out of the caller starts, and wakes the calls that wait for a session. */
     public void endLineage() {
         ConsensusSession owner = owner();
-        CompletableFuture<Void> lineageSignal;
+        List<Runnable> lineageSignals;
         synchronized (owner) {
-            lineageSignal = owner.advanceLineageLocked();
+            lineageSignals = owner.advanceLineageLocked();
         }
-        lineageSignal.complete(null);
+        lineageSignals.forEach(Runnable::run);
         owner.changed();
     }
 
     /** {@link #endLineage} for a sign-in of the caller, which then runs in the new lineage, see {@link #signingIn}. */
     public void beginSignIn() {
         ConsensusSession owner = owner();
-        CompletableFuture<Void> lineageSignal;
+        List<Runnable> lineageSignals;
         synchronized (owner) {
-            lineageSignal = owner.advanceLineageLocked();
+            lineageSignals = owner.advanceLineageLocked();
             owner.signInLineage = owner.lineage;
             owner.signInBegun = true;
         }
-        lineageSignal.complete(null);
+        lineageSignals.forEach(Runnable::run);
         owner.changed();
     }
 
@@ -431,25 +433,28 @@ public final class ConsensusSession {
      */
     public boolean refuseSignIn(long generation, Throwable refusal) {
         ConsensusSession owner = owner();
-        CompletableFuture<Void> lineageSignal;
+        List<Runnable> lineageSignals;
         synchronized (owner) {
             if (owner.generation != generation) {
                 return false;
             }
             owner.signInRefusal = unwrap(refusal);
             owner.refusedLineage = owner.lineage;
-            lineageSignal = owner.advanceLineageLocked();
+            lineageSignals = owner.advanceLineageLocked();
         }
-        lineageSignal.complete(null);
+        lineageSignals.forEach(Runnable::run);
         owner.changed();
         return true;
     }
 
-    private CompletableFuture<Void> advanceLineageLocked() {
+    private List<Runnable> advanceLineageLocked() {
         lineage++;
-        CompletableFuture<Void> signal = lineageChanged;
-        lineageChanged = new CompletableFuture<>();
-        return signal;
+        if (lineageWaiters.isEmpty()) {
+            return List.of();
+        }
+        List<Runnable> waiters = List.copyOf(lineageWaiters);
+        lineageWaiters.clear();
+        return waiters;
     }
 
     /**
@@ -877,11 +882,26 @@ public final class ConsensusSession {
         }
     }
 
-    /** Completes once the current lineage ends, or immediately if {@code lineage} already ended. */
-    public CompletableFuture<Void> lineageChanged(long lineage) {
+    /**
+     * Registers {@code waiter} to run when this session's lineage moves past {@code lineage}. Returns {@code false}
+     * without registering if the lineage has already changed.
+     */
+    public boolean addLineageWaiter(long lineage, Runnable waiter) {
         ConsensusSession owner = owner();
         synchronized (owner) {
-            return owner.lineage != lineage ? CompletableFuture.completedFuture(null) : owner.lineageChanged;
+            if (owner.lineage != lineage) {
+                return false;
+            }
+            owner.lineageWaiters.add(waiter);
+            return true;
+        }
+    }
+
+    /** Removes a previously registered lineage waiter. */
+    public void removeLineageWaiter(Runnable waiter) {
+        ConsensusSession owner = owner();
+        synchronized (owner) {
+            owner.lineageWaiters.remove(waiter);
         }
     }
 

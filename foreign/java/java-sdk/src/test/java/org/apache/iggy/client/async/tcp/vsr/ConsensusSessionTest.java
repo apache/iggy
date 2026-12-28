@@ -874,7 +874,13 @@ class ConsensusSessionTest {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         try {
             long lineage = session.lineage();
-            CompletableFuture<Void> signal = session.lineageChanged(lineage);
+            CompletableFuture<Void> signal = new CompletableFuture<>();
+            CompletableFuture<Void> removed = new CompletableFuture<>();
+            Runnable removedWaiter = () -> removed.complete(null);
+            assertThat(session.addLineageWaiter(lineage, () -> signal.complete(null)))
+                    .isTrue();
+            assertThat(session.addLineageWaiter(lineage, removedWaiter)).isTrue();
+            session.removeLineageWaiter(removedWaiter);
             assertThat(signal).isNotDone();
 
             var ticket = session.acquire(List.of(lane), true, VsrHeaders.HEADER_SIZE, deadline, channel.eventLoop())
@@ -887,9 +893,10 @@ class ConsensusSessionTest {
 
             assertThat(session.resetIfCurrent(identity[0], identity[1])).isTrue();
             assertThat(signal)
-                    .as("resetIfCurrent must complete lineageChanged immediately")
+                    .as("resetIfCurrent must wake lineage waiters immediately")
                     .isDone();
-            assertThat(session.lineageChanged(lineage)).isDone();
+            assertThat(removed).as("removed waiter must not be woken").isNotDone();
+            assertThat(session.addLineageWaiter(lineage, () -> {})).isFalse();
         } finally {
             session.reset();
             channel.finishAndReleaseAll();

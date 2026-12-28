@@ -19,6 +19,9 @@
 
 package org.apache.iggy.client.async.tcp;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.DefaultEventLoop;
@@ -29,21 +32,26 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.util.ResourceLeakDetector;
 import io.netty.util.concurrent.ScheduledFuture;
 import org.apache.iggy.client.ConnectionInfo;
+import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Request;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.Response;
 import org.apache.iggy.client.async.tcp.vsr.VsrFrameDecoder;
 import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
 import org.apache.iggy.cluster.ClusterNodeStatus;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.SendMessagesResponse;
+import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.BytesDeserializer;
+import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -51,7 +59,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 
+import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -59,10 +69,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -87,16 +100,36 @@ class PollRouterRerouteAndFreshnessTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
     private static ResourceLeakDetector.Level leakDetection;
+    private static Logger log;
+    private static ListAppender<ILoggingEvent> leakAppender;
 
     @BeforeAll
     static void detectEveryLeak() {
         leakDetection = ResourceLeakDetector.getLevel();
         ResourceLeakDetector.setLevel(ResourceLeakDetector.Level.PARANOID);
+        log = (Logger) LoggerFactory.getLogger(ResourceLeakDetector.class);
+        leakAppender = new ListAppender<>();
+        leakAppender.start();
+        log.addAppender(leakAppender);
     }
 
     @AfterAll
     static void restoreLeakDetection() {
-        ResourceLeakDetector.setLevel(leakDetection);
+        try {
+            System.gc();
+            // Trigger leak-detector sampling on any finalized buffers from this test class.
+            ByteBuf probe = Unpooled.directBuffer(16);
+            probe.release();
+            List<String> leaks = leakAppender.list.stream()
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .filter(msg -> msg.contains("LEAK:"))
+                    .toList();
+            assertThat(leaks).as("Netty ByteBuf leaks detected").isEmpty();
+        } finally {
+            log.detachAppender(leakAppender);
+            leakAppender.stop();
+            ResourceLeakDetector.setLevel(leakDetection);
+        }
     }
 
     @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
@@ -1027,6 +1060,160 @@ class PollRouterRerouteAndFreshnessTest {
         public CompletableFuture<Void> close() {
             closes.incrementAndGet();
             return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    @Test
+    void shouldDecodeFetchSectionsDirectlyAndReleaseWireBufferOnCancelRejectionAndMalformedBody() {
+        ByteBuf batch = BytesSerializer.toMessagesBatch(List.of(Message.of("abc")));
+        ByteBuf reply = Unpooled.directBuffer();
+        try {
+            reply.writeIntLE(2);
+            // Section 0: OK with 1 message.
+            reply.writeIntLE(0);
+            reply.writeIntLE((int) FetchedMessages.STATUS_OK);
+            reply.writeLongLE(0L);
+            reply.writeIntLE(1);
+            reply.writeLongLE(1L);
+            reply.writeLongLE(2L);
+            reply.writeLongLE(3L);
+            reply.writeLongLE(1L);
+            reply.writeIntLE(batch.readableBytes());
+            // Section 1: error status with 0 records.
+            reply.writeIntLE(1);
+            reply.writeIntLE(57);
+            reply.writeLongLE(0L);
+            reply.writeIntLE(0);
+            reply.writeLongLE(0L);
+            reply.writeLongLE(0L);
+            reply.writeLongLE(0L);
+            reply.writeLongLE(0L);
+            reply.writeIntLE(0);
+            reply.writeBytes(batch, batch.readerIndex(), batch.readableBytes());
+
+            List<FetchMessages.FetchSectionStatus> statuses = FetchMessages.readFetchSectionStatuses(reply.duplicate());
+            assertThat(statuses)
+                    .containsExactly(
+                            new FetchMessages.FetchSectionStatus(0L, FetchedMessages.STATUS_OK),
+                            new FetchMessages.FetchSectionStatus(1L, 57L));
+
+            List<ReaderTransport.DecodedSection> sections =
+                    FetchMessages.readDecodedFetchedMessages(reply, OptionalLong.of(99L));
+            assertThat(sections).hasSize(2);
+            assertThat(sections.get(0).messages()).hasSize(1);
+            assertThat(sections.get(0).messages().get(0).payload()).isEqualTo("abc".getBytes(StandardCharsets.UTF_8));
+            assertThat(sections.get(0).context())
+                    .isEqualTo(new PartitionContext(BigInteger.ONE, BigInteger.TWO, BigInteger.valueOf(3)));
+            assertThat(sections.get(0).recoveryOperationId()).isEmpty();
+            assertThat(sections.get(1).status()).isEqualTo(57L);
+            assertThat(sections.get(1).recoveryOperationId()).isEqualTo(OptionalLong.of(99L));
+            assertThat(sections.get(1).messages()).isEmpty();
+        } finally {
+            reply.release();
+            batch.release();
+        }
+
+        var state = new AsyncTcpConnection.TransientFailoverState();
+        // 1. Cancelled result releases body immediately before scheduling decode.
+        ByteBuf cancelledBody = Unpooled.directBuffer(16).writeIntLE(0);
+        CompletableFuture<List<ReaderTransport.DecodedSection>> cancelledResult = new CompletableFuture<>();
+        cancelledResult.cancel(false);
+        FetchMessages.dispatchDecodedReply(
+                null, new byte[0], state, Runnable::run, cancelledResult, cancelledBody, null);
+        assertThat(cancelledBody.refCnt()).isZero();
+
+        // 2. Executor rejection releases body and fails result with RejectedExecutionException.
+        ByteBuf rejectedBody = Unpooled.directBuffer(16).writeIntLE(0);
+        CompletableFuture<List<ReaderTransport.DecodedSection>> rejectedResult = new CompletableFuture<>();
+        FetchMessages.dispatchDecodedReply(
+                null,
+                new byte[0],
+                state,
+                task -> {
+                    throw new RejectedExecutionException("executor stopped");
+                },
+                rejectedResult,
+                rejectedBody,
+                null);
+        assertThat(rejectedBody.refCnt()).isZero();
+        assertThat(rejectedResult).isCompletedExceptionally();
+        assertThatThrownBy(rejectedResult::join).hasCauseInstanceOf(RejectedExecutionException.class);
+
+        // 3. Malformed body releases body in finally and fails result with IggyMalformedResponseException.
+        ByteBuf malformedBody = Unpooled.directBuffer(4).writeByte(1);
+        CompletableFuture<List<ReaderTransport.DecodedSection>> malformedResult = new CompletableFuture<>();
+        FetchMessages.dispatchDecodedReply(
+                null, new byte[0], state, Runnable::run, malformedResult, malformedBody, null);
+        assertThat(malformedBody.refCnt()).isZero();
+        assertThat(malformedResult).isCompletedExceptionally();
+        assertThatThrownBy(malformedResult::join).hasCauseInstanceOf(IggyMalformedResponseException.class);
+    }
+
+    @Test
+    void shouldNotReleasePooledBatchBeforeSendResolvedFinishesOnCallerCancel() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        CompletableFuture<Void> routeRequested = new CompletableFuture<>();
+        CompletableFuture<Void> releaseRoute = new CompletableFuture<>();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            int port = serverSocket.getLocalPort();
+            CompletableFuture<Void> served = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(port));
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    routeRequested.complete(null);
+                    try {
+                        releaseRoute.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException | ExecutionException | TimeoutException ignored) {
+                        // Interrupted or timed out.
+                    }
+                    return Response.success(OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, port));
+                }
+                if (request.operation() == OPERATION_SEND_MESSAGES) {
+                    return Response.committed(
+                            AsyncIggyTcpClientTransientFailoverTest.committedOperation(OPERATION_SEND_MESSAGES),
+                            1,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                return Response.success(request.operation(), Unpooled.EMPTY_BUFFER);
+            });
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(loopback.getHostAddress())
+                    .port(port)
+                    .credentials("iggy", "iggy")
+                    .requestTimeout(TIMEOUT)
+                    .heartbeatInterval(Duration.ofHours(1))
+                    .shutdownQuietPeriod(Duration.ZERO)
+                    .build();
+            try {
+                client.connect().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                client.login().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+                CompletableFuture<SendMessagesResponse> send = client.messages()
+                        .sendMessages(
+                                StreamId.of(1L),
+                                TopicId.of(1L),
+                                Partitioning.balanced(),
+                                List.of(Message.of("payload")));
+                routeRequested.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(send.cancel(false)).isTrue();
+                releaseRoute.complete(null);
+                // Follow-up send confirms the client stays healthy and no IllegalReferenceCountException occurs.
+                client.messages()
+                        .sendMessages(
+                                StreamId.of(1L),
+                                TopicId.of(1L),
+                                Partitioning.balanced(),
+                                List.of(Message.of("after-cancel")))
+                        .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } finally {
+                releaseRoute.complete(null);
+                client.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+            served.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
     }
 }

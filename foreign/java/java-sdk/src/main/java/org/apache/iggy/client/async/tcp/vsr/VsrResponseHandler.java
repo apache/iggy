@@ -36,11 +36,15 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 
@@ -62,6 +66,8 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
     private static final int REGISTER_BODY_MIN_LEN = 17;
 
     private final ConcurrentMap<Long, PendingRequest> pendingRequests = new ConcurrentHashMap<>();
+    private final ArrayDeque<WritableWaiter> writableWaiters = new ArrayDeque<>();
+    private final AtomicLong writeProgress = new AtomicLong();
     private final ConsensusSession session;
     private final IntConsumer onEviction;
     private final AtomicReference<CloseCause> closeCause = new AtomicReference<>();
@@ -70,6 +76,137 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
         this.session = session.owner();
         this.onEviction = onEviction;
         session.onChannelCreated();
+    }
+
+    public long writeProgress() {
+        return writeProgress.get();
+    }
+
+    public void noteWriteProgress() {
+        writeProgress.incrementAndGet();
+    }
+
+    /**
+     * Waits until {@code channel} becomes writable or {@code deadlineNanos} elapses. If the deadline expires while
+     * the outbound buffer made no progress, closes the channel with an {@link IggyConnectionException} wrapping the
+     * timeout so other queued requests see a lost link; on a slow but live link, fails only this waiter with the
+     * timeout and leaves the channel open.
+     */
+    public CompletableFuture<Void> awaitWritable(Channel channel, long deadlineNanos, int commandCode) {
+        if (channel.isWritable()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        Throwable closed = closedChannelError(channel);
+        if (closed != null) {
+            return CompletableFuture.failedFuture(closed);
+        }
+        long progressAtStart = writeProgress.get();
+        long bytesBeforeWritableAtStart = channel.bytesBeforeWritable();
+        CompletableFuture<Void> ready = new CompletableFuture<>();
+        WritableWaiter waiter = new WritableWaiter(ready);
+        CompletableFuture<Void> immediate = enqueueWritableWaiter(channel, waiter);
+        if (immediate != null) {
+            return immediate;
+        }
+        return scheduleWritableTimeout(
+                channel, waiter, deadlineNanos, commandCode, progressAtStart, bytesBeforeWritableAtStart);
+    }
+
+    private Throwable closedChannelError(Channel channel) {
+        CloseCause closed = closeCause.get();
+        if (closed != null) {
+            return closed.error();
+        }
+        if (!channel.isActive()) {
+            return new IggyConnectionException("Connection closed before outbound buffer became writable");
+        }
+        return null;
+    }
+
+    private CompletableFuture<Void> enqueueWritableWaiter(Channel channel, WritableWaiter waiter) {
+        synchronized (writableWaiters) {
+            Throwable closed = closedChannelError(channel);
+            if (closed != null) {
+                return CompletableFuture.failedFuture(closed);
+            }
+            if (channel.isWritable()) {
+                return CompletableFuture.completedFuture(null);
+            }
+            writableWaiters.addLast(waiter);
+            return null;
+        }
+    }
+
+    private CompletableFuture<Void> scheduleWritableTimeout(
+            Channel channel,
+            WritableWaiter waiter,
+            long deadlineNanos,
+            int commandCode,
+            long progressAtStart,
+            long bytesBeforeWritableAtStart) {
+        CompletableFuture<Void> ready = waiter.future();
+        long timeoutNanos = Math.max(0, deadlineNanos - System.nanoTime());
+        ScheduledFuture<?> timer;
+        try {
+            timer = channel.eventLoop()
+                    .schedule(
+                            () -> onWritableTimeout(
+                                    channel, waiter, commandCode, progressAtStart, bytesBeforeWritableAtStart),
+                            timeoutNanos,
+                            TimeUnit.NANOSECONDS);
+        } catch (RuntimeException error) {
+            removeWritableWaiter(waiter);
+            return CompletableFuture.failedFuture(error);
+        }
+        ready.whenComplete((ignored, error) -> {
+            timer.cancel(false);
+            if (error != null) {
+                removeWritableWaiter(waiter);
+            }
+        });
+        return ready;
+    }
+
+    private void onWritableTimeout(
+            Channel channel,
+            WritableWaiter waiter,
+            int commandCode,
+            long progressAtStart,
+            long bytesBeforeWritableAtStart) {
+        boolean removed;
+        synchronized (writableWaiters) {
+            removed = writableWaiters.remove(waiter);
+        }
+        CompletableFuture<Void> ready = waiter.future();
+        if (!removed || ready.isDone()) {
+            return;
+        }
+        IggyTimeoutException timeout =
+                new IggyTimeoutException("Timed out waiting for outbound buffer space for command code " + commandCode);
+        boolean madeProgress =
+                writeProgress.get() != progressAtStart || channel.bytesBeforeWritable() < bytesBeforeWritableAtStart;
+        if (!madeProgress) {
+            IggyConnectionException stall = new IggyConnectionException(
+                    "Outbound write stalled before command code " + commandCode + " could flush", timeout);
+            ready.completeExceptionally(stall);
+            closeChannel(channel, stall);
+        } else {
+            ready.completeExceptionally(timeout);
+        }
+    }
+
+    private void removeWritableWaiter(WritableWaiter waiter) {
+        synchronized (writableWaiters) {
+            writableWaiters.remove(waiter);
+        }
+    }
+
+    @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+        if (ctx.channel().isWritable()) {
+            drainWritableWaiters(ctx.channel(), null);
+        }
+        ctx.fireChannelWritabilityChanged();
     }
 
     public long maxResponseFrameSize(long requestId, int defaultLimit) {
@@ -349,6 +486,7 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
     }
 
     private void failPendingRequests(CloseCause cause) {
+        drainWritableWaiters(null, cause.error());
         pendingRequests.forEach((key, pending) -> {
             if (pendingRequests.remove(key, pending)) {
                 pending.failedByLink = true;
@@ -357,6 +495,35 @@ public class VsrResponseHandler extends SimpleChannelInboundHandler<ByteBuf> {
             }
         });
     }
+
+    private void drainWritableWaiters(Channel channel, Throwable error) {
+        if (error != null) {
+            List<WritableWaiter> failed;
+            synchronized (writableWaiters) {
+                if (writableWaiters.isEmpty()) {
+                    return;
+                }
+                failed = new ArrayList<>(writableWaiters);
+                writableWaiters.clear();
+            }
+            for (WritableWaiter waiter : failed) {
+                waiter.future.completeExceptionally(error);
+            }
+            return;
+        }
+        while (channel.isWritable()) {
+            WritableWaiter next;
+            synchronized (writableWaiters) {
+                next = writableWaiters.pollFirst();
+            }
+            if (next == null) {
+                return;
+            }
+            next.future.complete(null);
+        }
+    }
+
+    private record WritableWaiter(CompletableFuture<Void> future) {}
 
     public static final class PendingRequest {
         private final CompletableFuture<ByteBuf> future;

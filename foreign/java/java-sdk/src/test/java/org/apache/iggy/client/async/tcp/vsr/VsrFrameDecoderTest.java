@@ -19,8 +19,10 @@
 
 package org.apache.iggy.client.async.tcp.vsr;
 
+import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.DecoderException;
 import org.junit.jupiter.api.AfterEach;
@@ -237,6 +239,47 @@ class VsrFrameDecoderTest {
         } finally {
             wire.release();
             chunked.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void shouldReleaseCumulationAndIncomingBufferWhenCumulationAllocationThrowsOom() {
+        EmbeddedChannel oomChannel = new EmbeddedChannel(new VsrFrameDecoder());
+        oomChannel.config().setAllocator(new AbstractByteBufAllocator(false) {
+            @Override
+            public boolean isDirectBufferPooled() {
+                return false;
+            }
+
+            @Override
+            protected ByteBuf newHeapBuffer(int initialCapacity, int maxCapacity) {
+                if (initialCapacity >= VsrHeaders.HEADER_SIZE + 4096) {
+                    throw new OutOfMemoryError("simulated direct/heap exhaustion");
+                }
+                return UnpooledByteBufAllocator.DEFAULT.heapBuffer(initialCapacity, maxCapacity);
+            }
+
+            @Override
+            protected ByteBuf newDirectBuffer(int initialCapacity, int maxCapacity) {
+                throw new OutOfMemoryError("simulated direct memory exhaustion");
+            }
+        });
+        ByteBuf firstChunk = Unpooled.buffer(VsrHeaders.HEADER_SIZE, VsrHeaders.HEADER_SIZE);
+        firstChunk.writeZero(VsrHeaders.HEADER_SIZE);
+        firstChunk.setIntLE(VsrHeaders.SIZE_OFFSET, VsrHeaders.HEADER_SIZE + 4096);
+        ByteBuf secondChunk = Unpooled.buffer(64);
+        secondChunk.writeZero(64);
+        try {
+            oomChannel.writeInbound(firstChunk);
+            assertThatThrownBy(() -> oomChannel.writeInbound(secondChunk)).isInstanceOf(OutOfMemoryError.class);
+            assertThat(firstChunk.refCnt()).isZero();
+            assertThat(secondChunk.refCnt()).isZero();
+        } finally {
+            try {
+                oomChannel.finishAndReleaseAll();
+            } catch (RuntimeException | Error ignored) {
+                // Expected after simulated OOM.
+            }
         }
     }
 }

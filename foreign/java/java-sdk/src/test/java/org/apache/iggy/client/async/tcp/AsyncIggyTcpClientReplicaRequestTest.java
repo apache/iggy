@@ -218,31 +218,9 @@ class AsyncIggyTcpClientReplicaRequestTest {
                 ServerSocket backup = new ServerSocket(0, 1, loopback)) {
             int leaderPort = leader.getLocalPort();
             int backupPort = backup.getLocalPort();
-            AtomicInteger registers = new AtomicInteger();
-            CompletableFuture<Void> leaderServed = serve(leader, request -> {
-                if (request.operation() == OPERATION_REGISTER) {
-                    return Response.success(OPERATION_REGISTER, registerBody(registers.incrementAndGet()));
-                }
-                if (request.operation() == OPERATION_LOGOUT) {
-                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
-                }
-                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
-                    return Response.success(
-                            OPERATION_NON_REPLICATED, clusterMetadata(leaderPort, backupPort, leaderPort));
-                }
-                throw new IllegalStateException("Unexpected leader request: " + request);
-            });
-            // Fill the backup listen backlog so the client's TCP dial to replica 1 stays pending.
-            for (int i = 0; i < 64; i++) {
-                Socket filler = new Socket();
-                try {
-                    filler.connect(new InetSocketAddress(loopback, backupPort), 50);
-                    fillers.add(filler);
-                } catch (SocketTimeoutException queueFull) {
-                    filler.close();
-                    break;
-                }
-            }
+            CompletableFuture<Void> leaderServed = serveLeaderForReSignIn(leader, leaderPort, backupPort);
+            fillBacklog(loopback, backupPort, fillers);
+            CompletableFuture<Void> backupServed = null;
             AsyncIggyTcpClient client = client(leader);
             try {
                 client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -254,15 +232,82 @@ class AsyncIggyTcpClientReplicaRequestTest {
                 // Signing in again clears the poll router slots while the dial to replica 1 is in flight.
                 client.login().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-                assertServerError(replica, TRANSIENT_NOT_ACCEPTED);
+                drainBacklog(backup, fillers);
+                backupServed = serveBackupAfterDrain(backup, leaderPort, backupPort);
+                assertThat(replica.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)).isEqualTo(BACKUP_STATS);
             } finally {
-                for (Socket filler : fillers) {
-                    filler.close();
-                }
+                closeFillers(fillers);
                 client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }
             leaderServed.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (backupServed != null) {
+                backupServed.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
         }
+    }
+
+    private static CompletableFuture<Void> serveLeaderForReSignIn(ServerSocket leader, int leaderPort, int backupPort) {
+        AtomicInteger registers = new AtomicInteger();
+        return serve(leader, request -> {
+            if (request.operation() == OPERATION_REGISTER) {
+                return Response.success(OPERATION_REGISTER, registerBody(registers.incrementAndGet()));
+            }
+            if (request.operation() == OPERATION_LOGOUT) {
+                return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+            }
+            if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                return Response.success(OPERATION_NON_REPLICATED, clusterMetadata(leaderPort, backupPort, leaderPort));
+            }
+            throw new IllegalStateException("Unexpected leader request: " + request);
+        });
+    }
+
+    private static void fillBacklog(InetAddress loopback, int port, List<Socket> fillers) throws Exception {
+        for (int i = 0; i < 64; i++) {
+            Socket filler = new Socket();
+            try {
+                filler.connect(new InetSocketAddress(loopback, port), 50);
+                fillers.add(filler);
+            } catch (SocketTimeoutException queueFull) {
+                filler.close();
+                break;
+            }
+        }
+    }
+
+    private static void drainBacklog(ServerSocket backup, List<Socket> fillers) throws Exception {
+        int fillerCount = fillers.size();
+        closeFillers(fillers);
+        for (int i = 0; i < fillerCount; i++) {
+            try (Socket drained = backup.accept()) {
+                assertThat(drained).isNotNull();
+            }
+        }
+    }
+
+    private static void closeFillers(List<Socket> fillers) throws Exception {
+        for (Socket filler : fillers) {
+            filler.close();
+        }
+        fillers.clear();
+    }
+
+    private static CompletableFuture<Void> serveBackupAfterDrain(ServerSocket backup, int leaderPort, int backupPort) {
+        return serve(backup, request -> {
+            if (request.operation() == OPERATION_REGISTER) {
+                return Response.success(OPERATION_REGISTER, registerBody(2));
+            }
+            if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
+                return Response.success(OPERATION_NON_REPLICATED, bindBody(request));
+            }
+            if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                return Response.success(OPERATION_NON_REPLICATED, clusterMetadata(leaderPort, backupPort, leaderPort));
+            }
+            if (request.is(GET_STATS_CODE, OPERATION_NON_REPLICATED)) {
+                return Response.success(OPERATION_NON_REPLICATED, backupStats());
+            }
+            throw new IllegalStateException("Unexpected backup request: " + request);
+        });
     }
 
     private static ByteBuf backupStats() {

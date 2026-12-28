@@ -23,18 +23,15 @@ import com.dynatrace.hash4j.hashing.Hashing;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
-import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.message.BigIntegerMessageId;
 import org.apache.iggy.message.BytesMessageId;
-import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.MessageId;
-import org.apache.iggy.partition.PartitionContext;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
@@ -46,7 +43,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -537,57 +533,6 @@ class MessagesBatchWireFormatTest {
         } finally {
             direct.release();
             reencoded.release();
-        }
-    }
-
-    @Test
-    void shouldDecodeFetchSectionsDirectlyAndValidateStatusesWithoutCopyingRecords() {
-        var batch = BytesSerializer.toMessagesBatch(List.of(message(1, 10, "abc", Map.of())));
-        var reply = Unpooled.directBuffer();
-        try {
-            reply.writeIntLE(2);
-            // Section 0: OK with 1 message.
-            reply.writeIntLE(0);
-            reply.writeIntLE((int) FetchedMessages.STATUS_OK);
-            reply.writeLongLE(0L);
-            reply.writeIntLE(1);
-            reply.writeLongLE(1L);
-            reply.writeLongLE(2L);
-            reply.writeLongLE(3L);
-            reply.writeLongLE(1L);
-            reply.writeIntLE(batch.readableBytes());
-            // Section 1: error status with 0 records.
-            reply.writeIntLE(1);
-            reply.writeIntLE(57);
-            reply.writeLongLE(0L);
-            reply.writeIntLE(0);
-            reply.writeLongLE(0L);
-            reply.writeLongLE(0L);
-            reply.writeLongLE(0L);
-            reply.writeLongLE(0L);
-            reply.writeIntLE(0);
-            reply.writeBytes(batch, batch.readerIndex(), batch.readableBytes());
-
-            var statuses = BytesDeserializer.readFetchSectionStatuses(reply.duplicate());
-            assertThat(statuses)
-                    .containsExactly(
-                            new BytesDeserializer.FetchSectionStatus(0L, FetchedMessages.STATUS_OK),
-                            new BytesDeserializer.FetchSectionStatus(1L, 57L));
-
-            List<ReaderTransport.DecodedSection> sections =
-                    BytesDeserializer.readDecodedFetchedMessages(reply, OptionalLong.of(99L));
-            assertThat(sections).hasSize(2);
-            assertThat(sections.get(0).messages()).hasSize(1);
-            assertThat(sections.get(0).messages().get(0).payload()).isEqualTo("abc".getBytes(StandardCharsets.UTF_8));
-            assertThat(sections.get(0).context())
-                    .isEqualTo(new PartitionContext(BigInteger.ONE, BigInteger.TWO, BigInteger.valueOf(3)));
-            assertThat(sections.get(0).recoveryOperationId()).isEmpty();
-            assertThat(sections.get(1).status()).isEqualTo(57L);
-            assertThat(sections.get(1).recoveryOperationId()).isEqualTo(OptionalLong.of(99L));
-            assertThat(sections.get(1).messages()).isEmpty();
-        } finally {
-            reply.release();
-            batch.release();
         }
     }
 

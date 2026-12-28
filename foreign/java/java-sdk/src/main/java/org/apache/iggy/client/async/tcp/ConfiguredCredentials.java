@@ -137,19 +137,22 @@ final class ConfiguredCredentials {
         if (users == null || change.password().isEmpty() || nonMatchingUserIds.contains(targetId)) {
             return;
         }
-        CompletableFuture<Void> lookup = users.getUser(UserId.of(targetId)).handle((found, error) -> {
-            if (error == null
-                    && found.isPresent()
-                    && username.filter(found.get().username()::equals).isPresent()) {
-                configuredUserId = targetId;
-                nonMatchingUserIds.remove(targetId);
-                change.password().ifPresent(value -> password = Optional.of(value));
-            } else if (nonMatchingUserIds.size() < MAX_CACHED_NON_MATCHING_IDS) {
-                nonMatchingUserIds.add(targetId);
-            }
-            return null;
-        });
-        pendingRefresh = lookup;
+        synchronized (this) {
+            CompletableFuture<Void> previous = pendingRefresh;
+            pendingRefresh = previous.handle((ignored, err) -> null)
+                    .thenCompose(ignored -> users.getUser(UserId.of(targetId)).handle((found, error) -> {
+                        if (error == null && found.isPresent()) {
+                            if (username.filter(found.get().username()::equals).isPresent()) {
+                                configuredUserId = targetId;
+                                nonMatchingUserIds.remove(targetId);
+                                change.password().ifPresent(value -> password = Optional.of(value));
+                            } else if (nonMatchingUserIds.size() < MAX_CACHED_NON_MATCHING_IDS) {
+                                nonMatchingUserIds.add(targetId);
+                            }
+                        }
+                        return null;
+                    }));
+        }
     }
 
     record PendingReplay(AsyncTcpConnection connection, CompletableFuture<?> signIn) {}

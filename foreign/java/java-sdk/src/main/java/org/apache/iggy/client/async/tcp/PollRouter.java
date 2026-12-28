@@ -59,6 +59,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -660,9 +661,11 @@ final class PollRouter {
                 replicas.put(node.replicaId(), endpoint);
                 if (node.status() == ClusterNodeStatus.Healthy) {
                     healthyReplicas.add(endpoint);
-                    if (node.role() == ClusterNodeRole.Leader) {
-                        leader = endpoint;
-                    }
+                }
+                if (node.role() == ClusterNodeRole.Leader
+                        && (node.status() == ClusterNodeStatus.Healthy
+                                || node.status() == ClusterNodeStatus.Maintenance)) {
+                    leader = endpoint;
                 }
             }
         }
@@ -1205,10 +1208,18 @@ final class PollRouter {
                 lookupKey = new RouteLookupKey(poll.key, generation);
                 CompletableFuture<Route> inFlight = routeLookups.get(lookupKey);
                 if (inFlight != null) {
-                    return beforeDeadline(inFlight, poll.deadline).whenComplete((ignored, error) -> {
-                        if (error != null && rosterSize == 0) {
+                    return beforeDeadline(inFlight, poll.deadline).exceptionallyCompose(error -> {
+                        if (rosterSize == 0) {
                             poll.terminalRoutingRefusal = true;
+                            return CompletableFuture.failedFuture(error);
                         }
+                        Throwable cause = unwrap(error);
+                        if (cause instanceof IggyTimeoutException || cause instanceof CancellationException) {
+                            // A leader-specific timeout or cancel must not look like a lost link to followers,
+                            // which would make them unshareable or fail a committing read before its own deadline.
+                            return CompletableFuture.failedFuture(notAccepted());
+                        }
+                        return CompletableFuture.failedFuture(error);
                     });
                 }
                 leaderFuture = new CompletableFuture<>();
@@ -1683,8 +1694,8 @@ final class PollRouter {
         return confirmNamespaceMiss(link, believedBefore, poll, exchange);
     }
 
-    private synchronized boolean hasMultipleReplicas() {
-        return replicas.size() > 1;
+    private boolean hasMultipleReplicas() {
+        return rosterSize > 1;
     }
 
     private synchronized Slot slotFor(ConnectionInfo endpoint) {

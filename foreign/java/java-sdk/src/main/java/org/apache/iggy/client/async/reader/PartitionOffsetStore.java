@@ -22,6 +22,7 @@ package org.apache.iggy.client.async.reader;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.exception.IggyTimeoutException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.PollOptions;
@@ -128,8 +129,9 @@ final class PartitionOffsetStore {
     private static void failQueuedCommits(Partition partition, Throwable error) {
         while (!partition.pendingCommits.isEmpty()) {
             PendingCommit pending = partition.pendingCommits.pollFirst();
-            pending.result.completeExceptionally(error);
-            pending.callerFuture.completeExceptionally(error);
+            pending.cancelTimeout();
+            pending.result().completeExceptionally(error);
+            pending.callerFuture().completeExceptionally(error);
         }
     }
 
@@ -143,10 +145,32 @@ final class PartitionOffsetStore {
             return CompletableFuture.completedFuture(null);
         }
         CompletableFuture<Void> result = new CompletableFuture<>();
-        long deadlineNanos = System.nanoTime() + commitOwnerReadBudgetNanos;
-        partition.pendingCommits.addLast(
-                new PendingCommit(checkpoint, partition.generation, callerFuture, result, deadlineNanos));
+        long budgetNanos = Math.max(0L, commitOwnerReadBudgetNanos);
+        long deadlineNanos = System.nanoTime() + budgetNanos;
+        PendingCommit pending =
+                new PendingCommit(checkpoint, partition.generation, callerFuture, result, deadlineNanos);
+        partition.pendingCommits.addLast(pending);
         scheduleOrDrain(partition);
+        if (partition.pendingCommits.contains(pending)) {
+            try {
+                pending.setTimeout(loop.schedule(
+                        () -> {
+                            if (partition.pendingCommits.remove(pending)) {
+                                Throwable error = pending.callerFuture().isCancelled()
+                                        ? new CancellationException()
+                                        : new IggyTimeoutException(
+                                                "Timed out waiting to store offset for partition " + partition.id);
+                                pending.result().completeExceptionally(error);
+                            }
+                        },
+                        Math.max(0L, deadlineNanos - System.nanoTime()),
+                        TimeUnit.NANOSECONDS));
+            } catch (RejectedExecutionException closedReader) {
+                if (partition.pendingCommits.remove(pending)) {
+                    pending.result().completeExceptionally(closedError());
+                }
+            }
+        }
         return result;
     }
 
@@ -396,35 +420,45 @@ final class PartitionOffsetStore {
         long targetGeneration = 0;
         while (!partition.pendingCommits.isEmpty()) {
             PendingCommit next = partition.pendingCommits.peekFirst();
-            if (next.callerFuture.isCancelled()) {
+            if (next.callerFuture().isCancelled()) {
                 partition.pendingCommits.pollFirst();
-                next.result.completeExceptionally(new CancellationException());
+                next.cancelTimeout();
+                next.result().completeExceptionally(new CancellationException());
                 continue;
             }
-            if (batch != null && next.generation != targetGeneration) {
+            if (System.nanoTime() - next.deadlineNanos() >= 0) {
+                partition.pendingCommits.pollFirst();
+                next.cancelTimeout();
+                next.result()
+                        .completeExceptionally(new IggyTimeoutException(
+                                "Timed out waiting to store offset for partition " + partition.id));
+                continue;
+            }
+            if (batch != null && next.generation() != targetGeneration) {
                 break;
             }
             partition.pendingCommits.pollFirst();
+            next.cancelTimeout();
             Throwable invalidReason = validateQueuedCommit(partition, next);
             if (invalidReason != null) {
-                next.result.completeExceptionally(invalidReason);
+                next.result().completeExceptionally(invalidReason);
                 continue;
             }
-            if (partition.isAtOrBelowCommitted(next.checkpoint.offset())) {
-                next.result.complete(null);
+            if (partition.isAtOrBelowCommitted(next.checkpoint().offset())) {
+                next.result().complete(null);
                 continue;
             }
             if (batch == null) {
                 batch = new ArrayList<>();
-                targetGeneration = next.generation;
+                targetGeneration = next.generation();
                 highest = next;
-                batchDeadlineNanos = next.deadlineNanos;
+                batchDeadlineNanos = next.deadlineNanos();
             } else {
-                if (next.checkpoint.offset().compareTo(highest.checkpoint.offset()) > 0) {
+                if (next.checkpoint().offset().compareTo(highest.checkpoint().offset()) > 0) {
                     highest = next;
                 }
-                if (next.deadlineNanos - batchDeadlineNanos > 0) {
-                    batchDeadlineNanos = next.deadlineNanos;
+                if (next.deadlineNanos() - batchDeadlineNanos > 0) {
+                    batchDeadlineNanos = next.deadlineNanos();
                 }
             }
             batch.add(next);
@@ -433,7 +467,7 @@ final class PartitionOffsetStore {
             return false;
         }
         List<PendingCommit> merged = batch;
-        Checkpoint target = highest.checkpoint;
+        Checkpoint target = highest.checkpoint();
         long generation = targetGeneration;
         long deadline = batchDeadlineNanos;
         BooleanSupplier retries =
@@ -459,21 +493,22 @@ final class PartitionOffsetStore {
                     ? new IggyServerException(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode())
                     : invalid("This reader does not read partition " + partition.id);
         }
-        if (partition.generation != commit.generation) {
+        if (partition.generation != commit.generation()) {
             return partition.ungranted
                     ? new IggyServerException(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode())
                     : invalid("Partition " + partition.id + " moved to a new generation before commit");
         }
-        if (!partition.delivered(commit.checkpoint)) {
-            return invalid(
-                    "This reader did not deliver " + commit.checkpoint + " in the current generation of its partition");
+        if (!partition.delivered(commit.checkpoint())) {
+            return invalid("This reader did not deliver "
+                    + commit.checkpoint()
+                    + " in the current generation of its partition");
         }
         return null;
     }
 
     private static boolean anyUncancelled(List<PendingCommit> batch) {
         for (PendingCommit commit : batch) {
-            if (!commit.callerFuture.isCancelled()) {
+            if (!commit.callerFuture().isCancelled()) {
                 return true;
             }
         }
@@ -497,7 +532,7 @@ final class PartitionOffsetStore {
             }
             gate.complete(null);
             for (PendingCommit commit : batch) {
-                complete(commit.result, error);
+                complete(commit.result(), error);
             }
             drainPartition(partition);
         };
@@ -506,7 +541,7 @@ final class PartitionOffsetStore {
         } catch (RejectedExecutionException closedReader) {
             gate.complete(null);
             for (PendingCommit commit : batch) {
-                complete(commit.result, error);
+                complete(commit.result(), error);
             }
         }
     }
@@ -520,9 +555,12 @@ final class PartitionOffsetStore {
                 .orElse(0L);
         CompletableFuture<Void> gate = new CompletableFuture<>();
         partition.storing = gate;
+        long autoDeadlineNanos = System.nanoTime() + Math.max(0L, commitOwnerReadBudgetNanos);
+        BooleanSupplier boundedRetries =
+                () -> autoStore.retries().getAsBoolean() && System.nanoTime() - autoDeadlineNanos < 0;
         CompletableFuture<Void> write;
         try {
-            write = owned(partition, checkpoint.offset(), context, ReaderTransport::store, autoStore.retries())
+            write = owned(partition, checkpoint.offset(), context, ReaderTransport::store, boundedRetries)
                     .exceptionallyCompose(error -> releaseUnknown(transport, error));
         } catch (RuntimeException error) {
             finishAutoStore(partition, gate, autoStore.waiters(), checkpoint, generation, sinceStore, error);
@@ -646,12 +684,56 @@ final class PartitionOffsetStore {
         }
     }
 
-    record PendingCommit(
-            Checkpoint checkpoint,
-            long generation,
-            CompletableFuture<Void> callerFuture,
-            CompletableFuture<Void> result,
-            long deadlineNanos) {}
+    static final class PendingCommit {
+        private final Checkpoint checkpoint;
+        private final long generation;
+        private final CompletableFuture<Void> callerFuture;
+        private final CompletableFuture<Void> result;
+        private final long deadlineNanos;
+        private ScheduledFuture<?> timeout;
+
+        PendingCommit(
+                Checkpoint checkpoint,
+                long generation,
+                CompletableFuture<Void> callerFuture,
+                CompletableFuture<Void> result,
+                long deadlineNanos) {
+            this.checkpoint = checkpoint;
+            this.generation = generation;
+            this.callerFuture = callerFuture;
+            this.result = result;
+            this.deadlineNanos = deadlineNanos;
+        }
+
+        Checkpoint checkpoint() {
+            return checkpoint;
+        }
+
+        long generation() {
+            return generation;
+        }
+
+        CompletableFuture<Void> callerFuture() {
+            return callerFuture;
+        }
+
+        CompletableFuture<Void> result() {
+            return result;
+        }
+
+        long deadlineNanos() {
+            return deadlineNanos;
+        }
+
+        void setTimeout(ScheduledFuture<?> timeout) {
+            this.timeout = timeout;
+        }
+
+        void cancelTimeout() {
+            cancel(timeout);
+            timeout = null;
+        }
+    }
 
     static final class PendingAutoStore {
         private BooleanSupplier retries;

@@ -30,7 +30,6 @@ import org.apache.iggy.serde.CommandCode;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -56,8 +55,8 @@ final class RouteWatch {
     static final int MAX_PROBES_PER_TICK = 16;
 
     private final ConcurrentHashMap<ConnectionInfo, AtomicLong> primaryReplies = new ConcurrentHashMap<>();
-    private final Set<WatchedWrite> watched = new HashSet<>();
-    private ScheduledFuture<?> timer;
+    private final Set<WatchedWrite> watched = ConcurrentHashMap.newKeySet();
+    private volatile ScheduledFuture<?> timer;
     private volatile long idleMaxNanos = ROUTE_IDLE_MAX_NANOS;
     private volatile long progressIntervalNanos = ROUTE_PROGRESS_INTERVAL_NANOS;
     private volatile long maxJitterNanos = DEFAULT_PROBE_JITTER_NANOS;
@@ -140,15 +139,13 @@ final class RouteWatch {
         }
         long delay = nextDelayNanos();
         WatchedWrite entry = new WatchedWrite(poll, route, exchange, nowNanos() + delay);
-        synchronized (this) {
-            watched.add(entry);
-            scheduleLocked(prober, eventLoop, delay);
+        watched.add(entry);
+        if (timer == null) {
+            synchronized (this) {
+                scheduleLocked(prober, eventLoop, delay);
+            }
         }
-        exchange.whenComplete((ignored, error) -> unwatch(entry));
-    }
-
-    private synchronized void unwatch(WatchedWrite entry) {
-        watched.remove(entry);
+        exchange.whenComplete((ignored, error) -> watched.remove(entry));
     }
 
     private long nextDelayNanos() {
@@ -211,7 +208,19 @@ final class RouteWatch {
             }
         }
         for (WatchedWrite entry : due) {
-            prober.probe(entry.poll, entry.route, entry.exchange).whenComplete((moved, error) -> {
+            CompletableFuture<Boolean> probe;
+            try {
+                probe = prober.probe(entry.poll, entry.route, entry.exchange);
+            } catch (RuntimeException | Error error) {
+                synchronized (this) {
+                    entry.probing = false;
+                    if (entry.done()) {
+                        watched.remove(entry);
+                    }
+                }
+                continue;
+            }
+            probe.whenComplete((moved, error) -> {
                 synchronized (this) {
                     entry.probing = false;
                     if (Boolean.TRUE.equals(moved) || entry.done()) {
@@ -241,8 +250,13 @@ final class RouteWatch {
         CompletableFuture<?>[] probes = new CompletableFuture<?>[targets.size()];
         for (int index = 0; index < targets.size(); index++) {
             ConnectionInfo target = targets.get(index);
-            probes[index] = linkFor.apply(target)
-                    .thenCompose(source -> {
+            CompletableFuture<AsyncTcpConnection> link;
+            try {
+                link = linkFor.apply(target);
+            } catch (RuntimeException error) {
+                link = CompletableFuture.failedFuture(error);
+            }
+            probes[index] = link.thenCompose(source -> {
                         boolean byEpoch = (source.protocolVersion() & VsrRequestEncoder.ROUTES_BY_EPOCH) != 0;
                         int command = (byEpoch
                                         ? CommandCode.Messages.GET_PARTITION_EPOCH_ROUTE

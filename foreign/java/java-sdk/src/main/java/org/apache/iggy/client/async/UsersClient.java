@@ -196,9 +196,11 @@ public interface UsersClient {
     /**
      * Change the password of the user identified by the given userId.
      *
-     * <p>Changing the signed-in user's password updates the credentials kept for automatic sign-in. In a personal
-     * access token session, changing a password by an unverified numeric user ID checks the username with
-     * {@link #getUser(UserId)} in the background without delaying this reply.
+     * <p>In a password session, changing the signed-in user's password updates the credentials kept for automatic
+     * sign-in and future {@code login()} calls. In a personal access token session, automatic sign-in keeps using the
+     * token and only the builder-configured credentials used by {@code login()} are updated; changing a password by an
+     * unverified numeric user ID checks the username with {@link #getUser(UserId)} in the background without delaying
+     * this reply.
      *
      * @param userId The ID of the user whose password should be changed.
      * @param currentPassword The current password of the user

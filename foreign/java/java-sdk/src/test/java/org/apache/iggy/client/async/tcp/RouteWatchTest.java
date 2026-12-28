@@ -168,11 +168,63 @@ class RouteWatchTest {
     void shouldApplyJitterWithinConfiguredBound() {
         Duration maxJitter = Duration.ofMillis(400);
         watch.configure(Duration.ofSeconds(5), INTERVAL, maxJitter, clock::get);
-        RoutedPoll poll = write();
-        watch.watch(router, poll, current, poll.activeExchange, channel::eventLoop);
-        long delay = channel.runScheduledPendingTasks();
-        assertThat(delay).isBetween(INTERVAL.toNanos(), INTERVAL.plus(maxJitter).toNanos());
-        poll.activeExchange.cancel(false);
+        boolean sawAboveBase = false;
+        for (int attempt = 0; attempt < 20; attempt++) {
+            watch.stop();
+            RoutedPoll poll = write();
+            watch.watch(router, poll, current, poll.activeExchange, channel::eventLoop);
+            long delay = channel.runScheduledPendingTasks();
+            assertThat(delay)
+                    .isBetween(INTERVAL.toNanos(), INTERVAL.plus(maxJitter).toNanos());
+            if (delay > INTERVAL.toNanos()) {
+                sawAboveBase = true;
+            }
+            poll.activeExchange.cancel(false);
+        }
+        assertThat(sawAboveBase)
+                .as("jitter must schedule at least one probe strictly above the base interval")
+                .isTrue();
+    }
+
+    @Test
+    void shouldContinueProbingWhenAProbeOrLinkLookupThrowsSynchronously() {
+        AtomicInteger attempts = new AtomicInteger();
+        RouteWatch.ProbeAction prober = (poll, sentRoute, exchange) -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new IllegalStateException("synchronous probe failure");
+            }
+            return CompletableFuture.completedFuture(false);
+        };
+        RoutedPoll first = write();
+        RoutedPoll second = write();
+        watch.watch(prober, first, current, first.activeExchange, channel::eventLoop);
+        watch.watch(prober, second, current, second.activeExchange, channel::eventLoop);
+
+        clock.set(INTERVAL.toNanos());
+        channel.advanceTimeBy(INTERVAL.toNanos(), TimeUnit.NANOSECONDS);
+        channel.runScheduledPendingTasks();
+        assertThat(attempts).hasValue(2);
+
+        // The entry whose first probe threw must have its probing flag cleared so the next tick probes it again.
+        clock.addAndGet(INTERVAL.toNanos());
+        channel.advanceTimeBy(INTERVAL.toNanos(), TimeUnit.NANOSECONDS);
+        channel.runScheduledPendingTasks();
+        assertThat(attempts).hasValue(4);
+
+        // probeReplicas must convert a synchronous linkFor failure into a completed-false probe without throwing.
+        CompletableFuture<Boolean> probed = RouteWatch.probeReplicas(
+                List.of(new ConnectionInfo("127.0.0.1", 8091), new ConnectionInfo("127.0.0.1", 8092)),
+                first,
+                current,
+                Long.MAX_VALUE,
+                target -> {
+                    throw new IllegalStateException("session id not ready");
+                },
+                (source, decoded) -> true);
+        assertThat(probed).isCompletedWithValue(false);
+
+        first.activeExchange.cancel(false);
+        second.activeExchange.cancel(false);
     }
 
     private static RoutedPoll write() {
