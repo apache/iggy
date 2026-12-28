@@ -1,0 +1,137 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! One sign-in: the random values that tie its steps together, and the reasons
+//! to refuse it.
+
+use server_common::crypto;
+use thiserror::Error;
+
+/// Length of the state, the nonce and the PKCE verifier. 43 alphanumeric
+/// characters hold 256 random bits and are the shortest verifier that RFC
+/// 7636 allows.
+const RANDOM_LEN: usize = 43;
+
+/// The values that tie a callback to the browser that started the sign-in.
+pub(super) struct LoginAttempt {
+    pub state: String,
+    pub nonce: String,
+    pub verifier: String,
+}
+
+/// Why a sign-in failed. The UI gets the code, and the log has the details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub(super) enum SignInError {
+    #[error("the sign-in expired or was started in another browser")]
+    LoginExpired,
+    #[error("the user or a policy of the provider denied the sign-in")]
+    ProviderDenied,
+    #[error("the provider cannot be reached or is not usable")]
+    ProviderUnavailable,
+    #[error("the provider refused the request")]
+    ProviderRejected,
+    #[error("the ID token is not valid")]
+    InvalidIdToken,
+    #[error("a required claim is missing or has another value")]
+    ClaimNotAllowed,
+    #[error("the provider did not verify the email address")]
+    EmailNotVerified,
+    #[error("the username claim is missing")]
+    UsernameMissing,
+    #[error("the username claim is too long")]
+    UsernameTooLong,
+    #[error("no iggy user may sign in with this identity")]
+    UserNotAllowed,
+    #[error("this node cannot sign users in right now")]
+    ServerUnavailable,
+}
+
+impl LoginAttempt {
+    pub fn random() -> Self {
+        let random = || crypto::generate_secret(RANDOM_LEN..RANDOM_LEN + 1);
+        Self {
+            state: random(),
+            nonce: random(),
+            verifier: random(),
+        }
+    }
+
+    pub fn to_cookie(&self) -> String {
+        format!("{}.{}.{}", self.state, self.nonce, self.verifier)
+    }
+
+    pub fn from_cookie(value: &str) -> Option<Self> {
+        let mut parts = value.split('.').map(|part| {
+            (part.len() == RANDOM_LEN && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+                .then(|| part.to_owned())
+        });
+        let attempt = Self {
+            state: parts.next()??,
+            nonce: parts.next()??,
+            verifier: parts.next()??,
+        };
+        parts.next().is_none().then_some(attempt)
+    }
+}
+
+impl SignInError {
+    /// Stable: the web UI maps each code to a message.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::LoginExpired => "login_expired",
+            Self::ProviderDenied => "provider_denied",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderRejected => "provider_rejected",
+            Self::InvalidIdToken => "invalid_id_token",
+            Self::ClaimNotAllowed => "claim_not_allowed",
+            Self::EmailNotVerified => "email_not_verified",
+            Self::UsernameMissing => "username_missing",
+            Self::UsernameTooLong => "username_too_long",
+            Self::UserNotAllowed => "user_not_allowed",
+            Self::ServerUnavailable => "server_unavailable",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_random_attempt_when_read_from_its_cookie_should_be_the_same() {
+        let attempt = LoginAttempt::random();
+        assert_ne!(attempt.state, attempt.nonce);
+        assert_ne!(attempt.nonce, attempt.verifier);
+        let read = LoginAttempt::from_cookie(&attempt.to_cookie()).expect("a cookie it wrote");
+        assert_eq!(read.to_cookie(), attempt.to_cookie());
+    }
+
+    #[test]
+    fn given_malformed_login_cookie_when_reading_should_refuse() {
+        let part = "a".repeat(RANDOM_LEN);
+        for value in [
+            String::new(),
+            "..".to_owned(),
+            format!("{part}.{part}"),
+            format!("{part}.{part}.{part}.{part}"),
+            format!("{part}.{part}.{}", &part[1..]),
+            format!("{part}.{part}.{}-", &part[1..]),
+        ] {
+            assert!(LoginAttempt::from_cookie(&value).is_none(), "{value:?}");
+        }
+    }
+}

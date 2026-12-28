@@ -2342,6 +2342,7 @@ pub(in crate::http) mod tests {
             session_liveness: Rc::default(),
             shard,
             jwt: prepared.jwt,
+            oidc: prepared.oidc,
             server_config: config,
             sessions: RefCell::default(),
             registrations: RegistrationBarrier::default(),

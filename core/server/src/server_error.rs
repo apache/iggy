@@ -1035,6 +1035,12 @@ pub enum ServerError {
     /// The server could not print the list of config environment variables.
     #[error("Failed to list config environment variables")]
     ListConfigEnvVars(#[source] std::io::Error),
+    /// Boot could not set up single sign-on from `[http.oidc]`.
+    #[error("failed to set up http.oidc: {reason}")]
+    OidcSetup {
+        /// Why single sign-on cannot be served.
+        reason: String,
+    },
     /// Boot could not build the HTTP client of the external auth provider.
     #[error("failed to build the external auth HTTP client: {reason}")]
     ExternalAuthClient {

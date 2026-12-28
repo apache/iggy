@@ -1,0 +1,101 @@
+---
+title: Single Sign-On
+description: "Sign in to the embedded Web UI through any OpenID Connect provider, such as Okta, Microsoft Entra ID, Keycloak or Google."
+---
+
+On master (edge builds), the server can sign users in to the embedded [Web UI](/docs/web_ui/start) through an OpenID Connect provider. It is off by default, and password sign-in keeps working beside it.
+
+The provider only proves who signs in. The user must already exist in Iggy, and their permissions stay in Iggy. The server does not create users, and it does not read permissions from the provider.
+
+The sign-in button of the Web UI comes in a later change. Until then, open `<public_url>/auth/login` to start a sign-in. The current Web UI does not pick up the finished session yet.
+
+## Set it up
+
+1. Register a web application at the provider. Set its redirect URL to `<public_url>/auth/callback`, for example `https://iggy.example.com/auth/callback`.
+2. Create an Iggy user for each person, named exactly like the claim that `username_claim` selects. The user must be active. The root user cannot sign in this way.
+3. Configure the server:
+
+```toml
+[http]
+web_ui = true
+
+[http.oidc]
+enabled = true
+display_name = "Okta"
+issuer = "https://example.okta.com"
+client_id = "0oa1b2c3d4"
+public_url = "https://iggy.example.com"
+username_claim = "email"
+```
+
+Set the client secret with `IGGY_HTTP_OIDC_CLIENT_SECRET` rather than in the file. Leave it empty for a public client. The server uses PKCE in both cases.
+
+The server reads endpoints and signing keys from `<issuer>/.well-known/openid-configuration` at the first sign-in, so an outage of the provider does not stop the server from starting. See [`[http.oidc]`](/docs/server/configuration#httpoidc) for every key.
+
+## Choose the username claim
+
+The value of the claim must equal an Iggy username. Usernames are case-sensitive, so `Ana@example.com` does not match `ana@example.com`. They hold at most 50 bytes, and a longer value is refused. Choose a shorter claim in that case.
+
+With `username_claim = "email"`, the provider must also send `email_verified = true`. With any other claim, make sure that users cannot edit its value at the provider. Someone who can set it to the name of another Iggy user can sign in as that user.
+
+If the ID token lacks a claim that the server needs, the server asks the UserInfo endpoint of the provider for it.
+
+| Provider | Notes |
+| --- | --- |
+| Google | `issuer = "https://accounts.google.com"`. To accept one Google Workspace domain only, add `required_claims = { hd = "example.com" }`. |
+| Keycloak | `issuer = "https://<host>/realms/<realm>"`. |
+| Microsoft Entra ID | Use the issuer of your tenant, `https://login.microsoftonline.com/<tenant-id>/v2.0`. The shared `common` and `organizations` issuers do not work. Entra normally sends no `email_verified`, so select another claim, such as `oid`, which never changes. |
+
+`required_claims` restricts who may sign in at all. Every listed claim must be present with the given value, and a list, such as `groups`, must contain it. It can only be set in the config file.
+
+The provider must sign ID tokens with an RSA key, or with an EC key for `ES256` or `ES384`, and name the key in the `kid` header.
+
+## Sessions
+
+A finished sign-in gives the Web UI a normal Iggy access token, which lasts for `http.jwt.access_token_expiry`. It cannot be refreshed. A user whom the provider disabled can therefore keep using Iggy until the token expires. To end the access at once, deactivate the Iggy user.
+
+Because of this, the server does not start with single sign-on enabled and `access_token_expiry` set to never expire.
+
+Disabling a user at the provider does not revoke other credentials of the Iggy user. The password still works, and so does a personal access token, which the user can create after a single sign-on too. Deactivate or delete the Iggy user when a person leaves.
+
+## Clusters
+
+Any node can serve any step of a sign-in. Point `public_url` at your load balancer, and give every node the same `[http.oidc]` section.
+
+The nodes need a shared JWT key: set `http.jwt.encoding_secret` to the same value on every node, or enable `cluster.auth`. Without one, the server does not start with single sign-on enabled. The server cannot detect nodes with different keys, which make sign-ins fail at random.
+
+A node looks the user up in the metadata that it has applied, as it does for a password. A node that lags behind can refuse a new user, or accept a user who was just deactivated, until it applies the change.
+
+Upgrade every node before you enable single sign-on. An older node does not know that these tokens cannot be refreshed, and refreshes them.
+
+## Routes
+
+| Route | Purpose |
+| --- | --- |
+| `GET /auth/login` | Stores a login attempt in a cookie and redirects to the provider. |
+| `GET /auth/callback` | Verifies the user, stores the access token in a cookie for 60 seconds and redirects to `/ui`. |
+| `POST /auth/session` | Returns the access token to the Web UI, in the shape of `POST /users/login`, and clears the cookie. Answers 401 without that cookie, and 403 to a page of another origin. |
+
+The cookies are `HttpOnly`, and `Secure` when `public_url` uses `https`. A sign-in must start at `public_url`, because the browser returns the login cookie only to the host that set it. `/ui/config.json` gives the full login URL.
+
+Serve the Web UI over HTTPS, either with [`[http.tls]`](/docs/server/configuration#httptls) or behind a proxy that terminates TLS. Plain HTTP exposes the access token to the network.
+
+Single sign-on covers the embedded Web UI only. The standalone Web UI image, the CLI and the SDKs sign in as before.
+
+## Troubleshooting
+
+A failed sign-in returns to `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens.
+
+| Code | Meaning |
+| --- | --- |
+| `login_expired` | The sign-in took longer than 10 minutes, was started in another browser or tab, or did not start at `public_url`. |
+| `provider_denied` | The user cancelled, or a policy of the provider refused the sign-in. |
+| `provider_unavailable` | The provider cannot be reached, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. |
+| `provider_rejected` | The provider refused the request. Check the client ID, the client secret and the redirect URL. |
+| `invalid_id_token` | The ID token failed a check, such as its signature, audience or expiry. Check the clocks of both sides. |
+| `claim_not_allowed` | A claim of `required_claims` is missing or has another value. |
+| `email_not_verified` | The provider did not send `email_verified = true`. |
+| `username_missing` | The ID token and UserInfo lack the claim that `username_claim` selects. |
+| `username_too_long` | The claim is longer than 50 bytes. |
+| `user_not_allowed` | No active Iggy user has this name, or it is the root user. |
+| `server_unavailable` | This node cannot sign users in right now. Try again. |

@@ -207,6 +207,32 @@ impl JwtManager {
         cluster_uid: u128,
         expires_at_secs: u64,
     ) -> Result<GeneratedToken, IggyError> {
+        self.sign(user_id, credential, cluster_uid, expires_at_secs, false)
+    }
+
+    /// Issue an access token for a single sign-on. The refresh route refuses
+    /// it, so a user whom the provider disabled loses access when it expires.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IggyError::CannotGenerateJwt`] if signing fails.
+    pub fn generate_sso(
+        &self,
+        user_id: UserId,
+        credential: CredentialProof,
+        cluster_uid: u128,
+    ) -> Result<GeneratedToken, IggyError> {
+        self.sign(user_id, credential, cluster_uid, u64::MAX, true)
+    }
+
+    fn sign(
+        &self,
+        user_id: UserId,
+        credential: CredentialProof,
+        cluster_uid: u128,
+        expires_at_secs: u64,
+        sso: bool,
+    ) -> Result<GeneratedToken, IggyError> {
         let header = Header::new(self.algorithm);
         let iat = IggyTimestamp::now().to_secs();
         let expiry_secs = match self.access_token_expiry {
@@ -231,6 +257,7 @@ impl JwtManager {
         let claims = SelfIssuedClaims {
             claims,
             cluster_uid: Uuid::from_u128(cluster_uid),
+            sso,
         };
         let access_token = encode(&header, &claims, &self.encoding_key)
             .map_err(|_| IggyError::CannotGenerateJwt)?;
@@ -339,6 +366,7 @@ impl JwtManager {
         Ok(VerifiedToken {
             jti: claims.jti,
             exp: claims.exp,
+            sso: false,
             subject: TokenSubject::TrustedIssuer(Arc::clone(issuer)),
         })
     }
@@ -347,17 +375,23 @@ impl JwtManager {
     /// refusing any token minted by a trusted external issuer: those carry
     /// their own lifecycle (the issuer controls their `exp`), so exchanging one
     /// for a self-issued token would mint a bearer that outlives the external
-    /// grant. Mirrors the legacy `JwtManager::refresh_token` reject.
+    /// grant. Mirrors the legacy `JwtManager::refresh_token` reject. A token
+    /// from a single sign-on is refused for the same reason.
     ///
     /// # Errors
     ///
-    /// Returns [`IggyError::InvalidAccessToken`] for a trusted-issuer token, or
-    /// whatever [`Self::decode`] returns for an otherwise invalid one.
+    /// Returns [`IggyError::InvalidAccessToken`] for a trusted-issuer or
+    /// single sign-on token, or whatever [`Self::decode`] returns for an otherwise invalid one.
     pub async fn decode_for_refresh(
         &self,
         token: &str,
     ) -> Result<(UserId, CredentialProof, u128), IggyError> {
-        match self.decode(token).await?.subject {
+        let verified = self.decode(token).await?;
+        if verified.sso {
+            debug!("refusing to refresh a single sign-on token");
+            return Err(IggyError::InvalidAccessToken);
+        }
+        match verified.subject {
             TokenSubject::Account {
                 user_id,
                 credential,
@@ -370,6 +404,22 @@ impl JwtManager {
         }
     }
 
+    /// Verify a token that [`Self::generate_sso`] issued on any node, and
+    /// return the account it names with its expiry in Unix seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IggyError::Unauthenticated`] for any other token.
+    pub fn decode_sso(&self, token: &str) -> Result<(UserId, u64), IggyError> {
+        let verified = self.decode_self_issued(token)?;
+        match verified.subject {
+            TokenSubject::Account { user_id, .. } if verified.sso => Ok((user_id, verified.exp)),
+            TokenSubject::Account { .. } | TokenSubject::TrustedIssuer(_) => {
+                Err(IggyError::Unauthenticated)
+            }
+        }
+    }
+
     /// Self-issued HS256 verify against the configured secret and validation.
     /// The synchronous common path shared by the fast path and by every
     /// trusted-issuer classification miss.
@@ -377,6 +427,7 @@ impl JwtManager {
         let SelfIssuedClaims {
             claims,
             cluster_uid,
+            sso,
         } = decode::<SelfIssuedClaims>(token, &self.decoding_key, &self.validation)
             .map(|data| data.claims)
             .map_err(|_| IggyError::Unauthenticated)?;
@@ -390,6 +441,7 @@ impl JwtManager {
         Ok(VerifiedToken {
             jti: claims.jti,
             exp: claims.exp,
+            sso,
             subject: TokenSubject::Account {
                 user_id,
                 cluster_uid: cluster_uid.as_u128(),
@@ -546,6 +598,10 @@ struct SelfIssuedClaims {
     #[serde(flatten)]
     claims: JwtClaims,
     cluster_uid: Uuid,
+    /// Set on a token from a single sign-on. A server from before this claim
+    /// ignores it and would refresh the token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sso: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -580,6 +636,8 @@ struct JwtClaims {
 pub(in crate::http) struct VerifiedToken {
     pub jti: String,
     pub exp: u64,
+    /// Whether a single sign-on issued the token.
+    pub sso: bool,
     pub subject: TokenSubject,
 }
 
@@ -795,6 +853,43 @@ mod tests {
         assert!(
             manager.decode(&token).await.is_err(),
             "a validly signed token that names no account must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_sso_token_when_refreshing_should_refuse_it_but_accept_it_as_bearer() {
+        let manager = JwtManager::build(&config("0 s", "5 s"), None).expect("builds");
+        let credential = CredentialProof::account(USER_CREATED_AT_MICROS, ACCESS_REVISION);
+        let token = manager
+            .generate_sso(USER_ID, credential, CLUSTER_UID)
+            .expect("issues");
+
+        assert!(manager.decode(&token.access_token).await.is_ok());
+        assert!(matches!(
+            manager.decode_for_refresh(&token.access_token).await,
+            Err(IggyError::InvalidAccessToken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_password_token_when_reading_it_as_sso_should_reject() {
+        let manager = JwtManager::build(&config("0 s", "5 s"), None).expect("builds");
+        let password_token = issue(&manager);
+        assert!(
+            manager
+                .decode_for_refresh(&password_token.access_token)
+                .await
+                .is_ok()
+        );
+        assert!(manager.decode_sso(&password_token.access_token).is_err());
+
+        let credential = CredentialProof::account(USER_CREATED_AT_MICROS, ACCESS_REVISION);
+        let sso_token = manager
+            .generate_sso(USER_ID, credential, CLUSTER_UID)
+            .expect("issues");
+        assert_eq!(
+            manager.decode_sso(&sso_token.access_token).expect("valid"),
+            (USER_ID, sso_token.access_token_expiry)
         );
     }
 

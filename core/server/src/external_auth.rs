@@ -213,13 +213,19 @@ fn build_http_client() -> Result<cyper::Client, String> {
         .map_err(|e| format!("failed to build HTTP client (missing CA roots?): {e}"))
 }
 
-fn get_http_client() -> Result<cyper::Client, ExternalAuthError> {
+/// This thread's HTTP client for calls to an identity service. It follows no
+/// redirects, so a credential never reaches a host that is not configured.
+///
+/// # Errors
+///
+/// Returns why the client cannot be built, such as missing CA roots.
+pub fn get_http_client() -> Result<cyper::Client, String> {
     HTTP_CLIENT.with(|cell| {
         let mut slot = cell.borrow_mut();
         if let Some(client) = slot.as_ref() {
             return Ok(client.clone());
         }
-        let client = build_http_client().map_err(ExternalAuthError::HttpError)?;
+        let client = build_http_client()?;
         let cloned = client.clone();
         *slot = Some(client);
         Ok(cloned)
@@ -465,7 +471,7 @@ pub async fn callout_external_auth(
     request: ExternalAuthRequest<'_>,
     _slot: CalloutGuard,
 ) -> Result<ValidatedDecision, ExternalAuthError> {
-    let client = get_http_client()?;
+    let client = get_http_client().map_err(ExternalAuthError::HttpError)?;
     let timeout = config.timeout.get_duration();
 
     let body = serde_json::to_vec(&request)
@@ -496,30 +502,7 @@ pub async fn callout_external_auth(
             });
         }
 
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES as u64)
-        {
-            return Err(ExternalAuthError::BadResponse(
-                "response body too large".to_owned(),
-            ));
-        }
-
-        // Stream the body with a running cap so a length-less response cannot
-        // OOM the server. Matches the forward.rs pattern.
-        let mut buf = Vec::with_capacity(256);
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|e| ExternalAuthError::HttpError(format!("body read: {e}")))?;
-            if buf.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
-                return Err(ExternalAuthError::BadResponse(
-                    "response body too large".to_owned(),
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(buf)
+        read_capped_body(response).await
     };
     let bytes = compio::time::timeout(timeout, round_trip)
         .await
@@ -529,6 +512,38 @@ pub async fn callout_external_auth(
         .map_err(|e| ExternalAuthError::BadResponse(format!("invalid JSON: {e}")))?;
 
     validate_decision(decision)
+}
+
+/// Read a response body of at most [`MAX_RESPONSE_BODY_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`ExternalAuthError::BadResponse`] for a longer body and
+/// [`ExternalAuthError::HttpError`] when the read fails.
+pub async fn read_capped_body(response: cyper::Response) -> Result<Vec<u8>, ExternalAuthError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES as u64)
+    {
+        return Err(ExternalAuthError::BadResponse(
+            "response body too large".to_owned(),
+        ));
+    }
+
+    // Stream the body with a running cap so a length-less response cannot
+    // OOM the server. Matches the forward.rs pattern.
+    let mut buf = Vec::with_capacity(256);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| ExternalAuthError::HttpError(format!("body read: {e}")))?;
+        if buf.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(ExternalAuthError::BadResponse(
+                "response body too large".to_owned(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Validate that a pre-provisioned user is eligible for external login:

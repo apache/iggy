@@ -72,6 +72,10 @@ enum JwkKeyType {
     Rsa,
     /// EC (Elliptic Curve) key type
     Ec,
+    /// A key type this verifier cannot use, such as `OKP` for Ed25519. Kept
+    /// as a variant so one such key does not fail the whole set.
+    #[serde(other)]
+    Unsupported,
 }
 
 /// EC curve type enumeration
@@ -241,6 +245,7 @@ impl JwksClient {
                             continue;
                         }
                     }
+                    JwkKeyType::Unsupported => continue,
                     JwkKeyType::Ec => {
                         if let (Some(x), Some(y), Some(crv_str)) =
                             (key.x.as_deref(), key.y.as_deref(), key.crv.as_deref())
@@ -326,6 +331,19 @@ mod tests {
             kid: "kid2".to_string(),
         };
         assert_ne!(key1, key2);
+    }
+
+    #[test]
+    fn given_key_of_unknown_type_when_parsing_key_set_should_keep_the_others() {
+        let set: JwkSet = serde_json::from_str(
+            r#"{"keys": [
+                {"kty": "OKP", "kid": "ed", "crv": "Ed25519", "x": "AA"},
+                {"kty": "RSA", "kid": "rsa", "n": "AQAB", "e": "AQAB"}
+            ]}"#,
+        )
+        .expect("one unknown key type must not fail the set");
+        assert!(matches!(set.keys[0].kty, JwkKeyType::Unsupported));
+        assert!(matches!(set.keys[1].kty, JwkKeyType::Rsa));
     }
 
     #[test]

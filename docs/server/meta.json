@@ -12,6 +12,7 @@
     "shared-memory-link",
     "security",
     "external-authentication",
+    "single-sign-on",
     "monitoring",
     "docker",
     "helm",

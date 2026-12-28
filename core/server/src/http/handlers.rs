@@ -167,6 +167,7 @@ use crate::http::forward::{
     FirstAttempt, PartitionEffect, PartitionHop, PartitionRequest, require_local_primary,
     serve_partition,
 };
+use crate::http::jwt::GeneratedToken;
 use crate::http::metrics::{LongTermLagSample, TopicUsageSample, gauge_value};
 use crate::http::reads::{
     authorize_data_plane, authorize_offset_write, authorize_read, authorize_served_poll,
@@ -2767,6 +2768,18 @@ fn issue_identity(
             expiry: generated.access_token_expiry,
         }),
     }))
+}
+
+/// [`issue_identity`] for a user whom a single sign-on verified.
+pub(in crate::http) fn issue_sso_token(
+    inner: &HttpInner,
+    user_id: u32,
+    credential: &CredentialProof,
+) -> Result<GeneratedToken, IggyError> {
+    let (credential, _) = inner.issuable_credential(user_id, credential)?;
+    let cluster_uid = crate::store_identity::own_cluster_uid(&inner.shard)
+        .ok_or(IggyError::TransientNotAccepted)?;
+    inner.jwt.generate_sso(user_id, credential, cluster_uid)
 }
 
 #[cfg(test)]

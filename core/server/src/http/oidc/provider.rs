@@ -1,0 +1,643 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The calls to the OIDC provider: its discovery document, the code
+//! exchange, the check of the ID token and the `UserInfo` endpoint.
+//!
+//! A response body of the provider is never logged, because it can hold
+//! tokens. Of an error response only a code that RFC 6749 defines is logged.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::digest;
+use configs::http::HttpConfig;
+use iggy_common::{IggyError, text};
+use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::Mutex;
+use tracing::warn;
+
+use super::attempt::{LoginAttempt, SignInError};
+use super::claims::{ClaimPolicy, Claims, add_userinfo};
+use crate::external_auth::{get_http_client, read_capped_body};
+use crate::http::jwks::JwksClient;
+
+/// Longest wait for one call to the provider.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a discovery document is used before it is read again.
+const DISCOVERY_MAX_AGE: Duration = Duration::from_hours(1);
+/// Shortest gap between two reads while there is no document to use, so
+/// sign-in attempts cannot flood a provider that is down.
+const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Algorithms that an ID token may be signed with. Each needs a public key,
+/// so neither `none` nor an HMAC over a known value passes.
+const ID_TOKEN_ALGORITHMS: [Algorithm; 8] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+];
+
+/// The provider that `[http.oidc]` names.
+pub(super) struct Provider {
+    issuer: String,
+    client_id: String,
+    client_secret: SecretString,
+    redirect_uri: String,
+    scope: String,
+    clock_skew_secs: u64,
+    discovery: Mutex<Discovery>,
+    /// Apart from the client of `http.jwt.trusted_issuers`, whose cache is
+    /// keyed by issuer and could hold keys of another `jwks_url`.
+    jwks: JwksClient,
+}
+
+#[derive(Default)]
+struct Discovery {
+    endpoints: Option<Arc<Endpoints>>,
+    read_at: Option<Instant>,
+}
+
+/// The members of a discovery document that a sign-in reads.
+#[derive(Debug, Deserialize)]
+struct Endpoints {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    userinfo_endpoint: Option<String>,
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    id_token: SecretString,
+    access_token: Option<SecretString>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+/// How the client proves itself at the token endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientAuth {
+    /// A public client, which only PKCE protects.
+    Public,
+    Basic,
+    Post,
+}
+
+impl Provider {
+    pub fn new(http: &HttpConfig, redirect_uri: String) -> Self {
+        let config = &http.oidc;
+        Self {
+            issuer: config.issuer.clone(),
+            client_id: config.client_id.clone(),
+            client_secret: SecretString::from(config.client_secret.clone()),
+            redirect_uri,
+            scope: config.scopes.join(" "),
+            clock_skew_secs: u64::from(http.jwt.clock_skew.as_secs()),
+            discovery: Mutex::default(),
+            jwks: JwksClient::default(),
+        }
+    }
+
+    /// The provider URL that starts the sign-in of `attempt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignInError::ProviderUnavailable`] without a usable discovery
+    /// document.
+    pub async fn authorization_url(&self, attempt: &LoginAttempt) -> Result<String, SignInError> {
+        let endpoints = self.endpoints().await?;
+        let request = client()?
+            .get(&endpoints.authorization_endpoint)
+            .and_then(|request| {
+                request.query(&[
+                    ("response_type", "code"),
+                    ("client_id", &self.client_id),
+                    ("redirect_uri", &self.redirect_uri),
+                    ("scope", &self.scope),
+                    ("state", &attempt.state),
+                    ("nonce", &attempt.nonce),
+                    ("code_challenge", &pkce_challenge(&attempt.verifier)),
+                    ("code_challenge_method", "S256"),
+                ])
+            })
+            .map_err(|error| unavailable("authorization URL", &error))?;
+        Ok(request.build().url().to_string())
+    }
+
+    /// Exchange `code` and return the verified claims of the user. The
+    /// `UserInfo` endpoint is only called for claims that `policy` reads and
+    /// the ID token lacks: OIDC Core 5.4 lets a provider give the
+    /// `email` and `profile` claims there alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the provider or one of its tokens was refused.
+    pub async fn claims(
+        &self,
+        code: &SecretString,
+        attempt: &LoginAttempt,
+        policy: &ClaimPolicy,
+    ) -> Result<Claims, SignInError> {
+        let endpoints = self.endpoints().await?;
+        let tokens = self.exchange_code(&endpoints, code, attempt).await?;
+        let mut claims = self
+            .verify_id_token(&endpoints, tokens.id_token.expose_secret(), &attempt.nonce)
+            .await?;
+        if !policy.is_covered_by(&claims)
+            && let Some(endpoint) = &endpoints.userinfo_endpoint
+            && let Some(access_token) = &tokens.access_token
+        {
+            let userinfo = userinfo(endpoint, access_token, &claims).await?;
+            add_userinfo(&mut claims, userinfo);
+        }
+        Ok(claims)
+    }
+
+    /// The discovery document, read on first use and again once it is old. An
+    /// old document stays in use while the provider cannot give a new one. The
+    /// lock is held across the read, so concurrent sign-ins share one request.
+    async fn endpoints(&self) -> Result<Arc<Endpoints>, SignInError> {
+        let mut discovery = self.discovery.lock().await;
+        let max_age = if discovery.endpoints.is_some() {
+            DISCOVERY_MAX_AGE
+        } else {
+            DISCOVERY_RETRY_INTERVAL
+        };
+        if discovery.read_at.is_some_and(|at| at.elapsed() < max_age) {
+            return discovery
+                .endpoints
+                .clone()
+                .ok_or(SignInError::ProviderUnavailable);
+        }
+        let read = self.read_discovery().await;
+        // Set after the read, so a client that disconnects during it does not
+        // use up the attempt for everyone else.
+        discovery.read_at = Some(Instant::now());
+        match read {
+            Ok(endpoints) => {
+                let endpoints = Arc::new(endpoints);
+                discovery.endpoints = Some(Arc::clone(&endpoints));
+                Ok(endpoints)
+            }
+            Err(error) => discovery.endpoints.clone().ok_or(error),
+        }
+    }
+
+    async fn read_discovery(&self) -> Result<Endpoints, SignInError> {
+        const CALL: &str = "discovery";
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            self.issuer.trim_end_matches('/')
+        );
+        let request = client()?
+            .get(&url)
+            .map_err(|error| unavailable(CALL, &error))?;
+        // Any refusal here means a wrong issuer, not a refused sign-in.
+        let document = send(CALL, request)
+            .await
+            .map_err(|_| SignInError::ProviderUnavailable)?;
+        let endpoints: Endpoints = parse(CALL, &document)?;
+        endpoints.check(&self.issuer)?;
+        Ok(endpoints)
+    }
+
+    async fn exchange_code(
+        &self,
+        endpoints: &Endpoints,
+        code: &SecretString,
+        attempt: &LoginAttempt,
+    ) -> Result<TokenResponse, SignInError> {
+        const CALL: &str = "code exchange";
+        let secret = self.client_secret.expose_secret();
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.expose_secret()),
+            ("redirect_uri", &self.redirect_uri),
+            ("code_verifier", &attempt.verifier),
+        ];
+        let mut request = client()?
+            .post(&endpoints.token_endpoint)
+            .map_err(|error| unavailable(CALL, &error))?;
+        match endpoints.client_auth(!secret.is_empty())? {
+            ClientAuth::Public => form.push(("client_id", &self.client_id)),
+            ClientAuth::Post => {
+                form.extend([
+                    ("client_id", self.client_id.as_str()),
+                    ("client_secret", secret),
+                ]);
+            }
+            ClientAuth::Basic => {
+                request = request
+                    .basic_auth(form_encode(&self.client_id), Some(form_encode(secret)))
+                    .map_err(|error| unavailable(CALL, &error))?;
+            }
+        }
+        let request = request
+            .form(&form)
+            .map_err(|error| unavailable(CALL, &error))?;
+        parse(CALL, &send(CALL, request).await?)
+    }
+
+    /// Check the signature of an ID token and the claims that tie it to this
+    /// client and to this sign-in (OIDC Core 3.1.3.7).
+    async fn verify_id_token(
+        &self,
+        endpoints: &Endpoints,
+        id_token: &str,
+        nonce: &str,
+    ) -> Result<Claims, SignInError> {
+        let header = decode_header(id_token).map_err(|error| {
+            warn!(%error, "single sign-on refused: the ID token has no readable header");
+            SignInError::InvalidIdToken
+        })?;
+        if !ID_TOKEN_ALGORITHMS.contains(&header.alg) {
+            warn!(algorithm = ?header.alg, "single sign-on refused: ID token algorithm");
+            return Err(SignInError::InvalidIdToken);
+        }
+        let Some(key_id) = header.kid.as_deref() else {
+            warn!("single sign-on refused: the ID token names no key id");
+            return Err(SignInError::InvalidIdToken);
+        };
+        let key = within_timeout("signing keys", async {
+            self.jwks
+                .get_key(&self.issuer, &endpoints.jwks_uri, key_id)
+                .await
+                .map_err(|error| {
+                    warn!(%error, key_id, "single sign-on refused: no signing key");
+                    if matches!(error, IggyError::CannotFetchJwks(_)) {
+                        SignInError::ProviderUnavailable
+                    } else {
+                        SignInError::InvalidIdToken
+                    }
+                })
+        })
+        .await?;
+
+        let mut validation = Validation::new(header.alg);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[&self.client_id]);
+        validation.validate_nbf = true;
+        validation.leeway = self.clock_skew_secs;
+        let claims = decode::<Claims>(id_token, &key, &validation)
+            .map_err(|error| {
+                warn!(%error, "single sign-on refused: the ID token is not valid");
+                SignInError::InvalidIdToken
+            })?
+            .claims;
+
+        if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+            warn!("single sign-on refused: the ID token belongs to another sign-in");
+            return Err(SignInError::InvalidIdToken);
+        }
+        if !is_authorized_party(&claims, &self.client_id) {
+            warn!("single sign-on refused: the ID token was issued to another client");
+            return Err(SignInError::InvalidIdToken);
+        }
+        Ok(claims)
+    }
+}
+
+impl Endpoints {
+    /// A document must describe the configured issuer, and an https issuer
+    /// must not send the code or the client secret over plain http.
+    fn check(&self, issuer: &str) -> Result<(), SignInError> {
+        if self.issuer != issuer {
+            warn!(
+                configured = issuer,
+                discovered = self.issuer,
+                "single sign-on unavailable: http.oidc.issuer differs from the discovery document"
+            );
+            return Err(SignInError::ProviderUnavailable);
+        }
+        let endpoints = [
+            &self.authorization_endpoint,
+            &self.token_endpoint,
+            &self.jwks_uri,
+        ];
+        if is_https(issuer)
+            && !endpoints
+                .into_iter()
+                .chain(&self.userinfo_endpoint)
+                .all(|endpoint| is_https(endpoint))
+        {
+            warn!("single sign-on unavailable: an https issuer names an endpoint without https");
+            return Err(SignInError::ProviderUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Basic is the default of the specification when the document names no
+    /// method.
+    fn client_auth(&self, has_secret: bool) -> Result<ClientAuth, SignInError> {
+        if !has_secret {
+            return Ok(ClientAuth::Public);
+        }
+        let Some(methods) = &self.token_endpoint_auth_methods_supported else {
+            return Ok(ClientAuth::Basic);
+        };
+        let supports = |method: &str| methods.iter().any(|supported| supported == method);
+        if supports("client_secret_basic") {
+            Ok(ClientAuth::Basic)
+        } else if supports("client_secret_post") {
+            Ok(ClientAuth::Post)
+        } else {
+            warn!(
+                ?methods,
+                "single sign-on unavailable: the provider takes neither client_secret_basic \
+                 nor client_secret_post"
+            );
+            Err(SignInError::ProviderUnavailable)
+        }
+    }
+}
+
+/// The claims of the `UserInfo` endpoint, which must name the subject of the
+/// ID token (OIDC Core 5.3.2).
+async fn userinfo(
+    endpoint: &str,
+    access_token: &SecretString,
+    id_token: &Claims,
+) -> Result<Claims, SignInError> {
+    const CALL: &str = "userinfo";
+    let request = client()?
+        .get(endpoint)
+        .and_then(|request| request.bearer_auth(access_token.expose_secret()))
+        .map_err(|error| unavailable(CALL, &error))?;
+    let userinfo: Claims = parse(CALL, &send(CALL, request).await?)?;
+    let subject = id_token.get("sub").and_then(Value::as_str);
+    if subject.is_none() || userinfo.get("sub").and_then(Value::as_str) != subject {
+        warn!("single sign-on refused: userinfo describes another user than the ID token");
+        return Err(SignInError::InvalidIdToken);
+    }
+    Ok(userinfo)
+}
+
+fn client() -> Result<cyper::Client, SignInError> {
+    get_http_client().map_err(|error| {
+        warn!(error, "single sign-on unavailable: no HTTP client");
+        SignInError::ProviderUnavailable
+    })
+}
+
+/// Send a request and return the body of a successful response.
+async fn send(call: &str, request: cyper::RequestBuilder) -> Result<Vec<u8>, SignInError> {
+    within_timeout(call, async {
+        let response = request
+            .send()
+            .await
+            .map_err(|error| unavailable(call, &error))?;
+        let status = response.status();
+        let body = read_capped_body(response)
+            .await
+            .map_err(|error| unavailable(call, &error))?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        warn!(
+            call,
+            status = status.as_u16(),
+            error = body_error_code(&body),
+            "single sign-on: the provider refused a call"
+        );
+        Err(if status.is_client_error() && status.as_u16() != 429 {
+            SignInError::ProviderRejected
+        } else {
+            SignInError::ProviderUnavailable
+        })
+    })
+    .await
+}
+
+async fn within_timeout<T>(
+    call: &str,
+    work: impl Future<Output = Result<T, SignInError>>,
+) -> Result<T, SignInError> {
+    compio::time::timeout(CALL_TIMEOUT, work)
+        .await
+        .unwrap_or_else(|_| Err(unavailable(call, &"timed out")))
+}
+
+fn unavailable(call: &str, error: &dyn std::fmt::Display) -> SignInError {
+    warn!(call, %error, "single sign-on: the provider cannot be reached");
+    SignInError::ProviderUnavailable
+}
+
+/// The error of `serde_json` can quote the input, so only its position is
+/// logged.
+fn parse<T: DeserializeOwned>(call: &str, body: &[u8]) -> Result<T, SignInError> {
+    serde_json::from_slice(body).map_err(|error| {
+        warn!(
+            call,
+            line = error.line(),
+            column = error.column(),
+            "single sign-on: the provider sent an unexpected body"
+        );
+        SignInError::ProviderUnavailable
+    })
+}
+
+fn body_error_code(body: &[u8]) -> &'static str {
+    serde_json::from_slice::<ErrorBody>(body).map_or("none", |body| known_error_code(&body.error))
+}
+
+/// An error code of RFC 6749 or OIDC, or a fixed word for any other text,
+/// which could hold anything.
+pub(super) fn known_error_code(code: &str) -> &'static str {
+    const KNOWN: [&str; 15] = [
+        "access_denied",
+        "account_selection_required",
+        "consent_required",
+        "interaction_required",
+        "invalid_client",
+        "invalid_grant",
+        "invalid_request",
+        "invalid_scope",
+        "invalid_token",
+        "login_required",
+        "server_error",
+        "temporarily_unavailable",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "unsupported_response_type",
+    ];
+    KNOWN
+        .into_iter()
+        .find(|known| *known == code)
+        .unwrap_or("unrecognized")
+}
+
+/// Whether an ID token was issued to this client. A token for several
+/// audiences must say so in `azp`.
+fn is_authorized_party(claims: &Claims, client_id: &str) -> bool {
+    claims.get("azp").map_or_else(
+        || {
+            claims
+                .get("aud")
+                .and_then(Value::as_array)
+                .is_none_or(|audiences| audiences.len() == 1)
+        },
+        |party| party.as_str() == Some(client_id),
+    )
+}
+
+fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+/// The S256 challenge of a PKCE verifier: unpadded URL-safe base64 of its
+/// SHA-256.
+fn pkce_challenge(verifier: &str) -> String {
+    let hash = digest::digest(&digest::SHA256, verifier.as_bytes());
+    text::as_base64(hash.as_ref())
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+/// Percent-encode one half of the Basic credentials, as RFC 6749 2.3.1 asks,
+/// so a `:` or a `%` in it survives.
+fn form_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push_str(&hex::encode_upper([byte]));
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn endpoints(document: &Value) -> Endpoints {
+        let mut merged = json!({
+            "issuer": "https://idp.example.com",
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "https://idp.example.com/token",
+            "jwks_uri": "https://idp.example.com/jwks",
+        });
+        for (key, value) in document.as_object().unwrap() {
+            merged[key] = value.clone();
+        }
+        serde_json::from_value(merged).unwrap()
+    }
+
+    fn claims(value: Value) -> Claims {
+        serde_json::from_value(value).expect("claims are an object")
+    }
+
+    #[test]
+    fn given_rfc_7636_verifier_when_hashing_should_match_its_challenge() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn given_reserved_characters_when_encoding_credentials_should_escape_them() {
+        assert_eq!(form_encode("aZ9-._~"), "aZ9-._~");
+        assert_eq!(form_encode("a:b%c d+é"), "a%3Ab%25c%20d%2B%C3%A9");
+    }
+
+    #[test]
+    fn given_supported_methods_when_choosing_client_auth_should_prefer_basic() {
+        let auth = |methods: Value, has_secret| {
+            endpoints(&json!({"token_endpoint_auth_methods_supported": methods}))
+                .client_auth(has_secret)
+        };
+        assert_eq!(auth(json!(null), true), Ok(ClientAuth::Basic));
+        assert_eq!(
+            auth(json!(["client_secret_post", "client_secret_basic"]), true),
+            Ok(ClientAuth::Basic)
+        );
+        assert_eq!(
+            auth(json!(["private_key_jwt", "client_secret_post"]), true),
+            Ok(ClientAuth::Post)
+        );
+        assert_eq!(
+            auth(json!(["private_key_jwt"]), true),
+            Err(SignInError::ProviderUnavailable)
+        );
+        assert_eq!(
+            auth(json!(["client_secret_basic"]), false),
+            Ok(ClientAuth::Public)
+        );
+    }
+
+    #[test]
+    fn given_discovery_document_when_checking_should_refuse_another_issuer_or_plain_http() {
+        let issuer = "https://idp.example.com";
+        assert_eq!(endpoints(&json!({})).check(issuer), Ok(()));
+        for refused in [
+            json!({"issuer": "https://idp.example.com/"}),
+            json!({"token_endpoint": "http://idp.example.com/token"}),
+            json!({"userinfo_endpoint": "http://idp.example.com/me"}),
+        ] {
+            assert_eq!(
+                endpoints(&refused).check(issuer),
+                Err(SignInError::ProviderUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn given_audiences_when_checking_the_party_should_need_azp_for_several() {
+        let authorized = |value: Value| is_authorized_party(&claims(value), "iggy");
+        assert!(authorized(json!({"aud": "iggy"})));
+        assert!(authorized(json!({"aud": ["iggy"]})));
+        assert!(authorized(json!({"aud": ["iggy", "other"], "azp": "iggy"})));
+        assert!(!authorized(json!({"aud": ["iggy", "other"]})));
+        assert!(!authorized(json!({"aud": "iggy", "azp": "other"})));
+        assert!(!authorized(json!({"aud": "iggy", "azp": 1})));
+    }
+
+    #[test]
+    fn given_provider_text_when_naming_the_error_should_keep_only_known_codes() {
+        assert_eq!(
+            body_error_code(br#"{"error":"invalid_grant"}"#),
+            "invalid_grant"
+        );
+        assert_eq!(
+            body_error_code(br#"{"error":"secret-in-an-error"}"#),
+            "unrecognized"
+        );
+        assert_eq!(body_error_code(b"<html>"), "none");
+    }
+}
