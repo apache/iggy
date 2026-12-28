@@ -58,6 +58,7 @@ fn link_view(
         cluster_uid: Some(PEER_CLUSTER),
         stale: false,
         complete: true,
+        tombstone_since: BTreeMap::new(),
         missing_since: gone.iter().copied().collect(),
         not_recovered: BTreeSet::new(),
         other_mode: BTreeSet::new(),

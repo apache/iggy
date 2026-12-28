@@ -47,6 +47,7 @@ use strum::{EnumIter, IntoEnumIterator};
 mod cancellation;
 mod cut_report;
 mod epoch_entry;
+mod replacement;
 mod scaling;
 
 const STREAM: &str = "moves";

@@ -2479,12 +2479,7 @@ pub fn promote(inner: &mut StreamsInner, op: u64, nodes: &[u8], primary_node: u8
 }
 
 /// Removes `node` at `op`, with request id `op`.
-pub(in crate::stm) fn remove_voter(
-    inner: &mut StreamsInner,
-    op: u64,
-    node: u8,
-    primary_node: u8,
-) -> ApplyReply {
+pub fn remove_voter(inner: &mut StreamsInner, op: u64, node: u8, primary_node: u8) -> ApplyReply {
     let request = resolved_request(
         u128::from(op),
         inner.cluster.revision,
@@ -2553,7 +2548,7 @@ pub(super) fn metadata_confirm(
     }
 }
 
-fn bind(operation_id: u64, storage_incarnation: u128) -> BindClusterNodeRequest {
+pub(super) fn bind(operation_id: u64, storage_incarnation: u128) -> BindClusterNodeRequest {
     BindClusterNodeRequest {
         certificate: None,
         operation_id,
@@ -2572,14 +2567,14 @@ pub fn client(op: u64) -> ApplyContext {
     }
 }
 
-fn server(op: u64) -> ApplyContext {
+pub(super) fn server(op: u64) -> ApplyContext {
     ApplyContext {
         metadata_op: op,
         ..ApplyContext::default()
     }
 }
 
-fn at(micros: u64) -> IggyTimestamp {
+pub(super) fn at(micros: u64) -> IggyTimestamp {
     IggyTimestamp::from(micros)
 }
 

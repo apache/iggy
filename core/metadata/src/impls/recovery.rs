@@ -48,6 +48,7 @@ use journal::superblock::{
 };
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
+use std::cell::OnceCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -333,6 +334,17 @@ pub enum MetadataRecoveryIdentity {
     Bootstrapped(Box<BootstrappedIdentity>),
 }
 
+impl MetadataRecoveryIdentity {
+    /// Whether this node is the only voter. A learner is none.
+    fn is_solo(&self) -> bool {
+        match self {
+            Self::Voter(identity) => identity.is_solo(),
+            Self::AdmittedLearner(..) => false,
+            Self::Bootstrapped(bootstrapped) => bootstrapped.is_solo(),
+        }
+    }
+}
+
 /// The identity of a node whose disk holds a metadata bootstrap record.
 /// `identity.replica_count` counts the voters of the configuration in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,6 +355,20 @@ pub struct BootstrappedIdentity {
     pub storage: StorageIncarnation,
     /// The bootstrap record on the disk.
     pub bootstrap: MetadataBootstrap,
+}
+
+impl BootstrappedIdentity {
+    /// Whether this node is the only voter in force. A learner beside a single
+    /// voter is not, so what it journaled is not committed by that alone.
+    fn is_solo(&self) -> bool {
+        self.identity.is_solo()
+            && self
+                .bootstrap
+                .in_force()
+                .members()
+                .member(self.identity.replica_id)
+                .is_some()
+    }
 }
 
 impl From<ReplicaIdentity> for MetadataRecoveryIdentity {
@@ -697,7 +723,7 @@ where
     let dir = data_dir.join(super::METADATA_DIR);
     let (snapshot, checksum) = load_snapshot(&dir)?;
     let snapshot_op = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
-    let recovered_state = decode_superblock(PingPongSuperblock::inspect(&dir).await, &dir)?;
+    let mut recovered_state = decode_superblock(PingPongSuperblock::inspect(&dir).await, &dir)?;
     let mut restore = check_recovered_identity(recovered_state.as_ref(), &identity, &dir)?;
     verify_checkpoint_pairing(recovered_state.as_ref(), snapshot_op, checksum, &dir)?;
     let mut client_table = restore_client_table(snapshot.as_ref(), clients_table_max)?;
@@ -707,11 +733,17 @@ where
     let path = dir.join(METADATA_JOURNAL_FILE);
     let (journal, wal_repair) =
         PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
-    let solo = match &identity {
-        MetadataRecoveryIdentity::Voter(voter) => voter.is_solo(),
-        MetadataRecoveryIdentity::Bootstrapped(record) => record.identity.is_solo(),
-        MetadataRecoveryIdentity::AdmittedLearner(..) => false,
-    };
+    let solo = identity.is_solo();
+    if let Some(entered) = interrupted_entry(
+        &identity,
+        &restore,
+        recovered_state.as_ref(),
+        (snapshot_op, checksum),
+        &journal,
+    ) {
+        restore = check_recovered_identity(Some(&entered), &identity, &dir)?;
+        recovered_state = Some(entered);
+    }
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
@@ -728,15 +760,9 @@ where
         .collect();
     let prefix = replay_prefix(&headers, snapshot_op, solo);
     let log_id = inspected_log_id(snapshot.as_ref(), &prefix);
-    let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
-        &journal,
-        &prefix,
-        &mut restore,
-        &identity,
-        snapshot_op,
-        &dir,
-    )
-    .await?;
+    restore_learner(&mut restore, &identity, snapshot_op, prefix.headers);
+    let (headers_to_replay, commit_watermark, replay_limit) =
+        replay_bounds(&journal, &prefix, &restore, &identity, &dir).await?;
     check_replay_prefix(
         prefix.chain_break_op,
         headers_to_replay,
@@ -856,21 +882,19 @@ where
         + Default,
 {
     let recovery_identity = recovery_identity.into();
-    let (identity, learner) = match &recovery_identity {
-        MetadataRecoveryIdentity::Voter(identity) => (*identity, false),
-        MetadataRecoveryIdentity::AdmittedLearner(identity, _) => (*identity, true),
-        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => (bootstrapped.identity, false),
-    };
-    let solo = identity.is_solo() && !learner;
+    let solo = recovery_identity.is_solo();
     let metadata_dir = data_dir.join(super::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir)?;
+    // Also when the directory exists: the boot that created it can have stopped
+    // before this sync, and nothing later makes its entry durable.
+    std::fs::File::open(data_dir)?.sync_all()?;
 
     let (snapshot, snapshot_checksum) = load_snapshot(&metadata_dir)?;
 
     // Validate protection before opening storage that may repair a torn WAL.
     let mut client_table = restore_client_table(snapshot.as_ref(), clients_table_max)?;
 
-    let (superblock, recovered_state) = open_superblock(&metadata_dir).await?;
+    let (superblock, mut recovered_state) = open_superblock(&metadata_dir).await?;
     let mut restore =
         check_recovered_identity(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
 
@@ -918,23 +942,34 @@ where
 
     let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
     let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
-    let (journal, history) = open_journal(
-        &journal_path,
-        watermark,
-        journal_slots,
+    let journal = PrepareJournal::open_with_slots(&journal_path, watermark, journal_slots).await?;
+    let interrupted_entry = interrupted_entry(
+        &recovery_identity,
+        &restore,
         recovered_state.as_ref(),
-        solo,
-    )
-    .await?;
+        (snapshot_op, snapshot_checksum),
+        &journal,
+    );
+    if let Some(entered) = interrupted_entry {
+        // Before anything reads or cuts the WAL under the views of the source.
+        restore = finish_entry(&superblock, &entered, &recovery_identity, &metadata_dir).await?;
+        recovered_state = Some(entered);
+    }
+    let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
     let prefix = replay_prefix(&headers, snapshot_op, solo);
-    let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
-        &journal,
-        &prefix,
+    restore_learner(
         &mut restore,
         &recovery_identity,
         snapshot_op,
+        prefix.headers,
+    );
+    let (headers_to_replay, commit_watermark, replay_limit) = replay_bounds(
+        &journal,
+        &prefix,
+        &restore,
+        &recovery_identity,
         &metadata_dir,
     )
     .await?;
@@ -1059,19 +1094,15 @@ where
     Ok((mux_stm, change_log))
 }
 
-/// Open the metadata WAL above the snapshot op `watermark` and recover what it
-/// proves about the log of the view, for [`recover`]. Drops the entries of a
-/// view that this replica never proved.
-async fn open_journal(
+/// Recover what the metadata WAL proves about the log of the view, for
+/// [`recover`]. Drops the entries of a view that this replica never proved.
+async fn recover_history(
+    journal: &PrepareJournal,
     journal_path: &Path,
-    watermark: u64,
-    journal_slots: usize,
     recovered_state: Option<&VsrState>,
     solo: bool,
-) -> Result<(PrepareJournal, HistoryRecovery), RecoveryError> {
-    let journal = PrepareJournal::open_with_slots(journal_path, watermark, journal_slots).await?;
-
-    let history = journal_history(&journal, recovered_state, solo);
+) -> Result<HistoryRecovery, RecoveryError> {
+    let history = journal_history(journal, recovered_state, solo);
     if let HistoryRecovery::Certified {
         truncate_from: Some(from),
         ..
@@ -1101,7 +1132,30 @@ async fn open_journal(
              (the writer did not seal the frame)"
         );
     }
-    Ok((journal, history))
+    Ok(history)
+}
+
+/// Lazily collects and sorts WAL headers on the iterator's first read so paths
+/// that ignore the headers (such as a solo restart or an anchored certificate)
+/// pay zero collection or sorting cost, while sharing the sorted slice when a
+/// second consumer also reads it.
+struct LazyJournalHeaders<'a> {
+    journal: &'a PrepareJournal,
+    cached: &'a OnceCell<Vec<PrepareHeader>>,
+    index: usize,
+}
+
+impl Iterator for LazyJournalHeaders<'_> {
+    type Item = PrepareHeader;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let headers = self
+            .cached
+            .get_or_init(|| self.journal.iter_headers_from(0));
+        let header = headers.get(self.index).copied()?;
+        self.index += 1;
+        Some(header)
+    }
 }
 
 /// What the WAL of `journal` proves about the log of the recorded view.
@@ -1110,33 +1164,99 @@ fn journal_history(
     recovered_state: Option<&VsrState>,
     solo: bool,
 ) -> HistoryRecovery {
-    let history = HistoryRecovery::new(recovered_state, solo, |op| {
-        usize::try_from(op)
-            .ok()
-            .and_then(|slot| journal.header(slot))
-            .map(|header| header.checksum)
-    });
-    recovered_state
-        .and_then(|state| state.adopted_view.as_ref())
-        .map_or(history, |adopted| {
-            history.retain_adopted_suffix(adopted, journal.iter_headers_from(0))
-        })
+    let cached = OnceCell::new();
+    let history = HistoryRecovery::new(
+        recovered_state,
+        solo,
+        LazyJournalHeaders {
+            journal,
+            cached: &cached,
+            index: 0,
+        },
+    );
+    let Some(adopted) = recovered_state.and_then(|state| state.adopted_view.as_ref()) else {
+        return history;
+    };
+    cached.into_inner().map_or_else(
+        || {
+            let adopted_cache = OnceCell::new();
+            history.retain_adopted_suffix(
+                adopted,
+                LazyJournalHeaders {
+                    journal,
+                    cached: &adopted_cache,
+                    index: 0,
+                },
+            )
+        },
+        |headers| history.retain_adopted_suffix(adopted, headers),
+    )
 }
 
-/// Drop the entry view of `restore` when the disk proves that this node
-/// entered the target of its bootstrap before the restart, for [`recover`].
-/// [`entering_bootstrap`] finds a bootstrap only for a voter with an entry
-/// view.
-fn forget_entered_view(
+/// The record of a target that this node entered before the restart while its
+/// superblock still names the source, for [`recover`]. `None` for a node that is
+/// not entering, or whose disk does not prove the entry.
+fn interrupted_entry(
+    recovery_identity: &MetadataRecoveryIdentity,
+    restore: &MetadataRestore,
+    recovered_state: Option<&VsrState>,
+    checkpoint: (u64, u128),
+    journal: &PrepareJournal,
+) -> Option<VsrState> {
+    entering_bootstrap(recovery_identity, restore)?.interrupted_entry(
+        recovered_state,
+        checkpoint,
+        &journal.iter_headers_from(checkpoint.0),
+    )
+}
+
+/// Write the record of `entered`, which [`interrupted_entry`] proved, and return
+/// what the replica restores from it.
+async fn finish_entry(
+    superblock: &PingPongSuperblock,
+    entered: &VsrState,
+    recovery_identity: &MetadataRecoveryIdentity,
+    metadata_dir: &Path,
+) -> Result<MetadataRestore, RecoveryError> {
+    superblock
+        .write(&entered.to_bytes())
+        .await
+        .map_err(RecoveryError::Io)?;
+    tracing::warn!(
+        view = entered.view,
+        "finished an entry into the target metadata configuration that stopped before its \
+         superblock write"
+    );
+    check_recovered_identity(Some(entered), recovery_identity, metadata_dir)
+}
+
+fn restore_learner(
     restore: &mut MetadataRestore,
     recovery_identity: &MetadataRecoveryIdentity,
     snapshot_op: u64,
     headers: &[PrepareHeader],
 ) {
-    let entered = entering_bootstrap(recovery_identity, restore)
-        .is_some_and(|bootstrap| entered_before_restart(bootstrap, snapshot_op, headers));
-    if entered && let MetadataRestore::Voter { entry_view, .. } = restore {
-        *entry_view = None;
+    let MetadataRestore::Learner {
+        source, learner, ..
+    } = restore
+    else {
+        return;
+    };
+    let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = recovery_identity else {
+        return;
+    };
+    let bootstrap = &bootstrapped.bootstrap;
+    let Some(cut_op) = bootstrap.replay_limit() else {
+        return;
+    };
+    let target_epoch = u64::from(bootstrap.target.epoch());
+    if bootstrap.target.members().member(learner.node).is_none()
+        && (snapshot_op > cut_op
+            || headers
+                .iter()
+                .any(|header| header.op > cut_op && header.configuration_epoch == target_epoch))
+    {
+        *source = bootstrap.target;
     }
 }
 
@@ -1165,12 +1285,10 @@ fn restore_client_table(
 async fn replay_bounds<'a>(
     journal: &PrepareJournal,
     prefix: &ReplayPrefix<'a>,
-    restore: &mut MetadataRestore,
+    restore: &MetadataRestore,
     recovery_identity: &MetadataRecoveryIdentity,
-    snapshot_op: u64,
     metadata_dir: &Path,
 ) -> Result<(&'a [PrepareHeader], u64, Option<u64>), RecoveryError> {
-    forget_entered_view(restore, recovery_identity, snapshot_op, prefix.headers);
     // A node still at the source replays through the cut and no further: the
     // transition driver enters the target from there.
     let entering = entering_bootstrap(recovery_identity, restore);
@@ -1574,25 +1692,6 @@ fn entering_bootstrap<'a>(
         }
     )
     .then_some(&bootstrapped.bootstrap)
-}
-
-/// Whether the disk proves this node entered the target before it stopped
-/// while its superblock still named the source: a snapshot past the cut, or a
-/// WAL entry past it at the target epoch. Nothing but the target prepares
-/// there, since the source seals its log at the cut.
-fn entered_before_restart(
-    bootstrap: &MetadataBootstrap,
-    snapshot_op: u64,
-    headers: &[PrepareHeader],
-) -> bool {
-    let Some(cut_op) = bootstrap.replay_limit() else {
-        return false;
-    };
-    let target_epoch = u64::from(bootstrap.target.epoch());
-    snapshot_op > cut_op
-        || headers
-            .iter()
-            .any(|header| header.op > cut_op && header.configuration_epoch == target_epoch)
 }
 
 /// Check that the WAL entry at the cut op is the cut `bootstrap` names.

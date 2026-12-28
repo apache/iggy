@@ -384,6 +384,19 @@ impl Streams {
         })
     }
 
+    /// Runs `f` on every active partition move under one read guard, borrowing
+    /// each record so a caller that only inspects them does not clone the set.
+    pub fn for_each_active_move<F: FnMut(&MoveRecord)>(&self, mut f: F) {
+        let () = self.read(|inner| {
+            inner
+                .cluster
+                .moves
+                .values()
+                .filter(|record| record.is_active())
+                .for_each(&mut f);
+        });
+    }
+
     /// The disk static node `slot` recorded.
     #[must_use]
     pub fn static_binding(&self, slot: u8) -> Option<StorageIncarnation> {

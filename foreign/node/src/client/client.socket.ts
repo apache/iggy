@@ -81,6 +81,7 @@ const HISTORY_UNAVAILABLE = 87;
 const LIFECYCLE_BUSY = 88;
 const NOT_PRIMARY = 89;
 const DEFERRED_POLL_CAPACITY_EXCEEDED = 90;
+const FREE_SPACE_RESERVE_REACHED = 4109;
 const GROUP_PARTITION_NOT_OWNED = 5009;
 /** The refusals of a partition after which its route can be stale: it moved, or its history or owner changed. */
 const STALE_ROUTE_CODES = new Set([NOT_PRIMARY, HISTORY_UNAVAILABLE, GROUP_PARTITION_NOT_OWNED]);
@@ -194,6 +195,8 @@ export class CommandResponseStream extends EventEmitter {
   private readonly lanes: MutationLanes;
   private readonly replicas = new Map<number, ReplicaSlot>();
   private readonly linkProtocols = new WeakMap<IggyConnection, number>();
+  private readonly connections = new Set<IggyConnection>();
+  private connecting = false;
   private readonly partitionRoutes = new Map<string, CachedRoute>();
   private readonly deferredRequests = new PermitPool(MAX_DEFERRED_REQUESTS);
   private readonly changed = new ChangeSignal();
@@ -237,9 +240,13 @@ export class CommandResponseStream extends EventEmitter {
   private heartbeatIntervalHandler?: NodeJS.Timeout;
   isAuthenticated = false;
   userId?: number;
+  /** Settles once `destroy()` has closed every link and emitted `end`, whatever the `end` listeners do. */
+  readonly ended: Promise<void>;
+  private resolveEnded!: () => void;
 
   constructor(config: ClientConfigOrString) {
     super();
+    this.ended = new Promise<void>((resolve) => { this.resolveEnded = resolve; });
     this.options = normalizeClientConfig(config);
     this.signInCredentials = this.options.credentials;
     this.configuredEndpoint = { host: this.options.options.host ?? '127.0.0.1', port: this.options.options.port };
@@ -724,9 +731,10 @@ export class CommandResponseStream extends EventEmitter {
           }
           lastRefusal = responseError(command, TRANSIENT_NOT_ACCEPTED);
           lastRefusal.fromServer = true;
-        } else if (code === DEFERRED_POLL_CAPACITY_EXCEEDED) {
+        } else if (code === DEFERRED_POLL_CAPACITY_EXCEEDED || code === FREE_SPACE_RESERVE_REACHED) {
           // The primary parks no more deferred requests of this session for
-          // now. It still leads the partition, so the call keeps its route.
+          // now, or has no room on its data disk and committed nothing. It still
+          // leads the partition, so the call keeps its route.
         } else if (code !== undefined) {
           if (operation?.uncertain)
             throw new OperationUncertainError(operation.id, error);
@@ -1325,8 +1333,50 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private connectionFor(endpoint: Endpoint): IggyConnection {
+    this.lifetime.signal.throwIfAborted();
     const connection = new IggyConnection({ ...this.options, options: { ...this.options.options, ...endpoint } });
-    connection.on('eviction', (error) => this.emit('eviction', error));
+    this.connections.add(connection);
+    void connection.socketClosed.then(() => this.connections.delete(connection));
+    connection.on('connecting', () => {
+      if (!this.lifetime.signal.aborted && !this.connecting) {
+        this.connecting = true;
+        this.emit('connecting');
+      }
+    });
+    connection.on('connect', () => {
+      if (!this.lifetime.signal.aborted) {
+        this.connecting = false;
+        // Listener exceptions must not enter the dial's transport retry path. A microtask runs
+        // before the continuations of the connect() that is about to resolve, so no caller
+        // can close the socket first.
+        queueMicrotask(() => {
+          if (!this.lifetime.signal.aborted)
+            this.emit('connected');
+        });
+      }
+    });
+    // The link reports failures and evictions from inside its socket handlers,
+    // whose catch blocks would take a listener exception for a transport
+    // failure, so public listeners run in a microtask instead, which still precedes
+    // the caller's continuation of a connect() that this failure rejects.
+    connection.on('error', (error: unknown) => {
+      if (connection.ending || this.lifetime.signal.aborted) return;
+      // A custom DNS lookup can fail with a value that is not an Error.
+      const reported = error instanceof Error ? error : new Error('connection failed', { cause: error });
+      queueMicrotask(() => {
+        // Keep diagnostic link errors separate from EventEmitter's special
+        // 'error' event: internal events.once waits must survive link recovery.
+        if (!this.lifetime.signal.aborted)
+          this.emit('connectionError', reported);
+      });
+    });
+    connection.on('eviction', (error) => {
+      if (this.lifetime.signal.aborted) return;
+      process.nextTick(() => {
+        if (!this.lifetime.signal.aborted)
+          this.emit('eviction', error);
+      });
+    });
     return connection;
   }
 
@@ -1340,6 +1390,11 @@ export class CommandResponseStream extends EventEmitter {
       const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
       this.bootstrapFailure = undefined;
       const pending = (async () => {
+        // A synchronous custom lookup runs inside the first dial. Waiting a tick lets
+        // `bootstrapPromise` exist by then, so a call made from the lookup shares this dial.
+        await Promise.resolve();
+        // A disconnect in the same turn must not leave a new link to report its cancellation.
+        ownerSignal.throwIfAborted();
         const endpoints = [...new Map([this.configuredEndpoint, ...this.knownEndpoints].map((endpoint) => [endpointKey(endpoint), endpoint])).values()];
         const reconnect = this.options.reconnect ?? { enabled: true, interval: 5_000, maxRetries: 12 };
         let dialed = false;
@@ -1781,6 +1836,18 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   destroy(): void {
+    if (this.lifetime.signal.aborted) return;
+    const closed = Array.from(this.connections, (connection) => connection.socketClosed);
+    void Promise.all(closed).then(() => {
+      // Listener exceptions follow EventEmitter semantics, outside a promise chain.
+      process.nextTick(() => {
+        try {
+          this.emit('end');
+        } finally {
+          this.resolveEnded();
+        }
+      });
+    });
     this.signInCredentials = undefined;
     this.lifetime.abort(new Error('client destroyed'));
     this.resetSession();

@@ -1433,6 +1433,48 @@ impl IggyClient {
         })
     }
 
+    /// Create a personal access token for the signed-in user.
+    ///
+    /// The token is returned once, so store it when the call completes.
+    ///
+    /// Args:
+    ///     name: Token name as `str`.
+    ///     expiry: Token lifetime as `IggyExpiry`. Use `IggyExpiry.NeverExpire()` for a token that never expires.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to the raw token as `str`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If the expiry is a zero duration or too large to represent. The call is not sent.
+    ///     `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
+    ///         create on its own, so the final answer can be code 51. The token may exist with its value lost.
+    ///         Later metadata writes on this client, such as creating streams or users, raise `lane_blocked`
+    ///         until the operation is resolved or abandoned. Deleting the token does not clear the blocked lane.
+    ///         Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
+    ///         A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
+    ///         operation settles. HTTP never raises this error.
+    ///     `RuntimeError`: If the name is rejected or the server refuses the request. Binary transports reject an
+    ///         empty name or one over 255 bytes with code 4. HTTP rejects a name outside 3 to 30 bytes with code 300.
+    ///         Code 51 (TCP, QUIC, WebSocket) or 300 (HTTP) means the name already exists. On HTTP, a lost reply can return code 57 after the token was
+    ///         created, so check `get_personal_access_tokens()` for the name before calling create again.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[str]", imports=("collections.abc")))]
+    fn create_personal_access_token<'a>(
+        &self,
+        py: Python<'a>,
+        name: String,
+        expiry: &IggyExpiry,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let expiry = RustIggyExpiry::try_from(expiry)?;
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let token = inner
+                .create_personal_access_token(&name, expiry)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(token.token)
+        })
+    }
+
     /// Get the info about a specific user by unique ID or username.
     ///
     /// Args:

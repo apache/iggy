@@ -108,6 +108,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         &self,
         operation: Operation,
         len: usize,
+        previous: Option<&mut Option<InstallFloor>>,
     ) -> Result<Option<InstallFloor>, PartitionInstallError> {
         if self.disk_io() == DiskIo::Buffered {
             return Ok(None);
@@ -117,7 +118,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         };
         let floor = RepairFloor::for_prepare(Some(operation), len, true, 0);
         charge
-            .reserve_install(floor.total())
+            .reserve_install(floor.total(), previous)
             .map(Some)
             .ok_or(PartitionInstallError::RepairFloorFull)
     }
