@@ -90,9 +90,9 @@ pub struct Handover {
     pub batch: FetchedBatch,
     /// Whether the shadow must skip missing offsets before this batch.
     pub gap: HandoverGap,
-    /// The ranges of the gap before the batch, to report once the batch
+    /// The ranges of the gap before the batch, to count once the batch
     /// commits: only then does the shadow skip them. A batch that does not
-    /// commit reports none, and the read that brings it again carries them
+    /// commit counts none, and the read that brings it again carries them
     /// again. Empty for a batch of the origin's bucket.
     pub skips: Vec<Skip>,
 }
@@ -182,6 +182,13 @@ pub struct Step {
     /// The offset an empty shadow starts at, when the origin no longer holds
     /// its first offsets. Not a skip: the shadow never held anything.
     pub starts_at: Option<u64>,
+    /// The ranges the origin proved gone that no step of this pull proved
+    /// before, to log now. A view change can lose the reply of the commit
+    /// that counts a skip, and the next primary reads on past it, so the
+    /// proof is the one point that always sees the range. A range that the
+    /// origin proves again, as after the batch past it did not commit, is
+    /// logged once only.
+    pub proven: Vec<Skip>,
     pub next: NextRead,
 }
 
@@ -190,6 +197,7 @@ impl Step {
         Self {
             handovers: Vec::new(),
             starts_at: None,
+            proven: Vec::new(),
             next,
         }
     }
@@ -237,6 +245,12 @@ pub struct PartitionFollow {
     /// scheduled, so the next read waits.
     deferred: bool,
     origin_end: Option<u64>,
+    /// The end of the last range in [`Step::proven`]. While this replica
+    /// leads the partition, a batch that rolls back moves the log's end
+    /// back, and the origin then proves the same ranges again, which stay
+    /// logged. A pull that stops leading the partition starts again with a
+    /// new follow.
+    logged_to: u64,
 }
 
 impl PartitionFollow {
@@ -250,6 +264,7 @@ impl PartitionFollow {
             denials: 0,
             deferred: false,
             origin_end: None,
+            logged_to: 0,
         }
     }
 
@@ -530,6 +545,7 @@ impl PartitionFollow {
         }
         let mut skips = Skips {
             reported_to,
+            logged_to: self.logged_to,
             empty_log: shadow_next == 0,
             pending: self
                 .gap
@@ -585,6 +601,7 @@ impl PartitionFollow {
             skips.report(cursor, proven_to, SkipReason::Gone);
             cursor = proven_to;
         }
+        self.logged_to = skips.logged_to;
         // A gap that the origin proved stays remembered while the shadow's
         // next offset is its `from`, see `resume_at`, so the next read starts
         // past it and the batch after it carries its skips. A gap after the
@@ -607,6 +624,8 @@ struct Skips {
     /// Offsets below it need no report: the shadow holds them, `pending`
     /// has them, or an empty shadow starts past them.
     reported_to: u64,
+    /// Offsets below it were logged, see [`Step::proven`].
+    logged_to: u64,
     /// The shadow holds nothing and no batch was handed over yet.
     empty_log: bool,
     /// The skips since the last handover, starting with those of the gap
@@ -624,8 +643,17 @@ impl Skips {
         self.reported_to = to;
         if self.empty_log {
             self.step.starts_at = Some(to);
-        } else {
-            self.pending.push(Skip { from, to, reason });
+            return;
+        }
+        self.pending.push(Skip { from, to, reason });
+        let unlogged = from.max(self.logged_to);
+        if unlogged < to {
+            self.step.proven.push(Skip {
+                from: unlogged,
+                to,
+                reason,
+            });
+            self.logged_to = to;
         }
     }
 

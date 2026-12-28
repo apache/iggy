@@ -82,6 +82,9 @@ use super::{
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{LinkUnusable, VerifiedLink};
 
+#[cfg(test)]
+mod commit_tests;
+
 /// How long a topic reads plainly after the origin first refused chained
 /// reads, before it tries them again.
 const PLAIN_READS_MIN: Duration = Duration::from_mins(1);
@@ -365,7 +368,7 @@ enum Event {
         source: Source,
         bytes: u64,
         origin_timestamp: u64,
-        /// The skips before the batch, reported once it commits.
+        /// The skips before the batch, counted once it commits.
         skips: Vec<Skip>,
         status: Option<u32>,
     },
@@ -1162,8 +1165,9 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.hand_over(partition_id);
     }
 
-    /// Log where an empty shadow starts. The skips of the step are reported
-    /// when their batches commit, see [`Self::on_committed`].
+    /// Log where an empty shadow starts, and the ranges the step proved
+    /// gone, see [`Step::proven`]. The skips are counted when their batches
+    /// commit, see [`Self::on_committed`].
     fn note_step(&self, partition_id: u32, step: &Step) {
         let Some(pulled) = self.partitions.get(&partition_id) else {
             return;
@@ -1175,6 +1179,18 @@ impl<L: LinkedLogs> TopicPull<L> {
                 namespace_raw = pulled.member.namespace.inner(),
                 start,
                 "the empty linked shadow partition starts at the first offset the origin holds"
+            );
+        }
+        for skip in &step.proven {
+            error!(
+                target: "shard",
+                origin = %self.key.origin,
+                namespace_raw = pulled.member.namespace.inner(),
+                from = skip.from,
+                to = skip.to,
+                reason = ?skip.reason,
+                "the linked shadow partition skips offsets that the origin no longer holds whole, \
+                 once the batch after them commits"
             );
         }
     }
@@ -1267,9 +1283,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.after(partition_id, next);
     }
 
-    /// The partition answered a proposed batch. Only a commit reports the
+    /// The partition answered a proposed batch. Only a commit counts the
     /// batch's `skips`: a batch that did not commit leaves the shadow where
-    /// it was, and the read that brings it again carries them again.
+    /// it was, and the read that brings it again carries them again. A
+    /// commit whose reply a view change lost counts none, and the step that
+    /// proved them logged them, see [`Step::proven`].
     fn on_committed(
         &mut self,
         partition_id: u32,
@@ -1287,17 +1305,6 @@ impl<L: LinkedLogs> TopicPull<L> {
             match source {
                 Source::Link => self.metrics.record_geo_link_pulled(&pulled.label, 1, bytes),
                 Source::Bucket => self.metrics.record_geo_link_bucket(&pulled.label, 1, bytes),
-            }
-            for skip in skips {
-                error!(
-                    target: "shard",
-                    origin = %self.key.origin,
-                    namespace_raw = pulled.member.namespace.inner(),
-                    from = skip.from,
-                    to = skip.to,
-                    reason = ?skip.reason,
-                    "the linked shadow partition skips offsets that the origin no longer holds whole"
-                );
             }
             let skipped = skips.iter().map(Skip::offsets).sum();
             if skipped > 0 {

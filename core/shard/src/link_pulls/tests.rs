@@ -399,6 +399,41 @@ fn given_a_post_gap_batch_that_did_not_commit_when_read_again_should_count_the_s
 }
 
 #[test]
+fn given_a_gap_proven_again_after_the_batch_past_it_did_not_commit_when_read_should_log_the_range_once()
+ {
+    for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
+        let mut follow = PartitionFollow::new();
+        let mut logged = Vec::new();
+        if proven_alone {
+            logged.extend(read(&mut follow, 50, reply(Vec::new(), 99, 80)).proven);
+        }
+        let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+        logged.extend(step.proven);
+
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        let again = follow.on_fetched(50, from, reply(vec![batch(80, 4)], 83, 84));
+        assert_eq!(again.skipped(), 30, "{case}: the batch carries the skip");
+        logged.extend(again.proven);
+        // The origin removed more in the meantime, which the next proof
+        // logs from where the last one ended.
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        let further = follow.on_fetched(50, from, reply(vec![batch(90, 4)], 93, 94));
+        logged.extend(further.proven);
+
+        assert_eq!(
+            logged
+                .iter()
+                .map(|skip| (skip.from, skip.to, skip.reason))
+                .collect::<Vec<_>>(),
+            [(50, 80, SkipReason::Gone), (80, 90, SkipReason::Gone)],
+            "{case}: the proof logs each range once, whether its batch commits or not"
+        );
+    }
+}
+
+#[test]
 fn given_a_denied_post_gap_batch_and_a_refused_next_one_when_read_again_should_count_the_skip_once_at_the_commit()
  {
     for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
