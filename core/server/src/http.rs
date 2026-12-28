@@ -19,9 +19,9 @@
 //! router; the rest is split across submodules: the `state` bridge and axum
 //! `State`, the bearer `extractor`, the `jwt` issuer and its `jwks` resolver,
 //! the `oidc` single sign-on of the web UI, the route `handlers`, the
-//! `node_metrics` route, the `reads` gates, the `submit` write paths, `wire` request mapping, partition-write `admission`,
-//! committed-reply `reply` decoding, the rejection `error` types, and
-//! per-credential `session` state.
+//! `node_metrics` route, the `reads` gates, the `submit` write paths, `wire`
+//! request mapping, partition-write `admission`, committed-reply `reply`
+//! decoding, the rejection `error` types, and per-credential `session` state.
 
 mod admission;
 mod error;
@@ -477,8 +477,12 @@ fn router(
         .layer(DefaultBodyLimit::max(max_request_size))
         .layer(from_fn(move |request: Request, next: Next| {
             let view_source = view_source.clone();
-            // Public probes must not expose the metadata view or applied op.
-            let suppress_view = matches!(request.uri().path(), PING_PATH | READY_PATH);
+            // Public probes must not expose the metadata view or applied op,
+            // and neither must the public redirects of a single sign-on.
+            let suppress_view = matches!(
+                request.uri().path(),
+                PING_PATH | READY_PATH | oidc::LOGIN_PATH | oidc::CALLBACK_PATH
+            );
             async move {
                 let response = next.run(request).await;
                 if suppress_view {

@@ -24,12 +24,10 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
-/// The `oidc` member of `config.json`. A file without it, such as the one of
-/// the standalone image, means that the server offers no single sign-on.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+/// The `oidc` member of `config.json`. A `null` or a file without it, such as
+/// the one of the standalone image, means that the server offers none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SingleSignOn {
-    pub enabled: bool,
     /// Name of the provider on the button.
     pub display_name: String,
     /// Absolute, because the sign-in must start at the server's public URL.

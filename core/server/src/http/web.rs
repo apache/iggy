@@ -72,11 +72,10 @@ fn runtime_config(metrics_endpoint: Option<&str>, oidc: Option<&OidcLogin>) -> B
         "api_url": "",
         "metrics_enabled": metrics_endpoint.is_some(),
         "metrics_path": metrics_endpoint.unwrap_or_default(),
-        "oidc": {
-            "enabled": oidc.is_some(),
-            "display_name": oidc.map_or_default(|oidc| oidc.display_name.as_str()),
-            "login_url": oidc.map_or_default(|oidc| oidc.login_url.as_str()),
-        },
+        "oidc": oidc.map(|oidc| json!({
+            "display_name": oidc.display_name,
+            "login_url": oidc.login_url,
+        })),
     });
     Bytes::from(config.to_string())
 }
@@ -298,7 +297,7 @@ mod tests {
                 "api_url": "",
                 "metrics_enabled": true,
                 "metrics_path": "/custom",
-                "oidc": {"enabled": false, "display_name": "", "login_url": ""},
+                "oidc": null,
             })
         );
         assert_eq!(
@@ -307,7 +306,7 @@ mod tests {
                 "api_url": "",
                 "metrics_enabled": false,
                 "metrics_path": "",
-                "oidc": {"enabled": false, "display_name": "", "login_url": ""},
+                "oidc": null,
             })
         );
     }
@@ -320,7 +319,6 @@ mod tests {
         assert_eq!(
             config["oidc"],
             json!({
-                "enabled": true,
                 "display_name": "Example",
                 "login_url": "https://iggy.example.com/auth/login",
             })

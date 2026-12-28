@@ -30,6 +30,8 @@ username_claim = "email"
 
 Set the client secret with `IGGY_HTTP_OIDC_CLIENT_SECRET` rather than in the file. Leave it empty for a public client. The server uses PKCE in both cases.
 
+The server sends the secret with `client_secret_basic` when the discovery document of the provider lists that method, or lists none at all. Otherwise it uses `client_secret_post`. It supports no other method. If the provider asks for a method when you register the client, and it supports both, select `client_secret_basic`.
+
 The server reads endpoints and signing keys from `<issuer>/.well-known/openid-configuration` at the first sign-in, so an outage of the provider does not stop the server from starting. See [`[http.oidc]`](/docs/server/configuration#httpoidc) for every key.
 
 ## Choose the username claim
@@ -54,6 +56,8 @@ The provider must sign ID tokens with an RSA key, or with an EC key for `ES256` 
 
 A finished sign-in gives the Web UI a normal Iggy access token, which lasts for `http.jwt.access_token_expiry`. It cannot be refreshed. A user whom the provider disabled can therefore keep using Iggy until the token expires. To end the access at once, deactivate the Iggy user.
 
+A sign-out from the Web UI ends the Iggy session only. The session at the provider stays open, so the next single sign-on can finish without a password.
+
 Because of this, the server does not start with single sign-on enabled and `access_token_expiry` set to never expire. It also does not start when `http.jwt.not_before` is longer than `http.jwt.clock_skew`, because the Web UI needs a token that is valid at once.
 
 Disabling a user at the provider does not revoke other credentials of the Iggy user. The password still works, and so does a personal access token, which the user can create after a single sign-on too. Deactivate or delete the Iggy user when a person leaves.
@@ -67,6 +71,14 @@ The nodes need a shared JWT key: set `http.jwt.encoding_secret` to the same valu
 A node looks the user up in the metadata that it has applied, as it does for a password. A node that lags behind can refuse a new user, or accept a user who was just deactivated, until it applies the change.
 
 Upgrade every node before you enable single sign-on. An older node does not know that these tokens cannot be refreshed, and refreshes them.
+
+## Helm
+
+The server chart has no value for the client secret, and it ignores `valueFrom` in `server.env`. A plain `value` there is stored in the Helm release, where anyone who can read the release can read it.
+
+With a Deployment, put the `[http.oidc]` section with the secret and `required_claims` in a TOML file in a Kubernetes Secret. Mount it with `server.extraVolumes` and `server.extraVolumeMounts`, and set `IGGY_CONFIG_PATH` in `server.env` to its path.
+
+A [fixed StatefulSet](/docs/server/helm#install-a-fixed-statefulset) accepts no config file, so `required_claims` is not available there, and the client secret can only be a plain `value`. Use one Deployment release per member if you need either.
 
 ## Routes
 
@@ -88,10 +100,10 @@ A failed sign-in returns to the sign-in page, which says what went wrong. The ad
 
 | Code | Meaning |
 | --- | --- |
-| `login_expired` | The sign-in took longer than 10 minutes, was started in another browser or tab, or did not start at `public_url`. |
+| `login_expired` | The sign-in took longer than 10 minutes, was started in another browser or tab, or did not start at `public_url`. The Web UI also shows it when it collected the finished sign-in after more than 60 seconds, or when the node that it asked cannot verify the token. In a cluster, compare the JWT keys and the clocks of the nodes. The server logs a warning for that case. |
 | `provider_denied` | The user cancelled, or a policy of the provider refused the sign-in. |
 | `provider_unavailable` | The provider cannot be reached, reports an outage, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. The server follows no redirects from the endpoints that it calls itself. |
-| `provider_rejected` | The provider refused the request. Check the client ID, the client secret and the redirect URL. |
+| `provider_rejected` | The provider refused the request. Check the client ID, the client secret, its [authentication method](#set-it-up) and the redirect URL. When the `call` field of the log line is `userinfo`, the provider refused to give the claims of the user. |
 | `invalid_id_token` | The ID token failed a check, such as its signature, audience or expiry. Check the clocks of both sides. |
 | `claim_not_allowed` | A claim of `required_claims` is missing or has another value. |
 | `email_not_verified` | The provider did not send `email_verified = true`. |

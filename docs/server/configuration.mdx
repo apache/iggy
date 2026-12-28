@@ -180,7 +180,7 @@ On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connec
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `false` | Serve the sign-in routes under `/auth`. Requires a server built with the `iggy-web` feature, `http.web_ui = true`, a finite `http.jwt.access_token_expiry`, an `http.jwt.not_before` of at most `http.jwt.clock_skew` and, in a cluster, a shared JWT key. |
-| `display_name` | `"SSO"` | Name of the provider on the sign-in button. |
+| `display_name` | `"SSO"` | Name of the provider on the sign-in button. It cannot be empty. |
 | `issuer` | `""` (empty) | Issuer URL, exactly as the discovery document of the provider gives it. |
 | `client_id` | `""` (empty) | Client ID that the provider assigned. |
 | `client_secret` | `""` (empty) | Client secret that the provider assigned. Empty for a public client. Set it with `IGGY_HTTP_OIDC_CLIENT_SECRET`. |

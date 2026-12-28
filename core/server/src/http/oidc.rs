@@ -56,6 +56,7 @@ use self::provider::known_error_code;
 use crate::external_auth::{AccountRejection, WarnThrottle, resolve_username, warn_due};
 use crate::http::error::ErrorResponse;
 use crate::http::handlers::issue_sso_token;
+use crate::http::jwt::SsoTokenError;
 use crate::http::reads::await_recovery_barrier;
 use crate::http::state::{HttpInner, HttpState};
 
@@ -72,6 +73,7 @@ thread_local! {
     // limited like the refusals in `external_auth`.
     static PROVIDER_ERROR_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
     static OVERLOADED_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
+    static SESSION_REFUSED_WARN: Cell<WarnThrottle> = const { Cell::new(WarnThrottle::new()) };
 }
 
 /// The query of the callback. Every member is text from outside.
@@ -152,7 +154,10 @@ pub(in crate::http) async fn take_session(
             }),
         })
         .into_response(),
-        Err(error) => refusal(StatusCode::UNAUTHORIZED, &error),
+        Err(error) => {
+            log_refused_session(&error);
+            refusal(StatusCode::UNAUTHORIZED, &IggyError::Unauthenticated)
+        }
     };
     (
         [
@@ -162,6 +167,18 @@ pub(in crate::http) async fn take_session(
         response,
     )
         .into_response()
+}
+
+/// The node that issued the token logged a success, so without this line
+/// nothing shows that another node of the cluster cannot verify it.
+fn log_refused_session(error: &SsoTokenError) {
+    const REASON: &str = "single sign-on: the token of a finished sign-in does not verify, \
+                          compare the JWT keys and the clocks of the nodes";
+    if let Some(suppressed) = warn_due(&SESSION_REFUSED_WARN) {
+        warn!(%error, suppressed, "{REASON}");
+    } else {
+        debug!(%error, "{REASON}");
+    }
 }
 
 /// Verify the callback and return an Iggy token for its user.

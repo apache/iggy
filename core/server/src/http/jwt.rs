@@ -44,6 +44,7 @@ use iggy_common::{IggyDuration, IggyError, IggyExpiry, IggyTimestamp, UserId};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use server_common::crypto;
+use thiserror::Error;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -366,7 +367,6 @@ impl JwtManager {
         Ok(VerifiedToken {
             jti: claims.jti,
             exp: claims.exp,
-            sso: false,
             subject: TokenSubject::TrustedIssuer(Arc::clone(issuer)),
         })
     }
@@ -386,16 +386,16 @@ impl JwtManager {
         &self,
         token: &str,
     ) -> Result<(UserId, CredentialProof, u128), IggyError> {
-        let verified = self.decode(token).await?;
-        if verified.sso {
-            debug!("refusing to refresh a single sign-on token");
-            return Err(IggyError::InvalidAccessToken);
-        }
-        match verified.subject {
+        match self.decode(token).await?.subject {
+            TokenSubject::Account { sso: true, .. } => {
+                debug!("refusing to refresh a single sign-on token");
+                Err(IggyError::InvalidAccessToken)
+            }
             TokenSubject::Account {
                 user_id,
                 credential,
                 cluster_uid,
+                sso: false,
             } => Ok((user_id, credential, cluster_uid)),
             TokenSubject::TrustedIssuer(issuer) => {
                 debug!(username = %issuer.config.username, "refusing to refresh a trusted-issuer token");
@@ -409,13 +409,16 @@ impl JwtManager {
     ///
     /// # Errors
     ///
-    /// Returns [`IggyError::Unauthenticated`] for any other token.
-    pub fn decode_sso(&self, token: &str) -> Result<(UserId, u64), IggyError> {
-        let verified = self.decode_self_issued(token)?;
+    /// Returns why the token was refused, for the log.
+    pub fn decode_sso(&self, token: &str) -> Result<(UserId, u64), SsoTokenError> {
+        let verified = Self::account_token(self.verify_self_issued(token)?)
+            .map_err(|_| SsoTokenError::NotSso)?;
         match verified.subject {
-            TokenSubject::Account { user_id, .. } if verified.sso => Ok((user_id, verified.exp)),
+            TokenSubject::Account {
+                user_id, sso: true, ..
+            } => Ok((user_id, verified.exp)),
             TokenSubject::Account { .. } | TokenSubject::TrustedIssuer(_) => {
-                Err(IggyError::Unauthenticated)
+                Err(SsoTokenError::NotSso)
             }
         }
     }
@@ -424,13 +427,26 @@ impl JwtManager {
     /// The synchronous common path shared by the fast path and by every
     /// trusted-issuer classification miss.
     fn decode_self_issued(&self, token: &str) -> Result<VerifiedToken, IggyError> {
+        let claims = self
+            .verify_self_issued(token)
+            .map_err(|_| IggyError::Unauthenticated)?;
+        Self::account_token(claims)
+    }
+
+    fn verify_self_issued(
+        &self,
+        token: &str,
+    ) -> Result<SelfIssuedClaims, jsonwebtoken::errors::Error> {
+        decode::<SelfIssuedClaims>(token, &self.decoding_key, &self.validation)
+            .map(|data| data.claims)
+    }
+
+    fn account_token(claims: SelfIssuedClaims) -> Result<VerifiedToken, IggyError> {
         let SelfIssuedClaims {
             claims,
             cluster_uid,
             sso,
-        } = decode::<SelfIssuedClaims>(token, &self.decoding_key, &self.validation)
-            .map(|data| data.claims)
-            .map_err(|_| IggyError::Unauthenticated)?;
+        } = claims;
         let user_id = claims.sub.parse().map_err(|_| IggyError::Unauthenticated)?;
         // Missing only on a token from a server that did not stamp them yet.
         let user_created_at = claims.user_created_at.ok_or(IggyError::Unauthenticated)?;
@@ -441,10 +457,10 @@ impl JwtManager {
         Ok(VerifiedToken {
             jti: claims.jti,
             exp: claims.exp,
-            sso,
             subject: TokenSubject::Account {
                 user_id,
                 cluster_uid: cluster_uid.as_u128(),
+                sso,
                 credential: CredentialProof {
                     user_created_at,
                     access_revision,
@@ -636,9 +652,16 @@ struct JwtClaims {
 pub(in crate::http) struct VerifiedToken {
     pub jti: String,
     pub exp: u64,
-    /// Whether a single sign-on issued the token.
-    pub sso: bool,
     pub subject: TokenSubject,
+}
+
+/// Why [`JwtManager::decode_sso`] refused a token.
+#[derive(Debug, Error)]
+pub(in crate::http) enum SsoTokenError {
+    #[error(transparent)]
+    Invalid(#[from] jsonwebtoken::errors::Error),
+    #[error("the token is not from a single sign-on")]
+    NotSso,
 }
 
 /// The account a verified token acts as.
@@ -650,6 +673,8 @@ pub(in crate::http) enum TokenSubject {
         user_id: UserId,
         credential: CredentialProof,
         cluster_uid: u128,
+        /// Whether a single sign-on issued the token.
+        sso: bool,
     },
     /// A trusted-issuer token acts as the user its issuer config names, looked
     /// up per request, so a later account that takes a deleted user's id does
@@ -738,7 +763,7 @@ mod tests {
         assert!(
             matches!(
                 verified.subject,
-                TokenSubject::Account { user_id: USER_ID, credential, cluster_uid: CLUSTER_UID }
+                TokenSubject::Account { user_id: USER_ID, credential, cluster_uid: CLUSTER_UID, sso: false }
                     if credential == CredentialProof::account(USER_CREATED_AT_MICROS, ACCESS_REVISION)
             ),
             "unexpected subject {:?}",
@@ -767,7 +792,7 @@ mod tests {
         assert!(
             matches!(
                 verified.subject,
-                TokenSubject::Account { user_id: USER_ID, credential: decoded, cluster_uid: CLUSTER_UID } if decoded == credential
+                TokenSubject::Account { user_id: USER_ID, credential: decoded, cluster_uid: CLUSTER_UID, sso: false } if decoded == credential
             ),
             "unexpected subject {:?}",
             verified.subject
@@ -881,7 +906,10 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert!(manager.decode_sso(&password_token.access_token).is_err());
+        assert!(matches!(
+            manager.decode_sso(&password_token.access_token),
+            Err(SsoTokenError::NotSso)
+        ));
 
         let credential = CredentialProof::account(USER_CREATED_AT_MICROS, ACCESS_REVISION);
         let sso_token = manager
@@ -891,6 +919,13 @@ mod tests {
             manager.decode_sso(&sso_token.access_token).expect("valid"),
             (USER_ID, sso_token.access_token_expiry)
         );
+
+        // Another node without the shared key, as the empty default secrets give.
+        let other_node = JwtManager::build(&config("0 s", "5 s"), None).expect("builds");
+        assert!(matches!(
+            other_node.decode_sso(&sso_token.access_token),
+            Err(SsoTokenError::Invalid(_))
+        ));
     }
 
     #[test]

@@ -1702,13 +1702,16 @@ mod tests {
     #[test]
     fn given_invalid_oidc_value_when_validating_should_reject() {
         type Edit = fn(&mut ServerConfig);
-        let edits: [(&str, Edit); 17] = [
+        let edits: [(&str, Edit); 18] = [
             ("no issuer", |config| config.http.oidc.issuer.clear()),
             ("issuer that is not http", |config| {
                 config.http.oidc.issuer = "ftp://idp.example.com".to_owned();
             }),
             ("issuer with a query", |config| {
                 config.http.oidc.issuer = "https://idp.example.com?a=b".to_owned();
+            }),
+            ("no display name", |config| {
+                config.http.oidc.display_name = " ".to_owned();
             }),
             ("no client id", |config| config.http.oidc.client_id.clear()),
             ("no public url", |config| {

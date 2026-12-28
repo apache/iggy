@@ -202,6 +202,8 @@ client_id = ""
 
 # Client secret that the provider assigned. Leave it empty for a public client.
 # Prefer the environment variable IGGY_HTTP_OIDC_CLIENT_SECRET over this file.
+# The server sends it with client_secret_basic, or with client_secret_post when
+# the provider supports only that one of the two.
 client_secret = ""
 
 # Origin at which browsers reach this server, without a path. Register

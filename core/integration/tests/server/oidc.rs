@@ -257,6 +257,7 @@ impl Browser {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_no_cluster_state(&response);
         PendingLogin {
             cookie: self
                 .cookie(&response, LOGIN_COOKIE)
@@ -275,7 +276,9 @@ impl Browser {
                 format!("{}{LOGIN_COOKIE}={cookie}", self.cookie_prefix),
             );
         }
-        request.send().await.unwrap()
+        let response = request.send().await.unwrap();
+        assert_no_cluster_state(&response);
+        response
     }
 
     /// Finish `login` with `code`, as the redirect of the provider does. The
@@ -392,6 +395,16 @@ fn cookie(response: &Response, name: &str) -> Option<String> {
     let (pair, _) = set_cookie(response, name)?.split_once(';').unwrap();
     let (_, value) = pair.split_once('=').unwrap();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// The browser holds no credential yet when it gets these redirects.
+fn assert_no_cluster_state(response: &Response) {
+    for header in ["iggy-view", "iggy-applied-op"] {
+        assert!(
+            !response.headers().contains_key(header),
+            "{header} reached a caller without credentials"
+        );
+    }
 }
 
 fn assert_refused(response: &Response, code: &str, case: &str) {
@@ -568,7 +581,6 @@ async fn given_verified_user_when_signing_in_should_hand_the_ui_a_token_without_
     assert_eq!(
         config["oidc"],
         json!({
-            "enabled": true,
             "display_name": "Fake",
             "login_url": format!("{PUBLIC_URL}/auth/login"),
         })
@@ -766,7 +778,7 @@ async fn given_foreign_callback_when_received_should_refuse_it_without_asking_th
 #[tokio::test]
 async fn given_foreign_session_request_when_received_should_refuse_it() {
     let provider = FakeProvider::start().await;
-    let (_harness, server, root) = start_server(&provider).await;
+    let (harness, server, root) = start_server(&provider).await;
     create_user(&root, USER).await;
     let browser = Browser::new();
 
@@ -814,6 +826,12 @@ async fn given_foreign_session_request_when_received_should_refuse_it() {
         let response = browser.take_session(server, cookie, origin).await;
         assert_eq!(response.status(), status, "{case}");
     }
+    let log = harness.server().stdout_plain();
+    let warnings = log
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("compare the JWT keys"))
+        .count();
+    assert_eq!(warnings, 1, "one warning for both refused cookies");
 }
 
 #[tokio::test]

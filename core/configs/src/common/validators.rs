@@ -87,6 +87,11 @@ impl Validatable<ConfigurationError> for HttpOidcConfig {
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
 
+        if self.display_name.trim().is_empty() {
+            eprintln!("http.oidc.display_name must name the provider on the sign-in button");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
         if self.client_id.is_empty() {
             eprintln!("http.oidc.client_id must be set when http.oidc.enabled = true");
             return Err(ConfigurationError::InvalidConfigurationValue);

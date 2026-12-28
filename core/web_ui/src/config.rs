@@ -43,7 +43,7 @@ pub struct RuntimeConfig {
     api_url: String,
     metrics_enabled: bool,
     metrics_path: String,
-    oidc: SingleSignOn,
+    oidc: Option<SingleSignOn>,
 }
 
 impl Default for RuntimeConfig {
@@ -52,7 +52,7 @@ impl Default for RuntimeConfig {
             api_url: String::new(),
             metrics_enabled: true,
             metrics_path: DEFAULT_METRICS_PATH.to_owned(),
-            oidc: SingleSignOn::default(),
+            oidc: None,
         }
     }
 }
@@ -97,8 +97,8 @@ impl RuntimeConfig {
     }
 
     /// `None` when the server offers no single sign-on.
-    pub fn single_sign_on(&self) -> Option<&SingleSignOn> {
-        self.oidc.enabled.then_some(&self.oidc)
+    pub const fn single_sign_on(&self) -> Option<&SingleSignOn> {
+        self.oidc.as_ref()
     }
 
     /// Empty means the origin that served the UI.
@@ -153,15 +153,14 @@ mod tests {
     }
 
     #[test]
-    fn given_oidc_settings_when_reading_should_offer_it_only_when_enabled() {
+    fn given_oidc_settings_when_reading_should_offer_it_only_when_present() {
         let parse = |text| serde_json::from_str::<RuntimeConfig>(text).unwrap();
         assert_eq!(parse("{}").single_sign_on(), None);
-        let disabled = r#"{"oidc":{"enabled":false,"display_name":"","login_url":""}}"#;
-        assert_eq!(parse(disabled).single_sign_on(), None);
-        let enabled = parse(
-            r#"{"oidc":{"enabled":true,"display_name":"Okta","login_url":"https://iggy.example.com/auth/login"}}"#,
+        assert_eq!(parse(r#"{"oidc":null}"#).single_sign_on(), None);
+        let config = parse(
+            r#"{"oidc":{"display_name":"Okta","login_url":"https://iggy.example.com/auth/login"}}"#,
         );
-        let offered = enabled.single_sign_on().unwrap();
+        let offered = config.single_sign_on().unwrap();
         assert_eq!(offered.display_name, "Okta");
         assert_eq!(offered.login_url, "https://iggy.example.com/auth/login");
     }

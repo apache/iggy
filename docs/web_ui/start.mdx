@@ -53,9 +53,9 @@ cargo build --bin iggy-server
 
 The feature alone does not generate these assets. A server binary built without them returns 404 at `/ui`.
 
-If the server is compiled without the `iggy-web` feature and `web_ui = true`, a warning is logged but the server continues to run normally. With single sign-on enabled, such a server does not start.
+If the server is compiled without the `iggy-web` feature and `web_ui = true`, a warning is logged but the server continues to run normally.
 
-On master, the sign-in page of the embedded UI can also offer a sign-in through an OpenID Connect provider. See [Single sign-on](/docs/server/single-sign-on).
+On master, the sign-in page of the embedded UI can also offer a sign-in through an OpenID Connect provider. See [Single sign-on](/docs/server/single-sign-on). A server without the `iggy-web` feature does not start with single sign-on enabled.
 
 ### Standalone mode
 
