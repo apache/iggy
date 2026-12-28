@@ -195,13 +195,15 @@ const resolvePartitioning = async (
       }
     }
   }
-  if (!topic.count)
+  // A change of the client's topics or partitions clears the shared count while the rack lookup below waits.
+  const count = topic.count;
+  if (!count)
     throw responseError(COMMAND_CODE.SendMessages, TOPIC_ID_NOT_FOUND);
   if (partition?.kind === PartitionKind.MessageKey)
     return Partitioning.PartitionId(
-      xxh32(serializeMessageKey(partition.value), MESSAGE_KEY_SEED) % topic.count);
-  const preferred = await client.balancedPartitions?.(streamId, topicId, topic.count, call) ?? [];
-  const index = preferred.length > 0 ? preferred[topic.cursor % preferred.length] : topic.cursor % topic.count;
+      xxh32(serializeMessageKey(partition.value), MESSAGE_KEY_SEED) % count);
+  const preferred = await client.balancedPartitions?.(streamId, topicId, count, call) ?? [];
+  const index = preferred.length > 0 ? preferred[topic.cursor % preferred.length] : topic.cursor % count;
   topic.cursor += 1;
   return Partitioning.PartitionId(index);
 };

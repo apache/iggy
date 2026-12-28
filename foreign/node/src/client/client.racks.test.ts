@@ -45,6 +45,10 @@ const UNAUTHENTICATED = 40;
 const UNAUTHORIZED = 41;
 const TOPIC_ID_NOT_FOUND = 2010;
 const PARTITIONS_COUNT = 4;
+/** The most routes that a client keeps. */
+const MAX_PARTITION_ROUTES = 4096;
+/** How long a balanced send keeps the set it computed once every primary is known. */
+const BALANCED_PARTITIONS_TTL_MS = 1_000;
 
 const racks = (): RackCache => {
   const cache = new RackCache();
@@ -127,6 +131,31 @@ describe('rack cache', () => {
       { partitions: [], everyPrimaryKnown: false });
     assert.deepEqual(preferredPartitions(2, (partition) => partition === 1),
       { partitions: [1], everyPrimaryKnown: true });
+  });
+
+  it('moves the destinations of a topic only when a node that reads one of its partitions may change', () => {
+    const cache = racks();
+    const inSync = (partition1: number[]) =>
+      new Map([0, 1, 2, 3].map((partition) => [partition, partition === 1 ? partition1 : [0, 1, 2, 3]]));
+    const initial = cache.destinations(TOPIC);
+    const initialOther = cache.destinations('other');
+
+    cache.setNodes(new Map([[0, 'zone-b'], [1, RACK], [2, RACK], [3, 'zone-c']]));
+    cache.setTopic(TOPIC, inSync([0, 1, 2, 3]));
+    assert.equal(cache.destinations(TOPIC), initial, 'an identical lookup moves nothing');
+
+    cache.setTopic(TOPIC, inSync([0, 2, 3]));
+    const changed = cache.destinations(TOPIC);
+    assert.notEqual(changed, initial, 'partition 1 left an in-sync replica in the rack');
+    assert.equal(cache.destinations('other'), initialOther, 'the in-sync replicas of another topic did not change');
+
+    cache.moveDestinations(TOPIC);
+    const split = cache.destinations(TOPIC);
+    assert.notEqual(split, changed, 'a fetch found its partitions on more than one node');
+
+    cache.setNodes(new Map([[0, 'zone-b'], [1, RACK], [2, RACK], [3, RACK]]));
+    assert.notEqual(cache.destinations(TOPIC), split, 'node 3 moved into the rack');
+    assert.notEqual(cache.destinations('other'), initialOther, 'the racks of the nodes move every topic');
   });
 
   it('reads a node racks reply and refuses a malformed one', () => {
@@ -524,6 +553,63 @@ describe('rack-aware client', () => {
         });
       // The send to partition 3 learns that its primary is out of the rack.
       assert.deepEqual(cluster.sent, [0, 2, 3, 2]);
+    } finally { await cluster.close(); }
+  });
+
+  it('sends balanced messages to a partition whose route a NotPrimary or newer metadata invalidated', async (context) => {
+    type Internals = {
+      partitionRoutes: Map<string, { partition: number }>,
+      invalidateRoute(route: unknown, advanceView: boolean): void,
+      metadataWatermark: bigint
+    };
+    const cluster = await startRackCluster({ primaryOf: (partition) => partition === 0 ? 1 : 2 });
+    const internals = cluster.client as unknown as Internals;
+    context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1, 2, 3]);
+      assert.deepEqual(await cluster.client.balancedPartitions(1, 2, PARTITIONS_COUNT), [0]);
+
+      // As a send that its primary refused with NotPrimary does.
+      internals.invalidateRoute([...internals.partitionRoutes.values()].find(({ partition }) => partition === 1), true);
+      context.mock.timers.tick(BALANCED_PARTITIONS_TTL_MS);
+      assert.deepEqual(await cluster.client.balancedPartitions(1, 2, PARTITIONS_COUNT), [0, 1],
+        'a primary that refused with NotPrimary is unknown');
+
+      internals.metadataWatermark = 1_000n;
+      assert.deepEqual(await cluster.client.balancedPartitions(1, 2, PARTITIONS_COUNT), [],
+        'routes older than the metadata of the session name no primary in the rack, so the sends spread');
+    } finally {
+      context.mock.timers.reset();
+      await cluster.close();
+    }
+  });
+
+  it('prefers the partitions with a primary in its rack or no route on a topic larger than its route cache, ' +
+    'without a buffer per partition', async (context) => {
+    const count = MAX_PARTITION_ROUTES + 4;
+    const cluster = await startRackCluster({ primaryOf: (partition) => partition % 2 === 0 ? 1 : 2 });
+    try {
+      // The routes of partitions 0 to 3 go in first, so the cache evicts them for the others.
+      await cluster.client.readinessGroups(1, 2, [0, 1, 2, 3]);
+      await cluster.client.readinessGroups(1, 2, Array.from({ length: count - 4 }, (_, index) => index + 4));
+      const concat = context.mock.method(Buffer, 'concat');
+      const preferred = await cluster.client.balancedPartitions(1, 2, count);
+      assert.ok(concat.mock.callCount() <= 2, `${concat.mock.callCount()} buffers joined for one balanced send`);
+      assert.deepEqual(preferred, Array.from({ length: count }, (_, partition) => partition)
+        .filter((partition) => partition % 2 === 0 || partition < 4));
+    } finally { await cluster.close(); }
+  });
+
+  it('moves the destinations of the topic for a fetch whose partitions read on different nodes', async () => {
+    const cluster = await startRackCluster();
+    try {
+      await cluster.client.readinessGroups(1, 2, [0, 1, 2, 3]);
+      const generation = cluster.client.destinationsGeneration(1, 2);
+      await fetch(cluster.client, fetchBody([0, 1]));
+      assert.equal(cluster.client.destinationsGeneration(1, 2), generation);
+      await fetch(cluster.client, fetchBody([0, 3]));
+      assert.notEqual(cluster.client.destinationsGeneration(1, 2), generation,
+        'partition 3 reads from its primary and partition 0 from the replica');
     } finally { await cluster.close(); }
   });
 

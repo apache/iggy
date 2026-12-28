@@ -4081,6 +4081,36 @@ describe('partition reader', () => {
         `the moved partition never fetched with its new group: ${JSON.stringify(topic.fetches)}`);
     });
 
+  it('groups its partitions again when the destinations of the topic move, so the rest of a group reads together ' +
+    'after one partition leaves the in-sync replicas in the rack of the client', async () => {
+    const topic = new FakeTopic(4n);
+    topic.primaries = 1;
+    const client = topic.client();
+    let groups = [[0, 1, 2]];
+    let destinations = 0;
+    let groupings = 0;
+    client.readinessGroups = async () => {
+      groupings += 1;
+      return groups;
+    };
+    client.destinationsGeneration = () => destinations;
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer, partitions: [0, 1, 2], options: { maxWait: 100 }, retryInterval: 20
+    });
+    try {
+      await waitFor(() => topic.fetches.length > 0, 'the group did not fetch');
+      assert.deepEqual([...topic.fetches[0]].sort(), [0, 1, 2]);
+      groups = [[0, 2], [1]];
+      destinations += 1;
+      const before = topic.fetches.length;
+      await waitFor(() => topic.fetches.slice(before).some((targets) => targets.length === 1 && targets[0] === 1),
+        'the reader did not group its partitions again');
+      assert.equal(groupings, 2, 'an unchanged generation groups nothing again');
+    } finally {
+      await reader.close();
+    }
+  });
+
   for (const lookup of ['fails', 'hangs'] as const) {
     it(`keeps reading a partition of a known group while the route lookup of another partition ${lookup}`, async () => {
       const [known, unroutable] = [0, 1];

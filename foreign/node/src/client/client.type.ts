@@ -158,6 +158,13 @@ export type RawClient = {
    */
   balancedPartitions?: (streamId: Id, topicId: Id, count: number, options?: SendCommandOptions) =>
     Promise<number[]>,
+  /**
+   * A generation of the nodes that read the partitions of a topic, which
+   * moves when one of them may have changed without a refusal, as when a
+   * partition leaves the in-sync replicas in the rack of the client. A reader
+   * groups its partitions again when it moves. Constant without a rack.
+   */
+  destinationsGeneration?: (streamId: Id, topicId: Id) => number,
   /** The transport and the address of the node that the client talks to */
   connectionInfo?: () => ConnectionInfo,
   /** Dials now, unless the client is signed in */

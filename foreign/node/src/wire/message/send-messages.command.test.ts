@@ -408,6 +408,18 @@ describe("SendMessages partition resolution", () => {
     assert.deepEqual(sentPartitions(sent), [0, 1], "the round-robin position survives");
   });
 
+  it("keeps the partition count that it read while the rack lookup of a balanced send waits", async () => {
+    const { client, sent } = sendClient(3);
+    const send = sendMessages(async () => client);
+    await send(request);
+    client.balancedPartitions = async () => {
+      (client as unknown as EventEmitter).emit("topicDiscoveryReset");
+      return [];
+    };
+    await send(request);
+    assert.deepEqual(sentPartitions(sent), [0, 1]);
+  });
+
   it("holds the raw client across the route read and the send", async () => {
     const { client, sent } = sendClient(2);
     let held = false;

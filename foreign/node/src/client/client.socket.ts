@@ -179,7 +179,10 @@ type CachedRoute = {
    * When the route was looked up, or its primary last answered a request of
    * its partition. A balanced send counts an older primary as unknown.
    */
-  confirmedAt: number
+  confirmedAt: number,
+  /** The stream and topic as the caller encoded them, in hex, and the partition, which key `routesByTopic`. */
+  topic: string,
+  partition: number
 };
 type Attempt = {
   response?: CommandResponse,
@@ -218,6 +221,11 @@ export class CommandResponseStream extends EventEmitter {
   private readonly connections = new Set<IggyConnection>();
   private connecting = false;
   private readonly partitionRoutes = new Map<string, CachedRoute>();
+  /**
+   * The entries of `partitionRoutes` by topic, then by partition, so a
+   * balanced send reads the primaries of a topic without a key per partition.
+   */
+  private readonly routesByTopic = new Map<string, Map<number, CachedRoute>>();
   private readonly racks = new RackCache();
   private readonly deferredRequests = new PermitPool(MAX_DEFERRED_REQUESTS);
   private readonly changed = new ChangeSignal();
@@ -936,13 +944,28 @@ export class CommandResponseStream extends EventEmitter {
     options: SendCommandOptions = {}): Promise<number[]> {
     const rack = this.options.clientRack;
     if (rack === undefined) return [];
-    const topic = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]);
+    const topic = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex');
     await this.refreshNodeRacks(rackLookupOptions(options));
     const now = Date.now();
-    return this.racks.balancedPartitions(rack, topic.toString('hex'), count, now, (partition) => {
-      const cached = this.partitionRoutes.get(readinessTarget(topic, uint32ToBuf(partition)).key);
-      return cached && now - cached.confirmedAt <= RACKS_TTL_MS ? cached.route.primaryReplica : undefined;
+    const routes = this.routesByTopic.get(topic);
+    return this.racks.balancedPartitions(rack, topic, count, now, (partition) => {
+      const cached = routes?.get(partition);
+      return cached && this.usableRoute(cached, this.routingGeneration) && now - cached.confirmedAt <= RACKS_TTL_MS
+        ? cached.route.primaryReplica : undefined;
     });
+  }
+
+  /**
+   * A generation of the nodes that read the partitions of a topic. It moves
+   * when one of them may have changed without a refusal: the racks of the
+   * nodes or the in-sync replicas of the topic changed, or the partitions of
+   * one fetch no longer read on one node. A reader groups its partitions
+   * again when it moves. It stays 0 for a client without a rack.
+   */
+  destinationsGeneration(streamId: Id, topicId: Id): number {
+    if (this.options.clientRack === undefined) return 0;
+    return this.racks.destinations(
+      Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex'));
   }
 
   /** The node that reads each of `targets`, whose primaries are `primaries`. */
@@ -959,7 +982,9 @@ export class CommandResponseStream extends EventEmitter {
    * The replica in the rack of the client that reads every target, unless a
    * target reads from its primary or has no cached route, or the fetch needs
    * the primaries: they alone hold the stored offsets and the owners of a
-   * consumer group.
+   * consumer group. Targets that no longer read on one node move the
+   * destinations of the topic, so a reader that grouped them groups its
+   * partitions again.
    */
   private async replicaFor(topic: Buffer, targets: Buffer[], needsPrimary: boolean,
     options: SendCommandOptions): Promise<number | undefined> {
@@ -971,7 +996,10 @@ export class CommandResponseStream extends EventEmitter {
       primaries.push(route.route.primaryReplica);
     }
     const readers = await this.readNodes(topic, targets, primaries, options);
-    if (readers.some((reader) => reader !== readers[0])) return undefined;
+    if (readers.some((reader) => reader !== readers[0])) {
+      this.racks.moveDestinations(topic.toString('hex'));
+      return undefined;
+    }
     return readers.some((reader, index) => reader !== primaries[index]) ? readers[0] : undefined;
   }
 
@@ -1176,8 +1204,7 @@ export class CommandResponseStream extends EventEmitter {
   private async routeFor(target: PartitionTarget, deadline: number, signal: AbortSignal,
     generation: number, force = false, roster = { refreshed: false }): Promise<CachedRoute> {
     const cached = this.partitionRoutes.get(target.key);
-    if (!force && cached && cached.generation === generation && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark)
-      return cached;
+    if (!force && cached && this.usableRoute(cached, generation)) return cached;
     let lastRefusal: ResponseError | undefined;
     let previous: IggyConnection | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
@@ -1303,7 +1330,9 @@ export class CommandResponseStream extends EventEmitter {
         route.partitionsCount = minimum.partitionsCount;
       }
     }
-    const entry = { route, group, generation, minimum: route, stale: false, confirmedAt: Date.now() };
+    const topic = target.query.subarray(0, -PARTITION_ID_SIZE).toString('hex');
+    const partition = target.query.readUInt32LE(target.query.length - PARTITION_ID_SIZE);
+    const entry = { route, group, generation, minimum: route, stale: false, confirmedAt: Date.now(), topic, partition };
     for (const alias of this.partitionRoutes.values()) {
       if (alias.group !== group || alias.generation !== generation) continue;
       alias.minimum = route;
@@ -1312,11 +1341,28 @@ export class CommandResponseStream extends EventEmitter {
         alias.stale = true;
     }
     this.partitionRoutes.delete(target.key);
-    if (this.partitionRoutes.size >= MAX_PARTITION_ROUTES)
-      this.partitionRoutes.delete(this.partitionRoutes.keys().next().value!);
+    if (this.partitionRoutes.size >= MAX_PARTITION_ROUTES) this.forgetRoute(this.partitionRoutes.keys().next().value!);
     this.partitionRoutes.set(target.key, entry);
-    this.emit('partitionRoute', { topic: target.query.subarray(0, -PARTITION_ID_SIZE).toString('hex'), count: route.partitionsCount });
+    let routes = this.routesByTopic.get(topic);
+    if (!routes) this.routesByTopic.set(topic, routes = new Map());
+    routes.set(partition, entry);
+    this.emit('partitionRoute', { topic, count: route.partitionsCount });
     return entry;
+  }
+
+  /** Whether a cached route serves the calls of the session of `generation`: not stale, and no older than its metadata. */
+  private usableRoute(cached: CachedRoute, generation: number): boolean {
+    return cached.generation === generation && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark;
+  }
+
+  /** Drops the cached route of `key`, also from the routes of its topic. */
+  private forgetRoute(key: string): void {
+    const cached = this.partitionRoutes.get(key);
+    if (!cached) return;
+    this.partitionRoutes.delete(key);
+    const routes = this.routesByTopic.get(cached.topic);
+    routes?.delete(cached.partition);
+    if (routes?.size === 0) this.routesByTopic.delete(cached.topic);
   }
 
   private invalidateRoute(refused: CachedRoute, advanceView: boolean): void {
@@ -1797,6 +1843,7 @@ export class CommandResponseStream extends EventEmitter {
     this.bootstrapPromise = undefined;
     this.rosterPromise = undefined;
     this.partitionRoutes.clear();
+    this.routesByTopic.clear();
     this.groupAssignments.clear();
     this.metadataReplica = undefined;
     this.isAuthenticated = false;

@@ -377,6 +377,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
   private routeChanges = 0;
   /** The route changes that `groups` follow, undefined before the first grouping. */
   private groupedChanges?: number;
+  /** The destinations generation of the topic when the grouping of `groups` started. */
+  private groupedDestinations = 0;
   /**
    * The grouping in flight, with the retry pause after a failed one. The reads
    * never wait for it, so a slow or failed grouping keeps the last good groups.
@@ -402,7 +404,9 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
 
   private constructor(
     private readonly getClient: ClientProvider,
-    private readonly request: PartitionReaderRequest
+    private readonly request: PartitionReaderRequest,
+    /** The destinations generation of the topic, which moves when a partition may read on another node. */
+    private readonly destinations: () => number
   ) {
     this.options = pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
     const onRead = this.options.commit.kind === 'onRead';
@@ -456,7 +460,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
         throw joinError(error, request.consumer.id);
       }
     }
-    const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
+    const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] },
+      () => client.destinationsGeneration?.(request.streamId, request.topicId) ?? 0);
     reader.rejoinCheck = rejoinCheck;
     const onSessionReset = () => {
       reader.sessionResets += 1;
@@ -1271,19 +1276,24 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
 
   /**
    * Groups all partitions of the reader by primary apart from the reads, in
-   * the first pass and after each route change. After a failed grouping the
-   * next one waits for the retry interval.
+   * the first pass, after each route change and after each move of the
+   * destinations of the topic. No refusal tells that a partition of a group
+   * now reads on another node, and the fetch of a group whose partitions no
+   * longer read on one node goes to the primaries, so a group of quiet
+   * partitions would stay there. After a failed grouping the next one waits
+   * for the retry interval.
    */
   private startRegroup(): void {
     const changes = this.routeChanges;
-    if (this.regrouping || changes === this.groupedChanges) return;
-    this.regrouping = this.regroup(changes).finally(() => {
+    const destinations = this.destinations();
+    if (this.regrouping || (changes === this.groupedChanges && destinations === this.groupedDestinations)) return;
+    this.regrouping = this.regroup(changes, destinations).finally(() => {
       this.regrouping = undefined;
       this.wake();
     });
   }
 
-  private async regroup(changes: number): Promise<void> {
+  private async regroup(changes: number, destinations: number): Promise<void> {
     try {
       const client: RawClient = await this.getClient();
       const partitions = this.partitions();
@@ -1292,6 +1302,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
           { signal: this.lifetime.signal })
         : [];
       this.groupedChanges = changes;
+      this.groupedDestinations = destinations;
       this.regroupFailed = false;
     } catch (error) {
       if (this.closed) return;

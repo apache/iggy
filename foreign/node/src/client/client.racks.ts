@@ -46,7 +46,9 @@ type TopicRacks = {
   inSync: Map<number, number[]>,
   inSyncDue?: number,
   paused: Map<number, number>,
-  balanced?: BalancedSet
+  balanced?: BalancedSet,
+  /** The clock when the nodes that read the partitions of the topic last moved. */
+  moved: number
 };
 
 /**
@@ -61,6 +63,14 @@ export class RackCache {
   private nodesDue?: number;
   private readonly topics = new Map<string, TopicRacks>();
   private readonly pausedNodes = new Map<number, number>();
+  /**
+   * Counts the moves of the destinations, so that a move of the racks of the
+   * nodes and one of a topic never give a topic a generation that it had
+   * before, also after an eviction of the topic.
+   */
+  private clock = 0;
+  /** The clock when the racks of the nodes last changed. */
+  private nodesMoved = 0;
 
   /**
    * Whether the racks of the nodes need a lookup, which the caller then owes.
@@ -73,6 +83,7 @@ export class RackCache {
   }
 
   setNodes(nodes: Map<number, string>): void {
+    if (!sameEntries(this.nodes, nodes, (left, right) => left === right)) this.nodesMoved = ++this.clock;
     this.nodes = nodes;
     for (const topic of this.topics.values()) topic.balanced = undefined;
   }
@@ -102,7 +113,25 @@ export class RackCache {
   }
 
   setTopic(topic: string, inSync: Map<number, number[]>): void {
-    this.topic(topic).inSync = inSync;
+    const racks = this.topic(topic);
+    if (!sameEntries(racks.inSync, inSync, (left, right) =>
+      left.length === right.length && left.every((node, index) => node === right[index])))
+      racks.moved = ++this.clock;
+    racks.inSync = inSync;
+  }
+
+  /**
+   * A generation of the nodes that read the partitions of `topic`, which
+   * moves with the racks of the nodes, the in-sync replicas of the topic and
+   * `moveDestinations`.
+   */
+  destinations(topic: string): number {
+    return Math.max(this.nodesMoved, this.topics.get(topic)?.moved ?? 0);
+  }
+
+  /** Moves the destinations of `topic`, whose partitions read on other nodes than a reader may have grouped them by. */
+  moveDestinations(topic: string): void {
+    this.topic(topic).moved = ++this.clock;
   }
 
   /** Keeps the in-sync replicas of `topic` after a failed lookup, as `retryNodes`. */
@@ -171,7 +200,8 @@ export class RackCache {
     let racks = this.topics.get(topic);
     if (racks) return racks;
     if (this.topics.size >= MAX_CACHED_TOPICS) this.topics.delete(this.topics.keys().next().value!);
-    racks = { inSync: new Map(), paused: new Map() };
+    // A topic that comes back after an eviction lost its in-sync replicas.
+    racks = { inSync: new Map(), paused: new Map(), moved: ++this.clock };
     this.topics.set(topic, racks);
     return racks;
   }
@@ -196,6 +226,15 @@ export const preferredPartitions = (count: number, inRack: (partition: number) =
     preferred.push(partition);
   }
   return { partitions: local ? preferred : [], everyPrimaryKnown };
+};
+
+const sameEntries = <V>(left: Map<number, V>, right: Map<number, V>, same: (left: V, right: V) => boolean): boolean => {
+  if (left.size !== right.size) return false;
+  for (const [key, value] of left) {
+    const other = right.get(key);
+    if (other === undefined || !same(value, other)) return false;
+  }
+  return true;
 };
 
 /** A GetNodeRacks reply: `[count:u8]`, then count of `[node_id:u8][rack_len:u8][rack]`, node ids ascending. */
