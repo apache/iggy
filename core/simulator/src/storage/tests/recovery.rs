@@ -15,7 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::time::Duration;
+
+use journal::partition_journal::PARTITION_WAL_BYTES_MAX;
+use partitions::SimulatedWriterProcess;
+
 use super::*;
+use crate::executor::TimerHandle;
 
 const LARGE_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -245,6 +251,16 @@ fn given_an_interrupted_writer_when_the_process_restarts_then_the_partition_shou
         drop(writer);
         storage.resume();
         drop(persistence);
+        let interrupted = storage
+            .writer_identity(Path::new(DIRECTORY))
+            .unwrap()
+            .unwrap();
+        assert!(SimulatedWriterProcess::registered_for_test(&interrupted));
+        let fork = storage.fork();
+        let (fork_writer, _) =
+            PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, fork.clone())
+                .await
+                .unwrap();
         let fenced =
             PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, storage.clone()).await;
         assert!(
@@ -253,6 +269,17 @@ fn given_an_interrupted_writer_when_the_process_restarts_then_the_partition_shou
         );
 
         storage.crash(Crash::Process);
+        assert!(
+            !SimulatedWriterProcess::registered_for_test(&interrupted),
+            "the interrupted writer outlived its simulated process"
+        );
+        assert!(
+            PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, fork)
+                .await
+                .is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists),
+            "crashing the original process released the fork's active writer"
+        );
+        drop(fork_writer);
         let reopened =
             PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, storage.clone()).await;
         assert!(
@@ -359,7 +386,7 @@ fn record_blocks(prepare: &Message<PrepareHeader>) -> usize {
         / PARTITION_WAL_BLOCK_SIZE
 }
 
-async fn read_all(storage: &SimStorage, path: &Path) -> Vec<u8> {
+pub(super) async fn read_all(storage: &SimStorage, path: &Path) -> Vec<u8> {
     let file = storage.open(path, OpenMode::Read).await.unwrap();
     let length = usize::try_from(file.length().await.unwrap()).unwrap();
     file.read(0, length).await.unwrap()
@@ -380,15 +407,37 @@ fn given_a_retired_writer_when_reacquiring_then_the_drain_wait_should_be_executo
         assert!(poll!(&mut writer).is_pending());
         first.retire();
 
-        let mut reacquire = Box::pin(PartitionPersistence::open_with_storage(
-            Path::new(WAL),
-            42,
-            7,
-            storage.clone(),
-        ));
+        let clock = TimerHandle::new();
+        let timeout = Cell::new(Duration::ZERO);
+        let open = || {
+            PartitionPersistence::open_with_timer(
+                Path::new(WAL),
+                42,
+                7,
+                &storage,
+                PARTITION_WAL_BYTES_MAX,
+                false,
+                |duration| {
+                    timeout.set(duration);
+                    clock.sleep(duration)
+                },
+            )
+        };
+        let mut reacquire = Box::pin(open());
         assert!(
             poll!(&mut reacquire).is_pending(),
             "a retired writer still mid-write must fence its replacement"
+        );
+        assert_eq!(clock.advance(timeout.get()).len(), 1);
+        assert!(
+            reacquire
+                .await
+                .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        );
+        let mut reacquire = Box::pin(open());
+        assert!(
+            poll!(&mut reacquire).is_pending(),
+            "timeout released the writer lease"
         );
         storage.resume();
         let (reacquired, ()) = futures::join!(reacquire, writer);

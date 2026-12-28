@@ -102,11 +102,12 @@ where
     ///
     /// # Safety invariant
     ///
-    /// Only [`Self::try_insert`] and [`Self::remove`] take a `&mut` to the array,
-    /// and they run only on the shard's pump task, never during a walk over
-    /// the slots. Reconciler routes mutations through `ReconcileOp` +
-    /// `ReconcileApply`. Cross-task access would be UB under cooperative
-    /// `.await` interleaving.
+    /// Only [`Self::try_insert`] and [`Self::remove`] borrow the array exclusively.
+    /// No slot reference or iterator can span a mutation. Boot fills the array
+    /// before the pump starts. The server then routes changes through the pump
+    /// via `ReconcileOp`. The simulator also reconciles between pump turns.
+    /// Its slot walks finish before suspension, and the executor polls no task
+    /// while the driver publishes or removes a partition.
     slots: UnsafeCell<Vec<Option<Slot<B, SB>>>>,
     /// Vacant slots, reused last freed first.
     free_slots: RefCell<Vec<LocalIdx>>,
@@ -158,6 +159,8 @@ where
     /// What the shard keeps of what it reads from object stores, which the
     /// reads of its own store and of its geo peers share.
     read_cache: RefCell<Option<Rc<crate::ReadCache>>>,
+    #[cfg(feature = "simulator")]
+    read_runtime: RefCell<Option<Rc<dyn crate::ReadRuntime>>>,
     /// Where the partitions that follow another cluster's log read it from,
     /// by the peer's origin name.
     peer_remote_segments: RefCell<Vec<(String, Rc<crate::RemoteSegments>)>>,
@@ -520,6 +523,8 @@ where
             io_notifier: RefCell::new(None),
             remote_segments: RefCell::new(None),
             read_cache: RefCell::new(None),
+            #[cfg(feature = "simulator")]
+            read_runtime: RefCell::new(None),
             peer_remote_segments: RefCell::default(),
             peer_copy_remote_segments: RefCell::default(),
             repair_memory: None,
@@ -577,6 +582,14 @@ where
         }
         self.transfer_space = reserve;
         self
+    }
+
+    /// Simulated partitions charge pending WAL bytes to the same reserve as
+    /// the replica's incoming transfers.
+    #[cfg(feature = "simulator")]
+    #[must_use]
+    pub fn transfer_space(&self) -> Option<Arc<crate::FreeSpaceReserve>> {
+        self.transfer_space.clone()
     }
 
     /// A slot for one receiving-side transfer session: `None` while `cap`
@@ -1477,6 +1490,12 @@ where
         *self.read_cache.borrow_mut() = Some(cache);
     }
 
+    /// Run detached disk poll retries on the shard's virtual clock.
+    #[cfg(feature = "simulator")]
+    pub fn set_read_runtime(&self, runtime: Rc<dyn crate::ReadRuntime>) {
+        *self.read_runtime.borrow_mut() = Some(runtime);
+    }
+
     /// The cache that the shard's reads of object stores share, `None` on a
     /// shard that was given none.
     #[must_use]
@@ -1653,16 +1672,12 @@ where
 
     #[expect(
         unsafe_code,
-        reason = "a shared borrow of the slot array: no `&mut` to the array from `insert` or \
-                  `remove` may be live while it is; the `slots` field doc and the docs of those \
-                  two leave that to the callers on the pump task, outside any walk over the slots"
+        reason = "the slot array stays read-only for the duration of a lookup or walk, \
+                  as required by the `slots` invariant"
     )]
     fn slots(&self) -> &Vec<Option<Slot<B, SB>>> {
-        // SAFETY: see the `slots` field doc. No `&mut` to the array is live
-        // while a walk or lookup reads it. The returned `&` is sound only
-        // while not held across an `.await` on a non-pump task (a sibling
-        // reconcile could insert or remove); single-threadedness alone is not
-        // enough.
+        // SAFETY: the `slots` invariant excludes mutation during a read.
+        // A suspension can let reconciliation run even on a single thread.
         unsafe { &*self.slots.get() }
     }
 
@@ -1786,22 +1801,18 @@ where
     ///
     /// # Safety discipline (compiler cannot enforce)
     ///
-    /// Must only be called from the shard's pump task (i.e. inside
-    /// `IggyShard::apply_reconcile_ops`), and not during a walk over
-    /// [`Self::namespaces`]. A growth of the slot array moves only the `Box`
-    /// pointers, with a raw copy and no retag, so a live `&mut IggyPartition`
-    /// from [`Self::get_mut_by_ns`] survives it. New external call sites MUST
-    /// route through `ReconcileOp::InsertOwned` instead.
+    /// Finish all slot walks before insertion. After boot, the server routes
+    /// insertions through `ReconcileOp::InsertOwned` on the shard's pump.
+    /// The simulator calls `IggyShard::publish_partition` synchronously after
+    /// the executor stalls and before it polls the pumps again.
+    /// Growth moves only the `Box` pointers. A reference to a different
+    /// partition survives growth, but replacement requires [`Self::remove`]'s
+    /// exclusive access to the old partition.
     #[doc(hidden)]
     #[expect(
         unsafe_code,
-        reason = "a `&mut` to the slot array: no other reference to the array, and no walk over \
-                  the slots, may be live while it is; the `slots` field doc and the doc of \
-                  `try_insert` leave that to the callers on the pump task. `try_insert` runs from the \
-                  reconcile apply on the pump task, from boot recovery on the collection that \
-                  `build_shard_for_thread` builds, and from `IggyShard::init_partition`, which \
-                  the simulator's workload calls. The partitions are boxed, so a push that moves \
-                  the array moves no partition"
+        reason = "boot, pump reconciliation and simulator publication each have exclusive \
+                  access to the slot array under the `slots` invariant"
     )]
     pub fn try_insert(
         &self,
@@ -1852,8 +1863,7 @@ where
             gauge_share: Cell::default(),
             reload_stamp: Cell::default(),
         });
-        // SAFETY: see the `slots` field doc: pump-only, outside any walk, so
-        // no other borrow of the array is live. Caller responsibility.
+        // SAFETY: the `slots` invariant excludes other array borrows during insertion.
         let slots = unsafe { &mut *self.slots.get() };
         let local_idx = if let Some(local_idx) = self.free_slots.borrow_mut().pop() {
             slots[*local_idx] = slot;
@@ -2011,8 +2021,8 @@ where
     ///
     /// # Safety discipline (compiler cannot enforce)
     ///
-    /// Must only be called from the shard's pump task, and not during a walk
-    /// over [`Self::namespaces`]. Removing a partition while any reference to
+    /// Remove only outside slot walks, on the pump, during boot or between
+    /// simulator pump turns. Removing a partition while any reference to
     /// it is live is UB, for example a `&mut` from [`Self::get_mut_by_ns`]
     /// that a sibling task holds across an `.await`. Other partitions do not
     /// move. New external call sites MUST route through
@@ -2024,18 +2034,13 @@ where
     /// violation. Going on would put that slot on the free list twice and hand
     /// it to two partitions.
     ///
-    /// The debug tripwire tracks the `&` borrows handed out by
-    /// [`Self::with_partition`]; the `&mut` path above is uncounted (it is
-    /// pump-only, so it cannot alias this same-task mutation).
+    /// The debug check tracks [`Self::with_partition`] borrows only. The caller
+    /// must also rule out any outstanding mutable reference to this partition.
     #[doc(hidden)]
     #[expect(
         unsafe_code,
-        reason = "a `&mut` to the slot array: no other reference to the array or to the removed \
-                  partition, and no walk over the slots, may be live while it is; the `slots` \
-                  field doc and the doc of `remove` leave that to the callers on the pump task. \
-                  `remove` runs from the reconcile apply on the pump task, from `insert` over a \
-                  live namespace, and from the simulator's `reconcile_transitions`. The slot \
-                  leaves the array before the partition is touched"
+        reason = "the `slots` invariant excludes other array borrows during removal, and the \
+                  caller must also exclude references to the partition being removed"
     )]
     #[expect(
         clippy::expect_used,
@@ -2051,8 +2056,7 @@ where
             "IggyPartitions::remove while a with_partition borrow is live"
         );
         let local_idx = self.namespace_to_local.borrow_mut().remove(namespace)?;
-        // SAFETY: see the `slots` field doc: pump-only, outside any walk, so
-        // no other borrow of the array is live. Caller responsibility.
+        // SAFETY: the `slots` invariant excludes other array borrows during removal.
         let slots = unsafe { &mut *self.slots.get() };
         let slot = slots
             .get_mut(*local_idx)
@@ -2459,13 +2463,26 @@ where
         // Read the knob first: the `&mut` borrow below covers `self.config` too.
         let validate_checksum = self.config.validate_checksum;
         let partition = self.get_mut_with_remote(namespace)?;
-        Some(partition.build_poll_plan_with_limits(
+        let plan = partition.build_poll_plan_with_limits(
             consumer,
             args,
             validate_checksum,
             max_selected_bytes,
             snapshot_bytes,
-        ))
+        );
+        #[cfg(feature = "simulator")]
+        let mut plan = plan;
+        #[cfg(feature = "simulator")]
+        match &mut plan.tier {
+            crate::poll_plan::PollTier::Disk { disk, .. } => {
+                disk.local.runtime.clone_from(&self.read_runtime.borrow());
+            }
+            crate::poll_plan::PollTier::Placed { placed, .. } => {
+                placed.local.runtime.clone_from(&self.read_runtime.borrow());
+            }
+            crate::poll_plan::PollTier::Empty | crate::poll_plan::PollTier::Resident { .. } => {}
+        }
+        Some(plan)
     }
 
     /// Validate and accept a poll synchronously on the owning pump.

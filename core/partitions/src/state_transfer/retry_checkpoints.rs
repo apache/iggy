@@ -18,14 +18,13 @@
 use super::{
     ConsumerOffsetsWire, RETRY_CHECKPOINT_BYTES_MAX, RETRY_CHECKPOINT_MAGIC,
     RETRY_CHECKPOINT_PREFIX, RETRY_CHECKPOINT_SUFFIX, checked_retry_table, retry_checkpoint_bytes,
-    write_staging_file,
+    write_scratch_file,
 };
-use crate::IggyPartition;
 use crate::release_activation::{PartitionReleaseFloor, release_part};
 use crate::state_machine::StateMachines;
-use compio::io::AsyncReadAtExt;
+use crate::{IggyPartition, WalStorage};
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
-use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
@@ -38,6 +37,60 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// WAL frontier below which a simulator check cannot require individual prepares.
+    #[cfg(feature = "simulator")]
+    #[must_use]
+    pub fn simulated_checkpoint_op(&self) -> u64 {
+        self.persistence
+            .as_ref()
+            .map_or(0, |wal| wal.checkpoint_op())
+    }
+
+    /// Inspect the active checkpoint without submitting reads to the simulated disk.
+    ///
+    /// # Errors
+    /// Rejects stale or corrupt receipts. Only op zero may lack a checkpoint.
+    #[cfg(feature = "simulator")]
+    pub fn check_simulated_receipts(
+        &self,
+        read: impl FnOnce(&Path) -> Option<Vec<u8>>,
+    ) -> std::io::Result<()> {
+        let through = self.simulated_checkpoint_op();
+        if through == 0 && self.partition_dir.is_none() {
+            return Ok(());
+        }
+        let path = self.retry_checkpoint_path(through)?;
+        let bytes = match read(&path) {
+            Some(bytes) => bytes,
+            None if through == 0 => return Ok(()),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    path.display().to_string(),
+                ));
+            }
+        };
+        let wire = decode_retry_checkpoint(
+            &bytes,
+            self.consensus().group(),
+            self.created_revision(),
+            through,
+        )?;
+        let _table =
+            checked_retry_table(&wire, through, self.dedup().capacity()).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+            })?;
+        if through == self.consensus().commit_min()
+            && wire.dedup != self.dedup().watermarks_sorted()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stale checkpoint receipts",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn retry_checkpoint_path(&self, through_op: u64) -> std::io::Result<PathBuf> {
         let directory = self.partition_dir.as_ref().ok_or_else(|| {
             std::io::Error::new(
@@ -58,7 +111,7 @@ where
     ) -> std::io::Result<PathBuf> {
         let bytes = self.encode_retry_checkpoint(through_op)?;
         let path = self.retry_checkpoint_path(through_op)?;
-        write_retry_checkpoint(&path, bytes).await?;
+        write_retry_checkpoint(&self.storage(), &path, bytes).await?;
         Ok(path)
     }
 
@@ -98,43 +151,43 @@ where
     /// # Errors
     /// Returns an error for missing, corrupt, or incompatible retry protection.
     pub async fn restore_retry_checkpoint(&mut self, through_op: u64) -> std::io::Result<()> {
+        self.restore_retry_checkpoint_with_storage(&self.storage(), through_op)
+            .await
+    }
+
+    /// Restore receipts before the partition has attached its recovered WAL.
+    ///
+    /// # Errors
+    /// Returns an error for missing, corrupt or incompatible retry protection.
+    pub async fn restore_retry_checkpoint_with_storage(
+        &mut self,
+        storage: &WalStorage,
+        through_op: u64,
+    ) -> std::io::Result<()> {
         // Only an install at op 0 writes a checkpoint there, as a recovery
         // from the object store does: no op carries what it installed.
         let installed_at_zero = through_op == 0
             && match self.retry_checkpoint_path(0) {
-                Ok(path) => compio::fs::metadata(&path).await.is_ok(),
+                Ok(path) => storage.exists_following_links(&path).await?,
                 Err(_) => false,
             };
         if through_op == 0 && !installed_at_zero {
             self.restore_machines(None, through_op)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
             if self.partition_dir.is_some()
-                && let Err(error) = self.reclaim_retry_checkpoints(through_op).await
+                && let Err(error) = reclaim_retry_checkpoint_files(
+                    storage,
+                    &self.retry_checkpoint_path(through_op)?,
+                    true,
+                )
+                .await
             {
                 tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
             }
             return Ok(());
         }
         let path = self.retry_checkpoint_path(through_op)?;
-        let file = compio::fs::File::open(&path).await?;
-        let length = file.metadata().await?.len();
-        if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "receipt checkpoint exceeds the allocation limit",
-            ));
-        }
-        let capacity = usize::try_from(length).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "receipt checkpoint length exceeds address space",
-            )
-        })?;
-        let (result, bytes) = file
-            .read_exact_at(Vec::with_capacity(capacity), 0)
-            .await
-            .into();
-        result?;
+        let bytes = read_retry_checkpoint(storage, &path).await?;
         let wire = decode_retry_checkpoint(
             &bytes,
             self.consensus().group(),
@@ -162,7 +215,10 @@ where
         self.retirement_paid_through = self
             .retirement_paid_through
             .max(wire.retirement_paid_through);
-        if let Err(error) = self.reclaim_retry_checkpoints(through_op).await {
+        if let Err(error) =
+            reclaim_retry_checkpoint_files(storage, &self.retry_checkpoint_path(through_op)?, true)
+                .await
+        {
             tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
         }
         Ok(())
@@ -170,8 +226,29 @@ where
 
     // Call only after publication or validated recovery, under the partition owner.
     pub(crate) async fn reclaim_retry_checkpoints(&self, through_op: u64) -> std::io::Result<()> {
-        reclaim_retry_checkpoint_files(&self.retry_checkpoint_path(through_op)?, true).await
+        reclaim_retry_checkpoint_files(
+            &self.storage(),
+            &self.retry_checkpoint_path(through_op)?,
+            true,
+        )
+        .await
     }
+}
+
+async fn read_retry_checkpoint(
+    storage: &impl DurableStorage,
+    path: &Path,
+) -> std::io::Result<Vec<u8>> {
+    let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let file = storage.open(path, OpenMode::Read).await?;
+    let length = file.length().await?;
+    if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
+        return Err(invalid(
+            "receipt checkpoint exceeds the allocation limit".to_owned(),
+        ));
+    }
+    let length = usize::try_from(length).map_err(|error| invalid(error.to_string()))?;
+    file.read(0, length).await
 }
 
 /// Check a receipt checkpoint as a restart restores it, without changing it.
@@ -201,15 +278,7 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
     {
         return Ok(false);
     }
-    let file = storage.open(&path, OpenMode::Read).await?;
-    let length = file.length().await?;
-    if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
-        return Err(invalid(
-            "receipt checkpoint exceeds the allocation limit".to_owned(),
-        ));
-    }
-    let length = usize::try_from(length).map_err(|error| invalid(error.to_string()))?;
-    let bytes = file.read(0, length).await?;
+    let bytes = read_retry_checkpoint(storage, &path).await?;
     let wire = decode_retry_checkpoint(&bytes, group, created_revision, through_op)?;
     let _table = checked_retry_table(&wire, through_op, wire.dedup_capacity.max(1))
         .map_err(|error| invalid(error.to_string()))?;
@@ -280,22 +349,27 @@ fn decode_retry_checkpoint(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(wire)
 }
-pub async fn write_retry_checkpoint(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
+pub async fn write_retry_checkpoint(
+    storage: &WalStorage,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
     let temporary = path.with_extension(RETRY_CHECKPOINT_TEMP_SUFFIX.trim_start_matches('.'));
-    write_staging_file(&temporary, bytes, DiskIo::Buffered).await?;
-    compio::fs::rename(&temporary, path).await?;
+    write_scratch_file(storage, &temporary, bytes, DiskIo::Buffered).await?;
+    storage.rename(&temporary, path).await?;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "receipt checkpoint has no parent",
         )
     })?;
-    compio::fs::File::open(parent).await?.sync_all().await
+    storage.sync_directory(parent).await
 }
 
 /// Removes every receipt checkpoint next to `current`, and `current` too unless
 /// `keep_current` is set.
 pub async fn reclaim_retry_checkpoint_files(
+    storage: &WalStorage,
     current: &Path,
     keep_current: bool,
 ) -> std::io::Result<()> {
@@ -305,7 +379,7 @@ pub async fn reclaim_retry_checkpoint_files(
             "receipt checkpoint has no parent",
         )
     })?;
-    let entries = match DiskStorage::default().entries(directory).await {
+    let entries = match storage.entries(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -330,7 +404,7 @@ pub async fn reclaim_retry_checkpoint_files(
         if keep_current && path == current {
             continue;
         }
-        match DiskStorage::default().remove_file(&path).await {
+        match storage.remove_file(&path).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -339,16 +413,54 @@ pub async fn reclaim_retry_checkpoint_files(
             }
         }
     }
-    DiskStorage::default().sync_directory(directory).await
+    storage.sync_directory(directory).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "simulator")]
+    use crate::iggy_partition::tests::test_partition_with_replicas;
     use crate::release_activation::{
         DurableReleaseActivationBarrier, InitializedReleaseFloor, ReleaseActivationBarrier,
     };
     use journal::read_only_storage::ReadOnlyStorage;
+
+    #[compio::test]
+    async fn given_a_linked_receipt_temp_file_when_publishing_should_preserve_the_old_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let previous = directory.path().join("receipts-1.checkpoint");
+        let temporary = directory.path().join("receipts-2.checkpoint.tmp");
+        let current = directory.path().join("receipts-2.checkpoint");
+        std::fs::write(&previous, b"previous").unwrap();
+        std::fs::hard_link(&previous, &temporary).unwrap();
+
+        write_retry_checkpoint(&WalStorage::default(), &current, b"current".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(previous).unwrap(), b"previous");
+        assert_eq!(std::fs::read(current).unwrap(), b"current");
+        assert!(!temporary.exists());
+    }
+
+    #[cfg(feature = "simulator")]
+    #[test]
+    fn given_op_zero_when_checking_simulated_receipts_should_validate_any_installed_checkpoint() {
+        let mut partition = test_partition_with_replicas(1);
+        partition.set_partition_dir("partition".into());
+        partition.check_simulated_receipts(|_| None).unwrap();
+
+        let mut bytes = partition.encode_retry_checkpoint(0).unwrap();
+        partition
+            .check_simulated_receipts(|_| Some(bytes.clone()))
+            .unwrap();
+        bytes[0] ^= 1;
+        let error = partition
+            .check_simulated_receipts(|_| Some(bytes))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[compio::test]
     async fn given_an_activated_partition_when_a_checkpoint_predates_the_floor_should_refuse_it() {
