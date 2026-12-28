@@ -579,6 +579,181 @@ func TestDeserializeOffset(t *testing.T) {
 	}
 }
 
+func TestDeserializeUser(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.UserInfoDetails
+		wantErr error
+	}
+
+	const createdAt uint64 = 1710000000000000
+
+	header := func() []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, 1)
+		buf = binary.LittleEndian.AppendUint64(buf, createdAt)
+		buf = append(buf, 1)
+		buf = append(buf, byte(len("test")))
+		buf = append(buf, []byte("test")...)
+		buf = binary.LittleEndian.AppendUint32(buf, 0)
+		buf = binary.LittleEndian.AppendUint32(buf, 0)
+		return buf
+	}()
+
+	user := iggcon.UserInfo{
+		Id:             1,
+		CreatedAt:      createdAt,
+		Username:       "test",
+		Status:         iggcon.Active,
+		Options:        nil,
+		DerivedOptions: nil,
+	}
+
+	noPermissions := []byte{0, 0, 0, 0}
+	withPermissions := []byte{1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0}
+
+	permissionsLength := 11
+
+	permissions := iggcon.Permissions{
+		Global: iggcon.GlobalPermissions{
+			ManageServers: true,
+			ReadServers:   true,
+			ManageUsers:   true,
+			ReadUsers:     true,
+			ManageStreams: true,
+			ReadStreams:   true,
+			ManageTopics:  true,
+			ReadTopics:    true,
+			PollMessages:  false,
+			SendMessages:  true,
+		},
+		Streams: map[int]*iggcon.StreamPermissions{},
+	}
+
+	tests := []testCase{
+		{
+			name: "user with no permissions",
+			payload: func() []byte {
+				buf := slices.Clone(header)
+				buf = append(buf, noPermissions...)
+				return buf
+			}(),
+			want: &iggcon.UserInfoDetails{
+				UserInfo:    user,
+				Permissions: nil,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "user with permissions",
+			payload: func() []byte {
+				buf := slices.Clone(header)
+				buf = append(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, uint32(permissionsLength))
+				buf = append(buf, withPermissions...)
+				return buf
+			}(),
+			want: &iggcon.UserInfoDetails{
+				UserInfo:    user,
+				Permissions: &permissions,
+			},
+			wantErr: nil,
+		},
+		{
+			name: "user with permission length field larger than payload",
+			payload: func() []byte {
+				buf := slices.Clone(header)
+				buf = append(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, ^uint32(0))
+				buf = append(buf, withPermissions...)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "user with permission payload larger than length field",
+			payload: func() []byte {
+				buf := slices.Clone(header)
+				buf = append(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, uint32(0))
+				buf = append(buf, withPermissions...)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "user with no permission with trailing bytes",
+			payload: func() []byte {
+				buf := slices.Clone(header)
+				buf = append(buf, noPermissions...)
+				buf = append(buf, []byte{0, 1}...)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "user with permissions with trailing bytes",
+			payload: func() []byte {
+				buf := slices.Clone(header)
+				buf = append(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, uint32(permissionsLength))
+				buf = append(buf, withPermissions...)
+				buf = append(buf, []byte{0, 1}...)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+	}
+
+	userWithPermissionsPayload := func() []byte {
+		buf := slices.Clone(header)
+		buf = append(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(permissionsLength))
+		buf = append(buf, withPermissions...)
+		return buf
+	}()
+
+	userNoPermissionsPayload := func() []byte {
+		buf := slices.Clone(header)
+		buf = append(buf, noPermissions...)
+		return buf
+	}()
+
+	for cut := 1; cut < len(userNoPermissionsPayload); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: userNoPermissionsPayload[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for cut := 1; cut < len(userWithPermissionsPayload); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: userWithPermissionsPayload[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeUser(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeUser(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeUser(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDeserializePermissions(t *testing.T) {
 	type testCase struct {
 		name    string

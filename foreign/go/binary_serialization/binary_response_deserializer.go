@@ -813,7 +813,10 @@ func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.Cons
 func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
 	response, position, err := deserializeToUser(payload, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ierror.ErrInvalidFormat, err)
+	}
+	if len(payload) <= position {
+		return nil, fmt.Errorf("%w: user: expected permissions byte at byte %d", ierror.ErrInvalidFormat, position)
 	}
 	hasPermissions := payload[position]
 	userInfo := iggcon.UserInfo{
@@ -824,18 +827,31 @@ func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
 		Options:        response.Options,
 		DerivedOptions: response.DerivedOptions,
 	}
-	if hasPermissions == 1 {
-		permissionLength := binary.LittleEndian.Uint32(payload[position+1 : position+5])
-		permissionsPayload := payload[position+5 : position+5+int(permissionLength)]
+	if hasPermissions != 0 {
+		position++
+		permissionsPayload, consumed, err := readLengthPrefixed(payload, position, "user permissions")
+		if err != nil {
+			return nil, fmt.Errorf("%w: user response: %w", ierror.ErrInvalidFormat, err)
+		}
 		permissions, err := deserializePermissions(permissionsPayload)
 		if err != nil {
 			return nil, fmt.Errorf("user permissions: %w", err)
 		}
+
+		if len(payload) != position+consumed {
+			return nil, fmt.Errorf("%w: expected %d bytes, got %d", ierror.ErrInvalidFormat, (position + consumed), len(payload))
+		}
+
 		return &iggcon.UserInfoDetails{
 			UserInfo:    userInfo,
 			Permissions: permissions,
 		}, err
 	}
+
+	if len(payload) != position+4 {
+		return nil, fmt.Errorf("%w: expected %d bytes, got %d", ierror.ErrInvalidFormat, position+4, len(payload))
+	}
+
 	return &iggcon.UserInfoDetails{
 		UserInfo:    userInfo,
 		Permissions: nil,
