@@ -34,7 +34,7 @@ import (
 const (
 	linkWriterCapacity  = 32
 	linkPendingCapacity = 256
-	linkReaderCapacity  = 64 * 1024
+	linkReaderCapacity  = 256 * 1024
 	// linkSilenceTimeout is as long as the Rust SDK waits for the answer to a
 	// keepalive ping. It is apart from the heartbeat interval, so a ping that
 	// is answered late or refused costs no link.
@@ -50,25 +50,54 @@ type linkReply struct {
 type linkPending struct{ reply chan linkReply }
 
 type tcpLink struct {
-	boundFence uint64
-	protocol   uint32
-	bindGate   chan struct{}
-	conn       net.Conn
-	endpoint   string
-	mu         sync.Mutex
-	pending    map[uint64]*linkPending
-	capacity   chan struct{}
-	writes     chan *operationFrame
-	closed     chan struct{}
-	senders    sync.WaitGroup
-	closeOnce  sync.Once
-	done       sync.WaitGroup
+	boundFence       uint64
+	boundFenceAtomic atomic.Uint64
+	protocol         uint32
+	bindGate         chan struct{}
+	conn             net.Conn
+	endpoint         string
+	mu               sync.Mutex
+	pending          map[uint64]*linkPending
+	capacity         chan struct{}
+	writes           chan *operationFrame
+	closed           chan struct{}
+	senders          sync.WaitGroup
+	closeOnce        sync.Once
+	done             sync.WaitGroup
 	// probe is the slot of the heartbeat ping. Requests that wait for their
 	// replies can hold every slot of capacity, and the ping still goes out.
 	// The server lets a ping pass its queue in the same way.
 	probe chan struct{}
 	// heard counts the reads that brought bytes from the peer.
 	heard atomic.Uint64
+	// Per-link pools keep pooled channels and timers scoped to the link's
+	// lifecycle (and any testing/synctest bubble that owns it).
+	pendingPool sync.Pool
+	timerPool   sync.Pool
+}
+
+func (l *tcpLink) acquirePending() *linkPending {
+	if p, ok := l.pendingPool.Get().(*linkPending); ok {
+		return p
+	}
+	return &linkPending{reply: make(chan linkReply, 1)}
+}
+
+func (l *tcpLink) releasePending(p *linkPending) {
+	l.pendingPool.Put(p)
+}
+
+func (l *tcpLink) acquireWaitTimer(d time.Duration) *time.Timer {
+	if t, ok := l.timerPool.Get().(*time.Timer); ok {
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func (l *tcpLink) releaseWaitTimer(t *time.Timer) {
+	t.Stop()
+	l.timerPool.Put(t)
 }
 
 func newTCPLink(conn net.Conn, endpoint string) *tcpLink {
@@ -80,31 +109,60 @@ func newTCPLink(conn net.Conn, endpoint string) *tcpLink {
 }
 
 func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkReply, bool) {
+	return l.exchangeWithClose(ctx, nil, frame)
+}
+
+func (l *tcpLink) exchangeWithClose(
+	ctx context.Context,
+	client *IggyTcpClient,
+	frame *operationFrame,
+) (linkReply, bool) {
+	var closeDone <-chan struct{}
+	if client != nil {
+		if client.isClosed.Load() {
+			return linkReply{err: ierror.ErrClientShutdown}, false
+		}
+		closeDone = client.closed
+	}
 	slots := l.capacity
 	if frame.probe {
 		slots = l.probe
 	}
 	select {
 	case slots <- struct{}{}:
-	case <-ctx.Done():
-		return linkReply{err: ierror.ErrTransientNotAccepted}, false
-	case <-l.closed:
-		return linkReply{err: ierror.ErrTransientNotAccepted}, false
+	default:
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return linkReply{err: ierror.ErrTransientNotAccepted}, false
+		case <-l.closed:
+			return linkReply{err: ierror.ErrTransientNotAccepted}, false
+		case <-closeDone:
+			return linkReply{err: ierror.ErrClientShutdown}, false
+		}
 	}
-	pending := &linkPending{reply: make(chan linkReply, 1)}
+	pending := l.acquirePending()
 	id := vsr.StampedRequestID(frame.data)
 	l.mu.Lock()
 	select {
 	case <-l.closed:
 		l.mu.Unlock()
 		<-slots
+		l.releasePending(pending)
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
 	default:
+	}
+	if client != nil && client.isClosed.Load() {
+		l.mu.Unlock()
+		<-slots
+		l.releasePending(pending)
+		return linkReply{err: ierror.ErrClientShutdown}, false
 	}
 	// A select picks a ready case at random, so a cancelled caller must be refused before its frame is queued.
 	if l.pending[id] != nil || ctx.Err() != nil {
 		l.mu.Unlock()
 		<-slots
+		l.releasePending(pending)
 		return linkReply{err: ierror.ErrTransientNotAccepted}, false
 	}
 	l.pending[id] = pending
@@ -122,25 +180,73 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 		}
 	}()
 	queued := frame.acquire()
-	sent := false
-	select {
-	case l.writes <- queued:
-		sent = true
-	case <-ctx.Done():
-		queued.release()
-	case <-l.closed:
-		queued.release()
+	var err error
+	committing := client != nil && frame.uncancellable
+	if committing {
+		err = client.beginCommit(ctx, l)
+	} else if client != nil && client.isClosed.Load() {
+		err = ierror.ErrClientShutdown
+	}
+	if err == nil {
+		select {
+		case l.writes <- queued:
+		default:
+			select {
+			case l.writes <- queued:
+			case <-ctx.Done():
+				err = ierror.ErrTransientNotAccepted
+			case <-l.closed:
+				err = ierror.ErrTransientNotAccepted
+			case <-closeDone:
+				err = ierror.ErrClientShutdown
+			}
+		}
+		// Once queued, the driver releases the count after recording the outcome.
+		if committing && err != nil {
+			client.commits.Done()
+		}
 	}
 	l.senders.Done()
-	if !sent {
-		return linkReply{err: ierror.ErrTransientNotAccepted}, false
+	if err != nil {
+		queued.release()
+		return linkReply{err: err}, false
 	}
 	caller := ctx
+	if !frame.uncancellable {
+		if op, ok := ctx.(*opContext); ok && !op.materialized.Load() && op.parent.Done() == nil {
+			remaining := time.Until(op.deadline)
+			if remaining <= 0 {
+				cancelled = l.cancelDeferred(id, pending, frame.data)
+				return linkReply{err: ierror.ErrTransientNotCommitted}, true
+			}
+			timer := l.acquireWaitTimer(remaining)
+			select {
+			case reply := <-pending.reply:
+				l.releaseWaitTimer(timer)
+				l.releasePending(pending)
+				return reply, true
+			case <-timer.C:
+				l.releaseWaitTimer(timer)
+				cancelled = l.cancelDeferred(id, pending, frame.data)
+				return linkReply{err: ierror.ErrTransientNotCommitted}, true
+			case <-l.closed:
+				l.releaseWaitTimer(timer)
+				select {
+				case reply := <-pending.reply:
+					l.releasePending(pending)
+					return reply, true
+				default:
+				}
+				return linkReply{err: ierror.ErrTransientNotCommitted}, true
+			}
+		}
+	}
 	ctx, stopWaiting := replyContext(ctx, frame)
 	defer stopWaiting()
 	if frame.uncancellable {
 		select {
 		case reply := <-pending.reply:
+			l.releasePending(pending)
 			return reply, true
 		case <-caller.Done():
 			// The server answers the cancelled request once, refused or with what it stored.
@@ -153,6 +259,7 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 	}
 	select {
 	case reply := <-pending.reply:
+		l.releasePending(pending)
 		return reply, true
 	case <-ctx.Done():
 		if !frame.uncancellable {
@@ -162,6 +269,7 @@ func (l *tcpLink) exchange(ctx context.Context, frame *operationFrame) (linkRepl
 	case <-l.closed:
 		select {
 		case reply := <-pending.reply:
+			l.releasePending(pending)
 			return reply, true
 		default:
 		}
@@ -219,7 +327,15 @@ func (l *tcpLink) queueCancellation(frame []byte) {
 	if !deferred {
 		return
 	}
+	l.mu.Lock()
+	select {
+	case <-l.closed:
+		l.mu.Unlock()
+		return
+	default:
+	}
 	l.senders.Add(1)
+	l.mu.Unlock()
 	go func() {
 		defer l.senders.Done()
 		select {
@@ -261,16 +377,20 @@ func (l *tcpLink) writeLoop() {
 			return
 		case frame := <-l.writes:
 			remaining := frame.data
+			var writeErr error
 			for len(remaining) > 0 {
 				count, err := l.conn.Write(remaining)
 				if err != nil || count == 0 {
-					frame.release()
-					l.close(ierror.ErrTransientNotCommitted)
-					return
+					writeErr = ierror.ErrTransientNotCommitted
+					break
 				}
 				remaining = remaining[count:]
 			}
 			frame.release()
+			if writeErr != nil {
+				l.close(writeErr)
+				return
+			}
 		}
 	}
 }
@@ -289,10 +409,12 @@ func (l *tcpLink) readLoop() {
 			l.close(ierror.ErrInvalidCommand)
 			return
 		}
-		reply.body = make([]byte, int(size)-vsr.HeaderSize)
-		if _, err := io.ReadFull(reader, reply.body); err != nil {
-			l.close(ierror.ErrTransientNotCommitted)
-			return
+		if bodyLen := int(size) - vsr.HeaderSize; bodyLen > 0 {
+			reply.body = make([]byte, bodyLen)
+			if _, err := io.ReadFull(reader, reply.body); err != nil {
+				l.close(ierror.ErrTransientNotCommitted)
+				return
+			}
 		}
 		if vsr.PeekCommand(&reply.header) == vsr.FrameEviction {
 			eviction := vsr.ReadEviction(&reply.header)
@@ -336,15 +458,14 @@ func (r heardReader) Read(buffer []byte) (int, error) {
 // once per session: each request carries its own metadata floor, so a rising
 // watermark needs no new bind.
 func (l *tcpLink) isBound(fence uint64) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.boundFence == fence
+	return fence != 0 && l.boundFenceAtomic.Load() == fence
 }
 
 func (l *tcpLink) bindProtocol(fence uint64, protocol uint32) {
 	l.mu.Lock()
 	l.boundFence = fence
 	l.protocol = protocol
+	l.boundFenceAtomic.Store(fence)
 	l.mu.Unlock()
 }
 
