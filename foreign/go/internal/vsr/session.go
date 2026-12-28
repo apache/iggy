@@ -52,7 +52,7 @@ type Session struct {
 	bindSecret       [BindSecretBytes]byte
 	client           ClientID
 	session          uint64
-	bound            bool
+	bound            atomic.Bool
 	requestCounter   atomic.Uint64
 	registerConsumed bool
 }
@@ -83,7 +83,7 @@ func (s *Session) ClientID() ClientID {
 
 // Bound reports whether Register has committed and the fence is set.
 func (s *Session) Bound() bool {
-	return s.bound
+	return s.bound.Load()
 }
 
 // SessionID returns the bound session fence, or 0 while unbound.
@@ -94,7 +94,7 @@ func (s *Session) SessionID() uint64 {
 // HasActivity reports whether the session has registered, bound, or issued a
 // replicated request.
 func (s *Session) HasActivity() bool {
-	return s.registerConsumed || s.bound || s.requestCounter.Load() > 1
+	return s.registerConsumed || s.bound.Load() || s.requestCounter.Load() > 1
 }
 
 // BeginRegister arms the session for a Register and returns its request id,
@@ -102,7 +102,7 @@ func (s *Session) HasActivity() bool {
 // with a fresh client identifier, so a re-login encodes a clean Register
 // instead of tripping the one-shot guard.
 func (s *Session) BeginRegister() uint64 {
-	if s.registerConsumed || s.bound {
+	if s.registerConsumed || s.bound.Load() {
 		s.reset()
 	}
 	s.registerConsumed = true
@@ -111,21 +111,21 @@ func (s *Session) BeginRegister() uint64 {
 
 // Bind records the session fence the server assigned when Register committed.
 func (s *Session) Bind(session uint64) error {
-	if s.bound {
+	if s.bound.Load() {
 		return ErrSessionAlreadyBound
 	}
 	if session == 0 {
 		return ErrInvalidSession
 	}
 	s.session = session
-	s.bound = true
+	s.bound.Store(true)
 	return nil
 }
 
 // NextRequestID returns the next request id and advances
 // the watermark: 1, 2, 3, and so on.
 func (s *Session) NextRequestID() (uint64, error) {
-	if !s.bound {
+	if !s.bound.Load() {
 		return 0, ErrNotBound
 	}
 	return s.NextReadRequestID()
@@ -160,7 +160,7 @@ func (s *Session) reset() {
 	s.bindSecret = [BindSecretBytes]byte{}
 	s.client = newClientID()
 	s.session = 0
-	s.bound = false
+	s.bound.Store(false)
 	s.registerConsumed = false
 }
 
