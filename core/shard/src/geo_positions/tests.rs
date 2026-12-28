@@ -83,7 +83,7 @@ fn plan(
     let (puts, deletes) = store_plan(stored, &seen, summary, 0, held, None);
     (
         puts.into_iter()
-            .map(|(key, (partitions, _))| (key, partitions))
+            .map(|(key, (partitions, _), _)| (key, partitions))
             .collect(),
         deletes,
     )
@@ -367,4 +367,50 @@ fn given_a_partition_the_node_no_longer_hosts_when_planning_a_full_round_should_
     );
     assert_eq!(empty_puts, []);
     assert_eq!(empty_deletes, [key(1)]);
+}
+
+#[test]
+fn given_a_skipped_followed_partition_when_building_put_should_exclude_it_from_led_set() {
+    let stored = stored_of(&RoundSummary {
+        logs: BTreeMap::from([found_led(1, &[(0, 10), (1, 20)])]),
+        ..RoundSummary::default()
+    });
+    let held = BTreeSet::from([log(1)]);
+    let hosted = BTreeMap::from([(log(1), BTreeSet::from([0, 1]))]);
+    // Partition 0 is led and changed; partition 1 is followed with only a
+    // forward offset advance (skipped by store_plan).
+    let summary = RoundSummary {
+        logs: BTreeMap::from([found_led(1, &[(0, 15)])]),
+        followed: BTreeMap::from([found_led(1, &[(1, 25)])]),
+    };
+
+    let (puts, _) = store_plan(&stored, &held, &summary, 0, &held, Some(&hosted));
+    let planned = objects_over(&stored, puts, Some(&hosted), 100);
+
+    assert_eq!(planned.len(), 1);
+    assert_eq!(
+        planned[0].led,
+        BTreeSet::from([0]),
+        "skipped follower partition must stay outside `led` so retry merge preserves newer offsets"
+    );
+}
+
+#[test]
+fn given_a_higher_forgotten_reset_from_the_same_peer_when_computing_effective_positions_should_supersede_active()
+ {
+    let holder = PositionHolder::Group("billing".to_owned());
+    let stale_active = GeoPosition {
+        reset: 0,
+        value: PositionValue::Offset(10),
+    };
+    let higher_forgotten = GeoPosition {
+        reset: 1,
+        value: PositionValue::Deleted,
+    };
+    let peer = BTreeMap::from([(holder.clone(), stale_active)]);
+    let forgotten = BTreeMap::from([(holder.clone(), higher_forgotten)]);
+
+    let effective = effective_peer_positions(&peer, &forgotten, None);
+
+    assert_eq!(effective.get(&holder), Some(&higher_forgotten));
 }

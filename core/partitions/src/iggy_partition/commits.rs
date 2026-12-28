@@ -903,6 +903,16 @@ where
             && let Some((_, effect)) = offset_effects.iter().find(|(op, _)| *op == header.op)
         {
             self.apply_geo_delete(header.op, effect.pending.kind, effect.pending.consumer_id);
+        } else if header.operation == Operation::StoreConsumerOffset
+            && let Some((_, effect)) = offset_effects.iter().find(|(op, _)| *op == header.op)
+            && let Some(state) = effect.state
+        {
+            self.apply_geo_store(
+                header.op,
+                effect.pending.kind,
+                effect.pending.consumer_id,
+                state.committed_offset,
+            );
         }
         true
     }

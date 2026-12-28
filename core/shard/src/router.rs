@@ -1584,23 +1584,22 @@ where
                 )
                 .await;
             }
-            LifecycleFrame::ReportGeoPositions {
-                round,
-                scope,
-                followed_epoch,
-            } => {
-                self.on_report_geo_positions(round, scope, followed_epoch)
+            LifecycleFrame::ReportGeoPositions(request) => {
+                self.on_report_geo_positions(request.round, request.scope, request.followed_epoch)
                     .await;
             }
-            LifecycleFrame::ReportGeoPositionsFolded {
-                round,
-                scope,
-                followed_epoch,
-            } => {
-                self.on_report_geo_positions_folded(round, scope.as_deref(), followed_epoch);
+            LifecycleFrame::ReportGeoPositionsFolded(request) => {
+                self.on_report_geo_positions_folded(
+                    request.round,
+                    request.scope.as_deref(),
+                    request.followed_epoch,
+                );
             }
             LifecycleFrame::GeoPositionsReported(report) => {
                 self.on_geo_positions_reported(*report);
+            }
+            LifecycleFrame::GeoFollowedAccepted(entries) => {
+                self.on_geo_followed_accepted(entries);
             }
             LifecycleFrame::GeoPositionsStored(finished) => {
                 self.on_positions_stored(*finished);

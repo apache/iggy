@@ -652,6 +652,58 @@ fn given_objects_of_several_nodes_when_reading_the_own_positions_should_keep_the
 }
 
 #[test]
+fn given_forgotten_reset_read_before_stale_active_object_when_reading_own_positions_should_keep_reset()
+ {
+    let store = MemoryStore::new();
+    let log = GeoLog {
+        origin: "dc-a".to_owned(),
+        stream_id: 1,
+        topic_id: 2,
+        created_revision: 9,
+    };
+    let forgotten_reset = GeoPosition {
+        reset: 2,
+        value: PositionValue::Deleted,
+    };
+    let newer = PositionsObject {
+        key: PositionsKey {
+            log: log.clone(),
+            replica: 0,
+        },
+        published_at: 20,
+        partitions: BTreeMap::new(),
+        forgotten: BTreeMap::from([(0, BTreeMap::from([(billing(), forgotten_reset)]))]),
+    };
+    let stale = PositionsObject {
+        key: PositionsKey {
+            log: log.clone(),
+            replica: 1,
+        },
+        published_at: 10,
+        partitions: BTreeMap::from([(0, BTreeMap::from([(billing(), offset(1, 50))]))]),
+        forgotten: BTreeMap::new(),
+    };
+    put(
+        &store,
+        &layout().positions_key(&newer.key),
+        newer.encode().unwrap().into(),
+    );
+    put(
+        &store,
+        &layout().positions_key(&stale.key),
+        stale.encode().unwrap().into(),
+    );
+
+    let read = block_on(read_own_positions(&store, &layout(), "dc-a")).unwrap();
+
+    assert_eq!(
+        read[&log][&0][&billing()],
+        forgotten_reset,
+        "a forgotten reset read on an earlier key must still override a stale offset read later"
+    );
+}
+
+#[test]
 fn given_more_positions_than_one_table_holds_when_taking_them_should_keep_live_consumers_over_ended_ones()
  {
     let mut recovery = recovered();

@@ -133,7 +133,7 @@ impl PositionsPut {
             hosted,
         } = self;
         let key = layout.positions_key(&object.key);
-        for _ in 0..PUT_ATTEMPTS {
+        for attempt in 0..PUT_ATTEMPTS {
             let options = PutOptions {
                 mode: over.take().map_or(PutMode::IfAbsent, PutMode::IfMatch),
                 crc32c: Some(crc32c::crc32c(&body)),
@@ -150,7 +150,11 @@ impl PositionsPut {
                         forgotten: object.forgotten,
                     });
                 }
-                Err(ObjectStoreError::PreconditionFailed { .. }) => {}
+                Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                    if attempt + 1 == PUT_ATTEMPTS {
+                        return Err(ObjectStoreError::PreconditionFailed { key });
+                    }
+                }
                 Err(error) => return Err(error),
             }
             let Some((etag, earlier_partitions, earlier_forgotten)) =

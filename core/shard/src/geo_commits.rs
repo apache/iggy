@@ -58,10 +58,9 @@ use std::time::Duration;
 use consensus::{MetadataHandle, PartitionsHandle, build_deny_reply_from_request_header};
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::{
-    AckLevel, GenericHeader, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation,
-    ReplyHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
+    AckLevel, GenericHeader, Operation, ReplyHeader, RoutedRequestHeader, WireDecode,
 };
-use iggy_common::{ConsumerKind, GeoTopicDurations, IggyError, calculate_32};
+use iggy_common::{ConsumerKind, GeoTopicDurations, IggyError};
 use iggy_object_store::GeoLog;
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
@@ -730,25 +729,9 @@ where
         }
         // The server gave a group's store the group's numeric id. A plain
         // consumer keeps its own, and a name stands for its hash.
-        let reader = match (store.consumer.kind, &store.consumer.id) {
-            (KIND_CONSUMER_GROUP, WireIdentifier::Numeric(id)) => HeldReader {
-                kind: ConsumerKind::ConsumerGroup,
-                id: *id,
-            },
-            (KIND_EXTERNAL_GROUP, WireIdentifier::Numeric(id)) => HeldReader {
-                kind: ConsumerKind::ExternalGroup,
-                id: *id,
-            },
-            (KIND_CONSUMER, WireIdentifier::Numeric(id)) => HeldReader {
-                kind: ConsumerKind::Consumer,
-                id: *id,
-            },
-            (KIND_CONSUMER, WireIdentifier::String(name)) => HeldReader {
-                kind: ConsumerKind::Consumer,
-                id: calculate_32(name.as_str().as_bytes()),
-            },
-            _ => return None,
-        };
+        let (kind, id) =
+            crate::geo_positions::resolve_wire_consumer(store.consumer.kind, &store.consumer.id)?;
+        let reader = HeldReader { kind, id };
         let _: GeoLog = self
             .plane
             .metadata()

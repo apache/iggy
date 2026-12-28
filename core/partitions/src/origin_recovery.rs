@@ -365,6 +365,7 @@ pub async fn read_own_positions<S: ObjectStore>(
 ) -> Result<BTreeMap<GeoLog, LogPositions>, ObjectStoreError> {
     let prefix = layout.positions_prefix();
     let mut logs: BTreeMap<GeoLog, LogPositions> = BTreeMap::new();
+    let mut forgotten_by_log: BTreeMap<GeoLog, LogPositions> = BTreeMap::new();
     let mut continuation: Option<String> = None;
     loop {
         let request = ListRequest::new(&prefix);
@@ -410,7 +411,7 @@ pub async fn read_own_positions<S: ObjectStore>(
                     continue;
                 }
             };
-            let log = logs.entry(key.log).or_default();
+            let log = logs.entry(key.log.clone()).or_default();
             for (partition_id, positions) in object.partitions {
                 let partition = log.entry(partition_id).or_default();
                 for (holder, position) in positions {
@@ -420,21 +421,38 @@ pub async fn read_own_positions<S: ObjectStore>(
                         .or_insert(position);
                 }
             }
-            for (partition_id, forgotten) in object.forgotten {
-                let Some(partition) = log.get_mut(&partition_id) else {
-                    continue;
-                };
-                for (holder, position) in forgotten {
-                    if let Some(held) = partition.get_mut(&holder)
-                        && position > *held
-                    {
-                        *held = position;
+            if !object.forgotten.is_empty() {
+                let forgotten_log = forgotten_by_log.entry(key.log).or_default();
+                for (partition_id, forgotten) in object.forgotten {
+                    let partition = forgotten_log.entry(partition_id).or_default();
+                    for (holder, position) in forgotten {
+                        let _: &mut GeoPosition = partition
+                            .entry(holder)
+                            .and_modify(|held| *held = (*held).max(position))
+                            .or_insert(position);
                     }
                 }
             }
         }
         continuation = page.next;
         if continuation.is_none() {
+            for (geo_log, forgotten_partitions) in forgotten_by_log {
+                let Some(log) = logs.get_mut(&geo_log) else {
+                    continue;
+                };
+                for (partition_id, forgotten) in forgotten_partitions {
+                    let Some(partition) = log.get_mut(&partition_id) else {
+                        continue;
+                    };
+                    for (holder, position) in forgotten {
+                        if let Some(held) = partition.get_mut(&holder)
+                            && position > *held
+                        {
+                            *held = position;
+                        }
+                    }
+                }
+            }
             return Ok(logs);
         }
     }

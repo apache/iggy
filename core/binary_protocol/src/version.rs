@@ -297,19 +297,26 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// segment delete reply and in the replicated truncate. Unmarked entries replay
 /// with the original zero-watermark rules.
 ///
-/// Revision 27 adds `GeoNote::Forget` to `NOTE_GEO_POSITIONS` for dropping
+/// Revision 27 includes the batch in the identity of a `SendMessages` prepare.
+/// The seal binds the header and the stored message checksums of a whole
+/// batch. It retains source stamps on imports and excludes fields the primary
+/// stamps on local sends. Earlier replicas write a zero body seal for message
+/// batches and cannot replay the new sealed entries.
+///
+/// Revision 28 adds `GeoNote::Forget` to `NOTE_GEO_POSITIONS` for dropping
 /// confirmed dead entries in crowded geo position tables while retaining
 /// bounded forgotten-holder confirmation records (`GeoPositions` snapshot
 /// version 3, `IGGYPOS3` positions objects, and `GetGeoPositions` forgotten
-/// kinds 3 and 4), refuses new holders when a table kind is full instead of
-/// evicting a tombstone, changes `GeoPositions::note_local` merge rules on
-/// first bind after a peer reset, resets adopted positions in `GeoPositions`
-/// directly when committing `DeleteConsumerOffset`, and writes origin recovery
-/// plans with consumer positions under `IGGYRPL2`. An earlier replica refuses
-/// `FORGET` as a no-op, evicts tombstones on a full table, leaves adopted
-/// positions unreset on delete, and cannot decode `IGGYRPL2`, `IGGYPOS3`, or
-/// forgotten link entries, diverging its `GeoPositions` state machine.
-pub const REPLICA_WIRE_REVISION: u32 = 27;
+/// kinds 3 and 4), versions `ADOPT_GEO_POSITIONS` journal entries so new
+/// entries refuse new holders when a table kind is full instead of evicting a
+/// tombstone while legacy entries replay under their original rules, changes
+/// `GeoPositions::note_local` merge rules on first bind after a peer reset,
+/// resets adopted positions in `GeoPositions` directly when committing
+/// `DeleteConsumerOffset`, and writes origin recovery plans with consumer
+/// positions under `IGGYRPL2`. An earlier replica refuses `FORGET` as a no-op,
+/// cannot decode versioned adoption entries, `IGGYRPL2`, `IGGYPOS3`, or
+/// forgotten link entries, and diverges on full-table and direct-delete rules.
+pub const REPLICA_WIRE_REVISION: u32 = 28;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

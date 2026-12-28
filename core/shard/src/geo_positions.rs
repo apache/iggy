@@ -54,6 +54,7 @@
 //! [`IggyPartition::geo_notes`]: partitions::IggyPartition::geo_notes
 //! [`IggyPartition::geo_adoptions`]: partitions::IggyPartition::geo_adoptions
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -62,7 +63,6 @@ use std::time::Duration;
 
 use consensus::{MetadataHandle, PartitionsHandle};
 use crossfire::RecvError;
-use futures::future::join_all;
 use iggy_binary_protocol::requests::consumer_offsets::{
     DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
 };
@@ -73,7 +73,6 @@ use iggy_binary_protocol::{
 use iggy_common::{ConsumerKind, IggyError, IggyTimestamp, calculate_32, is_link_group_name};
 use iggy_object_store::{
     GeoLog, GeoPosition, PositionHolder, PositionValue, PositionsKey, PositionsObject, TierScope,
-    TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -86,14 +85,17 @@ use partitions::geo_positions::{
     LocalGroup, NOTE_GEO_POSITIONS, encode_adoptions, encode_notes, offset_kind,
 };
 use partitions::state_machine::{CommandKind, MachineCommand};
-use partitions::{IggyPartition, PollingConsumer, PositionsPut, StoredPositions, TopicObjects};
+use partitions::{IggyPartition, PollingConsumer, StoredPositions};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
+use self::publish::{
+    PlannedPut, holds, link_round_snapshot, merge_pending_followed, objects_over,
+    partition_positions_snapshot, store_plan, store_positions,
+};
 use crate::geo_commits::{RoundPacing, RoundStart, TopicPace};
 use crate::geo_link_positions::{
-    LinkLog, LinkLogSnapshot, LinkPositions, holds_link_log, is_link_namespace, link_logs,
-    without_link_holders,
+    LinkLog, LinkPositions, holds_link_log, is_link_namespace, link_logs, without_link_holders,
 };
 use crate::peers::PeerStore;
 use crate::shards_table::ShardsTable;
@@ -158,6 +160,18 @@ pub struct PartitionPositions {
     pub(crate) forgotten: BTreeMap<PositionHolder, GeoPosition>,
 }
 
+/// Parameters of a geo positions report request sent from shard 0 to each shard.
+#[derive(Debug, Clone)]
+pub struct GeoReportRequest {
+    /// The round to answer.
+    pub round: u64,
+    /// The topics to report, by stream and topic id. `None` reports every log.
+    pub scope: Option<Vec<(usize, usize)>>,
+    /// Monotonic epoch bumped when shard 0 seeds pre-restart objects so
+    /// shards report followed partitions once against them.
+    pub followed_epoch: u64,
+}
+
 /// A shard's answer to a round.
 #[derive(Debug, Clone)]
 pub struct GeoPositionsReport {
@@ -181,6 +195,9 @@ pub struct GeoPositionsReport {
     /// Whether any geo or shadow partition hosted on this shard has a crowded
     /// position table.
     pub has_crowded: bool,
+    /// `(namespace, followed_epoch, refresh_epoch)` markers whose acceptance
+    /// shard 0 confirms back to the reporting shard.
+    pub followed_markers: Vec<(IggyNamespace, u64, u64)>,
 }
 
 /// What the store took of a round.
@@ -223,6 +240,9 @@ struct LedPositions {
     linked_followed: Vec<PartitionPositions>,
     /// Whether any geo or shadow partition inspected on this shard is crowded.
     has_crowded: bool,
+    /// `(namespace, followed_epoch, refresh_epoch)` markers to advance once
+    /// shard 0 accepts the report.
+    followed_markers: Vec<(IggyNamespace, u64, u64)>,
 }
 
 /// Where a [`PeerPositions`] hand-out came from.
@@ -261,6 +281,9 @@ pub struct PeerPositions {
     /// The shard weighed these before and its adoptions ended since: it only
     /// looks whether they left anything to take.
     pub again: bool,
+    /// Partitions whose cached cleanup view for `origin` (or own store) must
+    /// be invalidated because a node timed out or a departed delete failed.
+    pub invalidate_views: Vec<IggyNamespace>,
 }
 
 type SlotReservationMap = BTreeMap<(IggyNamespace, usize), BTreeMap<PositionHolder, usize>>;
@@ -967,6 +990,8 @@ where
             &settings,
             namespace,
             kind,
+            id,
+            &holder,
             partition,
             positions,
             reservations.get(&key),
@@ -987,11 +1012,17 @@ where
         }))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal slot-capacity check taking the partition state and candidate holder"
+    )]
     fn has_geo_slot_room(
         &self,
         settings: &GeoPositionSettings,
         namespace: IggyNamespace,
         kind: ConsumerKind,
+        for_id: u32,
+        for_holder: &PositionHolder,
         partition: &IggyPartition<B, SB>,
         positions: &GeoPositions,
         reserved_holders: Option<&BTreeMap<PositionHolder, usize>>,
@@ -1012,6 +1043,7 @@ where
             .into_iter()
             .filter(|adopting| {
                 offset_kind(adopting) == kind
+                    && adopting != for_holder
                     && positions.get(adopting).is_none()
                     && reserved_holders.is_none_or(|holders| !holders.contains_key(adopting))
             })
@@ -1024,8 +1056,15 @@ where
         {
             return true;
         }
-        let unfolded_durable =
-            self.count_unfolded_durable(namespace, kind, partition, positions, reserved_holders);
+        let unfolded_durable = self.count_unfolded_durable(
+            namespace,
+            kind,
+            for_id,
+            for_holder,
+            partition,
+            positions,
+            reserved_holders,
+        );
         let forgettable = self
             .geo_forgets(settings, namespace, partition)
             .into_iter()
@@ -1038,10 +1077,16 @@ where
             < GEO_POSITIONS_PER_KIND_MAX.saturating_add(forgettable)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper counting unfolded durable holders other than the candidate"
+    )]
     fn count_unfolded_durable(
         &self,
         namespace: IggyNamespace,
         kind: ConsumerKind,
+        exclude_id: u32,
+        exclude_holder: &PositionHolder,
         partition: &IggyPartition<B, SB>,
         positions: &GeoPositions,
         reserved_holders: Option<&BTreeMap<PositionHolder, usize>>,
@@ -1053,12 +1098,13 @@ where
             .durable_consumer_offset_ids(kind)
             .into_iter()
             .filter(|&durable_id| {
-                if positions.bound_to(kind, durable_id).is_some() {
+                if durable_id == exclude_id || positions.bound_to(kind, durable_id).is_some() {
                     return false;
                 }
                 self.local_holder(namespace, kind, durable_id)
                     .is_some_and(|durable_holder| {
-                        positions.get(&durable_holder).is_none()
+                        durable_holder != *exclude_holder
+                            && positions.get(&durable_holder).is_none()
                             && reserved_holders
                                 .is_none_or(|holders| !holders.contains_key(&durable_holder))
                     })
@@ -1161,26 +1207,42 @@ where
         M: StreamsFrontend,
     {
         let _: Rc<GeoPositionSettings> = self.geo_settings()?;
-        let holder = self.local_holder(namespace, kind, id);
-        let (geo, unbound, moving) =
+        let (geo, bound_moving, is_bound) =
             self.plane
                 .partitions()
                 .with_partition(&namespace, |partition| {
                     let geo = partition.keeps_long_term_log() || partition.peer_log().is_some();
-                    let unbound = holder.as_ref().is_some_and(|holder| {
-                        partition.geo_positions().is_some_and(|positions| {
-                            positions.bound_to(kind, id).is_none()
-                                && positions.get(holder).is_some()
-                        })
-                    });
-                    let moving = holder
-                        .as_ref()
-                        .is_some_and(|holder| partition.geo_adoption_in_flight_for(holder));
-                    (geo, unbound, moving)
+                    if let Some((bound_holder, _)) = partition
+                        .geo_positions()
+                        .and_then(|positions| positions.bound_to(kind, id))
+                    {
+                        let moving = partition.geo_adoption_in_flight_for(bound_holder);
+                        (geo, moving, true)
+                    } else {
+                        (geo, false, false)
+                    }
                 })?;
         if !geo && !self.is_link_namespace(namespace) {
             return None;
         }
+        let (unbound, moving) = if is_bound {
+            (false, bound_moving)
+        } else {
+            let holder = self.local_holder(namespace, kind, id);
+            self.plane
+                .partitions()
+                .with_partition(&namespace, |partition| {
+                    let unbound = holder.as_ref().is_some_and(|holder| {
+                        partition
+                            .geo_positions()
+                            .is_some_and(|positions| positions.get(holder).is_some())
+                    });
+                    let moving = holder
+                        .as_ref()
+                        .is_some_and(|holder| partition.geo_adoption_in_flight_for(holder));
+                    (unbound, moving)
+                })?
+        };
         if moving || self.geo_positions_resume_waiting(namespace) {
             return Some(IggyError::TransientNotAccepted);
         }
@@ -1283,10 +1345,9 @@ where
         holders
     }
 
-    /// Re-check `ADOPT_GEO_POSITIONS` right before partition admission with
-    /// local metadata group names (so stores admitted before a holder has an
-    /// entry are caught) and shard-level slot reservations (so an adoption
-    /// cannot claim a reserved last slot).
+    /// Re-check `ADOPT_GEO_POSITIONS` right before partition admission using
+    /// `consumer_group_index` for requested group names and accounting for
+    /// shard-level slot reservations plus unfolded durable local holders.
     pub(crate) fn geo_adoption_submit_refusal(
         &self,
         request: &Message<RoutedRequestHeader>,
@@ -1303,31 +1364,47 @@ where
             return None;
         }
         let namespace = IggyNamespace::from_raw(header.group);
-        let groups = self
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|inner| {
-                let stream = inner.items.get(namespace.stream_id())?;
+        let mut reserved = self.reserved_geo_holders(namespace);
+        let refused = self.plane.metadata().mux_stm.streams().read(|inner| {
+            let topic_info = inner.items.get(namespace.stream_id()).and_then(|stream| {
                 let topic = stream.topics.get(namespace.topic_id())?;
-                let mut groups = topic_groups(topic);
-                if holds_link_log(stream, topic) {
-                    groups.retain(|group| !is_link_group_name(&group.name));
-                }
-                Some(groups)
-            })
-            .unwrap_or_default();
-        let reserved = self.reserved_geo_holders(namespace);
-        let refused = self
-            .plane
-            .partitions()
-            .with_partition(&namespace, |partition| {
-                partition
-                    .adoption_refusal_with(command.payload, &groups, &reserved)
-                    .is_some()
-            })
-            .unwrap_or(false);
+                Some((topic, holds_link_log(stream, topic)))
+            });
+            self.plane
+                .partitions()
+                .with_partition(&namespace, |partition| {
+                    if let Some(positions) = partition.geo_positions() {
+                        extend_unfolded_durable_holders(
+                            &mut reserved,
+                            partition,
+                            positions,
+                            |group_id| {
+                                let (topic, linked) = topic_info?;
+                                let group = topic.consumer_groups.get(&u64::from(group_id))?;
+                                (!linked || !is_link_group_name(&group.name))
+                                    .then(|| group.name.to_string())
+                            },
+                        );
+                    }
+                    partition
+                        .adoption_refusal_with_lookup(
+                            command.payload,
+                            |name| {
+                                let (topic, linked) = topic_info?;
+                                if linked && is_link_group_name(name) {
+                                    return None;
+                                }
+                                topic
+                                    .consumer_group_index
+                                    .get(name)
+                                    .and_then(|&id| u32::try_from(id).ok())
+                            },
+                            &reserved,
+                        )
+                        .is_some()
+                })
+                .unwrap_or(false)
+        });
         refused.then_some(IggyError::TransientNotAccepted)
     }
 
@@ -1542,11 +1619,13 @@ where
         drop(round_publisher);
         for sender in &self.senders {
             if sender
-                .try_send(ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositions {
-                    round: id,
-                    scope: scope.clone(),
-                    followed_epoch,
-                }))
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositions(
+                    GeoReportRequest {
+                        round: id,
+                        scope: scope.clone(),
+                        followed_epoch,
+                    },
+                )))
                 .is_err()
             {
                 // A shard that was not asked never answers.
@@ -1634,11 +1713,12 @@ where
             self.send_geo_positions_report(round, scope.as_deref(), led);
             return;
         }
-        let folded = ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositionsFolded {
-            round,
-            scope,
-            followed_epoch,
-        });
+        let folded =
+            ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositionsFolded(GeoReportRequest {
+                round,
+                scope,
+                followed_epoch,
+            }));
         self.propose_geo_commands(proposals, Some(folded)).await;
     }
 
@@ -1682,9 +1762,25 @@ where
                         linked_followed: led.linked_followed,
                         carries_held_commits,
                         has_crowded: led.has_crowded,
+                        followed_markers: led.followed_markers,
                     }),
                 )))
                 .ok();
+        }
+    }
+
+    /// Advance followed-partition reporting markers once shard 0 has accepted
+    /// the report that carried them.
+    pub(crate) fn on_geo_followed_accepted(&self, entries: Vec<(IggyNamespace, u64, u64)>) {
+        let mut last_reported = self.geo_positions.last_reported_followed.borrow_mut();
+        for (namespace, followed_epoch, refresh_epoch) in entries {
+            let marker = (followed_epoch, refresh_epoch);
+            if last_reported
+                .get(&namespace)
+                .is_none_or(|current| *current < marker)
+            {
+                let _: Option<(u64, u64)> = last_reported.insert(namespace, marker);
+            }
         }
     }
 
@@ -1732,7 +1828,7 @@ where
         let mut proposals = Vec::new();
         let partitions = self.plane.partitions();
         let in_flight = self.geo_positions.in_flight.borrow();
-        let mut last_reported = self.geo_positions.last_reported_followed.borrow_mut();
+        let last_reported = self.geo_positions.last_reported_followed.borrow();
         for (local, linked) in &logs {
             if scope.is_some_and(|topics| !topics.contains(&(local.stream_id, local.topic_id))) {
                 continue;
@@ -1758,7 +1854,7 @@ where
                     if partition.local_state_machines_current()
                         && last_reported.get(namespace) != Some(&marker)
                     {
-                        let _: Option<(u64, u64)> = last_reported.insert(*namespace, marker);
+                        led.followed_markers.push((*namespace, marker.0, marker.1));
                         let target = if *linked {
                             &mut led.linked_followed
                         } else {
@@ -1773,7 +1869,9 @@ where
                     }
                     continue;
                 }
-                let _: Option<(u64, u64)> = last_reported.insert(*namespace, marker);
+                if last_reported.get(namespace) != Some(&marker) {
+                    led.followed_markers.push((*namespace, marker.0, marker.1));
+                }
                 if !in_flight.contains(namespace) {
                     self.warn_of_full_table(*namespace, positions);
                     let commands =
@@ -1863,9 +1961,26 @@ where
         let linked = found.source == PeerPositionsSource::PeerLink;
         let (logs, groups) = self.adopting_logs(&settings, linked);
         if found.source == PeerPositionsSource::OwnStore {
-            if found.complete && !found.again {
-                let handed = handed_positions(found.partitions, false);
-                self.record_own_views(&logs, &handed, &found.forgotten, &found.outdated);
+            if !found.again {
+                if found.complete {
+                    let invalid: BTreeSet<IggyNamespace> =
+                        found.invalidate_views.into_iter().collect();
+                    let handed = handed_positions(found.partitions, false);
+                    self.record_own_views(
+                        &logs,
+                        &handed,
+                        &found.forgotten,
+                        &found.outdated,
+                        &invalid,
+                    );
+                } else {
+                    let mut own_crowded = self.geo_positions.own_crowded.borrow_mut();
+                    for local in &logs {
+                        for (_, namespace, _) in &local.partitions {
+                            let _: Option<GeoPeerView> = own_crowded.remove(namespace);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1885,6 +2000,7 @@ where
                     complete: plan.complete,
                     source: plan.source,
                     again: true,
+                    invalidate_views: Vec::new(),
                 },
             )))
         });
@@ -1915,6 +2031,7 @@ where
             complete,
             source,
             again,
+            invalidate_views,
         } = found;
         let linked = source == PeerPositionsSource::PeerLink;
         let handed = handed_positions(listed, linked);
@@ -1929,6 +2046,11 @@ where
             current: Vec::new(),
             adopted: 0,
         };
+        if !again {
+            for namespace in invalidate_views {
+                self.clear_peer_view(namespace, &plan.origin);
+            }
+        }
         let partitions = self.plane.partitions();
         for local in logs {
             let local_groups = groups
@@ -1949,50 +2071,88 @@ where
                     .get(namespace)
                     .filter(|(revision, _)| revision == created_revision)
                     .map_or(&none, |(_, positions)| positions);
-                // Backups keep the peer views too, so a new primary
-                // already knows what each peer remembers of a crowded
-                // table before the next listing.
-                if complete && !again {
-                    let peer_forgotten = forgotten.get(namespace).unwrap_or(&none);
-                    let older = outdated.get(namespace).unwrap_or(&none);
-                    self.keep_peer_view(
-                        *namespace,
-                        &plan.origin,
-                        partition.geo_peer_view(peer, peer_forgotten, older),
-                    );
-                }
-                if !partition.state_machines_current() {
-                    continue;
-                }
-                plan.current.push(*namespace);
-                if (again && !handed.contains_key(namespace))
-                    || self.geo_positions.in_flight.borrow().contains(namespace)
-                {
-                    continue;
-                }
-                let waiting = self.geo_positions_resume_waiting(*namespace);
-                let reserved = self.reserved_geo_holders(*namespace);
-                let adoptions =
-                    partition.geo_adoptions_with_reserved(local_groups, peer, waiting, &reserved);
-                let settled = adoptions.rows.is_empty() && !adoptions.held_back;
-                if waiting && complete {
-                    if settled {
-                        plan.weighed.push(*namespace);
-                    } else if !again && !adoptions.rows.is_empty() {
-                        plan.look_again
-                            .push((*namespace, *created_revision, peer.clone()));
-                    }
-                }
-                if !again && !adoptions.rows.is_empty() {
-                    plan.adopted += adoptions.rows.len();
-                    plan.proposals.push((
-                        *namespace,
-                        vec![(ADOPT_GEO_POSITIONS, encode_adoptions(&adoptions.rows))],
-                    ));
-                }
+                let peer_forgotten = forgotten.get(namespace).unwrap_or(&none);
+                let older = outdated.get(namespace).unwrap_or(&none);
+                self.plan_peer_partition(
+                    &mut plan,
+                    partition,
+                    local_groups,
+                    (*namespace, *created_revision),
+                    (peer, peer_forgotten, older),
+                    (again, handed.contains_key(namespace)),
+                );
             }
         }
         plan
+    }
+
+    /// Update the peer view and collect adoption proposals for a single
+    /// partition during a peer-positions pass.
+    fn plan_peer_partition(
+        &self,
+        plan: &mut PeerPositionsPlan,
+        partition: &IggyPartition<B, SB>,
+        local_groups: &[LocalGroup],
+        (namespace, created_revision): (IggyNamespace, u64),
+        (peer, peer_forgotten, older): (&HolderPositions, &HolderPositions, &HolderPositions),
+        (again, in_handed): (bool, bool),
+    ) where
+        M: StreamsFrontend,
+    {
+        // Backups keep the peer views too, so a new primary already knows what
+        // each peer remembers of a crowded table before the next listing.
+        if !again {
+            if plan.complete {
+                self.keep_peer_view(
+                    namespace,
+                    &plan.origin,
+                    partition.geo_peer_view(peer, peer_forgotten, older),
+                );
+            } else {
+                self.clear_peer_view(namespace, &plan.origin);
+            }
+        }
+        if !partition.state_machines_current() {
+            return;
+        }
+        plan.current.push(namespace);
+        if (again && !in_handed) || self.geo_positions.in_flight.borrow().contains(&namespace) {
+            return;
+        }
+        let effective_peer =
+            effective_peer_positions(peer, peer_forgotten, partition.geo_positions());
+        let waiting = self.geo_positions_resume_waiting(namespace);
+        let mut reserved = self.reserved_geo_holders(namespace);
+        if let Some(positions) = partition.geo_positions() {
+            extend_unfolded_durable_holders(&mut reserved, partition, positions, |group_id| {
+                local_groups
+                    .iter()
+                    .find(|group| group.group_id == group_id)
+                    .map(|group| group.name.clone())
+            });
+        }
+        let adoptions = partition.geo_adoptions_with_reserved(
+            local_groups,
+            &effective_peer,
+            waiting,
+            &reserved,
+        );
+        let settled = adoptions.rows.is_empty() && !adoptions.held_back;
+        if waiting && plan.complete {
+            if settled {
+                plan.weighed.push(namespace);
+            } else if !again && !adoptions.rows.is_empty() {
+                plan.look_again
+                    .push((namespace, created_revision, effective_peer.into_owned()));
+            }
+        }
+        if !again && !adoptions.rows.is_empty() {
+            plan.adopted += adoptions.rows.len();
+            plan.proposals.push((
+                namespace,
+                vec![(ADOPT_GEO_POSITIONS, encode_adoptions(&adoptions.rows))],
+            ));
+        }
     }
 
     /// The positions of the peer `origin` left the partitions of `weighed`
@@ -2016,11 +2176,16 @@ where
         handed: &BTreeMap<IggyNamespace, (u64, BTreeMap<PositionHolder, GeoPosition>)>,
         forgotten: &BTreeMap<IggyNamespace, BTreeMap<PositionHolder, GeoPosition>>,
         outdated: &BTreeMap<IggyNamespace, BTreeMap<PositionHolder, GeoPosition>>,
+        invalid: &BTreeSet<IggyNamespace>,
     ) {
         let none = BTreeMap::new();
         let partitions = self.plane.partitions();
         for local in logs {
             for (_, namespace, created_revision) in &local.partitions {
+                if invalid.contains(namespace) {
+                    self.keep_own_view(*namespace, None);
+                    continue;
+                }
                 let Some(partition) = partitions
                     .get_by_ns(namespace)
                     .filter(|partition| partition.created_revision() == *created_revision)
@@ -2038,6 +2203,18 @@ where
                     *namespace,
                     partition.geo_own_view(published, own_forgotten, older),
                 );
+            }
+        }
+    }
+
+    /// Remove `origin`'s cached peer view for `namespace` so an incomplete
+    /// pass or node timeout cannot approve `Forget` from stale data.
+    fn clear_peer_view(&self, namespace: IggyNamespace, origin: &str) {
+        let mut crowded = self.geo_positions.crowded.borrow_mut();
+        if let Some(views) = crowded.get_mut(&namespace) {
+            let _: Option<GeoPeerView> = views.remove(origin);
+            if views.is_empty() {
+                let _: Option<BTreeMap<String, GeoPeerView>> = crowded.remove(&namespace);
             }
         }
     }
@@ -2189,9 +2366,28 @@ where
         release(&remaining, &then, own.as_ref());
     }
 
+    fn notify_followed_accepted(
+        &self,
+        reporting_shard: u16,
+        accepted_markers: Vec<(IggyNamespace, u64, u64)>,
+    ) {
+        if accepted_markers.is_empty() {
+            return;
+        }
+        if reporting_shard == self.id {
+            self.on_geo_followed_accepted(accepted_markers);
+        } else if let Some(sender) = self.senders.get(usize::from(reporting_shard)) {
+            let _: Option<()> = sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoFollowedAccepted(
+                    accepted_markers,
+                )))
+                .ok();
+        }
+    }
+
     /// Take a shard's answer to a round. With the last one, store the
     /// objects whose positions changed.
-    pub(crate) fn on_geo_positions_reported(&self, shard_report: GeoPositionsReport)
+    pub(crate) fn on_geo_positions_reported(&self, mut shard_report: GeoPositionsReport)
     where
         M: RestorableMetadataStm,
     {
@@ -2209,11 +2405,15 @@ where
         else {
             return;
         };
+        let reporting_shard = shard_report.shard;
+        let accepted_markers = std::mem::take(&mut shard_report.followed_markers);
         if shard_report.carries_held_commits {
-            let _: bool = reporting_round.carrying.insert(shard_report.shard);
+            let _: bool = reporting_round.carrying.insert(reporting_shard);
         }
         *answer = Some(shard_report);
-        if reporting_round.reports.iter().any(Option::is_none) {
+        let ready = !reporting_round.reports.iter().any(Option::is_none);
+        self.notify_followed_accepted(reporting_shard, accepted_markers);
+        if !ready {
             return;
         }
         let (mut summary, linked, linked_followed, any_crowded) = reporting_round.take_positions();
@@ -2246,8 +2446,8 @@ where
             let led_links = link_round_snapshot(linked, &held_links);
             let followed_links = link_round_snapshot(linked_followed, &held_links);
             settings.link_positions.record_with_followed(
-                &led_links,
-                &followed_links,
+                led_links,
+                followed_links,
                 Some(&hosted_links),
                 &held_links,
             );
@@ -2270,24 +2470,18 @@ where
         );
         // Drop pending_followed entries that did not produce a put (either no
         // stored object exists or no refresh is needed).
-        let put_logs: BTreeSet<GeoLog> = puts.iter().map(|(key, _)| key.log.clone()).collect();
+        let put_logs: BTreeSet<GeoLog> = puts.iter().map(|(key, _, _)| key.log.clone()).collect();
         publisher
             .pending_followed
             .retain(|log, _| put_logs.contains(log));
         // Their logs wait for the rounds of their own publish interval.
-        puts.retain(|(key, _)| !skipped_logs.contains(&key.log));
+        puts.retain(|(key, _, _)| !skipped_logs.contains(&key.log));
         // A round of the topics with held commits answers them sooner, and
         // leaves the deletes to the rounds of every log.
         if !every_log {
             deletes.clear();
         }
-        let puts = objects_over(
-            &publisher.stored,
-            &summary,
-            puts,
-            hosted_ref,
-            now.as_micros(),
-        );
+        let puts = objects_over(&publisher.stored, puts, hosted_ref, now.as_micros());
         let Some(round) = publisher.round.as_mut() else {
             return;
         };
@@ -2457,6 +2651,9 @@ where
 /// The local groups of each topic, by stream and topic id.
 type TopicGroups = BTreeMap<(usize, usize), Vec<LocalGroup>>;
 
+/// Consumer positions of one partition, by holder.
+type HolderPositions = BTreeMap<PositionHolder, GeoPosition>;
+
 /// Commands of one kind, by payload.
 type GeoCommands = (CommandKind, Vec<Vec<u8>>);
 
@@ -2600,7 +2797,7 @@ fn release(
 }
 
 /// Resolve a wire consumer kind and identifier to `(ConsumerKind, u32)`.
-fn resolve_wire_consumer(kind: u8, id: &WireIdentifier) -> Option<(ConsumerKind, u32)> {
+pub(crate) fn resolve_wire_consumer(kind: u8, id: &WireIdentifier) -> Option<(ConsumerKind, u32)> {
     match (kind, id) {
         (KIND_CONSUMER_GROUP, WireIdentifier::Numeric(id)) => {
             Some((ConsumerKind::ConsumerGroup, *id))
@@ -2617,6 +2814,75 @@ fn resolve_wire_consumer(kind: u8, id: &WireIdentifier) -> Option<(ConsumerKind,
     }
 }
 
+/// Merge higher forgotten resets into a peer's active positions map so a
+/// shadow or returning partition never adopts a stale active offset when the
+/// same peer already reports a higher forgotten reset.
+fn effective_peer_positions<'a>(
+    peer: &'a BTreeMap<PositionHolder, GeoPosition>,
+    peer_forgotten: &BTreeMap<PositionHolder, GeoPosition>,
+    local: Option<&GeoPositions>,
+) -> Cow<'a, BTreeMap<PositionHolder, GeoPosition>> {
+    let needs_merge = peer_forgotten.iter().any(|(holder, forgotten)| {
+        peer.get(holder).is_some_and(|active| *forgotten > *active)
+            || local
+                .and_then(|positions| positions.get(holder))
+                .is_some_and(|entry| *forgotten > entry.position)
+    });
+    if !needs_merge {
+        return Cow::Borrowed(peer);
+    }
+    let mut merged = peer.clone();
+    for (holder, forgotten) in peer_forgotten {
+        if let Some(active) = merged.get_mut(holder) {
+            if *forgotten > *active {
+                *active = *forgotten;
+            }
+        } else if local
+            .and_then(|positions| positions.get(holder))
+            .is_some_and(|entry| *forgotten > entry.position)
+        {
+            let _: Option<GeoPosition> = merged.insert(holder.clone(), *forgotten);
+        }
+    }
+    Cow::Owned(merged)
+}
+
+/// Add durable local holders that still await their first fold into
+/// `reserved` so a peer adoption after failover cannot take their last slot.
+fn extend_unfolded_durable_holders<B, SB>(
+    reserved: &mut BTreeSet<PositionHolder>,
+    partition: &IggyPartition<B, SB>,
+    positions: &GeoPositions,
+    mut group_name: impl FnMut(u32) -> Option<String>,
+) where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    for kind in ConsumerKind::ALL {
+        let durable_count = partition.durable_consumer_offset_count(kind);
+        if durable_count == 0
+            || positions.count(kind).saturating_add(durable_count) < GEO_POSITIONS_PER_KIND_MAX
+        {
+            continue;
+        }
+        for id in partition.durable_consumer_offset_ids(kind) {
+            if positions.bound_to(kind, id).is_some() {
+                continue;
+            }
+            let holder = match kind {
+                ConsumerKind::Consumer => Some(PositionHolder::Consumer(id)),
+                ConsumerKind::ConsumerGroup => group_name(id).map(PositionHolder::Group),
+                ConsumerKind::ExternalGroup => group_name(id).map(PositionHolder::ExternalGroup),
+            };
+            if let Some(holder) = holder
+                && positions.get(&holder).is_none()
+            {
+                let _: bool = reserved.insert(holder);
+            }
+        }
+    }
+}
+
 type RoundTopology = (
     BTreeSet<GeoLog>,
     BTreeSet<GeoLog>,
@@ -2625,347 +2891,11 @@ type RoundTopology = (
     BTreeMap<LinkLog, BTreeSet<u32>>,
 );
 
-type PlannedLogPut = (PositionsKey, (LogPositions, LogPositions));
-
-fn partition_positions_snapshot(
-    log: &GeoLog,
-    partition_id: u32,
-    namespace: IggyNamespace,
-    positions: &GeoPositions,
-) -> PartitionPositions {
-    PartitionPositions {
-        log: log.clone(),
-        partition_id,
-        namespace,
-        positions: positions
-            .entries()
-            .iter()
-            .map(|(holder, entry)| (holder.clone(), entry.position))
-            .collect(),
-        forgotten: positions.forgotten_positions(),
-    }
-}
-
-fn merge_pending_followed(
-    pending_followed: &mut BTreeMap<GeoLog, BTreeMap<u32, PartitionPositions>>,
-    summary: &mut RoundSummary,
-    held: &BTreeSet<GeoLog>,
-    hosted_logs: Option<&BTreeMap<GeoLog, BTreeSet<u32>>>,
-) {
-    for (log, round_followed) in &summary.followed {
-        let pending = pending_followed.entry(log.clone()).or_default();
-        for (partition_id, partition) in &round_followed.partitions {
-            let _: Option<PartitionPositions> = pending.insert(*partition_id, partition.clone());
-        }
-    }
-    pending_followed.retain(|log, partitions| {
-        if !held.contains(log) {
-            return false;
-        }
-        if let Some(hosted_map) = hosted_logs {
-            let kept = hosted_map.get(log);
-            partitions.retain(|pid, _| kept.is_some_and(|set| set.contains(pid)));
-        }
-        !partitions.is_empty()
-    });
-    for (log, pending) in pending_followed.iter() {
-        let entry = summary.followed.entry(log.clone()).or_default();
-        for (partition_id, partition) in pending {
-            let _: &mut PartitionPositions = entry
-                .partitions
-                .entry(*partition_id)
-                .or_insert_with(|| partition.clone());
-        }
-    }
-}
-
-/// What a round stores: the object of each log in which a partition this
-/// node leads holds other positions than the node stored last, in which a
-/// partition this node previously stored and now follows saw a higher reset or
-/// a dropped entry, or in which a partition this node no longer hosts must be
-/// dropped. Also returns the delete of the node's object of each log in `seen`
-/// the cluster no longer holds (or that this node no longer hosts any
-/// partition of).
-fn store_plan(
-    stored: &BTreeMap<PositionsKey, StoredPositions>,
-    seen: &BTreeSet<GeoLog>,
-    summary: &RoundSummary,
-    replica: u8,
-    held: &BTreeSet<GeoLog>,
-    hosted: Option<&BTreeMap<GeoLog, BTreeSet<u32>>>,
-) -> (Vec<PlannedLogPut>, Vec<PositionsKey>) {
-    let mut puts = Vec::new();
-    let mut deletes = Vec::new();
-    let empty = LogRound::default();
-    let empty_holders = BTreeMap::new();
-    let mut candidate_logs: BTreeSet<&GeoLog> =
-        summary.logs.keys().chain(summary.followed.keys()).collect();
-    if hosted.is_some() {
-        candidate_logs.extend(
-            stored
-                .keys()
-                .filter(|key| key.replica == replica && held.contains(&key.log))
-                .map(|key| &key.log),
-        );
-    }
-    for log in candidate_logs {
-        let key = PositionsKey {
-            log: log.clone(),
-            replica,
-        };
-        let last = stored.get(&key);
-        let found = summary.logs.get(log).unwrap_or(&empty);
-        let followed = summary.followed.get(log).unwrap_or(&empty);
-        let hosted_set = hosted.and_then(|map| map.get(log));
-        let drops_unhosted = hosted.is_some()
-            && last.is_some_and(|last| {
-                last.partitions
-                    .keys()
-                    .chain(last.forgotten.keys())
-                    .any(|pid| hosted_set.is_none_or(|set| !set.contains(pid)))
-            });
-        let followed_updates: Vec<(u32, &PartitionPositions)> = last.map_or_default(|last| {
-            followed
-                .partitions
-                .iter()
-                .filter(|(partition_id, partition)| {
-                    !found.partitions.contains_key(partition_id)
-                        && hosted_set.is_none_or(|set| set.contains(partition_id))
-                        && last.partitions.get(partition_id).is_some_and(|prior| {
-                            let prior_forgotten =
-                                last.forgotten.get(partition_id).unwrap_or(&empty_holders);
-                            followed_needs_refresh(
-                                prior,
-                                prior_forgotten,
-                                &partition.positions,
-                                &partition.forgotten,
-                            )
-                        })
-                })
-                .map(|(partition_id, partition)| (*partition_id, partition))
-                .collect()
-        });
-        if holds(last, found) && followed_updates.is_empty() && !drops_unhosted {
-            continue;
-        }
-        let mut positions = last.map_or_else(LogPositions::new, |last| last.partitions.clone());
-        let mut forgotten = last.map_or_else(LogPositions::new, |last| last.forgotten.clone());
-        if hosted.is_some() {
-            positions.retain(|pid, _| hosted_set.is_some_and(|set| set.contains(pid)));
-            forgotten.retain(|pid, _| hosted_set.is_some_and(|set| set.contains(pid)));
-        }
-        for (partition_id, partition) in &found.partitions {
-            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                positions.insert(*partition_id, partition.positions.clone());
-            if partition.forgotten.is_empty() {
-                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                    forgotten.remove(partition_id);
-            } else {
-                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                    forgotten.insert(*partition_id, partition.forgotten.clone());
-            }
-        }
-        for (partition_id, updated) in followed_updates {
-            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                positions.insert(partition_id, updated.positions.clone());
-            if updated.forgotten.is_empty() {
-                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                    forgotten.remove(&partition_id);
-            } else {
-                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                    forgotten.insert(partition_id, updated.forgotten.clone());
-            }
-        }
-        if drops_unhosted && positions.is_empty() && forgotten.is_empty() {
-            deletes.push(key);
-        } else {
-            puts.push((key, (positions, forgotten)));
-        }
-    }
-    deletes.extend(
-        seen.iter()
-            .filter(|log| !held.contains(*log))
-            .map(|log| PositionsKey {
-                log: log.clone(),
-                replica,
-            }),
-    );
-    (puts, deletes)
-}
-
-/// What a round found of the logs of `geo_link` topics, by log: `held`
-/// names the `cluster_uid` that writes each.
-fn link_round_snapshot(
-    found: Vec<PartitionPositions>,
-    held: &BTreeSet<LinkLog>,
-) -> BTreeMap<LinkLog, LinkLogSnapshot> {
-    let uids: BTreeMap<&GeoLog, &LinkLog> = held.iter().map(|link| (&link.log, link)).collect();
-    let mut round: BTreeMap<LinkLog, LinkLogSnapshot> = held
-        .iter()
-        .map(|link| (link.clone(), LinkLogSnapshot::default()))
-        .collect();
-    for partition in found {
-        let Some(link) = uids.get(&partition.log) else {
-            continue;
-        };
-        if let Some(snapshot) = round.get_mut(*link) {
-            let _: Option<BTreeMap<PositionHolder, GeoPosition>> = snapshot
-                .positions
-                .insert(partition.partition_id, partition.positions);
-            if !partition.forgotten.is_empty() {
-                let _: Option<BTreeMap<PositionHolder, GeoPosition>> = snapshot
-                    .forgotten
-                    .insert(partition.partition_id, partition.forgotten);
-            }
-        }
-    }
-    round
-}
-
-/// Whether `stored`, what the node's object of a log holds, holds what
-/// `found` found of the partitions the node leads.
-fn holds(stored: Option<&StoredPositions>, found: &LogRound) -> bool {
-    found.partitions.iter().all(|(partition_id, partition)| {
-        let active_matches = stored.and_then(|stored| stored.partitions.get(partition_id))
-            == Some(&partition.positions);
-        let forgotten_matches = stored
-            .and_then(|stored| stored.forgotten.get(partition_id))
-            .map_or(partition.forgotten.is_empty(), |stored_forgotten| {
-                stored_forgotten == &partition.forgotten
-            });
-        active_matches && forgotten_matches
-    })
-}
-
-/// One object of a round to put, with the etag it replaces, the partitions
-/// that this node leads or refreshes in the round, and the hosted set on full
-/// rounds.
-struct PlannedPut {
-    object: PositionsObject,
-    over: Option<String>,
-    led: BTreeSet<u32>,
-    hosted: Option<BTreeSet<u32>>,
-}
-
-/// The objects of `puts` as published at `published_at`, each with the etag
-/// of the one that the node stored last and the partitions it leads now.
-fn objects_over(
-    stored: &BTreeMap<PositionsKey, StoredPositions>,
-    summary: &RoundSummary,
-    puts: Vec<PlannedLogPut>,
-    hosted: Option<&BTreeMap<GeoLog, BTreeSet<u32>>>,
-    published_at: u64,
-) -> Vec<PlannedPut> {
-    puts.into_iter()
-        .map(|(key, (partitions, forgotten))| {
-            let over = stored.get(&key).and_then(|last| last.etag.clone());
-            let mut led: BTreeSet<u32> = summary
-                .logs
-                .get(&key.log)
-                .map_or_default(|found| found.partitions.keys().copied().collect());
-            if let Some(last) = stored.get(&key)
-                && let Some(followed) = summary.followed.get(&key.log)
-            {
-                for partition_id in followed.partitions.keys() {
-                    if last.partitions.contains_key(partition_id) {
-                        let _: bool = led.insert(*partition_id);
-                    }
-                }
-            }
-            let hosted_partitions =
-                hosted.map(|map| map.get(&key.log).cloned().unwrap_or_default());
-            let object = PositionsObject {
-                key,
-                published_at,
-                partitions,
-                forgotten,
-            };
-            PlannedPut {
-                object,
-                over,
-                led,
-                hosted: hosted_partitions,
-            }
-        })
-        .collect()
-}
-
-/// Store the objects of a round whose positions changed and delete those of
-/// logs this cluster no longer holds, then hand the outcome to shard 0.
-async fn store_positions(
-    objects: Rc<dyn TopicObjects>,
-    sender: TaggedSender,
-    round: u64,
-    puts: Vec<PlannedPut>,
-    deletes: Vec<PositionsKey>,
-    token: TierScopeToken,
-) {
-    let mut finished = FinishedPositionsStore {
-        round,
-        stored: Vec::new(),
-        failed: Vec::new(),
-        deleted: Vec::new(),
-    };
-    let mut keys = Vec::with_capacity(puts.len());
-    let mut puts_in_flight = Vec::with_capacity(puts.len());
-    for PlannedPut {
-        object,
-        over,
-        led,
-        hosted,
-    } in puts
-    {
-        let key = object.key.clone();
-        match PositionsPut::new(object, over) {
-            Ok(put) => {
-                let put = put.with_led(led);
-                let put = match hosted {
-                    Some(hosted) => put.with_hosted(hosted),
-                    None => put,
-                };
-                puts_in_flight.push(objects.put_positions(put, token.clone()));
-                keys.push(key);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    origin = key.log.origin,
-                    stream_id = key.log.stream_id,
-                    topic_id = key.log.topic_id,
-                    %error,
-                    "cannot encode the consumer group positions of a log"
-                );
-                finished.failed.push(key);
-            }
-        }
-    }
-    // At once, not one after another: a commit waits for the object of its
-    // log, whichever other logs the round stores.
-    let outcomes = join_all(puts_in_flight).await;
-    for (key, outcome) in keys.into_iter().zip(outcomes) {
-        match outcome {
-            Ok(Ok(stored)) => finished.stored.push((key, stored)),
-            _ => finished.failed.push(key),
-        }
-    }
-    for key in deletes {
-        if matches!(
-            objects.delete_positions(key.clone(), token.clone()).await,
-            Ok(Ok(()))
-        ) {
-            finished.deleted.push(key);
-        }
-    }
-    // Shard 0 replaces a round that waited `ROUND_TIMEOUT` for its store.
-    let _: Option<()> = sender
-        .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsStored(
-            Box::new(finished),
-        )))
-        .ok();
-}
-
 fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
+
+mod publish;
 
 #[cfg(test)]
 mod tests;

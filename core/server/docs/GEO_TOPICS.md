@@ -1322,7 +1322,10 @@ A value is a number of microseconds or a duration like `50 ms`. The meaning of e
   needs a restart. A send takes a new upload interval at once, and a stored offset takes a new
   offset upload interval at once. A rewrite takes a new ceiling at its next pass. A new publish
   interval applies from the next round of every log, within the node's
-  `positions_publish_interval`. A new resume timeout applies at the next start of a node.
+  `positions_publish_interval`. For the startup wait of polls and offset reads, a new
+  `positions_resume_timeout` applies at the next start of a node; for a crowded partition
+  waiting on missing peer views before folding unknown holders, the partition reads the new value
+  on its next pass without a restart.
 - An update cannot reset a duration to the node's setting. To follow the node again, set the
   node's value.
 - A normal topic refuses them. A shadow topic has none: its cluster applies its own settings,
@@ -1945,7 +1948,9 @@ clusters already have the geo topic `orders/payments`.
    - a group that stores its offsets itself resumes on the message after its last acknowledged
      store, and reads nothing again that it acknowledged;
    - a group that commits on read reads again at most what it consumed in the last
-     `positions_publish_interval` plus `positions_poll_interval` before `dc-a` failed.
+     `positions_publish_interval` plus `positions_poll_interval` before `dc-a` failed, provided
+     neither `dc-a`'s nor `dc-b`'s 4,096-per-kind position table was full and blocked publication
+     or adoption for that group.
 
    `dc-b` takes the positions of `dc-a` only for a group with no members in `dc-b`. A group whose
    consumers start sooner keeps the position `dc-b` took before them, and reads again what came
@@ -2283,19 +2288,19 @@ cluster it recovered, not that cluster's predecessors.
 
 The report lists, per partition:
 
-| Field                               | Meaning                                                         |
-| ----------------------------------- | --------------------------------------------------------------- |
-| `floor`                             | F, the last published offset. `null` without one.               |
-| `proven_through`                    | P, the last offset that proofs name without a gap from F.       |
-| `cutover_through`                   | Q, the last offset taken. The next send takes the one after it. |
-| `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                      |
-| `conflict_at`                       | The first offset two different proofs bind, when there is one.  |
-| `dropped`                           | Each batch left out, with its object, its offsets and why.      |
-| `segments_taken_back`               | Long-term segments taken that the manifest does not list.       |
-| `segments_left`                     | Each long-term segment above the manifest's floor that was not. |
-| `positions_moved_back`              | Consumers whose position was past Q and moved back to it.       |
-| `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.       |
-| `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.         |
+| Field                               | Meaning                                                                             |
+| ----------------------------------- | ----------------------------------------------------------------------------------- |
+| `floor`                             | F, the last published offset. `null` without one.                                   |
+| `proven_through`                    | P, the last offset that proofs name without a gap from F.                           |
+| `cutover_through`                   | Q, the last offset taken. The next send takes the one after it.                     |
+| `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                                          |
+| `conflict_at`                       | The first offset two different proofs bind, when there is one.                      |
+| `dropped`                           | Each batch left out, with its object, its offsets and why.                          |
+| `segments_taken_back`               | Long-term segments taken that the manifest does not list.                           |
+| `segments_left`                     | Each long-term segment above the manifest's floor that was not.                     |
+| `positions_moved_back`              | Consumers past Q moved back (to Q for Iggy groups/consumers, Q + 1 for Kafka ones). |
+| `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.                           |
+| `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.                             |
 
 `linked_partitions` lists, per partition of a `geo_link` topic:
 
@@ -2594,7 +2599,7 @@ Alert on these first:
 | `[tiered_storage] fresh_partition_pending_bytes` | `8 MiB`     | The most of `fresh_pending_bytes` that the waiting sends of one partition hold. A send past it is answered with 58 the same way. A send larger than it still gets in while nothing of its partition waits. At least `4 MiB`, and at most `fresh_pending_bytes`.                                                                                                                                                                           |
 | `[tiered_storage.jobs] fresh_uploads`            | `16`        | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |
 | `[tiered_storage.jobs] peer_copies`              | `8`         | Jobs of `keep_copy` copies that run at once in each tier service of a shard: in the service of this cluster's store, the copies and merged segment builds inside it, and in the service of a peer's store, the objects that stream through the node. It caps jobs, not requests, and the small reads and the manifest writes have slots of their own. Raise it while `geo_peer_copy_behind_segments` stays above zero. At least 1.        |
-| `[geo] positions_publish_interval`               | `1 s`       | How often a node stores the consumer group positions of the partitions it leads in its bucket, when they changed. A group that commits on read and fails over reads again at most this long, plus the poll interval of the other datacenter. A geo topic can set its own.                                                                                                                                                                 |
+| `[geo] positions_publish_interval`               | `1 s`       | How often a node stores the consumer group positions of led partitions in its bucket when changed. A group that commits on read and fails over replays at most this plus the peer's poll interval unless a full source or destination 4,096-entry table blocked publication or adoption. A geo topic can set its own.                                                                                                                     |
 | `[geo] consumer_offset_upload_interval`          | `50 ms`     | The shortest time between two puts of a log's positions for the offsets that groups store themselves, whose answers wait for the put. A store that finds no put running and the interval passed is stored at once. A longer interval makes fewer puts under steady stores, and answers them later. `disabled` answers them at the local commit and leaves them to `positions_publish_interval`. Up to `1 s`. A geo topic can set its own. |
 | `[geo] positions_poll_interval`                  | `1 s`       | How often a node lists the positions that each peer stores, and asks each linked peer for the positions of `geo_link` topics, and takes those that win. A shorter interval reads the peer's bucket or link more often. The node reads at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                          |
 | `[geo] positions_resume_timeout`                 | `10 s`      | How long, after a node starts, the group polls of geo and shadow topics wait for the positions of every peer that did not retire. A peer that does not answer delays them this long. A geo topic can set its own.                                                                                                                                                                                                                         |

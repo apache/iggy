@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::replication::PrepareSource;
 use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
     committed_reply_body, segment_holding,
@@ -332,7 +333,9 @@ where
         };
 
         match disposition {
-            Disposition::Replicate(prepare) => self.on_replicate(prepare).await,
+            Disposition::Replicate(prepare) => {
+                self.replicate(prepare, PrepareSource::Projected).await;
+            }
             Disposition::NoAck {
                 request_header,
                 kind,
@@ -1497,6 +1500,32 @@ where
         ControlFlow::Continue(())
     }
 
+    /// Whether a single-replica `NoAck` consumer offset mutation can bypass
+    /// VSR without diverging `GeoPositions`.
+    fn local_no_ack_offset(
+        &self,
+        operation: Operation,
+        consumer_offset: Option<ParsedOffsetRequest>,
+    ) -> Option<(ConsumerKind, u32, Option<u64>)> {
+        let (kind, consumer_id, offset, AckLevel::NoAck) = consumer_offset? else {
+            return None;
+        };
+        if self.consensus().replica_count() != 1
+            || !matches!(
+                operation,
+                Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+            )
+            || (operation == Operation::DeleteConsumerOffset
+                && self.has_geo_delete_effect(kind, consumer_id))
+            || (operation == Operation::StoreConsumerOffset
+                && offset
+                    .is_some_and(|offset| self.has_geo_store_effect(kind, consumer_id, offset)))
+        {
+            return None;
+        }
+        Some((kind, consumer_id, offset))
+    }
+
     /// How an admitted request goes on: the node-local `NoAck` path, the
     /// request queue, or a prepare that this call pipelines.
     async fn dispose_admitted_request(
@@ -1509,17 +1538,8 @@ where
         source: RequestSource,
     ) -> ControlFlow<(), Disposition> {
         let consensus = self.consensus();
-        // The node-local fast path is safe only for a single-replica
-        // partition. Every mutation in a replicated partition enters VSR
-        // regardless of the acknowledgement byte.
-        if let Some((kind, consumer_id, offset, AckLevel::NoAck)) = consumer_offset
-            && consensus.replica_count() == 1
-            && matches!(
-                message.header().operation,
-                Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset,
-            )
-            && !(message.header().operation == Operation::DeleteConsumerOffset
-                && self.has_geo_delete_effect(kind, consumer_id))
+        if let Some((kind, consumer_id, offset)) =
+            self.local_no_ack_offset(message.header().operation, consumer_offset)
         {
             ControlFlow::Continue(Disposition::NoAck {
                 request_header: Box::new(*message.header()),
@@ -1693,7 +1713,7 @@ where
             }
             let prepare = self.pipeline_local_request(request.message, reply_sender, order);
             promoted += 1;
-            self.on_replicate(prepare).await;
+            self.replicate(prepare, PrepareSource::Projected).await;
             self.release_send_space();
             drop(context);
         }

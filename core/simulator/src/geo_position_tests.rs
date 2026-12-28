@@ -427,6 +427,10 @@ fn given_a_table_full_of_a_peers_consumers_when_a_new_consumer_stores_should_ref
 #[test]
 fn given_a_dropped_consumer_when_it_stores_again_should_keep_its_offset_over_the_peers_old_end() {
     let mut origin = Positions::new(2, FAST);
+    origin.publish(&full_table(at(0, 3)));
+    origin.until("the origin adopts the live consumers", |origin| {
+        origin.holders() == GEO_POSITIONS_PER_KIND_MAX
+    });
     origin.publish(&full_table(DELETED_OFFSET));
     origin.until("the origin drops the first consumer", |origin| {
         origin.holders() > GEO_POSITIONS_PER_KIND_MAX / 2 && origin.position(&consumer(0)).is_none()
@@ -830,6 +834,10 @@ fn given_a_restarted_crowded_partition_without_peer_views_when_an_unknown_consum
             ..FAST
         },
     );
+    origin.publish(&full_table(at(0, 3)));
+    origin.until("the origin adopts the live consumers", |origin| {
+        origin.holders() == GEO_POSITIONS_PER_KIND_MAX
+    });
     origin.publish(&full_table(DELETED_OFFSET));
     origin.until("the origin drops consumer 0", |origin| {
         origin.holders() > GEO_POSITIONS_PER_KIND_MAX / 2 && origin.position(&consumer(0)).is_none()
@@ -866,6 +874,10 @@ fn given_a_restarted_crowded_partition_without_peer_views_when_an_unknown_consum
 fn given_a_crowded_partition_with_an_unreachable_peer_when_resume_timeout_passes_should_fold_unknown_holder_and_count_timeout()
  {
     let mut origin = Positions::new(2, FAST);
+    origin.publish(&full_table(at(0, 3)));
+    origin.until("the origin adopts the live consumers", |origin| {
+        origin.holders() == GEO_POSITIONS_PER_KIND_MAX
+    });
     origin.publish(&full_table(DELETED_OFFSET));
     origin.until("the origin drops consumer 0", |origin| {
         origin.holders() > GEO_POSITIONS_PER_KIND_MAX / 2 && origin.position(&consumer(0)).is_none()

@@ -180,36 +180,41 @@ impl PeerPositionLister {
                 inner.retired_origins.clone(),
             )
         });
-        if !leads {
+        let own_topic_objects = shell.topic_objects();
+        let any_crowded = shell.any_geo_partition_crowded();
+        let need_backup_own =
+            own_topic_objects.is_some() && (!lister_state.own_seeded || any_crowded);
+        if !leads && !need_backup_own {
             return;
         }
         let peers = shell.peer_stores();
         let scope = TierScope::new();
         let mut reads = Vec::new();
-        for peer in peers.iter() {
-            let origin = peer.origin().to_owned();
-            if retired.contains_key(&origin)
-                || lister_state
-                    .backoff
-                    .get(&origin)
-                    .is_some_and(|(_, next_at)| monotonic_now < *next_at)
-            {
-                continue;
+        if leads {
+            for peer in peers.iter() {
+                let origin = peer.origin().to_owned();
+                if retired.contains_key(&origin)
+                    || lister_state
+                        .backoff
+                        .get(&origin)
+                        .is_some_and(|(_, next_at)| monotonic_now < *next_at)
+                {
+                    continue;
+                }
+                let Some(service) = peer.service() else {
+                    continue;
+                };
+                let objects = lister_state.objects.remove(&origin).unwrap_or_default();
+                reads.push(PeerRead {
+                    origin,
+                    layout: peer.layout().clone(),
+                    service: service.clone(),
+                    token: scope.token(),
+                    objects,
+                    status: peer.shared_status().clone(),
+                });
             }
-            let Some(service) = peer.service() else {
-                continue;
-            };
-            let objects = lister_state.objects.remove(&origin).unwrap_or_default();
-            reads.push(PeerRead {
-                origin,
-                layout: peer.layout().clone(),
-                service: service.clone(),
-                token: scope.token(),
-                objects,
-                status: peer.shared_status().clone(),
-            });
         }
-        let own_topic_objects = shell.topic_objects();
         if reads.is_empty() && own_topic_objects.is_none() {
             return;
         }
@@ -225,6 +230,7 @@ impl PeerPositionLister {
             shard: Rc::clone(shell),
             state: Rc::clone(&self.state),
             origin: self.origin.clone(),
+            leads,
             reads,
             own_topic_objects,
             own_token,
@@ -252,6 +258,7 @@ where
     shard: Rc<ShellShard<B, MJ, S, SB>>,
     state: Rc<RefCell<State>>,
     origin: String,
+    leads: bool,
     reads: Vec<PeerRead<E>>,
     own_topic_objects: Option<Rc<dyn TopicObjects>>,
     own_token: TierScopeToken,
@@ -295,6 +302,7 @@ where
         shard,
         state,
         origin,
+        leads,
         reads,
         own_topic_objects,
         own_token,
@@ -305,28 +313,7 @@ where
         interval,
         place,
     } = context;
-    let mut failed = BTreeMap::new();
-    let mut read = Vec::new();
-    for peer in reads {
-        let peer_origin = peer.origin.clone();
-        let status = peer.status.clone();
-        let pass = peer.read(shard.metrics()).await;
-        let _: Option<bool> = failed.insert(peer_origin.clone(), !pass.listed);
-        let adopted = pass.adopted(&status);
-        let objects = if pass.listed && !adopted {
-            debug!(
-                origin = peer_origin,
-                identity = ?pass.identity,
-                "the identity object of the geo peer did not name the cluster this node \
-                 reads before and after the positions it read; the next pass reads them \
-                 again"
-            );
-            Objects::new()
-        } else {
-            pass.objects
-        };
-        read.push((peer_origin, objects, adopted, pass.complete));
-    }
+    let (failed, read) = read_peers(reads, shard.metrics()).await;
     let (logs, placement) = shard.plane.metadata().mux_stm.streams().read(|inner| {
         let logs = local_logs(inner, &origin);
         let placement = own_placement(inner, &logs, place);
@@ -347,50 +334,142 @@ where
                     complete,
                     &logs,
                     None,
+                    &BTreeSet::new(),
                     place.partition_shards,
                 );
             }
             let _: Option<Objects> = state_ref.objects.insert(peer_origin, objects);
         }
     }
-    let placement_changed = placement.active_replicas != last_active_replicas;
-    let need_own = !own_seeded || shard.any_geo_partition_crowded() || placement_changed;
+    let any_crowded = shard.any_geo_partition_crowded();
+    let placement_changed = leads && placement.active_replicas != last_active_replicas;
+    let need_own = !own_seeded || any_crowded || placement_changed;
     let (own_objects, own_result) = match (need_own, own_topic_objects) {
         (true, Some(objects)) => {
-            let (own_objects, listed, complete) = read_own_store(
+            let own_read = read_own_store(
                 objects,
                 own_token,
                 own_cached,
-                &placement,
+                || {
+                    shard.plane.metadata().mux_stm.streams().read(|inner| {
+                        let current_logs = local_logs(inner, &origin);
+                        own_placement(inner, &current_logs, place)
+                    })
+                },
                 place.self_replica_id,
+                any_crowded,
             )
             .await;
-            (own_objects, Some((listed, complete)))
+            (own_read.objects, Some(own_read.summary))
         }
         _ => (own_cached, None),
     };
     let mut state_ref = state.borrow_mut();
-    if let Some((true, complete)) = own_result {
-        shard.seed_own_positions(
-            own_objects
-                .values()
-                .map(|(etag, object)| (etag.as_str(), object)),
-        );
-        hand_out(
+    if let Some(summary) = own_result
+        && summary.listed
+    {
+        finish_own_store(
             &shard,
+            &mut state_ref,
             &origin,
-            PeerPositionsSource::OwnStore,
-            &own_objects,
-            complete,
+            leads,
+            any_crowded,
             &logs,
-            Some(&placement.partition_replicas),
+            &placement,
+            &own_objects,
+            summary,
             place.partition_shards,
         );
-        state_ref.own_seeded = true;
-        state_ref.last_active_replicas = placement.active_replicas;
     }
     state_ref.own_objects = own_objects;
     state_ref.running = None;
+}
+
+async fn read_peers<E: TierExecutor + Clone>(
+    reads: Vec<PeerRead<E>>,
+    metrics: &ShardMetrics,
+) -> (BTreeMap<String, bool>, Vec<(String, Objects, bool, bool)>) {
+    let mut failed = BTreeMap::new();
+    let mut read = Vec::with_capacity(reads.len());
+    for peer in reads {
+        let peer_origin = peer.origin.clone();
+        let status = peer.status.clone();
+        let pass = peer.read(metrics).await;
+        let _: Option<bool> = failed.insert(peer_origin.clone(), !pass.listed);
+        let adopted = pass.adopted(&status);
+        let objects = if pass.listed && !adopted {
+            debug!(
+                origin = peer_origin,
+                identity = ?pass.identity,
+                "the identity object of the geo peer did not name the cluster this node \
+                 reads before and after the positions it read; the next pass reads them \
+                 again"
+            );
+            Objects::new()
+        } else {
+            pass.objects
+        };
+        read.push((peer_origin, objects, adopted, pass.complete));
+    }
+    (failed, read)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private helper settling own-store pass state without an extra wrapper struct"
+)]
+fn finish_own_store<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    state: &mut State,
+    origin: &str,
+    leads: bool,
+    any_crowded: bool,
+    logs: &[LocalLog],
+    placement: &OwnPlacement,
+    own_objects: &Objects,
+    summary: OwnStoreSummary,
+    partition_shards: PartitionShards,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    shard.seed_own_positions(
+        own_objects
+            .values()
+            .map(|(etag, object)| (etag.as_str(), object)),
+    );
+    state.own_seeded |= summary.self_complete;
+    if any_crowded {
+        let invalid_namespaces: BTreeSet<IggyNamespace> = logs
+            .iter()
+            .filter(|local| summary.delete_failed_logs.contains(&local.log))
+            .flat_map(|local| local.partitions.iter().map(|(_, ns, _)| *ns))
+            .collect();
+        hand_out(
+            shard,
+            origin,
+            PeerPositionsSource::OwnStore,
+            own_objects,
+            summary.all_complete,
+            logs,
+            Some(&summary.placement.partition_replicas),
+            &invalid_namespaces,
+            partition_shards,
+        );
+    }
+    if leads {
+        for (log, replicas) in summary.placement.active_replicas {
+            if !summary.delete_failed_logs.contains(&log) {
+                let _: Option<BTreeSet<u8>> = state.last_active_replicas.insert(log, replicas);
+            }
+        }
+        state.last_active_replicas.retain(|log, _| {
+            placement.active_replicas.contains_key(log) || summary.delete_failed_logs.contains(log)
+        });
+    }
 }
 
 /// One peer of a pass: where to read it, and what the last pass read.
@@ -615,9 +694,7 @@ fn own_placement(inner: &StreamsInner, logs: &[LocalLog], place: NodePlace) -> O
                 let _: bool = placement.logs_with_transitions.insert(local.log.clone());
             }
             let replica_set = partition.replica_set(place.replica_count);
-            let members: BTreeSet<u8> = (0..place.replica_count)
-                .filter(|&replica| replica_set.member(replica).is_some())
-                .collect();
+            let members: BTreeSet<u8> = replica_set.nodes().iter().copied().collect();
             log_replicas.extend(members.iter().copied());
             let _: Option<BTreeSet<u8>> = placement.partition_replicas.insert(namespace, members);
             let view = inner
@@ -640,110 +717,238 @@ fn own_placement(inner: &StreamsInner, logs: &[LocalLog], place: NodePlace) -> O
 /// nodes, by log and partition id.
 #[cfg(test)]
 fn merged(objects: &Objects) -> HashMap<&GeoLog, BTreeMap<u32, PartitionPositions>> {
-    merged_filtered(objects, |_, _, _| true)
+    merged_maps_filtered(objects, |_, _, _| true).0
 }
 
-fn merged_filtered(
+type MergedLogs<'a> = HashMap<&'a GeoLog, BTreeMap<u32, PartitionPositions>>;
+
+fn merged_maps_filtered(
     objects: &Objects,
     mut include: impl FnMut(&GeoLog, u32, u8) -> bool,
-) -> HashMap<&GeoLog, BTreeMap<u32, PartitionPositions>> {
-    let mut merged: HashMap<&GeoLog, BTreeMap<u32, PartitionPositions>> = HashMap::new();
+) -> (MergedLogs<'_>, MergedLogs<'_>) {
+    let mut active: MergedLogs<'_> = HashMap::new();
+    let mut forgotten: MergedLogs<'_> = HashMap::new();
     for (_, object) in objects.values() {
-        let log = merged.entry(&object.key.log).or_default();
-        for (partition_id, holders) in &object.partitions {
-            if !include(&object.key.log, *partition_id, object.key.replica) {
-                continue;
-            }
-            let partition = log.entry(*partition_id).or_default();
-            for (holder, position) in holders {
-                let _: &mut GeoPosition = partition
-                    .entry(holder.clone())
-                    .and_modify(|held| *held = (*held).max(*position))
-                    .or_insert(*position);
-            }
-        }
+        merge_object_map(
+            &mut active,
+            &object.key.log,
+            object.key.replica,
+            &object.partitions,
+            &mut include,
+        );
+        merge_object_map(
+            &mut forgotten,
+            &object.key.log,
+            object.key.replica,
+            &object.forgotten,
+            &mut include,
+        );
     }
-    merged
+    (active, forgotten)
 }
 
-fn merged_forgotten_filtered(
-    objects: &Objects,
-    mut include: impl FnMut(&GeoLog, u32, u8) -> bool,
-) -> HashMap<&GeoLog, BTreeMap<u32, PartitionPositions>> {
-    let mut merged: HashMap<&GeoLog, BTreeMap<u32, PartitionPositions>> = HashMap::new();
-    for (_, object) in objects.values() {
-        let log = merged.entry(&object.key.log).or_default();
-        for (partition_id, holders) in &object.forgotten {
-            if !include(&object.key.log, *partition_id, object.key.replica) {
-                continue;
-            }
-            let partition = log.entry(*partition_id).or_default();
-            for (holder, position) in holders {
-                let _: &mut GeoPosition = partition
-                    .entry(holder.clone())
-                    .and_modify(|held| *held = (*held).max(*position))
-                    .or_insert(*position);
-            }
+fn merge_object_map<'a>(
+    target: &mut MergedLogs<'a>,
+    log: &'a GeoLog,
+    replica: u8,
+    source: &BTreeMap<u32, PartitionPositions>,
+    include: &mut impl FnMut(&GeoLog, u32, u8) -> bool,
+) {
+    let log_entry = target.entry(log).or_default();
+    for (partition_id, holders) in source {
+        if !include(log, *partition_id, replica) {
+            continue;
+        }
+        let partition = log_entry.entry(*partition_id).or_default();
+        for (holder, position) in holders {
+            let _: &mut GeoPosition = partition
+                .entry(holder.clone())
+                .and_modify(|held| *held = (*held).max(*position))
+                .or_insert(*position);
         }
     }
-    merged
+}
+
+struct OwnStoreSummary {
+    listed: bool,
+    self_complete: bool,
+    all_complete: bool,
+    delete_failed_logs: BTreeSet<GeoLog>,
+    placement: OwnPlacement,
+}
+
+struct OwnStoreRead {
+    objects: Objects,
+    summary: OwnStoreSummary,
+}
+
+fn is_departed_object(
+    expected: &PositionsKey,
+    placement: &OwnPlacement,
+    self_replica_id: u8,
+) -> bool {
+    let replica_known = expected.replica < placement.replica_count || placement.has_cluster_changes;
+    replica_known
+        && expected.replica != self_replica_id
+        && placement.led_logs.contains(&expected.log)
+        && !placement.logs_with_transitions.contains(&expected.log)
+        && placement
+            .active_replicas
+            .get(&expected.log)
+            .is_none_or(|replicas| !replicas.contains(&expected.replica))
 }
 
 /// List and read the positions objects in this cluster's own store, reusing
-/// cached objects whose etag did not change, reading changed ones concurrently,
-/// and deleting keys left behind by departed replicas outside the log's
-/// committed replica sets.
+/// cached objects whose etag did not change, loading only this node's own
+/// objects when `load_all_replicas` is false, and conditionally deleting keys
+/// left behind by departed replicas after rechecking placement.
 async fn read_own_store(
     topic_objects: Rc<dyn TopicObjects>,
     token: TierScopeToken,
     mut objects: Objects,
-    placement: &OwnPlacement,
+    fresh_placement: impl Fn() -> OwnPlacement,
     self_replica_id: u8,
-) -> (Objects, bool, bool) {
+    load_all_replicas: bool,
+) -> OwnStoreRead {
     let keys = match topic_objects.list_positions(token.clone()).await {
         Ok(Ok(keys)) => keys,
         Ok(Err(error)) => {
-            debug!(
-                %error,
-                "listing own consumer group positions failed"
-            );
-            return (objects, false, false);
+            debug!(%error, "listing own consumer group positions failed");
+            return OwnStoreRead::unlisted(objects, fresh_placement());
         }
-        Err(_) => return (objects, false, false),
+        Err(_) => return OwnStoreRead::unlisted(objects, fresh_placement()),
     };
-    let mut departed_deletes = Vec::new();
-    let mut active_keys = Vec::with_capacity(keys.len());
-    for (key, etag, expected) in keys {
-        let replica_known =
-            expected.replica < placement.replica_count || placement.has_cluster_changes;
-        let is_departed = replica_known
-            && expected.replica != self_replica_id
-            && placement.led_logs.contains(&expected.log)
-            && !placement.logs_with_transitions.contains(&expected.log)
-            && placement
-                .active_replicas
-                .get(&expected.log)
-                .is_none_or(|replicas| !replicas.contains(&expected.replica));
-        if is_departed {
-            let _: Option<(String, PositionsObject)> = objects.remove(&key);
-            departed_deletes.push(topic_objects.delete_positions(expected, token.clone()));
-            continue;
-        }
-        active_keys.push((key, etag, expected));
-    }
-    if !departed_deletes.is_empty() {
-        let _results = join_all(departed_deletes).await;
-    }
-    let changed = active_keys.len() != objects.len()
-        || active_keys
+    // Recheck placement right after listing so a replica that rejoined during
+    // listing is never deleted.
+    let placement = fresh_placement();
+    let (keys_to_load, delete_failed_logs) = partition_and_delete_departed(
+        &topic_objects,
+        &token,
+        keys,
+        &mut objects,
+        &placement,
+        self_replica_id,
+        load_all_replicas,
+    )
+    .await;
+    let changed = keys_to_load.len() != objects.len()
+        || keys_to_load
             .iter()
             .any(|(key, etag, _)| objects.get(key).is_none_or(|(known, _)| known != etag));
     if !changed {
-        return (objects, true, true);
+        return OwnStoreRead {
+            objects,
+            summary: OwnStoreSummary {
+                listed: true,
+                self_complete: true,
+                all_complete: true,
+                delete_failed_logs,
+                placement,
+            },
+        };
     }
+    let (kept, self_complete, all_complete) = fetch_changed_own_objects(
+        &topic_objects,
+        &token,
+        keys_to_load,
+        &mut objects,
+        self_replica_id,
+    )
+    .await;
+    OwnStoreRead {
+        objects: kept,
+        summary: OwnStoreSummary {
+            listed: true,
+            self_complete,
+            all_complete,
+            delete_failed_logs,
+            placement,
+        },
+    }
+}
+
+impl OwnStoreRead {
+    const fn unlisted(objects: Objects, placement: OwnPlacement) -> Self {
+        Self {
+            objects,
+            summary: OwnStoreSummary {
+                listed: false,
+                self_complete: false,
+                all_complete: false,
+                delete_failed_logs: BTreeSet::new(),
+                placement,
+            },
+        }
+    }
+}
+
+async fn partition_and_delete_departed(
+    topic_objects: &Rc<dyn TopicObjects>,
+    token: &TierScopeToken,
+    keys: Vec<(String, String, PositionsKey)>,
+    objects: &mut Objects,
+    placement: &OwnPlacement,
+    self_replica_id: u8,
+    load_all_replicas: bool,
+) -> (Vec<(String, String, PositionsKey)>, BTreeSet<GeoLog>) {
+    let mut departed_logs = Vec::new();
+    let mut departed_deletes = Vec::new();
+    let mut delete_failed_logs = BTreeSet::new();
+    let mut keys_to_load = Vec::with_capacity(keys.len());
+    for (key, etag, expected) in keys {
+        if is_departed_object(&expected, placement, self_replica_id) {
+            let _: Option<(String, PositionsObject)> = objects.remove(&key);
+            if etag.is_empty() {
+                let _: bool = delete_failed_logs.insert(expected.log);
+            } else {
+                departed_logs.push(expected.log.clone());
+                departed_deletes.push(topic_objects.delete_positions_if_match(
+                    expected,
+                    etag,
+                    token.clone(),
+                ));
+            }
+            continue;
+        }
+        if load_all_replicas || expected.replica == self_replica_id {
+            keys_to_load.push((key, etag, expected));
+        }
+    }
+    if !departed_deletes.is_empty() {
+        let outcomes = join_all(departed_deletes).await;
+        for (log, outcome) in departed_logs.into_iter().zip(outcomes) {
+            match outcome {
+                Ok(Ok(()) | Err(ObjectStoreError::NotFound { .. })) => {}
+                Ok(Err(error)) => {
+                    debug!(
+                        origin = log.origin,
+                        stream_id = log.stream_id,
+                        topic_id = log.topic_id,
+                        %error,
+                        "deleting departed replica consumer positions object failed"
+                    );
+                    let _: bool = delete_failed_logs.insert(log);
+                }
+                Err(_) => {
+                    let _: bool = delete_failed_logs.insert(log);
+                }
+            }
+        }
+    }
+    (keys_to_load, delete_failed_logs)
+}
+
+async fn fetch_changed_own_objects(
+    topic_objects: &Rc<dyn TopicObjects>,
+    token: &TierScopeToken,
+    keys_to_load: Vec<(String, String, PositionsKey)>,
+    objects: &mut Objects,
+    self_replica_id: u8,
+) -> (Objects, bool, bool) {
     let mut kept = Objects::new();
-    let mut to_read = Vec::new();
-    for (key, etag, expected) in active_keys {
+    let mut read_meta = Vec::new();
+    let mut read_futs = Vec::new();
+    for (key, etag, expected) in keys_to_load {
         let last = objects.remove(&key);
         if let Some((known, _)) = &last
             && *known == etag
@@ -751,18 +956,15 @@ async fn read_own_store(
             kept.extend(last.map(|last| (key, last)));
             continue;
         }
+        let is_self = expected.replica == self_replica_id;
         let read_fut = topic_objects.read_positions(key.clone(), expected, token.clone());
-        to_read.push((key, etag, last, read_fut));
-    }
-    let mut read_meta = Vec::with_capacity(to_read.len());
-    let mut read_futs = Vec::with_capacity(to_read.len());
-    for (key, etag, last, fut) in to_read {
-        read_meta.push((key, etag, last));
-        read_futs.push(fut);
+        read_meta.push((key, etag, is_self, last));
+        read_futs.push(read_fut);
     }
     let outcomes = join_all(read_futs).await;
-    let mut complete = true;
-    for ((key, etag, last), outcome) in read_meta.into_iter().zip(outcomes) {
+    let mut self_complete = true;
+    let mut all_complete = true;
+    for ((key, etag, is_self, last), outcome) in read_meta.into_iter().zip(outcomes) {
         match outcome {
             Ok(Ok((stored_etag, object))) => {
                 let etag = if stored_etag.is_empty() {
@@ -778,16 +980,51 @@ async fn read_own_store(
                     %error,
                     "reading an own consumer positions object failed"
                 );
-                complete = false;
+                all_complete = false;
+                if is_self {
+                    self_complete = false;
+                }
                 kept.extend(last.map(|last| (key, last)));
             }
             Err(_) => {
-                complete = false;
+                all_complete = false;
+                if is_self {
+                    self_complete = false;
+                }
                 kept.extend(last.map(|last| (key, last)));
             }
         }
     }
-    (kept, true, complete)
+    (kept, self_complete, all_complete)
+}
+
+/// Compare only a single partition's active and forgotten entries across
+/// eligible replica objects, returning the lowest position of every holder
+/// that disagrees across replicas.
+fn outdated_partition<'a>(
+    published: impl Iterator<
+        Item = (
+            Option<&'a PartitionPositions>,
+            Option<&'a PartitionPositions>,
+        ),
+    >,
+) -> PartitionPositions {
+    let mut lowest = PartitionPositions::new();
+    let mut outdated = PartitionPositions::new();
+    for (active, forgotten) in published {
+        for (holder, position) in active
+            .into_iter()
+            .flatten()
+            .chain(forgotten.into_iter().flatten())
+        {
+            let held = lowest.entry(holder.clone()).or_insert(*position);
+            if held != position {
+                *held = (*held).min(*position);
+                let _: Option<GeoPosition> = outdated.insert(holder.clone(), *held);
+            }
+        }
+    }
+    outdated
 }
 
 /// The lowest position of each holder that the nodes of a peer publish at
@@ -822,15 +1059,20 @@ fn outdated_here(
         let replicas_map = partition_replicas;
         for (partition_id, namespace, _) in &local.partitions {
             let allowed = replicas_map.and_then(|map| map.get(namespace));
-            let mut lowest = outdated_with_forgotten(
+            let positions = outdated_partition(
                 group
                     .iter()
                     .filter(|object| {
                         allowed.is_none_or(|members| members.contains(&object.key.replica))
                     })
-                    .map(|object| (&object.partitions, &object.forgotten)),
+                    .map(|object| {
+                        (
+                            object.partitions.get(partition_id),
+                            object.forgotten.get(partition_id),
+                        )
+                    }),
             );
-            if let Some(positions) = lowest.remove(partition_id) {
+            if !positions.is_empty() {
                 let _: Option<PartitionPositions> = result.insert(*namespace, positions);
             }
         }
@@ -852,6 +1094,7 @@ fn hand_out<B, MJ, S, SB>(
     complete: bool,
     logs: &[LocalLog],
     partition_replicas: Option<&BTreeMap<IggyNamespace, BTreeSet<u8>>>,
+    invalid_namespaces: &BTreeSet<IggyNamespace>,
     partition_shards: PartitionShards,
 ) where
     B: ShellBus + Unpin,
@@ -861,12 +1104,9 @@ fn hand_out<B, MJ, S, SB>(
     SB: SuperblockStore + 'static,
 {
     let mut outdated = outdated_here(objects, logs, partition_replicas);
-    let mut forgotten = forgotten_by_namespace(objects, logs, partition_replicas);
-    for (owner, partitions) in
-        by_shard_filtered(objects, logs, partition_replicas, partition_shards)
-            .into_iter()
-            .enumerate()
-    {
+    let (shards, mut forgotten) =
+        by_shard_and_forgotten_filtered(objects, logs, partition_replicas, partition_shards);
+    for (owner, partitions) in shards.into_iter().enumerate() {
         let Ok(owner) = u16::try_from(owner) else {
             continue;
         };
@@ -878,6 +1118,11 @@ fn hand_out<B, MJ, S, SB>(
             .iter()
             .filter_map(|(namespace, _, _)| Some((*namespace, outdated.remove(namespace)?)))
             .collect();
+        let invalidate_views = invalid_namespaces
+            .iter()
+            .filter(|ns| partition_shards.shard_for(ns) == owner)
+            .copied()
+            .collect();
         shard.send_peer_positions(
             owner,
             PeerPositions {
@@ -888,47 +1133,10 @@ fn hand_out<B, MJ, S, SB>(
                 complete,
                 source,
                 again: false,
+                invalidate_views,
             },
         );
     }
-}
-
-fn forgotten_by_namespace(
-    objects: &Objects,
-    logs: &[LocalLog],
-    partition_replicas: Option<&BTreeMap<IggyNamespace, BTreeSet<u8>>>,
-) -> BTreeMap<IggyNamespace, PartitionPositions> {
-    let lookup: HashMap<(&GeoLog, u32), IggyNamespace> = logs
-        .iter()
-        .flat_map(|local| {
-            local
-                .partitions
-                .iter()
-                .map(move |(pid, ns, _)| ((&local.log, *pid), *ns))
-        })
-        .collect();
-    let merged = merged_forgotten_filtered(objects, |log, pid, replica| {
-        partition_replicas.is_none_or(|map| {
-            lookup
-                .get(&(log, pid))
-                .and_then(|ns| map.get(ns))
-                .is_none_or(|members| members.contains(&replica))
-        })
-    });
-    let mut by_ns = BTreeMap::new();
-    for local in logs {
-        let Some(partitions) = merged.get(&local.log) else {
-            continue;
-        };
-        for (partition_id, namespace, _) in &local.partitions {
-            if let Some(holders) = partitions.get(partition_id)
-                && !holders.is_empty()
-            {
-                let _: Option<PartitionPositions> = by_ns.insert(*namespace, holders.clone());
-            }
-        }
-    }
-    by_ns
 }
 
 /// The positions in `objects` of each partition of `logs`, by the shard that
@@ -941,15 +1149,20 @@ fn by_shard(
     logs: &[LocalLog],
     partition_shards: PartitionShards,
 ) -> Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> {
-    by_shard_filtered(objects, logs, None, partition_shards)
+    by_shard_and_forgotten_filtered(objects, logs, None, partition_shards).0
 }
 
-fn by_shard_filtered(
+type ShardedPartitions = Vec<Vec<(IggyNamespace, u64, PartitionPositions)>>;
+
+fn by_shard_and_forgotten_filtered(
     objects: &Objects,
     logs: &[LocalLog],
     partition_replicas: Option<&BTreeMap<IggyNamespace, BTreeSet<u8>>>,
     partition_shards: PartitionShards,
-) -> Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> {
+) -> (
+    ShardedPartitions,
+    BTreeMap<IggyNamespace, PartitionPositions>,
+) {
     let lookup: HashMap<(&GeoLog, u32), IggyNamespace> = logs
         .iter()
         .flat_map(|local| {
@@ -959,7 +1172,7 @@ fn by_shard_filtered(
                 .map(move |(pid, ns, _)| ((&local.log, *pid), *ns))
         })
         .collect();
-    let merged = merged_filtered(objects, |log, pid, replica| {
+    let (merged_active, merged_forgotten) = merged_maps_filtered(objects, |log, pid, replica| {
         partition_replicas.is_none_or(|map| {
             lookup
                 .get(&(log, pid))
@@ -967,23 +1180,28 @@ fn by_shard_filtered(
                 .is_none_or(|members| members.contains(&replica))
         })
     });
-    let mut by_shard: Vec<Vec<(IggyNamespace, u64, PartitionPositions)>> =
+    let mut by_shard: ShardedPartitions =
         vec![Vec::new(); usize::from(partition_shards.shard_count())];
+    let mut forgotten_by_ns = BTreeMap::new();
     for local in logs {
-        let Some(partitions) = merged.get(&local.log) else {
-            continue;
-        };
+        let active_partitions = merged_active.get(&local.log);
+        let forgotten_partitions = merged_forgotten.get(&local.log);
         for (partition_id, namespace, created_revision) in &local.partitions {
-            let Some(positions) = partitions.get(partition_id) else {
-                continue;
-            };
-            let owner = partition_shards.shard_for(namespace);
-            if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
-                owned.push((*namespace, *created_revision, positions.clone()));
+            if let Some(positions) = active_partitions.and_then(|parts| parts.get(partition_id)) {
+                let owner = partition_shards.shard_for(namespace);
+                if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
+                    owned.push((*namespace, *created_revision, positions.clone()));
+                }
+            }
+            if let Some(holders) = forgotten_partitions.and_then(|parts| parts.get(partition_id))
+                && !holders.is_empty()
+            {
+                let _: Option<PartitionPositions> =
+                    forgotten_by_ns.insert(*namespace, holders.clone());
             }
         }
     }
-    by_shard
+    (by_shard, forgotten_by_ns)
 }
 
 /// Whether this node leads a partition of a geo or shadow topic, as the
@@ -1377,6 +1595,47 @@ mod tests {
                 (1, PositionValue::Offset(50))
             ],
             "a former leader's older position of partition 0 does not win, and partition 1 comes from its only object"
+        );
+    }
+
+    #[test]
+    fn given_reconfigured_replica_set_with_node_id_above_replica_count_when_building_placement_should_include_it()
+     {
+        let mut inner = StreamsInner::default();
+        let mut stream = metadata::stm::stream::Stream::default();
+        let mut topic = metadata::stm::stream::Topic::default();
+        topic.resolved.topic_type = iggy_common::TopicType::Geo;
+        let mut partition = metadata::stm::stream::Partition::new(
+            0,
+            0,
+            iggy_common::IggyTimestamp::default(),
+            1,
+            0,
+        );
+        partition.members = Some(consensus::ReplicaSet::new(&[0, 1, 3]).unwrap());
+        topic.partitions.push(partition);
+        stream.topics.insert(topic);
+        inner.items.insert(
+            std::sync::Arc::new(stream),
+            metadata::stm::stamped_slab::WITHOUT_OP,
+        );
+
+        let place = NodePlace {
+            self_replica_id: 0,
+            replica_count: 3,
+            partition_shards: PartitionShards::new(1, false),
+        };
+        let logs = local_logs(&inner, "dc-a");
+        let placement = own_placement(&inner, &logs, place);
+        let namespace = IggyNamespace::new(0, 0, 0);
+
+        assert_eq!(
+            placement.partition_replicas[&namespace],
+            BTreeSet::from([0, 1, 3])
+        );
+        assert_eq!(
+            placement.active_replicas[&logs[0].log],
+            BTreeSet::from([0, 1, 3])
         );
     }
 }

@@ -254,7 +254,7 @@ impl LinkPositions {
                 )
             })
             .collect();
-        self.record_with_followed(&snapshots, &BTreeMap::new(), None, held);
+        self.record_with_followed(snapshots, BTreeMap::new(), None, held);
     }
 
     /// Take what a round of every log found for led partitions (`found`),
@@ -263,14 +263,13 @@ impl LinkPositions {
     /// supplied).
     pub fn record_with_followed(
         &self,
-        found: &BTreeMap<LinkLog, LinkLogSnapshot>,
-        followed: &BTreeMap<LinkLog, LinkLogSnapshot>,
+        mut found: BTreeMap<LinkLog, LinkLogSnapshot>,
+        mut followed: BTreeMap<LinkLog, LinkLogSnapshot>,
         hosted: Option<&BTreeMap<LinkLog, BTreeSet<u32>>>,
         held: &BTreeSet<LinkLog>,
     ) {
         let mut board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
         board.logs.retain(|link, _| held.contains(link));
-        let empty = LinkLogSnapshot::default();
         let empty_hosted = BTreeSet::new();
         let mut candidate_links: BTreeSet<LinkLog> = found
             .keys()
@@ -282,32 +281,51 @@ impl LinkPositions {
             candidate_links.extend(board.logs.keys().cloned());
         }
         for link in candidate_links {
-            let (positions, forgotten) = merge_link_log(
-                board.logs.get(&link),
-                found.get(&link).unwrap_or(&empty),
-                followed.get(&link),
-                hosted.map(|map| map.get(&link).unwrap_or(&empty_hosted)),
-            );
-            if board.logs.get(&link).is_some_and(|previous| {
-                previous.positions == positions && previous.forgotten == forgotten
-            }) {
-                continue;
+            let led = found.remove(&link).unwrap_or_default();
+            let followed_log = followed.remove(&link);
+            let hosted_set = hosted.map(|map| map.get(&link).unwrap_or(&empty_hosted));
+            match board.logs.entry(link) {
+                std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                    let entry = occupied.get_mut();
+                    let changed = merge_link_log_in_place(
+                        &mut entry.positions,
+                        &mut entry.forgotten,
+                        led,
+                        followed_log,
+                        hosted_set,
+                    );
+                    if !changed {
+                        continue;
+                    }
+                    if entry.positions.is_empty() && entry.forgotten.is_empty() {
+                        let _: HeldLog = occupied.remove();
+                    } else {
+                        entry.partitions = to_wire_snapshot(&entry.positions, &entry.forgotten);
+                        entry.marker = positions_marker(&entry.partitions);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    let mut positions = LogPositions::new();
+                    let mut forgotten = LogPositions::new();
+                    let _: bool = merge_link_log_in_place(
+                        &mut positions,
+                        &mut forgotten,
+                        led,
+                        followed_log,
+                        hosted_set,
+                    );
+                    if !positions.is_empty() || !forgotten.is_empty() {
+                        let partitions = to_wire_snapshot(&positions, &forgotten);
+                        let marker = positions_marker(&partitions);
+                        let _: &mut HeldLog = vacant.insert(HeldLog {
+                            positions,
+                            forgotten,
+                            partitions,
+                            marker,
+                        });
+                    }
+                }
             }
-            if positions.is_empty() && forgotten.is_empty() {
-                let _: Option<HeldLog> = board.logs.remove(&link);
-                continue;
-            }
-            let partitions = to_wire_snapshot(&positions, &forgotten);
-            let marker = positions_marker(&partitions);
-            let _: Option<HeldLog> = board.logs.insert(
-                link,
-                HeldLog {
-                    positions,
-                    forgotten,
-                    partitions,
-                    marker,
-                },
-            );
         }
         board.ready = true;
     }
@@ -349,47 +367,58 @@ impl LinkPositions {
     }
 }
 
-fn merge_link_log(
-    previous: Option<&HeldLog>,
-    led: &LinkLogSnapshot,
-    followed: Option<&LinkLogSnapshot>,
+fn merge_link_log_in_place(
+    positions: &mut LogPositions,
+    forgotten: &mut LogPositions,
+    mut led: LinkLogSnapshot,
+    followed: Option<LinkLogSnapshot>,
     hosted: Option<&BTreeSet<u32>>,
-) -> (LogPositions, LogPositions) {
+) -> bool {
     let empty_holders = BTreeMap::new();
-    let mut positions = previous.map_or_else(LogPositions::new, |held| held.positions.clone());
-    let mut forgotten = previous.map_or_else(LogPositions::new, |held| held.forgotten.clone());
+    let mut changed = false;
     if let Some(kept) = hosted {
+        let before_pos = positions.len();
+        let before_forg = forgotten.len();
         positions.retain(|partition_id, _| kept.contains(partition_id));
         forgotten.retain(|partition_id, _| kept.contains(partition_id));
+        changed |= positions.len() != before_pos || forgotten.len() != before_forg;
     }
-    for (partition_id, holders) in &led.positions {
-        let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-            positions.insert(*partition_id, without_link_holders(holders.clone()));
+    let led_partitions: BTreeSet<u32> = led.positions.keys().copied().collect();
+    for (partition_id, holders) in led.positions {
+        let cleaned = without_link_holders(holders);
+        if positions.get(&partition_id) != Some(&cleaned) {
+            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                positions.insert(partition_id, cleaned);
+            changed = true;
+        }
         let cleaned_forgotten = led
             .forgotten
-            .get(partition_id)
-            .map_or_default(|entries| without_link_holders(entries.clone()));
+            .remove(&partition_id)
+            .map_or_default(without_link_holders);
         if cleaned_forgotten.is_empty() {
-            let _: Option<BTreeMap<PositionHolder, GeoPosition>> = forgotten.remove(partition_id);
-        } else {
+            if forgotten.remove(&partition_id).is_some() {
+                changed = true;
+            }
+        } else if forgotten.get(&partition_id) != Some(&cleaned_forgotten) {
             let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                forgotten.insert(*partition_id, cleaned_forgotten);
+                forgotten.insert(partition_id, cleaned_forgotten);
+            changed = true;
         }
     }
-    if let Some(followed_log) = followed {
-        for (partition_id, holders) in &followed_log.positions {
-            if led.positions.contains_key(partition_id) {
+    if let Some(mut followed_log) = followed {
+        for (partition_id, holders) in followed_log.positions {
+            if led_partitions.contains(&partition_id) {
                 continue;
             }
-            let Some(prior_positions) = positions.get(partition_id) else {
+            let Some(prior_positions) = positions.get(&partition_id) else {
                 continue;
             };
-            let prior_forgotten = forgotten.get(partition_id).unwrap_or(&empty_holders);
-            let current_positions = without_link_holders(holders.clone());
+            let prior_forgotten = forgotten.get(&partition_id).unwrap_or(&empty_holders);
+            let current_positions = without_link_holders(holders);
             let current_forgotten = followed_log
                 .forgotten
-                .get(partition_id)
-                .map_or_default(|entries| without_link_holders(entries.clone()));
+                .remove(&partition_id)
+                .map_or_default(without_link_holders);
             if followed_needs_refresh(
                 prior_positions,
                 prior_forgotten,
@@ -397,18 +426,19 @@ fn merge_link_log(
                 &current_forgotten,
             ) {
                 let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                    positions.insert(*partition_id, current_positions);
+                    positions.insert(partition_id, current_positions);
                 if current_forgotten.is_empty() {
                     let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                        forgotten.remove(partition_id);
+                        forgotten.remove(&partition_id);
                 } else {
                     let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                        forgotten.insert(*partition_id, current_forgotten);
+                        forgotten.insert(partition_id, current_forgotten);
                 }
+                changed = true;
             }
         }
     }
-    (positions, forgotten)
+    changed
 }
 
 /// The partitions of `held` from `from_partition_id` that fit one answer,
@@ -537,53 +567,20 @@ pub fn from_wire_snapshot(partitions: Vec<GeoPartitionPositions>) -> LinkLogSnap
             if is_link_holder(&holder) {
                 continue;
             }
-            match entry.value {
-                GeoPositionValue::Deleted => {
-                    let _: Option<GeoPosition> = active.insert(
-                        holder,
-                        GeoPosition {
-                            reset: entry.reset,
-                            value: PositionValue::Deleted,
-                        },
-                    );
-                }
-                GeoPositionValue::Unset => {
-                    let _: Option<GeoPosition> = active.insert(
-                        holder,
-                        GeoPosition {
-                            reset: entry.reset,
-                            value: PositionValue::Unset,
-                        },
-                    );
-                }
-                GeoPositionValue::Offset(offset) => {
-                    let _: Option<GeoPosition> = active.insert(
-                        holder,
-                        GeoPosition {
-                            reset: entry.reset,
-                            value: PositionValue::Offset(offset),
-                        },
-                    );
-                }
-                GeoPositionValue::ForgottenDeleted => {
-                    let _: Option<GeoPosition> = dropped.insert(
-                        holder,
-                        GeoPosition {
-                            reset: entry.reset,
-                            value: PositionValue::Deleted,
-                        },
-                    );
-                }
-                GeoPositionValue::ForgottenUnset => {
-                    let _: Option<GeoPosition> = dropped.insert(
-                        holder,
-                        GeoPosition {
-                            reset: entry.reset,
-                            value: PositionValue::Unset,
-                        },
-                    );
-                }
-            }
+            let (target, value) = match entry.value {
+                GeoPositionValue::Deleted => (&mut active, PositionValue::Deleted),
+                GeoPositionValue::Unset => (&mut active, PositionValue::Unset),
+                GeoPositionValue::Offset(offset) => (&mut active, PositionValue::Offset(offset)),
+                GeoPositionValue::ForgottenDeleted => (&mut dropped, PositionValue::Deleted),
+                GeoPositionValue::ForgottenUnset => (&mut dropped, PositionValue::Unset),
+            };
+            let _: Option<GeoPosition> = target.insert(
+                holder,
+                GeoPosition {
+                    reset: entry.reset,
+                    value,
+                },
+            );
         }
         let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
             positions.insert(partition.partition_id, active);
@@ -881,14 +878,14 @@ mod tests {
         let mut initial = partition(&[(billing(), at(3))]);
         initial.insert(1, BTreeMap::from([(billing(), at(4))]));
         board.record_with_followed(
-            &BTreeMap::from([(
+            BTreeMap::from([(
                 link(1),
                 LinkLogSnapshot {
                     positions: initial,
                     forgotten: LogPositions::new(),
                 },
             )]),
-            &BTreeMap::new(),
+            BTreeMap::new(),
             Some(&BTreeMap::from([(link(1), BTreeSet::from([0, 1]))])),
             &held,
         );
@@ -897,8 +894,8 @@ mod tests {
         // partition 1 is no longer hosted (dropped).
         let (before_marker, _) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         board.record_with_followed(
-            &BTreeMap::new(),
-            &BTreeMap::from([(
+            BTreeMap::new(),
+            BTreeMap::from([(
                 link(1),
                 LinkLogSnapshot {
                     positions: partition(&[(billing(), at(9))]),
@@ -923,8 +920,8 @@ mod tests {
             value: PositionValue::Deleted,
         };
         board.record_with_followed(
-            &BTreeMap::new(),
-            &BTreeMap::from([(
+            BTreeMap::new(),
+            BTreeMap::from([(
                 link(1),
                 LinkLogSnapshot {
                     positions: BTreeMap::from([(0, BTreeMap::new())]),

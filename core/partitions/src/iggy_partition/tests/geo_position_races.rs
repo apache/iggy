@@ -544,6 +544,107 @@ async fn given_an_unbound_adopted_plain_consumer_when_storing_before_bind_should
     assert_eq!(primary.position(&consumer), offset(1, 80));
 }
 
+#[compio::test]
+async fn given_a_stale_local_note_after_delete_when_submitted_should_be_refused() {
+    let mut primary = Primary::of(3);
+    primary.store(ConsumerKind::Consumer, CONSUMER, 50).await;
+    primary.commit().await;
+    let stale_notes = primary.partition.geo_notes(&[]);
+    assert_eq!(stale_notes.len(), 1);
+    let stale_payload = encode_notes(&stale_notes).pop().unwrap();
+
+    // Commit a delete before the stale note arrives.
+    primary.delete(ConsumerKind::Consumer, CONSUMER).await;
+    primary.commit().await;
+    assert_eq!(
+        primary
+            .partition
+            .committed_offset(ConsumerKind::Consumer, CONSUMER),
+        None
+    );
+
+    let consumer = PositionHolder::Consumer(CONSUMER);
+    primary
+        .propose(NOTE_GEO_POSITIONS, vec![stale_payload])
+        .await;
+    assert!(
+        primary.partition.consensus.pipeline_is_empty(),
+        "stale GeoNote::Local must be refused before preparing"
+    );
+    primary.commit().await;
+    assert_eq!(
+        primary
+            .partition
+            .geo_positions()
+            .unwrap()
+            .get(&consumer)
+            .map(|entry| entry.position),
+        None,
+        "stale GeoNote::Local must not restore a deleted offset"
+    );
+}
+
+#[compio::test]
+async fn given_a_remote_delete_when_committing_same_offset_again_should_read_new_offset_and_fold() {
+    let mut primary = Primary::of(3);
+    let external = PositionHolder::ExternalGroup("kafka-group".to_owned());
+    let group_id = 7;
+    let groups = [LocalGroup {
+        group_id,
+        name: "kafka-group".to_owned(),
+        consuming: false,
+    }];
+
+    primary
+        .store(ConsumerKind::ExternalGroup, group_id, 50)
+        .await;
+    primary.commit().await;
+    primary.fold(&groups).await;
+    primary.commit().await;
+    assert_eq!(
+        primary.partition.geo_external_group_offset(group_id),
+        Some(50)
+    );
+
+    // Remote datacenter deletes the offset (reset 1, Unset) while local durable offset stays 50.
+    primary
+        .adopt(&[(
+            external.clone(),
+            GeoPosition {
+                reset: 1,
+                value: PositionValue::Unset,
+            },
+        )])
+        .await;
+    primary.commit().await;
+    assert_eq!(primary.partition.geo_external_group_offset(group_id), None);
+
+    // Local client commits the exact same offset 50 again.
+    primary
+        .store(ConsumerKind::ExternalGroup, group_id, 50)
+        .await;
+    primary.commit().await;
+    assert_eq!(
+        primary.partition.geo_external_group_offset(group_id),
+        Some(50),
+        "fresh local commit must be immediately readable instead of returning None"
+    );
+    assert!(
+        !primary
+            .partition
+            .geo_folded(ConsumerKind::ExternalGroup, group_id),
+        "fresh local commit must wait for its fold"
+    );
+
+    primary.fold(&groups).await;
+    primary.commit().await;
+    assert_eq!(primary.position(&external), offset(1, 50));
+    assert_eq!(
+        primary.partition.geo_external_group_offset(group_id),
+        Some(50)
+    );
+}
+
 async fn install_unassigned_owner(primary: &mut Primary, group_id: u32) {
     let mut fence = next_test_installation(&primary.partition, u64::from(group_id), 0);
     fence.owner.session = 0;

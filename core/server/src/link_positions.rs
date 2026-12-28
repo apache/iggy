@@ -116,6 +116,9 @@ pub struct PeerPass {
     /// earlier pass, with the highest active and forgotten position of each
     /// holder across them.
     pub covered: BTreeMap<LinkLog, LinkLogSnapshot>,
+    /// The logs for which every node of the peer answered in this pass
+    /// without an error or marker mismatch, so their cleanup views are fresh.
+    pub fresh: BTreeSet<LinkLog>,
     /// The requests that a node answered and those that failed.
     pub answered: usize,
     pub failed: usize,
@@ -356,6 +359,7 @@ pub async fn read_peer(
             }
         };
         let mut covered = true;
+        let mut fresh = !replies.is_empty();
         for (address, reply) in replies {
             let key = (link.clone(), address);
             match reply {
@@ -379,10 +383,12 @@ pub async fn read_peer(
                     _ => {
                         pass.failed += 1;
                         covered = false;
+                        fresh = false;
                     }
                 },
                 Err(error) => {
                     pass.failed += 1;
+                    fresh = false;
                     match known.get(&key) {
                         Some(held) => {
                             let _: Option<(u64, LinkLogSnapshot)> =
@@ -402,6 +408,9 @@ pub async fn read_peer(
         if covered {
             let merged = merged(&pass.answers, link);
             let _: Option<LinkLogSnapshot> = pass.covered.insert(link.clone(), merged);
+            if fresh {
+                let _: bool = pass.fresh.insert(link.clone());
+            }
         }
     }
     if pass.answered == 0
@@ -696,6 +705,7 @@ impl State {
                 }
                 Err(error) => {
                     metrics.record_peer_position_request(&peer, "link", false);
+                    invalidate_all(shard, &peer, &logs, place.partition_shards);
                     debug!(
                         origin = peer,
                         %error,
@@ -748,6 +758,62 @@ impl State {
     }
 }
 
+/// Invalidate cached cleanup views for `origin` across every linked partition
+/// when a link pass fails before reading any log.
+fn invalidate_all<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    origin: &str,
+    logs: &[LinkLocalLog],
+    partition_shards: PartitionShards,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let mut invalid_by_shard: Vec<Vec<IggyNamespace>> =
+        vec![Vec::new(); usize::from(partition_shards.shard_count())];
+    for linked in logs {
+        for (_, namespace, _) in &linked.local.partitions {
+            let owner = partition_shards.shard_for(namespace);
+            if let Some(owned) = invalid_by_shard.get_mut(usize::from(owner)) {
+                owned.push(*namespace);
+            }
+        }
+    }
+    for (owner, invalidate_views) in invalid_by_shard.into_iter().enumerate() {
+        let Ok(owner) = u16::try_from(owner) else {
+            continue;
+        };
+        if invalidate_views.is_empty() {
+            continue;
+        }
+        shard.send_peer_positions(
+            owner,
+            PeerPositions {
+                origin: origin.to_owned(),
+                partitions: Vec::new(),
+                forgotten: BTreeMap::new(),
+                outdated: BTreeMap::new(),
+                complete: false,
+                source: PeerPositionsSource::PeerLink,
+                again: false,
+                invalidate_views,
+            },
+        );
+    }
+}
+
+/// Per-shard hand-out batch accumulated from one peer-link pass.
+#[derive(Default)]
+struct HandOutBatch {
+    partitions: Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>,
+    forgotten: BTreeMap<IggyNamespace, BTreeMap<PositionHolder, GeoPosition>>,
+    outdated: BTreeMap<IggyNamespace, BTreeMap<PositionHolder, GeoPosition>>,
+    invalidate_views: Vec<IggyNamespace>,
+}
+
 /// Hand every shard the positions of the peer `origin` for the partitions it
 /// owns of the logs that `pass` covered.
 fn hand_out<B, MJ, S, SB>(
@@ -763,65 +829,99 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    type Owned = Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>;
-    let mut by_shard: Vec<Owned> = vec![Vec::new(); usize::from(partition_shards.shard_count())];
-    let mut forgotten_by_shard: Vec<BTreeMap<_, _>> = vec![BTreeMap::new(); by_shard.len()];
-    let mut lowest: Vec<BTreeMap<_, _>> = vec![BTreeMap::new(); by_shard.len()];
+    let shards = usize::from(partition_shards.shard_count());
+    let mut fresh: Vec<HandOutBatch> = (0..shards).map(|_| HandOutBatch::default()).collect();
+    let mut stale: Vec<HandOutBatch> = (0..shards).map(|_| HandOutBatch::default()).collect();
     for linked in logs {
-        let Some(snapshot) = pass.covered.get(&linked.link) else {
-            continue;
-        };
-        let answers = answers_of(&pass.answers, &linked.link)
-            .map(|(_, (_, answer))| (&answer.positions, &answer.forgotten));
-        let mut outdated = outdated_with_forgotten(answers);
-        for (partition_id, namespace, created_revision) in &linked.local.partitions {
-            let owner = partition_shards.shard_for(namespace);
-            if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
-                owned.push((
-                    *namespace,
-                    *created_revision,
-                    snapshot
-                        .positions
-                        .get(partition_id)
-                        .cloned()
-                        .unwrap_or_default(),
-                ));
-            }
-            if let Some(forgotten) = forgotten_by_shard.get_mut(usize::from(owner))
-                && let Some(dropped) = snapshot.forgotten.get(partition_id)
-                && !dropped.is_empty()
-            {
-                let _: Option<BTreeMap<_, _>> = forgotten.insert(*namespace, dropped.clone());
-            }
-            if let Some(lowest) = lowest.get_mut(usize::from(owner))
-                && let Some(outdated) = outdated.remove(partition_id)
-            {
-                let _: Option<BTreeMap<_, _>> = lowest.insert(*namespace, outdated);
+        collect_linked_log(linked, pass, partition_shards, &mut fresh, &mut stale);
+    }
+    send_batches(shard, origin, fresh, true);
+    send_batches(shard, origin, stale, false);
+}
+
+fn collect_linked_log(
+    linked: &LinkLocalLog,
+    pass: &PeerPass,
+    partition_shards: PartitionShards,
+    fresh: &mut [HandOutBatch],
+    stale: &mut [HandOutBatch],
+) {
+    let is_fresh = pass.fresh.contains(&linked.link);
+    let Some(snapshot) = pass.covered.get(&linked.link) else {
+        for (_, namespace, _) in &linked.local.partitions {
+            let owner = usize::from(partition_shards.shard_for(namespace));
+            if let Some(batch) = stale.get_mut(owner) {
+                batch.invalidate_views.push(*namespace);
             }
         }
+        return;
+    };
+    let mut outdated = if is_fresh {
+        let answers = answers_of(&pass.answers, &linked.link)
+            .map(|(_, (_, answer))| (&answer.positions, &answer.forgotten));
+        outdated_with_forgotten(answers)
+    } else {
+        LogPositions::new()
+    };
+    let target = if is_fresh { fresh } else { stale };
+    for (partition_id, namespace, created_revision) in &linked.local.partitions {
+        let owner = usize::from(partition_shards.shard_for(namespace));
+        let Some(batch) = target.get_mut(owner) else {
+            continue;
+        };
+        let positions = snapshot
+            .positions
+            .get(partition_id)
+            .cloned()
+            .unwrap_or_default();
+        batch
+            .partitions
+            .push((*namespace, *created_revision, positions));
+        if let Some(dropped) = snapshot.forgotten.get(partition_id)
+            && !dropped.is_empty()
+        {
+            let _: Option<BTreeMap<_, _>> = batch.forgotten.insert(*namespace, dropped.clone());
+        }
+        if is_fresh {
+            if let Some(lowest) = outdated.remove(partition_id) {
+                let _: Option<BTreeMap<_, _>> = batch.outdated.insert(*namespace, lowest);
+            }
+        } else {
+            batch.invalidate_views.push(*namespace);
+        }
     }
-    for (owner, ((partitions, forgotten), outdated)) in by_shard
-        .into_iter()
-        .zip(forgotten_by_shard)
-        .zip(lowest)
-        .enumerate()
-    {
+}
+
+fn send_batches<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    origin: &str,
+    batches: Vec<HandOutBatch>,
+    complete: bool,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    for (owner, batch) in batches.into_iter().enumerate() {
         let Ok(owner) = u16::try_from(owner) else {
             continue;
         };
-        if partitions.is_empty() {
+        if batch.partitions.is_empty() && batch.invalidate_views.is_empty() {
             continue;
         }
         shard.send_peer_positions(
             owner,
             PeerPositions {
                 origin: origin.to_owned(),
-                partitions,
-                forgotten,
-                outdated,
-                complete: true,
+                partitions: batch.partitions,
+                forgotten: batch.forgotten,
+                outdated: batch.outdated,
+                complete,
                 source: PeerPositionsSource::PeerLink,
                 again: false,
+                invalidate_views: batch.invalidate_views,
             },
         );
     }
@@ -1559,5 +1659,31 @@ mod tests {
             pass,
             Err(LinkPassError::Link(LinkError::Unreachable))
         ));
+    }
+
+    #[compio::test]
+    async fn given_one_node_timing_out_with_cached_reply_when_reading_should_mark_log_not_fresh() {
+        let first_peer = FakePeer::new(|_, _| Ok(positions(11, 5)));
+        let first = read_peer(&first_peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        assert!(first.fresh.contains(&shadow_link()));
+
+        let timeout_peer = FakePeer::new(|address, _| {
+            if address == node(2) {
+                Err(LinkError::Timeout)
+            } else {
+                Ok(GeoPositionsResponse::Unchanged { marker: 11 })
+            }
+        });
+        let second = read_peer(&timeout_peer, PEER, &[shadow_link()], &first.answers)
+            .await
+            .unwrap();
+
+        assert!(second.covered.contains_key(&shadow_link()));
+        assert!(
+            !second.fresh.contains(&shadow_link()),
+            "a timed-out node falling back to its cached reply must invalidate cleanup approval"
+        );
     }
 }

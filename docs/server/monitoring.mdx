@@ -127,9 +127,9 @@ On nodes participating in geo topics, each shard exports consumer-position publi
 |--------|------|----------------|
 | `geo_positions_stored_total` | counter | Positions objects stored in this node's object store |
 | `geo_positions_store_failures_total` | counter | Positions object puts that the store refused or that failed |
-| `geo_positions_commits_confirmed_total` | counter | Explicit offset stores on geo and shadow partitions answered once their positions reached the bucket |
+| `geo_positions_commits_confirmed_total` | counter | Explicit offset stores on geo and shadow partitions that received a successful reply (normally after reaching the bucket, or without an upload if the group disappeared or a shadow topic detached) |
 | `geo_positions_commits_uncertain_total` | counter | Held offset stores answered with `TransientNotCommitted` (57) after timing out or losing leadership |
-| `geo_positions_commits_refused_total` | counter | Held offset stores answered with `TooManyConsumerOffsets` (3024) because the partition's fixed 4,096-per-kind geo position table had no room |
+| `geo_positions_commits_refused_total` | counter | Offset stores answered with `TooManyConsumerOffsets` (3024) because the partition's fixed 4,096-per-kind geo position table had no room, including slot-reservation refusals before a reply is held |
 | `geo_positions_resume_waiting` | gauge | `1` while polls and offset reads on the shard wait for geo peers' positions after startup |
 | `geo_positions_crowded_wait_timeouts_total` | counter | Times a crowded geo partition stopped waiting for missing peer views after `positions_resume_timeout` and folded unknown holders anyway |
 

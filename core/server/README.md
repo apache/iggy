@@ -127,6 +127,10 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
+Revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revisions 13 through 23 and revision 26 reject partition write-ahead logs (WALs) that contain these sealed batches. To roll back, [restore the coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
+
+Revision 28 adds `GeoNote::Forget`, versioned geo adoption entries, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and direct `DeleteConsumerOffset` resets in `GeoPositions`. Earlier builds cannot replay those entries or converge on full-table and delete rules. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -453,8 +457,9 @@ receipt still replays its original result, but a lost receipt cannot prevent
 another execution. NoAck and internal auto-commit polls retain their weaker
 completion contracts.
 
-Auto-commit polls are at-most-once: the owner can advance an offset before the
-gateway's final authorization check. If the session ends or permissions are
+An auto-commit poll can return messages before the offset replicates.
+After failover, the next primary can return those messages again.
+The owner can also advance an offset before the gateway's final authorization check. If the session ends or permissions are
 revoked during that return hop, the response is denied and the batch can be lost.
 
 Topics have an immutable `partition_resize_policy` creation option. The default,
@@ -1517,9 +1522,12 @@ where the origin and the ids name the log as its origin does. Only the
 partition's primary publishes it, as only the primary uploads its messages:
 groups commit at the primary, and the backups commit the same positions. A
 node stores an object only when the positions of a partition it leads
-changed. It keeps in it the partitions it stopped leading as it last stored
-them, and a new primary stores the partition at its first round. A node
-deletes its object of a log the cluster no longer holds.
+changed, when a followed partition it previously stored saw a higher reset or
+a forgotten entry, or when it stops hosting a partition. It keeps hosted
+partitions it stopped leading as it last stored them until a reset or drop
+refreshes them, removes partitions it no longer hosts on full rounds, and
+deletes its object when no hosted partitions remain or when the cluster no
+longer holds the log. A new primary stores the partition at its first round.
 
 A `StoreConsumerOffset` that a consumer sends itself, with a quorum ack, on a
 geo or shadow partition, commits as any other and is answered only once the
@@ -1704,7 +1712,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 26 when connecting to peers. To move from revision 23, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-26) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 28 when connecting to peers. Follow the [coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28) for all voters and learners, or the [manual restart procedure](../../docs/server/upgrading.mdx#coordinated-restart-for-replica-wire-revisions-19-through-28) for revisions 23, 26 or 27. Back up all stopped replicas and object-store roots first.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1712,7 +1720,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 28.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

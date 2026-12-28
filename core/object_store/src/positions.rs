@@ -38,12 +38,20 @@
 //!   per entry, holders ascending:
 //!     holder u8 | group name, or consumer_id u32 for a plain consumer
 //!     reset u64 | kind u8 | offset u64
+//! [IGGYPOS3 only] forgotten_partition_count u32
+//! [IGGYPOS3 only] per forgotten partition, ids ascending (nonempty only):
+//!   partition_id u32 | entry_count u32
+//!   per entry, holders ascending (kind 0 Deleted or 1 Unset, offset 0):
+//!     holder u8 | group name, or consumer_id u32 for a plain consumer
+//!     reset u64 | kind u8 | offset u64
 //! crc32c of every byte before it u32
 //! ```
 //!
 //! The holder byte is 0 for a consumer group, 1 for the external offsets of
-//! a consumer group and 2 for a plain consumer. The magic names the version.
-//! A reader refuses a magic it does not know.
+//! a consumer group and 2 for a plain consumer. The magic names the version:
+//! `IGGYPOS2` omits the forgotten map when none exist, and `IGGYPOS3` appends
+//! the forgotten partition count and map before the checksum. A reader refuses
+//! a magic it does not know.
 
 use std::collections::BTreeMap;
 
@@ -389,17 +397,18 @@ fn encode_partition_map(
     max_per_partition: usize,
     ended_only: bool,
 ) -> Result<(), PositionsObjectError> {
-    let entries: Vec<_> = if ended_only {
-        map.iter()
-            .filter(|(_, holders)| !holders.is_empty())
-            .collect()
+    let partition_count = if ended_only {
+        map.values().filter(|holders| !holders.is_empty()).count()
     } else {
-        map.iter().collect()
+        map.len()
     };
     let partitions =
-        u32::try_from(entries.len()).map_err(|_| PositionsObjectError::TooLarge(usize::MAX))?;
+        u32::try_from(partition_count).map_err(|_| PositionsObjectError::TooLarge(usize::MAX))?;
     bytes.extend_from_slice(&partitions.to_le_bytes());
-    for (partition_id, holders) in entries {
+    for (partition_id, holders) in map {
+        if ended_only && holders.is_empty() {
+            continue;
+        }
         if holders.len() > max_per_partition {
             return Err(PositionsObjectError::TooManyHolders(holders.len()));
         }

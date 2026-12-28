@@ -184,11 +184,11 @@ fn given_a_peer_that_publishes_an_old_position_when_making_room_should_keep_the_
     let mut table = Table::new();
     let mut peer = jobs(GEO_POSITIONS_PER_KIND_MAX - 2);
     let (kept, dropped) = (group("billing"), group("zz-report"));
-    table.adopt(&peer);
     table.adopt(&Published::from([
         (kept.clone(), DELETED_GROUP),
         (dropped.clone(), DELETED_GROUP),
     ]));
+    table.adopt(&peer);
     let _: Option<GeoPosition> = peer.insert(kept.clone(), at(0, 149));
     let _: Option<GeoPosition> = peer.insert(dropped.clone(), DELETED_GROUP);
 
@@ -239,8 +239,8 @@ fn given_a_peer_without_the_holder_when_making_room_should_keep_the_tombstone_ev
  {
     let mut table = Table::new();
     let jobs = jobs(GEO_POSITIONS_PER_KIND_MAX - 1);
-    table.adopt(&jobs);
     table.adopt(&Published::from([(group("billing"), DELETED_GROUP)]));
+    table.adopt(&jobs);
     let some: Published = jobs.clone().into_iter().take(10).collect();
 
     for published in [&jobs, &Published::new(), &some] {
@@ -272,12 +272,9 @@ fn given_a_dropped_consumer_when_it_stores_again_should_win_over_the_end_that_a_
     table.fold();
     let mut peer = table.published();
     let _: Option<GeoPosition> = peer.insert(holder.clone(), DELETED_OFFSET);
-    assert_eq!(
-        table.partition.geo_adoptions(&[], &peer, false).rows,
-        [],
-        "a crowded table takes no ended position of a holder it dropped"
-    );
     let view = table.view(&peer);
+    // Before adopting the peer's ended position into `forgotten`, a returning
+    // consumer waits for `geo_returns` to commit the peer's reset first.
     table.commit(CONSUMER, Some(5));
     let mut notes = table.partition.geo_notes(&[]);
 
@@ -294,6 +291,35 @@ fn given_a_dropped_consumer_when_it_stores_again_should_win_over_the_end_that_a_
         table.partition.geo_adoptions(&[], &peer, false).rows,
         [],
         "the peer's end no longer wins"
+    );
+
+    // A crowded peer that missed a consumer's lifetime records its `Unset` in
+    // the bounded forgotten table without consuming an active slot so the
+    // origin can confirm and reuse the slot.
+    let missed = PositionHolder::Consumer(CONSUMER + 1);
+    let _: Option<GeoPosition> = peer.insert(missed.clone(), DELETED_OFFSET);
+    let rows = table.partition.geo_adoptions(&[], &peer, false).rows;
+    assert_eq!(rows, [(missed.clone(), DELETED_OFFSET)]);
+    let before_holders = table.holders();
+    table.adopt(&rows.into_iter().collect());
+    assert_eq!(
+        table.holders(),
+        before_holders,
+        "recording an unknown ended reset in forgotten consumes no active slot"
+    );
+    assert_eq!(
+        table
+            .partition
+            .geo_positions()
+            .unwrap()
+            .forgotten_positions()
+            .get(&missed),
+        Some(&DELETED_OFFSET)
+    );
+    assert_eq!(
+        table.partition.geo_adoptions(&[], &peer, false).rows,
+        [],
+        "once recorded in forgotten, the same ended position is not re-adopted"
     );
 }
 
@@ -440,8 +466,8 @@ fn given_a_peer_that_already_forgot_a_dead_entry_when_confirming_should_confirm_
  {
     let mut table = Table::new();
     let jobs = jobs(GEO_POSITIONS_PER_KIND_MAX - 1);
-    table.adopt(&jobs);
     table.adopt(&Published::from([(group("billing"), DELETED_GROUP)]));
+    table.adopt(&jobs);
     let forgotten = Published::from([(group("billing"), DELETED_GROUP)]);
 
     let view = table

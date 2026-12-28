@@ -1262,17 +1262,21 @@ an operator has to.
 | Limit | Default | Where |
 | ------- | --------- | ------- |
 | Consumer offset keys per partition, per consumer kind | 4096, ceiling 262144 | `partition.consumer_offsets_max` |
+| Geo position table entries per partition, per holder kind | 4096 | fixed, `POSITIONS_PER_KIND_MAX` (geo and shadow topics) |
 | Partitions of one node, all streams and topics | 0, no cap | `metadata.partitions_max` |
 | Free space each node keeps on its data disk | 1 GiB | `node.free_space_reserve` |
 | One user header name, and one header value | 255 bytes | fixed, `user_headers.rs` |
 | All user headers of one message | 100 KB | fixed, `MAX_USER_HEADERS_SIZE` |
 | Message payload | 64 MB | fixed, `MAX_PAYLOAD_SIZE` |
 
-Only the first two are configurable. A Kafka consumer group commits one offset key per partition
-it holds, so `partition.consumer_offsets_max` is what bounds the number of groups that can commit
-against one partition. Passing it returns `TooManyConsumerOffsets` (3024), which reaches the
-client as `UNKNOWN_SERVER_ERROR` because Kafka has no code for the condition. The gateway logs
-the real Iggy error, so the server log is where an operator diagnoses it.
+Only the first and third limits are configurable. A Kafka consumer group commits one offset key
+per partition it holds, so `partition.consumer_offsets_max` bounds local offset keys on ordinary
+topics. On geo and shadow partitions, external consumer groups also share a fixed 4,096-position
+table per partition; commits that wait for bucket upload can therefore be rejected with
+`TooManyConsumerOffsets` (3024) once 4,096 external group positions are occupied even if
+`partition.consumer_offsets_max` is higher. `TooManyConsumerOffsets` (3024) reaches the client as
+`UNKNOWN_SERVER_ERROR` because Kafka has no code for the condition. The gateway logs the real
+Iggy error, so the server log is where an operator diagnoses it.
 
 A `CreateTopics` or `CreatePartitions` that would take the node past `metadata.partitions_max`
 returns `PartitionsLimitReached` (2022), which reaches the client as `POLICY_VIOLATION` (44). The

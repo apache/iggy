@@ -130,6 +130,15 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
 
+    /// Delete the positions object under `key` only while its `ETag` still
+    /// matches `etag`.
+    fn delete_positions_if_match(
+        &self,
+        key: PositionsKey,
+        etag: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
     /// List every positions object in this cluster's own store, returning
     /// `(object_key, etag, parsed_key)` for each entry under the positions
     /// prefix.
@@ -304,6 +313,22 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
                     None => Ok(()),
                     Some(failure) => Err(failure.error),
                 }
+            })
+            .boxed_local()
+    }
+
+    fn delete_positions_if_match(
+        &self,
+        key: PositionsKey,
+        etag: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Delete, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let key = layout.positions_key(&key);
+                store.delete_if_match(&key, &etag).await
             })
             .boxed_local()
     }

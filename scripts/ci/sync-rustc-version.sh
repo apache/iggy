@@ -124,7 +124,7 @@ for dockerfile in $DOCKERFILES; do
 
     if grep -qE "$RUST_IMAGE_PATTERN" "$dockerfile" 2>/dev/null; then
         HAS_RUST_IMAGE="true"
-        if grep -E "$RUST_IMAGE_PATTERN" "$dockerfile" | grep -qvE -- "-$RUST_IMAGE_VARIANT([[:space:]]|$)"; then
+        if grep -qvE -- "-$RUST_IMAGE_VARIANT([[:space:]]|$)" < <(grep -E "$RUST_IMAGE_PATTERN" "$dockerfile"); then
             RUST_IMAGE_MISMATCH="true"
         fi
     fi
