@@ -28,9 +28,18 @@
 //! `login_user` redirects to the leader after a successful sign-in and would
 //! hide which node actually served the register.
 
+use crate::server::raw_tcp;
 use iggy::prelude::*;
-use integration::harness::TestHarness;
+use iggy_binary_protocol::codec::WireEncode;
+use iggy_binary_protocol::consensus::{Operation, result_code};
+use iggy_binary_protocol::requests::users::LoginRegisterWithPatRequest;
+use iggy_binary_protocol::requests::users::login_register::BindSecret;
+use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
+use integration::harness::ext_auth_server::ExtAuthServer;
+use integration::harness::{TestHarness, TestServerConfig};
 use integration::iggy_harness;
+use secrecy::SecretString;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -380,5 +389,60 @@ async fn given_a_backup_when_auto_login_dials_it_should_settle_on_the_leader(
         polled.messages.len(),
         1,
         "the produced message must poll back"
+    );
+}
+
+/// Only the primary calls the external auth service. With tokens forwarded,
+/// a backup cannot tell a mistyped token from one the service accepts, so it
+/// answers retryable. A client that is not signed in cannot look up the
+/// primary, so it replays at the same backup until its deadline.
+#[tokio::test]
+async fn given_a_backup_with_forwarded_tokens_when_an_unknown_pat_arrives_should_answer_retryable()
+{
+    let ext_server = ExtAuthServer::start().await;
+    let envs = HashMap::from([
+        ("IGGY_EXTERNAL_AUTH_ENABLED".to_owned(), "true".to_owned()),
+        ("IGGY_EXTERNAL_AUTH_URL".to_owned(), ext_server.url()),
+        (
+            "IGGY_EXTERNAL_AUTH_CREDENTIAL_TYPES".to_owned(),
+            "[username_password, personal_access_token]".to_owned(),
+        ),
+        ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "0..1".to_owned()),
+    ]);
+    let mut harness = TestHarness::builder()
+        .server(TestServerConfig::builder().extra_envs(envs).build())
+        .cluster_nodes(3)
+        .build()
+        .expect("build harness");
+    harness.start().await.expect("start cluster");
+
+    let address = backup_address(&harness).await;
+    let mut raw = raw_tcp::connect_to(address).await;
+    let body = LoginRegisterWithPatRequest {
+        version_info: ClientVersionInfo {
+            protocol_version: IGGY_PROTOCOL_VERSION,
+            sdk_name: WireName::new("raw-tcp").expect("sdk name"),
+            sdk_version: WireName::new("0.0.1").expect("sdk version"),
+        },
+        bind_secret: BindSecret::new(Box::new(raw_tcp::TEST_BIND_SECRET)),
+        token: SecretString::from("not-a-token-anyone-issued".to_owned()),
+        client_context: None,
+    }
+    .to_bytes();
+    let header = raw_tcp::request_header(Operation::Register, 0xCAFE, 0, 0, body.len());
+    let (reply_header, reply_body) = raw_tcp::exchange(&mut raw, &header, &body).await;
+    let code = match raw_tcp::reply_status(&reply_header) {
+        0 => result_code(&reply_body).expect("register reply must carry a result section"),
+        status => status,
+    };
+    assert_eq!(
+        code,
+        IggyError::TransientNotAccepted.as_code(),
+        "a backup must answer an unknown forwarded token with TransientNotAccepted (58)"
+    );
+    assert_eq!(
+        ext_server.request_count(),
+        0,
+        "a backup must not call the external auth service"
     );
 }

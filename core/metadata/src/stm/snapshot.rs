@@ -240,11 +240,13 @@ pub enum SnapshotError {
         /// The frontier of the offered client table.
         table_frontier: u64,
     },
-    /// A state transfer moved the history certificate off the WAL suffix above
-    /// `snapshot_seq` and could not make that binding durable. The suffix stays: a
-    /// restart after removing it would find the recorded binding gone and certify
-    /// no view.
-    HistoryBindingNotDurable {
+    /// A state transfer needed a superblock write before truncating the WAL
+    /// above `snapshot_seq` and that write failed. Two causes require the write:
+    /// a lowered history certificate binding (removing the entry the durable
+    /// certificate names would leave boot certifying no view) or the storage
+    /// recovery flag (removing uncommitted entries this replica may have acked
+    /// requires marking the replica untrusted first). The WAL suffix stays.
+    TransferSuperblockNotDurable {
         /// The sequence number of the installed snapshot.
         snapshot_seq: u64,
     },
@@ -326,11 +328,12 @@ impl fmt::Display for SnapshotError {
                      commit_op {commit_op}, table frontier {table_frontier}"
                 )
             }
-            Self::HistoryBindingNotDurable { snapshot_seq } => {
+            Self::TransferSuperblockNotDurable { snapshot_seq } => {
                 write!(
                     f,
-                    "state transfer to op {snapshot_seq} could not persist its history \
-                     binding; the WAL suffix above it was kept"
+                    "state transfer to op {snapshot_seq} failed to write its superblock update \
+                     (history certificate binding or storage recovery flag); the WAL suffix \
+                     above it was kept"
                 )
             }
             Self::TransferTailExceedsJournal {
@@ -362,7 +365,7 @@ impl std::error::Error for SnapshotError {
             | Self::Truncated { .. }
             | Self::UnsupportedFormatVersion { .. }
             | Self::IncoherentManifest { .. }
-            | Self::HistoryBindingNotDurable { .. }
+            | Self::TransferSuperblockNotDurable { .. }
             | Self::TransferTailExceedsJournal { .. } => None,
         }
     }

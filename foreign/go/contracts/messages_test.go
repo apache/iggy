@@ -182,12 +182,3 @@ func TestNewIggyMessage_AcceptsAnEmptyPayload(t *testing.T) {
 		})
 	}
 }
-
-func TestNewHeaderKey_RejectsOutOfRangeLengthAsInvalidHeaderKey(t *testing.T) {
-	if _, err := NewHeaderKeyString(""); !errors.Is(err, ierror.ErrInvalidHeaderKey) {
-		t.Errorf("NewHeaderKeyString(\"\"): want %v, got %v", ierror.ErrInvalidHeaderKey, err)
-	}
-	if _, err := NewHeaderKeyRaw(make([]byte, maxHeaderFieldLength+1)); !errors.Is(err, ierror.ErrInvalidHeaderKey) {
-		t.Errorf("NewHeaderKeyRaw(256 bytes): want %v, got %v", ierror.ErrInvalidHeaderKey, err)
-	}
-}

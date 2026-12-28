@@ -25,8 +25,8 @@ use crate::impls::Sequencer;
 use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TickClock, TimeoutKind, TimeoutManager};
 use crate::{
-    GroupConfiguration, HistoryCertificate, LearnerSet, Pipeline, RecoveryReply, ReplicaSet,
-    VsrState,
+    Consensus, GroupConfiguration, HistoryCertificate, LearnerSet, Pipeline, RecoveryReply,
+    ReplicaSet, VsrState,
 };
 use bit_set::BitSet;
 use message_bus::MessageBus;
@@ -1444,6 +1444,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub const fn may_acknowledge(&self) -> bool {
         self.holds_history_record() && !self.acks_fenced()
+    }
+
+    /// Whether this replica vouches for its journaled prepares in its current
+    /// view. A state transfer can still drop them, and an unproven or uncertified
+    /// log can hold entries that the view replaced.
+    #[must_use]
+    pub fn sends_prepare_ok(&self) -> bool {
+        self.is_normal()
+            && !self.is_learner()
+            && !self.is_transferring()
+            && !self.view_log_unproven()
+            && self.history_certified()
+            && self.may_acknowledge()
     }
 
     /// This life voted in a higher view, so it acknowledges nothing in this one.

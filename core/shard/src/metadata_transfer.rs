@@ -16,8 +16,8 @@
 // under the License.
 
 use super::{
-    ChunkReply, IggyShard, MetadataStm, MetadataTransferSession, RestorableMetadataStm,
-    STATE_CHUNK_LEN, ServedOffer, ServedStateTransfer, TransferDescriptor,
+    ChunkReply, IggyShard, MetadataStm, RestorableMetadataStm, STATE_CHUNK_LEN, ServedOffer,
+    ServedStateTransfer, TransferDescriptor,
 };
 use crate::shards_table::ShardsTable;
 use consensus::{
@@ -38,6 +38,41 @@ use partitions::state_transfer::TransferPeer;
 use server_common::iobuf::Frozen;
 use server_common::{MESSAGE_ALIGN, Message};
 use std::rc::Rc;
+
+/// One in-flight metadata state transfer (shard 0 only): a cluster-restart
+/// rejoin replacing its snapshot-shaped state (metadata snapshot + client
+/// table) from the live primary before tail repair.
+#[derive(Debug)]
+pub struct MetadataTransferSession {
+    pub nonce: u128,
+    /// The serving node, also the stall re-request target. Not a member index:
+    /// a node behind a voter change may pull from a voter that its own
+    /// configuration does not name.
+    pub node: u8,
+    /// Serving peer's applied frontier from the accepted descriptor.
+    pub commit_op: u64,
+    /// View of the accepted descriptor when the donor answered, at or above the
+    /// view that committed `commit_op`.
+    pub donor_view: u32,
+    /// Snapshot generation of the ACCEPTED descriptor, the key the decode
+    /// budget is charged against.
+    ///
+    /// Recorded at accept because the install-time scan can fail to find it --
+    /// a manifest whose snapshot entry is absent, or a checksum mismatch on an
+    /// earlier artifact aborting the scan -- and an uncharged failure re-armed
+    /// the same peer forever: an unbounded full-manifest re-pull loop. The
+    /// descriptor cannot be accepted without one, so it is always present here.
+    pub generation: u64,
+    /// Empty until the `StateTransferTarget` manifest is accepted, then one
+    /// entry per offered artifact, pulled in manifest order.
+    pub artifacts: Vec<consensus::ArtifactProgress>,
+    /// Whether a descriptor has been accepted (an accepted EMPTY manifest is
+    /// distinguishable from "still waiting").
+    pub target_accepted: bool,
+    /// Ticks with no frame progress. At the configured repair-retry
+    /// threshold the missing piece is re-requested.
+    pub idle_ticks: u32,
+}
 
 /// The fields of a `StateTransferTarget` frame besides its descriptor, for
 /// [`IggyShard::send_state_transfer_target`].
@@ -497,6 +532,7 @@ where
             }
             session.target_accepted = true;
             session.commit_op = header.commit_op;
+            session.donor_view = header.view;
             session.generation = generation;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -792,6 +828,7 @@ where
             nonce,
             node,
             commit_op: 0,
+            donor_view: 0,
             // Set when a descriptor is accepted; a session with no accepted
             // descriptor never reaches the install path that reads it.
             generation: 0,
@@ -1308,7 +1345,14 @@ where
 
         consensus.set_state_transfer_stage(consensus::StateTransferStage::Installing);
         match metadata
-            .install_state_transfer(&snapshot, segments, table, table_frontier, commit_op)
+            .install_state_transfer(
+                &snapshot,
+                segments,
+                table,
+                table_frontier,
+                commit_op,
+                session.donor_view,
+            )
             .await
         {
             Ok(outcome) => {
@@ -1364,7 +1408,7 @@ where
                     error,
                     SnapshotError::Io(_)
                         | SnapshotError::Persist { .. }
-                        | SnapshotError::HistoryBindingNotDurable { .. }
+                        | SnapshotError::TransferSuperblockNotDurable { .. }
                 ) {
                     let _: bool = self.burn_decode_failure(generation);
                 }

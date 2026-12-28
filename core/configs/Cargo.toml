@@ -25,6 +25,7 @@ publish = false
 [dependencies]
 configs_derive = { workspace = true }
 cpu_allocation = { workspace = true }
+enumset = { workspace = true, features = ["serde"] }
 err_trail = { workspace = true }
 figment = { workspace = true }
 iggy_common = { workspace = true }

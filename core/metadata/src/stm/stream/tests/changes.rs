@@ -162,6 +162,29 @@ fn given_a_topic_without_partitions_when_tiered_storage_is_enabled_should_keep_t
     assert_eq!(inner.revision, created);
 }
 
+#[test]
+fn given_a_client_deletes_offset_zero_when_migrating_should_start_at_one() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    create_topic_with_partitions(&mut inner, 1);
+    inner.apply_context.client_id = 7;
+    let partition = &inner.items[0].topics[0].partitions[0];
+    assert_eq!(partition.migration_start_offset(), 0);
+    let truncate = TruncatePartitionRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        partition_id: 0,
+        up_to_offset: 0,
+        delete_first_offset: true,
+        expected_history: Some(partition.created_revision),
+    };
+    assert_eq!(truncate.apply(&mut inner, IggyTimestamp::now()).code, 0);
+
+    let partition = &inner.items[0].topics[0].partitions[0];
+    assert_eq!(partition.delete_watermark(), Some(0));
+    assert_eq!(partition.migration_start_offset(), 1);
+}
+
 /// Readers act on every partition a commit touched, so each applied
 /// create, truncate and removal records one change per partition at the
 /// revision its commit bumped to.
@@ -198,6 +221,7 @@ fn given_partition_commits_when_reading_changes_should_list_each_partition_at_it
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: 10,
+        delete_first_offset: false,
         expected_history: Some(created),
     };
     // The second truncate leaves the watermark where it is and records too.
@@ -290,6 +314,7 @@ fn given_a_geo_and_a_normal_topic_when_their_partitions_change_should_mark_only_
             topic_id: WireIdentifier::numeric(topic_id),
             partition_id: 0,
             up_to_offset: 10,
+            delete_first_offset: false,
             expected_history: None,
         };
         let apply = StateHandler::apply(&truncate, &mut inner, IggyTimestamp::now());
