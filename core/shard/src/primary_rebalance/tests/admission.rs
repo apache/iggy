@@ -801,6 +801,64 @@ async fn given_a_held_metadata_cut_when_probed_in_the_source_epoch_should_withho
     );
 }
 
+/// A probe of a configuration this node has not entered yet waits for the
+/// entry. The primary drops the answer to a probe past `PROBE_TIMEOUT`, so a
+/// probe kept longer than that is dropped on entry and answers nothing.
+#[test]
+fn given_a_kept_probe_of_a_newer_configuration_when_entered_past_the_probe_timeout_should_drop_it()
+{
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let received = Instant::now();
+    let mut probe = probe_header(consensus, 100);
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let entered = probe.configuration_epoch;
+
+    for (waited, kept) in [
+        (PROBE_TIMEOUT, true),
+        (PROBE_TIMEOUT + Duration::from_millis(1), false),
+    ] {
+        let mut state = PrimaryRebalance::default();
+        state.hold_early_probe(probe, Vec::new(), received);
+        let taken = state.take_entered_probe(entered, received + waited);
+        assert_eq!(
+            taken.map(|early| early.header.nonce),
+            kept.then_some(probe.nonce),
+            "a probe kept for {waited:?}"
+        );
+        assert!(state.early_probe.is_none(), "the entry takes the probe");
+    }
+}
+
+/// The primary drops the answer to a probe older than one this node accepted
+/// since, so a kept probe that a probe accepted after it outranks is dropped
+/// on entry and answers nothing.
+#[test]
+fn given_a_kept_probe_of_a_newer_configuration_when_a_newer_probe_was_accepted_since_should_drop_it()
+ {
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = Instant::now();
+    let mut probe = probe_header(consensus, 100);
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let entered = probe.configuration_epoch;
+
+    for (accepted_nonce, kept) in [(99, true), (100, false), (101, false)] {
+        let mut state = PrimaryRebalance::default();
+        state.hold_early_probe(probe, Vec::new(), now);
+        let mut accepted = probe;
+        accepted.nonce = accepted_nonce;
+        let _: Option<Instant> = state.accept_probe(&accepted, now);
+        let taken = state.take_entered_probe(entered, now);
+        assert_eq!(
+            taken.map(|early| early.header.nonce),
+            kept.then_some(probe.nonce),
+            "a probe kept beside an accepted one of nonce {accepted_nonce}"
+        );
+        assert!(state.early_probe.is_none(), "the entry takes the probe");
+    }
+}
+
 /// Prime a backup with a first probe and credit it from a second, both fresh
 /// and in the backup's own epoch. The second carries the evidence.
 async fn prime_and_credit_backup(shard: &TestShard) {
