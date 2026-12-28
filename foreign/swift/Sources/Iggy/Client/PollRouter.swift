@@ -268,6 +268,9 @@ final class PollRouter: Sendable {
         var fence: UInt128Value
         /// The roster by replica id; empty until a roster read succeeded.
         var nodes: [UInt8: ClusterNode] = [:]
+        /// Pre-parsed socket addresses for IP-literal roster entries so
+        /// coordinator reuse checks avoid parsing strings per send.
+        var nodeSockets: [UInt8: SocketAddress] = [:]
         var clustered = false
         /// The replica the roster names as the healthy leader. Nil until a
         /// roster names one, and after the replica failed a lookup, so the
@@ -335,6 +338,12 @@ final class PollRouter: Sendable {
             return
         }
         let nodes = Dictionary(metadata.nodes.map { ($0.replicaID, $0) }, uniquingKeysWith: { first, _ in first })
+        var nodeSockets: [UInt8: SocketAddress] = [:]
+        for (replicaID, node) in nodes where node.endpoints.tcp != 0 {
+            if let socket = socketAddress(node.tcpAddress) {
+                nodeSockets[replicaID] = socket
+            }
+        }
         let metadataPrimary = metadata.nodes.first { $0.role == .leader && $0.status == .healthy }?.replicaID
         state.withLockedValue { state in
             if nodes.count > 1 || (!state.nodes.isEmpty && state.nodes.keys.first != nodes.keys.first) {
@@ -347,6 +356,7 @@ final class PollRouter: Sendable {
                 state.retired.append(RetiredSlot(slot: slot))
             }
             state.nodes = nodes
+            state.nodeSockets = nodeSockets
             state.metadataPrimary = metadataPrimary
         }
     }
@@ -682,7 +692,6 @@ final class PollRouter: Sendable {
             return try await coordinator.exchangeWrite(
                 code: code, body: batch, context: context, deadline: deadline, lineage: lineage, lane: lane)
         }
-        try await coordinator.checkCallGoesOn(lineage, code: code)
         try await coordinator.retainedWrites.enter(lane, deadline: deadline)
         defer { coordinator.retainedWrites.leave(lane) }
         let reservation = try await coordinator.retainedWrites.reserve(bytes: VSRFrame.headerSize + batch.size, deadline: deadline)
@@ -693,7 +702,7 @@ final class PollRouter: Sendable {
             coordinator.retainedWrites.free(reservation)
             throw error
         }
-        var replay = Replay(outcome: RetryOutcome(producerClosed: batch.producerClosed))
+        var replay = Replay(outcome: RetryOutcome(beforeWrite: batch.beforeWrite))
         do {
             let reply = try await sendClusteredWrite(
                 code: .sendMessages, payload: payload, key: key, context: context, expectedPartitionsCount: expectedPartitionsCount,
@@ -703,7 +712,7 @@ final class PollRouter: Sendable {
         } catch {
             throw await coordinator.finishClusterWrite(
                 error, mayHaveCommitted: replay.outcome.isUncertain || (error as? IggyError)?.code == .transientNotCommitted,
-                request: replay.frame, code: code, payload: payload, context: context, route: key, lane: lane, reservation: reservation)
+                request: replay.frame, code: code, context: context, route: key, lane: lane, reservation: reservation)
         }
     }
 
@@ -733,10 +742,9 @@ final class PollRouter: Sendable {
     ) async throws -> [UInt8] {
         let clock = ContinuousClock()
         if heartbeatDue(at: clock.now, interval: coordinator.configuration.heartbeatInterval) {
-            do {
-                _ = try await control(.ping, [], lineage: lineage, coordinator: coordinator, deadline: deadline)
-            } catch let error as IggyError {
-                throw replay.outcome.observe(error)
+            Task { [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                _ = try? await self.control(.ping, [], lineage: lineage, coordinator: coordinator, deadline: deadline)
             }
         }
         let request = Request(code: code, body: .fixed(payload), key: key, lineage: lineage, deadline: deadline)
@@ -947,6 +955,25 @@ final class PollRouter: Sendable {
         return node.tcpAddress
     }
 
+    /// Advances the idle-coordinator ping window after the background
+    /// heartbeat pings the coordinator so clustered sends do not repeat it.
+    func recordCoordinatorPing(interval: Duration) {
+        guard interval > .zero else {
+            return
+        }
+        state.withLockedValue { state in
+            state.nextHeartbeat = ContinuousClock.now + interval
+        }
+    }
+
+    private func endpointWithSocket(
+        of replica: UInt8, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+    ) async throws -> (address: String, socket: SocketAddress?) {
+        let address = try await endpoint(of: replica, lineage: lineage, coordinator: coordinator, deadline: deadline)
+        let socket = state.withLockedValue { $0.nodeSockets[replica] }
+        return (address, socket)
+    }
+
     private func heartbeatDue(at now: ContinuousClock.Instant, interval: Duration) -> Bool {
         guard interval > .zero else {
             return false
@@ -994,7 +1021,7 @@ final class PollRouter: Sendable {
             return try await sendOnPrimary(request, context: context, replay: &replay, coordinator: coordinator)
         }
         do {
-            if request.body.isDeferred {
+            if request.body.isDeferred || request.code == .getConsumerOffset {
                 return try await exchangeOnCoordinator(request, context: context, identity: route.consumerSession, replay: &replay, coordinator: coordinator)
             }
             let payload = try request.body.payload()
@@ -1049,17 +1076,22 @@ final class PollRouter: Sendable {
             throw PartitionCountChangedError()
         }
         do {
-            let primaryEndpoint = try await endpoint(
+            let primaryTarget = try await endpointWithSocket(
                 of: route.primaryReplica, lineage: request.lineage, coordinator: coordinator, deadline: request.deadline)
+            let primaryEndpoint = primaryTarget.address
             if request.code == .sendMessages,
-                let signedIn = await coordinator.signedInConnection(for: route.consumerSession, at: primaryEndpoint)
+                let signedIn = await coordinator.beginCoordinatorReuseWrite(
+                    for: route.consumerSession, at: primaryEndpoint, socket: primaryTarget.socket)
             {
                 do {
-                    return try await exchange(
+                    let reply = try await exchange(
                         on: signedIn.connection, code: request.code.rawValue, body: request.body, context: context,
                         identity: route.consumerSession, lineage: request.lineage, coordinator: coordinator, deadline: request.deadline,
                         replay: &replay)
+                    await coordinator.endCoordinatorReuseWrite()
+                    return reply
                 } catch let error as IggyError {
+                    await coordinator.endCoordinatorReuseWrite()
                     await coordinator.deferredRequestFailed(
                         with: error, on: signedIn.epoch, for: route.consumerSession, lineage: request.lineage)
                     if error.code == .notPrimary { throw error }
@@ -1070,6 +1102,9 @@ final class PollRouter: Sendable {
                         if replay.outcome.isUncertain { throw error }
                     }
                     throw Self.gradedLoss(ClientCore.graded(error), on: primaryEndpoint)
+                } catch {
+                    await coordinator.endCoordinatorReuseWrite()
+                    throw error
                 }
             }
             return try await exchange(
@@ -1322,6 +1357,9 @@ final class PollRouter: Sendable {
                 guard retained.clientID == identity.clientID, retained.session == identity.session else {
                     throw UnsentRequest(refusal: IggyError(.unauthenticated, context: "the retained request belongs to a replaced session"))
                 }
+                if let ended = await coordinator.lineageRefusal(lineage, code: code) {
+                    throw UnsentRequest(refusal: ended)
+                }
                 request = retained
             }
         } else {
@@ -1332,9 +1370,6 @@ final class PollRouter: Sendable {
             }
             replay.frame = request
         }
-        if let ended = await coordinator.lineageRefusal(lineage, code: code) {
-            throw UnsentRequest(refusal: ended)
-        }
         while true {
             let raw: RawFrame
             do {
@@ -1342,10 +1377,13 @@ final class PollRouter: Sendable {
                 raw = try await connection.exchange(
                     request.bytes, timeout: replayDeadline - .now,
                     cancellation: request.deferredCancellation.map { DeferredCancellation(frame: $0, isAnswered: body.commits) },
-                    outcome: replay.outcome)
+                    beforeWrite: replay.outcome.preWriteFence)
             } catch is CancelledBeforeWriteError {
                 body.fetchAttempt?.refused()
                 throw CancellationError()
+            } catch let refusal as PreWriteRefusalError {
+                body.fetchAttempt?.refused()
+                throw refusal.error
             } catch is CancellationError {
                 if request.operation.isPartition {
                     replay.outcome.markUncertain()
@@ -1429,7 +1467,7 @@ final class PollRouter: Sendable {
         _ key: RouteKey, clustered: Bool, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant,
         expectedPartitionsCount: UInt32? = nil
     ) async throws -> Route {
-        let watermark = await coordinator.metadataWatermark
+        let watermark = coordinator.currentMetadataWatermark
         let (fence, cached, started) = state.withLockedValue { ($0.fence, $0.routes[key], $0.sequence) }
         if let cached, cached.fence == fence, !cached.stale, cached.askFirst == nil, cached.refusedAt == 0, cached.context.metadataOp >= watermark,
             expectedPartitionsCount == nil || cached.floor.partitionsCount == 0 || cached.floor.partitionsCount == expectedPartitionsCount

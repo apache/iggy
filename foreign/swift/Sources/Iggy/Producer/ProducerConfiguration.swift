@@ -226,7 +226,9 @@ public struct ProducerConfiguration: Sendable {
 
     /// Refuses negative values, which the Rust SDK's unsigned fields cannot
     /// hold, durations its `IggyDuration` cannot hold, which would also trap
-    /// in `Task.sleep`, and a topic it would create with no partitions.
+    /// in `Task.sleep`, a topic it would create with no partitions, and a
+    /// ``Partitioning/messagesKey(_:)`` outside 1 to 255 bytes
+    /// (``IggyErrorCode/invalidKeyValueLength``).
     func validate() throws {
         try partitioning?.validate()
         if let sendRetryInterval {

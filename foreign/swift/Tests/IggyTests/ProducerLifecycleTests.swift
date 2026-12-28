@@ -27,7 +27,7 @@ private func message(at microseconds: UInt64, payload: String) throws -> IggyMes
 }
 
 @Suite("Producer initialization, shutdown, chunking and validation", .serialized, .timeLimit(.minutes(1)))
-struct ProducerFixTests {
+struct ProducerLifecycleTests {
     @Test(arguments: [false, true])
     func closingBeforeCapacityIsAvailablePreventsCreation(streamExists: Bool) async throws {
         let server = try await FakeVSRServer.started()

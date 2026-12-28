@@ -114,6 +114,7 @@ public actor IggyGeoConsumer: AsyncSequence {
     private let commitsOnRead: Bool
     /// A message counts once ``next()`` is called again.
     private let countsAfterProcessing: Bool
+    private let offsetDrainTimeout: Duration
     private let logger: Logger
     private let reading = AsyncMutex()
     private var initialization: Task<Void, any Error>?
@@ -147,7 +148,7 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     init(
         name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, commitsOnRead: Bool,
-        countsAfterProcessing: Bool, logger: Logger
+        countsAfterProcessing: Bool, offsetDrainTimeout: Duration = ConsumerConfiguration().offsetDrainTimeout, logger: Logger
     ) {
         self.name = name
         self.sources = sources
@@ -155,6 +156,7 @@ public actor IggyGeoConsumer: AsyncSequence {
         self.catalog = catalog
         self.commitsOnRead = commitsOnRead
         self.countsAfterProcessing = countsAfterProcessing
+        self.offsetDrainTimeout = offsetDrainTimeout
         self.logger = logger
     }
 
@@ -276,7 +278,8 @@ public actor IggyGeoConsumer: AsyncSequence {
             _ = try? await initialization.value
         }
         discovery?.cancel()
-        let locked = (try? await reading.lock()) != nil
+        let deadline = ContinuousClock.now + offsetDrainTimeout
+        let locked = (try? await reading.lock(deadline: deadline)) == true
         var open = logs
         if let lastHanded, lastHanded.isDropped {
             open.append(lastHanded)
@@ -371,7 +374,28 @@ public actor IggyGeoConsumer: AsyncSequence {
             let log = logs[index]
             turn = index + 1
             lastHanded = log
-            if let received = await log.consumer.takeHeld() {
+            let received: ReceivedMessage?
+            do {
+                received = try await log.consumer.takeHeld()
+            } catch is CancellationError {
+                if let dropped = lastHanded, dropped.isDropped {
+                    retire(dropped)
+                }
+                lastHanded = nil
+                throw CancellationError()
+            } catch {
+                if let dropped = lastHanded, dropped.isDropped {
+                    retire(dropped)
+                }
+                lastHanded = nil
+                let stayed = logs.indices.contains(index) && logs[index].token === log.token
+                if let current = stayed ? index : position(of: log.token) {
+                    logs[current].hasHeld = false
+                    resume(at: current)
+                }
+                throw (error as? GeoReadError) ?? GeoReadError(origin: log.origin, stream: log.stream, error: error)
+            }
+            if let received {
                 // Also when a search dropped the log meanwhile: the log then
                 // stays open for the checkpoint of this message.
                 return GeoReceivedMessage(
@@ -806,6 +830,7 @@ extension IggyClient {
         return IggyGeoConsumer(
             name: name, sources: sources, discoveryInterval: discoveryInterval, catalog: catalog,
             commitsOnRead: configuration.pollOptions.commitsOnRead,
-            countsAfterProcessing: configuration.pollOptions.autoCommit?.after == .processing, logger: logger)
+            countsAfterProcessing: configuration.pollOptions.autoCommit?.after == .processing,
+            offsetDrainTimeout: configuration.offsetDrainTimeout, logger: logger)
     }
 }

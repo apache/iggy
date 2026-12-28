@@ -379,7 +379,13 @@ public actor PartitionReader: AsyncSequence {
     /// Partitions that read nothing until a seek.
     private var stopped: Set<UInt32> = []
     private var pollCursor: UInt32?
+    /// In-flight ownership verification tasks per partition, capped at
+    /// ``maxRequestsInFlight`` so reconnects verify partitions concurrently
+    /// without stalling already-verified ones.
+    private var activeVerifies: [UInt32: Task<Void, Never>] = [:]
     private var readerWakeup: AsyncStream<Void>.Continuation?
+    private var verifyWakeups: [UInt64: AsyncStream<Void>.Continuation] = [:]
+    private var nextVerifyWaiterID: UInt64 = 0
     /// Set at once when the task that waits in ``waitForArrival()`` is
     /// cancelled. Its wait ends only once the reader runs it again, and a
     /// dispatch meanwhile, such as after an empty reply, must not start a
@@ -458,13 +464,13 @@ public actor PartitionReader: AsyncSequence {
     private enum Arrival {
         case section(FetchSection, generation: UInt64, request: UInt64)
         case batch(PolledMessages, generation: UInt64)
-        case failure(ReadError)
+        case failure(ReadError, fromVerification: Bool = false)
 
         var partitionID: UInt32? {
             switch self {
             case .section(let section, _, _): section.partitionID
             case .batch(let batch, _): batch.partitionID
-            case .failure(let error): error.partitionID
+            case .failure(let error, _): error.partitionID
             }
         }
 
@@ -537,8 +543,14 @@ public actor PartitionReader: AsyncSequence {
     }
 
     private enum StoreKind {
-        case current
+        case commit
+        case autoFlush
         case retired(assignment: UInt64?)
+    }
+
+    private enum OffsetWriteTarget {
+        case store(UInt64)
+        case delete
     }
 
     private enum WriteKind {
@@ -744,6 +756,10 @@ public actor PartitionReader: AsyncSequence {
         let caller = WriteCaller.close(deadline: deadline)
         groupLookup?.cancel()
         assignmentSync?.cancel()
+        for task in activeVerifies.values {
+            task.cancel()
+        }
+        activeVerifies.removeAll()
         for (id, request) in requests {
             if request.commits {
                 // It sends its cancel and keeps waiting for its one reply, which
@@ -753,7 +769,7 @@ public actor PartitionReader: AsyncSequence {
                 cancel(id)
             }
         }
-        readerWakeup?.yield()
+        wakeWaiters()
         for task in requests.values.map(\.task) {
             await task.value
         }
@@ -861,8 +877,14 @@ public actor PartitionReader: AsyncSequence {
         return nil
     }
 
-    private func throwPendingFailure() throws {
-        if let index = arrivals.firstIndex(where: \.isFailure), case .failure(let error) = arrivals.remove(at: index) {
+    private func throwPendingFailure(for partitionID: UInt32) throws {
+        let index = arrivals.firstIndex { arrival in
+            guard case .failure(let error, let fromVerification) = arrival else { return false }
+            if error.partitionID == nil { return true }
+            guard error.partitionID == partitionID else { return false }
+            return fromVerification || (!error.stopsPartition && error.lost == nil)
+        }
+        if let index, case .failure(let error, _) = arrivals.remove(at: index) {
             throw error
         }
     }
@@ -871,10 +893,71 @@ public actor PartitionReader: AsyncSequence {
         guard !arrivals.isEmpty else { return nil }
         guard isGroup, !configuration.options.commitsOnRead else { return 0 }
         let session = client.core.groupState.sessionScope
-        return arrivals.firstIndex { arrival in
-            guard !arrival.isFailure, let partition = arrival.partitionID else { return true }
-            return verifiedSessions[partition] == session && !needsOwnerVerify.contains(partition)
+        var heldBack: Set<UInt32> = []
+        for (index, arrival) in arrivals.enumerated() {
+            if case .failure(let error, let fromVerification) = arrival {
+                if !fromVerification, let partition = error.partitionID, heldBack.contains(partition) {
+                    continue
+                }
+                return index
+            }
+            guard let partition = arrival.partitionID else { return index }
+            if verifiedSessions[partition] == session && !needsOwnerVerify.contains(partition) {
+                return index
+            }
+            heldBack.insert(partition)
         }
+        return nil
+    }
+
+    private func needsVerification(_ partition: UInt32) -> Bool {
+        verifiedSessions[partition] != client.core.groupState.sessionScope || needsOwnerVerify.contains(partition)
+    }
+
+    private func wakeWaiters() {
+        readerWakeup?.yield()
+        let waiters = verifyWakeups.values
+        verifyWakeups.removeAll()
+        for waiter in waiters {
+            waiter.yield()
+            waiter.finish()
+        }
+    }
+
+    private func waitForVerifyChange(of partition: UInt32) async throws {
+        try Task.checkCancellation()
+        guard !isClosed else { return }
+        let (wakeups, wakeup) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        nextVerifyWaiterID &+= 1
+        let waiterID = nextVerifyWaiterID
+        verifyWakeups[waiterID] = wakeup
+        defer { verifyWakeups.removeValue(forKey: waiterID) }
+        let now = ContinuousClock.now
+        var wakeAt = now + configuration.retryInterval
+        if isGroup, assignmentSync == nil {
+            wakeAt = Swift.min(wakeAt, nextAssignmentSync)
+        }
+        if let pauseEnd = pausedUntil[partition] {
+            wakeAt = Swift.min(wakeAt, pauseEnd)
+        }
+        if needsRegroup, groupLookup == nil, let retry = groupLookupRetry {
+            wakeAt = Swift.min(wakeAt, retry)
+        }
+        wakeAt = Swift.max(wakeAt, now + .milliseconds(1))
+        let timer = Task {
+            if (try? await Task.sleep(until: wakeAt, clock: .continuous)) != nil {
+                wakeup.yield()
+            }
+        }
+        defer { timer.cancel() }
+        await withTaskCancellationHandler {
+            for await _ in wakeups {
+                break
+            }
+        } onCancel: {
+            wakeup.finish()
+        }
+        try Task.checkCancellation()
     }
 
     /// Whether a batch that this reader returned still counts. A seek of its
@@ -884,14 +967,25 @@ public actor PartitionReader: AsyncSequence {
             return true
         }
         if isGroup, !configuration.options.commitsOnRead {
-            while !isClosed, keeps(batch.partitionID, stamp.generation),
-                verifiedSessions[batch.partitionID] != client.core.groupState.sessionScope || needsOwnerVerify.contains(batch.partitionID)
-            {
+            let partition = batch.partitionID
+            while !isClosed, keeps(partition, stamp.generation), needsVerification(partition) {
                 try Task.checkCancellation()
-                if let until = pausedUntil[batch.partitionID], until > .now { try await pause(until: until) }
+                if let until = pausedUntil[partition], until > .now {
+                    try await pause(until: until)
+                    continue
+                }
                 try await waitForSignIn()
-                _ = await prepare()
-                try throwPendingFailure()
+                guard !isClosed, keeps(partition, stamp.generation), needsVerification(partition) else {
+                    break
+                }
+                let prepared = await prepare(verifying: partition)
+                if !isClosed, keeps(partition, stamp.generation), needsVerification(partition) {
+                    try throwPendingFailure(for: partition)
+                    if prepared {
+                        dispatch()
+                    }
+                    try await waitForVerifyChange(of: partition)
+                }
             }
         }
         return !isClosed && keeps(batch.partitionID, stamp.generation)
@@ -950,8 +1044,11 @@ public actor PartitionReader: AsyncSequence {
     /// A checkpoint of an older generation of its partition, or at or below
     /// the last commit of its generation, stores nothing. For a group member,
     /// a store refused as not owned retries under the installed owner only
-    /// if the assignment and stored progress still match the checkpoint.
-    /// A transient refusal of the owner read goes
+    /// if the assignment and stored progress still match the checkpoint. If
+    /// another group member already advanced the partition's stored offset
+    /// when a refused store is checked, the stale checkpoint is dropped and
+    /// the ownership refusal is thrown under both ``CommitPolicy/manual`` and
+    /// ``CommitPolicy/auto(_:)``. A transient refusal of the owner read goes
     /// again after ``ReaderConfiguration/retryInterval`` until the caller is
     /// cancelled or ``close()`` starts. After that end the commit fails with
     /// the refusal and stores nothing again, also when that read was in
@@ -970,7 +1067,7 @@ public actor PartitionReader: AsyncSequence {
         guard isCurrent(checkpoint) else {
             return
         }
-        try await store(checkpoint, kind: .current, for: .reader)
+        try await store(checkpoint, kind: .commit, for: .reader)
     }
 
     /// Counts a checkpoint that this reader delivered, under
@@ -1056,7 +1153,7 @@ public actor PartitionReader: AsyncSequence {
         }
         guard configuration.options.commitsOnRead else {
             let soughtGen = move(partitionID, to: start, after: nil)
-            readerWakeup?.yield()
+            wakeWaiters()
             return soughtGen
         }
         lastSeek += 1
@@ -1098,7 +1195,9 @@ public actor PartitionReader: AsyncSequence {
                     return move(partitionID, to: .next, after: nil)
                 }
                 try ensureSameAssignment()
-                guard ownership == .kept else { throw IggyError(.invalidCommand) }
+                guard ownership == .kept else {
+                    throw IggyError(.invalidCommand, context: "the reader does not read partition \(partitionID)")
+                }
             }
             start = target
         }
@@ -1152,7 +1251,8 @@ public actor PartitionReader: AsyncSequence {
                 endSeek(seek, of: partitionID)
             }
             do {
-                _ = try await writeOffset(of: partitionID, under: fence, generation: assignment, kind: .seek, for: .reader) { context in
+                let target: OffsetWriteTarget = before.map { .store($0.offset) } ?? .delete
+                _ = try await writeOffset(of: partitionID, under: fence, generation: assignment, target: target, kind: .seek, for: .reader) { context in
                     if let before {
                         try await client.storeConsumerPosition(
                             consumer: consumer, streamID: streamID, topicID: topicID,
@@ -1401,7 +1501,7 @@ public actor PartitionReader: AsyncSequence {
         case .shutdown:
             joinedGroup = false
             canRead = false
-            readerWakeup?.yield()
+            wakeWaiters()
             return false
         case .signedOut:
             joinedGroup = false
@@ -1440,7 +1540,7 @@ public actor PartitionReader: AsyncSequence {
     /// assignment. Returns false when nothing can be read yet: a member
     /// without partitions once its next sync is due, else after the retry
     /// interval. A failure is queued for ``next()``.
-    private func prepare() async -> Bool {
+    private func prepare(verifying priorityPartition: UInt32? = nil) async -> Bool {
         do {
             if isGroup {
                 let session = client.core.groupState.sessionScope
@@ -1484,50 +1584,65 @@ public actor PartitionReader: AsyncSequence {
                 groupedEpoch = epoch
             }
             if isGroup {
-                let now = ContinuousClock.now
-                let currentSession = client.core.groupState.sessionScope
-                for partition in partitions
-                where assigned.contains(partition) && (!configuration.options.commitsOnRead || activeReads[partition] == nil)
-                    && (pausedUntil[partition] ?? now) <= now && awaitingLookup[partition] == nil && !stopped.contains(partition)
-                    && hasPriorOwnershipState(partition) && (needsOwnerVerify.contains(partition) || verifiedSessions[partition] != currentSession)
-                {
-                    guard !isClosed else {
-                        break
-                    }
-                    let generation = generations[partition]
-                    do {
-                        _ = try await verifyOwnership(of: partition, installed: nil, session: currentSession)
-                    } catch let error as CancellationError {
-                        throw error
-                    } catch {
-                        if generations[partition] == generation {
-                            failed([partition], with: Self.iggyError(error))
-                        }
-                    }
-                }
+                startOwnershipVerifications(prioritizing: priorityPartition)
             }
             resumeUnblocked()
             if configuration.options.commitsOnRead || isGroup {
                 let now = ContinuousClock.now
                 // A sync beside the reads can take a partition away meanwhile. A stopped partition reads nothing
                 // until a seek, and a lookup of it would send the refused read again on each pass.
-                for partition in partitions
-                where assigned.contains(partition) && activeReads[partition] == nil && (pausedUntil[partition] ?? now) <= now
-                    && awaitingLookup[partition] == nil && !stopped.contains(partition)
-                {
-                    // The close waits for this call, so a lookup after the close start only delays it.
-                    guard !isClosed else {
-                        break
+                let candidates = partitions.filter { partition in
+                    assigned.contains(partition) && activeReads[partition] == nil && (pausedUntil[partition] ?? now) <= now
+                        && awaitingLookup[partition] == nil && !stopped.contains(partition)
+                        && (needsStartLookup(partition) || needsBaseline(partition))
+                }
+                if configuration.options.commitsOnRead || candidates.count <= 1 {
+                    for partition in candidates {
+                        // The close waits for this call, so a lookup after the close start only delays it.
+                        guard !isClosed else {
+                            break
+                        }
+                        let generation = generations[partition]
+                        do {
+                            try await findStart(of: partition)
+                        } catch let error as CancellationError {
+                            throw error
+                        } catch {
+                            // It fails as a read of its partition does, not the whole read pass.
+                            if generations[partition] == generation {
+                                failed([partition], with: Self.iggyError(error))
+                            }
+                        }
                     }
-                    let generation = generations[partition]
-                    do {
-                        try await findStart(of: partition)
-                    } catch let error as CancellationError {
-                        throw error
-                    } catch {
-                        // It fails as a read of its partition does, not the whole read pass.
-                        if generations[partition] == generation {
-                            failed([partition], with: Self.iggyError(error))
+                } else {
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        var nextIndex = 0
+                        let limit = Swift.min(candidates.count, Self.maxRequestsInFlight)
+                        func enqueue(_ partition: UInt32) {
+                            let generation = generations[partition]
+                            group.addTask {
+                                do {
+                                    try await self.findStart(of: partition)
+                                } catch let error as CancellationError {
+                                    throw error
+                                } catch {
+                                    await self.recordStartLookupFailure(of: partition, generation: generation, error: error)
+                                }
+                            }
+                        }
+                        while nextIndex < limit {
+                            enqueue(candidates[nextIndex])
+                            nextIndex += 1
+                        }
+                        while try await group.next() != nil {
+                            guard !isClosed else {
+                                group.cancelAll()
+                                break
+                            }
+                            if nextIndex < candidates.count {
+                                enqueue(candidates[nextIndex])
+                                nextIndex += 1
+                            }
                         }
                     }
                 }
@@ -1539,6 +1654,73 @@ public actor PartitionReader: AsyncSequence {
             refuseRefresh(error)
             try? await pause(until: ContinuousClock.now + configuration.retryInterval)
             return false
+        }
+    }
+
+    private func recordStartLookupFailure(of partition: UInt32, generation: UInt64?, error: any Error) {
+        if generations[partition] == generation {
+            failed([partition], with: Self.iggyError(error))
+        }
+    }
+
+    private func needsOwnershipVerification(_ partition: UInt32) -> Bool {
+        guard isGroup, hasPriorOwnershipState(partition) else {
+            return false
+        }
+        return needsVerification(partition)
+    }
+
+    /// Starts concurrent ownership verifications (capped at
+    /// ``maxRequestsInFlight``) so each partition releases its held batches as
+    /// soon as its own offset lookup returns. Stopped partitions are verified
+    /// too: an offset lookup reads nothing from the log and lets buffered
+    /// prefixes before a stop error drain after reconnects.
+    private func startOwnershipVerifications(prioritizing priorityPartition: UInt32? = nil) {
+        guard isGroup, !isClosed else {
+            return
+        }
+        let now = ContinuousClock.now
+        let currentSession = client.core.groupState.sessionScope
+        var ordered = partitions
+        if let priorityPartition, let index = ordered.firstIndex(of: priorityPartition), index > 0 {
+            ordered.remove(at: index)
+            ordered.insert(priorityPartition, at: 0)
+        }
+        for partition in ordered {
+            guard activeVerifies.count < Self.maxRequestsInFlight else {
+                break
+            }
+            guard assigned.contains(partition), activeVerifies[partition] == nil,
+                !configuration.options.commitsOnRead || activeReads[partition] == nil,
+                (pausedUntil[partition] ?? now) <= now, awaitingLookup[partition] == nil,
+                (hasPriorOwnershipState(partition) || partition == priorityPartition),
+                needsOwnerVerify.contains(partition) || verifiedSessions[partition] != currentSession
+            else {
+                continue
+            }
+            let generation = generations[partition]
+            activeVerifies[partition] = Task { [weak self] in
+                await self?.runOwnershipVerification(of: partition, generation: generation, session: currentSession)
+            }
+        }
+    }
+
+    private func runOwnershipVerification(of partition: UInt32, generation: UInt64?, session: UInt64) async {
+        defer {
+            activeVerifies[partition] = nil
+            if !isClosed {
+                dispatch()
+            }
+            wakeWaiters()
+        }
+        do {
+            _ = try await verifyOwnership(of: partition, installed: nil, session: session)
+        } catch is CancellationError {
+            return
+        } catch {
+            if generations[partition] == generation {
+                failed([partition], with: Self.iggyError(error), fromVerification: true)
+            }
         }
     }
 
@@ -1596,7 +1778,7 @@ public actor PartitionReader: AsyncSequence {
         }
         defer {
             dispatch()
-            readerWakeup?.yield()
+            wakeWaiters()
         }
         do {
             try synced.get()
@@ -1667,7 +1849,7 @@ public actor PartitionReader: AsyncSequence {
             return
         }
         sawOwner(section.context, of: partition, in: session)
-        recordInitialStoredOffset(baseline.next > 0 ? baseline.next - 1 : nil, of: partition)
+        recordInitialStoredOffset(baseline.next > 0 ? baseline.next - 1 : nil, of: partition, mayBeNone: baseline.next > 0)
         baselines[partition] = baseline
         // A read from an offset already set where the next reply starts. The baseline would hide a jump of a lost seek write.
         expected[partition] = expected[partition] ?? baseline.next
@@ -1725,7 +1907,7 @@ public actor PartitionReader: AsyncSequence {
             }
         }
         dispatch()
-        readerWakeup?.yield()
+        wakeWaiters()
     }
 
     /// Moves to a new set of partitions. The reads that commit nothing are
@@ -1799,6 +1981,7 @@ public actor PartitionReader: AsyncSequence {
     }
 
     private func forget(_ partition: UInt32) {
+        activeVerifies.removeValue(forKey: partition)?.cancel()
         positions[partition] = nil
         expected[partition] = nil
         baselines[partition] = nil
@@ -1895,7 +2078,7 @@ public actor PartitionReader: AsyncSequence {
             var batch: PolledMessages
             let generation: UInt64
             switch arrival {
-            case .failure(let error):
+            case .failure(let error, _):
                 throw error
             case .section(let section, let sectionGeneration, _):
                 generation = sectionGeneration
@@ -1996,6 +2179,7 @@ public actor PartitionReader: AsyncSequence {
         let now = ContinuousClock.now
         pausedUntil = pausedUntil.filter { $0.value > now }
         resumeUnblocked()
+        startOwnershipVerifications()
         if !configuration.options.commitsOnRead || onDemand {
             fetchAhead()
         }
@@ -2209,6 +2393,7 @@ public actor PartitionReader: AsyncSequence {
     private func isIdle(_ partition: UInt32) -> Bool {
         assigned.contains(partition) && activeReads[partition] == nil && pausedUntil[partition] == nil && !stopped.contains(partition)
             && awaitingLookup[partition] == nil && !needsStartLookup(partition) && !needsBaseline(partition)
+            && !needsOwnershipVerification(partition)
     }
 
     /// With `onRead` the configured start applies only to a partition without
@@ -2372,7 +2557,7 @@ public actor PartitionReader: AsyncSequence {
             failed(request, with: error)
         }
         dispatch()
-        readerWakeup?.yield()
+        wakeWaiters()
     }
 
     /// Moves each partition the fetch read to its next position and queues
@@ -2474,7 +2659,7 @@ public actor PartitionReader: AsyncSequence {
         let showsJump = startPoint(of: partition).kind == .next
         if expectedServerOffsets[partition] == nil {
             if showsJump {
-                recordInitialStoredOffset(start > 0 ? start - 1 : nil, of: partition)
+                recordInitialStoredOffset(start > 0 ? start - 1 : nil, of: partition, mayBeNone: start > 0)
             }
         }
         if firstOffset != nil {
@@ -2851,7 +3036,7 @@ public actor PartitionReader: AsyncSequence {
     /// ``notOwnedRefusalsPerReport``th refusal of an owner in a row. The wait
     /// after a refusal of an owner doubles with each refusal in a row, as
     /// `backoff` in the Rust SDK.
-    private func failed(_ partitions: [UInt32], with error: IggyError) {
+    private func failed(_ partitions: [UInt32], with error: IggyError, fromVerification: Bool = false) {
         let until = ContinuousClock.now + configuration.retryInterval
         var stops = false
         switch error.code {
@@ -2931,7 +3116,7 @@ public actor PartitionReader: AsyncSequence {
             pausedUntil[partition] = until
         }
         logger.error("Failed to read messages", metadata: metadata.merging(["partitions": "\(partitions)", "error": "\(error)"]) { $1 })
-        report(ReadError(partitionID: partitions.count == 1 ? partitions.first : nil, error: error, stopsPartition: stops))
+        report(ReadError(partitionID: partitions.count == 1 ? partitions.first : nil, error: error, stopsPartition: stops), fromVerification: fromVerification)
     }
 
     /// Stops `partition` until a seek and queues `error` for ``next()``. A
@@ -2972,11 +3157,15 @@ public actor PartitionReader: AsyncSequence {
     /// of the whole reader waits, as `pending_errors` in the Rust SDK. A
     /// lost range is the exception: it stays until ``next()`` takes it, as
     /// only its report names the offsets that the reader skipped.
-    private func report(_ error: ReadError) {
+    private func report(_ error: ReadError, fromVerification: Bool = false) {
         arrivals.removeAll { arrival in
-            if case .failure(let queued) = arrival { queued.partitionID == error.partitionID && queued.lost == nil } else { false }
+            if case .failure(let queued, let queuedVerify) = arrival {
+                queued.partitionID == error.partitionID && queued.lost == nil && queuedVerify == fromVerification
+            } else {
+                false
+            }
         }
-        arrivals.append(.failure(error))
+        arrivals.append(.failure(error, fromVerification: fromVerification))
     }
 
     // MARK: Commits
@@ -3065,7 +3254,7 @@ public actor PartitionReader: AsyncSequence {
             let generation = entry.checkpoint.stamp?.generation
             let targetTotal = entry.countedTotal
             do {
-                try await store(entry.checkpoint, kind: .current, for: caller)
+                try await store(entry.checkpoint, kind: .autoFlush, for: caller)
                 if var current = counted[partition], current.checkpoint.stamp?.generation == generation {
                     current.storedTotal = Swift.max(current.storedTotal, targetTotal)
                     counted[partition] = current
@@ -3089,7 +3278,7 @@ public actor PartitionReader: AsyncSequence {
     private func store(_ checkpoint: Checkpoint, kind: StoreKind, for caller: WriteCaller) async throws {
         func isValid() -> Bool {
             switch kind {
-            case .current:
+            case .commit, .autoFlush:
                 return isCurrent(checkpoint)
             case .retired(let assignment):
                 // Owner generation 0 would store the position of an owner of an earlier session for the assignment the
@@ -3108,8 +3297,10 @@ public actor PartitionReader: AsyncSequence {
         }
         let writeKind: WriteKind =
             switch kind {
-            case .current:
-                configuration.options.autoCommit != nil && caller == .reader ? .autoFlush : (caller == .reader ? .commit : .autoFlush)
+            case .commit:
+                .commit
+            case .autoFlush:
+                .autoFlush
             case .retired:
                 .retiredFlush
             }
@@ -3122,7 +3313,8 @@ public actor PartitionReader: AsyncSequence {
             }
             let fence = requestContext(checkpoint.context, of: checkpoint.partitionID)
             let wrote = try await writeOffset(
-                of: checkpoint.partitionID, under: fence, generation: checkpoint.stamp?.generation, kind: writeKind, for: caller
+                of: checkpoint.partitionID, under: fence, generation: checkpoint.stamp?.generation, target: .store(checkpoint.offset),
+                kind: writeKind, for: caller
             ) { context in
                 try await client.storeConsumerPosition(
                     consumer: consumer, streamID: streamID, topicID: topicID,
@@ -3158,12 +3350,21 @@ public actor PartitionReader: AsyncSequence {
             return
         }
         let generation = generations[partition]
+        let target: OffsetWriteTarget =
+            if let last {
+                .store(last)
+            } else if span.first == 0 {
+                .delete
+            } else {
+                .store(span.first - 1)
+            }
         try await afterProgress(of: partition) {
             let writes = offsetWrites(of: partition)
             try await writes.lock()
             defer { writes.unlock() }
             let wrote = try await writeOffset(
-                of: partition, under: requestContext(span.context, of: partition), generation: generation, kind: .closeRewind, for: caller
+                of: partition, under: requestContext(span.context, of: partition), generation: generation, target: target, kind: .closeRewind,
+                for: caller
             ) { context in
                 if let last {
                     try await client.storeConsumerPosition(
@@ -3206,12 +3407,32 @@ public actor PartitionReader: AsyncSequence {
     /// write without error.
     @discardableResult
     private func writeOffset(
-        of partition: UInt32, under context: PartitionContext, generation: UInt64?, kind: WriteKind, for caller: WriteCaller,
+        of partition: UInt32, under context: PartitionContext, generation: UInt64?, target: OffsetWriteTarget, kind: WriteKind, for caller: WriteCaller,
         _ write: (PartitionContext) async throws -> Void
     ) async throws -> Bool {
         func staleCheckpoint() -> Bool {
             guard kind == .commit || kind == .autoFlush, let generation else { return false }
             return generations[partition] != generation
+        }
+        func recordPossibleTarget() -> (saved: StoredOffsetExpectation?, assignment: UInt64?)? {
+            guard isGroup, assigned.contains(partition) else { return nil }
+            let saved = expectedServerOffsets[partition]
+            let assignment = assignedSince[partition]
+            switch target {
+            case .store(let offset):
+                recordPossibleStoredOffset(offset, of: partition)
+            case .delete:
+                recordPossibleStoredOffset(nil, of: partition)
+            }
+            return (saved, assignment)
+        }
+        func restoreIfRefused(_ snapshot: (saved: StoredOffsetExpectation?, assignment: UInt64?)?, error: any Error) {
+            guard let snapshot, Self.provesNothingStored(error),
+                assigned.contains(partition), assignedSince[partition] == snapshot.assignment
+            else {
+                return
+            }
+            expectedServerOffsets[partition] = snapshot.saved
         }
         var effectiveContext = context
         if isGroup, kind != .seek, kind != .retiredFlush {
@@ -3225,10 +3446,12 @@ public actor PartitionReader: AsyncSequence {
             }
         }
         guard !staleCheckpoint() else { return false }
+        let snapshot = recordPossibleTarget()
         do {
             try await write(effectiveContext)
             return true
         } catch let refusal as IggyError where isGroup && refusal.code == .consumerGroupPartitionNotOwned {
+            restoreIfRefused(snapshot, error: refusal)
             func isOfCurrentAssignment() -> Bool {
                 guard assigned.contains(partition), let currentSince = assignedSince[partition], let generation else {
                     return false
@@ -3252,12 +3475,18 @@ public actor PartitionReader: AsyncSequence {
             guard !staleCheckpoint() else { return false }
             let verified = try await verifyOwnership(of: partition, installed: installed, session: session)
             guard !ownerReadEnded(for: caller) else { throw refusal }
-            guard !staleCheckpoint() else { return false }
             switch verified {
             case .kept:
+                guard !staleCheckpoint() else { return false }
                 sawOwner(installed, of: partition, in: session)
-                try await write(installed)
-                return true
+                let retrySnapshot = recordPossibleTarget()
+                do {
+                    try await write(installed)
+                    return true
+                } catch {
+                    restoreIfRefused(retrySnapshot, error: error)
+                    throw error
+                }
             case .externalProgress:
                 if kind == .closeRewind || kind == .autoFlush {
                     return false
@@ -3266,6 +3495,9 @@ public actor PartitionReader: AsyncSequence {
             case .assignmentEnded:
                 throw refusal
             }
+        } catch {
+            restoreIfRefused(snapshot, error: error)
+            throw error
         }
     }
 
@@ -3335,14 +3567,29 @@ public actor PartitionReader: AsyncSequence {
             || baselines[partition] != nil || expectedServerOffsets[partition] != nil
     }
 
-    private func recordInitialStoredOffset(_ offset: UInt64?, of partition: UInt32) {
+    private func recordInitialStoredOffset(_ offset: UInt64?, of partition: UInt32, mayBeNone: Bool = false) {
         if expectedServerOffsets[partition] == nil {
-            expectedServerOffsets[partition] = StoredOffsetExpectation(expected: offset)
+            expectedServerOffsets[partition] = StoredOffsetExpectation(expected: offset, mayBeNone: mayBeNone)
         }
     }
 
     private func recordKnownStoredOffset(_ offset: UInt64?, of partition: UInt32) {
         expectedServerOffsets[partition] = StoredOffsetExpectation(expected: offset)
+    }
+
+    private func recordPossibleStoredOffset(_ offset: UInt64?, of partition: UInt32) {
+        var exp = expectedServerOffsets[partition] ?? StoredOffsetExpectation(expected: nil)
+        if let offset {
+            exp.mayBeOffsets.insert(offset)
+        } else {
+            exp.mayBeNone = true
+        }
+        expectedServerOffsets[partition] = exp
+    }
+
+    private static func provesNothingStored(_ error: any Error) -> Bool {
+        guard let iggy = error as? IggyError else { return false }
+        return CommitErrorScope.request.provesNothingStored(iggy.code) || iggy.code == .notConnected || iggy.code == .cannotEstablishConnection
     }
 
     private func recordUncertainAdvance(of partition: UInt32) {
@@ -3365,13 +3612,7 @@ public actor PartitionReader: AsyncSequence {
     }
 
     private func recordUncertainSeekWrite(of partition: UInt32, stored offset: UInt64?) {
-        var exp = expectedServerOffsets[partition] ?? StoredOffsetExpectation(expected: nil)
-        if let offset {
-            exp.mayBeOffsets.insert(offset)
-        } else {
-            exp.mayBeNone = true
-        }
-        expectedServerOffsets[partition] = exp
+        recordPossibleStoredOffset(offset, of: partition)
     }
 
     /// The context of a read of `partition` without a commit under owner
@@ -3522,7 +3763,7 @@ public actor PartitionReader: AsyncSequence {
             seeksInFlight[partition] = nil
         }
         release(partition)
-        readerWakeup?.yield()
+        wakeWaiters()
     }
 
     /// The running read of `partition` that reads or moves its stored offset

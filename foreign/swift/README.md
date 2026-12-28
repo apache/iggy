@@ -331,7 +331,13 @@ sent. If the outcome of the call is unknown, it fails with `operationUncertain` 
 session that sent it is still bound, and with `transientNotCommitted` once that session
 ended. Otherwise it fails with `unauthenticated`.
 
-If the server refuses the credentials for automatic sign-in, `connect()` closes the connection, sets the state to `.disconnected` and throws that refusal. It does not try another node. Calls that await sign-in fail with `unauthenticated` and the reason for the refusal. Only a successful explicit `login()` enables automatic sign-in again. With automatic reconnection disabled, call `connect()` before `login()`.
+If the server refuses the credentials for automatic sign-in, `connect()` closes the
+connection, sets the state to `.disconnected` and throws that refusal. It does not try
+another node. Calls that waited for that automatic sign-in fail with `unauthenticated`
+and the reason for the refusal; later calls while disconnected fail with `disconnected`.
+Only a successful explicit `login()` enables automatic sign-in again. After a refusal
+with automatic reconnection disabled, a later `connect()` connects without signing in;
+then sign in with `login()`.
 
 An explicit `login()` supersedes automatic sign-in. A failed explicit attempt, including invalid input or a timeout, also disables automatic sign-in. A disconnect followed by a connect leaves this restriction in place. The client discards any session that Register created for the failed attempt. An older sign-in cannot restore the credentials.
 
@@ -340,6 +346,17 @@ The client publishes `signedIn` after the leader check. Calls that arrive during
 ### Messages
 
 `sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after an unknown outcome carries the same ids.
+
+Balanced and keyed sends cache the topic's partition count for 30 seconds. Concurrent
+sends on a missing or invalidated entry share one topic lookup; once the 30-second TTL
+expires, sends keep using the cached count while one background lookup refreshes it. If
+the partition route disagrees with the cached count, the partition disappeared, or its
+history changed after topic recreation, the client invalidates the cache and chooses a
+partition again once while the write is still safe to retry. A second partition-count
+mismatch stops the send with `transientNotAccepted`
+(`"the partition count changed during routing"`). Because recreating a topic with a
+different partition count can map a `messagesKey` to another partition, per-key ordering
+does not span a topic recreation. An explicit `.partition` keeps its id.
 
 `pollMessages` reads one partition with one request, starting where the strategy says, within the limits of `PollOptions`:
 
@@ -483,9 +500,15 @@ await background.shutdown()
 
 A direct send splits the batch at `batchLength`, the server's 64 MiB frame limit or a timestamp span above `UInt32.max` microseconds. It returns the confirmations in order. A failure during the send, including cancellation, throws `ProducerSendError` with the confirmations so far and the unconfirmed tail.
 
-A background send rejects an invalid key with `invalidKeyValueLength` or an excessive timestamp span with `invalidMessageTimestampDelta` before it queues anything. It queues an accepted batch as one request and reports later write failures to `errorHandler`.
+A background send rejects an invalid key with `invalidKeyValueLength` or an excessive timestamp span with `invalidMessageTimestampDelta` before it queues anything. Configuring a producer with a `.messagesKey` outside 1 to 255 bytes also throws `invalidKeyValueLength` when building the producer. It queues an accepted batch as one request and reports later write failures to `errorHandler`.
 
-Calling `shutdown()` stops a direct send before its next write, including a first request that waits for topic discovery, linger or a retry. The error is `producerClosed`. An earlier request can still finish or need resolution. A stream or topic creation that `initialize()` already sent can also finish. A background producer drains its queue during shutdown. A resend from `errorHandler` during that drain fails with `producerClosed`.
+Calling `shutdown()` stops a direct send before its next write, including a first
+request that waits for topic discovery, linger or a retry. The in-flight direct send
+throws `ProducerSendError` with `cause` set to `producerClosed` (a send started after
+`shutdown()` throws a plain `IggyError` with `producerClosed`). An earlier request can
+still finish or need resolution. A stream or topic creation that `initialize()` already
+sent can also finish. A background producer drains its queue during shutdown. A resend
+from `errorHandler` during that drain fails with `producerClosed`.
 
 The producer retries only a request the server refused to admit or that found no
 connection, since a retry is a new request: anything that may have committed, such as
@@ -532,7 +555,7 @@ It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read
 
 Consumer shutdown interrupts initialization retries and stops new group creates and joins. It lets an outstanding group write finish. It waits for active `consumeMessages(_:)` handlers within `offsetDrainTimeout`.
 
-Under `.processing`, the handler must return successfully before the final flush for its message to count. A handler that calls `shutdown()` does not wait for itself, so its message can replay. Once the handlers finish or the timeout expires, `commit(_:)` and `mark(_:)` on `IggyConsumer` fail with `invalidCommand`.
+Under `.processing`, the handler must return successfully before the final flush for its message to count. A handler that calls `shutdown()` from the handler task or tasks it creates (not detached tasks) does not wait for itself, so its message can replay. Once the handlers finish or the timeout expires, `commit(_:)` and `mark(_:)` on `IggyConsumer` fail with `invalidCommand`.
 
 Closing the reader stores the counted positions under `.auto`, rewinds undelivered messages under `.onRead` and leaves the group. If the drain deadline expires, the consumer cancels the close, waits for it to end and logs any late error.
 
@@ -553,7 +576,7 @@ for try await received in consumer {
 }
 ```
 
-A thrown `GeoReadError` leaves the consumer usable: call `next()` again. `shutdown()` waits for any in-flight `next()` hand-over, forgets its topics, and leaves the group of each topic. Commit any outstanding message before shutdown.
+A thrown `GeoReadError` leaves the consumer usable: call `next()` again. `shutdown()` waits for any in-flight `next()` hand-over within `offsetDrainTimeout`, forgets its topics, and leaves the group of each topic. Commit any outstanding message before shutdown.
 
 ### Raw requests
 

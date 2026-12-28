@@ -121,7 +121,15 @@ SDK 0.2.0 reports `transientNotCommitted` when the outcome of a replicated write
 
 Cluster sends use the partition primary. If a reply is lost, use `resolveOperation` with the ID from `operationUncertain` to replay the same request.
 
-If the server rejects the credentials during automatic sign-in, `connect()` closes the connection and throws. Sign in explicitly with `login()` to resume. If automatic reconnection is off, call `connect()` first. Temporary refusals follow the retry policy.
+Balanced and keyed sends cache the topic's partition count for 30 seconds and refresh
+expired entries in the background. If a topic is recreated and the partition count,
+availability or history changes while the write is still safe to retry, the client
+invalidates the cache and picks a partition again once. A second count mismatch fails
+with `transientNotAccepted` (`"the partition count changed during routing"`). Because
+recreating a topic with a different partition count can move a `messagesKey` to another
+partition, per-key ordering does not span a recreation.
+
+If the server rejects the credentials during automatic sign-in, `connect()` closes the connection and throws. Sign in explicitly with `login()` to resume. After a refusal with automatic reconnection off, call `connect()` to reconnect without signing in, then `login()`. Temporary refusals follow the retry policy.
 
 A direct producer splits a batch when its timestamps span more than `UInt32.max` microseconds. A background producer rejects the entire batch with `invalidMessageTimestampDelta`. An invalid partition key raises `invalidKeyValueLength`. Both errors reach the caller before the batch enters the queue.
 

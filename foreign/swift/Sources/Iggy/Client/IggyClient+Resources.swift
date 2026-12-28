@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import Atomics
-
 // MARK: - Streams
 
 extension IggyClient {
@@ -56,12 +54,12 @@ extension IggyClient {
 
     /// ``createStream(name:options:)`` for a call pinned to `captured`.
     func createStream(
-        name: String, options: StreamCreateOptions = StreamCreateOptions(), lineage captured: UInt64?, producerClosed: ManagedAtomic<Bool>? = nil
+        name: String, options: StreamCreateOptions = StreamCreateOptions(), lineage captured: UInt64?, beforeWrite: PreWriteFence? = nil
     ) async throws -> StreamDetails {
         let payload = try Requests.createStream(name: name, options: try options.encode())
         let lineage = try await requireAuthenticated(under: captured)
         let body = try await core.exchangeWrite(
-            code: CommandCode.createStream.rawValue, body: .encoded(payload, producerClosed: producerClosed), context: .empty,
+            code: CommandCode.createStream.rawValue, body: .encoded(payload, beforeWrite: beforeWrite), context: .empty,
             deadline: .now + core.configuration.requestTimeout, lineage: lineage, lane: .metadata)
         return try Responses.streamDetails(body[...])
     }
@@ -138,14 +136,14 @@ extension IggyClient {
     /// ``createTopic(streamID:name:options:)`` for a call pinned to `captured`.
     func createTopic(
         streamID: Identifier, name: String, options: TopicCreateOptions = TopicCreateOptions(), lineage captured: UInt64?,
-        producerClosed: ManagedAtomic<Bool>? = nil
+        beforeWrite: PreWriteFence? = nil
     ) async throws -> TopicDetails {
         let lineage = try await requireAuthenticated(under: captured)
         let payload = try Requests.createTopic(
             streamID: streamID, partitionsCount: options.partitionsCount ?? TopicCreateOptions.defaultPartitionsCount,
             name: name, options: try options.encode())
         let body = try await core.exchangeWrite(
-            code: CommandCode.createTopic.rawValue, body: .encoded(payload, producerClosed: producerClosed), context: .empty,
+            code: CommandCode.createTopic.rawValue, body: .encoded(payload, beforeWrite: beforeWrite), context: .empty,
             deadline: .now + core.configuration.requestTimeout, lineage: lineage, lane: .metadata)
         return try Responses.topicDetails(body[...])
     }

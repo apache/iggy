@@ -478,7 +478,7 @@ struct ClientSessionTests {
         #expect(await eventually { await client.core.lineage >= 1 })
 
         let reconnecting = Task { try await client.connect() }
-        #expect(await eventually { await !client.core.teardownWaiters.isEmpty })
+        #expect(await eventually { await client.core.hasTeardownWaiters })
         releaseDelete.withLock { $0 = true }
 
         _ = try? await inFlight.value
@@ -681,7 +681,7 @@ struct ClientSessionTests {
 
         // A concurrent call waits for the running login rather than executing early or failing.
         let concurrentCall = Task { try await client.getStreams() }
-        #expect(await eventually { await !client.core.signInWaiters.isEmpty })
+        #expect(await eventually { await client.core.hasSignInWaiters })
         #expect(await server.requests.filter { $0.code == CommandCode.getStreams.rawValue }.isEmpty)
 
         releaseRoster.withLock { $0 = true }
@@ -690,5 +690,120 @@ struct ClientSessionTests {
 
         #expect(await eventually { signedInCount.withLock { $0 } == 1 })
         #expect(await client.state == .authenticated)
+    }
+
+    /// When a logout frame is written, its reply is lost, and reconnection
+    /// times out, the client must withdraw automatic sign-in so later calls or
+    /// `connect()` do not sign back in.
+    @Test func lostLogoutReplyWithTimedOutReconnectDoesNotSignInLater() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let blockBind = Locked(true)
+        await server.respond { request in
+            if request.operation == .logout {
+                return .close
+            }
+            if request.code == CommandCode.bindSession.rawValue {
+                return blockBind.withLock({ $0 }) ? .stall : .status(IggyErrorCode.unauthenticated.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeSessionClient(server, reconnection: true, maxRetries: nil, retryInterval: .milliseconds(20), requestTimeout: .milliseconds(150))
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+
+        await #expect(throws: IggyError.self) {
+            try await client.logout()
+        }
+        blockBind.withLock { $0 = false }
+        try await client.connect()
+
+        #expect(await server.requests.filter { $0.operation == .register }.count == 1)
+        #expect(await client.state == .connected)
+    }
+
+    /// When automatic reconnection is disabled and a logout reply is lost,
+    /// calling `connect()` afterwards must connect without signing back in.
+    @Test func lostLogoutReplyWithoutReconnectionThenConnectDoesNotSignIn() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            if request.operation == .logout {
+                return .close
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeSessionClient(server, reconnection: false, requestTimeout: .seconds(1))
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+
+        await expectCode(.disconnected) {
+            try await client.logout()
+        }
+        try await client.connect()
+
+        #expect(await server.requests.filter { $0.operation == .register }.count == 1)
+        #expect(await client.state == .connected)
+    }
+
+    /// If a session reset happens while a logout is reconnecting (e.g. a data
+    /// connection bind refused as unauthenticated), `establishSession` must
+    /// confirm the logout instead of falling through to automatic sign-in.
+    @Test func sessionResetDuringLogoutDoesNotTriggerAutoSignIn() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let inLogout = Locked(false)
+        let releaseLogoutClose = AsyncSemaphore(permits: 0)
+        await server.respond { request in
+            if request.operation == .logout {
+                inLogout.withLock { $0 = true }
+                _ = try? await releaseLogoutClose.acquire(1, deadline: .now + .seconds(3))
+                return .close
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeSessionClient(server, reconnection: true, maxRetries: nil, retryInterval: .milliseconds(20), requestTimeout: .seconds(2))
+        defer { Task { await client.shutdown() } }
+        try await client.connect()
+        let identity = try #require(await client.core.sessionIdentity(at: 0))
+
+        let loggingOut = Task { try await client.logout() }
+        #expect(await eventually { inLogout.withLock { $0 } })
+        await client.core.dataConnectionSessionEnded(for: identity)
+        releaseLogoutClose.release(1)
+
+        try await loggingOut.value
+        #expect(await server.requests.filter { $0.operation == .register }.count == 1)
+        #expect(await client.state != .authenticated)
+    }
+
+    /// When an explicit `login()` supersedes an in-flight automatic sign-in on
+    /// `connectGate`, the live socket must be kept instead of closed so the
+    /// explicit login does not pay another dial and handshake.
+    @Test func concurrentExplicitLoginDuringAutoSignInReusesConnection() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let autoRegisterInFlight = Locked(false)
+        let releaseAutoRegister = AsyncSemaphore(permits: 0)
+        await server.respond { request in
+            if request.operation == .register, !autoRegisterInFlight.exchange(true) {
+                _ = try? await releaseAutoRegister.acquire(1, deadline: .now + .seconds(3))
+                return .status(IggyErrorCode.transientNotAccepted.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeSessionClient(server, reconnection: true, maxRetries: 2, retryInterval: .milliseconds(20), requestTimeout: .seconds(2))
+        defer { Task { await client.shutdown() } }
+
+        let connecting = Task { try await client.connect() }
+        #expect(await eventually { autoRegisterInFlight.withLock { $0 } })
+        let loggingIn = Task { try await client.login(username: "caller", password: "secret") }
+        #expect(await eventually { await client.core.connectGate.callerCount == 2 })
+        releaseAutoRegister.release(1)
+
+        _ = try? await connecting.value
+        _ = try await loggingIn.value
+        #expect(await client.state == .authenticated)
+        #expect(await server.connectionCount == 1, "superseded auto sign-in closed the live socket and forced a second dial")
     }
 }

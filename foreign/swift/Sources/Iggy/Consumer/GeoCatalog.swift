@@ -18,7 +18,7 @@
 /// What a geo consumer needs of the ``IggyConsumer`` of one topic.
 protocol GeoLogConsumer: Sendable {
     func hold() async throws -> Bool
-    func takeHeld() async -> ReceivedMessage?
+    func takeHeld() async throws -> ReceivedMessage?
     func countUnprocessed() async
     func commit(_ checkpoint: Checkpoint) async throws
     func mark(_ checkpoint: Checkpoint) async throws

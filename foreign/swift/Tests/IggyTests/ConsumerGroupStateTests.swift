@@ -33,6 +33,23 @@ struct ConsumerGroupStateTests {
         #expect(state.partitionCount(topic) == nil)
         #expect(state.partitionCount(alias) == nil)
         #expect(state.partitionCount(unrelated) == 3)
+        // A second invalidation is a fast no-op and preserves unrelated topics.
+        state.invalidateTopic(topic)
+        #expect(state.partitionCount(unrelated) == 3)
+    }
+
+    @Test func cachedPartitionCountReportsStalenessAfterTTL() {
+        let state = ConsumerGroupState()
+        let now = ContinuousClock.now
+        state.setTopicPartitions(topic, partitions: Self.partitions(2), now: now)
+        let fresh = state.cachedPartitionCount(topic, now: now + .seconds(29))
+        #expect(fresh?.count == 2)
+        #expect(fresh?.isStale == false)
+        let stale = state.cachedPartitionCount(topic, now: now + .seconds(30))
+        #expect(stale?.count == 2)
+        #expect(stale?.isStale == true)
+        state.invalidateTopic(topic)
+        #expect(state.cachedPartitionCount(topic, now: now + .seconds(30)) == nil)
     }
 
     private let group = ConsumerGroupState.GroupKey(stream: 1, topic: 2, group: 3)

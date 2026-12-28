@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import Atomics
-
 // MARK: - Messages
 
 extension IggyClient {
@@ -50,7 +48,7 @@ extension IggyClient {
     /// never written under the new session.
     func sendMessages(
         streamID: Identifier, topicID: Identifier, partitioning: Partitioning = .balanced, messages: inout [IggyMessage], lineage captured: UInt64?,
-        producerClosed: ManagedAtomic<Bool>? = nil
+        beforeWrite: PreWriteFence? = nil
     ) async throws -> SendMessagesResponse {
         let lineage = try await requireAuthenticated(under: captured)
         // Checked before a balanced or keyed send reads the topic.
@@ -71,13 +69,16 @@ extension IggyClient {
         let size = try Batch.sendSize(streamID: streamID, topicID: topicID, partitioning: .partition(initial.partitionID), messages: outgoing)
         let makeBody: @Sendable (UInt32) -> WriteBody = { partitionID in
             let partition = Partitioning.partition(partitionID)
-            return WriteBody.encodedOnce(size: size, producerClosed: producerClosed) {
+            return WriteBody.encodedOnce(size: size, beforeWrite: beforeWrite) {
                 try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
             }
         }
         let body = try await sendWithPartitionContext(
             streamID: streamID, topicID: topicID, partitioning: partitioning, initialPartition: initial.partitionID,
             initialCount: initial.partitionsCount, makeBatch: makeBody, lineage: lineage)
+        if initial.refreshStale {
+            refreshPartitionCountInBackground(streamID: streamID, topicID: topicID, lineage: lineage)
+        }
         // The batch committed once the reply arrived. An unreadable
         // confirmation must not make a retrying caller write it twice.
         return (try? Responses.sendConfirmations(body[...])) ?? SendMessagesResponse()
@@ -536,29 +537,43 @@ extension IggyClient {
 
     private func resolvePartition(
         _ partitioning: Partitioning, streamID: Identifier, topicID: Identifier, lineage: UInt64
-    ) async throws -> (partitionID: UInt32, partitionsCount: UInt32?) {
+    ) async throws -> (partitionID: UInt32, partitionsCount: UInt32?, refreshStale: Bool) {
         switch partitioning {
         case .partition(let partitionID):
-            return (partitionID, nil)
+            return (partitionID, nil, false)
         case .balanced:
-            let count = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
-            return (core.groupState.nextBalancedPartition(.init(stream: streamID, topic: topicID), partitionCount: count), count)
+            let resolved = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
+            return (
+                core.groupState.nextBalancedPartition(.init(stream: streamID, topic: topicID), partitionCount: resolved.count),
+                resolved.count, resolved.refreshStale
+            )
         case .messagesKey(let key):
-            let count = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
-            return (XXH32.hash(key) % count, count)
+            let resolved = try await partitionCount(streamID: streamID, topicID: topicID, lineage: lineage)
+            return (XXH32.hash(key) % resolved.count, resolved.count, resolved.refreshStale)
         }
     }
 
     /// The topic's partition count, cached by the topic read for up to
     /// ``ConsumerGroupState/partitionCountTTL`` so a send does not pay a
-    /// metadata round trip per batch. Concurrent sends on an expired or
-    /// missing entry share one topic refresh.
-    private func partitionCount(streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> UInt32 {
+    /// metadata round trip per batch. Once the TTL expires, callers keep
+    /// serving the cached count while one background refresh updates it; the
+    /// partition route lookup still checks `partitionsCount` and triggers a
+    /// re-pick if the topic was recreated. Concurrent sends on a missing or
+    /// invalidated entry share one topic refresh.
+    private func partitionCount(streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> (count: UInt32, refreshStale: Bool) {
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
         let state = core.groupState
         let count: UInt32
-        if let cached = state.partitionCount(key) {
-            count = cached
+        var refreshStale = false
+        if let cached = state.cachedPartitionCount(key) {
+            if cached.isStale {
+                if core.pollRouter.hasSeenCluster {
+                    refreshPartitionCountInBackground(streamID: streamID, topicID: topicID, lineage: lineage)
+                } else {
+                    refreshStale = true
+                }
+            }
+            count = cached.count
         } else {
             count = try await state.withTopicRefresh(key, lineage: lineage) { [self] in
                 if let cached = state.partitionCount(key) { return cached }
@@ -568,7 +583,22 @@ extension IggyClient {
         guard count > 0 else {
             throw IggyError(.topicIdNotFound, context: "topic \(topicID) in stream \(streamID)")
         }
-        return count
+        return (count, refreshStale)
+    }
+
+    private func refreshPartitionCountInBackground(streamID: Identifier, topicID: Identifier, lineage: UInt64) {
+        let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
+        let state = core.groupState
+        guard state.beginBackgroundRefresh(key, lineage: lineage) else {
+            return
+        }
+        Task { [self] in
+            defer { state.endBackgroundRefresh(key, lineage: lineage) }
+            _ = try? await state.withTopicRefresh(key, lineage: lineage) { [self] in
+                if let fresh = state.partitionCount(key) { return fresh }
+                return try await getTopic(streamID: streamID, topicID: topicID, lineage: lineage)?.partitionsCount ?? 0
+            }
+        }
     }
 
     // MARK: Consumer-group polling

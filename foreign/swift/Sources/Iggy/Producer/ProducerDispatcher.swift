@@ -77,7 +77,7 @@ struct QueuedBatch: Sendable {
         }
         let latest = max(latestTimestamp, other.latestTimestamp)
         let earliest = min(earliestTimestamp, other.earliestTimestamp)
-        return latest < earliest || latest - earliest <= Batch.maxTimestampDelta
+        return Batch.fitsTimestampSpan(earliest: earliest, latest: latest)
     }
 }
 
@@ -137,11 +137,7 @@ final class ProducerDispatcher: Sendable {
         }
         try partitioning?.validate()
         let batch = QueuedBatch(streamID: streamID, topicID: topicID, messages: messages, partitioning: partitioning, lineage: lineage)
-        guard batch.latestTimestamp < batch.earliestTimestamp || batch.latestTimestamp - batch.earliestTimestamp <= Batch.maxTimestampDelta else {
-            throw IggyError(
-                .invalidMessageTimestampDelta,
-                context: "delta \(batch.latestTimestamp - batch.earliestTimestamp) microseconds exceeds the per-batch limit")
-        }
+        try Batch.validateTimestampSpan(earliest: batch.earliestTimestamp, latest: batch.latestTimestamp)
         // A merged request is at most this large, so no single batch may be.
         guard batch.sizeBytes <= QueuedBatch.maxRequestBytes else {
             throw IggyError(.backgroundSendBufferOverflow, context: "a batch of \(batch.sizeBytes) bytes exceeds a request")

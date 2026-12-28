@@ -3115,6 +3115,130 @@ struct MessagingTests {
         #expect(Set(requests.map(\.requestID)).count == 1)
     }
 
+    /// A clustered send reusing the coordinator connection must not be cut by
+    /// `disconnectTransport`: teardown waits for active reuse writes before
+    /// closing the socket so no spurious `operationUncertain` occurs.
+    @Test func coordinatorReuseSendIsNotCutByDisconnectTransport() async throws {
+        let primary = try await FakeVSRServer.started()
+        let backup = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await primary.stop()
+                await backup.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([primary.address, backup.address], leaderIndex: 0)
+        let sendEntered = AsyncSemaphore(permits: 0)
+        let releaseSend = AsyncSemaphore(permits: 0)
+        await primary.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata:
+                return .ok(roster)
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, partitionsCount: 1, primaryReplica: 0))
+            case .sendMessages:
+                sendEntered.release(1)
+                _ = try? await releaseSend.acquire(1, deadline: .now + .seconds(3))
+                return .committed([], commit: 1)
+            default:
+                return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        let client = try await connectedClient(primary, heartbeat: .zero, requestTimeout: .seconds(3))
+        defer { Task { await client.shutdown() } }
+        // Disable reconnection so cutting the socket would surface as operationUncertain.
+        let sending = Task {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["one"])
+        }
+        try #require(await sendEntered.acquire(1, deadline: .now + .seconds(3)))
+        let tearingDown = Task { await client.core.disconnectTransport() }
+        // Give teardown a chance to reach the reuse-write drain wait.
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await primary.openConnectionCount == 1, "disconnectTransport closed the socket while a reuse write was in flight")
+        releaseSend.release(1)
+
+        _ = try await sending.value
+        await tearingDown.value
+    }
+
+    /// A failed coordinator ping when the heartbeat window elapses must not
+    /// fail a fresh clustered send to a healthy partition primary.
+    @Test func failedCoordinatorPingDoesNotFailFreshClusteredSend() async throws {
+        let primary = try await FakeVSRServer.started()
+        let coordinator = try await Self.coordinator(routingTo: primary)
+        defer {
+            Task {
+                await coordinator.stop()
+                await primary.stop()
+            }
+        }
+        let failPings = Locked(false)
+        await coordinator.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata:
+                return .ok(FakeVSRServer.rosterBody([coordinator.address, primary.address]))
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, partitionsCount: 1, primaryReplica: 1))
+            case .ping where failPings.withLock({ $0 }):
+                return .status(IggyErrorCode.invalidCommand.rawValue)
+            default:
+                return FakeVSRServer.defaultReply(request, address: coordinator.address)
+            }
+        }
+        let client = try await connectedClient(coordinator, heartbeat: .milliseconds(40), requestTimeout: .seconds(2))
+        defer { Task { await client.shutdown() } }
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["warm"])
+        failPings.withLock { $0 = true }
+        try await Task.sleep(for: .milliseconds(60))
+
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["fresh"])
+        #expect(await requests(primary, .sendMessages).count == 2)
+    }
+
+    /// When the 30-second partition count TTL expires, keyed and balanced sends
+    /// serve the stale cached count immediately without waiting on `getTopic`
+    /// while refreshing the cache in the background.
+    @Test func stalePartitionCountServesCachedCountAndRefreshesInBackground() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topicLookupStarted = AsyncSemaphore(permits: 0)
+        let releaseTopicLookup = AsyncSemaphore(permits: 0)
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getTopic:
+                topicLookupStarted.release(1)
+                _ = try? await releaseTopicLookup.acquire(1, deadline: .now + .seconds(3))
+                return .ok(FakeVSRServer.topicBody(contexts: [FakeVSRServer.routeContext, FakeVSRServer.routeContext]))
+            case .getPartitionRoute:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, partitionsCount: 2))
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await connectedClient(server, heartbeat: .zero, requestTimeout: .seconds(3))
+        defer { Task { await client.shutdown() } }
+
+        // Seed an expired (31s old) partition count cache entry.
+        let key = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
+        let partitions = (UInt32(0)..<2).map { id in
+            Partition(
+                id: id, createdAt: .zero, segmentsCount: 1, currentOffset: 0, sizeBytes: 0, messagesCount: 0,
+                context: FakeVSRServer.routeContext)
+        }
+        client.core.groupState.setTopicPartitions(key, partitions: partitions, now: .now - .seconds(31))
+
+        // Send completes immediately even while the background getTopic is held!
+        let started = ContinuousClock.now
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .balanced, messages: ["fast"])
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed < .milliseconds(500), "send blocked on expired partition count refresh (\(elapsed))")
+
+        // Background getTopic was kicked off and refreshes the cache once released.
+        try #require(await topicLookupStarted.acquire(1, deadline: .now + .seconds(2)))
+        releaseTopicLookup.release(1)
+        #expect(await eventually { client.core.groupState.partitionCount(key) == 2 })
+    }
+
     private static func decodedSentPartition(_ request: FakeVSRServer.Request) -> UInt32 {
         (try? RawRequest.sendTarget(request.payload).partitionID) ?? 0
     }

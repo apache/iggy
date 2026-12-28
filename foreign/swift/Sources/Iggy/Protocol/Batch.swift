@@ -235,6 +235,23 @@ enum Batch {
         return writer.bytes
     }
 
+    /// Whether `[earliest, latest]` fits in a single batch's 32-bit
+    /// microsecond timestamp delta (an empty range where `latest < earliest`
+    /// always fits).
+    static func fitsTimestampSpan(earliest: UInt64, latest: UInt64) -> Bool {
+        latest < earliest || latest - earliest <= maxTimestampDelta
+    }
+
+    /// Validates that `[earliest, latest]` fits within ``maxTimestampDelta``,
+    /// throwing ``IggyErrorCode/invalidMessageTimestampDelta`` otherwise.
+    static func validateTimestampSpan(earliest: UInt64, latest: UInt64) throws {
+        guard fitsTimestampSpan(earliest: earliest, latest: latest) else {
+            throw IggyError(
+                .invalidMessageTimestampDelta,
+                context: "delta \(latest - earliest) microseconds exceeds the per-batch limit")
+        }
+    }
+
     /// The size of the body of a send request, after the checks of
     /// ``encodeSend(streamID:topicID:partitioning:messages:)`` that need no
     /// encoding, so a send is refused or waits before its batch is copied
@@ -248,11 +265,13 @@ enum Batch {
         guard headerSize + blobLength <= UInt32.max else {
             throw IggyError(.tooBigMessagePayload, context: "batch exceeds the frame size limit")
         }
-        let originTimestamp = messages.lazy.map(\.originTimestamp).min() ?? 0
-        for message in messages where message.originTimestamp - originTimestamp > maxTimestampDelta {
-            throw IggyError(
-                .invalidMessageTimestampDelta, context: "delta \(message.originTimestamp - originTimestamp) microseconds exceeds the per-batch limit")
+        var earliest = UInt64.max
+        var latest = UInt64.min
+        for message in messages {
+            earliest = min(earliest, message.originTimestamp)
+            latest = max(latest, message.originTimestamp)
         }
+        try validateTimestampSpan(earliest: earliest, latest: latest)
         return 4 + metadataLength + headerSize + blobLength
     }
 

@@ -73,10 +73,10 @@ private struct CancellingConnector: IggyConnector {
             try await base.exchange(frame, timeout: timeout, cancellation: cancellation)
         }
 
-        func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, outcome: RetryOutcome?) async throws -> RawFrame {
+        func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame {
             let phase = cancel.exchange(nil)
             if phase == .beforeWrite { withUnsafeCurrentTask { $0?.cancel() } }
-            let reply = try await base.exchange(frame, timeout: timeout, cancellation: cancellation, outcome: outcome)
+            let reply = try await base.exchange(frame, timeout: timeout, cancellation: cancellation, beforeWrite: beforeWrite)
             if phase == .afterReply { withUnsafeCurrentTask { $0?.cancel() } }
             return reply
         }
@@ -2276,7 +2276,7 @@ struct ClientTransportTests {
         let reservation = try await client.core.retainedWrites.reserve(bytes: frame.bytes.count, deadline: .now + .seconds(1))
         _ = client.core.retainedWrites.retain(
             RetainedWrites.Write(
-                request: frame, code: CommandCode.deleteStream.rawValue, payload: payload, context: .empty, lane: .metadata, reservation: reservation),
+                request: frame, code: CommandCode.deleteStream.rawValue, context: .empty, lane: .metadata, reservation: reservation),
             cause: IggyError(.disconnected))
 
         await expectCode(.operationNotRetained) { try await client.resolveOperation(UInt128Value(frame.requestID), timeout: .seconds(2)) }
@@ -2551,7 +2551,7 @@ struct ClientTransportTests {
         let kept = try VSRFrame.encodeRequest(session: &replaced, code: CommandCode.sendMessages.rawValue, payload: payload)
         _ = writes.retain(
             RetainedWrites.Write(
-                request: kept, code: CommandCode.sendMessages.rawValue, payload: payload, context: FakeVSRServer.routeContext, lane: lane,
+                request: kept, code: CommandCode.sendMessages.rawValue, context: FakeVSRServer.routeContext, lane: lane,
                 reservation: try await writes.reserve(bytes: kept.bytes.count, deadline: .now + .seconds(1))),
             cause: IggyError(.disconnected))
         await expectCode(.laneBlocked) { _ = try await send() }

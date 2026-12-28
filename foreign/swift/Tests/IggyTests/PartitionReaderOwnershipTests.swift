@@ -603,4 +603,264 @@ struct PartitionReaderOwnershipTests {
         await client.shutdown()
         await server.stop()
     }
+
+    /// When a partition is stopped (with a valid prefix buffered before a bad
+    /// record) and a session change requires ownership verification, `holds()`
+    /// must verify the stopped partition without spinning the reader actor and
+    /// still deliver the valid prefix before the stop error.
+    @Test func holdsDoesNotSpinOnStoppedPartitionAfterSessionChangeAndDeliversPrefix() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 6], undecodable: [2])
+        topic.installOwner(1)
+        await serve(server, topic: topic)
+        let client = try await signedInClient(server)
+        let consumer = try client.consumerGroup(
+            name: "group", streamID: 1, topicID: 2,
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first,
+                pollOptions: PollOptions(count: 4, maxWait: .milliseconds(50), commit: .manual),
+                pollingRetryInterval: .milliseconds(20)))
+        try await consumer.initialize()
+        // Wait until the reader isolates the undecodable offset 2 and stops partition 1.
+        let first = try #require(try await consumer.next())
+        #expect(first.message.offset == 0)
+        // Offset 1 is buffered inside consumer while offset 2 stops partition 1 on the reader.
+        try await changeSession(of: client, topic, owner: 3)
+
+        let second = try #require(try await consumer.next())
+        #expect(second.message.offset == 1, "valid prefix before undecodable record was lost after session change")
+        let stopError = await #expect(throws: ReadError.self) {
+            _ = try await consumer.next()
+        }
+        #expect(stopError?.stopsPartition == true)
+        #expect(stopError?.offset == 2)
+        #expect(stopError?.skip != nil)
+
+        await consumer.shutdown()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A stop error for partition `p` queued behind held batches of `p` must
+    /// wait until those batches are verified and delivered instead of
+    /// overtaking them.
+    @Test func stopErrorDoesNotOvertakeHeldBatchesAfterSessionChange() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 8], undecodable: [3])
+        topic.installOwner(1)
+        let holdVerify = Locked(false)
+        let verifyWaiting = AsyncSemaphore(permits: 0)
+        let releaseVerify = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.getConsumerOffset.rawValue, holdVerify.withLock({ $0 }) {
+                verifyWaiting.release(1)
+                _ = try? await releaseVerify.acquire(1, deadline: .now + .seconds(3))
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await client.reader(
+            streamID: 1, topicID: 2, consumer: .group(3),
+            configuration: ReaderConfiguration(
+                start: .next, options: PollOptions(count: 4, maxWait: .milliseconds(200), commit: .manual),
+                retryInterval: readerRetryInterval))
+        // First read fetches [0..3], isolation splits valid [0], [1], [2] and stops at 3.
+        let b0 = try #require(try await reader.next())
+        #expect(b0.messages.map(\.offset) == [0])
+        // Let the reader isolate offsets 1, 2 and queue the stop error for offset 3.
+        #expect(await eventually { await requests(server, .pollMessagesDeferred).count >= 4 })
+
+        holdVerify.withLock { $0 = true }
+        try await changeSession(of: client, topic, owner: 3)
+
+        let nextBatch = Task { try await reader.next() }
+        try #require(await verifyWaiting.acquire(1, deadline: .now + .seconds(3)))
+        releaseVerify.release(1)
+        holdVerify.withLock { $0 = false }
+
+        let b1 = try #require(try await nextBatch.value)
+        #expect(b1.messages.map(\.offset) == [1], "stop error overtook held batch [1]")
+        let b2 = try #require(try await reader.next())
+        #expect(b2.messages.map(\.offset) == [2], "stop error overtook held batch [2]")
+        let stopError = await #expect(throws: ReadError.self) {
+            _ = try await reader.next()
+        }
+        #expect(stopError?.stopsPartition == true)
+        #expect(stopError?.offset == 3)
+        let skip = try #require(stopError?.skip)
+        try await reader.seek(partitionID: 1, to: skip)
+        let afterSkip = try #require(try await reader.next())
+        #expect(afterSkip.messages.map(\.offset) == [4, 5, 6, 7])
+
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// An uncertain commit whose store actually landed on the server must be
+    /// recognized as this reader's own possible offset after a new session so
+    /// already-delivered messages are not replayed.
+    @Test func uncertainCommitIsNotTreatedAsExternalProgressAfterNewSession() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 10])
+        topic.installOwner(1)
+        let loseFirstStore = Locked(true)
+        let failBindOnce = Locked(false)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.storeConsumerOffset.rawValue, loseFirstStore.exchange(false) {
+                // Server persists the store, drops the connection, and ends the old session
+                // so the commit fails as transientNotCommitted.
+                _ = await topic.reply(to: request)
+                failBindOnce.withLock { $0 = true }
+                return .close
+            }
+            if request.code == CommandCode.bindSession.rawValue, failBindOnce.exchange(false) {
+                return .status(IggyErrorCode.unauthenticated.rawValue)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual)
+        let b0 = try #require(try await reader.next())
+        #expect(b0.messages.map(\.offset) == [0, 1])
+        let b1 = try #require(try await reader.next())
+        #expect(b1.messages.map(\.offset) == [2, 3])
+        let b2 = try #require(try await reader.next())
+        #expect(b2.messages.map(\.offset) == [4, 5])
+
+        let checkpoint = try #require(b2.checkpoint)
+        await expectCode(.transientNotCommitted) {
+            try await reader.commit(checkpoint)
+        }
+        #expect(topic.stored[1] == 5)
+
+        // New session: verifyOwnership checks server stored offset (5) and must
+        // recognize it as our own uncertain commit rather than external progress.
+        topic.installOwner(3)
+        let b3 = try #require(try await reader.next())
+        #expect(b3.messages.map(\.offset) == [6, 7], "reader replayed [4, 5] after treating its own uncertain commit as external progress")
+
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// Ownership verifications after a session change must run concurrently
+    /// across partitions and release each partition as soon as its own lookup
+    /// completes rather than stalling all partitions for N*RTT.
+    @Test func ownershipVerificationRunsConcurrentlyAndReleasesFastPartitionFirst() async throws {
+        let server = try await FakeVSRServer.started()
+        let parts: [UInt32] = [1, 2, 3, 4, 5, 6]
+        let topic = FakeTopic(ends: Dictionary(uniqueKeysWithValues: parts.map { ($0, UInt64(6)) }), assignment: parts)
+        topic.installOwner(1)
+        let delayLookups = Locked(false)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.getConsumerOffset.rawValue, delayLookups.withLock({ $0 }) {
+                let target = try? RawRequest.consumerTarget(request.payload)
+                let delay: Duration = target?.partitionID == 1 ? .milliseconds(5) : .milliseconds(120)
+                try? await Task.sleep(for: delay)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual)
+        // Drain at least one batch per partition so every partition has prior ownership state.
+        var seen: Set<UInt32> = []
+        while seen.count < parts.count {
+            let batch = try #require(try await reader.next())
+            seen.insert(batch.partitionID)
+        }
+
+        delayLookups.withLock { $0 = true }
+        try await changeSession(of: client, topic, owner: 3)
+
+        let started = ContinuousClock.now
+        let firstAfterReconnect = try #require(try await reader.next())
+        let firstElapsed = ContinuousClock.now - started
+        // Partition 1 has a 5ms lookup while others take 120ms; concurrent verification
+        // releases partition 1 without waiting for the slower lookups.
+        #expect(firstAfterReconnect.partitionID == 1)
+        #expect(firstElapsed < .milliseconds(100), "fast partition waited \(firstElapsed) behind slower ownership lookups")
+
+        var seenAfter: Set<UInt32> = [firstAfterReconnect.partitionID]
+        while seenAfter.count < parts.count {
+            let batch = try #require(try await reader.next())
+            seenAfter.insert(batch.partitionID)
+        }
+        let totalElapsed = ContinuousClock.now - started
+        // Sequential 5 * 120ms would take >= 600ms; concurrent should finish well under 450ms.
+        #expect(totalElapsed < .milliseconds(450), "ownership verifications ran sequentially (\(totalElapsed))")
+
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// An explicit `commit()` under `.auto` must throw the ownership refusal
+    /// on external progress just like under `.manual`, instead of returning
+    /// quietly like a background auto-flush.
+    @Test func explicitCommitUnderAutoPolicyThrowsOnExternalProgress() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 2])
+        topic.installOwner(1)
+        let refuseStore = Locked(false)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.storeConsumerOffset.rawValue, refuseStore.exchange(false) {
+                return .status(IggyErrorCode.consumerGroupPartitionNotOwned.rawValue)
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(
+            client, commit: .auto(AutoCommit(interval: unendingCommitInterval, after: .marked)))
+        let batch = try #require(try await reader.next())
+        let checkpoint = try #require(batch.checkpoint)
+
+        topic.store(7, for: 1)
+        topic.installOwner(2)
+        refuseStore.withLock { $0 = true }
+
+        await expectCode(.consumerGroupPartitionNotOwned) {
+            try await reader.commit(checkpoint)
+        }
+
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A `.next` read on a partition whose log starts above 0 (due to
+    /// retention) with no stored offset on the server must not mistake `nil`
+    /// for external progress after a reconnect and replay messages.
+    @Test func nextReadWithRetentionAndNoStoredOffsetDoesNotReplayAfterReconnect() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 20])
+        topic.installOwner(1)
+        let firstFetch = Locked(true)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.fetchMessages.rawValue, firstFetch.exchange(false) {
+                // Simulate log retention starting at offset 10 while server has no stored offset.
+                let context = PartitionContext(
+                    incarnation: FakeVSRServer.routeContext.incarnation, ownerGeneration: 1,
+                    metadataOp: FakeVSRServer.routeContext.metadataOp)
+                let section = FakeVSRServer.FetchedSection(
+                    partitionID: 1, offsets: [10, 11], nextOffset: 12, currentOffset: 19, context: context)
+                return .ok(FakeVSRServer.fetchedBody([section]))
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual, start: .next)
+        let b0 = try #require(try await reader.next())
+        #expect(b0.messages.map(\.offset) == [10, 11])
+
+        // Reconnect while stored offset is still nil on the server.
+        try await changeSession(of: client, topic, owner: 3)
+        let b1 = try #require(try await reader.next())
+        #expect(b1.messages.map(\.offset) == [12, 13], "reader replayed messages when retention started above 0 with nil stored offset")
+
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
 }

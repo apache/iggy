@@ -33,6 +33,16 @@ struct RawFrame: Sendable {
     let body: [UInt8]
 }
 
+/// Checked on the connection's event loop right before a frame is written.
+/// Returning an error refuses the write locally without putting bytes on the
+/// wire.
+typealias PreWriteFence = @Sendable () -> IggyError?
+
+/// Thrown when a ``PreWriteFence`` refuses a frame before it is written.
+struct PreWriteRefusalError: Error {
+    let error: IggyError
+}
+
 /// A transport that carries consensus frames to one endpoint, as `MuxLink` in
 /// the Rust SDK.
 ///
@@ -74,7 +84,7 @@ protocol IggyConnection: AnyObject, Sendable {
     /// session of the connection before its reply. It also closes when the
     /// peer went silent, see ``ExchangeHandler``.
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame
-    func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, outcome: RetryOutcome?) async throws -> RawFrame
+    func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame
     /// Ends the deferred requests in flight as lost, because the session that
     /// they read for ended. The committing ones go on unless `committing` is
     /// set, as the server answers them once, and so do all other requests.
@@ -100,8 +110,8 @@ extension IggyConnection {
         try await exchange(frame, timeout: timeout, cancellation: nil)
     }
 
-    func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, outcome: RetryOutcome?) async throws -> RawFrame {
-        if outcome?.producerStopped == true { throw IggyError(.producerClosed) }
+    func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame {
+        if let refusal = beforeWrite?() { throw PreWriteRefusalError(error: refusal) }
         return try await exchange(frame, timeout: timeout, cancellation: cancellation)
     }
 }
@@ -274,41 +284,41 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     }
 
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame {
-        try await exchange(frame, timeout: timeout, cancellation: cancellation, outcome: nil)
+        do {
+            return try await exchange(frame, timeout: timeout, cancellation: cancellation, beforeWrite: nil)
+        } catch is CancelledBeforeWriteError {
+            throw CancellationError()
+        }
     }
 
     func exchange(
-        _ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, outcome: RetryOutcome?
+        _ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
     ) async throws -> RawFrame {
-        do {
-            if Task.isCancelled {
-                throw CancelledBeforeWriteError()
-            }
-            let deadline = ContinuousClock.now + timeout
-            try await Self.take(capacity, until: deadline) { "\(Self.maxRequestsInFlight) requests waited on the connection for \(timeout)" }
-            defer { capacity.release(1) }
-            // The place goes back once the frame is written, not when its caller
-            // leaves: a frame cannot be taken back from the socket.
-            try await Self.take(queuedWrites, until: deadline) { "\(Self.maxQueuedWrites) frames waited to be written for \(timeout)" }
-            let request = PendingRequest(frame, cancellation: cancellation)
-            let channel = self.channel
-            let handler = self.handler
-            let queuedWrites = self.queuedWrites
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (caller: CheckedContinuation<RawFrame, Error>) in
-                    channel.eventLoop.execute {
-                        handler.send(request, frame, timeout: deadline - .now, on: channel, outcome: outcome, replyTo: caller) {
-                            queuedWrites.release(1)
-                        }
+        if Task.isCancelled {
+            throw CancelledBeforeWriteError()
+        }
+        let deadline = ContinuousClock.now + timeout
+        try await Self.take(capacity, until: deadline) { "\(Self.maxRequestsInFlight) requests waited on the connection for \(timeout)" }
+        defer { capacity.release(1) }
+        // The place goes back once the frame is written, not when its caller
+        // leaves: a frame cannot be taken back from the socket.
+        try await Self.take(queuedWrites, until: deadline) { "\(Self.maxQueuedWrites) frames waited to be written for \(timeout)" }
+        let request = PendingRequest(frame, cancellation: cancellation)
+        let channel = self.channel
+        let handler = self.handler
+        let queuedWrites = self.queuedWrites
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (caller: CheckedContinuation<RawFrame, Error>) in
+                channel.eventLoop.execute {
+                    handler.send(request, frame, timeout: deadline - .now, on: channel, beforeWrite: beforeWrite, replyTo: caller) {
+                        queuedWrites.release(1)
                     }
                 }
-            } onCancel: {
-                channel.eventLoop.execute {
-                    handler.cancel(request, on: channel)
-                }
             }
-        } catch is CancelledBeforeWriteError where outcome == nil {
-            throw CancellationError()
+        } onCancel: {
+            channel.eventLoop.execute {
+                handler.cancel(request, on: channel)
+            }
         }
     }
 
@@ -442,7 +452,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
     /// Writes a request and arms the deadline of its reply. `written` runs
     /// once the frame left for the socket, or once it never will.
     func send(
-        _ request: PendingRequest, _ frame: [UInt8], timeout: Duration, on channel: Channel, outcome: RetryOutcome? = nil,
+        _ request: PendingRequest, _ frame: [UInt8], timeout: Duration, on channel: Channel, beforeWrite: PreWriteFence? = nil,
         replyTo caller: CheckedContinuation<RawFrame, Error>,
         written: @escaping @Sendable () -> Void
     ) {
@@ -473,8 +483,8 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             refuse(IggyError(.invalidCommand, context: "request \(request.id) already waits for its reply on this connection"))
             return
         }
-        if outcome?.producerStopped == true {
-            refuse(IggyError(.producerClosed))
+        if let refusal = beforeWrite?() {
+            refuse(PreWriteRefusalError(error: refusal))
             return
         }
         writes += 1

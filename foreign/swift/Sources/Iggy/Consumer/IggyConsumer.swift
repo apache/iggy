@@ -213,7 +213,8 @@ public actor IggyConsumer: AsyncSequence {
     /// waits for its end, as ``PartitionReader/close()`` describes. Once
     /// running handlers finish or the drain timeout expires, ``commit(_:)``
     /// and ``mark(_:)`` fail with ``IggyErrorCode/invalidCommand``. A handler
-    /// that calls shutdown does not wait for itself. Its message can replay
+    /// that calls shutdown from the handler task or tasks it creates (not
+    /// detached tasks) does not wait for itself. Its message can replay
     /// under ``CommitAfter/processing`` if the final store precedes its return.
     /// Other callers wait for the same shutdown. Failures are logged.
     public func shutdown() async {
@@ -313,11 +314,13 @@ public actor IggyConsumer: AsyncSequence {
 
     /// Hands over a message that ``hold()`` left, without a wait. Never runs
     /// at the same time as ``hold()`` or ``next()``.
-    func takeHeld() async -> ReceivedMessage? {
+    func takeHeld() async throws -> ReceivedMessage? {
         guard !isShutDown, let held = buffer, bufferIndex < held.messages.count else {
             return nil
         }
-        if let reader, (try? await reader.holds(held)) != true {
+        if let reader, try await !reader.holds(held) {
+            buffer = nil
+            bufferIndex = 0
             return nil
         }
         // A seek or shutdown can have arrived while checking `reader.holds`.

@@ -310,6 +310,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
       - name: Check typos
         uses: crate-ci/typos@v1.53.0
 

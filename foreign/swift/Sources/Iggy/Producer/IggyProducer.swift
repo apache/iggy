@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import Atomics
 import Logging
+import NIOConcurrencyHelpers
 
 /// Appends messages to one topic of one stream, a port of `IggyProducer` in
 /// the Rust SDK as it was before its client gained operation lanes. The Rust
@@ -133,17 +133,19 @@ public final class IggyProducer: Sendable {
     /// lands, while no further lookup or create runs after shutdown begins. A
     /// direct send in progress is not waited for: a request already written
     /// finishes, and any request not yet started (including the first chunk
-    /// during linger or retry pauses) fails with
-    /// ``IggyErrorCode/producerClosed``.
+    /// during topic discovery, linger or retry pauses) throws
+    /// ``ProducerSendError`` with ``ProducerSendError/cause`` set to
+    /// ``IggyErrorCode/producerClosed``. A send started after shutdown throws
+    /// a plain ``IggyError`` with ``IggyErrorCode/producerClosed``.
     public func shutdown() async {
-        let first = !core.closed.exchange(true, ordering: .relaxed)
+        let first = core.markClosed()
         if first { core.shutdownSignal.release(.max) }
         await dispatcher?.shutdown()
         await core.shutdown()
     }
 
     private func checkOpen() throws {
-        if core.closed.load(ordering: .relaxed) {
+        if core.isClosed {
             throw IggyError(.producerClosed)
         }
     }
@@ -152,7 +154,9 @@ public final class IggyProducer: Sendable {
 extension IggyClient {
     /// A producer for the stream and topic. Building it never talks to the
     /// server; ``IggyProducer/initialize()`` does. Throws
-    /// ``IggyErrorCode/invalidConfiguration`` for a negative option.
+    /// ``IggyErrorCode/invalidConfiguration`` for an option out of range, or
+    /// ``IggyErrorCode/invalidKeyValueLength`` for a
+    /// ``Partitioning/messagesKey(_:)`` outside 1 to 255 bytes.
     public func producer(
         streamID: Identifier, topicID: Identifier, configuration: ProducerConfiguration = ProducerConfiguration()
     ) throws -> IggyProducer {
@@ -180,10 +184,27 @@ actor ProducerCore: ProducerCoreBackend {
     /// A request when chunking is disabled carries at most this many messages.
     static let maxBatchLength = 1_000_000
 
-    /// Set when the producer shuts down. A direct send checks it between
-    /// requests.
-    nonisolated let closed = ManagedAtomic(false)
+    /// Set when the producer shuts down. A direct send checks it off the
+    /// producer actor between requests and right before writing on the wire.
+    private nonisolated let closed = NIOLockedValueBox(false)
     nonisolated let shutdownSignal = AsyncSemaphore(permits: 0)
+
+    nonisolated var isClosed: Bool {
+        closed.withLockedValue { $0 }
+    }
+
+    nonisolated func markClosed() -> Bool {
+        closed.withLockedValue { closed in
+            if closed { return false }
+            closed = true
+            return true
+        }
+    }
+
+    nonisolated var preWriteFence: PreWriteFence {
+        let closed = closed
+        return { closed.withLockedValue { $0 } ? IggyError(.producerClosed) : nil }
+    }
 
     private let client: IggyClient
     private let configuration: ProducerConfiguration
@@ -252,7 +273,7 @@ actor ProducerCore: ProducerCoreBackend {
                 try checkOpen()
                 logger.info("Creating the stream", metadata: ["stream": "\(name)"])
                 do {
-                    _ = try await client.createStream(name: name, lineage: lineage, producerClosed: closed)
+                    _ = try await client.createStream(name: name, lineage: lineage, beforeWrite: preWriteFence)
                 } catch let error as IggyError where error.code == .streamNameAlreadyExists {
                     logger.info("The stream was created by someone else", metadata: ["stream": "\(name)"])
                 }
@@ -277,7 +298,7 @@ actor ProducerCore: ProducerCoreBackend {
                     maxTopicSize: configuration.topicMaxSize == .serverDefault ? nil : configuration.topicMaxSize,
                     durability: configuration.topicDurability)
                 do {
-                    _ = try await client.createTopic(streamID: streamID, name: name, options: options, lineage: lineage, producerClosed: closed)
+                    _ = try await client.createTopic(streamID: streamID, name: name, options: options, lineage: lineage, beforeWrite: preWriteFence)
                 } catch let error as IggyError where error.code == .topicNameAlreadyExists {
                     logger.info("The topic was created by someone else", metadata: ["stream": "\(streamID)", "topic": "\(name)"])
                 }
@@ -294,7 +315,7 @@ actor ProducerCore: ProducerCoreBackend {
     }
 
     private nonisolated func checkOpen() throws {
-        if closed.load(ordering: .relaxed) {
+        if isClosed {
             throw IggyError(.producerClosed)
         }
     }
@@ -387,7 +408,7 @@ actor ProducerCore: ProducerCoreBackend {
             let timestamp = messages[end].originTimestamp.microseconds
             let nextEarliest = min(earliest, timestamp)
             let nextLatest = max(latest, timestamp)
-            if end > start, bytes + size > budget || nextLatest - nextEarliest > Batch.maxTimestampDelta {
+            if end > start, bytes + size > budget || !Batch.fitsTimestampSpan(earliest: nextEarliest, latest: nextLatest) {
                 break
             }
             bytes += size
@@ -439,7 +460,7 @@ actor ProducerCore: ProducerCoreBackend {
             do {
                 return try await client.sendMessages(
                     streamID: streamID, topicID: topicID, partitioning: partitioning, messages: &messages, lineage: lineage,
-                    producerClosed: directOptions == nil ? nil : closed)
+                    beforeWrite: directOptions == nil ? nil : preWriteFence)
             } catch let error as IggyError {
                 if Self.stopsSendRetries(error) {
                     logger.error("Send stopped", metadata: ["stream": "\(streamID)", "topic": "\(topicID)", "error": "\(error)"])
@@ -541,7 +562,7 @@ actor ProducerCore: ProducerCoreBackend {
     /// one subscription.
     private func subscribeEvents() async {
         let events = await client.events
-        guard !closed.load(ordering: .relaxed) else {
+        guard !isClosed else {
             return
         }
         eventsTask?.cancel()

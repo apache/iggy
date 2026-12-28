@@ -397,4 +397,69 @@ struct ConsumerShutdownTests {
         await client.shutdown()
         await server.stop()
     }
+
+    /// When geo `next()` is blocked inside `takeHeld()` (for example in
+    /// `holds()` waiting for sign-in or ownership verification), geo
+    /// `shutdown()` must bound its wait on `reading` by `offsetDrainTimeout`
+    /// and shut down the log consumers instead of hanging indefinitely.
+    @Test func geoConsumerShutdownBoundsReadingLockWaitByOffsetDrainTimeout() async throws {
+        let log = GatedGeoLog()
+        let geo = IggyGeoConsumer(
+            name: "billing", sources: .localOnly, discoveryInterval: .seconds(60),
+            catalog: SingleLogGeoCatalog(log: log), commitsOnRead: false, countsAfterProcessing: true,
+            offsetDrainTimeout: .milliseconds(100), logger: testLogger)
+        try await geo.initialize()
+
+        let reading = Task { try await geo.next() }
+        try #require(await log.takeEntered.acquire(1, deadline: .now + .seconds(2)))
+
+        let started = ContinuousClock.now
+        await geo.shutdown()
+        let elapsed = ContinuousClock.now - started
+
+        #expect(elapsed < .seconds(1), "geo shutdown took \(elapsed) with offsetDrainTimeout=100ms")
+        #expect(await log.shutdownCalled, "geo shutdown did not close log consumer after offsetDrainTimeout")
+
+        log.allowTakeFinish.release(1)
+        _ = try? await reading.value
+    }
+
+    /// `IggyConsumer.takeHeld()` must surface errors thrown by `reader.holds()`
+    /// as a `GeoReadError` instead of dropping them with `try?`, and must not
+    /// swallow another partition's queued failure.
+    @Test func geoConsumerSurfacesTakeHeldVerificationErrorAndPreservesOtherPartitionErrors() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 4, 2: 4], assignment: [1, 2])
+        topic.installOwner(1)
+        let failLookup = Locked(false)
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.getConsumerOffset.rawValue, failLookup.withLock({ $0 }) {
+                return .status(IggyErrorCode.cannotReadMessage.rawValue)
+            }
+            if let fetch = try? request.fetch, fetch.targets.count == 1, fetch.targets[0].partitionID == 1 {
+                return .ok(FakeVSRServer.fetchedBody([FakeVSRServer.FetchedSection(partitionID: 1, status: IggyErrorCode.tieredReadFailed.rawValue)]))
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let local = try client.consumerGroup(
+            name: "group", streamID: 1, topicID: 2,
+            configuration: ConsumerConfiguration(
+                pollingStrategy: .first,
+                pollOptions: PollOptions(count: 2, maxWait: .milliseconds(50), commit: .manual),
+                pollingRetryInterval: .milliseconds(20)))
+        try await local.initialize()
+        // Hold a batch of partition 1 or 2.
+        #expect(try await local.hold() == true)
+        failLookup.withLock { $0 = true }
+        try await changeSession(of: client, topic, owner: 3)
+
+        let thrown = await #expect(throws: ReadError.self) {
+            _ = try await local.takeHeld()
+        }
+        #expect(thrown?.error.code == .cannotReadMessage)
+        await local.shutdown()
+    }
 }

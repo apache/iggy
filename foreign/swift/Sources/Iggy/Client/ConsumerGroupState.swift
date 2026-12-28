@@ -70,6 +70,7 @@ final class ConsumerGroupState: Sendable {
         var assignments: [GroupKey: Assignment] = [:]
         var topics: [TopicKey: TopicPartitions] = [:]
         var refreshes: [RefreshKey: RefreshEntry] = [:]
+        var backgroundRefreshes: Set<RefreshKey> = []
         /// The groups the last sync found this client a member of, so the
         /// heartbeat can sync them again.
         var joinedGroups: Set<GroupKey> = []
@@ -190,6 +191,33 @@ final class ConsumerGroupState: Sendable {
         }
     }
 
+    /// Returns the cached partition count along with whether its TTL has
+    /// expired. Returns nil when missing or explicitly invalidated.
+    func cachedPartitionCount(_ key: TopicKey, now: ContinuousClock.Instant = .now) -> (count: UInt32, isStale: Bool)? {
+        storage.withLockedValue { storage in
+            guard let topic = storage.topics[key], let count = topic.count, let updatedAt = topic.countUpdatedAt else {
+                return nil
+            }
+            return (count, now - updatedAt >= Self.partitionCountTTL)
+        }
+    }
+
+    /// Claims the one background refresh slot for `(key, lineage)` when a
+    /// stale entry expires, so concurrent sends do not spawn duplicate tasks.
+    func beginBackgroundRefresh(_ key: TopicKey, lineage: UInt64) -> Bool {
+        let refreshKey = RefreshKey(topic: key, lineage: lineage)
+        return storage.withLockedValue { storage in
+            storage.backgroundRefreshes.insert(refreshKey).inserted
+        }
+    }
+
+    func endBackgroundRefresh(_ key: TopicKey, lineage: UInt64) {
+        let refreshKey = RefreshKey(topic: key, lineage: lineage)
+        storage.withLockedValue { storage in
+            _ = storage.backgroundRefreshes.remove(refreshKey)
+        }
+    }
+
     /// Coalesces concurrent topic metadata refreshes for the same topic and
     /// lineage so only one metadata read runs when a count is missing or expired.
     func withTopicRefresh(
@@ -247,19 +275,25 @@ final class ConsumerGroupState: Sendable {
     /// they are stale. The cursor stays.
     func invalidateTopic(_ key: TopicKey) {
         storage.withLockedValue { storage in
-            let contexts = storage.topics[key]?.contexts
-            for candidate in storage.topics.keys {
-                if candidate != key {
+            guard let entry = storage.topics[key], entry.count != nil || !entry.contexts.isEmpty else {
+                return
+            }
+            let contexts = entry.contexts
+            var matching: [TopicKey] = [key]
+            if !contexts.isEmpty {
+                for (candidate, cached) in storage.topics where candidate != key && (cached.count != nil || !cached.contexts.isEmpty) {
                     if let stream = key.stream.numericValue, let other = candidate.stream.numericValue, stream != other { continue }
-                    guard let cached = storage.topics[candidate], let contexts,
-                        cached.contexts.contains(where: { id, context in
-                            context.incarnation != 0 && contexts[id]?.incarnation == context.incarnation
-                        })
-                    else { continue }
+                    if cached.contexts.contains(where: { id, context in
+                        context.incarnation != 0 && contexts[id]?.incarnation == context.incarnation
+                    }) {
+                        matching.append(candidate)
+                    }
                 }
-                storage.topics[candidate]?.count = nil
-                storage.topics[candidate]?.countUpdatedAt = nil
-                storage.topics[candidate]?.contexts.removeAll()
+            }
+            for matched in matching {
+                storage.topics[matched]?.count = nil
+                storage.topics[matched]?.countUpdatedAt = nil
+                storage.topics[matched]?.contexts.removeAll()
             }
         }
     }
@@ -269,7 +303,8 @@ final class ConsumerGroupState: Sendable {
     /// topic under two keys, so no single key can be dropped instead.
     func invalidateTopicDiscovery() {
         storage.withLockedValue { storage in
-            for key in storage.topics.keys {
+            let keys = Array(storage.topics.keys)
+            for key in keys {
                 storage.topics[key]?.count = nil
                 storage.topics[key]?.countUpdatedAt = nil
                 storage.topics[key]?.contexts.removeAll()

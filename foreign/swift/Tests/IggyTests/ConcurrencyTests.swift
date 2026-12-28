@@ -338,7 +338,7 @@ struct ConcurrencyTests {
         try session.bind(1)
         let frame = try VSRFrame.encodeRequest(session: &session, code: CommandCode.deleteStream.rawValue, payload: [])
         _ = writes.retain(
-            RetainedWrites.Write(request: frame, code: CommandCode.deleteStream.rawValue, payload: [], context: .empty, lane: .metadata, reservation: third),
+            RetainedWrites.Write(request: frame, code: CommandCode.deleteStream.rawValue, context: .empty, lane: .metadata, reservation: third),
             cause: IggyError(.disconnected))
         writes.free(second)
         await expectCode(.transientNotAccepted) { _ = try await writes.reserve(bytes: 600, deadline: .now + .milliseconds(30)) }
@@ -359,7 +359,7 @@ struct ConcurrencyTests {
             let reservation = try await writes.reserve(bytes: frame.bytes.count, deadline: .now + .seconds(1))
             _ = writes.retain(
                 RetainedWrites.Write(
-                    request: frame, code: CommandCode.deleteStream.rawValue, payload: [], context: .empty, lane: .metadata, reservation: reservation),
+                    request: frame, code: CommandCode.deleteStream.rawValue, context: .empty, lane: .metadata, reservation: reservation),
                 cause: IggyError(.disconnected))
             let id = UInt128Value(frame.requestID)
             let replayed = try #require(try await writes.resume(id, deadline: .now + .seconds(1)))

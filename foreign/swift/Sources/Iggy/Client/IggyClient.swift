@@ -25,8 +25,8 @@ import Logging
 /// sends, polls and offset writes go to the partition primary. A send
 /// reuses the coordinator connection if the primary and session match.
 /// Otherwise it uses a data connection bound to the same session.
-/// Writes to one partition stay in order. Writes to different partitions
-/// can overlap on the same connection.
+/// Writes to one partition stay in order. In a cluster, writes to
+/// different partitions can overlap on the same connection.
 ///
 /// ```swift
 /// let client = IggyClient(address: "localhost:8090", autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
@@ -118,8 +118,9 @@ public final class IggyClient: Sendable {
     /// cluster that closed while automatic reconnection was disabled.
     /// If the server refuses automatic sign-in credentials, the client closes
     /// the connection and throws the refusal. Only an explicit sign-in can
-    /// restore automatic sign-in. Call `connect()` first when reconnection
-    /// is disabled, then sign in with `login`.
+    /// restore automatic sign-in. After a refusal with reconnection disabled,
+    /// a later `connect()` connects without signing in; then sign in with
+    /// `login`.
     public func connect() async throws {
         try await core.connectByCaller()
         core.pollRouter.forgetLostConnections()
@@ -170,6 +171,7 @@ public final class IggyClient: Sendable {
         }
         do {
             try await ping()
+            core.pollRouter.recordCoordinatorPing(interval: configuration.heartbeatInterval)
         } catch {
             logger.debug("Heartbeat ping failed: \(error)")
             return
@@ -343,25 +345,7 @@ public final class IggyClient: Sendable {
     /// since, the call is refused as unauthenticated before anything of it is
     /// written.
     func requireAuthenticated(under captured: UInt64?, within limit: ContinuousClock.Instant? = nil) async throws -> UInt64 {
-        if let captured, let refusal = await core.lineageRefusal(captured) {
-            throw refusal
-        }
-        let started: UInt64
-        do {
-            started = try await requireAuthenticated(within: limit)
-        } catch {
-            if let captured, let refusal = await core.lineageRefusal(captured) {
-                throw refusal
-            }
-            throw error
-        }
-        guard let captured else {
-            return started
-        }
-        if let refusal = await core.lineageRefusal(captured) {
-            throw refusal
-        }
-        return captured
+        try await core.requireAuthenticated(under: captured, within: limit)
     }
 
     /// Whether the client comes back on its own after an outage.
