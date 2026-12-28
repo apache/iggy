@@ -185,12 +185,9 @@ pub fn preflight_peer_copies(
 /// work. A ranged read gets an error body where a HEAD gets none, so a store
 /// can tell a missing bucket from a missing object.
 ///
-/// When the object is there, the probe also checks that the store decides
-/// conditional puts, under a key of its own and never over the identity
-/// object, see [`check_conditional_writes`]. A store that fails one
-/// ignores a condition that uploads and partition manifests rely on. A root
-/// that no cluster claimed yet gets the same check from the store identity
-/// check, before any upload.
+/// On a claimed root, [`check_conditional_writes`] tests conditional puts
+/// and deletes on a disposable key. On a new root, the store identity check
+/// runs the same probe after claiming the root and before any upload.
 ///
 /// Returns whether the store answered in time. Only a missing bucket,
 /// rejected credentials or a store that ignores conditional writes stop the
@@ -201,7 +198,7 @@ pub fn preflight_peer_copies(
 /// [`ServerError::TieredStorageProbe`] when the bucket is missing or the
 /// store refuses the credentials.
 /// [`ServerError::TieredStorageConditionalWrites`] when the store ignored a
-/// conditional put. [`ServerError::TieredStorageProbeRuntime`] when the
+/// conditional put or delete. [`ServerError::TieredStorageProbeRuntime`] when the
 /// runtime for the read cannot start.
 pub fn probe(
     config: &TieredStorageConfig,
@@ -234,9 +231,8 @@ pub fn probe(
     })
 }
 
-/// The conditional puts of the boot probe. Only a store that ignored one
-/// stops the boot: any other answer leaves the check to the store identity
-/// check.
+/// A failed condition stops startup. The identity check retries other errors
+/// before allowing uploads.
 async fn probe_conditional_writes<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -259,16 +255,16 @@ async fn probe_conditional_writes<S: ObjectStore>(
             warn!(
                 key = layout.meta_prefix(),
                 %error,
-                "the object store failed a conditional put of the boot probe, so the store \
-                 identity check sends them again before any upload"
+                "the object store failed the conditional boot probe, so the store \
+                 identity check retries it before any upload"
             );
             Ok(())
         }
         Err(_) => {
             warn!(
                 key = layout.meta_prefix(),
-                "the object store did not answer the conditional puts of the boot probe in \
-                 time, so the store identity check sends them again before any upload"
+                "the object store did not answer the conditional boot probe in \
+                 time, so the store identity check retries it before any upload"
             );
             Ok(())
         }
@@ -307,7 +303,14 @@ pub fn start(
     // `preflight` and `probe` refused the boot already when these fail.
     let backend = store(config, node_store).ok().flatten()?;
     let layout = layout(config).ok()?;
-    let handlers = serve(config, backend, &layout, shard, replica_id);
+    let handlers = serve(
+        config,
+        backend,
+        &layout,
+        shard,
+        replica_id,
+        Rc::new(partitions::DiskIndexFiles::default()),
+    );
     // The check gets a store of its own, outside the service, so no queued
     // job and no retry delays what it finds.
     let checker = if shard.id == 0 {
@@ -363,6 +366,7 @@ pub fn serve<S, B, MJ, SS, SB>(
     layout: &KeyLayout,
     shard: &ShellShard<B, MJ, SS, SB>,
     replica_id: u8,
+    index_files: Rc<dyn partitions::IndexFiles>,
 ) -> TierHandlers
 where
     S: ObjectStore + 'static,
@@ -409,6 +413,7 @@ where
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
     shard.plane.partitions().set_remote_segments(Rc::new(
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
+            .with_index_files(index_files)
             .with_runtime(Rc::new(shard.bus.clone())),
     ));
     shard.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(

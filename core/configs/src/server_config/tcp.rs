@@ -19,6 +19,7 @@
 
 use configs::ConfigEnv;
 use serde::{Deserialize, Serialize};
+use std::fmt::{self, Display, Formatter};
 
 /// The `[tcp]` section: the binary protocol listener over TCP.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
@@ -43,4 +44,48 @@ pub struct TcpTlsConfig {
     pub cert_file: String,
     /// Path of the PEM private key file, read with `cert_file`.
     pub key_file: String,
+    /// Client certificate checks of the TLS listener.
+    #[serde(default)]
+    pub client_auth: TcpTlsClientAuthConfig,
+}
+
+/// Whether the TCP TLS listener asks its clients for a certificate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuthMode {
+    /// No client certificate is requested.
+    #[default]
+    Disabled,
+    /// A client may present a certificate. A certificate that does not
+    /// verify against `ca_file` ends the connection, and a client without
+    /// one connects as before.
+    Optional,
+    /// A client without a certificate that verifies against `ca_file`
+    /// cannot connect.
+    Required,
+}
+
+impl Display for ClientAuthMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => "disabled",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        })
+    }
+}
+
+/// The `[tcp.tls.client_auth]` section.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct TcpTlsClientAuthConfig {
+    /// Whether to ask clients for a certificate: `disabled`, `optional` or
+    /// `required`.
+    #[serde(default)]
+    #[config_env(leaf)]
+    pub mode: ClientAuthMode,
+    /// Path of the PEM file with the CA certificates that client
+    /// certificates must chain to. Needed unless `mode` is `disabled`.
+    #[serde(default)]
+    pub ca_file: String,
 }

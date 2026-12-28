@@ -17,7 +17,7 @@
 
 use super::*;
 use bytes::Bytes;
-use server_common::disk_io::{BLOCK_SIZE, direct_test_supported};
+use server_common::disk_io::{BLOCK_SIZE, DataFile, direct_test_supported};
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned, calculate_batch_checksum,
 };
@@ -186,6 +186,32 @@ fn encoded_batch_stamped(
 
 fn bytes_of(path: &str) -> Vec<u8> {
     fs::read(path).expect("read fixture file")
+}
+
+#[compio::test]
+async fn given_a_newer_unindexed_batch_when_recovering_should_keep_its_timestamp_as_the_maximum() {
+    let tmp = tempdir().unwrap();
+    let config = test_config(&tmp);
+    prepare_partition_dir(&config);
+    let mut log = encoded_batch(0, 1);
+    let mut middle = encoded_batch(1, 1);
+    let mut header = BatchHeader::decode(&middle[..COMMAND_HEADER_SIZE]).unwrap();
+    header.base_timestamp = FIXTURE_TIMESTAMP + 1;
+    header.batch_checksum = calculate_batch_checksum(&header, &middle[COMMAND_HEADER_SIZE..]);
+    header.encode_into(&mut middle[..COMMAND_HEADER_SIZE]);
+    log.extend_from_slice(&middle);
+    let mut sparse = index_entry(0, 0);
+    sparse.extend_from_slice(&index_entry(2, log.len() as u64));
+    log.extend_from_slice(&encoded_batch(2, 1));
+
+    for (durable, index) in [(true, sparse.as_slice()), (false, &sparse), (true, &[])] {
+        write_segment(&config, 0, &log, index);
+        let recovered = recover_under_fsync(&config, durable).await.unwrap();
+        let segment = &recovered[0].segment;
+        assert_eq!(segment.start_timestamp, FIXTURE_TIMESTAMP);
+        assert_eq!(segment.end_timestamp, FIXTURE_TIMESTAMP);
+        assert_eq!(segment.max_timestamp, header.base_timestamp);
+    }
 }
 
 #[compio::test]
@@ -397,12 +423,14 @@ async fn given_exhausted_probe_budget_when_classifying_residue_should_refuse() {
     log.extend_from_slice(&GARBAGE);
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = DataFile::open(&messages_path, DiskIo::Buffered)
+    let storage = WalStorage::default();
+    let file = storage
+        .open_data(&messages_path, OpenMode::Read)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
-        disk_io: DiskIo::Buffered,
+        storage: &storage,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
@@ -459,12 +487,14 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
     let log = GARBAGE.to_vec();
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = DataFile::open(&messages_path, DiskIo::Buffered)
+    let storage = WalStorage::default();
+    let file = storage
+        .open_data(&messages_path, OpenMode::Read)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
-        disk_io: DiskIo::Buffered,
+        storage: &storage,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,

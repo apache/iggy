@@ -599,7 +599,7 @@ where
     /// Remove retired peer index files asynchronously without blocking the pump.
     fn spawn_retired_peer_index_removal(&self, origin: &str, retired: Vec<String>) {
         let files = self.peer_stores().get(origin).map_or_else(
-            || Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>,
+            || Rc::new(DiskIndexFiles::default()) as Rc<dyn IndexFiles>,
             crate::peers::PeerStore::index_files,
         );
         self.bus.spawn(async move {

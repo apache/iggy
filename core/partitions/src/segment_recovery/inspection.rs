@@ -21,9 +21,9 @@ use super::{
     SegmentLoad, SegmentPlan, WalkedBatches, batch_verifies, file_len, header_at,
     open_messages_file, plan_segments,
 };
-use crate::PartitionsConfig;
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{SegmentRecord, chain_path};
+use crate::{PartitionsConfig, WalStorage};
 use journal::partition_journal::SegmentPosition;
 use journal::read_only_storage::ReadOnlyStorage;
 use server_common::sharding::IggyNamespace;
@@ -193,7 +193,7 @@ pub async fn inspect_segments(
     storage: &ReadOnlyStorage,
 ) -> Result<SegmentInspection, SegmentInspectionError> {
     let identity = PartitionIdentity {
-        disk_io: config.disk_io,
+        storage: &WalStorage::new(config.disk_io),
         partition_path,
         stream_id: namespace.stream_id(),
         topic_id: namespace.topic_id(),
@@ -243,7 +243,7 @@ pub async fn inspect_segments(
             .collect();
     }
     if let Some(chain) = chain.as_ref().filter(|chain| chain.torn_tail) {
-        let from = file_len(&chain_path(partition_path)).await?;
+        let from = file_len(identity.storage, &chain_path(partition_path)).await?;
         inspection.repairs.push(SegmentRepair::CutChain {
             from,
             to: chain.valid_len,
@@ -275,7 +275,7 @@ async fn inspect_planned_segment(
     // and rebuilds its index on every start, so neither is a repair.
     let checkpoint_segment =
         checkpoint.is_some_and(|checkpoint| checkpoint.start_offset == start_offset);
-    let on_disk = file_len(&plan.messages_path).await?;
+    let on_disk = file_len(identity.storage, &plan.messages_path).await?;
     if plan.recovered_empty && on_disk > 0 {
         inspection.repairs.push(SegmentRepair::FenceUnreadable {
             start_offset,
@@ -294,7 +294,7 @@ async fn inspect_planned_segment(
                 .repairs
                 .push(SegmentRepair::RebuildIndex { start_offset });
         } else {
-            let index_on_disk = file_len(&plan.index_path).await?;
+            let index_on_disk = file_len(identity.storage, &plan.index_path).await?;
             if index_on_disk > plan.index_size {
                 inspection.repairs.push(SegmentRepair::CutIndex {
                     start_offset,
