@@ -10579,6 +10579,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "compio",
+ "configs",
  "consensus",
  "crc32c",
  "crossfire",
