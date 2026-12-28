@@ -58,6 +58,11 @@ pub(super) const ADMISSION_LAPSE_HANDOFF_AFTER: Duration = Duration::from_secs(2
 #[derive(Debug, Default)]
 pub struct PrimaryDeclines {
     draining: Cell<bool>,
+    /// The nodes that placement drains, one bit per node, with the cluster
+    /// revision they were read at. Every consensus tick reads them, and the
+    /// placement records change only with that revision. `None` until the
+    /// first read.
+    drained_at: Cell<Option<(u64, u32)>>,
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -122,10 +127,52 @@ where
     /// The nodes that placement keeps from taking new primaries, by the
     /// metadata this node applied, one bit per node.
     pub(super) fn draining_nodes(&self) -> u32 {
-        self.plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|inner| inner.cluster.draining_nodes())
+        let cached = &self.primary_declines.drained_at;
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            let revision = inner.cluster.revision;
+            match cached.get() {
+                Some((read_at, nodes)) if read_at == revision => nodes,
+                _ => {
+                    let nodes = inner.cluster.draining_nodes();
+                    cached.set(Some((revision, nodes)));
+                    nodes
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{SOURCE, TARGET, owner};
+    use consensus::MetadataHandle;
+    use metadata::impls::metadata::StreamsFrontend;
+
+    /// The nodes of the static roster of the test shard.
+    const STATIC_ROSTER: u32 = 0b111;
+    /// The metadata op that opens the maintenance window of the test.
+    const MAINTENANCE_OP: u64 = 100;
+
+    /// Every consensus tick reads the drained nodes, and placement changes
+    /// them only with the cluster revision. A read at the same revision
+    /// scans no placement record, and one at another revision reads them
+    /// again.
+    #[test]
+    fn given_an_unchanged_cluster_revision_when_reading_the_drained_nodes_should_reuse_the_last_read()
+     {
+        let (shard, _inbox) = owner();
+        assert_eq!(shard.draining_nodes(), 0);
+        let streams = shard.plane.metadata().mux_stm.streams();
+        // No placement record drains the target, so only a reuse reads it.
+        let revision = streams.cluster_revision();
+        shard
+            .primary_declines
+            .drained_at
+            .set(Some((revision, 1 << TARGET)));
+        assert_eq!(shard.draining_nodes(), 1 << TARGET, "the same revision");
+
+        streams.seed_maintenance(SOURCE, STATIC_ROSTER, MAINTENANCE_OP);
+
+        assert_eq!(shard.draining_nodes(), 1 << SOURCE, "another revision");
     }
 }
