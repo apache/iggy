@@ -63,13 +63,13 @@
 //! pins, at its partition counts, and keeps the plans and the report that
 //! the record fences.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
 use futures::StreamExt;
+use futures::future::join_all;
 use futures::stream;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, GetShadowPartitionRequest,
@@ -86,7 +86,7 @@ use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
     PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome, RecoveredCutover, RecoveryRead,
     RecoveryRecord, StoreIdentity, TopicCompression, TopicGeoMode, TopicKey, TopicObject,
-    TopicObjectError, TopicRead, TopicState, UserMetadata, list_pullers,
+    TopicObjectError, TopicRead, TopicState, UserMetadata, list_every_puller,
 };
 use metadata::impls::metadata::{MetadataSubmitError, StreamsFrontend};
 use metadata::stm::shadow::{
@@ -104,7 +104,9 @@ use shard::peers::RECOVERY_PROBE_FENCE;
 use tracing::{info, warn};
 
 use crate::shell::ServerShard;
-use link_tail::{Confirmation, FenceRenewal, PeerAnswer, PullError, TailChoice, TailTarget};
+use link_tail::{
+    AskedAgain, Confirmation, FenceRenewal, PeerAnswer, PullError, TailChoice, TailTarget,
+};
 
 #[cfg(test)]
 mod confirm_tests;
@@ -120,9 +122,9 @@ mod link_tail;
 const ASK_AGAIN_MAX: Duration = RECOVERY_PROBE_FENCE.saturating_sub(Duration::from_mins(3));
 
 /// How many partitions the pass that asks every peer again before the
-/// record asks at once. One by one, the questions of thousands of
-/// partitions, or of a peer that gives no answer until its requests time
-/// out, take longer than [`ASK_AGAIN_MAX`].
+/// record asks at once, and so how many of its questions the link of one
+/// peer carries at once. One by one, the questions of thousands of
+/// partitions take longer than [`ASK_AGAIN_MAX`].
 const ASK_AGAIN_AT_ONCE: usize = 16;
 
 /// What `[geo]` asks of a recovery.
@@ -471,13 +473,9 @@ impl OriginRecovery {
         }
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, self.retired_cluster_uid).await?;
-        let mut pullers = BTreeMap::new();
-        for topic in topics {
-            if topic.geo_mode == TopicGeoMode::GeoLink {
-                let origins = self.pullers_of((store, layout), links, &topic.key).await?;
-                let _: Option<Vec<String>> = pullers.insert(topic.key, origins);
-            }
-        }
+        let pullers = self
+            .pullers_of((store, layout), links.origins(), topics)
+            .await?;
         if !self.accept_link_loss {
             refuse_unlinked_pullers(layout, &pullers, |origin| links.is_configured(origin))?;
         }
@@ -779,24 +777,33 @@ impl OriginRecovery {
         }
     }
 
-    /// The peers to ask for their shadows of the `geo_link` topic `key`:
-    /// every peer with link settings, in the order of the configuration,
-    /// then every other peer that the store records as one that pulled the
-    /// topic. A peer pulls on its own link settings, so the retired cluster
-    /// could have had none for it.
-    async fn pullers_of<S: ObjectStore>(
+    /// The peers to ask for their shadows of each `geo_link` topic of
+    /// `topics`, by topic: `linked`, the peers with link settings in the
+    /// order of the configuration, then every other peer that the store
+    /// records as one that pulled the topic. A peer pulls on its own link
+    /// settings, so the retired cluster could have had none for it. One
+    /// listing reads the records of every topic.
+    async fn pullers_of<'a, S: ObjectStore>(
         &self,
         (store, layout): (&S, &KeyLayout),
-        links: &PeerLinks,
-        key: &TopicKey,
-    ) -> Result<Vec<String>, OriginRecoveryError> {
-        let mut peers: Vec<String> = links.origins().map(str::to_owned).collect();
-        for puller in list_pullers(store, layout, key).await? {
-            if puller != self.origin && !peers.contains(&puller) {
+        linked: impl Iterator<Item = &'a str>,
+        topics: &[RetiredTopic],
+    ) -> Result<BTreeMap<TopicKey, Vec<String>>, OriginRecoveryError> {
+        let linked: Vec<String> = linked.map(str::to_owned).collect();
+        let mut pullers: BTreeMap<TopicKey, Vec<String>> = topics
+            .iter()
+            .filter(|topic| topic.geo_mode == TopicGeoMode::GeoLink)
+            .map(|topic| (topic.key, linked.clone()))
+            .collect();
+        for (key, puller) in list_every_puller(store, layout).await? {
+            if let Some(peers) = pullers.get_mut(&key)
+                && puller != self.origin
+                && !peers.contains(&puller)
+            {
                 peers.push(puller);
             }
         }
-        Ok(peers)
+        Ok(pullers)
     }
 
     /// Walk the store's segments of the `geo_link` partition `prefix` of
@@ -972,9 +979,9 @@ impl OriginRecovery {
     /// this pass, so each shadow stays where the pass found it until the
     /// fence of its peer, renewed by the question, lapses. The pass must
     /// leave time for the record, the restore and the claim, so it asks
-    /// [`ASK_AGAIN_AT_ONCE`] partitions at once, and once a question to a
-    /// peer got no answer, it asks that peer no more about a partition that
-    /// it gave no answer for at the first question either.
+    /// [`ASK_AGAIN_AT_ONCE`] partitions at once, each of their peers at
+    /// once, and stops once its time is up. See [`AskedAgain`] for a peer
+    /// that gives no answer.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailMoved`] and
@@ -989,12 +996,13 @@ impl OriginRecovery {
         ask: impl AsyncFn(&str, &TailTarget) -> PeerAnswer,
     ) -> Result<RecoveryReport, OriginRecoveryError> {
         let asked_again_at = Instant::now();
-        let silent = RefCell::new(BTreeSet::new());
+        let asked = AskedAgain::default();
         let mut confirmations = stream::iter(linked.iter_mut())
-            .map(|partition| self.confirm_linked(partition, &ask, &silent))
+            .map(|partition| self.confirm_linked(partition, &ask, &asked))
             .buffer_unordered(ASK_AGAIN_AT_ONCE);
         while let Some(confirmed) = confirmations.next().await {
             confirmed?;
+            asked_again_in_time(asked_again_at.elapsed())?;
         }
         drop(confirmations);
         asked_again_in_time(asked_again_at.elapsed())?;
@@ -1016,12 +1024,9 @@ impl OriginRecovery {
     /// on their way when the probe asked, and a partition that restarts below
     /// what a shadow holds writes other messages at offsets that shadow took.
     /// A loss that the operator accepts now and that the probe did not see
-    /// is reported as accepted, with the answer that tells why.
-    ///
-    /// `silent` holds the peers that gave no answer to a question of this
-    /// pass. A peer in it whose loss the first question accepted already is
-    /// not asked again, so a peer that gives no answer until its requests
-    /// time out costs that once and not once per partition.
+    /// is reported as accepted, with the answer that tells why, and one
+    /// that the probe saw keeps the answer that told where the shadow ends.
+    /// The peers are asked at once, through `asked`.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailMoved`] when a shadow ends past the
@@ -1031,26 +1036,26 @@ impl OriginRecovery {
         &self,
         linked: &mut LinkedRecovery,
         ask: &impl AsyncFn(&str, &TailTarget) -> PeerAnswer,
-        silent: &RefCell<BTreeSet<String>>,
+        asked: &AskedAgain,
     ) -> Result<(), OriginRecoveryError> {
         let cutover = linked.plan.cutover();
+        let target = &linked.target;
+        let answers = join_all(
+            linked
+                .peers
+                .iter()
+                .map(|(origin, first)| asked.ask(origin, first, ask(origin.as_str(), target))),
+        )
+        .await;
         let mut moved = Vec::new();
-        for (origin, first) in &mut linked.peers {
-            let skip = matches!(first, PeerAnswer::NoAnswer(_))
-                && silent.borrow().contains(origin.as_str());
-            let answer = if skip {
-                first.clone()
-            } else {
-                ask(origin.as_str(), &linked.target).await
-            };
-            if !skip && matches!(answer, PeerAnswer::NoAnswer(_)) {
-                let _: bool = silent.borrow_mut().insert(origin.clone());
-            }
+        for ((origin, first), answer) in linked.peers.iter_mut().zip(answers) {
             match link_tail::confirmation(&answer, cutover, self.accept_link_loss) {
                 Confirmation::Holds => {}
                 Confirmation::LossAccepted => {
                     linked.link_loss_accepted = true;
-                    *first = answer;
+                    if link_tail::replaces_in_report(&answer, first, cutover) {
+                        *first = answer;
+                    }
                 }
                 Confirmation::Moved => moved.push((origin.clone(), answer)),
             }

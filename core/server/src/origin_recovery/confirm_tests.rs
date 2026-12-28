@@ -18,12 +18,13 @@
 //! The second question to the peers of a `geo_link` partition, after its
 //! tail was taken and before the record fences the retired cluster.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::iter;
 use std::task::Poll;
 
 use futures::executor::block_on;
 use futures::future::poll_fn;
-use iggy_object_store::MemoryStore;
+use iggy_object_store::{MemoryStore, RecordingStore, StoreCall, record_puller};
 use partitions::TailPage;
 
 use super::link_tail::ShadowPartition;
@@ -236,7 +237,114 @@ fn given_a_peer_whose_loss_the_operator_accepts_when_asking_again_should_store_t
 }
 
 #[test]
-fn given_many_partitions_and_a_silent_peer_whose_loss_the_first_question_accepted_when_asking_again_should_ask_them_at_once_and_that_peer_until_it_fails()
+fn given_a_peer_whose_gap_past_the_cutover_the_operator_accepted_when_it_gives_no_answer_again_should_report_where_its_shadow_ends()
+ {
+    let gap = PeerAnswer::Gap {
+        first: CUTOVER + 10,
+        end: CUTOVER + 20,
+    };
+    let store = MemoryStore::new();
+    let layout = KeyLayout::new("iggy").unwrap();
+    let mut linked = [linked_of(
+        0,
+        vec![(PEER.to_owned(), holds(CUTOVER)), ("dc-c".to_owned(), gap)],
+    )];
+
+    let report = block_on(recovery(true).confirm_and_fence(
+        (&store, &layout),
+        (SUCCESSOR, IggyTimestamp::from(1)),
+        (&FreshScan::default(), &[]),
+        (&[], &mut linked),
+        async |origin: &str, _: &TailTarget| {
+            if origin == PEER {
+                holds(CUTOVER)
+            } else {
+                PeerAnswer::NoAnswer("timed out".to_owned())
+            }
+        },
+    ))
+    .unwrap();
+
+    let partition = &report.linked_partitions[0];
+    assert!(partition.link_loss_accepted);
+    assert_eq!(partition.peers[1].end, Some(CUTOVER + 20));
+    assert_eq!(
+        partition.peers[1].reason.as_deref(),
+        Some(
+            format!(
+                "its shadow goes on at {}, above the store's end",
+                CUTOVER + 10
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
+fn given_many_partitions_and_peers_that_answer_when_asking_again_should_ask_the_peers_of_a_partition_at_once_within_the_limit_of_each_link()
+ {
+    const PEERS: [&str; 3] = [PEER, "dc-c", "dc-d"];
+    const PARTITIONS: usize = 3 * ASK_AGAIN_AT_ONCE;
+    let mut linked: Vec<LinkedRecovery> = (0..PARTITIONS as u64)
+        .map(|partition_id| {
+            linked_of(
+                partition_id,
+                PEERS
+                    .iter()
+                    .map(|origin| ((*origin).to_owned(), holds(CUTOVER)))
+                    .collect(),
+            )
+        })
+        .collect();
+    let in_flight = RefCell::new(BTreeMap::<String, usize>::new());
+    let most_in_flight = RefCell::new(BTreeMap::<String, usize>::new());
+    let most_in_flight_overall = Cell::new(0_usize);
+    let asked = RefCell::new(BTreeMap::<String, usize>::new());
+    let store = MemoryStore::new();
+    let layout = KeyLayout::new("iggy").unwrap();
+
+    let _: RecoveryReport = block_on(recovery(false).confirm_and_fence(
+        (&store, &layout),
+        (SUCCESSOR, IggyTimestamp::from(1)),
+        (&FreshScan::default(), &[]),
+        (&[], &mut linked),
+        async |origin: &str, _: &TailTarget| {
+            *asked.borrow_mut().entry(origin.to_owned()).or_default() += 1;
+            let now = {
+                let mut in_flight = in_flight.borrow_mut();
+                let now = in_flight.entry(origin.to_owned()).or_default();
+                *now += 1;
+                *now
+            };
+            let most = *most_in_flight
+                .borrow_mut()
+                .entry(origin.to_owned())
+                .and_modify(|most| *most = (*most).max(now))
+                .or_insert(now);
+            assert!(most <= ASK_AGAIN_AT_ONCE);
+            let overall: usize = in_flight.borrow().values().sum();
+            most_in_flight_overall.set(most_in_flight_overall.get().max(overall));
+            yield_now().await;
+            *in_flight.borrow_mut().get_mut(origin).unwrap() -= 1;
+            holds(CUTOVER)
+        },
+    ))
+    .unwrap();
+
+    assert!(
+        most_in_flight_overall.get() > ASK_AGAIN_AT_ONCE,
+        "{} questions at once",
+        most_in_flight_overall.get()
+    );
+    for origin in PEERS {
+        assert_eq!(asked.borrow()[origin], PARTITIONS);
+        assert!(most_in_flight.borrow()[origin] >= 2, "{origin}");
+    }
+    assert_eq!(stored_cutover(&store), Some(CUTOVER));
+}
+
+#[test]
+fn given_many_partitions_and_a_silent_peer_whose_loss_the_first_question_accepted_when_asking_again_should_ask_them_at_once_and_that_peer_once()
  {
     const SILENT: &str = "dc-c";
     const PARTITIONS: usize = 3 * ASK_AGAIN_AT_ONCE;
@@ -281,16 +389,15 @@ fn given_many_partitions_and_a_silent_peer_whose_loss_the_first_question_accepte
     .unwrap();
 
     assert!(
-        (2..=ASK_AGAIN_AT_ONCE).contains(&most_in_flight.get()),
+        (2..=2 * ASK_AGAIN_AT_ONCE).contains(&most_in_flight.get()),
         "{} questions at once",
         most_in_flight.get()
     );
     let asked = asked.into_inner();
     assert_eq!(asked[PEER], PARTITIONS);
-    assert!(
-        asked[SILENT] <= ASK_AGAIN_AT_ONCE,
-        "the silent peer was asked {} times",
-        asked[SILENT]
+    assert_eq!(
+        asked[SILENT], 1,
+        "a link that is down holds each question to its peer until it times out"
     );
     assert_eq!(stored_cutover(&store), Some(CUTOVER));
     assert_eq!(report.linked_partitions.len(), PARTITIONS);
@@ -298,6 +405,76 @@ fn given_many_partitions_and_a_silent_peer_whose_loss_the_first_question_accepte
         assert!(partition.link_loss_accepted);
         assert!(partition.peers[1].reason.is_some());
     }
+}
+
+#[test]
+fn given_recorded_pullers_of_several_geo_link_topics_when_choosing_whom_to_ask_should_list_the_records_once()
+ {
+    let topic = |topic_id, geo_mode| RetiredTopic {
+        key: TopicKey {
+            stream_id: 1,
+            topic_id,
+            created_revision: 7,
+        },
+        stream_name: "orders".to_owned(),
+        topic_name: format!("topic-{topic_id}"),
+        partition_count: 1,
+        origin: "dc-a".to_owned(),
+        geo_mode,
+        compression: TopicCompression::None,
+        message_expiry: u64::MAX,
+        max_topic_size: u64::MAX,
+        deleted_at: None,
+        described_at: 1,
+        tombstone_grace: 0,
+        read_cache_size: None,
+        read_ahead: None,
+    };
+    let topics = [
+        topic(1, TopicGeoMode::GeoLink),
+        topic(2, TopicGeoMode::GeoLink),
+        topic(3, TopicGeoMode::GeoLink),
+        topic(4, TopicGeoMode::Geo),
+    ];
+    let store = RecordingStore::new(MemoryStore::new());
+    let calls = store.calls();
+    let layout = KeyLayout::new("iggy").unwrap();
+    for (topic_id, origin) in [
+        (1, "dc-c"),
+        (1, PEER),
+        (2, "dc-d"),
+        (2, "dc-a"),
+        (4, "dc-e"),
+    ] {
+        block_on(record_puller(
+            &store,
+            &layout,
+            &topics[topic_id - 1].key,
+            origin,
+        ))
+        .unwrap();
+    }
+    let before = calls.all().len();
+
+    let pullers =
+        block_on(recovery(false).pullers_of((&store, &layout), iter::once(PEER), &topics)).unwrap();
+
+    let peers = |origins: &[&str]| origins.iter().map(|origin| (*origin).to_owned()).collect();
+    assert_eq!(
+        pullers,
+        BTreeMap::from([
+            (topics[0].key, peers(&[PEER, "dc-c"])),
+            (topics[1].key, peers(&[PEER, "dc-d"])),
+            (topics[2].key, peers(&[PEER])),
+        ])
+    );
+    assert_eq!(
+        calls.all()[before..],
+        [StoreCall::List {
+            prefix: layout.pullers_prefix()
+        }],
+        "one listing reads the records of every topic"
+    );
 }
 
 #[test]

@@ -2139,11 +2139,14 @@ For each partition of each `geo_link` topic that the lost cluster held:
   attempt, and the next check plans the partition again. So does a peer that no longer answers,
   or whose shadow now starts above the segments' end and goes on past the cutover, or may hold
   batches that commit later, unless `recover_accept_link_loss` is set, which goes on without it
-  as at the first question and reports the loss with that answer. The recovery stores its record,
-  restores the topics and claims the bucket after the second round, so a second round that takes
-  longer than 7 minutes stops the attempt too. The second round asks 16 partitions at once, and
-  once a peer that gave no answer at the first question gives none again, it asks that peer no
-  more about the partitions that it gave no answer for at the first question.
+  as at the first question and reports the loss with that answer. A peer that gives no answer
+  now, whose loss the first question accepted already, keeps its first answer in the report, which
+  tells where its shadow ends. The recovery stores its record, restores the topics and claims the
+  bucket after the second round, so a second round that takes longer than 7 minutes stops the
+  attempt too, as soon as its time is up. The second round asks 16 partitions at once, and all the
+  peers of each at once. The first question of the round to a peer goes alone and the others wait
+  for its outcome, and once a peer gives no answer in the round, it asks that peer no more about
+  the partitions that it gave no answer for at the first question.
 - **A read of a shadow tells only what it committed.** The primary of the shadow partition does not
   name the partition while it holds a batch of messages that it prepared and did not commit yet, or
   one that waits for room in its pipeline, or while it has not applied what its group committed

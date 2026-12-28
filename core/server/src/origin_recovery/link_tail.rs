@@ -47,7 +47,10 @@
 //! not name it is only where the shadow ends at least, see
 //! [`answer_of_served`].
 
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iggy_binary_protocol::codes::GET_SHADOW_PARTITION_CODE;
@@ -254,6 +257,83 @@ pub(super) const fn confirmation(
         (true, _) => Confirmation::Holds,
         (false, true) => Confirmation::LossAccepted,
         (false, false) => Confirmation::Moved,
+    }
+}
+
+/// Whether `answer`, a peer's answer after the tail was taken whose loss
+/// the operator accepts, replaces `first`, the peer's answer to the probe,
+/// in the report. An answer that tells nothing leaves a first one whose
+/// loss was accepted already, so the report keeps where that shadow ends.
+pub(super) fn replaces_in_report(answer: &PeerAnswer, first: &PeerAnswer, cutover: u64) -> bool {
+    !matches!(answer, PeerAnswer::NoAnswer(_))
+        || confirmation(first, cutover, true) != Confirmation::LossAccepted
+}
+
+/// What the questions that a recovery asks every peer again before its
+/// record found of each peer so far. A peer whose link is down holds each
+/// question behind the check of its link until the request times out, so
+/// every question to the peer waits for the outcome of the first one.
+#[derive(Debug, Default)]
+pub(super) struct AskedAgain {
+    peers: RefCell<BTreeMap<String, Rc<PeerHeard>>>,
+}
+
+#[derive(Debug, Default)]
+struct PeerHeard {
+    /// Held by the question that finds out whether the peer answers, while
+    /// no question of the round to the peer came back yet.
+    finding: futures::lock::Mutex<()>,
+    heard: Cell<Heard>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Heard {
+    #[default]
+    Nothing,
+    Answers,
+    /// A question of the round got no answer.
+    Silent,
+}
+
+impl AskedAgain {
+    /// Ask the peer `origin` again with `question`, given `first`, its
+    /// answer to the probe. Once a question of the round got no answer from
+    /// the peer, a partition that it gave no answer for at the probe either
+    /// gets `first` again, and `question` is not asked.
+    pub(super) async fn ask(
+        &self,
+        origin: &str,
+        first: &PeerAnswer,
+        question: impl Future<Output = PeerAnswer>,
+    ) -> PeerAnswer {
+        let peer = Rc::clone(
+            self.peers
+                .borrow_mut()
+                .entry(origin.to_owned())
+                .or_default(),
+        );
+        if peer.heard.get() == Heard::Nothing {
+            let _finding = peer.finding.lock().await;
+            if peer.heard.get() == Heard::Nothing {
+                return peer.note(question.await);
+            }
+        }
+        if peer.heard.get() == Heard::Silent && matches!(first, PeerAnswer::NoAnswer(_)) {
+            return first.clone();
+        }
+        peer.note(question.await)
+    }
+}
+
+impl PeerHeard {
+    /// Note `answer`, the answer to a question of the round, and return it.
+    fn note(&self, answer: PeerAnswer) -> PeerAnswer {
+        if matches!(answer, PeerAnswer::NoAnswer(_)) {
+            self.heard.set(Heard::Silent);
+        } else if self.heard.get() == Heard::Nothing {
+            self.heard.set(Heard::Answers);
+        }
+        answer
     }
 }
 
