@@ -357,6 +357,37 @@ fn given_a_renamed_directory_when_syncing_its_handle_should_persist_only_its_ent
 }
 
 #[test]
+fn given_a_synced_spill_when_evicting_should_copy_only_after_a_concurrent_overwrite() {
+    block_on(async {
+        let storage = SimStorage::new(DiskIo::Direct);
+        let path = Path::new("/staging.log");
+        let stable = b"old";
+        replace(&storage, path, stable).await.unwrap();
+        let file = storage.open(path, OpenMode::ReadWrite).await.unwrap();
+        let restored_bytes = || {
+            let state = storage.state.borrow();
+            state.file(file.inode, file.epoch).unwrap().restored_bytes
+        };
+        file.evict_after_sync().await.unwrap();
+        assert_eq!(restored_bytes(), 0);
+
+        storage.pause_next(StorageOperation::Evict, StoragePhase::BeforeEffect);
+        let mut eviction = Box::pin(file.evict_after_sync());
+        assert!(poll!(&mut eviction).is_pending());
+        let mut writer = file.clone();
+        writer.write(0, b"new".to_vec()).await.unwrap();
+        storage.resume();
+        eviction.await.unwrap();
+        assert_eq!(restored_bytes(), stable.len());
+        assert_eq!(storage.file_bytes(path).unwrap(), stable);
+
+        writer.truncate(0).await.unwrap();
+        storage.crash(Crash::PowerLoss);
+        assert_eq!(storage.file_bytes(path).unwrap(), stable);
+    });
+}
+
+#[test]
 fn given_a_failed_writeback_when_evicting_after_sync_should_discard_the_cached_bytes() {
     block_on(async {
         let storage = SimStorage::new(DiskIo::Direct);

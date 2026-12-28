@@ -185,6 +185,8 @@ struct FileData {
     /// Pages left clean in the cache by a failed writeback. A write to any
     /// part of one makes the whole page dirty again.
     unwritten: BTreeSet<usize>,
+    #[cfg(test)]
+    restored_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -1293,6 +1295,16 @@ impl State {
 
 impl FileData {
     fn restore(&mut self) {
+        if self.buffered.len() == self.stable.len()
+            && self.dirty.is_empty()
+            && self.unwritten.is_empty()
+        {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.restored_bytes += self.stable.len();
+        }
         self.buffered.clone_from(&self.stable);
         self.dirty.clear();
         self.unwritten.clear();
