@@ -951,6 +951,31 @@ fn given_a_proven_gap_when_the_link_session_changes_should_read_again_from_the_s
 }
 
 #[test]
+fn given_a_link_that_failed_when_a_busy_sibling_ends_the_next_read_should_probe_the_shadows_last_offset()
+ {
+    let (min, max) = (Duration::from_millis(50), Duration::from_millis(300));
+    let mut follow = PartitionFollow::new();
+    follow.on_link_failed();
+    follow.on_link_failed();
+    let backoff = follow.backoff(min, max);
+    let from = follow.fetch_from(10);
+
+    let step = follow.on_not_read(10, from, false);
+
+    assert_eq!(step.next, NextRead::Probe);
+    assert_eq!(
+        follow.state(),
+        PullState::WaitingForLink,
+        "the shadow does not know yet whether the origin lost its tail"
+    );
+    assert_eq!(
+        follow.backoff(min, max),
+        backoff,
+        "a probe that fails waits as long as the next read after the link failed"
+    );
+}
+
+#[test]
 fn given_a_held_piece_when_the_link_fails_and_the_wait_brings_nothing_should_probe() {
     let mut follow = PartitionFollow::new();
     read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));

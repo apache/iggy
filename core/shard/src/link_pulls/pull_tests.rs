@@ -867,14 +867,14 @@ async fn origin_without_messages(end: Option<u64>) -> FakePeer {
 
 /// An origin whose partition 0 holds no message and ends at 3, as one does
 /// whose retention removed the offsets 0 to 2. It does not answer the first
-/// `GetPartitionEnd` in time, and names 3 after that. Once it was asked, a
-/// message arrives at offset 3, and every later read returns it.
+/// `GetPartitionEnd` in time, and names 3 after that. Once it was asked
+/// twice, a message arrives at offset 3, and every later read returns it.
 async fn origin_that_names_its_end_late() -> FakePeer {
     let asked = Cell::new(0_usize);
     FakePeer::start(move |request: &Request| match request.code {
         GET_CLUSTER_IDENTITY_CODE => Some(Answer::Payload(identity())),
         GET_PARTITION_EPOCH_ROUTE_CODE => Some(route()),
-        FETCH_MESSAGES_CODE if asked.get() == 0 => Some(nothing_read()),
+        FETCH_MESSAGES_CODE if asked.get() < 2 => Some(nothing_read()),
         FETCH_MESSAGES_CODE => Some(section(STATUS_OK, 3, 4, &record(0, 3, 0, 1))),
         POLL_MESSAGES_CODE => Some(nothing_polled()),
         GET_PARTITION_END_CODE => {

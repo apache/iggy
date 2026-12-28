@@ -376,21 +376,24 @@ impl PartitionFollow {
             let _: Option<FetchedBatch> = self.assembler.reset();
             return Step::without_batches(NextRead::Now);
         }
-        self.failures = 0;
         let at_log_end = requested == shadow_next && self.assembler.held().is_none();
         // The origin answers a read past its end as it answers a read at its
         // end, with nothing, so a lost tail looks like a quiet partition
         // until the shadow's last offset is read. Nor does the answer say
         // where the log of an origin that holds nothing ends, which is where
         // an empty shadow starts, also when a busy sibling ended the wait.
+        // A link failure forgot whether the origin lost the tail, so the
+        // first read after it probes too, whoever ended its wait.
         let probes = if shadow_next == 0 {
             self.start.is_none()
         } else {
-            waited
+            waited || self.state == Some(PullState::WaitingForLink)
         };
         if at_log_end && probes {
+            // The failures count on until the probe answers.
             return Step::without_batches(NextRead::Probe);
         }
+        self.failures = 0;
         if self.state != Some(PullState::OriginLostTail) {
             self.state = Some(PullState::Pulling);
         }
