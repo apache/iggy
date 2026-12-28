@@ -919,6 +919,20 @@ fn given_a_proven_gap_when_the_link_fails_should_read_again_from_the_shadows_nex
 }
 
 #[test]
+fn given_a_proven_gap_when_the_origin_proves_it_again_after_the_link_failed_should_report_it_once()
+{
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+    assert_eq!(step.skipped(), 30);
+    follow.on_link_failed();
+
+    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+
+    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
+    assert_eq!(step.skips, [], "each offset is reported once");
+}
+
+#[test]
 fn given_a_proven_gap_when_the_link_session_changes_should_read_again_from_the_shadows_next_offset()
 {
     let mut follow = PartitionFollow::new();

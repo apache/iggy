@@ -221,6 +221,10 @@ pub struct PartitionFollow {
     /// assembler holds came in.
     session: Option<PeerSession>,
     gap: Option<ProvenGap>,
+    /// The gap of the last step, which it reported. It outlives
+    /// [`Self::gap`] when the link stops trusting that, so an origin that
+    /// proves the same offsets gone again does not report them twice.
+    reported: Option<ProvenGap>,
     state: Option<PullState>,
     failures: u32,
     /// Handed over batches in a row that the partition did not commit. A
@@ -244,6 +248,7 @@ impl PartitionFollow {
             assembler: BatchAssembler::new(),
             session: None,
             gap: None,
+            reported: None,
             state: None,
             failures: 0,
             denials: 0,
@@ -570,8 +575,12 @@ impl PartitionFollow {
         // A read gives the offsets it finds in order from where it started,
         // so whatever lies below the first record it returned is gone. Only
         // a read that did not continue a held piece starts at a gap.
-        let reported_to = self.resume_at(shadow_next);
-        let mut proven_to = reported_to;
+        let resumed = self.resume_at(shadow_next);
+        let reported_to = self
+            .reported
+            .filter(|gap| gap.from == shadow_next)
+            .map_or(resumed, |gap| gap.to.max(resumed));
+        let mut proven_to = resumed;
         let proves = !held_before && requested <= proven_to;
         if proves {
             proven_to = proven_to.max(lead);
@@ -639,6 +648,7 @@ impl PartitionFollow {
             from: log_next,
             to: cursor,
         });
+        self.reported = self.gap;
         skips.step
     }
 }
