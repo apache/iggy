@@ -479,6 +479,7 @@ where
     /// its grace period from `now`. When nothing is due and a listing
     /// stopped reading above the bound, the job lists again and reads on
     /// from there, once nothing is kept or the bound reached that point.
+    /// After a delete that failed on a segment, that sweep goes first.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops
@@ -515,18 +516,21 @@ where
         if sweep_from.is_none() && deletes.retired.is_empty() {
             return None;
         }
-        let due: Box<[_]> = if self.object_deletes.swept() {
+        let retry_waits = deletes.sweep_before_retry && sweep_from.is_some();
+        let due: Box<[_]> = if deletes.swept() && !retry_waits {
             self.due_retired_segments(now, bound).collect()
         } else {
             Box::default()
         };
         let (work, running) = if due.is_empty() {
+            let from = sweep_from?;
+            self.object_deletes.sweep_before_retry = false;
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
                     bound,
                     keep_up_to,
-                    from: sweep_from?,
+                    from,
                 },
                 RunningObjectDelete::Sweep { committed_up_to },
             )
@@ -682,6 +686,7 @@ where
                 }
                 let failures = failed.len();
                 self.object_deletes.retired.settle(&sent, failed);
+                self.object_deletes.sweep_before_retry = failures > 0;
                 if failures > 0 {
                     warn!(
                         target: "partitions::iggy_partition",

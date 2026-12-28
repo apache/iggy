@@ -1802,6 +1802,11 @@ struct ObjectDeletes {
     /// The segments the listing proved gone that wait for the bound to pass
     /// them.
     kept: KeptSegments,
+    /// Whether the last delete failed on a segment. The next job then reads
+    /// on with a sweep, when one has work, before the delete tries that
+    /// segment again, so a delete that keeps failing does not hold back the
+    /// objects the sweep did not read yet.
+    sweep_before_retry: bool,
     /// The job in flight: its number, what it does, and the scope whose end
     /// stops it. Boxed, since a partition holds one only while it runs and an
     /// idle partition fits one allocation size class.

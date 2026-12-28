@@ -186,3 +186,55 @@ async fn given_more_objects_above_the_bound_than_a_sweep_keeps_when_the_bound_pa
         left.first()
     );
 }
+
+/// The delete of the first segment keeps failing while the sweep has not
+/// read the second one yet.
+#[compio::test]
+async fn given_a_delete_that_keeps_failing_when_a_sweep_has_more_to_read_should_alternate_them() {
+    let (_directory, mut partition, deleter) = Box::pin(new_primary_over_an_empty_store()).await;
+    let first = put_log(
+        store(&deleter),
+        SEALED[0].0,
+        recording(SEALED[0].0, SEALED[0].1),
+    )
+    .await;
+    let second = put_log(
+        store(&deleter),
+        SEALED[1].0,
+        recording(SEALED[1].0, SEALED[1].1),
+    )
+    .await;
+    store(&deleter)
+        .failing_heads
+        .borrow_mut()
+        .insert(second.clone());
+    let committed = SEALED[0].1;
+    let swept_at = IggyTimestamp::now();
+    let _: Option<_> = pass(&mut partition, &deleter, swept_at, committed).await;
+    assert_eq!(queued(&partition), [SEALED[0].0]);
+    store(&deleter).failing_heads.borrow_mut().clear();
+    *store(&deleter).deletes.borrow_mut() = Deletes::RefuseKey(first);
+    let due = after(swept_at, grace());
+
+    assert_eq!(
+        pass(&mut partition, &deleter, due, committed).await,
+        Some(delete_of(&[SEALED[0].0], committed))
+    );
+    let resumed = pass(&mut partition, &deleter, due, committed).await;
+    assert!(
+        matches!(resumed, Some(ObjectDeleteWork::Sweep { from, .. }) if from == SEALED[1].0),
+        "{resumed:?}"
+    );
+    assert_eq!(kept(&partition), [SEALED[1].0]);
+    let retried = pass(&mut partition, &deleter, due, committed).await;
+    assert!(
+        matches!(&retried, Some(ObjectDeleteWork::Delete { start_offsets, .. }) if start_offsets == &[SEALED[0].0]),
+        "{retried:?}"
+    );
+
+    *store(&deleter).deletes.borrow_mut() = Deletes::Work;
+    let moved_on = SEALED[1].1;
+    let _: Option<_> = pass(&mut partition, &deleter, due, moved_on).await;
+    let _: Option<_> = pass(&mut partition, &deleter, after(due, grace()), moved_on).await;
+    assert!(store(&deleter).inner.is_empty());
+}
