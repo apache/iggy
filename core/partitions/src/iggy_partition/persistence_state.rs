@@ -1460,20 +1460,17 @@ where
             recovered.filter(|state| u64::from(state.configuration_epoch()) == installed_epoch);
         self.consensus
             .restore_adopted_view(installed.and_then(|state| state.adopted_view.as_ref()));
-        self.wal_view_bound = match (installed, recovered) {
-            (Some(_), _) if installed_epoch == 0 => WalViewBound::Unbounded,
-            (Some(state), _) => WalViewBound::Recorded {
+        self.wal_view_bound = match installed {
+            Some(state) if installed_epoch != 0 => WalViewBound::Recorded {
                 log_view: state.log_view,
             },
-            (None, Some(state)) => WalViewBound::FirstView {
+            None if recovered.is_some() || installed_epoch != 0 => WalViewBound::FirstView {
                 view: self.consensus.view(),
-                adopted_head: state.adopted_view.as_ref().map(|adopted| adopted.op_head),
+                adopted_head: recovered
+                    .and_then(|state| state.adopted_view.as_ref())
+                    .map(|adopted| adopted.op_head),
             },
-            (None, None) if installed_epoch == 0 => WalViewBound::Unbounded,
-            (None, None) => WalViewBound::FirstView {
-                view: self.consensus.view(),
-                adopted_head: None,
-            },
+            _ => WalViewBound::Unbounded,
         };
         self.superblock = Some(Box::new(super::PartitionSuperblock {
             store: superblock,
@@ -1637,7 +1634,7 @@ pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
 /// target only after the WAL, and a superblock written while the log of its
 /// view was unproven does not move the WAL at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WalViewBound {
+pub(super) enum WalViewBound {
     /// A copy of a static group: the certificate restores its view.
     Unbounded,
     /// A copy of a moved group without a record of its epoch. Consensus
@@ -1661,7 +1658,7 @@ impl WalViewBound {
     /// The log view that a WAL certifying `certified`, whose last op is
     /// `wal_head`, restores. `epoch_view` is the highest view among the
     /// prepares of the epoch of consensus in that WAL.
-    pub(crate) fn restores(self, certified: u32, wal_head: u64, epoch_view: Option<u32>) -> u32 {
+    pub(super) fn restores(self, certified: u32, wal_head: u64, epoch_view: Option<u32>) -> u32 {
         match self {
             Self::Unbounded => certified,
             Self::FirstView {
@@ -1677,7 +1674,7 @@ impl WalViewBound {
 }
 
 /// The highest view among `headers` of configuration `epoch`.
-pub(crate) fn top_view_in_epoch(
+pub(super) fn top_view_in_epoch(
     headers: impl IntoIterator<Item = PrepareHeader>,
     epoch: u64,
 ) -> Option<u32> {
