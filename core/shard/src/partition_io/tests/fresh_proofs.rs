@@ -475,6 +475,79 @@ async fn given_a_queued_batch_that_skips_its_producers_next_one_when_the_partiti
     );
 }
 
+/// A batch that skips the next one of its producer waits in the request
+/// queue behind full prepares, and a send sealed behind it waits there too.
+/// The partition refuses the first at its promotion, so the send behind it
+/// commits at the offset the refused batch would have taken. Its object
+/// claims that offset, and the object after it claims the next one, so no
+/// two objects claim one offset for batches the partition took.
+#[compio::test]
+async fn given_a_queued_batch_its_producer_check_will_refuse_when_a_send_is_sealed_behind_it_should_claim_where_that_send_commits()
+ {
+    const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let stuck = place_stuck_partition(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    let producer = |base_sequence| BatchProducer::new(7, 0, base_sequence).unwrap();
+    let handed = |owner: &IoTestShard, prepared: u64, queued: u64| {
+        owner.fresh_pending_bytes(stuck) == (0, 0) && {
+            let partitions = owner.plane.partitions();
+            let partition = partitions.get_by_ns(&stuck).unwrap();
+            partition.consensus().sequencer().current_sequence() == prepared
+                && partition.queued_send_messages() == queued
+        }
+    };
+
+    let (skipping, behind, later) = pumped(&owner, async {
+        let _first = submit_producer_send_to(&owner, stuck, 1, producer(0));
+        until(&owner, |owner| handed(owner, 1, 0)).await;
+        for request in 2..=PREPARES {
+            let _prepared = submit_send_to(&owner, stuck, request, 100);
+            until(&owner, |owner| handed(owner, request, 0)).await;
+        }
+        let skipping = submit_producer_send_to(&owner, stuck, PREPARES + 1, producer(2));
+        until(&owner, |owner| handed(owner, PREPARES, 1)).await;
+        let behind = submit_send_to(&owner, stuck, PREPARES + 2, 100);
+        until(&owner, |owner| handed(owner, PREPARES, 2)).await;
+        assert!(
+            skipping.is_empty() && behind.is_empty(),
+            "both wait in the queue"
+        );
+
+        acknowledge(&owner, stuck, 1..=PREPARES).await;
+        until(&owner, |owner| {
+            !skipping.is_empty() && handed(owner, PREPARES + 1, 0)
+        })
+        .await;
+        let later = submit_send_to(&owner, stuck, PREPARES + 3, 100);
+        until(&owner, |owner| handed(owner, PREPARES + 2, 0)).await;
+        acknowledge(&owner, stuck, PREPARES + 1..=PREPARES + 2).await;
+        until(&owner, |_| !behind.is_empty() && !later.is_empty()).await;
+        (skipping, behind, later)
+    })
+    .await;
+
+    assert_eq!(
+        status(&skipping),
+        iggy_common::IggyError::ProducerSequenceOutOfOrder.as_code()
+    );
+    assert_eq!(
+        [base_offset(&behind), base_offset(&later)],
+        [PREPARES, PREPARES + 1]
+    );
+    let objects = Box::pin(stored_objects(uploader.store())).await;
+    let expected: Vec<u64> = (0..PREPARES)
+        .chain([PREPARES, PREPARES, PREPARES + 1])
+        .collect();
+    assert_eq!(
+        claims(&objects, stuck),
+        expected,
+        "the send sealed behind the refused batch claims where it commits"
+    );
+}
+
 /// The producer sends a committed send again, and two more sends come before
 /// the copy is answered. The batch of the first of them is proven, and the
 /// ones after it are committed and answered when every disk is lost. A

@@ -23,7 +23,7 @@
 //! against the committed table and the uncommitted prepares in its journal.
 //! Every replica records a committed batch in op order, so the tables agree.
 
-use iggy_binary_protocol::batch::BatchProducer;
+use iggy_binary_protocol::batch::{BatchHeader, BatchProducer};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Batches each producer keeps.
@@ -349,6 +349,67 @@ impl InFlightProducer {
     }
 }
 
+/// The offsets that the sends ahead of a new one leave to it.
+///
+/// It follows the producers of those sends as the partition finds them when
+/// it prepares each. A send that the partition refuses then, or answers as a
+/// copy, takes no offset.
+#[derive(Debug, Clone)]
+pub struct SendForecast {
+    next_offset: u64,
+    /// The producers of the sends folded in so far, each `None` while this
+    /// replica cannot read its uncommitted batches, which refuses its sends.
+    producers: BTreeMap<u64, Option<InFlightProducer>>,
+}
+
+impl SendForecast {
+    /// A forecast whose next send takes offsets from `next_offset` on.
+    pub(crate) const fn starting_at(next_offset: u64) -> Self {
+        Self {
+            next_offset,
+            producers: BTreeMap::new(),
+        }
+    }
+
+    /// The offset of the first message of the next send that the partition
+    /// takes.
+    #[must_use]
+    pub const fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+
+    /// Fold in `batch`, the send that the partition prepares next.
+    /// `in_flight` reads the state of a producer that no send folded in so
+    /// far had.
+    pub(crate) fn take(
+        &mut self,
+        batch: &BatchHeader,
+        in_flight: impl FnOnce(u64) -> Option<InFlightProducer>,
+    ) {
+        if let Some(producer) = batch.producer {
+            let Some(state) = self
+                .producers
+                .entry(producer.producer_id())
+                .or_insert_with(|| in_flight(producer.producer_id()))
+            else {
+                return;
+            };
+            if state.admit(producer, batch.message_count) != ProducerAdmission::Append {
+                return;
+            }
+            state.record(&StampedBatch {
+                producer,
+                message_count: batch.message_count,
+                base_offset: self.next_offset,
+                timestamp: batch.base_timestamp,
+            });
+        }
+        self.next_offset = self
+            .next_offset
+            .saturating_add(u64::from(batch.message_count));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +697,30 @@ mod tests {
             table.admit(producer(0, 1), 1, &[]),
             ProducerAdmission::OutOfOrder
         );
+    }
+
+    #[test]
+    fn given_queued_sends_when_one_skips_its_producers_next_batch_should_leave_its_offsets_to_the_next()
+     {
+        let table = table(&[stamped(0, 0, 2, 100)]);
+        let batch = |producer: Option<BatchProducer>, message_count| BatchHeader {
+            producer,
+            ..BatchHeader::new(1, 0, 0, message_count)
+        };
+        let mut forecast = SendForecast::starting_at(102);
+        let mut take = |producer, message_count, unread: bool| {
+            forecast.take(&batch(producer, message_count), |id| {
+                (!unread).then(|| table.in_flight(id))
+            });
+            forecast.next_offset()
+        };
+
+        assert_eq!(take(Some(producer(0, 2)), 3, false), 105, "the next one");
+        assert_eq!(take(Some(producer(0, 9)), 4, false), 105, "a gap");
+        assert_eq!(take(Some(producer(0, 2)), 3, false), 105, "a copy");
+        assert_eq!(take(None, 5, false), 110, "no producer");
+        assert_eq!(take(Some(producer(0, 5)), 1, false), 111, "the one after");
+        let unread = Some(BatchProducer::new(7, 0, 0).unwrap());
+        assert_eq!(take(unread, 1, true), 111, "unread uncommitted batches");
     }
 }

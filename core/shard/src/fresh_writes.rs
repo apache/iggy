@@ -1347,8 +1347,8 @@ where
                     .copied()
                     .collect()
             });
-        let (earlier, sealed) = if sending.contains(&namespace) && takes_placed_sends {
-            self.staged_messages(namespace, sequence)
+        let (first_offset, sealed) = if sending.contains(&namespace) && takes_placed_sends {
+            self.forecast_staged(partition, namespace, sequence)
         } else {
             (0, 0)
         };
@@ -1363,14 +1363,7 @@ where
         }
         // Predicted again at each seal, so a send that the partition did not
         // take, whenever and wherever it was refused, counts in no later claim.
-        let claimed_first_offset = if sealed > 0 {
-            partition
-                .mint_frontier()
-                .saturating_add(partition.queued_send_messages())
-                .saturating_add(earlier)
-        } else {
-            0
-        };
+        let claimed_first_offset = if sealed > 0 { first_offset } else { 0 };
         if let Some(last) = proof_rows.last() {
             cursor.next_to_seal = last
                 .base_offset
@@ -1389,23 +1382,35 @@ where
         )
     }
 
-    /// The messages of the waiting sends of `namespace`: those of other
-    /// objects, and those of the object `sequence`.
-    fn staged_messages(&self, namespace: IggyNamespace, sequence: u64) -> (u64, u64) {
-        self.fresh_writes
+    /// Where the batches of the sends of `namespace` in the object
+    /// `sequence` start, and their messages. Ahead of them, `partition`
+    /// takes the sends that wait in its request queue, and then those of
+    /// earlier objects, each but the ones its producer check refuses when
+    /// the partition prepares it. Those take no offset, so counting them
+    /// would leave this object claiming the offsets of a later one.
+    fn forecast_staged(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        namespace: IggyNamespace,
+        sequence: u64,
+    ) -> (u64, u64) {
+        let mut forecast = partition.send_forecast();
+        let mut sealed = 0;
+        for send in self
+            .fresh_writes
             .staged
             .borrow()
             .get(&namespace)
             .into_iter()
             .flatten()
-            .fold((0, 0), |(earlier, sealed), send| {
-                let messages = u64::from(send.batch.message_count);
-                if send.object == sequence {
-                    (earlier, sealed + messages)
-                } else {
-                    (earlier + messages, sealed)
-                }
-            })
+        {
+            if send.object == sequence {
+                sealed += u64::from(send.batch.message_count);
+            } else {
+                partition.forecast_send(&mut forecast, &send.batch);
+            }
+        }
+        (forecast.next_offset(), sealed)
     }
 
     /// The bytes of the object `sequence` that holds `partitions`, after

@@ -23,7 +23,7 @@ use crate::PollingConsumer;
 use crate::consumer_offset_capacity::ConsumerOffsetCapacityError;
 use crate::journal::HeldSend;
 use crate::poll_plan::PollReadResult;
-use crate::producer_state::{InFlightProducer, ProducerAdmission, StampedBatch};
+use crate::producer_state::{InFlightProducer, ProducerAdmission, SendForecast, StampedBatch};
 use consensus::client_table::CachedReply;
 use consensus::{
     AutoCommitRequestContext, Consensus, LocalRequestOrder, PlaneKind, Project, Sequencer,
@@ -645,6 +645,34 @@ where
         Ok(self
             .in_flight_producer(producer.producer_id())?
             .admit(producer, batch.message_count))
+    }
+
+    /// Where the sends that wait in the request queue leave the offsets of
+    /// this partition. Each is checked as its promotion checks its producer,
+    /// in the order they wait, so one that the partition refuses then takes
+    /// no offset.
+    #[must_use]
+    pub fn send_forecast(&self) -> SendForecast {
+        let queued: Vec<BatchHeader> = self.consensus.with_pipeline(|pipeline| {
+            pipeline
+                .pending_requests()
+                .filter(|entry| entry.message.header().operation == Operation::SendMessages)
+                .filter_map(|entry| stored_header(entry.message.body()).ok())
+                .collect()
+        });
+        let mut forecast = SendForecast::starting_at(self.mint_frontier());
+        for batch in &queued {
+            self.forecast_send(&mut forecast, batch);
+        }
+        forecast
+    }
+
+    /// Fold `batch`, the header of a send that reaches the partition after
+    /// the sends of `forecast`, into it.
+    pub fn forecast_send(&self, forecast: &mut SendForecast, batch: &BatchHeader) {
+        forecast.take(batch, |producer_id| {
+            self.in_flight_producer(producer_id).ok()
+        });
     }
 
     /// The committed state of `producer_id` with its uncommitted batches
