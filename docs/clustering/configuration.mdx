@@ -196,7 +196,7 @@ Rules and caveats:
 
 ### `rack`
 
-Failure domain of the node, such as a rack or an availability zone, for example `rack = "eu-west-1a"`. Placement puts the copies of a partition in as many racks as it can. Set it on every node or on none. A client that names the same rack with `client_rack` [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack).
+Failure domain of the node, such as a rack or an availability zone, for example `rack = "eu-west-1a"`. Placement puts the copies of a partition in as many racks as it can. Set it on every node or on none. Keep it at most 255 bytes of UTF-8: [GetNodeRacks](/docs/binary-protocol/commands#system) leaves out a node with a longer rack, so clients never read from that node in their rack. A client that names the same rack with `client_rack` [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack).
 
 ## Joining a running cluster
 
