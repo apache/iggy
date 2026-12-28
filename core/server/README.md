@@ -824,11 +824,15 @@ verified, beside an `.index` of a whole number of entries, proves the
 segment stored: the replica records the advance in its chain, and the segment
 leaves the disk as the topic's local retention says. Only the largest timestamp
 in the metadata may differ. A segment that the store lacks, or holds
-otherwise, is logged as a warning and stays on disk. It is checked again once
-the floor moves, or else after two runs, a wait that doubles with each such
-answer up to 64 runs, so a segment the primary stores again later still
-leaves the disk of an idle partition. A store that does not answer is asked
-again at the next run.
+otherwise, is logged as a warning and stays on disk. No node uploads a
+segment at or below the floor again, so for it to leave the disk an operator
+has to put back its `.log` with the segment metadata it was uploaded with,
+and its `.index`. It is checked again once the floor moves, or else after
+two runs, a wait that doubles with each job that gets such an answer up to
+64 runs, so a segment put back later still leaves the disk of an idle
+partition. Each segment waits from its own answer, so a job that checks the
+first 64 of many such segments again does not hold back the rest. A store
+that does not answer is asked again at the next run.
 Boot never waits for the store for this.
 
 A committed delete of a partition, or of the topic or stream that holds it,

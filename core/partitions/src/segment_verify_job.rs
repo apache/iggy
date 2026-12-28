@@ -20,7 +20,7 @@
 //! The floor repair, see [`IggyPartition::begin_floor_repair`], runs its
 //! HEADs in the same jobs.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -360,22 +360,24 @@ where
             }
             return VerifyBegin::Idle;
         }
+        let segments: Vec<SegmentRecord> = self
+            .floor_repair_segments(grant)
+            .take(SEGMENT_VERIFY_BATCH_MAX)
+            .copied()
+            .collect();
+        // Counted after the pick: a retry falls due between two passes, so
+        // the shard sees the partition due and gives it a job slot first.
         if let Some(state) = self
             .segment_chain
             .as_deref_mut()
             .and_then(|chain| chain.floor_repair.as_deref_mut())
             .filter(|state| state.grant == grant)
         {
-            state.retry_in = state.retry_in.saturating_sub(1);
+            state.passes = state.passes.saturating_add(1);
         }
         let (Some(prefix), Some(floor)) = (self.object_prefix(), self.tiered_floor()) else {
             return VerifyBegin::Idle;
         };
-        let segments: Vec<SegmentRecord> = self
-            .floor_repair_segments(grant)
-            .take(SEGMENT_VERIFY_BATCH_MAX)
-            .copied()
-            .collect();
         let Some(chain) = self
             .segment_chain
             .as_deref_mut()
@@ -411,9 +413,11 @@ where
     ///
     /// A segment the store lacks, or holds otherwise, is asked for again once
     /// the floor moved, or after a number of passes of the segment cleaner
-    /// that doubles with each such answer at the same floor, up to
-    /// `FLOOR_REPAIR_RETRY_PASSES_MAX`. One the store did not answer for is
-    /// asked for again by the next job.
+    /// that doubles with each job that gets such an answer at the same floor,
+    /// up to `FLOOR_REPAIR_RETRY_PASSES_MAX`. Each segment waits from its own
+    /// answer, so a job that asks again for the first of many refused
+    /// segments does not hold back the rest. One the store did not answer
+    /// for is asked for again by the next job.
     pub fn finish_floor_repair(
         &mut self,
         id: u64,
@@ -461,7 +465,8 @@ where
                         end_offset = record.end_offset,
                         %finding,
                         "the object store does not hold a segment at or below the tiered floor \
-                         as this replica records it, which stays on disk until it is asked for again"
+                         as this replica records it, which stays on disk until the store holds it \
+                         as recorded"
                     );
                     if let Some(state) = chain.floor_repair.as_deref_mut() {
                         state.refuse(started_at, record.start_offset);
@@ -540,16 +545,17 @@ pub struct FloorRepair {
     running: Option<RunningRepair>,
     /// The tiered floor at which the store answered for `refused`.
     refused_at: u64,
-    /// The start offsets of the segments that the store lacks, or holds
-    /// otherwise than this replica records them. They wait for the floor to
-    /// move, or for `retry_in` to run out.
-    refused: BTreeSet<u64>,
-    /// The passes of the segment cleaner left before `refused` is asked for
-    /// again while the floor stays. An idle partition's floor does not
-    /// move, and the primary can store a missing segment again.
-    retry_in: u32,
-    /// The passes the next refusal waits, doubled by each refusal at the
-    /// same floor up to [`FLOOR_REPAIR_RETRY_PASSES_MAX`].
+    /// The segments that the store lacks, or holds otherwise than this
+    /// replica records them, by start offset, each with the count of
+    /// `passes` at which it is asked for again while the floor stays. An
+    /// idle partition's floor does not move, and no node uploads a segment at
+    /// or below it again, but an operator can put the objects back.
+    refused: BTreeMap<u64, u64>,
+    /// The passes of the segment cleaner this state counted.
+    passes: u64,
+    /// The passes the segments of the next job with a refusal wait, doubled
+    /// by each such job at the same floor up to
+    /// [`FLOOR_REPAIR_RETRY_PASSES_MAX`].
     backoff: u32,
 }
 
@@ -577,8 +583,8 @@ impl FloorRepair {
             grant,
             running: None,
             refused_at: 0,
-            refused: BTreeSet::new(),
-            retry_in: 0,
+            refused: BTreeMap::new(),
+            passes: 0,
             backoff: FLOOR_REPAIR_RETRY_PASSES_MIN,
         }
     }
@@ -586,22 +592,32 @@ impl FloorRepair {
     /// Whether the store refused the segment starting at `start_offset` at
     /// the tiered floor `floor`, and its retry is not due yet.
     fn refused(&self, floor: u64, start_offset: u64) -> bool {
-        self.refused_at == floor && self.retry_in > 0 && self.refused.contains(&start_offset)
+        self.refused_at == floor
+            && self
+                .refused
+                .get(&start_offset)
+                .is_some_and(|due| *due > self.passes)
     }
 
+    /// Ask for the segment starting at `start_offset` again on the `backoff`th
+    /// pass from now, unless the floor moves from `floor` first. A pass picks
+    /// its segments before it counts, so that pass picks at a count of
+    /// `backoff - 1` above the current one.
     fn refuse(&mut self, floor: u64, start_offset: u64) {
         if self.refused_at != floor {
             self.refused.clear();
             self.refused_at = floor;
             self.backoff = FLOOR_REPAIR_RETRY_PASSES_MIN;
         }
-        let _: bool = self.refused.insert(start_offset);
+        let due = self
+            .passes
+            .saturating_add(u64::from(self.backoff.saturating_sub(1)));
+        let _: Option<u64> = self.refused.insert(start_offset, due);
     }
 
-    /// Wait before the refused segments are asked for again, twice as long
-    /// as after the refusal before.
+    /// Let the segments the next job refuses wait twice as long as the ones
+    /// this job refused.
     fn back_off(&mut self) {
-        self.retry_in = self.backoff;
         self.backoff = self
             .backoff
             .saturating_mul(2)

@@ -86,6 +86,14 @@ pub(super) async fn chain_records(directory: &Path) -> Vec<ChainRecord> {
 pub(super) async fn tiered_partition_on_disk(
     root: &Path,
 ) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    Box::pin(tiered_partition_on_disk_with(root, RECEIVER_OPS)).await
+}
+
+/// [`tiered_partition_on_disk`] that commits `ops` one-message batches.
+pub(super) async fn tiered_partition_on_disk_with(
+    root: &Path,
+    ops: u64,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = config.get_partition_path(1, 1, 0);
@@ -105,12 +113,7 @@ pub(super) async fn tiered_partition_on_disk(
     Box::pin(partition.open_segment_chain(PREFIX))
         .await
         .unwrap();
-    Box::pin(commit_records(
-        &mut partition,
-        1,
-        &segment_records(RECEIVER_OPS),
-    ))
-    .await;
+    Box::pin(commit_records(&mut partition, 1, &segment_records(ops))).await;
     (config, partition)
 }
 

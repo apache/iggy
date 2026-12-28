@@ -18,13 +18,15 @@
 use super::checkpoint_policy::reboot_into;
 use super::eviction::{
     KEEP_NOTHING, chain_records, checkpoint_wal, evict, reboot, replicate_offsets,
-    tiered_partition_on_disk, tiered_partition_with_wal, wal_segment_size,
+    tiered_partition_on_disk, tiered_partition_on_disk_with, tiered_partition_with_wal,
+    wal_segment_size,
 };
 use super::remote_poll::layout;
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::segment_chain::SegmentRecord;
 use crate::segment_chain::{ChainRecord, chain_path, hash_segment_file};
+use crate::segment_verify::SEGMENT_VERIFY_BATCH_MAX;
 use crate::state_machine::MachineCommand;
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
 use crate::{
@@ -778,45 +780,158 @@ async fn given_a_store_that_holds_other_bytes_when_the_floor_repair_runs_should_
 }
 
 /// The store lacked the segment when the floor repair asked, and holds it
-/// once the primary stores it again. The floor of an idle partition does
-/// not move, so the repair has to ask again on its own.
+/// once an operator puts it back. The floor of an idle partition does not
+/// move, so the repair has to ask again on its own. Each refusal at the
+/// same floor doubles the wait up to an hour, and a refusal at a new floor
+/// starts over.
 #[compio::test]
 async fn given_a_store_that_lacked_a_segment_when_it_holds_it_again_should_ask_again_while_the_floor_stays()
  {
     let root = tempfile::tempdir().unwrap();
-    let (_directory, mut partition) =
+    let (directory, mut partition) =
         Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
-    let (id, asked) = floor_repair_job(&mut partition);
-    let missing = SegmentVerifyReport {
-        answered: vec![SegmentHeads {
-            log: ObjectHead::NotFound,
-            index: None,
-            record: asked[0],
-        }],
-        unanswered: None,
-    };
-    assert_eq!(partition.finish_floor_repair(id, &Ok(missing)), Some(0));
-
-    let mut passes = 0;
-    let (id, asked_again) = loop {
-        passes += 1;
-        assert!(
-            passes <= RETRY_PASSES_MAX,
-            "the store was not asked again within {RETRY_PASSES_MAX} cleaner passes"
+    let (mut id, asked) = floor_repair_job(&mut partition);
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        assert_eq!(
+            partition.finish_floor_repair(id, &Ok(lacking(&asked))),
+            Some(0)
         );
-        if let VerifyBegin::Job { id, job, .. } = partition.begin_floor_repair(0) {
-            break (id, job.segments);
-        }
-    };
-    assert!(passes > 1, "the store was asked again on the next pass");
-    assert_eq!(asked_again, asked);
+        let (passes, (next, asked_again)) = passes_until_retry(&mut partition);
+        assert_eq!(asked_again, asked);
+        waits.push(passes);
+        id = next;
+    }
+    assert_eq!(waits, [2, 4, 8, 16, 32, 64, 64]);
+
+    assert_eq!(
+        partition.finish_floor_repair(id, &Ok(lacking(&asked))),
+        Some(0)
+    );
+    let second = Box::pin(advance_over(&directory, SEALED[1])).await;
+    Box::pin(apply(&mut partition, 101, second)).await;
+    let (id, asked_at_new_floor) = floor_repair_job(&mut partition);
+    assert_eq!(asked_at_new_floor, asked, "a new floor asks at once");
+    assert_eq!(
+        partition.finish_floor_repair(id, &Ok(lacking(&asked))),
+        Some(0)
+    );
+    let (passes, (id, asked_again)) = passes_until_retry(&mut partition);
+    assert_eq!((passes, &asked_again), (2, &asked));
+
     let stored = SegmentVerifyReport {
         answered: vec![stored_heads(asked[0], &SegmentMetadata::from(&asked[0]))],
         unanswered: None,
     };
     assert_eq!(partition.finish_floor_repair(id, &Ok(stored)), Some(1));
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
-    assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
+    assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL]);
+}
+
+/// More segments wait at the floor than one job asks for, and the store
+/// lacks them all. The retries of the first ones, which the store refuses
+/// again, do not hold back the last one, which an operator puts back.
+#[compio::test]
+async fn given_more_refused_segments_than_a_job_asks_for_when_the_store_holds_the_last_again_should_ask_for_it()
+ {
+    let sealed = SEGMENT_VERIFY_BATCH_MAX + 1;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk_with(
+        root.path(),
+        sealed as u64 * BATCHES_PER_SEGMENT + 1,
+    ))
+    .await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let last = partition.log.segments()[sealed - 1].clone();
+    assert!(last.sealed);
+    let advance = Box::pin(advance_over(
+        &directory,
+        (last.start_offset, last.end_offset),
+    ))
+    .await;
+    apply_to_floor(
+        &mut partition,
+        100,
+        AdvanceTieredFloor {
+            start: 0,
+            ..advance
+        },
+    );
+
+    // The store refuses every segment for a while, then holds the last one.
+    let refusing = 4 * RETRY_PASSES_MAX;
+    let mut confirmed = 0;
+    for pass in 0..=refusing + RETRY_PASSES_MAX {
+        let due = partition.floor_repair_due(0);
+        let VerifyBegin::Job { id, job, .. } = partition.begin_floor_repair(0) else {
+            assert!(!due, "pass {pass} was due and started no job");
+            continue;
+        };
+        assert!(
+            due,
+            "pass {pass} started a job the partition was not due for"
+        );
+        let answered = job
+            .segments
+            .iter()
+            .map(|record| {
+                if pass >= refusing && record.start_offset == last.start_offset {
+                    stored_heads(*record, &SegmentMetadata::from(record))
+                } else {
+                    missing_heads(*record)
+                }
+            })
+            .collect();
+        let report = SegmentVerifyReport {
+            answered,
+            unanswered: None,
+        };
+        confirmed += partition.finish_floor_repair(id, &Ok(report)).unwrap();
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+    }
+
+    assert_eq!(confirmed, 1, "the last segment was not asked for again");
+}
+
+/// The answers of a store that lacks every segment of `records`.
+fn lacking(records: &[SegmentRecord]) -> SegmentVerifyReport {
+    SegmentVerifyReport {
+        answered: records.iter().copied().map(missing_heads).collect(),
+        unanswered: None,
+    }
+}
+
+/// The answers of a store that lacks the segment of `record`.
+const fn missing_heads(record: SegmentRecord) -> SegmentHeads {
+    SegmentHeads {
+        log: ObjectHead::NotFound,
+        index: None,
+        record,
+    }
+}
+
+/// The passes of the segment cleaner until the floor repair of `partition`
+/// asks the store again, and the job it starts then. The shard gives a job
+/// a slot only when it finds the partition due before the pass, so every
+/// pass that starts one must find it due.
+fn passes_until_retry<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
+) -> (u32, (u64, Vec<SegmentRecord>)) {
+    for passes in 1..=RETRY_PASSES_MAX + 1 {
+        let due = partition.floor_repair_due(0);
+        if let VerifyBegin::Job { id, job, .. } = partition.begin_floor_repair(0) {
+            assert!(
+                due,
+                "pass {passes} started a job the partition was not due for"
+            );
+            return (passes, (id, job.segments));
+        }
+        assert!(!due, "pass {passes} was due and started no job");
+    }
+    panic!(
+        "the store was not asked again within {} cleaner passes",
+        RETRY_PASSES_MAX + 1
+    );
 }
 
 /// Cleaner passes within which a refused segment is asked for again: an
