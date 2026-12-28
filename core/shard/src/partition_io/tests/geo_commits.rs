@@ -34,6 +34,8 @@ use partitions::{ExecutorTopicObjects, PollingConsumer, TopicObjects};
 
 const ORIGIN: &str = "dc-a";
 pub(super) const GROUP: u32 = 5;
+/// The offset that the stores here store, see [`store`].
+pub(super) const STORED_OFFSET: u64 = 3;
 const DELETED_AT: u64 = 1_000_000;
 
 /// The peer's partition incarnation that the shadow partition follows.
@@ -144,7 +146,7 @@ fn store(kind: ConsumerKind, id: WireIdentifier, ack: AckLevel) -> Message<Route
         stream_id: WireIdentifier::Numeric(0),
         topic_id: WireIdentifier::Numeric(0),
         partition_id: Some(0),
-        offset: 3,
+        offset: STORED_OFFSET,
         ack,
     }
     .to_bytes();
