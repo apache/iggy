@@ -1507,16 +1507,13 @@ where
                 Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset,
             )
         {
+            let header = message.header();
             ControlFlow::Continue(Disposition::NoAck {
-                request_header: Box::new(*message.header()),
+                request_header: Box::new(*header),
                 kind,
                 consumer_id,
                 offset,
-                link_revision: link_store_revision(
-                    message.header().operation,
-                    kind,
-                    message.body(),
-                ),
+                link_revision: link_store_revision(header.operation, kind, message.body()),
             })
         } else {
             let order = match self.next_local_request_order() {

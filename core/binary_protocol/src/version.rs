@@ -145,10 +145,12 @@ pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
 
-/// First client protocol whose `StoreConsumerOffset` of an external group
-/// may name a link generation in `owner_generation` and end with the revision
-/// of the shadow partition. An earlier server refuses such a store unless the
-/// field is zero, and ignores what follows the body.
+/// First client protocol that reads the link generation of a store.
+///
+/// A `StoreConsumerOffset` of an external group may name a link generation in
+/// `owner_generation` and end with the revision of the shadow partition. An
+/// earlier server refuses such a store unless the field is zero, and ignores
+/// what follows the body.
 pub const LINK_GENERATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 8);
 
 /// First client protocol that can represent placement operation status.

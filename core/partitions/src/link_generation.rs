@@ -21,11 +21,12 @@
 /// `u32::MAX`, so that no owner generation is the one of an import.
 const OWNER_REVISION_MAX: u64 = u32::MAX as u64 - 1;
 
-/// The generation of the link that stores a peer's position in an external
-/// group: the revision that the shadow partition was created at, which is
-/// its incarnation, then the view in which the storing replica leads its
-/// log. Generations order by the revision first, so a shadow topic replaced
-/// by a newer one stores in a higher generation whatever its view.
+/// The generation of the link that stores a peer's position in an external group.
+///
+/// It is the revision that the shadow partition was created at, which is its
+/// incarnation, then the view in which the storing replica leads its log.
+/// Generations order by the revision first, so a shadow topic replaced by a
+/// newer one stores in a higher generation whatever its view.
 ///
 /// A recovered shadow partition takes a revision in microseconds, which the
 /// 32 bits of a revision in [`Self::owner_generation`] cannot hold, so a
@@ -100,7 +101,7 @@ impl LinkGeneration {
 
     /// The generation of [`Self::to_le_bytes`].
     #[must_use]
-    pub fn from_le_bytes(bytes: [u8; Self::ENCODED_SIZE]) -> Self {
+    pub const fn from_le_bytes(bytes: [u8; Self::ENCODED_SIZE]) -> Self {
         let (revision, view) = bytes.split_at(size_of::<u64>());
         let mut revision_bytes = [0u8; size_of::<u64>()];
         revision_bytes.copy_from_slice(revision);

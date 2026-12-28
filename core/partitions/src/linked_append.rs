@@ -313,7 +313,7 @@ where
     /// a lower one than its successor, and so does a shadow topic replaced by
     /// a newer one.
     #[must_use]
-    pub fn link_generation(&self) -> LinkGeneration {
+    pub const fn link_generation(&self) -> LinkGeneration {
         LinkGeneration {
             revision: self.created_revision(),
             view: self.consensus().view(),
