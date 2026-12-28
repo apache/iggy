@@ -1004,12 +1004,81 @@ fn given_rewinds_the_machine_refuses_when_applied_should_keep_the_successor_log(
     );
 }
 
-/// A state transfer can carry the successor's manifest past a rewind that a
-/// replica never applied. The replica's peer log refuses it as a change of
-/// its log, and is brought to it as a whole.
+/// The bytes, messages and segments that `partition` counts.
+fn counts(partition: &IggyPartition<IggyMessageBus>) -> (u64, u64, u32) {
+    (
+        partition.stats.size_bytes_inconsistent(),
+        partition.stats.messages_count_inconsistent(),
+        partition.stats.segments_count_inconsistent(),
+    )
+}
+
+/// What a state transfer from `source` at `commit_op` carries, without
+/// consumer offsets.
+fn transfer_of(
+    source: &IggyPartition<IggyMessageBus>,
+    commit_op: u64,
+) -> crate::state_transfer::ConsumerOffsetsWire {
+    crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        next_offset: source.offset_frontier(),
+        machines: source.machines_snapshot_at(commit_op).unwrap(),
+        ..Default::default()
+    }
+}
+
+/// Install `transfer` at `commit_op` on `receiver`, whose offset files go
+/// under `directory`.
+async fn install(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    directory: &tempfile::TempDir,
+    commit_op: u64,
+    transfer: &crate::state_transfer::ConsumerOffsetsWire,
+) -> Result<
+    crate::state_transfer::PartitionInstallOutcome,
+    crate::state_transfer::PartitionInstallError,
+> {
+    for (kind, name) in [
+        (ConsumerKind::Consumer, "consumers"),
+        (ConsumerKind::ConsumerGroup, "groups"),
+        (ConsumerKind::ExternalGroup, "external_groups"),
+    ] {
+        receiver.consumer_offset_dirs[kind.index()] =
+            Some(directory.path().join(name).to_string_lossy().into_owned());
+    }
+    receiver
+        .install_state_transfer(&repair_config(), commit_op, Vec::new(), &transfer.encode())
+        .await
+}
+
+/// A state transfer install retires every segment of the log, so a replica
+/// that installs a manifest past the one its log follows lists every
+/// segment of it again, not only the ones its log lacked.
 #[compio::test]
-async fn given_a_transferred_manifest_past_a_rewind_when_following_it_should_rebase_the_log() {
-    let (_directory, mut lagging) = committed_follower(&retired_past_the_cutover());
+async fn given_an_installed_manifest_past_the_followed_one_when_installed_should_list_every_segment()
+ {
+    let older = manifest_of(None, &[(0, 9), (10, 19)]);
+    let (directory, mut lagging) = committed_follower(&older);
+    let (_source_directory, mut source) = committed_follower(&older);
+    let newer = manifest_of(None, &[(0, 9), (10, 19), (20, 29)]);
+    let requests = source.peer_manifest_requests(&newer, 1).unwrap();
+    commit_requests(&mut source, 10, &requests);
+
+    install(&mut lagging, &directory, 10, &transfer_of(&source, 10))
+        .await
+        .unwrap();
+
+    assert_eq!(lagging.committed_peer_manifest(), Some(&newer));
+    assert_eq!(log_shape(&lagging), log_shape(&source));
+    assert_eq!(counts(&lagging), counts(&source));
+}
+
+/// A state transfer can carry the successor's manifest past a rewind that a
+/// replica never applied. The install retired the segments that the replica
+/// shares with the successor too, so the replica lists them again.
+#[compio::test]
+async fn given_a_transferred_manifest_past_a_rewind_when_installed_should_list_every_segment() {
+    let (directory, mut lagging) = committed_follower(&retired_past_the_cutover());
     let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
     let successor = successor_manifest();
     let rewind = source
@@ -1017,15 +1086,184 @@ async fn given_a_transferred_manifest_past_a_rewind_when_following_it_should_reb
         .unwrap()
         .unwrap();
     commit_requests(&mut source, 10, &rewind.requests);
-    let snapshot = source.machines_snapshot_at(11).unwrap().unwrap();
 
-    lagging.restore_machines(Some(&snapshot), 11).unwrap();
-    lagging.follow_committed_peer_manifest();
+    install(&mut lagging, &directory, 11, &transfer_of(&source, 11))
+        .await
+        .unwrap();
 
     assert_eq!(lagging.committed_peer_manifest(), Some(&successor));
     assert_eq!(log_shape(&lagging), log_shape(&source));
+    assert_eq!(counts(&lagging), counts(&source));
+}
+
+/// The shadow committed a rewind to a successor that holds nothing past
+/// the segments it took yet, so its frontier went down from 30 to 20. A
+/// replica that missed the rewind installs the transfer that shows it,
+/// rather than refusing every transfer until the successor's log passes 29.
+#[compio::test]
+async fn given_a_replica_that_missed_a_rewind_when_the_transfer_shows_it_should_install_the_lower_frontier()
+ {
+    let (directory, mut lagging) = committed_follower(&retired_past_the_cutover());
+    let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = source
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut source, 10, &rewind.requests);
     assert_eq!(
-        lagging.stats.messages_count_inconsistent(),
-        source.stats.messages_count_inconsistent()
+        (lagging.offset_frontier(), source.offset_frontier()),
+        (30, 20)
     );
+
+    install(&mut lagging, &directory, 10, &transfer_of(&source, 10))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        lagging.committed_peer_manifest(),
+        source.committed_peer_manifest()
+    );
+    assert_eq!(log_shape(&lagging), log_shape(&source));
+    assert_eq!(counts(&lagging), counts(&source));
+    assert_eq!(lagging.offset_frontier(), 20);
+}
+
+/// A lower frontier stays refused when the transfer does not show a rewind:
+/// one no newer than what the replica's machines applied, and one whose
+/// frontier is not where its peer manifest ends.
+#[compio::test]
+async fn given_a_lower_frontier_that_no_rewind_explains_when_installed_should_refuse_it() {
+    let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = source
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut source, 10, &rewind.requests);
+    let rewound = transfer_of(&source, 10);
+
+    let (stale_directory, mut applied_later) = follower(Rc::new(MemoryStore::new()));
+    applied_later.register_builtin_state_machines().unwrap();
+    for (op, delta) in (20..).zip(deltas(None, &retired_past_the_cutover()).unwrap()) {
+        commit(&mut applied_later, op, &delta);
+    }
+    let (directory, mut lagging) = committed_follower(&retired_past_the_cutover());
+    let off_its_floor = crate::state_transfer::ConsumerOffsetsWire {
+        next_offset: 15,
+        ..transfer_of(&source, 10)
+    };
+    for (receiver, directory, transfer, offered) in [
+        (&mut applied_later, &stale_directory, &rewound, 20),
+        (&mut lagging, &directory, &off_its_floor, 15),
+    ] {
+        let refused = install(receiver, directory, 10, transfer).await;
+        assert!(
+            matches!(
+                refused,
+                Err(
+                    crate::state_transfer::PartitionInstallError::OfferRewindsDurableData {
+                        offer_next_offset,
+                        local_next_offset: 30,
+                    }
+                ) if offer_next_offset == offered
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(receiver.offset_frontier(), 30);
+    }
+}
+
+/// The offsets that consumers committed while the retired writer's log
+/// reached 29 stay above the frontier of 20 that the rewind left, on every
+/// replica that applied it. A replica that installs the transfer keeps them
+/// too, so it skips what the others skip.
+#[compio::test]
+async fn given_offsets_past_a_rewound_frontier_when_installed_should_keep_them() {
+    let (directory, mut receiver) = committed_follower(&manifest_of(None, &[(0, 9)]));
+    let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = source
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut source, 10, &rewind.requests);
+    let transfer = crate::state_transfer::ConsumerOffsetsWire {
+        consumers: vec![(1, 29), (2, 15)],
+        groups: vec![(3, 29)],
+        ..transfer_of(&source, 10)
+    };
+
+    install(&mut receiver, &directory, 10, &transfer)
+        .await
+        .unwrap();
+
+    assert_eq!(receiver.offset_frontier(), 20);
+    let consumers = receiver.consumer_offsets.borrow();
+    let committed = |id: usize| {
+        consumers
+            .get(&id)
+            .map(|offset| offset.offset.load(Ordering::Relaxed))
+    };
+    assert_eq!((committed(1), committed(2)), (Some(29), Some(15)));
+    assert_eq!(
+        receiver
+            .consumer_group_offsets
+            .borrow()
+            .get(&ConsumerGroupId(3))
+            .map(|offset| offset.offset.load(Ordering::Relaxed)),
+        Some(29)
+    );
+}
+
+/// An install that fails after it retired the log converges on an empty
+/// one. A shadow's log is its peer log's, so the converge lists the
+/// committed manifest again.
+#[compio::test]
+async fn given_a_failed_install_when_it_converges_should_list_the_committed_manifest_again() {
+    let committed = manifest_of(None, &[(0, 9), (10, 19)]);
+    let (directory, mut partition) = committed_follower(&committed);
+    let before = (log_shape(&partition), counts(&partition));
+    let missing = crate::state_transfer::StagedSegmentMeta {
+        start_offset: 0,
+        end_offset: 0,
+        index_size: 0,
+        size: 8,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        log_staging: directory.path().join("00000000000000000000.log.staging"),
+        index_staging: directory.path().join("00000000000000000000.index.staging"),
+        checksum: 0,
+        linked: false,
+        gap_start: None,
+        holds_placed: false,
+    };
+    let transfer = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        next_offset: 20,
+        ..Default::default()
+    };
+    for (kind, name) in [
+        (ConsumerKind::Consumer, "consumers"),
+        (ConsumerKind::ConsumerGroup, "groups"),
+        (ConsumerKind::ExternalGroup, "external_groups"),
+    ] {
+        partition.consumer_offset_dirs[kind.index()] =
+            Some(directory.path().join(name).to_string_lossy().into_owned());
+    }
+
+    let failed = partition
+        .install_state_transfer(&repair_config(), 10, vec![missing], &transfer.encode())
+        .await;
+
+    assert!(
+        matches!(
+            failed,
+            Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(partition.committed_peer_manifest(), Some(&committed));
+    assert_eq!((log_shape(&partition), counts(&partition)), before);
 }

@@ -1542,7 +1542,9 @@ pub enum PartitionInstallError {
     /// counter, so installing it would rewind the offset space: the next
     /// replicated prepare would be re-stamped from the rewound counter and
     /// persist different bytes (and a different `batch_checksum`) here than
-    /// on the rest of the group.
+    /// on the rest of the group. A shadow partition takes a lower frontier
+    /// that a rewind of its peer log explains, see
+    /// `IggyPartition::proves_peer_rewind`.
     OfferRewindsDurableData {
         /// The next offset that the offer holds.
         offer_next_offset: u64,

@@ -58,7 +58,9 @@
 //!
 //! The machine holds the last applied manifest whole. The partition's peer
 //! log follows it after every change, and again whenever the partition
-//! starts to follow its peer.
+//! starts to follow its peer. A state transfer install retires every
+//! segment of the log, so the peer log then lists the installed manifest
+//! from its first segment on.
 
 use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -73,7 +75,7 @@ use crate::long_term::{SEGMENT_PAYLOAD_SIZE, decode_segment, encode_segment};
 use crate::peer_log::{PeerLog, PeerManifestRefusal};
 use crate::state_machine::{
     Applied, COMMAND_BYTES_MAX, CommandEncodeError, CommandKind, MachineCommand, MachineId,
-    MachineRestoreError, PartitionStateMachine,
+    MachineRestoreError, PartitionStateMachine, StateMachineSnapshot,
 };
 
 /// The machine's id in snapshots, stable within a storage format.
@@ -834,8 +836,8 @@ where
     /// Bring the peer log to the committed manifest. Every replica runs it
     /// after the manifest changes, and a partition that starts to follow its
     /// peer runs it once. The peer log checked the manifest as the machine
-    /// did, so it takes it, but for a committed rewind and what a state
-    /// transfer carries past one, which drop segments from its end.
+    /// did, so it takes it, but for a committed rewind, which drops segments
+    /// from its end.
     pub(crate) fn follow_committed_peer_manifest(&mut self) {
         let Some(manifest) = self.committed_peer_manifest().cloned() else {
             return;
@@ -868,6 +870,57 @@ where
                 "the peer log refused a committed peer manifest"
             ),
         }
+    }
+
+    /// [`Self::follow_committed_peer_manifest`] once a state transfer install
+    /// retired every segment of the log, the remote ones of the peer log
+    /// among them: the peer log lists the committed manifest from its first
+    /// segment on, whatever it listed before the install.
+    pub(crate) fn follow_installed_peer_manifest(&mut self) {
+        if let Some(peer) = self.peer_log.as_deref_mut() {
+            peer.forget_segments();
+        }
+        self.follow_committed_peer_manifest();
+    }
+
+    /// Whether a state transfer at `commit_op` that carries `machines` and
+    /// ends at `next_offset`, below this replica's own frontier, shows a
+    /// rewind that this replica missed, so its install may take the lower
+    /// frontier. It does when the partition follows a peer, the transfer is
+    /// newer than what this replica's machines applied, and the peer
+    /// manifest it carries is of the incarnation the partition follows,
+    /// trims no less than the one this replica committed, and ends where
+    /// `next_offset` says. A shadow partition's frontier is the floor of its
+    /// committed peer manifest, and a committed peer manifest ends below an
+    /// earlier one of its incarnation only after a rewind, see
+    /// [`PeerManifests`].
+    pub(crate) fn proves_peer_rewind(
+        &self,
+        machines: Option<&StateMachineSnapshot>,
+        commit_op: u64,
+        next_offset: u64,
+    ) -> bool {
+        let Some(peer) = self.peer_log() else {
+            return false;
+        };
+        if commit_op <= self.state_machines.applied_op() {
+            return false;
+        }
+        let Some(transferred) = machines
+            .and_then(|snapshot| {
+                snapshot
+                    .machines()
+                    .find(|(id, _)| *id == PEER_MANIFEST_MACHINE)
+            })
+            .and_then(|(_, state)| PartitionManifest::decode(state).ok())
+        else {
+            return false;
+        };
+        transferred.prefix == peer.prefix()
+            && transferred.floor.map_or(0, |floor| floor.saturating_add(1)) == next_offset
+            && self
+                .committed_peer_manifest()
+                .is_none_or(|committed| transferred.trim_point >= committed.trim_point)
     }
 }
 

@@ -1352,6 +1352,8 @@ where
             Ok(segment) => {
                 self.accept_empty_segment(segment);
                 self.stats.increment_segments_count(1);
+                // The converge retired the remote segments of a peer log too.
+                self.follow_installed_peer_manifest();
                 InstallPhase::FinalFrontier
             }
             Err(source) => {
@@ -1464,8 +1466,6 @@ where
                 operation: None,
             });
         }
-        // A transfer can carry a newer peer manifest than the log follows.
-        self.follow_committed_peer_manifest();
         self.restore_producers(std::mem::take(&mut install.offsets_wire.producers));
         self.required_metadata_frontier = self
             .required_metadata_frontier
@@ -1524,6 +1524,10 @@ where
         *self.segment_checksum_cache.borrow_mut() = memos;
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
+        // The install retired the remote segments of a peer log with the rest,
+        // and the count of the installed segments starts from zero, so the
+        // peer log lists the transferred manifest again after that count.
+        self.follow_installed_peer_manifest();
         self.forget_whole_end();
         self.clear_install_offset_count();
         install.phase = InstallPhase::RetryCheckpoint;
@@ -1727,35 +1731,7 @@ where
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
         let checkpoint = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
-        // Anti-rewind against the LOCAL OFFSET COUNTER, not the commit
-        // frontier: the partition journal is memory-only and
-        // `restore_partition_view` restores view/log_view alone, so `commit_min`
-        // is 0 after every restart however much data sits on disk -- the
-        // `StaleTransfer` refusal above is inert on exactly the canonical
-        // rejoin. The counter is the one signal that is `Some`-equivalent in
-        // EVERY state the offset space has advanced through (recovered bytes,
-        // an installed frontier, a converge after a failed install --
-        // `recovered_durable_offset` is `None` in the last two), and it is
-        // precisely what a rewind corrupts: received prepares are pre-stamp,
-        // `stamp_prepare_for_persistence` overwrites `base_offset` from this
-        // counter and recomputes `batch_checksum` over it, so a rewound
-        // counter persists different bytes and a different checksum on this
-        // replica than on the rest of the group.
-        //
-        // The COMMITTED frontier, which is what an offer is comparable against:
-        // `held_offset_frontier` reads 0 for a chain installed empty at frontier
-        // N (its disk arm filters empty segments and the install clears the
-        // journal), and a 0 skips the guard below entirely, letting a stale offer
-        // rewind the counter under data this replica already claimed. The append
-        // point is not usable either -- it can stand a lease block high -- but
-        // only on a solo group, which never receives an offer.
-        let local_next_offset = self.install_rewind_frontier(isolated_retry);
-        if local_next_offset > 0 && offsets_wire.next_offset < local_next_offset {
-            return Err(PartitionInstallError::OfferRewindsDurableData {
-                offer_next_offset: offsets_wire.next_offset,
-                local_next_offset,
-            });
-        }
+        self.check_offer_rewind(&offsets_wire, commit_op, isolated_retry)?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
         Self::check_staged_segments(&mut staged)?;
 
@@ -1819,6 +1795,58 @@ where
             established: super::InstallFrontier::default(),
             backup_ready: false,
         })
+    }
+
+    /// Refuse an offer whose next offset is below this replica's offset
+    /// counter.
+    fn check_offer_rewind(
+        &self,
+        offsets_wire: &ConsumerOffsetsWire,
+        commit_op: u64,
+        isolated_retry: bool,
+    ) -> Result<(), PartitionInstallError> {
+        // Anti-rewind against the LOCAL OFFSET COUNTER, not the commit
+        // frontier: the partition journal is memory-only and
+        // `restore_partition_view` restores view/log_view alone, so `commit_min`
+        // is 0 after every restart however much data sits on disk -- the
+        // `StaleTransfer` refusal of the caller is inert on exactly the canonical
+        // rejoin. The counter is the one signal that is `Some`-equivalent in
+        // EVERY state the offset space has advanced through (recovered bytes,
+        // an installed frontier, a converge after a failed install --
+        // `recovered_durable_offset` is `None` in the last two), and it is
+        // precisely what a rewind corrupts: received prepares are pre-stamp,
+        // `stamp_prepare_for_persistence` overwrites `base_offset` from this
+        // counter and recomputes `batch_checksum` over it, so a rewound
+        // counter persists different bytes and a different checksum on this
+        // replica than on the rest of the group.
+        //
+        // The COMMITTED frontier, which is what an offer is comparable against:
+        // `held_offset_frontier` reads 0 for a chain installed empty at frontier
+        // N (its disk arm filters empty segments and the install clears the
+        // journal), and a 0 skips the guard below entirely, letting a stale offer
+        // rewind the counter under data this replica already claimed. The append
+        // point is not usable either -- it can stand a lease block high -- but
+        // only on a solo group, which never receives an offer.
+        //
+        // A shadow partition's counter is the floor of its committed peer
+        // manifest, which a committed rewind lowers on every replica that
+        // applies it. A replica that missed the rewind takes the lower frontier
+        // only from a transfer that shows that rewind.
+        let local_next_offset = self.install_rewind_frontier(isolated_retry);
+        if local_next_offset > 0
+            && offsets_wire.next_offset < local_next_offset
+            && !self.proves_peer_rewind(
+                offsets_wire.machines.as_ref(),
+                commit_op,
+                offsets_wire.next_offset,
+            )
+        {
+            return Err(PartitionInstallError::OfferRewindsDurableData {
+                offer_next_offset: offsets_wire.next_offset,
+                local_next_offset,
+            });
+        }
+        Ok(())
     }
 
     fn install_directory(&self) -> Result<String, PartitionInstallError> {

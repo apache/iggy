@@ -358,6 +358,15 @@ impl PeerLog {
                 .all(|(held, listed)| held == listed)
     }
 
+    /// Forget the segments of the log and the manifests that listed them,
+    /// once the partition's log lost them, so the next manifest that the
+    /// partition applies lists its segments from the first one on.
+    pub(crate) fn forget_segments(&mut self) {
+        self.applied = None;
+        self.keyed_by_both_offsets = false;
+        self.segments.clear();
+    }
+
     /// Whether the log can be brought to `manifest` by
     /// [`IggyPartition::rebase_peer_log`]: of the same incarnation, a run of
     /// offsets, and trimmed no less than the log, since the segments that
@@ -864,9 +873,8 @@ where
     /// refuses: drop the segments it trimmed, keep the first segments of the
     /// log that it lists as they are, drop the rest from the end, and add
     /// the segments it lists after the kept ones. A committed manifest that
-    /// rewinds the log to the successor of the cluster that wrote it, or one
-    /// that a state transfer carries past such a rewind, lists fewer or
-    /// other segments there, see [`crate::peer_manifests`].
+    /// rewinds the log to the successor of the cluster that wrote it lists
+    /// fewer or other segments there, see [`crate::peer_manifests`].
     ///
     /// The offsets past the kept segments can name other messages from here
     /// on, so the polls planned before it are refused and retried, and the

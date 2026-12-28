@@ -2229,6 +2229,8 @@ peer reads drops the rest from the end of the shadow's log, and the shadow then 
 rebuilt cluster's manifests. The peer logs a warning that names the partition and how many
 segments it dropped. A consumer of the shadow that read the dropped messages does not see them
 again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset.
+A replica of the shadow partition that missed the rewind takes the shorter log, and the offsets
+its consumers committed past its end, from a state transfer.
 
 The trim point of a shadow partition never goes down, since its consumers moved past the offsets
 it trims. The lost cluster can also have trimmed segments after the rebuilt cluster read the
