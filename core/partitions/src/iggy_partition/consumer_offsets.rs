@@ -20,6 +20,7 @@ use super::{
     PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, consumer_offset_effect,
     is_stale_link_store, keyed_by_group, stored_link_generation,
 };
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::offset_storage::OffsetOpenHint;
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets};
@@ -66,7 +67,7 @@ where
 
     /// Give the recovered offset of external group `group_id` the link
     /// generation that its file holds.
-    pub(crate) fn seed_recovered_link_generation(&self, group_id: u32, generation: u64) {
+    pub(crate) fn seed_recovered_link_generation(&self, group_id: u32, generation: LinkGeneration) {
         let kind = ConsumerKind::ExternalGroup;
         if let Some(state) = self.durable_consumer_offsets.get(kind, group_id) {
             let _: bool = self.durable_consumer_offsets.record_state(
@@ -294,7 +295,7 @@ where
         crate::io::OffsetIoJob {
             path: path.to_owned(),
             offset,
-            generation: 0,
+            generation: LinkGeneration::NONE,
             fold_max,
             persisted,
             open_hint,

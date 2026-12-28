@@ -35,8 +35,8 @@ use crate::segment_recovery::{
 };
 use crate::state_transfer::OFFSET_PERSIST_CONCURRENCY;
 use crate::{
-    ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, MessagesWriter,
-    PartitionsConfig, Segment,
+    ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, LinkGeneration,
+    MessagesWriter, PartitionsConfig, Segment,
 };
 use compio::fs::{OpenOptions, create_dir_all};
 use compio::io::AsyncWriteAtExt;
@@ -613,7 +613,7 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
         offset.kind,
         offset.consumer_id,
         last_offset,
-        0,
+        LinkGeneration::NONE,
         offset.path.clone(),
     );
     Ok(())

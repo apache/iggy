@@ -22,13 +22,13 @@ use super::{
     ServedRepairTail, StoredFrontCheck, TransferPlan, TransferPlanSlot, hash_segment_range,
     validate_consumer_offset_transfer_count,
 };
-use crate::IggyPartition;
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_chain::SegmentRecord;
 use crate::state_transfer::TransferPeer;
 use crate::types::PartitionsConfig;
+use crate::{IggyPartition, LinkGeneration};
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
@@ -220,7 +220,7 @@ where
                 let generation = if kind == ConsumerKind::ExternalGroup {
                     offsets_wire.link_generation(id)
                 } else {
-                    0
+                    LinkGeneration::NONE
                 };
                 Some(PlannedOffsetWrite {
                     kind,

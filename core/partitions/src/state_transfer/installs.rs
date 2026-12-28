@@ -22,12 +22,12 @@ use super::{
     SegmentChecksumMemo, StagedSegmentMeta, TransferredChain, checked_retry_table, final_paths,
     retry_checkpoint_bytes,
 };
-use crate::IggyPartition;
 use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::repair_memory::InstallFloor;
 use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
 use crate::state_transfer::TransferSlot;
 use crate::types::PartitionsConfig;
+use crate::{IggyPartition, LinkGeneration};
 use consensus::{Consensus as _, Sequencer as _};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset};
@@ -1420,7 +1420,7 @@ where
         kind: ConsumerKind,
         id: u32,
         value: u64,
-        generation: u64,
+        generation: LinkGeneration,
         path: String,
     ) {
         let entry = ConsumerOffset::new(kind, id, value, path);

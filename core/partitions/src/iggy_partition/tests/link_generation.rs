@@ -19,44 +19,98 @@
 //! origin's partition keeps it with the external group offset.
 
 use super::*;
+use crate::LinkGeneration;
+use crate::iggy_partition::link_hold::{LinkHold, LinkHoldCap, kept_from};
 use crate::offset_storage::decode_offset_generation;
 use crate::state_transfer::{
     CONSUMER_OFFSETS_LINKED_VERSION, CONSUMER_OFFSETS_MAGIC, ConsumerOffsetsWire,
     ConsumerOffsetsWireError,
 };
+use iggy_binary_protocol::requests::consumer_offsets::StoreLinkOffsetRequest;
+use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::durable_storage::DiskStorage;
 
 const LINK_GROUP: u32 = 3;
 const LINK_CLIENT: u128 = 77;
 const DEMOTED_CLIENT: u128 = 78;
 /// The generations of the shadow primaries of views 3 and 4, and of a
-/// rebuilt shadow that starts over.
-const DEMOTED: u64 = 3;
-const PROMOTED: u64 = 4;
-const REBUILT: u64 = 1;
+/// rebuilt shadow that starts over from an older incarnation.
+const DEMOTED: LinkGeneration = LinkGeneration {
+    revision: 7,
+    view: 3,
+};
+const PROMOTED: LinkGeneration = LinkGeneration {
+    revision: 7,
+    view: 4,
+};
+const REBUILT: LinkGeneration = LinkGeneration {
+    revision: 5,
+    view: 1,
+};
+/// The generations of a recovered shadow partition and of the one that
+/// replaced it a minute later. A recovery gives a revision in microseconds,
+/// past the 32 bits that the owner generation of a store holds of it.
+const RECOVERED: LinkGeneration = LinkGeneration {
+    revision: 1_766_900_000_000_000,
+    view: 5,
+};
+const REPLACEMENT: LinkGeneration = LinkGeneration {
+    revision: 1_766_900_060_000_000,
+    view: 1,
+};
 
-fn link_store(request_id: u64, offset: u64, generation: u64) -> Message<RoutedRequestHeader> {
+fn link_store(
+    request_id: u64,
+    offset: u64,
+    generation: LinkGeneration,
+) -> Message<RoutedRequestHeader> {
     link_store_of(LINK_CLIENT, request_id, offset, generation)
 }
 
+/// The store of a link on client protocol 0.12.8: the owner generation in
+/// the header, and the full revision after the body.
 fn link_store_of(
     client: u128,
     request_id: u64,
     offset: u64,
-    generation: u64,
+    generation: LinkGeneration,
 ) -> Message<RoutedRequestHeader> {
-    store_offset_request(
+    let plain = store_offset_request(
         client,
         request_id,
         ConsumerKind::ExternalGroup,
         LINK_GROUP,
         offset,
         AckLevel::Quorum,
-    )
-    .transmute_header(|mut header, next: &mut RoutedRequestHeader| {
-        header.owner_generation = generation;
-        *next = header;
+    );
+    let store = StoreConsumerOffsetRequest::decode_from(plain.body()).unwrap();
+    let body = StoreLinkOffsetRequest {
+        store,
+        created_revision: generation.revision,
+    }
+    .to_bytes();
+    let header_size = size_of::<RoutedRequestHeader>();
+    let total = header_size + body.len();
+    let mut message = Message::<RoutedRequestHeader>::new(total);
+    message.as_mut_slice()[header_size..].copy_from_slice(&body);
+    message.transmute_header(|_, header: &mut RoutedRequestHeader| {
+        *header = *plain.header();
+        header.owner_generation = generation.owner_generation();
+        header.size = u32::try_from(total).unwrap();
     })
+}
+
+/// The hold of [`LINK_GROUP`] on a topic whose messages never expire, so
+/// nothing caps it.
+fn link_hold() -> LinkHold {
+    LinkHold {
+        now: IggyTimestamp::now(),
+        message_expiry: IggyExpiry::NeverExpire,
+        max_bytes: None,
+        holders: vec![LINK_GROUP],
+        group_ids_end: u64::from(LINK_GROUP) + 1,
+        cap: LinkHoldCap::default(),
+    }
 }
 
 fn link_delete(request_id: u64) -> Message<RoutedRequestHeader> {
@@ -144,6 +198,31 @@ async fn given_a_late_store_queued_behind_a_newer_one_when_the_newer_one_commits
     assert_eq!(origin.external_group_offset(LINK_GROUP), Some(39));
 }
 
+#[compio::test]
+async fn given_the_position_of_a_recovered_shadow_when_its_replacement_stores_in_a_lower_view_should_take_and_hold_that_position()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut origin, _) = recording_partition();
+    set_offset_dirs_under(&mut origin, directory.path());
+    assert_eq!(submit(&mut origin, link_store(1, 39, RECOVERED)).await, 0);
+
+    let replacement = submit(&mut origin, link_store(2, 5, REPLACEMENT)).await;
+    let replaced = submit(&mut origin, link_store_of(DEMOTED_CLIENT, 1, 40, RECOVERED)).await;
+
+    assert_eq!(
+        (replacement, replaced),
+        (0, stale()),
+        "both revisions fill the 32 bits that the owner generation holds, so only the full \
+         revision tells the replacement from the shadow it replaced"
+    );
+    assert_eq!(origin.external_group_offset(LINK_GROUP), Some(5));
+    assert_eq!(
+        origin.link_kept_from(&link_hold()),
+        Some(kept_from(5)),
+        "a removal would take what the replacement has not pulled yet"
+    );
+}
+
 #[test]
 fn given_a_store_that_a_newer_one_overtook_in_the_log_when_applied_should_change_nothing() {
     let (origin, _) = recording_partition();
@@ -157,7 +236,8 @@ fn given_a_store_that_a_newer_one_overtook_in_the_log_when_applied_should_change
         consumer_id: LINK_GROUP,
         mutation: PendingConsumerOffsetMutation::Upsert(14),
         auto_commit: false,
-        owner_generation: DEMOTED,
+        owner_generation: DEMOTED.owner_generation(),
+        link_revision: Some(DEMOTED.revision),
     };
 
     let plan = origin.plan_consumer_offset_effect(late, tracked, 0);
@@ -204,6 +284,49 @@ async fn given_a_stored_link_generation_when_the_origin_boots_again_should_still
         stale()
     );
     assert_eq!(restarted.external_group_offset(LINK_GROUP), Some(39));
+}
+
+#[compio::test]
+async fn given_the_position_of_a_replacement_shadow_when_the_origin_boots_again_should_still_deny_the_shadow_it_replaced()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let config = offsets_config(&directory);
+    let external = config.get_external_group_offsets_path(1, 1, 0);
+    let (mut origin, _) = recording_partition();
+    for (kind, path) in ConsumerKind::ALL.into_iter().zip([
+        config.get_consumer_offsets_path(1, 1, 0),
+        config.get_consumer_group_offsets_path(1, 1, 0),
+        external.clone(),
+    ]) {
+        std::fs::create_dir_all(&path).unwrap();
+        origin.consumer_offset_dirs[kind.index()] = Some(path);
+    }
+    assert_eq!(submit(&mut origin, link_store(1, 5, REPLACEMENT)).await, 0);
+    let file = std::fs::read(format!("{external}/{LINK_GROUP}")).unwrap();
+    assert_eq!(decode_offset_generation(&file), Some(REPLACEMENT));
+
+    let (mut restarted, _) = recording_partition();
+    crate::partition_storage::configure_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut restarted,
+        &config,
+        IggyNamespace::new(1, 1, 0),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        restarted
+            .durable_consumer_offsets
+            .link_generation(LINK_GROUP),
+        REPLACEMENT
+    );
+    assert_eq!(
+        submit(&mut restarted, link_store(2, 39, RECOVERED)).await,
+        stale(),
+        "the replaced shadow names a higher view, which only the full revision outranks"
+    );
+    assert_eq!(restarted.external_group_offset(LINK_GROUP), Some(5));
 }
 
 #[compio::test]
@@ -271,11 +394,54 @@ async fn given_a_stored_link_generation_when_a_replica_installs_the_origins_offe
     assert_eq!(decode_offset_generation(&file), Some(PROMOTED));
 }
 
+#[compio::test]
+async fn given_the_position_of_a_replacement_shadow_when_a_replica_installs_the_origins_offer_should_keep_its_full_revision()
+ {
+    let origin_directory = tempfile::tempdir().unwrap();
+    let (mut origin, _) = recording_partition_at(0, 3);
+    origin.set_partition_dir(origin_directory.path().to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut origin, origin_directory.path());
+    assert_eq!(submit(&mut origin, link_store(1, 5, REPLACEMENT)).await, 0);
+    let offer = origin.state_transfer_offer(&repair_config()).await.unwrap();
+    let (receiver_directory, mut receiver) = transfer_receiver();
+
+    receiver
+        .install_state_transfer(
+            &repair_config(),
+            offer.commit_op,
+            Vec::new(),
+            &offer.offsets.1,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        receiver
+            .durable_consumer_offsets
+            .link_generation(LINK_GROUP),
+        REPLACEMENT
+    );
+    let file = std::fs::read(
+        receiver_directory
+            .path()
+            .join(format!("offsets/external_groups/{LINK_GROUP}")),
+    )
+    .unwrap();
+    assert_eq!(decode_offset_generation(&file), Some(REPLACEMENT));
+    assert!(
+        RECOVERED
+            < receiver
+                .durable_consumer_offsets
+                .link_generation(LINK_GROUP),
+        "the receiver would let the replaced shadow move the position back"
+    );
+}
+
 #[test]
 fn given_link_generations_when_a_checkpoint_round_trips_should_keep_them_under_their_own_version() {
     let linked = ConsumerOffsetsWire {
         external_groups: vec![(LINK_GROUP, 39), (LINK_GROUP + 1, 7)],
-        link_generations: vec![(LINK_GROUP, PROMOTED)],
+        link_generations: vec![(LINK_GROUP, PROMOTED), (LINK_GROUP + 1, REPLACEMENT)],
         ..Default::default()
     };
     let plain = ConsumerOffsetsWire {
@@ -301,7 +467,7 @@ fn given_a_link_generation_without_its_offset_or_of_zero_when_decoding_should_re
  {
     for (generations, id) in [
         (vec![(LINK_GROUP + 1, PROMOTED)], LINK_GROUP + 1),
-        (vec![(LINK_GROUP, 0)], LINK_GROUP),
+        (vec![(LINK_GROUP, LinkGeneration::NONE)], LINK_GROUP),
     ] {
         let wire = ConsumerOffsetsWire {
             external_groups: vec![(LINK_GROUP, 39)],
@@ -327,6 +493,13 @@ fn given_a_later_view_or_a_newer_shadow_when_naming_the_link_generation_should_n
     shadow.set_created_revision(9);
     shadow.consensus.set_view(0);
     let rebuilt = shadow.link_generation();
+    shadow.set_created_revision(RECOVERED.revision);
+    shadow.consensus.set_view(9);
+    let recovered = shadow.link_generation();
+    shadow.set_created_revision(REPLACEMENT.revision);
+    shadow.consensus.set_view(0);
+    let replacement = shadow.link_generation();
 
     assert!(deposed < promoted && promoted < rebuilt);
+    assert!(rebuilt < recovered && recovered < replacement);
 }

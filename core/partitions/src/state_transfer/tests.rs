@@ -548,7 +548,7 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
     // reminder to change its version.
     const WITHOUT_EXTERNAL_LEN: usize = 602;
     const WITH_EXTERNAL_LEN: usize = 614;
-    const WITH_LINK_GENERATION_LEN: usize = 630;
+    const WITH_LINK_GENERATION_LEN: usize = 634;
 
     const INCARNATION: u64 = 1;
     let with_external = ConsumerOffsetsWire {
@@ -599,7 +599,13 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
     };
 
     let with_link_generation = ConsumerOffsetsWire {
-        link_generations: vec![(1, 1)],
+        link_generations: vec![(
+            1,
+            LinkGeneration {
+                revision: 1,
+                view: 1,
+            },
+        )],
         ..with_external.clone()
     };
 

@@ -17,7 +17,7 @@
 
 use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
-    committed_reply_body, segment_holding,
+    commits::link_store_revision, committed_reply_body, segment_holding,
 };
 use crate::journal::MessageLookup;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
@@ -338,12 +338,14 @@ where
                 kind,
                 consumer_id,
                 offset,
+                link_revision,
             } => {
                 self.apply_consumer_offset_no_ack(
                     request_header,
                     kind,
                     consumer_id,
                     offset,
+                    link_revision,
                     reply.take(),
                 )
                 .await;
@@ -1353,7 +1355,7 @@ where
                 message.header().session,
                 message.header().owner_generation,
                 message.header().operation,
-            ) || self.is_stale_link_store(kind, consumer_id, message.header()))
+            ) || self.is_stale_link_store(kind, consumer_id, &message))
         {
             Self::send_partition_deny_or_log(
                 consensus,
@@ -1507,6 +1509,11 @@ where
                 kind,
                 consumer_id,
                 offset,
+                link_revision: link_store_revision(
+                    message.header().operation,
+                    kind,
+                    message.body(),
+                ),
             })
         } else {
             let order = match self.next_local_request_order() {
@@ -1765,7 +1772,7 @@ where
                 header.session,
                 header.owner_generation,
                 header.operation,
-            ) || self.is_stale_link_store(kind, consumer_id, header))
+            ) || self.is_stale_link_store(kind, consumer_id, &request.message))
         {
             return ControlFlow::Break(
                 self.deny_queued_request(

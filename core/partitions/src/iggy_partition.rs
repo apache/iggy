@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, DurableOffsetState, ExplicitOffsetStores,
 };
@@ -725,6 +726,7 @@ enum Disposition {
         kind: ConsumerKind,
         consumer_id: u32,
         offset: Option<u64>,
+        link_revision: Option<u64>,
     },
 }
 
@@ -739,6 +741,9 @@ pub struct PendingConsumerOffsetCommit {
     /// client stores leave this `false` (a store may legitimately rewind).
     auto_commit: bool,
     owner_generation: u64,
+    /// The revision that a link's store of an external group's offset names
+    /// after its body, see [`LinkGeneration::of_store`].
+    link_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1283,6 +1288,7 @@ impl PendingConsumerOffsetCommit {
             mutation: PendingConsumerOffsetMutation::Upsert(offset),
             auto_commit: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1294,6 +1300,7 @@ impl PendingConsumerOffsetCommit {
             mutation: PendingConsumerOffsetMutation::Upsert(offset),
             auto_commit: true,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1304,6 +1311,7 @@ impl PendingConsumerOffsetCommit {
             mutation: PendingConsumerOffsetMutation::Delete,
             auto_commit: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1314,6 +1322,11 @@ impl PendingConsumerOffsetCommit {
             Some(offset) => Self::upsert(kind, consumer_id, offset),
             None => Self::delete(kind, consumer_id),
         }
+    }
+
+    /// The link generation that this mutation names.
+    const fn link_generation(self) -> LinkGeneration {
+        LinkGeneration::of_store(self.owner_generation, self.link_revision)
     }
 
     fn try_from_polling_consumer(
@@ -1627,13 +1640,13 @@ fn consumer_offset_effect(
 fn stored_link_generation(
     pending: PendingConsumerOffsetCommit,
     tracked: Option<DurableOffsetState>,
-) -> u64 {
+) -> LinkGeneration {
     if pending.kind != ConsumerKind::ExternalGroup {
-        0
+        LinkGeneration::NONE
     } else if pending.auto_commit || pending.owner_generation == IMPORTED_OFFSET_GENERATION {
-        tracked.map_or(0, |state| state.generation)
+        tracked.map_or(LinkGeneration::NONE, |state| state.generation)
     } else {
-        pending.owner_generation
+        pending.link_generation()
     }
 }
 
@@ -1649,7 +1662,7 @@ fn is_stale_link_store(
         && pending.kind == ConsumerKind::ExternalGroup
         && !pending.auto_commit
         && pending.owner_generation != IMPORTED_OFFSET_GENERATION
-        && tracked.is_some_and(|state| pending.owner_generation < state.generation)
+        && tracked.is_some_and(|state| pending.link_generation() < state.generation)
 }
 
 /// Match a retransmit against immutable, validated journal bytes. Only the view

@@ -18,9 +18,10 @@
 use super::{
     BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
     LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure, RetirementDebtStatus,
-    RetirementSlice, checkpoint_policy::CheckpointPolicy,
+    RetirementSlice, checkpoint_policy::CheckpointPolicy, commits::link_store_revision,
 };
 
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, ExplicitOffsetStores,
 };
@@ -44,6 +45,7 @@ use iggy_common::{
 use journal::local_gate::LocalGate;
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
+use server_common::Message;
 use server_common::poll::PollHistoryId;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -553,21 +555,25 @@ where
                 || (owner.client_id == client_id && owner.session == session))
     }
 
-    /// Whether `header` stores the offset of external group `consumer_id` for
-    /// an older link generation than the one that stored its offset. Such a
-    /// store comes from a shadow primary that a view change deposed after it
+    /// Whether `request` stores the offset of external group `consumer_id`
+    /// for an older link generation than the one that stored its offset. Such
+    /// a store comes from a shadow primary that a view change deposed after it
     /// decided the store, and would move the position of its link back.
     pub(super) fn is_stale_link_store(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,
-        header: &RoutedRequestHeader,
+        request: &Message<RoutedRequestHeader>,
     ) -> bool {
+        let header = request.header();
         kind == ConsumerKind::ExternalGroup
             && header.operation == Operation::StoreConsumerOffset
             && !is_auto_commit_client(header.client)
             && header.owner_generation != IMPORTED_OFFSET_GENERATION
-            && header.owner_generation < self.durable_consumer_offsets.link_generation(consumer_id)
+            && LinkGeneration::of_store(
+                header.owner_generation,
+                link_store_revision(header.operation, kind, request.body()),
+            ) < self.durable_consumer_offsets.link_generation(consumer_id)
     }
 
     /// Judges the installed owner, not the one metadata names: a successor

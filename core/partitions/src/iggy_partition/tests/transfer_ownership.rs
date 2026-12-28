@@ -754,6 +754,7 @@ async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_
             CONSUMER,
             Some(0),
             None,
+            None,
         )
         .await;
     let config = repair_config();

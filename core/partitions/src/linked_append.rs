@@ -39,7 +39,7 @@
 //! restart and a state transfer take a segment that starts above the end of
 //! the one before it, and only when that end is just below the gap.
 
-use crate::{IggyPartition, Segment};
+use crate::{IggyPartition, LinkGeneration, Segment};
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::stored_header;
@@ -313,10 +313,11 @@ where
     /// a lower one than its successor, and so does a shadow topic replaced by
     /// a newer one.
     #[must_use]
-    pub fn link_generation(&self) -> u64 {
-        // Below `u32::MAX`, so that no generation is the one of an import.
-        let incarnation = self.created_revision().min(u64::from(u32::MAX - 1));
-        (incarnation << 32) | u64::from(self.consensus().view())
+    pub fn link_generation(&self) -> LinkGeneration {
+        LinkGeneration {
+            revision: self.created_revision(),
+            view: self.consensus().view(),
+        }
     }
 
     /// Whether [`Self::on_linked_request`] proposes a batch now: a link

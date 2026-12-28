@@ -32,6 +32,7 @@
 //! cannot read its store waits for it before it requests the transfer of a
 //! tiered partition, and stays behind its group until then.
 
+use crate::LinkGeneration;
 pub use crate::free_space::TransferSlot;
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::{PartitionIoQuiescence, ReadWindow};
@@ -693,7 +694,7 @@ pub(crate) struct ConsumerOffsetsWire {
     /// `(consumer group id, link generation)` of the external groups in
     /// `external_groups` whose offset a link generation stored, ascending by
     /// id.
-    pub link_generations: Vec<(u32, u64)>,
+    pub link_generations: Vec<(u32, LinkGeneration)>,
     /// This group's dedup slice, ascending by client. Carried so a replica
     /// rejoining behind the repair floor can absorb a replay of what the group
     /// already committed instead of re-executing it.
@@ -790,7 +791,8 @@ pub enum ConsumerOffsetsWireError {
     InvalidStateMachines(SnapshotDecodeError),
     /// The release floor disagrees with the artifact version or exceeds its metadata frontier.
     InvalidActivationFloor,
-    /// A link generation is `0` or names an external group without an offset.
+    /// A link generation is [`LinkGeneration::NONE`] or names an external
+    /// group without an offset.
     InvalidLinkGeneration {
         /// The external group it names.
         id: u32,
@@ -2151,9 +2153,8 @@ pub struct PlannedOffsetWrite {
     pub(crate) id: u32,
     pub(crate) path: String,
     pub(crate) value: u64,
-    /// The link generation stored with an external group's offset, `0` for
-    /// none.
-    pub(crate) generation: u64,
+    /// The link generation stored with an external group's offset.
+    pub(crate) generation: LinkGeneration,
 }
 
 pub(crate) type InlineInstallJob =

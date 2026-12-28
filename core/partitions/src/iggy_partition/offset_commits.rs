@@ -292,13 +292,16 @@ where
         (last_polled, committed)
     }
 
-    /// The FIFO owns capacity and replies until the local mutation's barrier settles.
+    /// The FIFO owns capacity and replies until the local mutation's barrier
+    /// settles. `link_revision` is the revision that a link's store names
+    /// after its body.
     pub(super) async fn apply_consumer_offset_no_ack(
         &mut self,
         request_header: Box<RoutedRequestHeader>,
         kind: ConsumerKind,
         consumer_id: u32,
         offset: Option<u64>,
+        link_revision: Option<u64>,
         waiter: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
         let admission = self.reserve_no_ack(kind, consumer_id);
@@ -319,6 +322,7 @@ where
         let mut pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
         if kind == ConsumerKind::ExternalGroup {
             pending.owner_generation = request_header.owner_generation;
+            pending.link_revision = link_revision;
         }
         self.no_ack.push_back(PendingNoAck {
             request_header,

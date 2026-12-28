@@ -30,6 +30,7 @@
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
+use crate::LinkGeneration;
 use crate::offset_storage::{
     OffsetRecord, decode_offset_generation, decode_offset_record, offset_replacement_id,
     persist_emptied_marker_with_storage,
@@ -55,12 +56,12 @@ pub struct RecoveredOffsets<T> {
     pub stranded_ids: Vec<u32>,
     /// The external groups whose file holds a link generation, as
     /// `(group id, generation)`.
-    pub link_generations: Vec<(u32, u64)>,
+    pub link_generations: Vec<(u32, LinkGeneration)>,
 }
 
 enum OffsetFileLoad {
-    /// The offset, and the link generation stored with it, `0` for none.
-    Loaded(AtomicU64, u64),
+    /// The offset, and the link generation stored with it.
+    Loaded(AtomicU64, LinkGeneration),
     Removed,
     Stranded,
 }
@@ -207,7 +208,7 @@ async fn load_offsets<S: DurableStorage, T>(
         let offset = match read_offset_file(storage, &path, offset_kind_label(kind), linked).await?
         {
             OffsetFileLoad::Loaded(offset, generation) => {
-                if generation != 0 {
+                if !generation.is_none() {
                     recovered.link_generations.push((consumer_id, generation));
                 }
                 offset
@@ -299,7 +300,7 @@ async fn read_offset_file<S: DurableStorage>(
     };
     Ok(match decode_offset_record(&bytes) {
         OffsetRecord::Value { offset, .. } if !linked => {
-            OffsetFileLoad::Loaded(AtomicU64::new(offset), 0)
+            OffsetFileLoad::Loaded(AtomicU64::new(offset), LinkGeneration::NONE)
         }
         // A damaged generation could let a deposed shadow primary move the
         // position of its link back, so the offset goes with it.

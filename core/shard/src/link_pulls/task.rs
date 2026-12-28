@@ -48,13 +48,13 @@ use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use iggy_binary_protocol::codes::{
-    GET_PARTITION_END_CODE, POLL_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
-};
+use iggy_binary_protocol::codes::{GET_PARTITION_END_CODE, POLL_MESSAGES_CODE};
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, CreateLinkGroupRequest,
 };
-use iggy_binary_protocol::requests::consumer_offsets::store_consumer_offset::StoreConsumerOffsetRequest;
+use iggy_binary_protocol::requests::consumer_offsets::store_consumer_offset::{
+    StoreConsumerOffsetRequest, StoreLinkOffsetRequest,
+};
 use iggy_binary_protocol::requests::messages::poll_messages::PollMessagesRequest;
 use iggy_binary_protocol::requests::partitions::GetPartitionEndRequest;
 use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
@@ -1679,17 +1679,20 @@ impl<L: LinkedLogs> TopicPull<L> {
                 // The origin refuses a store that names an older generation
                 // than the one that stored the position, so the store of a
                 // primary that a view change deposed cannot move it back.
-                generation: TargetGeneration::Link(generation),
+                generation: TargetGeneration::Link(generation.owner_generation()),
             };
-            let request = StoreConsumerOffsetRequest {
-                consumer: WireConsumer::external_group(
-                    WireIdentifier::named(&self.group).unwrap_or(WireIdentifier::numeric(0)),
-                ),
-                stream_id: self.peer_stream_id(),
-                topic_id: self.peer_topic_id(),
-                partition_id: Some(partition_id),
-                offset,
-                ack: AckLevel::Quorum,
+            let request = StoreLinkOffsetRequest {
+                store: StoreConsumerOffsetRequest {
+                    consumer: WireConsumer::external_group(
+                        WireIdentifier::named(&self.group).unwrap_or(WireIdentifier::numeric(0)),
+                    ),
+                    stream_id: self.peer_stream_id(),
+                    topic_id: self.peer_topic_id(),
+                    partition_id: Some(partition_id),
+                    offset,
+                    ack: AckLevel::Quorum,
+                },
+                created_revision: generation.revision,
             };
             let cluster_uid = self.cluster_uid;
             self.events.push(Box::pin(async move {
@@ -1708,7 +1711,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 let result = match verified {
                     Ok(link) if link.cluster_uid() == cluster_uid => link
                         .checked_link()
-                        .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
+                        .store_link_offset(&target, &request)
                         .await
                         .inspect_err(|error| {
                             // A grant that the store lacks says nothing of

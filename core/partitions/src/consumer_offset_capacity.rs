@@ -24,13 +24,16 @@ use iggy_common::ConsumerKind;
 use server_common::poll::AutoCommitReservation;
 use server_common::poll::AutoCommitReservationToken;
 
+use crate::LinkGeneration;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurableOffsetState {
     pub(crate) committed_offset: u64,
     pub(crate) persisted_high_water: u64,
     /// The highest link generation that stored an external group's offset,
-    /// `0` for every other kind and for a store that named none.
-    pub(crate) generation: u64,
+    /// [`LinkGeneration::NONE`] for every other kind and for a store that
+    /// named none.
+    pub(crate) generation: LinkGeneration,
 }
 
 #[derive(Debug, Default)]
@@ -76,7 +79,7 @@ impl DurableConsumerOffsets {
             DurableOffsetState {
                 committed_offset,
                 persisted_high_water,
-                generation: 0,
+                generation: LinkGeneration::NONE,
             },
         )
     }
@@ -116,7 +119,7 @@ impl DurableConsumerOffsets {
                 let _: &mut DurableOffsetState = entry.insert(DurableOffsetState {
                     committed_offset,
                     persisted_high_water,
-                    generation: 0,
+                    generation: LinkGeneration::NONE,
                 });
                 drop(entries);
                 self.bump_membership_epoch();
@@ -158,12 +161,12 @@ impl DurableConsumerOffsets {
 
     /// The external groups whose offset a link generation stored, as
     /// `(group id, generation)` ascending by group id.
-    pub(crate) fn link_generations(&self) -> Vec<(u32, u64)> {
-        let mut generations: Vec<(u32, u64)> = self
+    pub(crate) fn link_generations(&self) -> Vec<(u32, LinkGeneration)> {
+        let mut generations: Vec<(u32, LinkGeneration)> = self
             .external_groups
             .borrow()
             .iter()
-            .filter(|(_, state)| state.generation != 0)
+            .filter(|(_, state)| !state.generation.is_none())
             .map(|(id, state)| (*id, state.generation))
             .collect();
         generations.sort_unstable_by_key(|(id, _)| *id);
@@ -171,10 +174,10 @@ impl DurableConsumerOffsets {
     }
 
     /// The link generation stored with the offset of external group `id`,
-    /// `0` when none is.
-    pub(crate) fn link_generation(&self, id: u32) -> u64 {
+    /// [`LinkGeneration::NONE`] when none is.
+    pub(crate) fn link_generation(&self, id: u32) -> LinkGeneration {
         self.get(ConsumerKind::ExternalGroup, id)
-            .map_or(0, |state| state.generation)
+            .map_or(LinkGeneration::NONE, |state| state.generation)
     }
 
     pub(crate) fn with_entries<T>(
@@ -804,7 +807,7 @@ mod tests {
             Some(DurableOffsetState {
                 committed_offset: 11,
                 persisted_high_water: 11,
-                generation: 0,
+                generation: LinkGeneration::NONE,
             })
         );
     }

@@ -658,6 +658,7 @@ async fn given_no_ack_delete_sync_failure_when_retried_should_retry_barrier_and_
             7,
             None,
             None,
+            None,
         )
         .await;
     let status = |index: usize| {
@@ -679,6 +680,7 @@ async fn given_no_ack_delete_sync_failure_when_retried_should_retry_barrier_and_
             Box::new(*delete_offset_request(42, 2, 7).header()),
             ConsumerKind::Consumer,
             7,
+            None,
             None,
             None,
         )

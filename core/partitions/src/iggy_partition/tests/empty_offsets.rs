@@ -655,6 +655,7 @@ async fn given_no_ack_store_in_flight_when_a_send_is_queued_should_keep_the_empt
             MESSAGE_LESS_EXTERNAL_GROUP_ID,
             Some(MESSAGE_LESS_EXTERNAL_OFFSET),
             None,
+            None,
         )
         .await;
     assert!(matches!(partition.drive_no_ack(), NoAckStep::Progress));

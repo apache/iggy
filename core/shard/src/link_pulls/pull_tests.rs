@@ -35,6 +35,9 @@ use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssi
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, CreateLinkGroupRequest,
 };
+use iggy_binary_protocol::requests::consumer_offsets::{
+    StoreConsumerOffsetRequest, StoreLinkOffsetRequest,
+};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::topics::{
@@ -52,8 +55,8 @@ use iggy_binary_protocol::responses::system::get_cluster_identity::{
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
 use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, pack_protocol_version};
 use iggy_binary_protocol::{
-    Command, HEADER_SIZE, PartitionContext, PrepareHeader, RequestHeader, STATUS_OK, WireDecode,
-    WireEncode, WireIdentifier, WireName, WireOptions,
+    Command, HEADER_SIZE, PartitionContext, PrepareHeader, STATUS_OK, WireDecode, WireEncode,
+    WireIdentifier, WireName, WireOptions,
 };
 use iggy_common::{
     Credentials, Either, GeoMode, Identifier, IggyError, TopicCreateOptions, TopicType,
@@ -63,6 +66,7 @@ use message_bus::Shutdown;
 use metadata::stm::State;
 use metadata::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
 use metadata::stm::stream::{LinkedShadowSource, Streams, StreamsInner};
+use partitions::LinkGeneration;
 use peer_link::testing::{Answer, FakePeer, Request, TEST_USER};
 use secrecy::SecretString;
 use server_common::Message;
@@ -104,7 +108,7 @@ struct Shadow {
     /// The offset after the last one the partition committed.
     committed: Cell<u64>,
     /// The generation that the replica's stores of the position name.
-    generation: Cell<u64>,
+    generation: Cell<LinkGeneration>,
     /// The batches handed over, as `(first offset, end offset, the
     /// partition id in the batch header)`.
     handed: RefCell<Vec<(u64, u64, u64)>>,
@@ -337,7 +341,10 @@ fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
         },
         next: Cell::new(0),
         committed: Cell::new(0),
-        generation: Cell::new(1),
+        generation: Cell::new(LinkGeneration {
+            revision: 3,
+            view: 1,
+        }),
         handed: RefCell::new(Vec::new()),
         held_outcomes: RefCell::new(None),
     }
@@ -462,13 +469,16 @@ async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_sho
 }
 
 /// The generation that the stores of the position of a replica name while
-/// it leads its log.
-const VIEW_GENERATION: u64 = (7 << 32) | 4;
+/// it leads its log. The revision is one that a recovery gives, in
+/// microseconds, past the 32 bits that the owner generation holds of it.
+const VIEW_GENERATION: LinkGeneration = LinkGeneration {
+    revision: 1_766_900_000_000_000,
+    view: 4,
+};
 
-/// The header of the first store of the position that a replica leading its
-/// log in [`VIEW_GENERATION`] sends to an origin that signs it in at
-/// `protocol`.
-async fn first_position_store(protocol: u32) -> RequestHeader {
+/// The first store of the position that a replica leading its log in
+/// [`VIEW_GENERATION`] sends to an origin that signs it in at `protocol`.
+async fn first_position_store(protocol: u32) -> Request {
     let stored = Rc::new(Cell::new(false));
     let answered = Rc::clone(&stored);
     let peer = FakePeer::start(move |request: &Request| match request.code {
@@ -517,7 +527,7 @@ async fn first_position_store(protocol: u32) -> RequestHeader {
 
     let store_requests = peer.with_operation(Operation::StoreConsumerOffset);
     assert_eq!(store_requests.len(), 1);
-    store_requests[0].header
+    store_requests[0].clone()
 }
 
 /// A sign-in reply of an origin whose newest protocol is `protocol`.
@@ -538,8 +548,16 @@ async fn given_a_leading_replica_when_it_stores_its_position_should_name_the_gen
     let store = first_position_store(LINK_GENERATION_PROTOCOL).await;
 
     assert_eq!(
-        store.owner_generation, VIEW_GENERATION,
+        store.header.owner_generation,
+        VIEW_GENERATION.owner_generation(),
         "the store names no generation, so the origin cannot tell it from a late one"
+    );
+    let (request, consumed) = StoreLinkOffsetRequest::decode(&store.payload).unwrap();
+    assert_eq!(consumed, store.payload.len());
+    assert_eq!(
+        request.created_revision, VIEW_GENERATION.revision,
+        "the owner generation holds 32 bits of the revision, so a replacement shadow with a \
+         lower view would look older"
     );
 }
 
@@ -549,8 +567,14 @@ async fn given_an_origin_on_protocol_0_12_7_when_a_leading_replica_stores_its_po
     let store = first_position_store(pack_protocol_version(0, 12, 7)).await;
 
     assert_eq!(
-        store.owner_generation, 0,
+        store.header.owner_generation, 0,
         "an origin on 0.12.7 refuses an external group store that names a generation"
+    );
+    let (_, consumed) = StoreConsumerOffsetRequest::decode(&store.payload).unwrap();
+    assert_eq!(
+        consumed,
+        store.payload.len(),
+        "an origin on 0.12.7 gets the store without the revision"
     );
 }
 

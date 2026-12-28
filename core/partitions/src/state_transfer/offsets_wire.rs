@@ -26,6 +26,7 @@ use super::{
     OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN,
     PRODUCER_ENTRY_PREFIX_LEN,
 };
+use crate::LinkGeneration;
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::producer_state::{
     PRODUCER_BATCHES_RETAINED, PRODUCERS_MAX, ProducerBatch, ProducerEntry,
@@ -49,7 +50,7 @@ impl ConsumerOffsetsWire {
     /// consumer_count u32 | group_count u32 | external_group_count u32 |
     /// dedup_count u32 | {id u32, offset u64}xN | {id u32, offset u64}xM |
     /// {id u32, offset u64}xE | [link_generation_count u32 | {id u32,
-    /// generation u64}xL, version 13 only] | {client u128, watermark u64, latest_commit u64,
+    /// revision u64, view u32}xL, version 13 only] | {client u128, watermark u64, latest_commit u64,
     /// user_id u32, committed_window u128, session u64, reply_length u32,
     /// reply bytes}xD | owner_count u32 | {installation, partition_op u64}xO |
     /// history_present u8 | [history fence, partition_op u64] |
@@ -157,12 +158,11 @@ impl ConsumerOffsetsWire {
         }
     }
 
-    /// The link generation stored with the offset of external group `id`, `0`
-    /// for none.
-    pub(crate) fn link_generation(&self, id: u32) -> u64 {
+    /// The link generation stored with the offset of external group `id`.
+    pub(crate) fn link_generation(&self, id: u32) -> LinkGeneration {
         self.link_generations
             .binary_search_by_key(&id, |(group_id, _)| *group_id)
-            .map_or(0, |index| self.link_generations[index].1)
+            .map_or(LinkGeneration::NONE, |index| self.link_generations[index].1)
     }
 
     fn release_version(&self) -> u8 {
@@ -392,28 +392,52 @@ impl ConsumerOffsetsWire {
     }
 
     /// The link generation section, which only version 13 carries: at least
-    /// one, each non-zero and naming an external group of `external_groups`.
+    /// one, ascending by id, each not [`LinkGeneration::NONE`] and naming an
+    /// external group of `external_groups`.
     fn decode_link_generations(
         cursor: &mut LeCursor<'_>,
         version: u8,
         external_groups: &[(u32, u64)],
-    ) -> Result<Vec<(u32, u64)>, ConsumerOffsetsWireError> {
+    ) -> Result<Vec<(u32, LinkGeneration)>, ConsumerOffsetsWireError> {
+        const SECTION: &str = "link generations";
         if version != CONSUMER_OFFSETS_LINKED_VERSION {
             return Ok(Vec::new());
         }
         let count = cursor.u32()?;
-        let generations = Self::decode_section(cursor, "link generations", count)?;
-        if generations.is_empty() {
+        // Each generation names an external group, so `external_groups`
+        // bounds the count before the reservation.
+        if count as usize > external_groups.len() {
+            return Err(ConsumerOffsetsWireError::TooManyEntries {
+                section: SECTION,
+                count,
+                max: u32::try_from(external_groups.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if count == 0 {
             return Err(ConsumerOffsetsWireError::InvalidLinkGeneration { id: 0 });
         }
-        for &(id, generation) in &generations {
-            if generation == 0
+        let mut generations = Vec::with_capacity(count as usize);
+        let mut previous: Option<u32> = None;
+        for _ in 0..count {
+            let id = cursor.u32()?;
+            let revision = cursor.u64()?;
+            let view = cursor.u32()?;
+            if previous.is_some_and(|previous| id <= previous) {
+                return Err(ConsumerOffsetsWireError::NonAscendingId {
+                    section: SECTION,
+                    id,
+                });
+            }
+            previous = Some(id);
+            let generation = LinkGeneration { revision, view };
+            if generation.is_none()
                 || external_groups
                     .binary_search_by_key(&id, |(group_id, _)| *group_id)
                     .is_err()
             {
                 return Err(ConsumerOffsetsWireError::InvalidLinkGeneration { id });
             }
+            generations.push((id, generation));
         }
         Ok(generations)
     }
@@ -537,7 +561,8 @@ impl ConsumerOffsetsWire {
                 0
             } else {
                 size_of::<u32>()
-                    + self.link_generations.len() * (size_of::<u32>() + size_of::<u64>())
+                    + self.link_generations.len()
+                        * (size_of::<u32>() + LinkGeneration::ENCODED_SIZE)
             }
             + self.dedup.len() * DEDUP_ENTRY_LEN
             + self

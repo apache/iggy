@@ -1149,10 +1149,14 @@ that is longer, so a store that reached the origin late cannot keep the group be
 position.
 
 Each store names a link generation: the incarnation of the shadow partition, then the view in
-which the storing replica leads it. The link names it only to an origin node that negotiated
-client protocol 0.12.8 or later with it. An older node refuses a store that names a generation,
-so it gets each store without one and keeps none. The origin keeps the highest generation with
-the offset, in the offset file, across restarts and in state transfers. It refuses a store that
+which the storing replica leads it. The header of the store holds 32 bits of the incarnation,
+and a recovered shadow partition takes one in microseconds, so the store ends with the full
+incarnation as well and the origin orders stores by it. The link names the generation only to an
+origin node that negotiated client protocol 0.12.8 or later with it. An older node refuses a
+store that names a generation, so it gets each store without one or the incarnation after it,
+and keeps none. The origin keeps the highest generation with the offset, the incarnation and the
+view in the offset file, across restarts and in state transfers. An offset file written before
+it held the full incarnation reads as the 32 bits that the header held. It refuses a store that
 names a lower one, so a shadow primary that a view change deposed cannot move the position back
 with a store it decided before. Such a store that a newer one overtook in the origin's log
 commits without effect. A shadow topic adopted again later has a newer incarnation and stores as

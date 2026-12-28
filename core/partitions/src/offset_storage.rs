@@ -42,12 +42,16 @@ use compio::{
 use iggy_common::{IggyError, calculate_checksum};
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
 
+use crate::LinkGeneration;
+
 #[cfg(unix)]
 use nix::sys::resource::{Resource, getrlimit};
 
 const OFFSET_SIZE: usize = core::mem::size_of::<u64>();
 const CHECKSUM_SIZE: usize = core::mem::size_of::<u64>();
-const GENERATION_SIZE: usize = core::mem::size_of::<u64>();
+/// The owner generation of a store, which a record held before it held the
+/// pair of a [`LinkGeneration`].
+const OWNER_GENERATION_SIZE: usize = core::mem::size_of::<u64>();
 
 /// Bytes a consumer-offset file holds: the offset, then a checksum over it.
 ///
@@ -56,9 +60,10 @@ const GENERATION_SIZE: usize = core::mem::size_of::<u64>();
 pub const OFFSET_RECORD_SIZE: usize = OFFSET_SIZE + CHECKSUM_SIZE;
 
 /// Bytes a consumer-offset file holds with a link generation: the offset
-/// record, the generation, then a checksum over both.
+/// record, the revision and the view of the generation, then a checksum over
+/// all of them.
 pub const GENERATION_OFFSET_RECORD_SIZE: usize =
-    OFFSET_RECORD_SIZE + GENERATION_SIZE + CHECKSUM_SIZE;
+    OFFSET_RECORD_SIZE + LinkGeneration::ENCODED_SIZE + CHECKSUM_SIZE;
 
 /// Disk space an offset file's first record allocates: one block on ext4 and
 /// xfs defaults. The next disk usage sample corrects other block sizes.
@@ -291,19 +296,23 @@ pub fn encode_offset_record(offset: u64) -> [u8; OFFSET_RECORD_SIZE] {
 /// Encode an external group's offset with the link generation that stored it.
 ///
 /// Without a generation the record is the one [`encode_offset_record`]
-/// writes. With one, the generation and a checksum over the offset record and
+/// writes. With one, the revision and the view of the generation, see
+/// [`LinkGeneration::to_le_bytes`], and a checksum over the offset record and
 /// the generation follow it.
 #[must_use]
-pub fn encode_offset_record_with_generation(offset: u64, generation: u64) -> EncodedOffsetRecord {
+pub fn encode_offset_record_with_generation(
+    offset: u64,
+    generation: LinkGeneration,
+) -> EncodedOffsetRecord {
     let mut bytes = [0u8; GENERATION_OFFSET_RECORD_SIZE];
     bytes[..OFFSET_RECORD_SIZE].copy_from_slice(&encode_offset_record(offset));
-    if generation == 0 {
+    if generation.is_none() {
         return EncodedOffsetRecord {
             bytes,
             len: OFFSET_RECORD_SIZE,
         };
     }
-    let checksum_at = OFFSET_RECORD_SIZE + GENERATION_SIZE;
+    let checksum_at = OFFSET_RECORD_SIZE + LinkGeneration::ENCODED_SIZE;
     bytes[OFFSET_RECORD_SIZE..checksum_at].copy_from_slice(&generation.to_le_bytes());
     let checksum = calculate_checksum(&bytes[..checksum_at]);
     bytes[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
@@ -335,23 +344,38 @@ impl compio::buf::IoBuf for EncodedOffsetRecord {
 }
 
 /// The link generation that an offset file holds after its offset record:
-/// `Some(0)` when it holds none, `None` when that part is cut short or fails
-/// its checksum.
+/// [`LinkGeneration::NONE`] when it holds none, `None` when that part is cut
+/// short or fails its checksum.
+///
+/// A record written before the generation held its full revision has the
+/// owner generation of the store there instead, with the checksum right
+/// after it, and reads as [`LinkGeneration::of_store`] names it.
 #[must_use]
-pub fn decode_offset_generation(bytes: &[u8]) -> Option<u64> {
-    let Some(rest) = bytes
-        .get(OFFSET_RECORD_SIZE..)
-        .filter(|rest| !rest.is_empty())
-    else {
-        return Some(0);
+pub fn decode_offset_generation(bytes: &[u8]) -> Option<LinkGeneration> {
+    if bytes.len() <= OFFSET_RECORD_SIZE {
+        return Some(LinkGeneration::NONE);
+    }
+    // Whether a checksum over the bytes before `end` follows them.
+    let checksummed = |end: usize| {
+        bytes
+            .get(end..)
+            .and_then(<[u8]>::first_chunk::<CHECKSUM_SIZE>)
+            .is_some_and(|stored| u64::from_le_bytes(*stored) == calculate_checksum(&bytes[..end]))
     };
-    let generation = u64::from_le_bytes(*rest.first_chunk::<GENERATION_SIZE>()?);
-    let stored = rest
-        .get(GENERATION_SIZE..)
-        .and_then(<[u8]>::first_chunk::<CHECKSUM_SIZE>)?;
-    (u64::from_le_bytes(*stored)
-        == calculate_checksum(&bytes[..OFFSET_RECORD_SIZE + GENERATION_SIZE]))
-    .then_some(generation)
+    let generation_end = OFFSET_RECORD_SIZE + LinkGeneration::ENCODED_SIZE;
+    if checksummed(generation_end) {
+        let generation = bytes[OFFSET_RECORD_SIZE..generation_end].first_chunk()?;
+        return Some(LinkGeneration::from_le_bytes(*generation));
+    }
+    let owner_generation_end = OFFSET_RECORD_SIZE + OWNER_GENERATION_SIZE;
+    if !checksummed(owner_generation_end) {
+        return None;
+    }
+    let owner_generation = bytes[OFFSET_RECORD_SIZE..owner_generation_end].first_chunk()?;
+    Some(LinkGeneration::of_store(
+        u64::from_le_bytes(*owner_generation),
+        None,
+    ))
 }
 
 /// Decode whatever a consumer-offset file contained.
@@ -414,7 +438,7 @@ pub async fn persist_offset(path: &str, offset: u64, persisted: bool) -> Result<
 pub async fn persist_offset_with_generation(
     path: &str,
     offset: u64,
-    generation: u64,
+    generation: LinkGeneration,
     persisted: bool,
 ) -> Result<(), IggyError> {
     let record = encode_offset_record_with_generation(offset, generation)
@@ -480,13 +504,20 @@ pub async fn persist_offset_retained(
     offset: u64,
     existing: Option<compio::fs::File>,
 ) -> Result<(io::Result<()>, compio::fs::File), IggyError> {
-    persist_offset_retained_with_hint(path, offset, 0, existing, OffsetOpenHint::OpenFirst).await
+    persist_offset_retained_with_hint(
+        path,
+        offset,
+        LinkGeneration::NONE,
+        existing,
+        OffsetOpenHint::OpenFirst,
+    )
+    .await
 }
 
 pub(crate) async fn persist_offset_retained_with_hint(
     path: &str,
     offset: u64,
-    generation: u64,
+    generation: LinkGeneration,
     existing: Option<compio::fs::File>,
     hint: OffsetOpenHint,
 ) -> Result<(io::Result<()>, compio::fs::File), IggyError> {
@@ -593,7 +624,7 @@ async fn create_parent_dir_with_storage<S: DurableStorage>(
 pub(crate) async fn stage_offset_replacement(
     path: &str,
     offset: u64,
-    generation: u64,
+    generation: LinkGeneration,
 ) -> Result<(), IggyError> {
     // Install can remove old files before publishing replacements. Staging
     // must survive a crash regardless of the normal consumer offset durability policy.
@@ -889,19 +920,63 @@ mod tests {
             114, 0, 0, 0, 0, 0, 0, 0, 37, 248, 24, 237, 184, 214, 215, 244,
         ];
         let mut generation_record = OFFSET_RECORD.to_vec();
-        generation_record
-            .extend_from_slice(&[4, 0, 0, 0, 7, 0, 0, 0, 109, 137, 138, 78, 19, 30, 189, 211]);
+        generation_record.extend_from_slice(&[
+            7, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 36, 192, 48, 178, 24, 4, 112, 23,
+        ]);
+        let generation = LinkGeneration {
+            revision: 7,
+            view: 4,
+        };
 
         assert_eq!(encode_offset_record(114), OFFSET_RECORD);
         assert_eq!(
-            encode_offset_record_with_generation(114, 0).as_ref(),
+            encode_offset_record_with_generation(114, LinkGeneration::NONE).as_ref(),
             OFFSET_RECORD
         );
         assert_eq!(
-            encode_offset_record_with_generation(114, (7 << 32) | 4).as_ref(),
+            encode_offset_record_with_generation(114, generation).as_ref(),
             generation_record
         );
         assert_eq!(generation_record.len(), GENERATION_OFFSET_RECORD_SIZE);
+        assert_eq!(
+            decode_offset_generation(&generation_record),
+            Some(generation)
+        );
+    }
+
+    #[test]
+    fn given_a_record_from_before_the_full_revision_when_decoding_its_generation_should_read_the_owner_generation()
+     {
+        let mut record = encode_offset_record(114).to_vec();
+        // The owner generation of the store, then a checksum over the
+        // offset record and it.
+        record.extend_from_slice(&[4, 0, 0, 0, 7, 0, 0, 0, 109, 137, 138, 78, 19, 30, 189, 211]);
+
+        assert_eq!(
+            decode_offset_generation(&record),
+            Some(LinkGeneration {
+                revision: 7,
+                view: 4
+            })
+        );
+        record[OFFSET_RECORD_SIZE] ^= 1;
+        assert_eq!(decode_offset_generation(&record), None);
+    }
+
+    #[test]
+    fn given_a_shorter_record_written_over_one_with_a_generation_when_decoding_should_name_it_damaged()
+     {
+        let generation = LinkGeneration {
+            revision: 1_766_900_000_000_000,
+            view: 4,
+        };
+        let mut bytes = encode_offset_record_with_generation(114, generation)
+            .as_ref()
+            .to_vec();
+
+        bytes[..OFFSET_RECORD_SIZE].copy_from_slice(&encode_offset_record(115));
+
+        assert_eq!(decode_offset_generation(&bytes), None);
     }
 
     #[test]
@@ -1238,9 +1313,10 @@ mod tests {
             let path = nested.to_string_lossy().into_owned();
 
             // Missing parent directory: lazy fallback creates parent and writes file.
-            let (result, file) = persist_offset_retained_with_hint(&path, 42, 0, None, hint)
-                .await
-                .expect("lazy directory creation succeeds");
+            let (result, file) =
+                persist_offset_retained_with_hint(&path, 42, LinkGeneration::NONE, None, hint)
+                    .await
+                    .expect("lazy directory creation succeeds");
             result.expect("first write succeeds");
             drop(file);
             assert_eq!(
@@ -1252,9 +1328,10 @@ mod tests {
             );
 
             // Existing file with no cached handle: reopens and overwrites cleanly.
-            let (result, file) = persist_offset_retained_with_hint(&path, 99, 0, None, hint)
-                .await
-                .expect("reopen existing file succeeds");
+            let (result, file) =
+                persist_offset_retained_with_hint(&path, 99, LinkGeneration::NONE, None, hint)
+                    .await
+                    .expect("reopen existing file succeeds");
             result.expect("overwrite succeeds");
             drop(file);
             assert_eq!(

@@ -332,6 +332,15 @@ When an offset is stored, the response body is 20 bytes. When none is stored, a 
 [partition_flag: u8][partition_id: u32][offset: u64][ack: u8]
 ```
 
+A cluster that pulls a `geo_link` topic over a geo link stores the position of each shadow partition in its group `__link_<origin>` on the cluster that the topic comes from, as an external group. To a node that negotiated client protocol 0.12.8 or later, it names its link generation in `owner_generation` of the [RequestHeader](/docs/binary-protocol/framing#requestheader), and the body ends with the revision at which the shadow partition was created:
+
+```text
+[consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
+[partition_flag: u8][partition_id: u32][offset: u64][ack: u8][created_revision: u64]
+```
+
+The link generation is the pair of that revision and the view in which the storing replica leads the shadow partition, ordered by the revision first. `owner_generation` holds the revision in its high 32 bits, at most `u32::MAX - 1`, and the view in its low 32 bits. A recovered shadow partition takes a revision in microseconds, which those bits cannot hold, so the server orders a store by the revision after the body. A body that ends with fewer than 8 bytes after `ack` names no revision, and the server takes the one in `owner_generation`. It reads no revision from a store whose `owner_generation` is zero. A server older than client protocol 0.12.8 ignores the bytes after `ack` and refuses a store that names a generation, so the link sends such a server the body without the revision and zero in `owner_generation`.
+
 **Delete consumer offset. Code: 122.**
 
 ```text

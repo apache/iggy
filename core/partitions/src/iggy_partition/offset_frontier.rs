@@ -18,6 +18,8 @@
 #[cfg(any(test, feature = "simulator"))]
 use super::PendingPartitionTransition;
 use super::{IggyPartition, OffsetSpace, SuperblockIntent, materialization_batch_meta};
+#[cfg(any(test, feature = "simulator"))]
+use crate::LinkGeneration;
 #[cfg(feature = "simulator")]
 use crate::persistence::PartitionPersistence;
 
@@ -714,7 +716,7 @@ where
     fn adopt_retained_external_offsets(
         &self,
         offsets: Vec<(u32, u64)>,
-        link_generations: Vec<(u32, u64)>,
+        link_generations: Vec<(u32, LinkGeneration)>,
     ) {
         for (group_id, offset) in offsets {
             let _: bool = self.durable_consumer_offsets.record_explicit(

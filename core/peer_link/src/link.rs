@@ -29,10 +29,11 @@ use futures::lock::Mutex;
 use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::codes::{
     CREATE_CONSUMER_GROUP_CODE, FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, operation_for_code};
 use iggy_binary_protocol::requests::consumer_groups::CreateLinkGroupRequest;
+use iggy_binary_protocol::requests::consumer_offsets::StoreLinkOffsetRequest;
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesTarget;
 use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
 use iggy_binary_protocol::requests::system::get_cluster_metadata::GetClusterMetadataRequest;
@@ -575,6 +576,24 @@ impl PeerLink {
             .map(drop)
     }
 
+    /// [`Self::send_partition`] of the `StoreConsumerOffset` of a shadow
+    /// partition's position in this cluster's link group. The revision of
+    /// the shadow partition goes only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, as the link generation in
+    /// `target` does. An earlier node gets the store alone.
+    ///
+    /// # Errors
+    /// As [`Self::call_partition`].
+    pub async fn store_link_offset(
+        &self,
+        target: &PartitionTarget,
+        request: &StoreLinkOffsetRequest,
+    ) -> Result<(), LinkError> {
+        self.partition_exchange(STORE_CONSUMER_OFFSET_CODE, target, &LinkStoreBody(request))
+            .await
+            .map(drop)
+    }
+
     /// The primary and the history of a partition, from the cache or from
     /// the peer.
     ///
@@ -847,6 +866,19 @@ impl RequestBody for LinkGroupBody<'_> {
     }
 }
 
+/// The body of [`PeerLink::store_link_offset`].
+struct LinkStoreBody<'a>(&'a StoreLinkOffsetRequest);
+
+impl RequestBody for LinkStoreBody<'_> {
+    fn frame(&self, protocol: u32) -> BytesMut {
+        if reads_link_fields(protocol) {
+            request_frame(self.0)
+        } else {
+            request_frame(&self.0.store)
+        }
+    }
+}
+
 /// The reply frame of a call and where its payload sits.
 struct Payload {
     frame: Owned<MESSAGE_ALIGN>,
@@ -936,7 +968,7 @@ impl PeerLink {
         }
     }
 
-    async fn partition_exchange<R: WireEncode>(
+    async fn partition_exchange<R: RequestBody>(
         &self,
         code: u32,
         target: &PartitionTarget,
@@ -965,7 +997,7 @@ impl PeerLink {
         }
     }
 
-    async fn partition_attempt<R: WireEncode>(
+    async fn partition_attempt<R: RequestBody>(
         &self,
         code: u32,
         target: &PartitionTarget,

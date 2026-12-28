@@ -69,7 +69,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{MessageBus, ShutdownToken};
 use metadata::stm::stream::LinkedShadowSource;
-use partitions::{LinkedAppendError, LinkedGap, linked_request_in};
+use partitions::{LinkGeneration, LinkedAppendError, LinkedGap, linked_request_in};
 use peer_link::FetchedBatch;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -192,7 +192,7 @@ pub enum LinkedLogView {
         committed_next: u64,
         /// The generation that a store of the link position names on the
         /// origin, see `IggyPartition::link_generation`.
-        generation: u64,
+        generation: LinkGeneration,
     },
 }
 

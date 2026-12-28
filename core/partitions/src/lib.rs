@@ -50,6 +50,8 @@ pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
+mod link_generation;
+pub use link_generation::LinkGeneration;
 pub mod link_trim;
 mod linked_append;
 pub use linked_append::{
@@ -335,7 +337,7 @@ pub struct RetainedPartitionState {
     pub external_group_offsets: Vec<(u32, u64)>,
     /// The link generations stored with those offsets, as `(group id,
     /// generation)`, for the groups that have one.
-    pub link_generations: Vec<(u32, u64)>,
+    pub link_generations: Vec<(u32, LinkGeneration)>,
     pub(crate) emptied_at: u64,
     pub(crate) consumer_group_owners:
         std::collections::BTreeMap<u64, iggy_partition::InstalledConsumerGroupOwner>,
