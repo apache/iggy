@@ -30,18 +30,10 @@
 //! The reader is dropped only when the connection ends. So no read is
 //! canceled and resumed, which `framing::read_message` does not support.
 //!
-//! The pump never cancels a write that started. The shutdown token signals
-//! the *start* of close, and the pump looks at it between two batches.
-//!
-//! On bus shutdown the task exits the loop and drives the shutdown
-//! sequence: `flush()` + `close()`, both wrapped in a single
-//! `compio::time::timeout(close_grace, ...)`. A stalled flush counts
-//! against the same wall-clock budget as the shutdown step, so a
-//! peer that refuses to drain ciphertext cannot stretch close beyond
-//! `close_grace`. `close` sends `close_notify` and the
-//! underlying TCP `SHUT_WR`; the peer reciprocates and our reader
-//! observes EOF on the next `read` (which never fires because we
-//! exited the loop already).
+//! Bus shutdown stops the writer between batches. A peer can end its TLS
+//! writes and still read replies. On clean EOF the pump closes the mailbox
+//! to new sends and drains the accepted replies. The in-flight write, queued
+//! replies, flush and close share one `close_grace` budget from EOF.
 //!
 //! # Frozen ownership
 //!
@@ -55,12 +47,11 @@
 use super::tcp::reader_loop;
 use super::tls::{TlsRole, with_tls_buffers};
 use super::{ActorContext, TransportConn};
-use crate::lifecycle::BusMessage;
+use crate::lifecycle::{BusMessage, BusReceiver, FusedShutdown};
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use compio::tls::{TlsAcceptor, TlsConnector, TlsStream};
-use futures::future::FusedFuture;
 use futures::io::{ReadHalf, WriteHalf};
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
 use rustls::pki_types::ServerName;
@@ -163,10 +154,8 @@ impl TcpTlsTransportConn {
         }
     }
 
-    /// Override the wall-clock bound that covers the full close
-    /// sequence: a final `flush()` of the rustls write buffer followed
-    /// by `TlsStream::close()` (which emits `close_notify` and then
-    /// performs the TCP `SHUT_WR`). Both steps share this single budget.
+    /// Limit the time for a final flush and TLS shutdown. After a clean
+    /// peer EOF this also covers any replies still in the mailbox.
     /// Intended for tests; the installer plumbs
     /// `MessageBusConfig::close_grace` in production.
     #[must_use]
@@ -224,8 +213,7 @@ impl TransportConn for TcpTlsTransportConn {
             }
         };
 
-        run_pump(&mut tls, ctx).await;
-        drive_close(&mut tls, self.close_grace, label, &peer).await;
+        run_pump(&mut tls, ctx, self.close_grace).await;
     }
 }
 
@@ -251,7 +239,10 @@ async fn handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStrea
 }
 
 /// The read half of a [`TlsStream`], for the frame reader of plain TCP.
-struct TlsReader<'tls>(ReadHalf<&'tls mut TlsStream<TcpStream>>);
+struct TlsReader<'tls> {
+    inner: ReadHalf<&'tls mut TlsStream<TcpStream>>,
+    clean_eof: bool,
+}
 
 impl AsyncRead for TlsReader<'_> {
     #[expect(
@@ -263,7 +254,13 @@ impl AsyncRead for TlsReader<'_> {
         let mut record = buf.slice(..MAX_READ_LEN);
         let unfilled = record.ensure_init();
         let capacity = unfilled.len();
-        let result = match self.0.read(unfilled).await {
+        let result = match self.inner.read(unfilled).await {
+            // Framing maps both close_notify and a truncated TLS stream to
+            // ConnectionClosed. Only the former permits a reply drain.
+            Ok(0) => {
+                self.clean_eof = true;
+                Ok(0)
+            }
             // Clamping `len` would drop bytes that the stream already handed
             // out, and the next frame would start at the wrong byte.
             Ok(len) if len > capacity => Err(io::Error::other(
@@ -280,24 +277,16 @@ impl AsyncRead for TlsReader<'_> {
     }
 }
 
-/// Drive the TLS connection until shutdown, peer EOF, or unrecoverable
-/// I/O error.
-///
-/// `reader` is polled in both `select!`s, so inbound frames keep flowing
-/// while a write waits for the peer. If the reader ends during a write,
-/// the write still finishes before the pump returns. If the pump returns
-/// while the reader waits for room in `in_tx`, the frame it decoded is lost
-/// with the connection, like every frame still on the wire.
-async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
+async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext, close_grace: Duration) {
     let ActorContext {
         in_tx,
         rx,
         shutdown,
+        conn_shutdown,
         max_batch,
         max_message_size,
         label,
         peer,
-        ..
     } = ctx;
 
     // The halves of this `futures` split take their lock for one poll. The
@@ -305,22 +294,80 @@ async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
     // write behind a read that waits for the peer.
     let (read_half, mut write_half) = tls.split();
     let mut reader = pin!(
-        reader_loop(
-            TlsReader(read_half),
-            in_tx,
-            max_message_size,
-            None,
-            "tls",
-            label,
-            peer.clone(),
-        )
+        async {
+            let mut stream = TlsReader {
+                inner: read_half,
+                clean_eof: false,
+            };
+            reader_loop(
+                &mut stream,
+                in_tx,
+                max_message_size,
+                None,
+                "tls",
+                label,
+                peer.clone(),
+            )
+            .await;
+            stream.clean_eof
+        }
         .fuse()
     );
+    let mut writer = pin!(
+        async {
+            write_replies(&mut write_half, &rx, shutdown, max_batch, label, &peer).await;
+            write_half
+        }
+        .fuse()
+    );
+
+    let finished = futures::select_biased! {
+        output = writer.as_mut() => Some(output),
+        clean_eof = reader.as_mut() => {
+            if clean_eof {
+                let _: bool = rx.close();
+            } else {
+                conn_shutdown.trigger();
+            }
+            None
+        }
+    };
+    let result = compio::time::timeout(close_grace, async {
+        let mut output = match finished {
+            Some(half) => half,
+            None => writer.await,
+        };
+        if let Err(e) = output.flush().await {
+            debug!(%label, %peer, error = ?e, "tls close: flush error");
+        }
+        if let Err(e) = output.close().await {
+            debug!(%label, %peer, error = ?e, "tls close: shutdown error");
+        }
+    })
+    .await;
+    if result.is_err() {
+        warn!(
+            %label,
+            %peer,
+            grace_ms = close_grace.as_millis(),
+            "tls close: grace exceeded"
+        );
+    }
+}
+
+async fn write_replies(
+    writer: &mut WriteHalf<&mut TlsStream<TcpStream>>,
+    rx: &BusReceiver,
+    shutdown: FusedShutdown,
+    max_batch: usize,
+    label: &'static str,
+    peer: &str,
+) {
     let mut shutdown_fut = pin!(shutdown.wait().fuse());
     let mut batch: Vec<BusMessage> = Vec::with_capacity(max_batch);
     let mut write_receipts = Vec::new();
 
-    while !reader.is_terminated() {
+    loop {
         let first = futures::select_biased! {
             () = shutdown_fut.as_mut() => {
                 debug!(%label, %peer, "tls pump: shutdown observed");
@@ -334,7 +381,6 @@ async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
                     return;
                 }
             }
-            () = reader.as_mut() => return,
         };
         batch.push(first);
         while batch.len() < max_batch {
@@ -345,14 +391,7 @@ async fn run_pump(tls: &mut TlsStream<TcpStream>, ctx: ActorContext) {
         }
 
         write_receipts.extend(batch.iter_mut().filter_map(BusMessage::take_write_receipt));
-        let mut write = pin!(write_batch(&mut write_half, &mut batch, label, &peer).fuse());
-        let written = loop {
-            futures::select_biased! {
-                written = write.as_mut() => break written,
-                () = reader.as_mut() => {}
-            }
-        };
-        if written.is_err() {
+        if write_batch(writer, &mut batch, label, peer).await.is_err() {
             return;
         }
         #[expect(
@@ -400,41 +439,6 @@ async fn write_batch(
             "tls writer: flush failed"
         );
     })
-}
-
-/// Bounded-grace cooperative close: flush any rustls-buffered
-/// ciphertext, then issue a `TlsStream::close`, with both steps
-/// sharing one `close_grace` budget.
-///
-/// Shutdown is a transaction - no `select!` racing against the token.
-/// A stalled `flush` (peer refusing to drain ciphertext) counts
-/// against the same wall-clock as the shutdown step, so close cannot
-/// be stretched beyond `close_grace`. On timeout we drop the stream
-/// regardless; the OS sends RST and the peer sees an unclean close,
-/// an accepted degraded close.
-async fn drive_close(
-    tls: &mut TlsStream<TcpStream>,
-    close_grace: Duration,
-    label: &'static str,
-    peer: &str,
-) {
-    let result = compio::time::timeout(close_grace, async {
-        if let Err(e) = tls.flush().await {
-            debug!(%label, %peer, error = ?e, "tls close: flush error");
-        }
-        if let Err(e) = tls.close().await {
-            debug!(%label, %peer, error = ?e, "tls close: shutdown error");
-        }
-    })
-    .await;
-    if result.is_err() {
-        warn!(
-            %label,
-            %peer,
-            grace_ms = close_grace.as_millis(),
-            "tls close: grace exceeded"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -845,10 +849,10 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_a_write_in_flight_when_the_peer_ends_its_side_should_finish_the_write() {
+    async fn given_a_write_in_flight_when_the_peer_ends_its_side_should_drain_queued_replies() {
         let (server_config, cert_chain) = server_cfg();
         let (client_stream, server_stream) = connected_pair_with_small_buffers().await;
-        let (server_out, _server_in, _server_shutdown, server_handle) = drive(
+        let (server_out, server_in, _server_shutdown, server_handle) = drive(
             TcpTlsTransportConn::new_server(server_stream, server_config),
         );
         let mut client = raw_client(client_stream, &cert_chain).await;
@@ -866,18 +870,55 @@ mod tests {
             .await
             .expect("first byte");
         assert_eq!(receipt.try_recv(), Ok(None), "the frame is still leaving");
+        let next_reply = header_only(Command::Reply);
+        let mut queued: BusMessage = next_reply.clone().into();
+        let mut queued_receipt = queued.track_write();
+        server_out.try_send(queued).expect("queue the second reply");
         client.close().await.expect("client ends its side");
+        compio::time::timeout(WAIT, server_in.recv())
+            .await
+            .expect("server sees EOF during the write")
+            .expect_err("no inbound frames");
+        assert!(server_out.is_closed(), "no new replies after EOF");
+        assert_eq!(queued_receipt.try_recv(), Ok(None));
 
         compio::time::timeout(WAIT, client.read_exact(&mut received[1..]))
             .await
             .expect("the rest of the frame in time")
             .expect("the whole frame, not a cut one");
         assert!(received == reply.as_slice());
+        compio::time::timeout(WAIT, client.read_exact(&mut received[..HEADER_SIZE]))
+            .await
+            .expect("queued reply in time")
+            .expect("queued reply");
+        assert_eq!(&received[..HEADER_SIZE], next_reply.as_slice());
         compio::time::timeout(WAIT, server_handle)
             .await
             .expect("server exits after the write")
             .expect("server task does not panic");
         assert_eq!(receipt.try_recv(), Ok(Some(())), "the whole frame left");
+        assert_eq!(queued_receipt.try_recv(), Ok(Some(())));
+    }
+
+    #[compio::test]
+    async fn given_a_peer_that_stops_reading_when_it_half_closes_should_bound_the_drain() {
+        let (server_config, cert_chain) = server_cfg();
+        let (client_stream, server_stream) = connected_pair_with_small_buffers().await;
+        let (server_out, _server_in, _shutdown, handle) = drive(
+            TcpTlsTransportConn::new_server(server_stream, server_config)
+                .with_close_grace(Duration::from_millis(100)),
+        );
+        let mut client = raw_client(client_stream, &cert_chain).await;
+        let mut reply: BusMessage = patterned_frame(Command::Reply, BLOCKING_FRAME).into();
+        let mut receipt = reply.track_write();
+        server_out.try_send(reply).expect("room for a large reply");
+        client.read_exact(&mut [0u8]).await.expect("first byte");
+        client.close().await.expect("client ends its side");
+        compio::time::timeout(WAIT, handle)
+            .await
+            .expect("close grace bounds the blocked write")
+            .expect("server task does not panic");
+        assert!(receipt.try_recv().is_err(), "incomplete reply");
     }
 
     #[compio::test]
@@ -990,8 +1031,12 @@ mod tests {
         let mut server_tls = server_tls.expect("server handshake");
         shut_down_writes(server_fd);
 
-        let ((), events) =
-            logged_events_while(run_pump(&mut server_tls, context_with_queued_frames())).await;
+        let ((), events) = logged_events_while(run_pump(
+            &mut server_tls,
+            context_with_queued_frames(),
+            DEFAULT_CLOSE_GRACE,
+        ))
+        .await;
 
         assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
     }
