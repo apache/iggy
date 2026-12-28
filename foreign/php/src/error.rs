@@ -143,13 +143,15 @@ impl ReadException {
         self.partition_id
     }
 
-    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption
+    /// without abandoning or seeking, even if the partition has returned.
     #[php(getter)]
     pub const fn revoked(&self) -> bool {
         self.revoked
     }
 
-    /// The first potentially missing offset when a partition left or stopped before recovery, or null if unknown.
+    /// The first potentially missing offset when a partition left or stopped before recovery, or
+    /// null if unknown.
     #[php(getter, change_case = "snake_case")]
     pub const fn first_missing(&self) -> Option<u64> {
         self.first_missing
@@ -171,11 +173,13 @@ impl ReadException {
         self.lasting_refusal
     }
 
-    /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as [first, last]. The code is then `FetchProgressUncertain`
-    /// (14010). Null for every other error. This error stops nothing and needs no seek. A
-    /// batch that the reader holds after the range comes next, and a seek before the
-    /// application takes it drops it. If the reader stopped the partition, the error that
+    /// For a gap of offsets this reader skipped after a lost read and could not deliver: the
+    /// first and last skipped offset, as [first, last]. That gap can include offsets committed by
+    /// the lost read that retention or a refusal prevented reading again, as well as offsets
+    /// another consumer group member processed after an owner change. The code is then
+    /// `FetchProgressUncertain` (14010). Null for every other error. This error stops nothing and
+    /// needs no seek. A batch that the reader holds after the range comes next, and a seek before
+    /// the application takes it drops it. If the reader stopped the partition, the error that
     /// stopped it comes after that batch.
     #[php(getter)]
     pub fn lost(&self) -> Option<Vec<u64>> {

@@ -1031,3 +1031,81 @@ async fn given_zero_offset_drain_timeout_when_unsent_store_waits_for_partition_l
     cluster.release(STORE_CONSUMER_OFFSET_CODE);
     blocker.abort();
 }
+
+#[tokio::test]
+async fn given_a_lost_read_and_other_member_progress_when_seeking_forward_without_trim_should_resume()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(committing(builder_on(client, group())));
+    fed.assign(&[PARTITION]);
+    fed.progress().record_committed_read(PARTITION, 4);
+    fed.progress().record_uncertain_read(PARTITION, 5..=6, 0);
+
+    cluster.install_owner(CURRENT_OWNER);
+    // First probe from 5 returns offset 5 (nothing trimmed), stored offset is 19 (other member).
+    // Second seek succeeds after assignment ended and stores 19.
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [
+            polled_answer_in(PARTITION, &[5], CURRENT_OWNER),
+            polled_answer_in(PARTITION, &[5], CURRENT_OWNER),
+        ],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
+        GET_CONSUMER_OFFSET_CODE,
+        [
+            lookup_answer(PARTITION, Some(19)),
+            lookup_answer(PARTITION, Some(19)),
+        ],
+    );
+
+    let first = fed
+        .reader
+        .seek(PARTITION, PollingStrategy::offset(20))
+        .await;
+    assert!(
+        matches!(
+            first,
+            Err(IggyError::ConsumerGroupPartitionNotOwned(_, PARTITION))
+        ),
+        "untrimmed forward seek after another member advanced must end the assignment, got {first:?}"
+    );
+
+    let second = fed
+        .reader
+        .seek(PARTITION, PollingStrategy::offset(20))
+        .await;
+    assert_eq!(second, Ok(()));
+    assert_eq!(stored_offsets(&cluster), [19]);
+}
+
+#[tokio::test]
+async fn given_a_cancelled_store_when_owner_changes_should_keep_offset_as_uncertain_store() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(builder_on(client, group()));
+    fed.assign(&[PARTITION]);
+    fed.progress().see_owner(PARTITION, REPLACED_OWNER);
+    let checkpoint = fed.checkpoint(PARTITION, DELIVERED_OFFSET, REPLACED_OWNER);
+    fed.progress().observe_initial_stored(PARTITION, Some(0));
+
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let store_fut = fed.progress().commit(checkpoint);
+    let timed_out = timeout(Duration::from_millis(50), store_fut).await;
+    assert!(timed_out.is_err(), "held store should time out and drop");
+    cluster.release(STORE_CONSUMER_OFFSET_CODE);
+
+    fed.progress().lose_owners();
+    let token = fed.progress().owner_verify_token(PARTITION).unwrap();
+    let verified = fed.progress().verify_owner_offset(
+        PARTITION,
+        fed.progress().generation(PARTITION).unwrap(),
+        token,
+        Some(DELIVERED_OFFSET),
+    );
+    assert!(
+        matches!(verified, OwnerVerifyResult::Verified),
+        "dropped in-flight store must be remembered in uncertain_stores so owner verification accepts it"
+    );
+}

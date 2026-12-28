@@ -87,9 +87,11 @@ pub struct SessionEpoch {
     pub(crate) lineage: u64,
 }
 
-/// Whether logout ended an owed sign-in or needs a request in the captured session.
+/// Whether logout ended an owed sign-in locally or must send a request in the captured session.
 pub enum SignOut {
+    /// An owed automatic sign-in was cancelled locally without contacting the server.
     SignedOutLocally,
+    /// A bound session was captured and requires a `LOGOUT_USER` request.
     Started(SessionEpoch),
 }
 
@@ -355,7 +357,8 @@ impl SessionOwner {
         ))
     }
 
-    /// Decide whether to sign out locally under the same lock that prevents a reset from scheduling another sign-in.
+    /// Decides whether to sign out locally under the same lock that prevents a reset from
+    /// scheduling another sign-in.
     pub(crate) fn begin_sign_out(
         &self,
         lineage: u64,
@@ -367,7 +370,10 @@ impl SessionOwner {
             return Err(IggyError::Unauthenticated);
         }
         let mut sign_in = self.sign_in();
-        if !epoch.bound && epoch.sign_in_owed {
+        if !epoch.bound {
+            if !epoch.sign_in_owed {
+                return Err(IggyError::Unauthenticated);
+            }
             sign_in.remembered = None;
             sign_in.signing_out = None;
             sign_in.signed_out = !sign_in.blocked;
@@ -681,11 +687,12 @@ impl SessionOwner {
     /// Encodes a best-effort `LogoutUser` frame for an unbound `Register` reply
     /// whose user id mismatched, so the server does not keep the wrong-user
     /// session until timeout.
+    /// Encodes a `LogoutUser` frame for `registered_session` under the `client_id` that
+    /// registered it, even if the local session has since been replaced with a new client ID.
     pub(crate) fn encode_logout_for_session(
-        &self,
+        client_id: u128,
         registered_session: u64,
     ) -> Result<crate::links::Frame, IggyError> {
-        let client_id = self.session()?.client_id();
         let mut temp = ConsensusSession::with_client_id(client_id);
         temp.bind(registered_session)?;
         let body = LogoutUserRequest.to_bytes();
@@ -1324,6 +1331,7 @@ mod tests {
     #[test]
     fn given_finish_sign_out_on_stale_lineage_when_checked_should_not_wedge_sign_in_target() {
         let owner = owner_with_auto_login("alice", "pass");
+        owner.bind(BOUND_SESSION).unwrap();
         let lineage = owner.epoch().lineage;
         assert!(matches!(
             owner.begin_sign_out(lineage, || {}),

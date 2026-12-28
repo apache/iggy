@@ -108,6 +108,8 @@ struct CompletedPoll {
     capacity: Arc<FetchCapacity>,
     /// Set for a poll that commits its batch.
     commit: Option<PendingCommit>,
+    /// Set when this poll was started to verify whether a lost-read skip came from another owner.
+    verify_other_owner: bool,
 }
 
 /// A fetch of partitions of one group.
@@ -1597,6 +1599,8 @@ impl Worker {
         let strategy = self.position(partition);
         let generation = self.generation(partition);
         let catching_up = self.catching_up_state(partition);
+        let verify_other_owner =
+            catching_up.is_some_and(|catch_up| catch_up.verify_other_owner.is_some());
         let options = self.poll_options(partition, &strategy, catching_up);
         // A check delivers nothing, and a catch-up reads what is committed, so neither commits.
         let on_read = config.on_read() && kind == FetchKind::Alone && catching_up.is_none();
@@ -1661,6 +1665,7 @@ impl Worker {
                     result,
                     capacity,
                     commit,
+                    verify_other_owner,
                 })
             }),
         ));
@@ -2251,6 +2256,9 @@ impl Worker {
         if current && commits && completed.strategy.kind == PollingKind::Next {
             let _: Option<LostRead> = self.lost_operations.remove(&partition);
         }
+        if completed.verify_other_owner && !current {
+            return Vec::new();
+        }
         if current && self.handle_other_owner_probe(partition, first, polled.context()) {
             return Vec::new();
         }
@@ -2458,7 +2466,8 @@ impl Worker {
         }
     }
 
-    /// A seek can discard a reply while the operation still blocks progress. Queue it for abandonment in case no definitive reply arrives.
+    /// A seek can discard a reply while the operation still blocks progress. Queue it for
+    /// abandonment in case no definitive reply arrives.
     fn abandon_stale(&mut self, partitions: &[u32], error: &IggyError) {
         if let IggyError::FetchProgressUncertain(operation) = error
             && self.config.on_read()
@@ -2684,7 +2693,8 @@ impl Worker {
         true
     }
 
-    /// A definitive late binary reply or `abandon_operation` releases the driver block. With `OnRead`, the reader still needs a seek to resume.
+    /// A definitive late binary reply or `abandon_operation` releases the driver block. With
+    /// `OnRead`, the reader still needs a seek to resume.
     fn block(&mut self, partition: u32, operation: u64) {
         self.shared.progress.block(partition, operation);
         let _: Option<Instant> = self.retry_at.remove(&partition);

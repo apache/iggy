@@ -99,6 +99,8 @@ pub trait UserClient {
     async fn login_user(&self, username: &str, password: &str) -> Result<IdentityInfo, IggyError>;
     /// Log out the currently authenticated user.
     ///
-    /// If the reply is lost, `TransientNotCommitted` leaves the server outcome unknown. TCP, WebSocket and QUIC sign out locally and disable automatic sign-in. HTTP keeps the access token, which the server may already have revoked.
+    /// If the reply is lost, `TransientNotCommitted` leaves the server outcome unknown. TCP,
+    /// WebSocket and QUIC sign out locally and disable automatic sign-in. HTTP keeps the access
+    /// token, which the server may already have revoked.
     async fn logout_user(&self) -> Result<(), IggyError>;
 }

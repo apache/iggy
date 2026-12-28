@@ -69,6 +69,7 @@ use tracing::error;
 /// [`Client::resolve_operation`]: iggy_common::Client::resolve_operation
 /// [`Shard`]: crate::clients::producer_sharding::Shard
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ErrorCtx {
     /// Error that ended the send. No further automatic retry will be attempted.
     pub cause: Box<IggyError>,

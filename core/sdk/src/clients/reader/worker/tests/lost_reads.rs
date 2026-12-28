@@ -1212,3 +1212,74 @@ async fn given_a_one_record_retry_that_loses_its_reply_should_bound_the_lost_ran
     assert!(!worker.skipped_by_other_owner(0, 6, NEW_OWNER));
     assert!(worker.skipped_by_other_owner(0, 7, NEW_OWNER));
 }
+
+#[tokio::test]
+async fn given_a_trimmed_lost_read_when_closing_after_owner_change_should_rewind_before_lost_range()
+{
+    for probe_before_close in [true, false] {
+        let (client, cluster) = connect_to_one_replica().await;
+        let (mut worker, mut receiver) =
+            worker_of(builder_on(client, group()).options(PollOptions {
+                count: 2,
+                commit: CommitPolicy::OnRead,
+                ..PollOptions::wait(IggyDuration::from(DEFAULT_MAX_WAIT))
+            }));
+        read_under_the_earlier_owner(&mut worker);
+        let delivered = next_batches(&mut receiver)[0].checkpoint().unwrap();
+        worker.shared.progress.deliver(&delivered);
+        lose_the_next_read(&mut worker);
+        worker.refuse(&[0], IggyError::ConsumerGroupPartitionNotOwned(1, 0));
+        let read = worker.position(0);
+
+        let mut section = served(0, &[12, 13], 14);
+        section.0.context = NEW_OWNER;
+        let completed = reply(
+            &worker,
+            2,
+            vec![(0, read, worker.generation(0))],
+            Ok(sections(&[section])),
+        );
+        worker.complete(completed);
+
+        if probe_before_close {
+            let probe = worker.position(0);
+            worker.complete(polled(
+                &worker,
+                FetchKind::Alone,
+                probe,
+                0,
+                Ok(batch_in(0, [10], 13, NEW_OWNER)),
+            ));
+        }
+
+        cluster.install_owner(NEW_OWNER);
+        let mut poll_answers = Vec::new();
+        if !probe_before_close {
+            poll_answers.push(polled_answer_in(0, &[10], NEW_OWNER));
+        }
+        poll_answers.push(polled_answer_in(0, &[10], NEW_OWNER));
+        cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            poll_answers,
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
+            GET_CONSUMER_OFFSET_CODE,
+            [lookup_answer(0, Some(13))],
+        );
+
+        worker.resolve_unverified_catch_ups().await;
+        worker
+            .shared
+            .progress
+            .rewind(Vec::new(), Some(&[0]))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_offsets(&cluster),
+            [4],
+            "close must rewind before the trimmed lost read (probe_before_close={probe_before_close})"
+        );
+    }
+}

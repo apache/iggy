@@ -438,7 +438,11 @@ pub fn select_counted_partition<B: BinaryClient>(
 /// deletes of the client on its partitions. A store or delete with an unknown outcome blocks
 /// it with [`IggyError::PartitionLaneBlocked`], which names the partition.
 ///
-/// A committing fetch with an unknown outcome returns [`IggyError::FetchProgressUncertain`]. Progress on its partitions stays blocked across reconnects and session changes. A definitive late binary reply releases the block. A subsequent `abandon_operation` then returns [`IggyError::OperationNotRetained`]. Otherwise abandonment releases the block without stopping the server request. Resolution never replays the fetch.
+/// A committing fetch with an unknown outcome returns [`IggyError::FetchProgressUncertain`].
+/// Progress on its partitions stays blocked across reconnects and session changes. A definitive
+/// late binary reply releases the block. A subsequent `abandon_operation` then returns
+/// [`IggyError::OperationNotRetained`]. Otherwise abandonment releases the block without stopping
+/// the server request. Resolution never replays the fetch.
 ///
 /// GetOffset and stateless reads remain usable. A partial reply keeps healthy sections and
 /// attaches the recovery error to uncertain sections. Record decoding and decryption failures

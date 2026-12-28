@@ -100,11 +100,12 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(10);
 ///   again by offset without a commit and hand them over first, unless the partition now has a
 ///   different owner whose stored progress moved past the lost read's range. Without a lost read,
 ///   such a read goes on from where it starts, because the application or another session stored
-///   that offset. Messages that a lost read committed are lost when the reader cannot read them
-///   again: a rebalance moved their partition to another member before that, the partition no
-///   longer holds them, or lasting refusals or a lost history stopped the partition. The reader
-///   then returns one error with their range in [`ReadError::lost`], then a batch that it holds
-///   after the range, and then, for a stopped partition, the error that stopped it.
+///   that offset. A skipped gap of offsets that this reader could not deliver is reported in
+///   [`ReadError::lost`]: that gap can include offsets committed by the lost read that retention
+///   or a refusal prevented reading again, as well as offsets another consumer group member
+///   processed after an owner change. The reader returns one error with the skipped range in
+///   [`ReadError::lost`], then a batch that it holds after the range, and then, for a stopped
+///   partition, the error that stopped it.
 /// - Dropping the reader stops its tasks without waiting, and it moves no offset back.
 pub struct PartitionReader {
     config: Arc<Config>,
@@ -140,8 +141,9 @@ pub struct ReadError {
     /// The partition of the error. `None` for an error of the whole reader.
     pub partition_id: Option<u32>,
     /// The cause, for example a refusal of the server, a failed connection or a message that does
-    /// not decode. For a [`lost`](Self::lost) range, `FetchProgressUncertain` with the operation
-    /// of the lost read.
+    /// not decode. For a [`lost`](Self::lost) range or revoked assignment report,
+    /// `FetchProgressUncertain` with the operation of the lost read, or `0` when no retained
+    /// operation applies.
     pub error: IggyError,
     /// For a message that does not decode: the continuation after it. The reader reads the
     /// message again until a [`seek`](PartitionReader::seek) to this continuation skips it. The
@@ -154,7 +156,8 @@ pub struct ReadError {
     /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
     /// error.
     pub first_missing: Option<u64>,
-    /// True when this `FetchProgressUncertain` report belongs to an assignment that ended. Do not abandon the operation or seek, even if the partition has since returned.
+    /// True when this `FetchProgressUncertain` report belongs to an assignment that ended. Do not
+    /// abandon the operation or seek, even if the partition has since returned.
     pub revoked: bool,
     /// For a message that does not decode: the record as the reply carried it, its frame
     /// header, payload and user headers before any decryption. For malformed framing, the rest
@@ -289,10 +292,9 @@ impl PartitionReader {
     ///
     /// # Errors
     ///
-    /// A [`ReadError`] for a failed read, a message that does not decode, or messages that a lost
-    /// read committed and that the reader could not read again. The reader stays usable after
-    /// it. See [`PartitionReader`] for the errors that stop a partition until a
-    /// [`seek`](Self::seek).
+    /// A [`ReadError`] for a failed read, a message that does not decode, or a skipped offset
+    /// range in [`ReadError::lost`] after a lost read. The reader stays usable after it. See
+    /// [`PartitionReader`] for the errors that stop a partition until a [`seek`](Self::seek).
     #[expect(
         clippy::result_large_err,
         reason = "the design fixes this public signature, and an error is rare next to the batches"
@@ -439,6 +441,11 @@ impl PartitionReader {
     /// - [`IggyError::InvalidCommand`] for a partition that the reader does not read, and for a
     ///   continuation of another partition. A group reader reads no partition until the first
     ///   refresh of its assignment after `build()`, so it refuses every partition before it.
+    /// - [`IggyError::ConsumerGroupPartitionNotOwned`] when the partition left the current group
+    ///   assignment or another member advanced its stored offset. A VSR client ID of `0` means a
+    ///   local ownership check detected the mismatch.
+    /// - [`IggyError::FetchProgressUncertain`] with `OnRead` when a lost read cannot be separated
+    ///   from a retention trim after an owner change.
     /// - [`IggyError::PartitionLaneBlocked`] with `OnRead` while another call on the client left
     ///   a committing read of the partition with an unknown outcome. Call `abandon_operation`
     ///   with its operation first.
@@ -607,8 +614,10 @@ impl PartitionReader {
     ///
     /// The first failed store of the `OnRead` or the `Auto` close. The close abandons a store or
     /// a delete with an unknown outcome on the client, so a later reader of the partition can
-    /// write. Otherwise [`IggyError::PartitionLaneBlocked`] for a partition with an unknown
-    /// outcome: abandon its operation on the client before a new reader reads the partition.
+    /// write. With `OnRead`, returns [`IggyError::FetchProgressUncertain`] when a lost read
+    /// cannot be separated from a retention trim after an owner change. Otherwise
+    /// [`IggyError::PartitionLaneBlocked`] for a partition with an unknown outcome: abandon its
+    /// operation on the client before a new reader reads the partition.
     pub async fn close(mut self) -> Result<(), IggyError> {
         let budget = Instant::now() + CLOSE_BUDGET;
         self.shared.progress.stop_retries();
@@ -680,7 +689,11 @@ impl PartitionReader {
                 ),
             )
             .await;
-        committer_result.and(flush_result)
+        match (committer_result, flush_result) {
+            (_, Ok(())) => Ok(()),
+            (Err(committer_error), Err(IggyError::TransientNotAccepted)) => Err(committer_error),
+            (_, Err(flush_error)) => Err(flush_error),
+        }
     }
 
     /// Stops the background store task immediately without running a final flush, used when
@@ -904,9 +917,19 @@ impl ReadError {
 
 impl Display for ReadError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self.partition_id {
-            Some(partition_id) => write!(f, "partition ID: {partition_id}: {}", self.error)?,
-            None => Display::fmt(&self.error, f)?,
+        if let Some(partition_id) = self.partition_id {
+            write!(f, "partition ID: {partition_id}: ")?;
+        }
+        if self.revoked {
+            write!(
+                f,
+                "unresolved read on revoked assignment (resume without abandoning or seeking)"
+            )?;
+        } else {
+            Display::fmt(&self.error, f)?;
+        }
+        if let Some(first_missing) = self.first_missing {
+            write!(f, ", first missing offset: {first_missing}")?;
         }
         if let Some(lost) = &self.lost {
             write!(f, ", lost offsets: {} to {}", lost.start(), lost.end())?;

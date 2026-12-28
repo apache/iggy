@@ -3513,7 +3513,10 @@ class IggyClient:
         Replays the exact retained operation until its final result or the deadline.
         A committed rejection raises its original error and frees the lane.
         Uncertainty keeps the operation retained. HTTP does not support this operation.
-        A blocked fetch raises code 14010 without replay. A definitive late binary reply releases the block. Otherwise `abandon_operation` releases it without stopping the server request. If the reply arrived first, abandonment raises `PendingOperationError` with kind `not_retained` (14008).
+        A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+        the block. Otherwise `abandon_operation` releases it without stopping the server request.
+        If the reply arrived first, abandonment raises `PendingOperationError` with kind
+        `not_retained` (14008).
         `timeout` must be a positive timedelta. Omission or None uses 30 seconds.
         """
     def abandon_operation(
@@ -3521,7 +3524,9 @@ class IggyClient:
     ) -> collections.abc.Awaitable[None]:
         r"""
         Releases a retained operation without claiming whether it committed.
-        For a fetch, this releases every affected partition without stopping the old request. If a definitive late binary reply already released the block, this raises `PendingOperationError` with kind `not_retained` (14008).
+        For a fetch, this releases every affected partition without stopping the old request. If a
+        definitive late binary reply already released the block, this raises
+        `PendingOperationError` with kind `not_retained` (14008).
         """
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
@@ -4637,11 +4642,14 @@ class IggyConsumer:
         `ReadError.skip`. After `HistoryUnavailable` (87), the partition reads nothing until
         this call picks a start in its new history.
         Raises `IggyError` with `InvalidCommand` (3) for a partition that the consumer does not
-        read and for a continuation of another partition, `PendingOperationError` under
-        `CommitPolicy.OnRead()` while a read of the partition has an unknown outcome
-        (abandon its operation first), the errors of the read, lookup, store or delete with
-        `OnRead`, and `RuntimeError` while `consume_messages()` runs, also from its callback:
-        seek after the run ends.
+        read and for a continuation of another partition, `ConsumerGroupPartitionNotOwned` (5009;
+        VSR client ID `0` means a local ownership check) when the partition left the assignment or
+        another member advanced its stored offset, `FetchProgressUncertain` (14010) under
+        `CommitPolicy.OnRead()` when a lost read cannot be separated from a retention trim after
+        an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
+        partition has an unknown outcome (abandon its operation first), the errors of the read,
+        lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
+        also from its callback: seek after the run ends.
         """
     def delete_offset(
         self, partition_id: builtins.int | None
@@ -4672,7 +4680,9 @@ class IggyConsumer:
         self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]:
         r"""
-        Shuts the consumer down. If the block raised, log any shutdown failure and propagate the original exception. Otherwise propagate the shutdown failure.
+        Shuts the consumer down. If the block raised, log any shutdown failure to
+        `logging.getLogger("apache_iggy")` and propagate the original exception. Otherwise
+        propagate the shutdown failure.
         """
     def iter_messages(self) -> collections.abc.AsyncIterator[ReceiveMessage]:
         r"""
@@ -4711,8 +4721,11 @@ class IggyConsumer:
         `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
         such as `Unauthorized` (41) or a missing partition, or an unknown outcome under
         `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
-        If `ReadError.revoked` is true or `ReadError.lost` gives a range, call `consume_messages()` again without abandoning or seeking.
-        For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a late binary reply already released the block, abandonment raises `PendingOperationError` with kind `not_retained`. Still call `seek()`.
+        If `ReadError.revoked` is true or `ReadError.lost` gives a range, call
+        `consume_messages()` again without abandoning or seeking.
+        For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a
+        late binary reply already released the block, abandonment raises `PendingOperationError`
+        with kind `not_retained`. Still call `seek()`.
         Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
         the callback.
         """
@@ -6443,9 +6456,13 @@ class PartitionReader:
         for the end of the committing read in flight, whose reply the new generation drops.
 
         Raises `IggyError` with `InvalidCommand` (3) for a partition that the reader does not read
-        and for a continuation of another partition, `PendingOperationError` with `OnRead` while
-        a read of the partition has an unknown outcome (abandon its operation first), the errors
-        of the read, lookup, store or delete with `OnRead`, and `RuntimeError` after `close()`.
+        and for a continuation of another partition, `ConsumerGroupPartitionNotOwned` (5009; VSR
+        client ID `0` means a local ownership check) when the partition left the assignment or
+        another member advanced its stored offset, `FetchProgressUncertain` (14010) with `OnRead`
+        when a lost read cannot be separated from a retention trim after an owner change,
+        `PendingOperationError` with `OnRead` while a read of the partition has an unknown outcome
+        (abandon its operation first), the errors of the read, lookup, store or delete with
+        `OnRead`, and `RuntimeError` after `close()`.
         """
     def partitions(self) -> collections.abc.Awaitable[list[builtins.int]]:
         r"""
@@ -7035,7 +7052,8 @@ class ReadError(IggyError):
     @property
     def revoked(self) -> builtins.bool:
         r"""
-        True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
+        True if the unresolved read belongs to an assignment that ended. Resume consumption without
+        abandoning or seeking, even if the partition has returned.
         """
     @property
     def is_lasting_refusal(self) -> builtins.bool:
@@ -7047,12 +7065,14 @@ class ReadError(IggyError):
     @property
     def lost(self) -> tuple[builtins.int, builtins.int] | None:
         r"""
-        For messages that a lost read committed and that the reader could not read again: their
-        first and last offset, as `(first, last)`. The error is then `FetchProgressUncertain`
-        (14010). `None` for every other error. This error stops nothing and needs no `seek()`.
-        A batch that the reader holds after the range comes next, and a `seek()` before the
-        application takes it drops it. If the reader stopped the partition, the error that
-        stopped it comes after that batch.
+        For a gap of offsets this reader skipped after a lost read and could not deliver: the
+        first and last skipped offset, as `(first, last)`. That gap can include offsets committed
+        by the lost read that retention or a refusal prevented reading again, as well as offsets
+        another consumer group member processed after an owner change. The error is then
+        `FetchProgressUncertain` (14010). `None` for every other error. This error stops nothing
+        and needs no `seek()`. A batch that the reader holds after the range comes next, and a
+        `seek()` before the application takes it drops it. If the reader stopped the partition,
+        the error that stopped it comes after that batch.
         """
     @property
     def error(self) -> IggyError:

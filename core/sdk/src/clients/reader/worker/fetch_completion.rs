@@ -249,7 +249,7 @@ impl Worker {
                     .then_some(start);
                 let until = section.next_offset.saturating_sub(1);
                 // This batch committed before catch-up deferred its delivery and bypassed advance().
-                if verify_other_owner.is_none() && section.messages_count > 0 {
+                if section.messages_count > 0 {
                     self.shared.progress.record_committed_read(partition, until);
                 }
                 self.start_catch_up(
@@ -375,9 +375,7 @@ impl Worker {
         let verify_other_owner = self
             .skipped_by_other_owner(partition, first, polled.context())
             .then_some(first);
-        if verify_other_owner.is_none() {
-            self.shared.progress.record_committed_read(partition, last);
-        }
+        self.shared.progress.record_committed_read(partition, last);
         self.start_catch_up(
             partition,
             strategy.value,
@@ -581,23 +579,17 @@ impl Worker {
         }
     }
 
-    /// Checks whether a probe returning `first_retained` proves another owner advanced past any
-    /// possible trimmed range of the lost read for `partition`.
-    fn confirms_other_owner(
-        &self,
-        partition: u32,
-        skip_start: u64,
-        first_retained: Option<u64>,
-    ) -> bool {
+    /// Checks whether a probe returning decoded offset `first_retained` proves another owner
+    /// advanced past any possible trimmed range of the lost read for `partition`.
+    fn confirms_other_owner(&self, partition: u32, skip_start: u64, first_retained: u64) -> bool {
         let delta = self
             .lost_operations
             .get(&partition)
             .and_then(|lost| Some(lost.last_offset?.saturating_sub(lost.first_offset?)));
-        first_retained.is_none_or(|first| {
-            first >= skip_start
-                || delta
-                    .is_none_or(|delta| skip_start.saturating_sub(1) > first.saturating_add(delta))
-        })
+        first_retained >= skip_start
+            || delta.is_none_or(|delta| {
+                skip_start.saturating_sub(1) > first_retained.saturating_add(delta)
+            })
     }
 
     fn finish_other_owner_skip(&mut self, partition: u32, until: u64, context: PartitionContext) {
@@ -628,7 +620,9 @@ impl Worker {
         let Some(skip_start) = catch_up.verify_other_owner else {
             return false;
         };
-        if self.confirms_other_owner(partition, skip_start, Some(first)) {
+        if let Some(context) = context.non_zero()
+            && self.confirms_other_owner(partition, skip_start, first)
+        {
             self.finish_other_owner_skip(partition, catch_up.until, context);
             return true;
         }
@@ -674,9 +668,11 @@ impl Worker {
                 )
                 .await;
             if let Ok(probe) = probe
-                && self.confirms_other_owner(partition, skip_start, probe.first_offset)
+                && let Some(context) = probe.context.non_zero()
+                && let Some(first) = probe.first_offset
+                && self.confirms_other_owner(partition, skip_start, first)
             {
-                self.finish_other_owner_skip(partition, catch_up.until, probe.context);
+                self.finish_other_owner_skip(partition, catch_up.until, context);
             }
         }
     }

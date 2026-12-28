@@ -129,12 +129,20 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     ///   wait each time, and it stays stopped until the caller seeks.
     /// * Any error with a [`ReadError::skip`]: A message of the partition does not decode, and
     ///   the reader reads it again until the caller seeks to the skip.
-    /// * `IggyError::FetchProgressUncertain` with a [`ReadError::lost`] range: the reader cannot
-    ///   read again the messages that a read with a lost reply stored. The error stops nothing,
-    ///   and a seek after it drops the batch that follows the range. A new call goes on with
-    ///   that batch. If the reader also stopped the partition, that call then ends with the
-    ///   error that stopped it.
-    /// * `IggyError::FetchProgressUncertain` without a range also ends the run. [`ReadError::first_missing`] gives the first potentially missing offset when known. If [`ReadError::revoked`] is true, the assignment ended. Call `consume_messages` again without abandoning or seeking, even if the partition has returned. For a blocked partition, seek after a definitive late binary reply or `abandon_operation` releases the block. If abandonment returns `OperationNotRetained`, the block is already gone and the seek is still needed.
+    /// * `IggyError::FetchProgressUncertain` with a [`ReadError::lost`] range: a gap of offsets
+    ///   this reader skipped after a lost read and could not deliver, which can include offsets
+    ///   committed by the lost read that retention or a refusal prevented reading again as well
+    ///   as offsets another consumer group member processed after an owner change. The error
+    ///   stops nothing, and a seek after it drops the batch that follows the range. A new call
+    ///   goes on with that batch. If the reader also stopped the partition, that call then ends
+    ///   with the error that stopped it.
+    /// * `IggyError::FetchProgressUncertain` without a range also ends the run.
+    ///   [`ReadError::first_missing`] gives the first potentially missing offset when known. If
+    ///   [`ReadError::revoked`] is true, the assignment ended. Call `consume_messages` again
+    ///   without abandoning or seeking, even if the partition has returned. For a blocked
+    ///   partition, seek after a definitive late binary reply or `abandon_operation` releases the
+    ///   block. If abandonment returns `OperationNotRetained`, the block is already gone and the
+    ///   seek is still needed.
     /// * `IggyError::InvalidNumberEncoding`, `IggyError::CannotReadMessagePayload` or
     ///   `IggyError::InvalidMessagesCount` without a skip: A reply of the partition does not
     ///   decode, and the reader cannot name the message to skip. With

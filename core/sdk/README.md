@@ -544,7 +544,13 @@ With `OnRead`, `IggyConsumer::store_offset` holds the partition like a seek and 
 
 If another owner advances beyond the range of the lost reads, or if retention or a refusal prevents recovery, the reader reports the missing range in `ReadError::lost` with `FetchProgressUncertain`. Any retained batch follows the report. A seek before delivery drops that batch. If the partition stopped, the error that stopped it follows the batch. Earlier versions gave the range report a `skip` continuation.
 
-If a partition leaves or stops before the reader can determine the range, `ReadError::first_missing` gives the first potentially missing offset when known. A report from an assignment that ended has `ReadError::revoked` set even if the partition has since returned. Check `lost` and `revoked` first. Neither report needs an abandon or a seek.
+If a partition leaves or stops before the reader can determine the range,
+`ReadError::first_missing` gives the first potentially missing offset when known. A report from
+an assignment that ended has `ReadError::revoked` set even if the partition has since returned.
+Check `lost` and `revoked` first. Neither report needs an abandon or a seek. For a stopped
+partition with `first_missing`, after any needed `abandon_operation(op)`, call
+`seek(partition, PollingStrategy::offset(first_missing))` to read the range again or
+`seek(partition, PollingStrategy::next())` to skip it.
 
 `close()` and `shutdown()` cancel each `OnRead` read in flight on TCP, QUIC and
 WebSocket and take its one reply, which tells what the server stored, so a read that waits on the

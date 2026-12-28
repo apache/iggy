@@ -1552,9 +1552,9 @@ fn log_reserve_resend(
 /// write. If the last attempt loses its reply, [`IggyError::OperationUncertain`] names that
 /// retained operation. If another operation blocks the retry, [`IggyError::LaneBlocked`] names
 /// the blocker. A refusal after the producer abandoned its own uncertain operation leaves
-/// [`IggyError::TransientNotCommitted`] when there is no operation to resolve. A background producer replays the request as
-/// [above](#retrying-and-what-a-failure-means), and sends the chunk again with the same producer
-/// section only when a lost session took the request with it.
+/// [`IggyError::TransientNotCommitted`] when there is no operation to resolve. A background
+/// producer replays the request as [above](#retrying-and-what-a-failure-means), and sends the
+/// chunk again with the same producer section only when a lost session took the request with it.
 ///
 /// The sequence counts per partition, so the producer picks the partition of every chunk itself,
 /// as a plain send picks it: round-robin for [`Partitioning::balanced()`], and by the hash of the
@@ -1883,7 +1883,9 @@ impl IggyProducer {
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::send`]. A missing target fails the write. If a new spelling could refer to a topic with pending batches and the server cannot confirm it before the deadline, the producer returns the lookup error without queuing the messages.
+    /// The errors of [`Self::send`]. A missing target fails the write. If a new spelling could
+    /// refer to a topic with pending batches and the server cannot confirm it before the
+    /// deadline, the producer returns the lookup error without queuing the messages.
     ///
     /// [`Shard`]: crate::clients::producer_sharding::Shard
     pub async fn send_to(

@@ -145,8 +145,12 @@ impl IggyConsumer {
     /// It also resumes a partition that stopped, for example after `HistoryUnavailable` (87), or
     /// after a message that does not decode: seek to the `skip` of its `ReadException`. A
     /// partition that the consumer does not read, and a continuation of another partition, fail
-    /// with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read of the partition with
-    /// an unknown outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
+    /// with `InvalidCommand` (3). A partition that left its group assignment or whose stored
+    /// offset another member advanced fails with `ConsumerGroupPartitionNotOwned` (5009; VSR
+    /// client ID `0` means a local ownership check). Under `CommitPolicy::onRead()`, a lost read
+    /// that cannot be separated from a retention trim after an owner change fails with
+    /// `FetchProgressUncertain` (14010), and a read of the partition with an unknown outcome
+    /// fails with `PartitionLaneBlocked` (14009): abandon its operation first.
     pub fn seek(&self, partition_id: u32, start: &PollingStrategy) -> PhpResult {
         let mut consumer = lock_consumer(&self.inner, "seek()")?;
         block_on_write(consumer.seek(partition_id, start.into())).map_err(to_php_exception)
@@ -175,9 +179,16 @@ impl IggyConsumer {
     /// exception of the callback ends the run, and `consumeMessages()` throws it. Its message
     /// then stays uncounted under `CommitAfter::Processing`, so the next run reads it again.
     ///
-    /// The consumer retries temporary read failures. An error that ends the run throws Iggy\Exception\ReadException. `HistoryUnavailable` (87) or six consecutive refusals such as Unauthorized (41) or a missing partition stop the partition until `seek()`. A blocked lane, a shut down client or a failure to reconnect without the caller also ends the run.
+    /// The consumer retries temporary read failures. An error that ends the run throws
+    /// `Iggy\Exception\ReadException`. `HistoryUnavailable` (87) or six consecutive refusals such
+    /// as `Unauthorized` (41) or a missing partition stop the partition until `seek()`. A blocked
+    /// lane, a shut down client or a failure to reconnect without the caller also ends the run.
     ///
-    /// Under `CommitPolicy::onRead()`, if `revoked` is true or `lost` gives a range, call `consumeMessages()` again without abandoning or seeking. For a blocked partition, call `abandonOperation()`, then `seek()` and consume again. If a late binary reply already released the block, abandonment throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
+    /// Under `CommitPolicy::onRead()`, if `revoked` is true or `lost` gives a range, call
+    /// `consumeMessages()` again without abandoning or seeking. For a blocked partition, call
+    /// `abandonOperation()`, then `seek()` and consume again. If a late binary reply already
+    /// released the block, abandonment throws `PendingOperationException` with kind
+    /// `not_retained`. Still call `seek()`.
     ///
     /// With `idle_timeout_micros`, a run that gets no message for that long ends and returns
     /// the count of the messages it consumed, so a single-threaded worker regains control on an
@@ -282,7 +293,11 @@ impl IggyConsumer {
     /// returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
     /// consumer without `shutdown()` sends only the queued stores and does not leave the group.
     ///
-    /// `shutdown()` throws if an automatic offset store fails or times out during the drain. With `onRead()`, it throws the first rewind failure. If a partition remains blocked, it throws `PartitionLaneBlocked` (14009). Release the block before a new consumer reads the partition.
+    /// `shutdown()` throws if an automatic offset store fails or times out during the drain. With
+    /// `onRead()`, it throws the first rewind failure or `FetchProgressUncertain` (14010) when a
+    /// lost read cannot be separated from a retention trim after an owner change. If a partition
+    /// remains blocked, it throws `PartitionLaneBlocked` (14009). Release the block before a new
+    /// consumer reads the partition.
     pub fn shutdown(&self) -> PhpResult {
         let mut consumer = lock_consumer(&self.inner, "shutdown()")?;
         runtime()

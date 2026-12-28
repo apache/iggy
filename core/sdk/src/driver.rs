@@ -66,6 +66,7 @@ use iggy_common::{
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
@@ -164,6 +165,7 @@ pub struct OperationDriver {
     session: Arc<SessionOwner>,
     links: ReplicaLinks,
     routes: Mutex<RouteCache>,
+    incarnation_changes: AtomicU64,
     discovery: Mutex<Weak<OnceCell<bool>>>,
     deferred_requests: tokio::sync::Semaphore,
 }
@@ -175,6 +177,7 @@ impl OperationDriver {
             session: Arc::clone(links.session()),
             links,
             routes: Mutex::default(),
+            incarnation_changes: AtomicU64::new(0),
             discovery: Mutex::default(),
             deferred_requests: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
         }
@@ -218,7 +221,7 @@ impl OperationDriver {
     }
 
     pub(crate) fn incarnation_changes(&self) -> u64 {
-        self.routes().incarnation_changes()
+        self.incarnation_changes.load(Ordering::Acquire)
     }
 
     /// The partition count of a topic once the route of `partition_id` is usable. The write to
@@ -1156,8 +1159,12 @@ impl OperationDriver {
             if self.session.fence() == fence
                 && routes.merge_lookup(key, answer, fence, None).is_some()
             {
+                self.incarnation_changes
+                    .store(routes.incarnation_changes(), Ordering::Release);
+                drop(routes);
                 return true;
             }
+            drop(routes);
         }
         false
     }
@@ -1728,8 +1735,9 @@ impl OperationDriver {
                     iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
                     u32::from_le_bytes,
                 );
+                let client_id = call.frame.as_ref().map(|frame| frame.header.client);
                 self.links
-                    .bind_registered(&hop.link, fence, &registered, declared)
+                    .bind_registered(&hop.link, fence, client_id, &registered, declared)
                     .await
                     .map_err(Next::Fail)?;
             }
@@ -1958,6 +1966,8 @@ impl OperationDriver {
                         return Err(IggyError::TransientNotAccepted);
                     }
                     let merged = routes.merge_lookup(key, answer, fence, confirmation);
+                    self.incarnation_changes
+                        .store(routes.incarnation_changes(), Ordering::Release);
                     drop(routes);
                     if let Some(route) = merged {
                         return Ok(route);

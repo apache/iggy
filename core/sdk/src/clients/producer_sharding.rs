@@ -165,7 +165,8 @@ impl Destination {
     }
 }
 
-/// Batches of one spelling share this handle. Other spellings share only the ordering key, so a rename can wait for just the batches that used the old name.
+/// Batches of one spelling share this handle. Other spellings share only the ordering key, so a
+/// rename can wait for just the batches that used the old name.
 #[derive(Debug)]
 pub(crate) struct BatchOrder {
     pub(crate) key: Arc<Destination>,

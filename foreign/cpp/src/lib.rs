@@ -522,8 +522,10 @@ mod ffi {
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
         skip: Vec<Box<Continuation>>,
-        /// True for messages that a lost read committed and that the reader
-        /// could not read again. The error is then `fetch_progress_uncertain`.
+        /// True for a gap of offsets this reader skipped after a lost read and
+        /// could not deliver (which can include offsets committed by the lost
+        /// read or processed by another group member after an owner change).
+        /// The error is then `fetch_progress_uncertain`.
         has_lost: bool,
         /// The first and last offset of those messages.
         lost_first: u64,
@@ -1824,7 +1826,12 @@ mod ffi {
         /// ConsumerGroupPartitionNotOwned (5009) for a consumer group. The
         /// failed route is dropped and the next call routes again.
         ///
-        /// With `CommitPolicy::OnRead`, a lost reply returns `FetchProgressUncertain` (14010). Progress calls on that partition return `PartitionLaneBlocked` (14009) until a definitive late binary reply or `abandon_operation` releases the block. If the reply arrived first, `abandon_operation` returns `OperationNotRetained` (14008).
+        /// With `CommitPolicy::OnRead`, a lost reply returns
+        /// `FetchProgressUncertain` (14010). Progress calls on that partition
+        /// return `PartitionLaneBlocked` (14009) until a definitive late binary
+        /// reply or `abandon_operation` releases the block. If the reply
+        /// arrived first, `abandon_operation` returns `OperationNotRetained`
+        /// (14008).
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -2305,7 +2312,8 @@ mod ffi {
             continuation: &Continuation,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        /// Stops the consumer. With Auto, returns an error if storing the final counted offsets fails or times out. A second call does nothing.
+        /// Stops the consumer. With Auto, returns an error if storing the final
+        /// counted offsets fails or times out. A second call does nothing.
         fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
 
         /// Builds and initializes a member of the consumer group `name` that

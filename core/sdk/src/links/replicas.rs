@@ -671,11 +671,19 @@ impl ReplicaLinks {
         &self,
         link: &Arc<Link>,
         fence: u64,
+        client_id: Option<u128>,
         registered: &LoginRegisterResponse,
         declared: u32,
     ) -> Result<(), IggyError> {
         self.shared
-            .bind_registered(link, fence, registered, declared)
+            .bind_registered(
+                link,
+                fence,
+                client_id,
+                registered,
+                declared,
+                iggy_common::binary_operation_deadline(),
+            )
             .await
     }
 
@@ -1381,31 +1389,39 @@ impl LinksShared {
         };
         let registered = LoginRegisterResponse::decode_from(&reply)
             .map_err(|_| RegisterError::Other(IggyError::InvalidFormat))?;
+        let client_id = frame.header.client;
         if let Some(expected) = expected_user_id
             && expected != registered.user_id
         {
-            self.logout_mismatched_session(link, registered.session, deadline)
-                .await;
+            Self::logout_mismatched_session(link, client_id, registered.session, deadline).await;
             link.close();
             return Err(RegisterError::UserMismatch {
                 expected,
                 returned: registered.user_id,
             });
         }
-        self.bind_registered(link, started.fence, &registered, declared)
-            .await
-            .map_err(RegisterError::Other)?;
+        self.bind_registered(
+            link,
+            started.fence,
+            Some(client_id),
+            &registered,
+            declared,
+            deadline,
+        )
+        .await
+        .map_err(RegisterError::Other)?;
         Ok(registered.user_id)
     }
 
     async fn logout_mismatched_session(
-        &self,
         link: &Arc<Link>,
+        client_id: u128,
         registered_session: u64,
         deadline: Instant,
     ) {
         const LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
-        let Ok(frame) = self.session.encode_logout_for_session(registered_session) else {
+        let Ok(frame) = SessionOwner::encode_logout_for_session(client_id, registered_session)
+        else {
             return;
         };
         let logout_deadline = deadline.min(Instant::now() + LOGOUT_TIMEOUT);
@@ -1416,10 +1432,18 @@ impl LinksShared {
         &self,
         link: &Arc<Link>,
         fence: u64,
+        client_id: Option<u128>,
         registered: &LoginRegisterResponse,
         declared: u32,
+        deadline: Instant,
     ) -> Result<(), IggyError> {
+        let logout_client =
+            || client_id.or_else(|| self.session.session().ok().map(|s| s.client_id()));
         if self.session.fence() != fence {
+            if let Some(logout_id) = logout_client() {
+                Self::logout_mismatched_session(link, logout_id, registered.session, deadline)
+                    .await;
+            }
             link.close();
             return Err(IggyError::InvalidSession(registered.session));
         }
@@ -1437,6 +1461,12 @@ impl LinksShared {
             .session
             .publish_registered(fence, registered.session, version)
         {
+            if matches!(error, IggyError::InvalidSession(_))
+                && let Some(logout_id) = logout_client()
+            {
+                Self::logout_mismatched_session(link, logout_id, registered.session, deadline)
+                    .await;
+            }
             link.close();
             return Err(error);
         }
@@ -1808,6 +1838,8 @@ impl LinksShared {
                 None
             };
             let Some(fence) = reset else {
+                *signs_in_at = None;
+                *signing_in_guard = None;
                 warn!("Failed to bind the session on replica {id} at {endpoint}: {error}");
                 link.close();
                 return None;
@@ -1822,7 +1854,11 @@ impl LinksShared {
         }
         let _: &mut SigningInGuard<'a> =
             signing_in_guard.get_or_insert_with(|| SigningInGuard::new(self));
-        let link = self.install(id, link, None)?;
+        let Some(link) = self.install(id, link, None) else {
+            *signs_in_at = None;
+            *signing_in_guard = None;
+            return None;
+        };
         match self.sign_in(&link).await {
             Err(failure) if failure.link_lost => link.close(),
             _ => {

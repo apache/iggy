@@ -602,17 +602,22 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `getCode()` is the error code, `getPrevious()` the typed exception that a direct call
   would throw, `partition_id` the partition or `null`, and `skip` the continuation after
   a message that does not decode. The reader retries by itself. `HistoryUnavailable`
-  (87) stops the partition until `seek()`. A lost read can commit messages that the
-  reader cannot read again. Then the reader throws `FetchProgressUncertain` (14010)
-  once. Its `lost` holds the first and last offset of those messages as `[first, last]`.
-  This error stops nothing and needs no seek. A seek after it drops the batch that
-  follows the range. If the reader stopped the partition, the error that stopped it
-  comes after that batch. Earlier versions gave this error a `skip` after the range.
-  Code that handles `FetchProgressUncertain` with `abandonOperation()` and a `seek()`
-  must now check `lost` first and do neither for this error.
+  (87) stops the partition until `seek()`. A skipped gap of offsets that this reader
+  could not deliver after a lost read throws `FetchProgressUncertain` (14010) once.
+  Its `lost` holds the first and last skipped offset as `[first, last]`, which can
+  include offsets committed by the lost read that retention or a refusal prevented
+  reading again as well as offsets another consumer group member processed after an
+  owner change. This error stops nothing and needs no seek. A seek after it drops the
+  batch that follows the range. If the reader stopped the partition, the error that
+  stopped it comes after that batch. Earlier versions gave this error a `skip` after
+  the range. Code that handles `FetchProgressUncertain` with `abandonOperation()` and
+  a `seek()` must now check `lost` first and do neither for this error.
 - If `revoked` is true, the unresolved read belongs to an assignment that ended.
   Resume consumption without abandoning or seeking. `first_missing` gives the first
-  potentially missing offset when known. For a blocked partition
+  potentially missing offset when known. For a stopped partition with `first_missing`,
+  after any needed `abandonOperation()`, call
+  `seek($partitionId, PollingStrategy::offset($firstMissing))` to read the range again
+  or `seek($partitionId, PollingStrategy::next())` to skip it. For a blocked partition
   (`PartitionLaneBlocked`), the operation ID can name an offset store or delete rather
   than a committing read, and `abandonOperation()` discards an unresolved write without
   proving its outcome. Call `resolveOperation()` first to prove an offset write and

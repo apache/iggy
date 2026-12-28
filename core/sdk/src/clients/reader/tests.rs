@@ -2041,6 +2041,21 @@ fn given_a_lost_range_when_displaying_a_read_error_should_print_its_first_and_la
 }
 
 #[test]
+fn given_a_revoked_read_error_with_first_missing_when_displaying_should_include_both() {
+    let mut error = ReadError::new(Some(PARTITION), IggyError::FetchProgressUncertain(0));
+    error.revoked = true;
+    error.first_missing = Some(42);
+
+    let rendered = error.to_string();
+    assert!(rendered.contains("revoked assignment"), "{rendered}");
+    assert!(rendered.contains("first missing offset: 42"), "{rendered}");
+    assert!(
+        !rendered.contains("may have advanced the stored offset"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn given_an_invalid_configuration_when_building_should_refuse_it() {
     let continuation =
         PollingStrategy::continuation(PARTITION, PollingKind::Offset, SEEK_OFFSET, CONTEXT);

@@ -143,19 +143,13 @@ const PUBLIC_PATHS: &[&str] = &[
     "/personal-access-tokens/login",
 ];
 
-/// HTTP client for interacting with the Iggy API.
-/// It requires a valid API URL.
+/// Heap-allocated internal state of [`HttpClient`], kept out of line so `ClientWrapper::Http`
+/// stays compact across platforms where `std::sync::Mutex` is large.
 #[derive(Debug)]
-pub struct HttpClient {
-    /// The URL of the Iggy API.
-    pub api_url: Url,
-    pub(crate) heartbeat_interval: NonZeroIggyDuration,
-    client: reqwest::Client,
+struct HttpClientState {
     retry_policy: ExponentialBackoff,
     deferred_leases: tokio::sync::Semaphore,
     access_token: IggyRwLock<String>,
-    /// The contexts that fence sends to an explicit partition, read from the topic details.
-    pub(super) send_contexts: ConsumerGroupClientState,
     /// The partitions blocked by a poll with `auto_commit` whose outcome is unknown, by the
     /// local operation id that `abandon_operation` takes.
     progress_blocks: Mutex<BTreeMap<u64, ProgressKey>>,
@@ -167,6 +161,19 @@ pub struct HttpClient {
     /// channel exists only because the `Client` trait requires
     /// `subscribe_events`.
     events: (Sender<DiagnosticEvent>, Receiver<DiagnosticEvent>),
+}
+
+/// HTTP client for interacting with the Iggy API.
+/// It requires a valid API URL.
+#[derive(Debug)]
+pub struct HttpClient {
+    /// The URL of the Iggy API.
+    pub api_url: Url,
+    pub(crate) heartbeat_interval: NonZeroIggyDuration,
+    client: reqwest::Client,
+    /// The contexts that fence sends to an explicit partition, read from the topic details.
+    pub(super) send_contexts: ConsumerGroupClientState,
+    state: Box<HttpClientState>,
 }
 
 #[async_trait]
@@ -184,7 +191,7 @@ impl Client for HttpClient {
     }
 
     async fn subscribe_events(&self) -> Receiver<DiagnosticEvent> {
-        self.events.1.clone()
+        self.state.events.1.clone()
     }
 
     async fn abandon_operation(&self, op: u64) -> Result<(), IggyError> {
@@ -304,13 +311,13 @@ impl HttpTransport for HttpClient {
 
     /// Returns true if the client is authenticated.
     async fn is_authenticated(&self) -> bool {
-        let token = self.access_token.read().await;
+        let token = self.state.access_token.read().await;
         !token.is_empty()
     }
 
     /// Set the access token.
     async fn set_access_token(&self, token: Option<String>) {
-        let mut current_token = self.access_token.write().await;
+        let mut current_token = self.state.access_token.write().await;
         if let Some(token) = token {
             *current_token = token;
         } else {
@@ -376,7 +383,7 @@ impl HttpClient {
         } else {
             None
         };
-        let _permit = DeferredLease::acquire(&self.deferred_leases, deadline)
+        let _permit = DeferredLease::acquire(&self.state.deferred_leases, deadline)
             .await
             .map_err(DecodeError::without_record)?;
         let url = self.get_url(path).map_err(DecodeError::without_record)?;
@@ -391,7 +398,7 @@ impl HttpClient {
                     .map_err(DecodeError::without_record)?;
             }
             let request = {
-                let token = self.access_token.read().await;
+                let token = self.state.access_token.read().await;
                 let remaining = options
                     .remaining(started.elapsed())
                     .map_err(DecodeError::without_record)?;
@@ -564,18 +571,21 @@ impl HttpClient {
         PollAttempt {
             client: self,
             key: key.clone(),
-            commit: auto_commit.then(|| self.next_operation_id.fetch_add(1, Ordering::Relaxed)),
+            commit: auto_commit
+                .then(|| self.state.next_operation_id.fetch_add(1, Ordering::Relaxed)),
         }
     }
 
     fn progress_blocks(&self) -> MutexGuard<'_, BTreeMap<u64, ProgressKey>> {
-        self.progress_blocks
+        self.state
+            .progress_blocks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn progress_lanes(&self) -> MutexGuard<'_, HashMap<ProgressKey, Arc<tokio::sync::Mutex<()>>>> {
-        self.progress_lanes
+        self.state
+            .progress_lanes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -612,15 +622,17 @@ impl HttpClient {
         Ok(Self {
             api_url,
             client: reqwest::Client::new(),
-            retry_policy,
-            deferred_leases: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
             heartbeat_interval: config.heartbeat_interval,
-            access_token: IggyRwLock::new(access_token),
             send_contexts: ConsumerGroupClientState::new(),
-            progress_blocks: Mutex::default(),
-            progress_lanes: Mutex::default(),
-            next_operation_id: AtomicU64::new(FIRST_OPERATION_ID),
-            events: diagnostic_event_channel(),
+            state: Box::new(HttpClientState {
+                retry_policy,
+                deferred_leases: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
+                access_token: IggyRwLock::new(access_token),
+                progress_blocks: Mutex::default(),
+                progress_lanes: Mutex::default(),
+                next_operation_id: AtomicU64::new(FIRST_OPERATION_ID),
+                events: diagnostic_event_channel(),
+            }),
         })
     }
 
@@ -668,7 +680,7 @@ impl HttpClient {
         // Release the read guard before `set_token_from_identity` takes the
         // write guard on the same lock, otherwise the reissue self-deadlocks.
         let current_token = {
-            let token = self.access_token.read().await;
+            let token = self.state.access_token.read().await;
             if token.is_empty() {
                 return Err(IggyError::AccessTokenMissing);
             }
@@ -796,7 +808,7 @@ impl HttpClient {
             } else {
                 // The token is copied into the request, so no pause or slow reply holds its lock.
                 let request = {
-                    let token = self.access_token.read().await;
+                    let token = self.state.access_token.read().await;
                     decorate(
                         client
                             .request(method.clone(), url.clone())
@@ -868,7 +880,7 @@ impl HttpClient {
         let mut past_retries = 0_u32;
         loop {
             let request = {
-                let token = self.access_token.read().await;
+                let token = self.state.access_token.read().await;
                 decorate(
                     client
                         .request(method.clone(), url.clone())
@@ -888,7 +900,7 @@ impl HttpClient {
                 return result;
             }
             let now = SystemTime::now();
-            match self.retry_policy.should_retry(now, past_retries) {
+            match self.state.retry_policy.should_retry(now, past_retries) {
                 RetryDecision::Retry { execute_after } => {
                     let wait = execute_after.duration_since(now).unwrap_or_default();
                     sleep(wait).await;
@@ -910,7 +922,7 @@ impl HttpClient {
         ClientBuilder::new(self.client.clone())
             .with(TracingMiddleware::<SpanBackendWithUrl>::new())
             .with(RetryTransientMiddleware::new_with_policy_and_strategy(
-                self.retry_policy,
+                self.state.retry_policy,
                 SafeResends {
                     may_commit,
                     outcome_unknown: Arc::clone(outcome_unknown),

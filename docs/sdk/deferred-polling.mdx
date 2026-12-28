@@ -49,7 +49,7 @@ In the Rust SDK and its bindings, an unknown outcome blocks progress calls on th
 
 The Rust reader and its bindings report `FetchProgressUncertain` if a group member loses a partition before recovering an unresolved `OnRead` poll. Check `revoked` in Rust, Python and PHP or `Revoked()` in C++. If true, resume reading without abandoning or seeking, even if the partition has returned. The first potentially missing offset is available as `first_missing` or `FirstMissing()` when known.
 
-When ownership changes between assignment checks, the reader compares the stored offset with the range its lost polls could have committed. If the offset falls within that range, the reader catches up before delivering the new batch. If it is higher, the reader reports the skipped range in `ReadError::lost` before delivering the batch. This avoids replaying another member's work.
+In the Rust reader and its bindings, when ownership changes between assignment checks, the reader compares the stored offset with the range its lost polls could have committed. If the offset falls within that range, the reader catches up before delivering the new batch. If it is higher, the reader reports the skipped range in `ReadError::lost` (or the binding's `lost` / `Lost()` field) before delivering the batch. This avoids replaying another member's work.
 
 ## HTTP reads
 

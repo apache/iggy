@@ -16,7 +16,7 @@
 // under the License.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -212,10 +212,88 @@ enum OwnerResolution {
     Failed(IggyError),
 }
 
+/// Outcome of verifying a group partition's stored offset after an ownership change.
 pub enum OwnerVerifyResult {
+    /// Ownership matched this reader's progress, or verification is no longer pending.
     Verified,
+    /// A store or delete ran concurrently with the lookup, so the worker keeps verification
+    /// pending and retries on the next turn.
     Retry,
+    /// Another member advanced the stored offset; the assignment ended with the returned
+    /// generation.
     Ended(u64),
+}
+
+/// Keeps an in-flight group offset mutation recorded as an uncertain store if its future is
+/// dropped before settling, and removes it on a definitive refusal or no-op within the same
+/// assignment.
+struct PendingUncertainStore<'a> {
+    progress: &'a Progress,
+    partition: u32,
+    offset: Option<u64>,
+    assignment: Option<u64>,
+    inserted: bool,
+}
+
+impl<'a> PendingUncertainStore<'a> {
+    fn begin(progress: &'a Progress, partition: u32, offset: Option<u64>) -> Self {
+        if progress.consumer.kind != ConsumerKind::ConsumerGroup {
+            return Self {
+                progress,
+                partition,
+                offset,
+                assignment: None,
+                inserted: false,
+            };
+        }
+        let mut generations = progress.generations();
+        let assignment = generations.joined.get(&partition).copied();
+        let inserted = generations
+            .ownership
+            .entry(partition)
+            .or_default()
+            .uncertain_stores
+            .insert(offset);
+        drop(generations);
+        Self {
+            progress,
+            partition,
+            offset,
+            assignment,
+            inserted,
+        }
+    }
+
+    fn clear_if_definitive(self) {
+        if !self.inserted {
+            return;
+        }
+        let mut generations = self.progress.generations();
+        if generations.joined.get(&self.partition).copied() == self.assignment
+            && let Some(record) = generations.ownership.get_mut(&self.partition)
+        {
+            let _: bool = record.uncertain_stores.remove(&self.offset);
+        }
+    }
+}
+
+/// Restores failed or unprocessed retiring checkpoints if [`Progress::flush_counted`] fails or
+/// is cancelled before finishing, so a subsequent final flush retries them.
+struct RetiringRestoreGuard<'a> {
+    progress: &'a Progress,
+    pending: VecDeque<Checkpoint>,
+    failed: Vec<Checkpoint>,
+}
+
+impl Drop for RetiringRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if self.pending.is_empty() && self.failed.is_empty() {
+            return;
+        }
+        let mut retiring = self.progress.retiring_guard();
+        retiring.extend(self.failed.drain(..));
+        retiring.extend(self.pending.drain(..));
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1216,14 +1294,29 @@ impl Progress {
     pub(crate) async fn flush_counted(&self) -> Result<(), IggyError> {
         let mut failure = None;
         let retiring = std::mem::take(&mut *self.retiring_guard());
-        for checkpoint in retiring {
+        let mut guard = RetiringRestoreGuard {
+            progress: self,
+            pending: retiring.into(),
+            failed: Vec::new(),
+        };
+        while let Some(checkpoint) = guard.pending.pop_front() {
             if let Err(error) = self.commit_checkpoint(checkpoint, false).await {
                 error!(
                     "Failed to store the counted offset of a partition that a rebalance took away: {checkpoint:?}. {error}"
                 );
+                let permanent = matches!(
+                    error,
+                    IggyError::ConsumerGroupPartitionNotOwned(..)
+                        | IggyError::HistoryUnavailable
+                        | IggyError::InvalidCommand
+                );
+                if !permanent || *self.stopping.borrow() {
+                    guard.failed.push(checkpoint);
+                }
                 let _: &mut IggyError = failure.get_or_insert(error);
             }
         }
+        drop(guard);
         self.counted
             .retain(|_, counted| self.is_current(&counted.checkpoint));
         let counted: Vec<Counted> = self.counted.iter().map(|entry| *entry.value()).collect();
@@ -2189,23 +2282,8 @@ impl Progress {
         assignment: Option<u64>,
         from_probe: bool,
     ) -> OwnerResolution {
-        let (partition, offset, history, mutation_owner) = match mutation {
-            OffsetMutation::Store {
-                partition_id,
-                offset,
-            } => (partition_id, offset, None, 0),
-            OffsetMutation::Delete { partition_id } => match partition_id {
-                Some(partition_id) => (partition_id, 0, None, 0),
-                None => return OwnerResolution::Failed(IggyError::InvalidCommand),
-            },
-            // A context without an incarnation names the history of the route, as none does.
-            OffsetMutation::StorePosition(checkpoint)
-            | OffsetMutation::DeletePosition(checkpoint) => (
-                checkpoint.partition_id(),
-                checkpoint.offset(),
-                Some(checkpoint.context()).filter(|context| context.incarnation != 0),
-                checkpoint.context().owner_generation,
-            ),
+        let Some((partition, offset, history, mutation_owner)) = mutation_target(mutation) else {
+            return OwnerResolution::Failed(IggyError::InvalidCommand);
         };
         if assignment.is_none() || self.assignment(partition, None) != assignment {
             return OwnerResolution::AssignmentEnded;
@@ -2214,20 +2292,14 @@ impl Progress {
             self.lose_owner_at(partition, mutation_owner);
         }
         self.request_refresh();
-        let strategy = history.map_or_else(
-            || PollingStrategy::offset(offset),
-            |context| {
-                PollingStrategy::continuation(
-                    partition,
-                    PollingKind::Offset,
-                    offset,
-                    PartitionContext {
-                        owner_generation: 0,
-                        ..context
-                    },
-                )
-            },
-        );
+        let uncertain_start = self
+            .generations()
+            .ownership
+            .get(&partition)
+            .and_then(|record| record.uncertain_read.as_ref())
+            .map(|read| *read.range.start());
+        let probe_offset = uncertain_start.unwrap_or(offset);
+        let strategy = owner_probe_strategy(partition, probe_offset, history);
         // A read answered as its retries end leads to no write either.
         let probe = match tokio::select! {
             biased;
@@ -2259,39 +2331,71 @@ impl Progress {
             return OwnerResolution::AssignmentEnded;
         }
         if !self.stored_matches_ours(partition, assignment, stored) {
-            if let Some(stored_offset) = stored
-                && let Some(operation) =
-                    self.generations()
-                        .ownership
-                        .get(&partition)
-                        .and_then(|record| {
-                            record.trimmed_read_matches(stored_offset, probe.first_offset)
-                        })
+            if let Some(resolution) = self
+                .check_trimmed_uncertain_read(
+                    partition,
+                    assignment,
+                    history,
+                    probe_offset,
+                    probe.first_offset,
+                    stored,
+                )
+                .await
             {
-                return OwnerResolution::Failed(IggyError::FetchProgressUncertain(operation));
+                return resolution;
             }
             let _: Option<u64> =
                 self.end_assignment(partition, assignment, stored, Some(PollingStrategy::next()));
             return OwnerResolution::AssignmentEnded;
         }
         self.see_verified_owner(partition, installed);
-        let stamp = match mutation {
-            OffsetMutation::StorePosition(checkpoint)
-            | OffsetMutation::DeletePosition(checkpoint) => checkpoint.stamp(),
-            OffsetMutation::Store { .. } | OffsetMutation::Delete { .. } => None,
-        };
-        let checkpoint = Checkpoint::stamped(partition, offset, installed, stamp);
         OwnerResolution::Ready(
-            match mutation {
-                OffsetMutation::Store { .. } | OffsetMutation::StorePosition(_) => {
-                    OffsetMutation::StorePosition(checkpoint)
-                }
-                OffsetMutation::Delete { .. } | OffsetMutation::DeletePosition(_) => {
-                    OffsetMutation::DeletePosition(checkpoint)
-                }
-            },
+            mutation_for_owner(mutation, partition, offset, installed),
             stored,
         )
+    }
+
+    async fn check_trimmed_uncertain_read(
+        &self,
+        partition: u32,
+        assignment: Option<u64>,
+        history: Option<PartitionContext>,
+        probe_offset: u64,
+        probed_first: Option<u64>,
+        stored: Option<u64>,
+    ) -> Option<OwnerResolution> {
+        let stored_offset = stored?;
+        let current_uncertain_start = self
+            .generations()
+            .ownership
+            .get(&partition)
+            .and_then(|record| record.uncertain_read.as_ref())
+            .filter(|read| stored_offset > *read.range.end())
+            .map(|read| *read.range.start());
+        let first_retained = if let Some(start) = current_uncertain_start
+            && probe_offset > start
+        {
+            let start_strategy = owner_probe_strategy(partition, start, history);
+            match tokio::select! {
+                biased;
+                () = self.cancelled() => Err(IggyError::TransientNotAccepted),
+                start_probe = self.installed_context(partition, &start_strategy) => start_probe,
+            } {
+                Ok(start_probe) => start_probe.first_offset,
+                Err(error) => return Some(OwnerResolution::Failed(error)),
+            }
+        } else {
+            probed_first
+        };
+        if self.assignment(partition, None) != assignment {
+            return Some(OwnerResolution::AssignmentEnded);
+        }
+        let operation = self
+            .generations()
+            .ownership
+            .get(&partition)
+            .and_then(|record| record.trimmed_read_matches(stored_offset, first_retained));
+        operation.map(|op| OwnerResolution::Failed(IggyError::FetchProgressUncertain(op)))
     }
 
     /// The context of a read of `partition` from `strategy` without a commit, which the server
@@ -2397,7 +2501,31 @@ impl Progress {
         {
             return Err(IggyError::ConsumerGroupPartitionNotOwned(0, partition));
         }
-        match mutation {
+        let pending_uncertain = match mutation {
+            OffsetMutation::Store {
+                partition_id,
+                offset,
+            } => Some(PendingUncertainStore::begin(
+                self,
+                partition_id,
+                Some(offset),
+            )),
+            OffsetMutation::StorePosition(checkpoint) => Some(PendingUncertainStore::begin(
+                self,
+                checkpoint.partition_id(),
+                Some(checkpoint.offset()),
+            )),
+            OffsetMutation::Delete {
+                partition_id: Some(partition_id),
+            } => Some(PendingUncertainStore::begin(self, partition_id, None)),
+            OffsetMutation::DeletePosition(checkpoint) => Some(PendingUncertainStore::begin(
+                self,
+                checkpoint.partition_id(),
+                None,
+            )),
+            OffsetMutation::Delete { partition_id: None } => None,
+        };
+        let result = match mutation {
             OffsetMutation::Store {
                 partition_id,
                 offset,
@@ -2444,7 +2572,14 @@ impl Progress {
                     )
                     .await
             }
+        };
+        if let Err(error) = &result
+            && unknown_outcome(error).is_none()
+            && let Some(pending) = pending_uncertain
+        {
+            pending.clear_if_definitive();
         }
+        result
     }
 }
 
@@ -2729,6 +2864,69 @@ const fn partition_of(mutation: OffsetMutation) -> Option<u32> {
         OffsetMutation::Delete { partition_id } => partition_id,
         OffsetMutation::StorePosition(checkpoint) | OffsetMutation::DeletePosition(checkpoint) => {
             Some(checkpoint.partition_id())
+        }
+    }
+}
+
+fn mutation_target(mutation: OffsetMutation) -> Option<(u32, u64, Option<PartitionContext>, u64)> {
+    match mutation {
+        OffsetMutation::Store {
+            partition_id,
+            offset,
+        } => Some((partition_id, offset, None, 0)),
+        OffsetMutation::Delete { partition_id } => partition_id.map(|id| (id, 0, None, 0)),
+        // A context without an incarnation names the history of the route, as none does.
+        OffsetMutation::StorePosition(checkpoint) | OffsetMutation::DeletePosition(checkpoint) => {
+            Some((
+                checkpoint.partition_id(),
+                checkpoint.offset(),
+                Some(checkpoint.context()).filter(|context| context.incarnation != 0),
+                checkpoint.context().owner_generation,
+            ))
+        }
+    }
+}
+
+fn owner_probe_strategy(
+    partition: u32,
+    offset: u64,
+    history: Option<PartitionContext>,
+) -> PollingStrategy {
+    history.map_or_else(
+        || PollingStrategy::offset(offset),
+        |context| {
+            PollingStrategy::continuation(
+                partition,
+                PollingKind::Offset,
+                offset,
+                PartitionContext {
+                    owner_generation: 0,
+                    ..context
+                },
+            )
+        },
+    )
+}
+
+const fn mutation_for_owner(
+    mutation: OffsetMutation,
+    partition: u32,
+    offset: u64,
+    installed: PartitionContext,
+) -> OffsetMutation {
+    let stamp = match mutation {
+        OffsetMutation::StorePosition(checkpoint) | OffsetMutation::DeletePosition(checkpoint) => {
+            checkpoint.stamp()
+        }
+        OffsetMutation::Store { .. } | OffsetMutation::Delete { .. } => None,
+    };
+    let checkpoint = Checkpoint::stamped(partition, offset, installed, stamp);
+    match mutation {
+        OffsetMutation::Store { .. } | OffsetMutation::StorePosition(_) => {
+            OffsetMutation::StorePosition(checkpoint)
+        }
+        OffsetMutation::Delete { .. } | OffsetMutation::DeletePosition(_) => {
+            OffsetMutation::DeletePosition(checkpoint)
         }
     }
 }

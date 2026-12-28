@@ -160,9 +160,10 @@ fn polled(
     let commits = worker.config.on_read()
         && kind == FetchKind::Alone
         && worker.catching_up(partition).is_none();
-    let count = worker
-        .poll_options(partition, &strategy, worker.catching_up_state(partition))
-        .count;
+    let catching_up = worker.catching_up_state(partition);
+    let verify_other_owner =
+        catching_up.is_some_and(|catch_up| catch_up.verify_other_owner.is_some());
+    let count = worker.poll_options(partition, &strategy, catching_up).count;
     Completed::Poll(CompletedPoll {
         epoch: worker.epoch,
         kind,
@@ -178,6 +179,7 @@ fn polled(
         capacity: worker.reserve_recovery(partition).unwrap(),
         commit: commits
             .then(|| PendingCommit::new(Arc::clone(&worker.shared.progress), vec![partition])),
+        verify_other_owner,
     })
 }
 

@@ -48,7 +48,8 @@ pub struct PartitionBatch {
 pub enum PartitionSendError {
     /// The batch failed for good. An [`IggyError::ProducerSendFailed`] holds its messages.
     Failed(IggyError),
-    /// The partition is missing or its history changed. The refusal proves the batch was unwritten. The worker asks
+    /// The partition is missing or its history changed. The refusal proves the batch was
+    /// unwritten. The worker asks
     /// [`ProducerCoreBackend::retarget_partition`](super::ProducerCoreBackend::retarget_partition)
     /// for that one and keeps the order of the batches that wait for it.
     Missing {

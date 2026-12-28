@@ -138,8 +138,12 @@ impl PartitionReader {
     /// generation drops. The call ends at a deadline 10 s after its start, as `commit()` does.
     ///
     /// A partition that the reader does not read, and a continuation of another partition,
-    /// fail with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read with an unknown
-    /// outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
+    /// fail with `InvalidCommand` (3). A partition that left its group assignment or whose stored
+    /// offset another member advanced fails with `ConsumerGroupPartitionNotOwned` (5009; VSR
+    /// client ID `0` means a local ownership check). Under `CommitPolicy::onRead()`, a lost read
+    /// that cannot be separated from a retention trim after an owner change fails with
+    /// `FetchProgressUncertain` (14010), and a read with an unknown outcome fails with
+    /// `PartitionLaneBlocked` (14009): abandon its operation first.
     pub fn seek(&mut self, partition_id: u32, start: &PollingStrategy) -> PhpResult {
         let reader = self.open_mut()?;
         block_on_write(reader.seek(partition_id, start.into())).map_err(to_php_exception)

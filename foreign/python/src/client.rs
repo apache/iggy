@@ -174,7 +174,8 @@ pub struct ReadError {
     /// error.
     #[pyo3(get)]
     first_missing: Option<u64>,
-    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without abandoning or seeking, even if the partition has returned.
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without
+    /// abandoning or seeking, even if the partition has returned.
     #[pyo3(get)]
     revoked: bool,
     record: Option<Bytes>,
@@ -183,12 +184,14 @@ pub struct ReadError {
     /// of the partition reads it again.
     #[pyo3(get)]
     is_lasting_refusal: bool,
-    /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as `(first, last)`. The error is then `FetchProgressUncertain`
-    /// (14010). `None` for every other error. This error stops nothing and needs no `seek()`.
-    /// A batch that the reader holds after the range comes next, and a `seek()` before the
-    /// application takes it drops it. If the reader stopped the partition, the error that
-    /// stopped it comes after that batch.
+    /// For a gap of offsets this reader skipped after a lost read and could not deliver: the
+    /// first and last skipped offset, as `(first, last)`. That gap can include offsets committed
+    /// by the lost read that retention or a refusal prevented reading again, as well as offsets
+    /// another consumer group member processed after an owner change. The error is then
+    /// `FetchProgressUncertain` (14010). `None` for every other error. This error stops nothing
+    /// and needs no `seek()`. A batch that the reader holds after the range comes next, and a
+    /// `seek()` before the application takes it drops it. If the reader stopped the partition,
+    /// the error that stopped it comes after that batch.
     #[pyo3(get)]
     lost: Option<(u64, u64)>,
 }
@@ -1830,7 +1833,10 @@ impl IggyClient {
     /// Replays the exact retained operation until its final result or the deadline.
     /// A committed rejection raises its original error and frees the lane.
     /// Uncertainty keeps the operation retained. HTTP does not support this operation.
-    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases the block. Otherwise `abandon_operation` releases it without stopping the server request. If the reply arrived first, abandonment raises `PendingOperationError` with kind `not_retained` (14008).
+    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+    /// the block. Otherwise `abandon_operation` releases it without stopping the server request.
+    /// If the reply arrived first, abandonment raises `PendingOperationError` with kind
+    /// `not_retained` (14008).
     /// `timeout` must be a positive timedelta. Omission or None uses 30 seconds.
     #[pyo3(signature = (operation_id, *, timeout=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -1867,7 +1873,9 @@ impl IggyClient {
     }
 
     /// Releases a retained operation without claiming whether it committed.
-    /// For a fetch, this releases every affected partition without stopping the old request. If a definitive late binary reply already released the block, this raises `PendingOperationError` with kind `not_retained` (14008).
+    /// For a fetch, this releases every affected partition without stopping the old request. If a
+    /// definitive late binary reply already released the block, this raises
+    /// `PendingOperationError` with kind `not_retained` (14008).
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn abandon_operation<'a>(
         &self,

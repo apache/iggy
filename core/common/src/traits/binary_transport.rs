@@ -245,7 +245,8 @@ pub trait BinaryTransport {
         context: PartitionContext,
     ) -> Result<Bytes, IggyError>;
 
-    /// The payload always names a partition. Return a definitive history refusal to the caller that computed it so it can select again with the current partition count.
+    /// The payload always names a partition. Return a definitive history refusal to the caller
+    /// that computed it so it can select again with the current partition count.
     #[doc(hidden)]
     async fn send_messages_with_response(
         &self,
@@ -451,6 +452,13 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         self.set_state(ClientState::Connected).await;
         self.publish_event(DiagnosticEvent::SignedOut).await;
         Ok(())
+    }
+
+    /// Whether an automatic sign-in is owed on an unbound, non-shutdown client so logout can
+    /// cancel it locally without failing the authenticated-state check first.
+    #[doc(hidden)]
+    fn has_owed_sign_in(&self) -> bool {
+        false
     }
 
     /// Establish a connection for explicit credentials before capturing the

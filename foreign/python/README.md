@@ -745,7 +745,7 @@ raises ends the run with its exception, and its message is read again by the
 next run. A reader takes the same `commit`. Call `shutdown()` before you drop the
 consumer, or use it in `async with`, which shuts it down. Shutdown waits up to
 five seconds for pending automatic offset stores by default, and raises if a
-drain store fails. Pass
+drain store fails or times out (`TransientNotCommitted`). Pass
 `offset_drain_timeout` to `consumer_group()` to change that wait; zero skips it.
 Closing the reader and leaving the group still run after the wait expires.
 This timeout is not a deadline for the entire shutdown. `shutdown()` also ends
@@ -775,30 +775,38 @@ itself. A partition that was deleted and created again stops with
 `HistoryUnavailable` (87) until `seek(partition_id, start)` picks a new start.
 `consume_messages()` then raises the error and stops. Call it again after the
 seek. If a message does not decode, pass `skip` to `seek()` to read past it.
-A lost read can commit messages that the reader cannot read again. Then the
-reader raises `FetchProgressUncertain` (14010) once. Its `lost` holds the first
-and last offset of those messages as `(first, last)`. This error stops nothing
-and needs no seek. A seek after it drops the batch that follows the range. If
-the reader stopped the partition, the error that stopped it comes after that
-batch. Earlier versions gave this error a `skip` after the range. Code that
-handles `FetchProgressUncertain` with an abandon and a `seek()` must now check
-`lost` first and do neither for this error.
+A skipped gap of offsets that this reader could not deliver after a lost read
+raises `FetchProgressUncertain` (14010) once. Its `lost` holds the first and
+last skipped offset as `(first, last)`, which can include offsets committed by
+the lost read that retention or a refusal prevented reading again as well as
+offsets another consumer group member processed after an owner change. This
+error stops nothing and needs no seek. A seek after it drops the batch that
+follows the range. If the reader stopped the partition, the error that stopped
+it comes after that batch. Earlier versions gave this error a `skip` after the
+range. Code that handles `FetchProgressUncertain` with an abandon and a
+`seek()` must now check `lost` first and do neither for this error.
 
 If `ReadError.revoked` is true, the unresolved read belongs to an assignment that
 ended. Resume consumption without abandoning or seeking. `first_missing` gives the
-first potentially missing offset when known. For a blocked partition
-(`PartitionLaneBlocked`), the operation ID can name an offset store or delete
-rather than a committing read, and `abandon_operation()` discards an unresolved
-write without proving its outcome. Call
-`await client.resolve_operation(operation_id, timeout)` first to prove an offset
-write and release the block (for a committing read it raises
+first potentially missing offset when known. For a stopped partition with
+`first_missing`, after any needed `abandon_operation()`, call
+`seek(partition_id, PollingStrategy.Offset(first_missing))` to read the range
+again or `seek(partition_id, PollingStrategy.Next())` to skip it. For a blocked
+partition (`PartitionLaneBlocked`), the operation ID can name an offset store or
+delete rather than a committing read, and `abandon_operation()` discards an
+unresolved write without proving its outcome. Call
+`await client.resolve_operation(operation_id, timeout=timeout)` first to prove an
+offset write and release the block (for a committing read it raises
 `FetchProgressUncertain` without I/O; over HTTP it raises `FeatureUnavailable`).
 Call `abandon_operation()` only for a committing read or when you accept dropping
 an unresolved write, and then call `seek()`. If a late binary reply or resolution
 released the block first, abandonment raises `PendingOperationError` with kind
 `not_retained`. Still call `seek()`.
 
-An `async with` block calls `shutdown()` on exit. If both the block and shutdown fail, the consumer logs the shutdown failure and propagates the exception from the block. A shutdown failure alone propagates to the caller.
+An `async with` block calls `shutdown()` on exit. If both the block and shutdown
+fail, the consumer logs the shutdown failure to `logging.getLogger("apache_iggy")`
+and propagates the exception from the block. A shutdown failure alone propagates
+to the caller.
 
 ## Interpreter Exit
 

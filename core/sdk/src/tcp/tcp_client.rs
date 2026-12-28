@@ -637,6 +637,80 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_an_owed_sign_in_when_logging_out_while_register_is_held_should_sign_out_locally()
+    {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        // Force session loss so automatic recovery owes a sign-in and sends Register.
+        let fence = client.driver.session().fence();
+        cluster.hold(LOGIN_REGISTER_CODE);
+        let _: Option<u64> = client.driver.session().reset_if_fence(fence, true).unwrap();
+        cluster.drop_connections(&endpoint(0));
+        let (keepalive_result, ()) = tokio::join!(client.keepalive(), async {
+            eventually("recovery Register in flight", || {
+                cluster.count(LOGIN_REGISTER_CODE) == 2
+            })
+            .await;
+            client.logout_user().await.unwrap();
+            assert!(!client.driver.session().epoch().sign_in_owed);
+            assert!(!client.driver.session().epoch().bound);
+            cluster.release(LOGIN_REGISTER_CODE);
+        });
+        let _: Option<_> = keepalive_result.ok();
+        sleep(TEST_BUDGET).await;
+        assert!(!client.driver.session().epoch().bound);
+        assert_ne!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_slot_register_when_logged_out_before_reply_should_logout_mismatched_session() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        // Expire the server session so the slot task's bind fails as session-lost and re-registers.
+        *cluster.session.lock().unwrap() = None;
+        cluster.hold(LOGIN_REGISTER_CODE);
+        cluster.drop_connections(&endpoint(0));
+        eventually("slot recovery Register in flight", || {
+            cluster.count(LOGIN_REGISTER_CODE) == 2
+        })
+        .await;
+
+        client.logout_user().await.unwrap();
+        assert!(!client.driver.session().epoch().sign_in_owed);
+        assert!(!client.driver.session().epoch().bound);
+
+        cluster.release(LOGIN_REGISTER_CODE);
+        eventually("mismatched Register session logged out", || {
+            cluster.count(LOGOUT_USER_CODE) >= 1
+        })
+        .await;
+        assert!(!client.driver.session().epoch().bound);
+        assert_ne!(client.get_state().await, ClientState::Authenticated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_owed_sign_in_after_temporary_failure_when_logging_out_should_stop_keepalive_recovery()
+     {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        let fence = client.driver.session().fence();
+        let _: Option<u64> = client.driver.session().reset_if_fence(fence, true).unwrap();
+        client.driver.links().set_state(ClientState::Connected);
+        assert!(client.driver.session().epoch().sign_in_owed);
+
+        client.logout_user().await.unwrap();
+
+        assert!(!client.driver.session().epoch().sign_in_owed);
+        assert!(!client.driver.session().epoch().bound);
+        client.keepalive().await.unwrap();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_two_overlapping_logins_on_an_unbound_client_when_both_run_should_keep_the_second_signed_in()
      {
         let cluster = FakeCluster::new(1);

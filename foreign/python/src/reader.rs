@@ -159,9 +159,13 @@ impl PartitionReader {
     /// for the end of the committing read in flight, whose reply the new generation drops.
     ///
     /// Raises `IggyError` with `InvalidCommand` (3) for a partition that the reader does not read
-    /// and for a continuation of another partition, `PendingOperationError` with `OnRead` while
-    /// a read of the partition has an unknown outcome (abandon its operation first), the errors
-    /// of the read, lookup, store or delete with `OnRead`, and `RuntimeError` after `close()`.
+    /// and for a continuation of another partition, `ConsumerGroupPartitionNotOwned` (5009; VSR
+    /// client ID `0` means a local ownership check) when the partition left the assignment or
+    /// another member advanced its stored offset, `FetchProgressUncertain` (14010) with `OnRead`
+    /// when a lost read cannot be separated from a retention trim after an owner change,
+    /// `PendingOperationError` with `OnRead` while a read of the partition has an unknown outcome
+    /// (abandon its operation first), the errors of the read, lookup, store or delete with
+    /// `OnRead`, and `RuntimeError` after `close()`.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn seek<'a>(
         &self,

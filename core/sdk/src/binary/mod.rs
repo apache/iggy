@@ -270,6 +270,14 @@ macro_rules! impl_binary_client {
                 )
             }
 
+            fn has_owed_sign_in(&self) -> bool {
+                if self.driver.links().state() == iggy_common::ClientState::Shutdown {
+                    return false;
+                }
+                let epoch = self.driver.session().epoch();
+                !epoch.bound && epoch.sign_in_owed
+            }
+
             async fn prepare_sign_in(&self) -> Result<(), iggy_common::IggyError> {
                 self.driver.links().prepare_sign_in().await
             }

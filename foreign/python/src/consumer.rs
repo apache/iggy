@@ -182,11 +182,14 @@ impl IggyConsumer {
     /// `ReadError.skip`. After `HistoryUnavailable` (87), the partition reads nothing until
     /// this call picks a start in its new history.
     /// Raises `IggyError` with `InvalidCommand` (3) for a partition that the consumer does not
-    /// read and for a continuation of another partition, `PendingOperationError` under
-    /// `CommitPolicy.OnRead()` while a read of the partition has an unknown outcome
-    /// (abandon its operation first), the errors of the read, lookup, store or delete with
-    /// `OnRead`, and `RuntimeError` while `consume_messages()` runs, also from its callback:
-    /// seek after the run ends.
+    /// read and for a continuation of another partition, `ConsumerGroupPartitionNotOwned` (5009;
+    /// VSR client ID `0` means a local ownership check) when the partition left the assignment or
+    /// another member advanced its stored offset, `FetchProgressUncertain` (14010) under
+    /// `CommitPolicy.OnRead()` when a lost read cannot be separated from a retention trim after
+    /// an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
+    /// partition has an unknown outcome (abandon its operation first), the errors of the read,
+    /// lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
+    /// also from its callback: seek after the run ends.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn seek<'a>(
         &self,
@@ -252,7 +255,9 @@ impl IggyConsumer {
         future_into_py(py, async move { Ok(this) })
     }
 
-    /// Shuts the consumer down. If the block raised, log any shutdown failure and propagate the original exception. Otherwise propagate the shutdown failure.
+    /// Shuts the consumer down. If the block raised, log any shutdown failure to
+    /// `logging.getLogger("apache_iggy")` and propagate the original exception. Otherwise
+    /// propagate the shutdown failure.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[builtins.bool]", imports=("collections.abc")))]
     fn __aexit__<'py>(
         &self,
@@ -326,8 +331,11 @@ impl IggyConsumer {
     /// `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
     /// such as `Unauthorized` (41) or a missing partition, or an unknown outcome under
     /// `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
-    /// If `ReadError.revoked` is true or `ReadError.lost` gives a range, call `consume_messages()` again without abandoning or seeking.
-    /// For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a late binary reply already released the block, abandonment raises `PendingOperationError` with kind `not_retained`. Still call `seek()`.
+    /// If `ReadError.revoked` is true or `ReadError.lost` gives a range, call
+    /// `consume_messages()` again without abandoning or seeking.
+    /// For a blocked partition, call `abandon_operation()`, then `seek()` and consume again. If a
+    /// late binary reply already released the block, abandonment raises `PendingOperationError`
+    /// with kind `not_retained`. Still call `seek()`.
     /// Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
     /// the callback.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]

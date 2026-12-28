@@ -7873,9 +7873,12 @@ class ReadException : public IggyException {
     [[nodiscard]] std::optional<std::uint64_t> FirstMissing() const noexcept { return first_missing_; }
 
     /**
-     * @return For messages that a lost read committed and that the reader
-     *         could not read again, their first and last offset, with the
-     *         error `fetch_progress_uncertain`. Otherwise `std::nullopt`.
+     * @return For a gap of offsets this reader skipped after a lost read and
+     *         could not deliver, the first and last skipped offset, with the
+     *         error `fetch_progress_uncertain`. That gap can include offsets
+     *         committed by the lost read that retention or a refusal prevented
+     *         reading again, as well as offsets another consumer group member
+     *         processed after an owner change. Otherwise `std::nullopt`.
      *         This error stops nothing and needs no Seek(). A batch that the
      *         reader holds after the range comes next, and a Seek() before
      *         the application takes it drops it. If the reader stopped the
@@ -8041,8 +8044,12 @@ class PartitionReader final {
      * seek to a timestamp stores the offset before the first message at the
      * timestamp, if there is one. Every other seek stores nothing. The call
      * ends at a deadline 10 s after its start, as Commit() does.
-     * @throws IggyException for a partition this reader does not read, and for
-     *         a failed read, lookup, store or delete, after which nothing moved.
+     * @throws IggyException for a partition this reader does not read, for a
+     *         group partition that left the assignment or whose stored offset
+     *         another member advanced (`consumer_group_partition_not_owned`,
+     *         where client ID 0 means a local check), for a lost OnRead read
+     *         ambiguous with a trim (`fetch_progress_uncertain`), and for a
+     *         failed read, lookup, store or delete, after which nothing moved.
      */
     void Seek(std::uint32_t partition_id, const PollingStrategy &start);
 
@@ -8217,9 +8224,12 @@ class IggyConsumer final {
      * seek to a timestamp stores the offset before the first message at the
      * timestamp, if there is one. Every other seek stores nothing. The call
      * ends at a deadline 10 s after its start, as Commit() does.
-     * @throws IggyException for a partition this consumer does not read, and
-     *         for a failed read, lookup, store or delete, after which nothing
-     *         moved.
+     * @throws IggyException for a partition this consumer does not read, for a
+     *         group partition that left the assignment or whose stored offset
+     *         another member advanced (`consumer_group_partition_not_owned`,
+     *         where client ID 0 means a local check), for a lost OnRead read
+     *         ambiguous with a trim (`fetch_progress_uncertain`), and for a
+     *         failed read, lookup, store or delete, after which nothing moved.
      */
     void Seek(std::uint32_t partition_id, const PollingStrategy &start);
     void Seek(std::uint32_t partition_id, const Continuation &continuation);
