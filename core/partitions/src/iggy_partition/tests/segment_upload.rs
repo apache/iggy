@@ -26,8 +26,8 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::state_transfer::ChunkHasher;
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
 use crate::{
-    ExecutorUploader, LinkedGap, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader,
-    UploadDemand, UploadError, UploadPace, upload_segment,
+    Divergence, ExecutorUploader, LinkedGap, LocalEnvelope, SegmentLocation, SegmentUpload,
+    SegmentUploader, UploadDemand, UploadError, UploadPace, upload_segment,
 };
 use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -419,10 +419,19 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
 
     let store = MemoryStore::new();
     put(&store, &index_key, vec![0; IGGY_INDEX_SIZE + 1]).await;
-    assert!(matches!(
-        upload(&store, &next).await,
-        Err(UploadError::Diverged { key }) if key == index_key
-    ));
+    let failure = upload(&store, &next).await.unwrap_err();
+    let divergence = Divergence::IndexEntries {
+        stored: IGGY_INDEX_SIZE as u64 + 1,
+    };
+    assert!(
+        matches!(&failure, UploadError::Diverged { key, divergence: held }
+            if *key == index_key && *held == divergence),
+        "{failure}"
+    );
+    assert_eq!(
+        failure.to_string(),
+        format!("the store holds a different object under {index_key:?}: {divergence}")
+    );
 
     // Other bytes under the log key, of the same size or not, are a divergence.
     let log = std::fs::read(&next.log_path).unwrap();
@@ -433,7 +442,7 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
         put(&store, &log_key, other.clone()).await;
         let failure = upload(&store, &next).await.unwrap_err();
         assert!(
-            matches!(&failure, UploadError::Diverged { key } if *key == log_key),
+            matches!(&failure, UploadError::Diverged { key, .. } if *key == log_key),
             "{failure}"
         );
         assert!(!failure.is_transient());
@@ -503,9 +512,18 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
 
         if field == "max_timestamp" {
             assert!(outcome.is_ok(), "{field}: {outcome:?}");
+            // A reader takes the index only under the metadata of its log.
+            let index = store.head(&index_key).await.unwrap();
+            assert_eq!(SegmentMetadata::try_from(&index.metadata), Ok(metadata));
         } else {
             assert!(
-                matches!(&outcome, Err(UploadError::Diverged { key }) if *key == log_key),
+                matches!(
+                    &outcome,
+                    Err(UploadError::Diverged {
+                        key,
+                        divergence: Divergence::Metadata,
+                    }) if *key == log_key
+                ),
                 "{field}: {outcome:?}"
             );
         }

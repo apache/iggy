@@ -113,13 +113,18 @@ pub type SegmentVerifyOutcome = Result<SegmentVerifyReport, TierJobCancelled>;
 /// How an object in the store differs from what the partition recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Divergence {
+    /// The size of the object.
     Size {
+        /// The bytes the store holds.
         stored: u64,
+        /// The bytes the chain records.
         recorded: u64,
     },
     /// The CRC32C the store computed of the object.
     Crc32c {
+        /// The CRC32C the store computed.
         stored: u32,
+        /// The CRC32C the chain records.
         recorded: u32,
     },
     /// The metadata of the object does not decode, or describes another
@@ -128,6 +133,7 @@ pub enum Divergence {
     Metadata,
     /// The `.index` is not a whole number of entries, or it is empty.
     IndexEntries {
+        /// The bytes the store holds.
         stored: u64,
     },
 }

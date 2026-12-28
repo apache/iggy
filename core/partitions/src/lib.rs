@@ -158,8 +158,8 @@ pub use segment_upload::{
 };
 mod segment_verify;
 pub use segment_verify::{
-    ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome, SegmentVerifyReport,
-    Unanswered, VerifyBegin, VerifyTally,
+    Divergence, ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome,
+    SegmentVerifyReport, Unanswered, VerifyBegin, VerifyTally,
 };
 mod segment_verify_job;
 pub use segment_verify_job::{ExecutorSegmentVerifier, SegmentVerifier, head_segments};
