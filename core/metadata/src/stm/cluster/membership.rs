@@ -466,13 +466,18 @@ impl ClusterState {
     /// the placement started, or its removal of a voter that confirmed and
     /// that no cancel undoes. Cancelling the change also stops the placement
     /// waiting for it in the same step, and is refused once the cut
-    /// committed. A retry of a cancel that committed this way names it again.
+    /// committed. A retry of a cancel that committed this way names it again,
+    /// also once the placement left the history, which weakens the check of a
+    /// reused request id. Only the primary redirects, before it proposes the
+    /// cancel.
     #[must_use]
     pub fn placement_voter_change_to_cancel(&self, request: &ManageClusterRequest) -> Option<u64> {
         let WireClusterAction::CancelOperation { operation_id } = request.action else {
             return None;
         };
-        let placement = self.placements.get(&operation_id)?;
+        let Some(placement) = self.placements.get(&operation_id) else {
+            return self.pruned_placement_voter_change(request, operation_id);
+        };
         let change = self.placement_voter_change(placement)?;
         let redirected = ManageClusterRequest {
             action: WireClusterAction::CancelOperation {
@@ -528,6 +533,68 @@ impl ClusterState {
                 record.request_id == placement.request_id
                     && record.operation_id > placement.operation_id
             })
+    }
+
+    /// The voter change that the retry `request` of a cancel redirected to it
+    /// names again once the placement `operation_id` left the history. The
+    /// pruning drops the request record of the placement but keeps the record
+    /// of the cancel, which names the change. The change must be one that a
+    /// placement started, the history must no longer hold that placement, and
+    /// `operation_id` must name no operation that the history holds and be
+    /// older than the change. An operation id is the metadata op that started
+    /// the operation, so ids order operations by their start, and a placement
+    /// starts its voter changes after its own op: only an id below the change
+    /// can be its placement.
+    ///
+    /// This weakens the check of a reused request id. The history no longer
+    /// tells which placement the cancel named, so the retry of a request id
+    /// that cancelled the change may name any id below the change that the
+    /// history does not hold. Such a request gets the reply of the first
+    /// cancel, where a history that holds the placement answers
+    /// `RequestMismatch`. An unknown id above the change, or one the history
+    /// holds, still gets `RequestMismatch`, and so does a request whose record
+    /// names a change that a request started.
+    fn pruned_placement_voter_change(
+        &self,
+        request: &ManageClusterRequest,
+        operation_id: u64,
+    ) -> Option<u64> {
+        let record = self.requests.get(&request.request_id)?;
+        let change = self.metadata_transitions.get(&record.operation_id)?;
+        // A request that started a change keeps a record that names the
+        // change. A change that a placement started carries the request id of
+        // the placement, whose record names the placement or went with it.
+        let placement_started = self
+            .requests
+            .get(&change.request_id)
+            .is_none_or(|own| own.operation_id != change.operation_id);
+        // While the history holds the placement, a retry names it.
+        let placement_held = self.placements.values().any(|placement| {
+            placement.request_id == change.request_id
+                && placement.operation_id < change.operation_id
+        });
+        let redirected = ManageClusterRequest {
+            action: WireClusterAction::CancelOperation {
+                operation_id: change.operation_id,
+            },
+            ..request.clone()
+        };
+        (placement_started
+            && !placement_held
+            && operation_id < change.operation_id
+            && !self.holds_operation(operation_id)
+            && self.matches_legacy_request(&redirected))
+        .then_some(change.operation_id)
+    }
+
+    /// Whether the history holds the operation `operation_id` of any kind.
+    fn holds_operation(&self, operation_id: u64) -> bool {
+        self.admissions.contains_key(&operation_id)
+            || self.metadata_transitions.contains_key(&operation_id)
+            || self.placements.contains_key(&operation_id)
+            || self.moves.contains_key(&operation_id)
+            || self.activation.operation(operation_id).is_some()
+            || self.migration.operation(operation_id).is_some()
     }
 
     pub(super) fn cancel_metadata_transition(

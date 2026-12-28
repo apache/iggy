@@ -189,7 +189,7 @@ In Go, `OperationUncertain` means the session still holds the mutation. A direct
 
 A cancellation is a separate change. Give it a new request ID, the current revision and the operation ID to cancel. Keep the cancellation request unchanged if its reply is lost. Cluster operation IDs and session-local IDs for uncertain data writes belong to separate APIs.
 
-Sending the same identity with different action parameters fails with `ClusterRequestMismatch` (15001). A new request against a stale revision fails with `ClusterRevisionChanged` (15000). Read the members again before deciding whether to start a new operation.
+Sending the same identity with different action parameters fails with `ClusterRequestMismatch` (15001), except for the retry of a cancellation that stopped an evacuation, redistribution or replacement together with its voter change, once the operation left the history, see [Operations](/docs/sdk/cluster-placement#operations). A new request against a stale revision fails with `ClusterRevisionChanged` (15000). Read the members again before deciding whether to start a new operation.
 
 An admission can be dropped from history after its grant expires. A retry after that fails with `ClusterRevisionChanged`. Against the current revision, a dropped admission fails with `ClusterOperationActive` while another admission is pending and with `ClusterInvalidAdmissionExpiry` for its expired grant otherwise, and a dropped cancellation fails with `ClusterOperationNotFound`. A retry never admits the node again.
 

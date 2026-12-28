@@ -386,6 +386,113 @@ fn given_a_placement_with_a_voter_change_when_cancelling_it_should_name_the_chan
 }
 
 #[test]
+fn given_a_redirected_cancel_whose_placement_left_the_history_when_retrying_it_should_name_the_change_again()
+ {
+    let mut cancelling = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        cancelling.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started = reply(&apply_at(&mut cancelling, &redistribution, client(20)));
+    cancelling
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+    let revision = cancelling.cluster.revision;
+    let first = reply(&apply_at(
+        &mut cancelling,
+        &cancel(30, revision, 21),
+        client(24),
+    ));
+    let retry = |operation_id| ManageClusterRequest {
+        request_id: 30,
+        expected_revision: revision,
+        action: WireClusterAction::CancelOperation { operation_id },
+    };
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(15)),
+        None,
+        "the history holds the placement"
+    );
+    // As a full placement history drops its oldest closed placement.
+    let _: Option<PlacementRecord> = cancelling.cluster.placements.remove(&20);
+    cancelling
+        .cluster
+        .requests
+        .retain(|_, record| record.operation_id != 20);
+
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(20)),
+        Some(21),
+        "the retry names the change again"
+    );
+    let again = reply(&apply_at(
+        &mut cancelling,
+        &cancel(30, revision, 21),
+        client(25),
+    ));
+    assert_eq!(
+        (again.operation_id, again.revision, again.existing),
+        (first.operation_id, first.revision, true),
+        "the reply of the first cancel"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(15)),
+        Some(21),
+        "no op below the change tells the placement apart"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(10)),
+        None,
+        "the history holds the admission"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(26)),
+        None,
+        "a placement starts its changes after its own op"
+    );
+    assert_refused(
+        &apply_at(&mut cancelling, &cancel(30, revision, 26), client(26)),
+        ManageClusterResult::RequestMismatch,
+    );
+}
+
+#[test]
+fn given_a_cancel_of_a_change_that_a_request_started_when_a_retry_names_an_unknown_op_should_name_no_change()
+ {
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    let _cancelled = reply(&apply_at(&mut inner, &cancel(21, 20, 20), client(21)));
+    let retry = ManageClusterRequest {
+        request_id: 21,
+        expected_revision: 20,
+        action: WireClusterAction::CancelOperation { operation_id: 15 },
+    };
+
+    assert_eq!(
+        inner.cluster.placement_voter_change_to_cancel(&retry),
+        None,
+        "no placement started the change"
+    );
+}
+
+#[test]
 fn given_an_evacuation_whose_voter_removal_confirmed_when_cancelling_it_should_name_the_removal() {
     let leaving = confirmed_evacuation();
 
