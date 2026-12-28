@@ -278,9 +278,16 @@ await client.ConnectAsync();
 
 ### Retries and failed requests
 
-HTTP retries 429 and 503 responses, including `relay_refused`, within its existing
-30-second retry budget. It uses the delta value of `Retry-After`, or 50 ms when
-that value is absent. Retained-operation recovery below applies to TCP. After a
+HTTP retries 429 and 503 responses, including `relay_refused`, and a 507 with
+error 4109, a send refused for the free-space reserve of the partition primary,
+within its existing 30-second retry budget. Between retries, it waits for the
+delta value of `Retry-After`, or 50 ms when that value is absent. The partition
+committed nothing of a send refused with error 4109. A topic in the `geo` mode
+stores the batch in the object store before the reserve check, so an origin
+recovery with `[geo] recover_unproven` can take back the refused batch and its
+resend. A 507 without error 4109 is not the server's, because a proxy can answer
+507 after the server stored the send. HTTP does not retry it, and the send throws
+`VsrRequestOutcomeUnknownException`. Retained-operation recovery below applies to TCP. After a
 5xx other than 503, a lost connection, or a timeout, an HTTP offset store or
 delete can have landed and throws `VsrRequestOutcomeUnknownException`.
 

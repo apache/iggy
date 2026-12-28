@@ -756,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 
@@ -1909,8 +1910,8 @@ fn file_len(path: &std::path::Path) -> u64 {
 }
 
 /// Runs the tick's superblock step between install steps, as the shard does.
-async fn finish_install_io<SB: SuperblockStore>(
-    partition: &mut IggyPartition<IggyMessageBus, SB>,
+async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
 ) -> Result<
     crate::state_transfer::PartitionInstallOutcome,
     crate::state_transfer::PartitionInstallError,

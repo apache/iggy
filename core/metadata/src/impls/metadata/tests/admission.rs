@@ -1461,3 +1461,120 @@ fn given_create_past_partitions_cap_when_validating_should_deny() {
         Err(IggyError::PartitionsLimitReached)
     ));
 }
+
+#[test]
+fn given_removed_metadata_voter_when_checking_applied_settled_primary_should_return_false() {
+    let mut metadata = placement_metadata();
+    assert!(metadata.is_applied_settled_primary());
+
+    let mut streams = StreamsInner::new();
+    let _: Option<MetadataTransitionRecord> = streams.cluster.metadata_transitions.insert(
+        21,
+        MetadataTransitionRecord {
+            operation_id: 21,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![1, 2, 3],
+                incarnations: Vec::new(),
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Confirmed {
+                cut_op: 21,
+                target_view: 1,
+                confirm_op: 22,
+            },
+            created_at_us: 0,
+            updated_op: 0,
+        },
+    );
+    metadata.mux_stm = Rc::new(TestMux::new((
+        UsersInner::new().into(),
+        (streams.into(), ()),
+    )));
+
+    assert!(
+        !metadata.is_applied_settled_primary(),
+        "a removed metadata voter must not report applied settled primary"
+    );
+}
+
+#[test]
+fn given_retained_source_primary_when_transition_cuts_or_confirms_should_reject_until_target_epoch()
+{
+    let mut metadata = placement_metadata();
+    let authorized = staging_metadata_transition();
+
+    let set_transition =
+        |metadata: &mut IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>,
+         record: MetadataTransitionRecord| {
+            let mut streams = StreamsInner::new();
+            let _: Option<MetadataTransitionRecord> =
+                streams.cluster.metadata_transitions.insert(20, record);
+            metadata.mux_stm = Rc::new(TestMux::new((
+                UsersInner::new().into(),
+                (streams.into(), ()),
+            )));
+        };
+
+    // Before the cut applies, the source primary stays active.
+    set_transition(&mut metadata, authorized.clone());
+    assert!(metadata.is_applied_settled_primary());
+    assert!(metadata.applied_frontier().applied_settled_primary_hint());
+
+    // Once the cut applies, a retained source primary running at epoch 0 is sealed.
+    let cut = MetadataTransitionRecord {
+        phase: BootstrapPhase::Cut {
+            cut_op: 21,
+            cut_view: 0,
+            target_view: 4,
+        },
+        ..authorized.clone()
+    };
+    set_transition(&mut metadata, cut.clone());
+    assert!(
+        !metadata.is_applied_settled_primary(),
+        "a source primary behind a cut transition must not report applied settled primary"
+    );
+    assert!(!metadata.applied_frontier().applied_settled_primary_hint());
+
+    // Same if the transition is already confirmed while this node still runs the source epoch.
+    let confirmed = MetadataTransitionRecord {
+        phase: BootstrapPhase::Confirmed {
+            cut_op: 21,
+            target_view: 4,
+            confirm_op: 22,
+        },
+        ..authorized
+    };
+    set_transition(&mut metadata, confirmed);
+    assert!(
+        !metadata.is_applied_settled_primary(),
+        "a source primary behind a confirmed transition must not report applied settled primary"
+    );
+    assert!(!metadata.applied_frontier().applied_settled_primary_hint());
+
+    // Entering the target epoch as the target primary (node 0 at view 4 over 4 members) restores it.
+    let target = consensus::GroupConfiguration::try_from(&cut.target).expect("target config");
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    consensus
+        .enter_configuration_in_place(target, 4)
+        .expect("enters target epoch");
+    assert!(
+        !metadata.is_applied_settled_primary(),
+        "the superblock does not hold the target epoch yet"
+    );
+    let state = consensus.vsr_state(0, 0);
+    consensus.mark_superblock_durable(state.view, state.log_view);
+    consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+    consensus.mark_storage_recovery_durable(state.storage_recovering);
+    consensus.mark_history_certificate_durable(state.history_certificate());
+    assert!(metadata.is_applied_settled_primary());
+    assert!(metadata.applied_frontier().applied_settled_primary_hint());
+}

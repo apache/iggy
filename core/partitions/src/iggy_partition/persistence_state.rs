@@ -168,7 +168,7 @@ where
     /// already runs, drops a superblock write that is not final, and retires
     /// the I/O lane.
     pub fn begin_quarantine(&mut self, frontier: u64) {
-        self.cancel_primary_transfer();
+        self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::Quarantine);
         if self
             .superblock_intent
             .get()
@@ -1448,11 +1448,17 @@ where
     /// fence lower it, which is the whole defect the field exists to prevent.
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
-    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
+    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>)
+    where
+        SB: 'static,
+    {
         self.recovered_log_view = recovered.map(|state| state.log_view);
         self.consensus
             .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
-        self.superblock = Some(superblock);
+        self.superblock = Some(Box::new(super::PartitionSuperblock {
+            store: superblock,
+            start_install: super::offset_frontier::start_install_superblock,
+        }));
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));
         self.durable_offset_reserved

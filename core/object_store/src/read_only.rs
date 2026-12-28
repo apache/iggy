@@ -84,6 +84,17 @@ impl ObjectStore for ReadOnlyStore {
         self.reader.head(key).await
     }
 
+    fn delete_if_match(
+        &self,
+        key: &str,
+        _etag: &str,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        std::future::ready(Err(ObjectStoreError::ReadOnly {
+            operation: "DELETE",
+            key: key.to_owned(),
+        }))
+    }
+
     fn delete(
         &self,
         keys: &[String],

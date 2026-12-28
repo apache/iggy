@@ -235,6 +235,34 @@ readable.on('error', (error) => {
 readable.destroy();
 ```
 
+### Connection events
+
+> Unreleased: `Client` and `SingleClient` report their connection lifecycle through `on`, `once`, `off` and `removeListener`. `0.11.0` has no such methods.
+
+Register listeners before the first command. The client dials lazily when the first command runs, and it announces `connecting` on the next tick.
+
+```javascript
+const onError = (error) => console.error('Connection error:', error);
+
+client
+  .on('connecting', () => console.log('Dialing the server'))
+  .once('connected', () => console.log('Connected'))
+  .on('error', onError)
+  .on('end', () => console.log('Client destroyed'));
+
+try {
+  await client.system.ping();
+} catch (error) {
+  console.error('Ping failed:', error);
+} finally {
+  // Stop reporting errors. Pass the same function that you registered.
+  client.off('error', onError);
+  await client.destroy();
+}
+```
+
+`off` and `removeListener` remove one registration of the function per call. `end` fires once, after `destroy()` has closed every link, and no event follows it. `await client.destroy()` resolves after `end`.
+
 ## Examples
 
 Examples are available in the [examples/node](https://github.com/apache/iggy/tree/server-0.10.0/examples/node) directory, written in TypeScript. See [Examples](/docs/sdk/node/examples) for the list and how to run them.

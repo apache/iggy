@@ -1118,6 +1118,7 @@ fn given_a_linked_shadow_when_truncated_should_accept_retention_and_refuse_a_cli
         topic_id: wire_id(PEER_TOPIC),
         partition_id: 0,
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(incarnation),
     };
     let watermark =
@@ -1458,6 +1459,7 @@ fn given_a_shadow_stream_when_a_client_deletes_segments_should_refuse_it() {
         topic_id: wire_id(PEER_TOPIC),
         partition_id: 0,
         up_to_offset: 10,
+        delete_first_offset: false,
         expected_history: None,
     };
     assert_eq!(apply(&mut inner, 4, &truncate).code, read_only());

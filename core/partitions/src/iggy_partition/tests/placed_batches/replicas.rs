@@ -76,7 +76,7 @@ async fn given_a_placing_origin_when_a_replica_of_whole_batches_spills_its_segme
  {
     let (_origin_directory, offer) = Box::pin(placed_offer(2)).await;
     let config = repair_config();
-    let (_receiver_directory, receiver) =
+    let (_receiver_directory, mut receiver) =
         Box::pin(disk_poll_partition_with_replicas(&config, 3)).await;
     let entry = offer.segments[0].entry;
     let bytes = offered_segment_bytes(&offer).remove(0);
@@ -92,7 +92,7 @@ async fn given_a_placing_origin_when_a_replica_of_whole_batches_spills_its_segme
 #[compio::test]
 async fn given_a_damaged_placed_batch_in_a_transferred_segment_when_spilling_should_refuse_it() {
     let (_origin_directory, offer) = Box::pin(placed_offer(2)).await;
-    let (_receiver_directory, receiver) = Box::pin(placing_partition_of_small_segments()).await;
+    let (_receiver_directory, mut receiver) = Box::pin(placing_partition_of_small_segments()).await;
     let mut entry = offer.segments[0].entry;
     let mut bytes = offered_segment_bytes(&offer).remove(0);
     // Inside the second placement, with a checksum that covers the damage, so
