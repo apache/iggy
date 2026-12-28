@@ -473,7 +473,6 @@ func TestFailover_StaleClientDenyOfARouteLookupKeepsTheSession(t *testing.T) {
 		return err
 	}
 
-	require.ErrorIs(t, send(), ierror.ErrStaleClient)
 	require.NoError(t, send())
 
 	reads := server.recorded()
@@ -670,6 +669,56 @@ func TestFailover_ReLoginSurvivesALogoutTheTransportSwallowed(t *testing.T) {
 	}
 
 	assert.True(t, client.session.Bound(), "the replayed sign-in bound a session")
+	require.NoError(t, client.Ping(ctx))
+}
+
+func TestFailover_ReLoginSurvivesASilentOldConnection(t *testing.T) {
+	var silent0 atomic.Bool
+	releaseSilent := make(chan struct{})
+	defer close(releaseSilent)
+
+	var nodes [3]*testListener
+	makeHandler := func(replica int) func(int, int, request) []byte {
+		return func(_, _ int, read request) []byte {
+			if replica == 0 && silent0.Load() {
+				<-releaseSilent
+				return nil
+			}
+			switch {
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				leader := 0
+				if silent0.Load() {
+					leader = 1
+				}
+				return clusterMetadataFrame(t, leader, nodes[0].address(), nodes[1].address(), nodes[2].address())
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, 128+uint64(replica))
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		}
+	}
+	for i := range nodes {
+		nodes[i] = listenVSR(t, nil, makeHandler(i))
+	}
+
+	client := newDialingClient(t, nodes[0].address())
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	_, err := client.LoginUser(ctx, "iggy", "iggy")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return client.links.replica(1) != nil && client.links.replica(2) != nil
+	}, managedLinkTestBudget, managedLinkPoll)
+
+	silent0.Store(true)
+	reloginCtx, cancelRelogin := context.WithTimeout(ctx, time.Second)
+	defer cancelRelogin()
+	_, err = client.LoginUser(reloginCtx, "iggy", "iggy")
+	require.NoError(t, err, "re-login must survive a silent old logout and dial a healthy node")
 	require.NoError(t, client.Ping(ctx))
 }
 

@@ -146,7 +146,13 @@ async fn given_a_catch_up_poll_of_an_older_epoch_when_completed_should_end_its_h
     const LOST_UNTIL: u64 = 9;
     let (mut worker, _replies) = worker_of(committing(standalone([0])));
     worker.positions.insert(0, at(0, LOST_FROM));
-    worker.catch_up.insert(0, LOST_UNTIL);
+    worker.catch_up.insert(
+        0,
+        CatchUp {
+            until: LOST_UNTIL,
+            verify_other_owner: None,
+        },
+    );
     let capacity = worker.reserve_recovery(0).unwrap();
     worker.spawn_poll(0, FetchKind::Alone, capacity);
     let stale = polled(
