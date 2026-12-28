@@ -153,9 +153,8 @@ impl OperationDriver {
     }
 
     /// The replica in the rack of the client that reads every target of
-    /// `request`, unless a target reads from its primary. A fetch of a
-    /// consumer group, or one that stores its offsets or reads a stored one,
-    /// needs the primaries. A cached primary of any age serves, because the
+    /// `request`, unless a target reads from its primary or the request
+    /// [`reads_on_primary`]. A cached primary of any age serves, because the
     /// replica checks the route of the read.
     pub(super) fn replica_for(
         &self,
@@ -164,7 +163,7 @@ impl OperationDriver {
         request: &FetchMessagesRequest,
     ) -> Option<u8> {
         let rack = self.client_rack.as_deref()?;
-        if request.needs_primary() {
+        if reads_on_primary(request) {
             return None;
         }
         let routes = self.routes();
@@ -252,6 +251,19 @@ impl OperationDriver {
             }
         }
     }
+}
+
+/// Whether `request` reads from the primaries of its targets. A fetch of a
+/// consumer group, or one that stores its offsets or reads a stored one,
+/// needs the primaries. So does a chained one: each connection keeps its own
+/// chains, so a link read from another node than the one before it starts
+/// over from its own offset and serves the first batch again.
+pub(super) fn reads_on_primary(request: &FetchMessagesRequest) -> bool {
+    request.needs_primary()
+        || request
+            .targets
+            .iter()
+            .any(|target| target.strategy.is_chained())
 }
 
 /// Runs the rack lookups of `lookup` by [`RACKS_REFRESH_BUDGET`] from now,

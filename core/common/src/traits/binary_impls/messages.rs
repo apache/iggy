@@ -40,6 +40,7 @@ use iggy_binary_protocol::requests::messages::{
 };
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The key of a group in [`crate::ConsumerGroupClientState`].
 #[doc(hidden)]
@@ -417,11 +418,7 @@ pub async fn select_counted_partition<B: BinaryClient>(
     }
     let partition = match partitioning.kind {
         PartitioningKind::Balanced => {
-            let preferred = if client.prefers_rack() {
-                Some(client.balanced_partitions(stream_id, topic_id, count).await)
-            } else {
-                None
-            };
+            let preferred = preferred_send_partitions(client, stream_id, topic_id, count).await;
             client.consumer_group_state().next_balanced_partition_among(
                 stream_id,
                 topic_id,
@@ -433,6 +430,22 @@ pub async fn select_counted_partition<B: BinaryClient>(
         PartitioningKind::PartitionId => return Err(IggyError::InvalidCommand),
     };
     Ok(partition)
+}
+
+/// The partitions of a topic of `count` that a balanced send prefers, in id order, as
+/// [`BinaryClient::balanced_partitions`] names them, or `None` to spread over every partition.
+#[doc(hidden)]
+pub async fn preferred_send_partitions<B: BinaryClient>(
+    client: &B,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    count: u32,
+) -> Option<Arc<[u32]>> {
+    if client.prefers_rack() {
+        Some(client.balanced_partitions(stream_id, topic_id, count).await)
+    } else {
+        None
+    }
 }
 
 /// Read up to `count` messages from several partitions in one request to their primary, and

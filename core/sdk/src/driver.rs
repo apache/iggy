@@ -64,7 +64,7 @@ use iggy_common::{
     DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
     PartitioningKind, RoutedCount, calculate_32, with_binary_lineage,
 };
-use racks::RackCache;
+use racks::{RackCache, reads_on_primary};
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
@@ -477,9 +477,9 @@ impl OperationDriver {
 
     /// A fetch that stores no offset and reads no stored one goes to the
     /// replica in the rack of the client that [`Self::replica_for`] names.
-    /// After a failure there the primary reads, in the same slot and by the
-    /// same deadline, and [`Self::read_on_replica`] tells which failures
-    /// pause the replica.
+    /// After a failure there the primary reads, in the same slot, by the same
+    /// deadline and with the same fences, and [`Self::read_on_replica`] tells
+    /// which failures pause the replica.
     async fn fetch_response(&self, request: &FetchMessagesRequest) -> Result<CallReply, IggyError> {
         DeferredPollOptions::from(request).validate_fetch(request.count)?;
         let started = Instant::now();
@@ -505,13 +505,23 @@ impl OperationDriver {
                 .iter()
                 .any(|target| target.strategy.kind == WirePollingStrategy::next().kind);
         with_deadline(deadline, async {
-            if !request.needs_primary() {
+            if !reads_on_primary(&request) {
                 self.refresh_racks(&stream_id, &topic_id).await;
             }
             // The choice of the replica follows the wait for the slot, so it
             // sees the pauses that other reads set meanwhile.
             let _lease = self.deferred_lease().await?;
-            let replica = self.replica_for(&stream_id, &topic_id, &request);
+            let mut replica = self.replica_for(&stream_id, &topic_id, &request);
+            if replica.is_some()
+                && let Err(error) = self
+                    .fence_rack_read(&stream_id, &topic_id, &mut request)
+                    .await
+            {
+                debug!(
+                    "Failed to look up the routes of a read in the rack of the client: {error}. The primary reads instead."
+                );
+                replica = None;
+            }
             // The read on the primary continues the caller's read on the
             // replica, so it fails as that read would once the caller signed
             // in or out meanwhile.
@@ -557,11 +567,49 @@ impl OperationDriver {
         .await
     }
 
+    /// Looks up the route of every target of a read in the rack of the
+    /// client before the read goes out, and gives each target without a fence
+    /// the incarnation of its route. A failed lookup tells nothing about the
+    /// replica, so the caller reads from the primary without pausing it. The
+    /// read on the primary after a failed read on the replica keeps these
+    /// fences, as every later attempt of a call keeps those of its first, so
+    /// it cannot read the same offsets of a topic recreated meanwhile.
+    async fn fence_rack_read(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        request: &mut FetchMessagesRequest,
+    ) -> Result<(), IggyError> {
+        let partitions: Vec<u32> = request
+            .targets
+            .iter()
+            .map(|target| target.partition_id)
+            .collect();
+        let lineage = self.session.operation_lineage().lineage();
+        let routes = self
+            .routes_of(
+                stream_id,
+                topic_id,
+                &partitions,
+                lineage,
+                (operation_deadline(), true),
+            )
+            .await?;
+        for (target, route) in request.targets.iter_mut().zip(routes) {
+            if target.incarnation == 0 {
+                target.incarnation = route.incarnation;
+            }
+        }
+        Ok(())
+    }
+
     /// The one attempt of `request` in the rack of the client on `replica`,
     /// or `None` when the primary reads instead. Only a failure that the
     /// replica can cause pauses it: a refused session, or a session that
     /// changed meanwhile, tells nothing about it, and a read that began with
-    /// less than the reply margin left was never sent. A replica refuses as
+    /// less than the reply margin left was never sent. The routes of the read
+    /// were looked up before, by [`Self::fence_rack_read`], so a failed
+    /// lookup never pauses the replica either. A replica refuses as
     /// not accepted only until its metadata catches up, so that refusal does
     /// not pause it either. A read that was sent and got no reply by its
     /// deadline does pause the replica, so a silent replica stops taking rack

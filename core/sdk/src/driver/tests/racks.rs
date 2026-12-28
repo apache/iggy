@@ -170,6 +170,26 @@ async fn given_a_client_rack_when_a_fetch_stores_or_reads_offsets_should_read_fr
 }
 
 #[tokio::test]
+async fn given_a_client_rack_when_a_fetch_reads_a_chain_should_read_from_the_primary() {
+    // Each connection keeps its own chains, so a link read on another node
+    // would start over from its offset and serve the first batch again.
+    for strategy in [
+        WirePollingStrategy::chain_from(0),
+        WirePollingStrategy::chain_after(0),
+    ] {
+        let f = Fixture::in_rack().await;
+        f.groups(&[PARTITION_ID, 2]).await;
+        let mut request = fetch([PARTITION_ID, 2], false, &WirePollingStrategy::offset(0));
+        request.targets[1].strategy = strategy;
+
+        f.driver.fetch_messages(&request).await.unwrap();
+
+        assert!(f.replica_reads().is_empty());
+        assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    }
+}
+
+#[tokio::test]
 async fn given_a_client_rack_when_a_group_fetches_should_read_from_the_primary() {
     let f = Fixture::in_rack().await;
     f.groups(&[PARTITION_ID]).await;
@@ -251,6 +271,77 @@ async fn given_a_replica_that_fails_a_read_when_fetching_should_read_from_the_pr
     assert_eq!(
         endpoints(&f.primary_reads()),
         [endpoint(PRIMARY), endpoint(PRIMARY)]
+    );
+}
+
+#[tokio::test]
+async fn given_a_replica_that_misses_the_topic_when_the_topic_is_recreated_should_read_the_primary_under_the_first_incarnation()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    f.cluster.script(
+        &endpoint(LOCAL),
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        [Answer::Refuse(f.missing_topic())],
+    );
+    // A lookup after the refusal finds the topic recreated.
+    *f.cluster.route.lock().unwrap() = Some(RECREATED);
+
+    let result = f
+        .driver
+        .fetch_messages(&fetch(
+            [PARTITION_ID],
+            false,
+            &WirePollingStrategy::offset(0),
+        ))
+        .await;
+
+    let incarnations = |reads: Vec<Received>| -> Vec<u64> {
+        reads
+            .iter()
+            .flat_map(|read| {
+                FetchMessagesRequest::decode_from(&read.body)
+                    .unwrap()
+                    .targets
+            })
+            .map(|target| target.incarnation)
+            .collect()
+    };
+    assert_eq!(incarnations(f.replica_reads()), [ROUTE.incarnation]);
+    assert_eq!(
+        incarnations(f.primary_reads()),
+        [ROUTE.incarnation],
+        "the read on the primary names the history of the read on the replica: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn given_a_route_lookup_that_fails_when_reading_in_the_rack_should_read_from_the_primary_without_pausing_the_replica()
+ {
+    let f = Fixture::in_rack().await;
+    f.groups(&[PARTITION_ID]).await;
+    f.driver
+        .routes()
+        .may_have_moved(&f.stream_id, &f.topic_id, &[PARTITION_ID]);
+    // Every replica refuses one lookup, so the first one fails and the next
+    // one finds the route again.
+    for node in 0..REPLICAS {
+        f.cluster.script(
+            &endpoint(node),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [Answer::Refuse(IggyError::TransientNotAccepted)],
+        );
+    }
+    let request = fetch([PARTITION_ID], false, &WirePollingStrategy::offset(0));
+
+    f.driver.fetch_messages(&request).await.unwrap();
+
+    assert!(f.replica_reads().is_empty());
+    assert_eq!(endpoints(&f.primary_reads()), [endpoint(PRIMARY)]);
+    assert_eq!(
+        f.read_node(PARTITION_ID),
+        LOCAL,
+        "a failed lookup tells nothing about the replica"
     );
 }
 

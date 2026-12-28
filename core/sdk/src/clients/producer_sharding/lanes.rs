@@ -84,6 +84,8 @@ pub(super) struct Targeted {
     numbered: Numbered,
     /// An error holds the messages of the batch.
     target: Result<SendTarget, IggyError>,
+    /// The partitions that the batches of [`SendTarget::Picked`] prefer, for such a target.
+    preferred: Option<Arc<[u32]>>,
 }
 
 /// A write that finished.
@@ -222,10 +224,14 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
             topic,
             mut numbered,
             target,
+            preferred,
         } = targeted;
         let Some(lanes) = self.topics.get_mut(&topic) else {
             return;
         };
+        if let Some(preferred) = preferred {
+            lanes.prefer(preferred);
+        }
         let target = match (target, &numbered.batch.missing) {
             // A write to another partition is a retry, and those ended. A send that picks the
             // partition itself would transform the messages again.
@@ -365,24 +371,29 @@ impl<C: ProducerCoreBackend> PartitionLanes<C> {
     fn look_up(&self, topic: Arc<Destination>, mut numbered: Numbered, lookup: Lookup) {
         let core = Arc::clone(&self.core);
         self.lookups.push(Box::pin(async move {
-            let target = match target_of(&*core, &numbered.batch, lookup).await {
-                Ok(target) => Ok(target),
-                Err(error) => Err(fail_unsent(&*core, &mut numbered.batch, error).await),
+            let (target, preferred) = match target_of(&*core, &numbered.batch, lookup).await {
+                Ok((target, preferred)) => (Ok(target), preferred),
+                Err(error) => (
+                    Err(fail_unsent(&*core, &mut numbered.batch, error).await),
+                    None,
+                ),
             };
             Targeted {
                 topic,
                 numbered,
                 target,
+                preferred,
             }
         }));
     }
 }
 
+/// The target of `batch`, and for a [`SendTarget::Picked`] one the partitions that it prefers.
 async fn target_of<C: ProducerCoreBackend>(
     core: &C,
     batch: &ShardMessageWithPermit,
     lookup: Lookup,
-) -> Result<SendTarget, IggyError> {
+) -> Result<(SendTarget, Option<Arc<[u32]>>), IggyError> {
     let ShardMessage {
         stream,
         topic,
@@ -390,7 +401,7 @@ async fn target_of<C: ProducerCoreBackend>(
         partitioning,
     } = &batch.inner;
     with_binary_lineage(batch.lineage, async {
-        match lookup {
+        let target = match lookup {
             Lookup::First => {
                 core.target_partition(stream, topic, messages, partitioning.clone())
                     .await
@@ -399,7 +410,17 @@ async fn target_of<C: ProducerCoreBackend>(
                 core.retarget_partition(stream, topic, messages, partitioning.clone())
                     .await
             }
-        }
+        }?;
+        let preferred = match target {
+            SendTarget::Picked {
+                partitions_count, ..
+            } => Some(
+                core.preferred_partitions(stream, topic, partitions_count)
+                    .await,
+            ),
+            SendTarget::Unknown | SendTarget::Partition(_) | SendTarget::Keyed { .. } => None,
+        };
+        Ok((target, preferred))
     })
     .await
 }
