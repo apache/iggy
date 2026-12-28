@@ -287,7 +287,10 @@ where
     /// whose credit stayed out serves no request to a partition that no
     /// member takes, so it gives the partition once per lapse to an in-sync
     /// member that declines it, chosen the same way, when the members with a
-    /// healthy copy form a view-change quorum with it. The pass
+    /// healthy copy form a view-change quorum with it. The drained members
+    /// are those of the metadata that shard 0 published last, so while it
+    /// hangs, such a handoff can reach a member drained since. The
+    /// coordinator then moves the primary off that member. The pass
     /// takes no partition that this node gets after it began: peers that
     /// leave at the same time hand partitions to this node, and the pass would
     /// send them around. It visits a partition of its own again while
@@ -424,6 +427,10 @@ where
     /// `consensus` confirms in sync, the one that took the fewest partitions
     /// of the pass, although it declines. `None` once the lapse handed the
     /// partition so.
+    ///
+    /// A member declines for a drain as for a lapse of its own, and no answer
+    /// says which, so only `eligible`, from the metadata that a hang of shard
+    /// 0 can leave stale, leaves out the drained members.
     fn forced_handoff_target(
         &self,
         namespace: IggyNamespace,

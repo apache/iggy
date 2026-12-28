@@ -36,7 +36,10 @@
 //! for. A partition that no member takes goes once per lapse to an in-sync
 //! member that declines it, so that the node does not keep a partition it
 //! serves no request for, as long as the members with a healthy copy could
-//! complete the view change.
+//! complete the view change. While shard 0 hangs, the drained members are
+//! those of the metadata it published before the hang, so that member can be
+//! one that placement drained since. The coordinator then moves the primary
+//! off it.
 
 use crate::{IggyShard, RestorableMetadataStm};
 use consensus::MetadataHandle;
