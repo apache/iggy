@@ -50,11 +50,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::future;
-use std::io;
 use std::rc::Rc;
 
 use bytes::Bytes;
-use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
@@ -563,13 +561,6 @@ impl SegmentIndex {
     pub fn into_bytes(self) -> Vec<u8> {
         self.entries
     }
-}
-
-pub async fn write_file(path: &str, bytes: Vec<u8>) -> io::Result<()> {
-    let mut file = compio::fs::File::create(path).await?;
-    let compio::BufResult(written, _) = file.write_all_at(bytes, 0).await;
-    written?;
-    file.sync_all().await
 }
 
 /// The bytes of a segment as its batches are put back together, and the
@@ -1231,7 +1222,7 @@ mod tests {
             budget: None,
             later_carry: None,
             read: PlacedReadPlan {
-                disk_io: server_common::disk_io::DiskIo::Buffered,
+                local: crate::poll_plan::LocalReads::default(),
                 cache: None,
                 partition_dir: PartitionDirResolution::Resolved(
                     directory.to_string_lossy().into_owned(),

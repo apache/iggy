@@ -23,6 +23,7 @@
 //! published log from the origin's bucket at the origin's offsets (G2), and
 //! no cluster writes to a bucket that it does not own (G3).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -32,6 +33,7 @@ use server_common::sharding::IggyNamespace;
 use crate::bucket::BucketFaults;
 use crate::client::SimClient;
 use crate::geo_world::{GeoWorld, GeoWorldOptions};
+use crate::workload::state_checker::assert_applied_data_agrees;
 
 const REPLICAS: u8 = 3;
 const CLIENT_ID: u128 = 1;
@@ -336,19 +338,18 @@ fn await_shadow_serving(
 #[test]
 fn given_two_clusters_when_the_origin_publishes_should_serve_its_log_on_the_peer() {
     const SENDS: usize = 8;
-    let (mut world, client) = geo_world(0x6745_4F41, 2, BucketFaults::default());
+    const SEED: u64 = 0x6745_4F41;
+    let (mut world, client) = geo_world(SEED, 2, BucketFaults::default());
     let namespace = create_geo_topic(&mut world, &client);
     let payloads: Vec<Vec<u8>> = (0..SENDS).map(payload).collect();
     for payload in &payloads {
         send(&mut world, ORIGIN, &client, namespace, payload);
     }
 
-    let shadow = await_shadow_serving(&mut world, &payloads, FOLLOW_STEPS);
-
-    assert!(
-        shadow.is_some(),
-        "the peer serves the origin's log in {FOLLOW_STEPS} steps"
-    );
+    let shadow = await_shadow_serving(&mut world, &payloads, FOLLOW_STEPS)
+        .expect("the peer serves the origin's log");
+    let report = assert_applied_data_agrees(world.sim(PEER), &[shadow], SEED);
+    assert_eq!(report.records, SENDS);
     assert_no_foreign_writes(&world);
 }
 
@@ -478,8 +479,10 @@ fn given_the_peer_dc_stops_when_it_starts_again_should_catch_up() {
     for payload in &payloads[..SENDS / 2] {
         send(&mut world, ORIGIN, &client, namespace, payload);
     }
-    await_shadow_serving(&mut world, &payloads[..SENDS / 2], FOLLOW_STEPS)
+    let shadow = await_shadow_serving(&mut world, &payloads[..SENDS / 2], FOLLOW_STEPS)
         .expect("the peer serves the first half");
+    let published = world.commits(PEER, shadow);
+    assert!(published.iter().any(|&(_, offset)| offset > 0));
 
     for replica in 0..REPLICAS {
         world.sim_mut(PEER).replica_crash(replica);
@@ -490,6 +493,24 @@ fn given_the_peer_dc_stops_when_it_starts_again_should_catch_up() {
     for replica in 0..REPLICAS {
         world.sim_mut(PEER).replica_restart(replica);
     }
+
+    // Each copy must preserve its floor from the first tick it is visible.
+    let mut missing: BTreeMap<_, _> = published.into_iter().collect();
+    for _ in 0..FOLLOW_STEPS {
+        for (replica, offset) in world.commits(PEER, shadow) {
+            if let Some(floor) = missing.remove(&replica) {
+                assert!(
+                    offset >= floor,
+                    "replica {replica} reopened at {offset} below {floor}"
+                );
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        world.step();
+    }
+    assert!(missing.is_empty(), "never reopened {missing:?}");
 
     assert!(
         await_shadow_serving(&mut world, &payloads, FOLLOW_STEPS).is_some(),
