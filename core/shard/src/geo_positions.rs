@@ -161,8 +161,9 @@ pub struct GeoPositionsReport {
     pub linked: Vec<PartitionPositions>,
     /// The logs of `geo_link` topics that the shard read every replica of:
     /// on verified storage, each replica that the shard owns of them is
-    /// built at the log's revision, and is the primary of a running view or
-    /// a backup in one, see [`LinkPositions::record`].
+    /// built at the current revision of its partition, and is the primary
+    /// of a running view or a backup in one, see [`LinkPositions::record`].
+    /// A replica that recovery refused at that revision does not count.
     pub(crate) read_links: BTreeSet<LinkLog>,
 }
 
@@ -1044,7 +1045,8 @@ where
                 else {
                     // Boot builds the replicas once the storage is verified,
                     // and a replica of another revision is replaced later.
-                    read = read && (link.is_none() || !self.mounts_replica(*namespace));
+                    read = read
+                        && (link.is_none() || !self.awaits_replica(*namespace, *created_revision));
                     continue;
                 };
                 let Some(positions) = partition.geo_positions() else {
@@ -1085,14 +1087,18 @@ where
         (led, proposals)
     }
 
-    /// Whether this shard mounts a replica of the partition of `namespace`:
-    /// the partition hashes here and this node stores it.
-    fn mounts_replica(&self, namespace: IggyNamespace) -> bool
+    /// Whether this shard builds a replica of the partition of `namespace`
+    /// at its current revision `created_revision`: the partition hashes
+    /// here, this node stores it, and recovery did not refuse that replica.
+    /// A refused replica stays down until a repair, and the partition's
+    /// primary on another node answers for it.
+    fn awaits_replica(&self, namespace: IggyNamespace, created_revision: u64) -> bool
     where
         M: StreamsFrontend,
     {
         self.partition_shards.shard_for(&namespace) == self.id
             && self.stored_partition_revision(namespace).is_some()
+            && self.plane.partitions().failed_revision(&namespace) != Some(created_revision)
     }
 
     /// Fold what the groups of the partition of `namespace` committed, now:

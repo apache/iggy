@@ -238,10 +238,10 @@ impl LinkPositions {
     ///
     /// `unread` names the logs that the round did not read every replica of
     /// here: a shard did not scan the log, the storage was not verified, or
-    /// a replica was not built at the log's revision, or was neither the
-    /// primary of a running view nor a backup in one. Such a replica may
-    /// lead its partition later, as after a restart. So a log is answered
-    /// only after a round that did not name it.
+    /// a replica was not built at the current revision of its partition, or
+    /// was neither the primary of a running view nor a backup in one. Such a
+    /// replica may lead its partition later, as after a restart. So a log is
+    /// answered only after a round that did not name it.
     pub fn record(
         &self,
         mut found: BTreeMap<LinkLog, LogPositions>,

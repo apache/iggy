@@ -233,7 +233,7 @@ async fn given_an_owned_replica_that_is_not_mounted_when_a_round_ends_should_ans
         assert_eq!(
             board.answer(&link(), 0, 0),
             Err(LinkPositionsNotReady),
-            "boot did not mount the replica of the log's revision yet, {mounted:?}"
+            "boot did not mount the replica at the current revision of its partition yet, {mounted:?}"
         );
 
         match unbuilt {
@@ -249,6 +249,23 @@ async fn given_an_owned_replica_that_is_not_mounted_when_a_round_ends_should_ans
 
         assert_eq!(answered_partitions(&board), [0], "{mounted:?}");
     }
+}
+
+#[compio::test]
+async fn given_an_owned_replica_that_recovery_refused_when_a_round_ends_should_answer_without_it() {
+    let board = LinkPositions::default();
+    let owner = linked_owner(&board);
+    owner
+        .plane
+        .partitions()
+        .refuse(namespace(), LOCAL_CREATED_REVISION);
+
+    run_round(&owner).await;
+
+    assert!(
+        answered_partitions(&board).is_empty(),
+        "the replica stays down until a repair, and the partition's primary answers for it"
+    );
 }
 
 #[compio::test]
