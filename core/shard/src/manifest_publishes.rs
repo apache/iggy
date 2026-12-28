@@ -126,6 +126,17 @@ where
             .ok();
     }
 
+    /// Settle any manifest publish results whose frame this shard's inbox
+    /// refused, so the partitions they belong to do not stay stuck waiting
+    /// for a later pass to drain them.
+    pub(crate) fn drain_undelivered_manifest_publishes(&self) {
+        let undelivered_results =
+            std::mem::take(&mut *self.undelivered_manifest_publishes.borrow_mut());
+        for finished in &undelivered_results {
+            self.on_manifest_publish_finished(finished);
+        }
+    }
+
     /// Run a manifest pass over `namespace` on the pump. Does nothing on a
     /// shard without a publisher.
     pub(crate) fn on_publish_manifest(
@@ -139,11 +150,7 @@ where
         };
         // Every pass settles all of them, whatever partition it is for, so a
         // result is not left waiting for a pass over a deleted partition.
-        let undelivered_results =
-            std::mem::take(&mut *self.undelivered_manifest_publishes.borrow_mut());
-        for finished in &undelivered_results {
-            self.on_manifest_publish_finished(finished);
-        }
+        self.drain_undelivered_manifest_publishes();
 
         // Looked up first: a publish that cannot report back is not started.
         let Some(sender) = self.senders.get(self.id as usize).cloned() else {
@@ -167,6 +174,7 @@ where
         // The cluster lifetime that the store check found, as fresh objects
         // name it: views compare only within one.
         manifest.writer.cluster_uid = self.fresh_cluster_uid();
+        let prior_end = partition.prior_configuration_end();
         let undelivered = Rc::clone(&self.undelivered_manifest_publishes);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
@@ -175,7 +183,9 @@ where
                 namespace,
                 created_revision,
                 id,
-                outcome: publisher.publish(manifest, base, scope).await,
+                outcome: publisher
+                    .publish_with_frontier(manifest, base, scope, prior_end)
+                    .await,
             });
             let frame =
                 ShardFrame::lifecycle(LifecycleFrame::ManifestPublishFinished(finished_publish));

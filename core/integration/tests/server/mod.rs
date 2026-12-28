@@ -161,6 +161,8 @@ mod cluster_metadata_vsr;
 // A declared node.advertised_address outranks the bind address a
 // cluster-disabled server would otherwise publish.
 mod cluster_metadata_advertised;
+// The scrape of a named node through any node of a cluster.
+mod node_metrics;
 // Listeners bound to :0 must publish the OS-chosen ports through the runtime
 // config dump and both cluster-metadata spines.
 mod port_discovery;
@@ -213,4 +215,5 @@ mod scoped_lists;
 // the sessions and tokens they revoke, on every transport.
 mod credential_revocation;
 mod specific;
+mod tcp_tls_client_auth;
 mod telemetry;

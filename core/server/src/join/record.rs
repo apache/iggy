@@ -53,6 +53,9 @@ pub struct JoinRecord {
     pub(crate) endpoint: ReplicaEndpoint,
     pub(crate) directory_revision: u64,
     pub(crate) voters: Vec<(u8, ReplicaEndpoint)>,
+    /// This boot minted the identity of this disk, so the disk has no earlier
+    /// life. Not stored, a record read back is of an earlier boot.
+    pub(crate) disk_minted: bool,
 }
 
 impl JoinRecord {
@@ -248,6 +251,7 @@ impl JoinRecord {
             storage_incarnation,
             endpoint,
             voters,
+            disk_minted: false,
         })
     }
 }
@@ -284,6 +288,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            disk_minted: false,
         }
     }
 

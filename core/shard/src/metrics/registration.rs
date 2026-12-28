@@ -361,9 +361,16 @@ impl ShardMetrics {
         registry.register(
             "fresh_objects_proving",
             "fresh objects of this replica past their grace period that its last sweep kept \
-             until a stored manifest lists their batches and those of their proof rows, or for \
-             a partition that has no copy on this node, or could not read",
+             until a stored manifest lists their batches and those of their proof rows, pending \
+             remote coverage, the grace period after a move or failed reads, including \
+             unreadable objects counted by fresh_objects_unreadable",
             self.fresh_objects_proving.clone(),
+        );
+        registry.register(
+            "fresh_objects_unreadable",
+            "fresh objects of this replica kept across sweeps because the store refused the \
+             read of their index for good or their index does not decode",
+            self.fresh_objects_unreadable.clone(),
         );
         registry.register(
             "fresh_listings_truncated",
