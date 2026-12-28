@@ -2103,8 +2103,9 @@ For each partition of each `geo_link` topic that the lost cluster held:
   took. The same holds for a shadow whose copy breaks, so that it gives no tail, and that goes
   on past the longest tail: one that starts above the segments' end, one with a hole further
   on, which the pull finds only as it reaches it, or one with a batch that fails its
-  checksums. The recovery restores nothing, logs which peers it asked and why each one is not
-  settled, and tries again at the next check, so the topics refuse sends meanwhile. A break that
+  checksums or that the peer refuses to read for good. The recovery restores nothing, logs
+  which peers it asked and why each one is not settled, and tries again at the next check, so
+  the topics refuse sends meanwhile. A break that
   a pull found holds for 5 minutes: the checks in that time take the copy as broken without
   pulling it again, unless the peer's shadow partition is another incarnation or ends at or
   below the break. The first check after that pulls the copy again, which may be whole by then,

@@ -333,10 +333,11 @@ pub(super) enum PullError {
     /// The peer gave no tail it can be trusted for now. A later pull may.
     Peer(String),
     /// The shadow's copy breaks at `first`: the batch there does not go on
-    /// from the store's end or the batch before it, or is not a whole,
-    /// verified batch of the partition. Every pull of the shadow stops there, so the peer gives no
-    /// tail, see [`PeerAnswer::Gap`]. The probe reads only the start of the
-    /// shadow, so only the pull finds a break further on.
+    /// from the store's end or the batch before it, is not a whole,
+    /// verified batch of the partition, or the peer refuses for good to read
+    /// it, see [`refuses_for_good`]. Every pull of the shadow stops there, so
+    /// the peer gives no tail, see [`PeerAnswer::Gap`]. The probe reads only
+    /// the start of the shadow, so only the pull finds a break further on.
     Break { first: u64 },
     /// A page of the tail could not be stored.
     Store(ObjectStoreError),
@@ -404,6 +405,11 @@ where
                 .pop()
                 .ok_or_else(|| PullError::Peer("the peer answered for no partition".to_owned()))?;
             if let Err(error) = &partition.status {
+                if refuses_for_good(error) {
+                    return Err(PullError::Break {
+                        first: pages.next_offset(),
+                    });
+                }
                 return Err(PullError::Peer(error.to_string()));
             }
             let reached_end = partition.reached_end();
@@ -464,6 +470,19 @@ where
             Err(error)
         }
     }
+}
+
+/// Whether the peer refused a read with an error that every later read
+/// from the same offset gets too: the batch there is damaged on its disk, or
+/// its object store refuses it for a reason no retry changes. A peer serves
+/// what it read before such a batch, so the read that starts at it fails.
+/// That read may start inside the batch the pull holds back, so the copy is
+/// whole only up to the pages' end.
+fn refuses_for_good(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::Rejected(IggyError::CannotReadMessage | IggyError::TieredReadFailed)
+    )
 }
 
 /// What the read of one partition of `shadow` says of it from `store_end`
@@ -1304,6 +1323,41 @@ mod tests {
             matches!(pulled, Err(PullError::Break { first }) if first == STORE_END + 10),
             "a damaged batch fails every pull of the shadow alike: {pulled:?}"
         );
+    }
+
+    #[test]
+    fn given_a_peer_that_refuses_to_read_a_batch_after_whole_ones_when_pulling_should_hand_back_a_break_there()
+     {
+        for refusal in [IggyError::CannotReadMessage, IggyError::TieredReadFailed] {
+            let store = MemoryStore::new();
+            let refused = FetchedPartition {
+                status: Err(LinkError::Rejected(refusal.clone())),
+                ..read_with(Vec::new(), 0)
+            };
+
+            // The first read stops before the shadow's last committed
+            // offset, so the pull holds its last batch back: the refused
+            // read may start inside that batch.
+            let (pulled, starts) = pull_from(
+                vec![
+                    reply(
+                        vec![whole_batch(STORE_END, 10), whole_batch(STORE_END + 10, 10)],
+                        STORE_END + 39,
+                        STORE_END + 20,
+                    ),
+                    refused,
+                ],
+                STORE_END + 40,
+                (&store, LINK_RECOVERY_TAIL_PAGE_BYTES),
+            );
+
+            assert!(
+                matches!(pulled, Err(PullError::Break { first }) if first == STORE_END + 10),
+                "{refusal}: every read from there fails alike: {pulled:?}"
+            );
+            assert_eq!(starts, [STORE_END, STORE_END + 20], "{refusal}");
+            assert!(store.is_empty(), "{refusal}: {:?}", store.keys());
+        }
     }
 
     #[test]
