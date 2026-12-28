@@ -37,6 +37,7 @@ use kafka_protocol::messages::describe_groups_response::{DescribedGroup, Describ
 use kafka_protocol::messages::{DescribeGroupsRequest, DescribeGroupsResponse, GroupId};
 use kafka_protocol::protocol::StrBytes;
 
+use crate::auth::AuthenticatedPrincipal;
 use crate::bridge::{OffsetGroups, ScannedGroups};
 use crate::error::Result;
 use crate::group::{DESCRIBE_RESPONSE_TOO_LARGE, GroupDescription, MemberDescription};
@@ -48,7 +49,8 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_describe_groups_shape;
 use crate::protocol::dedup::dedup_first_seen;
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, offset_deadline, respond_or_close, unsupported_version_response,
+    decode_guarded, encode_message, group_view_refusal, offset_deadline, respond_or_close,
+    unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -66,6 +68,7 @@ const FIRST_ERROR_MESSAGE_VERSION: i16 = 6;
 pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
+    principal: Option<&AuthenticatedPrincipal>,
     api_version: i16,
     body: Bytes,
 ) -> HandleOutcome {
@@ -100,6 +103,14 @@ pub(crate) async fn handle(
     // One result per distinct id. Repeating one group would otherwise copy its members into the
     // response once per copy, and the shape guard only charges the id strings.
     let group_ids = dedup_first_seen(&requested);
+    let first_group = group_ids.first().map_or("", |group_id| group_id.as_str());
+    if let Some(code) = group_view_refusal(state, principal, "DescribeGroups", first_group) {
+        let groups = group_ids
+            .iter()
+            .map(|group_id| error_group(api_version, group_id, code, None))
+            .collect();
+        return respond_or_close(encode_response(api_version, groups), "DescribeGroups");
+    }
     let described = state
         .groups
         .describe_groups(&group_ids, api_version, state.max_frame_size)
@@ -277,7 +288,7 @@ mod tests {
             .with_groups(vec![GroupId(StrBytes::from_static_str("orders-app"))])
             .encode(&mut body, 5)
             .unwrap();
-        let mut response = handle(state, &ConnectionState::default(), 5, body.freeze())
+        let mut response = handle(state, &ConnectionState::default(), None, 5, body.freeze())
             .await
             .expect_response("DescribeGroups answers");
         let mut response = DescribeGroupsResponse::decode(&mut response, 5).unwrap();

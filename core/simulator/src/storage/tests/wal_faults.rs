@@ -357,6 +357,66 @@ fn stalled_writer_does_not_release_acks_or_block_another_partition() {
     });
 }
 
+/// A cut queued before the writer runs keeps an earlier queued cut, because the
+/// queued replacement of the earlier cut's op extends only the shorter log.
+#[test]
+fn given_two_queued_truncations_when_the_writer_runs_should_write_the_replacement() {
+    const WRITTEN: u64 = 10;
+    block_on(async {
+        let storage = storage_for_partition().await;
+        let (persistence, _) =
+            PartitionPersistence::open_with_storage(Path::new(WAL), 42, 7, storage.clone())
+                .await
+                .unwrap();
+        let mut chain = Vec::new();
+        let mut parent = 0;
+        for op in 1..=WRITTEN {
+            let prepare = prepare(op, parent);
+            parent = prepare.header().checksum;
+            persistence
+                .append(prepare.clone().into_frozen(), true)
+                .unwrap();
+            chain.push(prepare);
+        }
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        assert!(persistence.is_durable_through(WRITTEN));
+
+        let kept = &chain[..chain.len() - 1];
+        let replacement = prepare_with_payload(
+            WRITTEN,
+            kept[kept.len() - 1].header().checksum,
+            b"replacement",
+        );
+        let next = prepare(WRITTEN + 1, replacement.header().checksum);
+        persistence.truncate_from(WRITTEN);
+        persistence
+            .append(replacement.clone().into_frozen(), true)
+            .unwrap();
+        persistence.append(next.into_frozen(), true).unwrap();
+        persistence.truncate_from(WRITTEN + 1);
+        assert!(persistence.start());
+        Rc::clone(&persistence).run().await;
+        assert!(
+            persistence.failure().is_none(),
+            "{:?}",
+            persistence.failure()
+        );
+        assert!(persistence.is_durable(replacement.header()));
+
+        storage.crash(Crash::PowerLoss);
+        let journal = PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage)
+            .await
+            .unwrap();
+        assert_eq!(journal.head(), WRITTEN);
+        assert!(journal.contains(replacement.header()));
+        assert!(
+            kept.iter()
+                .all(|prepare| journal.contains(prepare.header()))
+        );
+    });
+}
+
 #[test]
 fn queue_capacity_and_retirement_withhold_unpersisted_acknowledgments() {
     block_on(async {
@@ -790,14 +850,19 @@ async fn interrupted_install() -> SimStorage {
     storage
 }
 
+/// A whole batch at offset `op - 1`, so every referenced body decodes as one.
+fn referenced_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    owned_prepare(op, parent, op - 1)
+}
+
 async fn referenced_baseline() -> (SimStorage, PartitionPrepareJournal<SimStorage>) {
     let storage = storage_for_partition().await;
     let mut journal =
         PartitionPrepareJournal::open_with_storage(Path::new(WAL), 42, 7, storage.clone())
             .await
             .unwrap();
-    let first = prepare(1, 0);
-    let second = prepare(2, first.header().checksum);
+    let first = referenced_prepare(1, 0);
+    let second = referenced_prepare(2, first.header().checksum);
     append_referenced(&storage, &mut journal, &first, 0, 0)
         .await
         .unwrap();
@@ -836,14 +901,14 @@ async fn mutate_referenced(
     journal: &mut PartitionPrepareJournal<SimStorage>,
     mutation: Mutation,
 ) -> io::Result<()> {
-    let first = prepare(1, 0);
-    let second = prepare(2, first.header().checksum);
+    let first = referenced_prepare(1, 0);
+    let second = referenced_prepare(2, first.header().checksum);
     match mutation {
         Mutation::Append => {
             append_referenced(
                 storage,
                 journal,
-                &prepare(3, second.header().checksum),
+                &referenced_prepare(3, second.header().checksum),
                 0,
                 2,
             )
@@ -899,9 +964,9 @@ async fn assert_referenced_recovery(
             }
         }
     }
-    let first = prepare(1, 0);
-    let second = prepare(2, first.header().checksum);
-    let third = prepare(3, second.header().checksum);
+    let first = referenced_prepare(1, 0);
+    let second = referenced_prepare(2, first.header().checksum);
+    let third = referenced_prepare(3, second.header().checksum);
     let expected = [first, second, third];
     let recovered = journal.prepares().await.unwrap();
     let expected_ops: Vec<_> = if matches!(mutation, Mutation::Reset) && journal.head() == 7 {

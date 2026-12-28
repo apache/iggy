@@ -23,9 +23,8 @@
 //! Other tests, such as the GCS provider's contract, call [`new_bucket`].
 //!
 //! The emulator checks no credentials, so the stores and servers here send
-//! none. It decides `ifGenerationMatch=0` on the multipart uploads that the
-//! provider sends, but it does not check the CRC32C of an upload and sends
-//! no page tokens.
+//! none. The image must enforce generation preconditions on DELETE as well
+//! as PUT, because the server checks both before enabling store mutations.
 //!
 //! Every test of a run shares one container, as with Floci: a fixed name,
 //! reuse, and a file lock around the start. Each test gets a bucket of its
@@ -36,17 +35,17 @@ use std::time::Duration;
 
 use iggy_object_store::gcs::{GcsAuth, GcsConfig, GcsStore};
 use testcontainers::core::wait::HttpWaitStrategy;
-use testcontainers::core::{IntoContainerPort, WaitFor};
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{GenericImage, ImageExt, ReuseDirective};
+use testcontainers::core::{BuildImageOptions, IntoContainerPort, WaitFor};
+use testcontainers::runners::{AsyncBuilder, AsyncRunner};
+use testcontainers::{GenericBuildableImage, ImageExt, ReuseDirective};
 use tokio::sync::OnceCell;
 
 use crate::harness::error::TestBinaryError;
 
-const IMAGE: &str = "fsouza/fake-gcs-server";
-const TAG: &str = "1.52.2";
+// fake-gcs-server#2343 added the generation check on DELETE after v1.56.1.
+const EMULATOR_VERSION: &str = "v1.56.2-0.20260825140756-8426c55a045b";
 const PORT: u16 = 4443;
-const CONTAINER: &str = "iggy-test-fake-gcs";
+const CONTAINER: &str = "iggy-test-fake-gcs-conditional-delete";
 const BUCKET_CREATE_ATTEMPTS: u32 = 30;
 const BUCKET_CREATE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -113,7 +112,17 @@ async fn start() -> Result<String, TestBinaryError> {
     .await
     .map_err(|error| setup_error(format!("the lock task failed: {error}")))?
     .map_err(|error| setup_error(format!("the container lock: {error}")))?;
-    let container = GenericImage::new(IMAGE, TAG)
+    let image = GenericBuildableImage::new("iggy-test-fake-gcs", EMULATOR_VERSION)
+        .with_dockerfile_string(format!(
+            "FROM golang:1.27 AS builder\n\
+             RUN CGO_ENABLED=0 GOBIN=/out go install github.com/fsouza/fake-gcs-server@{EMULATOR_VERSION}\n\
+             FROM fsouza/fake-gcs-server:1.56.1\n\
+             COPY --from=builder /out/fake-gcs-server /bin/fake-gcs-server"
+        ))
+        .build_image_with(BuildImageOptions::new().with_skip_if_exists(true))
+        .await
+        .map_err(|error| setup_error(format!("building the emulator image: {error}")))?;
+    let container = image
         .with_exposed_port(PORT.tcp())
         .with_wait_for(WaitFor::http(
             HttpWaitStrategy::new("/_internal/healthcheck")

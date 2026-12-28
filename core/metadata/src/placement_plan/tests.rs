@@ -1500,6 +1500,7 @@ fn given_a_partial_stop_scan_when_reports_change_and_retention_runs_should_reche
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: 500,
+        delete_first_offset: false,
         expected_history: Some(first.created_revision),
     };
     let reply = crate::stm::lifecycle::apply_with_lifecycle_completion(
