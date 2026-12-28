@@ -180,7 +180,7 @@ func (c *IggyTcpClient) fetchFromReplica(ctx context.Context, fetch fetchRequest
 		}
 		return nil, nil, err
 	}
-	sections, err := binaryserialization.DeserializeFetchSections(reply, c.MessageCompression)
+	sections, err := binaryserialization.DeserializeFetchSections(reply)
 	if err != nil {
 		return nil, nil, err
 	}

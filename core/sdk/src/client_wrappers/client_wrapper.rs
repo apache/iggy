@@ -363,16 +363,14 @@ impl ClientWrapper {
     }
 
     /// [`Client::resolve_operation`], which also tells what ended a replay that proved no
-    /// outcome.
+    /// outcome. Each wait ends by `deadline`, also when the operation deadline in force is later.
     pub(crate) async fn replay_operation(
         &self,
         op: u64,
         deadline: Instant,
     ) -> Result<(), CallFailure> {
         match self {
-            Self::Iggy(client) => {
-                Box::pin(client.client.read().await.replay_operation(op, deadline)).await
-            }
+            Self::Iggy(client) => Box::pin(client.replay_until(op, deadline)).await,
             Self::Http(client) => Ok(client.resolve_operation(op, deadline).await?),
             Self::Tcp(client) => client.driver.replay(op, deadline.into()).await,
             Self::Quic(client) => client.driver.replay(op, deadline.into()).await,

@@ -179,8 +179,9 @@ Enabling an issuer opens an outbound JWKS fetch that is reachable before a token
 |-----|---------|-------------|
 | `enabled` | `true` | Expose Prometheus metrics. |
 | `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. |
+| `topic_gauges` | `true` | On master (edge builds). Export the series for each topic: `topic_size_bytes`, `topic_messages`, `topic_max_size_bytes`, and the `topic_partition_long_term_lag_*` series of geo topics. `false` drops them and keeps the node totals, which makes a scrape cheaper on a node with many topics. |
 
-The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. There's no extra RBAC rule. Scrapers present a JWT or a personal access token as the bearer:
+The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. The series for each topic and those about the server's disk are only in the reply to a user with the `read_servers` or `manage_servers` permission. Scrapers present a JWT or a personal access token as the bearer:
 
 ```yaml
 scrape_configs:
@@ -192,6 +193,8 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:3000"]
 ```
+
+On master (edge builds), while metrics are enabled, `GET /cluster/nodes/{replica_id}/metrics` answers for the node it names, whichever node gets the request. See [Scrape one node of a cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster).
 
 ### `[http.tls]`
 
@@ -220,6 +223,15 @@ TCP is the highest-throughput transport. These two keys, plus the TLS block belo
 | `self_signed` | `true` | Generate an ephemeral loopback certificate, but only while `cert_file` does not exist on disk. An existing PEM pair is loaded instead (the server logs which way it went). `false` requires both files to exist. |
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
 | `key_file` | `"core/certs/iggy_key.pem"` | PEM key path. |
+
+#### `[tcp.tls.client_auth]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `mode` | `"disabled"` | `disabled` asks clients for no certificate. `optional` lets a client present one: a certificate that does not verify ends the connection, and a client without one connects as before. `required` refuses a client that has no verifying certificate. Any mode other than `disabled` needs `tcp.enabled = true`, `tcp.tls.enabled = true` and a `ca_file`. |
+| `ca_file` | `""` | PEM file with the CA certificates that client certificates must chain to. |
+
+A client certificate verifies when its chain ends in a certificate of `ca_file`, it is inside its validity period, and it may be used for client authentication. A certificate that carries a Key Usage extension must include `digitalSignature`. Revocation is not checked. See [Client certificates](/docs/server/security#client-certificates) for how to stop trusting a CA.
 
 ### `[quic]`
 
@@ -331,12 +343,13 @@ See [Stream options](/docs/server/stream-options) for the rotation procedure. En
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `enabled` | `false` | Forward logins for unknown local usernames to an HTTP service. |
+| `enabled` | `false` | Forward logins of the types in `credential_types` to an HTTP service when the credential is not valid locally. |
 | `url` | Empty | HTTP or HTTPS endpoint. Required when enabled and omitted from the effective configuration output. |
 | `timeout` | `"5 s"` | Positive callout timeout. |
-| `max_concurrent_callouts` | `64` | Positive per-shard limit. |
+| `max_concurrent_callouts` | `64` | Positive limit per shard and per credential type. |
+| `credential_types` | `["username_password"]` | Credential types to forward: `username_password` and `personal_access_token`. Must not be empty when enabled. |
 
-The service maps a caller to an existing active, non-root account. Local usernames never use the callout. See [External authentication](/docs/server/external-authentication) for the JSON contract and failure behavior.
+The service maps a caller to an existing active, non-root account. Local usernames and valid local personal access tokens never use the callout. See [External authentication](/docs/server/external-authentication) for the JSON contract and failure behavior.
 
 ### `[memory_pool]`
 

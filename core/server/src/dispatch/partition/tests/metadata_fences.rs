@@ -286,6 +286,111 @@ async fn given_group_offset_ahead_of_local_metadata_when_group_is_unknown_should
     }
 }
 
+/// The delete of a group removes its offsets last, and with them one that a
+/// client stores after the delete began. An HTTP request names the partition
+/// that it resolved before the dispatch, which then skips its first look at
+/// the group.
+#[compio::test]
+async fn given_a_pending_group_delete_when_an_external_offset_is_written_should_refuse_it_before_any_owner()
+ {
+    const TRANSPORT: u128 = 91;
+    const CLIENT: u128 = 1;
+    const SESSION: u64 = 1;
+    const DELETE_OP: u64 = 4;
+    let bus = SpyBus::default();
+    // An admitted write waits for an owner that never answers.
+    bus.frozen_timers.set(true);
+    let mut shard = test_shard(&bus, 0, 1, 1);
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    shard.attach_senders(vec![sender]);
+    let shard = Rc::new(shard);
+    let namespace = route_one_partition(&shard);
+    create_consumer_group(&shard);
+    let attachment = attach_root_session(&shard, CLIENT, SESSION);
+    let topic = || WireIdentifier::numeric(0);
+    let group = || WireIdentifier::named("group").unwrap();
+    let store = StoreConsumerOffsetRequest {
+        consumer: WireConsumer::external_group(group()),
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: topic(),
+        partition_id: Some(0),
+        offset: 0,
+        ack: iggy_binary_protocol::AckLevel::Quorum,
+    }
+    .to_bytes();
+    let delete = DeleteConsumerOffsetRequest {
+        consumer: WireConsumer::external_group(group()),
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: topic(),
+        partition_id: Some(0),
+        ack: iggy_binary_protocol::AckLevel::Quorum,
+    }
+    .to_bytes();
+    let http = Some(namespace.inner());
+    let writes = [
+        (Operation::StoreConsumerOffset, &store, None),
+        (Operation::StoreConsumerOffset, &store, http),
+        (Operation::DeleteConsumerOffset, &delete, None),
+        (Operation::DeleteConsumerOffset, &delete, http),
+    ];
+    let dispatch = |operation, body: &[u8], resolved_namespace| {
+        dispatch_partition_request(
+            &shard,
+            request_message(operation, CLIENT, SESSION, 1, body),
+            PartitionRequester {
+                vsr_client_id: CLIENT,
+                bound_session: SESSION,
+                origin: ClientOrigin::capture(&shard.bus, TRANSPORT),
+                acting_user_id: Some(DEFAULT_ROOT_USER_ID),
+            },
+            Some((CLIENT, attachment.clone())),
+            resolved_namespace,
+            None,
+        )
+    };
+    for (operation, body, resolved_namespace) in writes {
+        assert_eq!(
+            dispatch(operation, body, resolved_namespace).await,
+            PartitionAdmission::Admitted,
+            "{operation:?} with the namespace {resolved_namespace:?}"
+        );
+        assert!(
+            owner_inbox.try_recv().is_ok(),
+            "the write reaches its owner"
+        );
+    }
+    let deleting = apply_metadata_op(
+        &shard.plane.metadata().mux_stm,
+        DELETE_OP,
+        Operation::DeleteConsumerGroup,
+        &DeleteConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: topic(),
+            group_id: group(),
+        }
+        .to_bytes(),
+    );
+    assert_eq!(deleting.code, 0);
+
+    for (operation, body, resolved_namespace) in writes {
+        assert_eq!(
+            dispatch(operation, body, resolved_namespace).await,
+            PartitionAdmission::Denied,
+            "{operation:?} with the namespace {resolved_namespace:?}"
+        );
+        let (client, frame) = bus.client_replies.borrow_mut().pop().unwrap();
+        let reply = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(
+            &frame[..size_of::<ReplyHeader>()],
+        )
+        .unwrap();
+        assert_eq!(
+            (client, reply.status),
+            (TRANSPORT, IggyError::TransientNotAccepted.as_code())
+        );
+        assert!(owner_inbox.try_recv().is_err(), "no owner saw the write");
+    }
+}
+
 /// HTTP polls share this gate with TCP. A context from a node ahead of this
 /// one is refused only as not accepted, whatever incarnation or owner it
 /// names. Once this node has applied that metadata, each mismatch keeps its

@@ -327,7 +327,7 @@ async fn given_a_stored_segment_missing_from_the_store_when_offering_should_send
     let mut origin = Box::new(origin);
     confirm(&mut origin, &ORIGIN_SEALED);
     let store = Box::pin(store_sealed(&mut origin, directory.path())).await;
-    lose(&store, 2, SegmentObject::Index).await;
+    lose(&store, 2, SegmentObject::Log).await;
 
     let offer = Box::pin(serve_offer(&mut origin)).await;
 
@@ -394,6 +394,8 @@ async fn given_no_store_to_ask_when_offering_should_send_the_bytes_on_the_sender
 #[compio::test]
 async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_object_is_readable() {
     let (_directory, mut copy, store) = Box::pin(tiered_origin_with_store()).await;
+    assert_eq!(copy.handover_store_check().await, Ok(()));
+    lose(&store, 0, SegmentObject::Index).await;
     assert_eq!(copy.handover_store_check().await, Ok(()));
     attach(&mut copy, Rc::new(Unreachable));
     assert_eq!(
