@@ -503,6 +503,7 @@ impl SystemPaths for ServerConfig {
 )]
 mod tests {
     use super::super::geo::GeoPeerConfig;
+    use super::super::tcp::ClientAuthMode;
     use super::super::tiered_storage::{GcsAuth, S3UrlStyle, TieredStorageBackend};
     use super::*;
     use figment::Figment;
@@ -675,6 +676,22 @@ mod tests {
             .expect("config with the env override deserializes");
 
         assert!(cfg.cluster.coordinator.skip_shard_zero_for_partitions);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_client_auth_env_vars_when_loading_should_override_the_file() {
+        let cfg = load_with_env_vars(&[
+            ("IGGY_TCP_TLS_CLIENT_AUTH_MODE", "required"),
+            (
+                "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE",
+                "/etc/iggy/client-ca.pem",
+            ),
+        ])
+        .expect("config with the env overrides deserializes");
+
+        assert_eq!(cfg.tcp.tls.client_auth.mode, ClientAuthMode::Required);
+        assert_eq!(cfg.tcp.tls.client_auth.ca_file, "/etc/iggy/client-ca.pem");
     }
 
     #[test]
