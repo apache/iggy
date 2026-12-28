@@ -1292,6 +1292,65 @@ async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_wi
     );
     assert!(link.nodes()[0].is_leader);
     assert_eq!(link.unresolved_hosts(), ["node-c.peer"]);
+    assert!(
+        matches!(
+            link.call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, |_| text("ask"))
+                .await,
+            Err(LinkError::Unreachable)
+        ),
+        "call_each_node must refuse a clustered roster with unresolved hosts instead of omitting them"
+    );
+}
+
+#[compio::test]
+async fn given_a_clustered_roster_with_zero_tcp_port_when_calling_each_node_should_refuse_incomplete_roster()
+ {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster_of.borrow().clone()))
+    })
+    .await;
+    let port = peer.address.port();
+    let nodes = vec![
+        ClusterNodeResponse {
+            replica_id: 0,
+            name: "node-a".to_string(),
+            ip: "127.0.0.1".to_string(),
+            tcp_port: port,
+            quic_port: 0,
+            http_port: 0,
+            websocket_port: 0,
+            role: 0,
+            status: 0,
+        },
+        ClusterNodeResponse {
+            replica_id: 1,
+            name: "node-b".to_string(),
+            ip: "127.0.0.1".to_string(),
+            tcp_port: 0,
+            quic_port: 0,
+            http_port: 0,
+            websocket_port: 0,
+            role: 1,
+            status: 0,
+        },
+    ];
+    *listed.borrow_mut() = ClusterMetadataResponse {
+        name: "peer".to_string(),
+        nodes,
+    }
+    .to_bytes()
+    .to_vec();
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+
+    assert!(matches!(
+        link.call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, |_| text("ask"))
+            .await,
+        Err(LinkError::Unreachable)
+    ));
 }
 
 #[compio::test]

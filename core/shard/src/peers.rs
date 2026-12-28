@@ -209,6 +209,15 @@ pub struct PeerStatus {
 /// after the successor claimed it, a minute later at most.
 pub const RECOVERY_PROBE_FENCE: Duration = Duration::from_mins(10);
 
+/// Whether a peer's cluster is fenced from bucket catch-up because a successor
+/// asked about its shadows, or permanently retired because its store already
+/// holds a [`RecoveryRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryFence {
+    Probed(Instant),
+    Retired,
+}
+
 /// The status of one peer, shared by every shard of the node. Shard 0 sets
 /// it after each check, and every shard reads it.
 #[derive(Debug, Clone, Default)]
@@ -222,9 +231,9 @@ pub struct SharedPeerStatus {
     /// while it reads a cluster that committed metadata expects.
     succession: Arc<Mutex<Option<Arc<Succession>>>>,
     /// The clusters of the peer whose successor asked this node where it
-    /// holds their logs, with when it asked last, see
-    /// [`SharedPeerStatus::note_recovery_probe`].
-    recovery_probes: Arc<Mutex<BTreeMap<u128, Instant>>>,
+    /// holds their logs, with when it asked last or whether a recovery record
+    /// already retired them, see [`SharedPeerStatus::note_recovery_probe`].
+    recovery_probes: Arc<Mutex<BTreeMap<u128, RecoveryFence>>>,
     /// A shard's poll of a live shadow hit a missing remote object, and asks
     /// shard 0 to list that peer stream's manifests at once without backoff.
     manifest_refresh_streams: Arc<Mutex<std::collections::BTreeSet<u64>>>,
@@ -754,19 +763,81 @@ impl SharedPeerStatus {
             .recovery_probes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        probes.retain(|_, asked| now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE);
-        probes.insert(retired, now).is_none()
+        probes.retain(|_, fence| match fence {
+            RecoveryFence::Probed(asked) => {
+                now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE
+            }
+            RecoveryFence::Retired => true,
+        });
+        match probes.get_mut(&retired) {
+            Some(RecoveryFence::Retired) => false,
+            Some(RecoveryFence::Probed(asked)) => {
+                *asked = now;
+                false
+            }
+            None => {
+                let _: Option<RecoveryFence> = probes.insert(retired, RecoveryFence::Probed(now));
+                true
+            }
+        }
     }
 
     /// Whether a successor of `cluster_uid` asked this node about the log of
-    /// `cluster_uid` less than [`RECOVERY_PROBE_FENCE`] before `now`.
+    /// `cluster_uid` less than [`RECOVERY_PROBE_FENCE`] before `now`, or a
+    /// recovery record in the peer's store already retired `cluster_uid`.
     #[must_use]
     pub fn recovery_probed(&self, cluster_uid: u128, now: Instant) -> bool {
         self.recovery_probes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&cluster_uid)
-            .is_some_and(|asked| now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE)
+            .is_some_and(|fence| match fence {
+                RecoveryFence::Probed(asked) => {
+                    now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE
+                }
+                RecoveryFence::Retired => true,
+            })
+    }
+
+    /// Whether `cluster_uid` has an active time-bounded recovery probe whose
+    /// store should be checked for a [`RecoveryRecord`]. Returns `false` when
+    /// unprobed or already permanently retired.
+    #[must_use]
+    pub fn needs_recovery_record_check(&self, cluster_uid: u128, now: Instant) -> bool {
+        self.recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_uid)
+            .is_some_and(|fence| match fence {
+                RecoveryFence::Probed(asked) => {
+                    now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE
+                }
+                RecoveryFence::Retired => false,
+            })
+    }
+
+    /// Permanently fence bucket catch-up for `cluster_uid` once its peer
+    /// store holds a [`RecoveryRecord`] retiring it, even if `StoreIdentity`
+    /// has not changed hands yet.
+    pub fn mark_recovery_retired(&self, cluster_uid: u128) {
+        let _: Option<RecoveryFence> = self
+            .recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_uid, RecoveryFence::Retired);
+    }
+
+    /// Extend an active probe fence for `cluster_uid` when checking its
+    /// [`RecoveryRecord`] failed transiently, so an outage cannot lift the
+    /// fence while a record may already exist.
+    pub fn extend_recovery_probe(&self, cluster_uid: u128, now: Instant) {
+        let mut probes = self
+            .recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(RecoveryFence::Probed(asked)) = probes.get_mut(&cluster_uid) {
+            *asked = now;
+        }
     }
 
     /// Ask shard 0 to list the manifests of `peer_stream_id` at once without

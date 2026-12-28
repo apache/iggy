@@ -115,6 +115,9 @@ struct Inner {
     /// The node that the next [`PeerLink::connect_separate`] signs in at.
     registrar: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
+    /// Whether the last clustered roster omitted any node whose host name had
+    /// no resolved address or whose TCP port was zero.
+    omitted_roster_nodes: Cell<bool>,
     /// The host names of the last roster that the settings give no address
     /// for.
     unresolved_hosts: RefCell<Vec<String>>,
@@ -250,6 +253,7 @@ impl PeerLink {
                 bounded_reader: Cell::new(None),
                 registrar: Cell::new(None),
                 nodes_known: Cell::new(false),
+                omitted_roster_nodes: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
                 roster: Cell::new(RosterKind::Unknown),
                 routes: RefCell::new(RouteCache::default()),
@@ -258,6 +262,17 @@ impl PeerLink {
             }),
             bound_to: None,
         })
+    }
+
+    /// Close every open connection of this link and drop its cached roster
+    /// state. For links that are no longer needed, such as recovery-only
+    /// links once origin recovery finishes.
+    pub fn close(&self) {
+        for node in self.inner.nodes.borrow().iter() {
+            node.close_connection();
+        }
+        self.inner.nodes_known.set(false);
+        self.inner.omitted_roster_nodes.set(false);
     }
 
     /// Reaches the peer cluster, signs in and learns its nodes. Optional:
@@ -692,8 +707,10 @@ impl PeerLink {
         let deadline = self.deadline();
         self.ensure_nodes(deadline).await?;
         let nodes = self.roster_nodes();
-        if nodes.is_empty() {
-            // The peer listed no node the link can reach, so it asks again.
+        if nodes.is_empty() || self.inner.omitted_roster_nodes.get() {
+            // The peer listed no reachable node, or omitted nodes whose names
+            // are not resolved or have no TCP port yet, so ask again once the
+            // full roster can be reached.
             self.inner.nodes_known.set(false);
             return Err(LinkError::Unreachable);
         }
@@ -1491,6 +1508,7 @@ impl PeerLink {
             inner.leader.set(Some(via.address));
             inner.roster.set(RosterKind::Single);
             inner.nodes_known.set(true);
+            inner.omitted_roster_nodes.set(false);
             inner.unresolved_hosts.borrow_mut().clear();
             self.keep_nodes(&[via.address]);
             return;
@@ -1503,15 +1521,18 @@ impl PeerLink {
         let mut listed_addresses = Vec::with_capacity(roster.nodes.len());
         let mut leader = None;
         let mut unresolved = Vec::new();
+        let mut omitted = false;
         for listed in &roster.nodes {
             let Some(ip) = inner.settings.host_address(&listed.ip) else {
                 if !inner.unresolved_hosts.borrow().contains(&listed.ip) {
                     warn!(node = %listed.name, host = %listed.ip, "no address for the host name of a peer node");
                 }
                 unresolved.push(listed.ip.clone());
+                omitted = true;
                 continue;
             };
             if listed.tcp_port == 0 {
+                omitted = true;
                 continue;
             }
             let address = SocketAddr::new(ip, listed.tcp_port);
@@ -1536,6 +1557,7 @@ impl PeerLink {
         }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
+        inner.omitted_roster_nodes.set(omitted);
         let _: Vec<String> = inner.unresolved_hosts.replace(unresolved);
         drop(nodes);
         self.keep_nodes(&listed_addresses);
