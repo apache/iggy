@@ -126,6 +126,9 @@ pub struct SealedSegmentReadState {
     /// `SEALED_READ_STATE_CAP` budget never counts. Set on touch, cleared on
     /// evict; plain `Cell`, all access is same-thread (`Rc` handle).
     pub(crate) tracked: Cell<bool>,
+    /// The disposition of the ordinary tiered segment's local index, scoped
+    /// to the file identity so an install can reuse the same read handle.
+    pub(crate) remote_index: Cell<Option<(LocalSegmentId, RemoteIndex)>>,
     pub(crate) index_interval: Cell<Option<IndexInterval>>,
     pub(crate) continuation: Cell<Option<Continuation>>,
     /// The last failed read of the segment's objects, kept until its backoff
@@ -141,11 +144,22 @@ impl Default for SealedSegmentReadState {
             identity: Cell::new(LocalSegmentId::next()),
             index: RefCell::new(None),
             tracked: Cell::new(false),
+            remote_index: Cell::new(None),
             index_interval: Cell::new(None),
             continuation: Cell::new(None),
             remote_failure: Cell::new(None),
         }
     }
+}
+
+/// What this read handle knows about the on-disk sparse index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteIndex {
+    /// An entry from the local file failed verification. Bypass it until
+    /// the fenced fetch has published its replacement.
+    NeedsFetch,
+    /// A second mismatch after fetching is a read failure.
+    Fetched,
 }
 
 /// See [`SealedSegmentReadState::remote_failure`].
@@ -242,6 +256,34 @@ pub struct DiskSegment {
 }
 
 impl DiskSegment {
+    fn index_mismatch(
+        &self,
+        identity: LocalSegmentId,
+        source: Option<(LocalSegmentId, RemoteIndex)>,
+        ordinary_tiered: bool,
+    ) -> DiskFault {
+        let state = &self.read_state;
+        if !ordinary_tiered
+            || !matches!(&self.source, SegmentSource::Remote(log) if log.keyed_end_offset.is_none())
+        {
+            return DiskFault::Unreadable;
+        }
+        // Another poll may have replaced this entry while its GET was in flight.
+        if state.identity.get() != identity || state.remote_index.get() != source {
+            return DiskFault::Retryable;
+        }
+        if source == Some((identity, RemoteIndex::Fetched)) {
+            return DiskFault::Unreadable;
+        }
+        *state.index.borrow_mut() = None;
+        state.index_interval.set(None);
+        state.continuation.set(None);
+        state
+            .remote_index
+            .set(Some((identity, RemoteIndex::NeedsFetch)));
+        DiskFault::Retryable
+    }
+
     fn local(&self) -> LocalSegment {
         LocalSegment::new(self.read_state.identity.get(), self.persisted, self.sealed)
     }
@@ -834,6 +876,7 @@ impl PollPlan {
                     max_selected_bytes,
                     resident_tail.window_position,
                     permit,
+                    self.context.peer_first_segment.is_none(),
                 )
                 .await
             {
@@ -1061,6 +1104,8 @@ enum SegmentWalk {
     /// Fail-closed: the segment may hold present-but-unreadable or corrupt
     /// data, so no later segment may be served over it.
     Faulted(DiskFault),
+    /// The starting entry did not describe the batch at its byte position.
+    IndexMismatch,
     /// The byte budget is spent or the selection fills the reply. Whatever
     /// matched is a contiguous prefix and is serveable, but the walk may not
     /// continue.
@@ -1243,7 +1288,7 @@ impl DiskReadPlan {
     /// next chunk.
     #[cfg(test)]
     pub(crate) async fn read_disk(self, query: MessageLookup) -> DiskReadOutcome {
-        self.read_disk_with_limit(query, usize::MAX, usize::MAX, None, None)
+        self.read_disk_with_limit(query, usize::MAX, usize::MAX, None, None, true)
             .await
     }
 
@@ -1254,41 +1299,16 @@ impl DiskReadPlan {
         max_selected_bytes: usize,
         window_position: Option<BodyPosition>,
         mut permit: Option<&mut BytePermit>,
+        ordinary_tiered: bool,
     ) -> DiskReadOutcome {
         let count = query.count();
         let Some(first) = self.segments.first().filter(|_| count > 0) else {
             return DiskReadOutcome::Empty;
         };
-        let partition_dir = match &self.partition_dir {
-            PartitionDirResolution::Resolved(dir) => dir.as_str(),
-            // Simulated in-memory persistence: no files exist. Until a flush
-            // persists anything, the journal is the only tier and `Empty` lets
-            // the caller serve it without skipping anything. A flush evicts
-            // what it persisted from the journal, and those bytes cannot be
-            // read back, so the journal-forward would skip them: fail closed.
-            PartitionDirResolution::NoFiles => {
-                return if self.segments.iter().any(|segment| segment.persisted > 0) {
-                    DiskReadOutcome::Faulted(DiskFault::Unreadable)
-                } else {
-                    DiskReadOutcome::Empty
-                };
-            }
-            // File-backed data exists but the dir was unresolvable at plan
-            // time (mid-rotation). Fail-closed like an IO fault: the
-            // journal-forward would splice resident ops over the hidden
-            // disk-resident offsets. A later poll resolves the dir again.
-            PartitionDirResolution::Unresolvable => {
-                warn!(
-                    target: "iggy.partitions.diag",
-                    plane = "partitions",
-                    namespace_raw = self.namespace_raw,
-                    segment_count = self.segments.len(),
-                    "disk poll: file-backed partition has no resolvable dir; failing closed"
-                );
-                return DiskReadOutcome::Faulted(DiskFault::Retryable);
-            }
+        let PartitionDirResolution::Resolved(partition_dir) = &self.partition_dir else {
+            return self.without_partition_dir();
         };
-
+        let index_identity = first.read_state.identity.get();
         let mut walk = match self
             .start_walk(first, query, partition_dir, max_bytes)
             .await
@@ -1296,6 +1316,7 @@ impl DiskReadPlan {
             Ok(walk) => walk,
             Err(fault) => return DiskReadOutcome::faulted(fault, first),
         };
+        let index_source = first.read_state.remote_index.get();
         walk.max_selected_bytes = max_selected_bytes;
         // Set when an open/read retry exhausts. The walk breaks immediately so
         // later segments are never read into the result (which would leave a
@@ -1327,7 +1348,12 @@ impl DiskReadPlan {
                         persisted,
                         "disk poll: an index entry points past the disk prefix"
                     );
-                    return DiskReadOutcome::Faulted(DiskFault::Unreadable);
+                    let kind = segment.index_mismatch(
+                        index_identity,
+                        index_source,
+                        ordinary_tiered && walk.position >= segment.persisted,
+                    );
+                    return DiskReadOutcome::Faulted(kind);
                 }
                 walk.position = 0;
                 continue;
@@ -1365,6 +1391,13 @@ impl DiskReadPlan {
                     walk.position = 0;
                 }
                 SegmentWalk::Limited => break,
+                SegmentWalk::IndexMismatch => {
+                    fault = Some((
+                        segment.index_mismatch(index_identity, index_source, ordinary_tiered),
+                        segment,
+                    ));
+                    break;
+                }
                 SegmentWalk::Faulted(kind) => {
                     fault = Some((kind, segment));
                     break;
@@ -1373,6 +1406,26 @@ impl DiskReadPlan {
         }
 
         self.outcome(walk, fault, count)
+    }
+
+    fn without_partition_dir(&self) -> DiskReadOutcome {
+        if matches!(self.partition_dir, PartitionDirResolution::NoFiles) {
+            // An in-memory partition can serve the journal until its first flush
+            // evicts messages that the disk tier can never read back.
+            return if self.segments.iter().any(|segment| segment.persisted > 0) {
+                DiskReadOutcome::Faulted(DiskFault::Unreadable)
+            } else {
+                DiskReadOutcome::Empty
+            };
+        }
+        warn!(
+            target: "iggy.partitions.diag",
+            plane = "partitions",
+            namespace_raw = self.namespace_raw,
+            segment_count = self.segments.len(),
+            "disk poll: file-backed partition has no resolvable dir; failing closed"
+        );
+        DiskReadOutcome::Faulted(DiskFault::Retryable)
     }
 
     async fn start_walk(
@@ -1545,7 +1598,7 @@ impl DiskReadPlan {
                     position = entry.position,
                     "disk poll: an index entry does not name the batch at its position"
                 );
-                return SegmentWalk::Faulted(DiskFault::Unreadable);
+                return SegmentWalk::IndexMismatch;
             }
             let fragments_before_chunk = walk.fragments.len();
             let previous_match = (walk.matched, walk.last_matching_offset);
@@ -1892,7 +1945,7 @@ impl DiskReadPlan {
         }
         let identity = handle.identity.get();
         let file = self
-            .open_segment_with_retry(path, self.evicted_source(segment).is_some())
+            .open_segment_with_retry(path, || self.evicted_source(segment).is_some())
             .await?;
         // A sealed segment stores back only while the pump tracks its handle;
         // an untracked fill (walk-through segment, or a slot evicted mid-poll)
@@ -1958,6 +2011,7 @@ impl DiskReadPlan {
         else {
             return Ok(None);
         };
+        let index_source = handle.remote_index.get();
         if segment.sealed
             && entry_count.saturating_mul(IGGY_INDEX_SIZE as u64) <= SEALED_INDEX_RESIDENT_MAX_BYTES
             && entry_count
@@ -1973,45 +2027,46 @@ impl DiskReadPlan {
                 }
             };
             let resolved = resolve_index_position(&index, query);
-            if identity == handle.identity.get() {
-                *handle.index.borrow_mut() = Some(index);
+            if identity != handle.identity.get() || handle.remote_index.get() != index_source {
+                return Err(DiskFault::Retryable);
             }
+            *handle.index.borrow_mut() = Some(index);
             return Ok(resolved);
         }
         let looked_up = match query {
             MessageLookup::Offset { offset, .. } => {
-                match reader
+                reader
                     .offset_lower_bound_with_successor(entry_count, offset)
                     .await
-                {
-                    Ok(resolved) => Ok(resolved.and_then(|(entry, successor_offset)| {
-                        // A concurrent flush can have extended the active index
-                        // past the committed end the poll snapshotted.
-                        if !segment.sealed && entry.position >= segment.persisted {
-                            return None;
-                        }
-                        if segment.sealed && identity == handle.identity.get() {
-                            handle.index_interval.set(Some(IndexInterval {
-                                entry,
-                                valid_until: successor_offset.unwrap_or(u64::MAX),
-                            }));
-                        }
-                        Some(entry)
-                    })),
-                    Err(error) => Err(error),
-                }
             }
-            MessageLookup::Timestamp { timestamp, .. } => {
-                reader.timestamp_lower_bound(entry_count, timestamp).await
-            }
+            MessageLookup::Timestamp { timestamp, .. } => reader
+                .timestamp_lower_bound(entry_count, timestamp)
+                .await
+                .map(|entry| entry.map(|entry| (entry, None))),
         };
-        match looked_up {
-            Ok(entry) => Ok(entry),
+        if identity != handle.identity.get() || handle.remote_index.get() != index_source {
+            return Err(DiskFault::Retryable);
+        }
+        let (entry, successor_offset) = match looked_up {
+            Ok(Some(bound)) => bound,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 self.warn_sparse_index_fallback(&path, "lower_bound", &error);
-                index_fallback(segment)
+                return index_fallback(segment);
+            }
+        };
+        if matches!(query, MessageLookup::Offset { .. }) {
+            if segment.sealed {
+                handle.index_interval.set(Some(IndexInterval {
+                    entry,
+                    valid_until: successor_offset.unwrap_or(u64::MAX),
+                }));
+            } else if entry.position >= segment.persisted {
+                // A concurrent flush can extend the active index past the snapshotted end.
+                return Ok(None);
             }
         }
+        Ok(Some(entry))
     }
 
     /// Open the segment's `.index` and count its entries.
@@ -2037,13 +2092,27 @@ impl DiskReadPlan {
             .as_deref()
             .ok_or(DiskFault::Retryable)?
             .index_files();
-        if let Ok((reader, entry_count)) = self.counted_index(path, files.open(path).await).await
+        let state = &segment.read_state;
+        let identity = state.identity.get();
+        let source = state.remote_index.get();
+        if source != Some((identity, RemoteIndex::NeedsFetch))
+            && let Ok((reader, entry_count)) =
+                self.counted_index(path, files.open(path).await).await
             && entry_count > 0
         {
+            if state.identity.get() != identity || state.remote_index.get() != source {
+                return Err(DiskFault::Retryable);
+            }
             return Ok(Some((reader, entry_count)));
         }
         self.wait_for_index(segment, log, partition_dir, path)
             .await?;
+        if state.identity.get() != identity {
+            return Err(DiskFault::Retryable);
+        }
+        state
+            .remote_index
+            .set(Some((identity, RemoteIndex::Fetched)));
         self.counted_index(path, files.open(path).await)
             .await
             .map(Some)
@@ -2084,17 +2153,20 @@ impl DiskReadPlan {
     /// silently collapse the poll into an empty result.
     ///
     /// `missing_is_final` ends the retries at a file that does not exist: the
-    /// caller has another place to read it from.
+    /// caller has another place to read it from. Checking that can scan the
+    /// planned segments, so only do it after a missing file.
     async fn open_segment_with_retry(
         &self,
         path: &str,
-        missing_is_final: bool,
+        missing_is_final: impl Fn() -> bool,
     ) -> Result<DataFile, std::io::ErrorKind> {
         let mut last = std::io::ErrorKind::Other;
         for attempt in 0..3u8 {
             match DataFile::open(path, self.disk_io).await {
                 Ok(file) => return Ok(file),
-                Err(error) if missing_is_final && error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && missing_is_final() =>
+                {
                     return Err(error.kind());
                 }
                 Err(error) => {

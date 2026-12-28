@@ -300,7 +300,8 @@ where
     /// sync barriers; checkpoints also sync before reclaiming history.
     ///
     /// A supplied WAL has already had its receipt checkpoint restored before
-    /// segment recovery; opening it again must not repeat that disk scan.
+    /// segment recovery. Pass its recovered prepares unchanged so replay can
+    /// reuse the WAL's verification of segment bodies.
     ///
     /// # Errors
     /// Returns an error if durable history cannot be opened, migrated, or replayed.
@@ -463,7 +464,10 @@ where
                 continue;
             }
             if header.operation == Operation::SendMessages {
-                self.append_repaired_send_messages(message).await?;
+                // The WAL verifies segment bodies on read or migration.
+                // Sends left inline still need full validation here.
+                self.append_stored_send_messages(message, Some(&persistence))
+                    .await?;
             } else {
                 let _: Frozen<4096> = self.apply_replicated_operation(message).await?;
             }
@@ -480,6 +484,7 @@ where
             self.consensus.restore_commit_state(checkpoint, commit);
             self.recovered_commit = commit;
         }
+        self.observe_restored_timestamp(head);
         // Recovery can reuse completed writes whose last barrier was interrupted.
         // Include them once before reclaiming any recovered WAL history.
         for segment in self.log.segments() {
@@ -497,6 +502,23 @@ where
         self.report_wal_backlog_to_reserve();
         self.consensus.resume_adopted_view();
         Ok(())
+    }
+
+    /// An imported batch keeps its source timestamp, which can exceed the
+    /// local time on the checkpoint command or the WAL head.
+    pub(crate) fn observe_restored_timestamp(&self, op: u64) {
+        let journal = self.log.journal();
+        let head = journal
+            .inner
+            .repair_header(op)
+            .map_or(0, |header| header.timestamp);
+        let floor = self
+            .log
+            .segments()
+            .iter()
+            .map(|segment| segment.max_timestamp)
+            .fold(head.max(journal.info.max_timestamp), u64::max);
+        self.consensus.observe_prepare_timestamp(floor);
     }
 
     async fn restore_certified_log_view(
@@ -1225,6 +1247,11 @@ where
     }
 
     pub(super) fn ensure_wal_view(&self) -> bool {
+        // A backup goes Normal on StartView before it proves the adopted
+        // suffix. Its applied prefix alone cannot certify that view.
+        if self.consensus.view_log_unproven() {
+            return false;
+        }
         let Some(persistence) = &self.persistence else {
             return true;
         };
@@ -1234,17 +1261,19 @@ where
         // Outside `Normal` the journal stays the log of `log_view` once that log is
         // proven, unless it is a primary-elect's merge, which `log_view` names only
         // once the view starts.
-        if !self.consensus.is_normal()
-            && (self.consensus.view_log_unproven() || self.consensus.view_log_merged())
-        {
+        if !self.consensus.is_normal() && self.consensus.view_log_merged() {
             return false;
         }
         // An install certifies the WAL it reset. Until it publishes its consensus,
-        // the sequencer still names the history that the install replaces.
+        // the sequencer still names the history that the install replaces. Until a
+        // view's truncation lands, the WAL still holds the ops that the view replaced.
         if self.materialization_missing
             || matches!(
                 self.transition,
-                Some(PendingPartitionTransition::Install(_))
+                Some(
+                    PendingPartitionTransition::Install(_)
+                        | PendingPartitionTransition::Truncate { .. }
+                )
             )
         {
             return false;
@@ -1428,11 +1457,17 @@ where
     /// fence lower it, which is the whole defect the field exists to prevent.
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
-    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
+    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>)
+    where
+        SB: 'static,
+    {
         self.recovered_log_view = recovered.map(|state| state.log_view);
         self.consensus
             .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
-        self.superblock = Some(superblock);
+        self.superblock = Some(Box::new(super::PartitionSuperblock {
+            store: superblock,
+            start_install: super::offset_frontier::start_install_superblock,
+        }));
         self.durable_offset_frontier
             .set(recovered.map_or(0, |state| state.offset_frontier));
         self.durable_offset_reserved

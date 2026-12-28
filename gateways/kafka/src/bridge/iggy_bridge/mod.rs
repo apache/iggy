@@ -75,7 +75,7 @@ pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
 pub(crate) use group_offsets::LISTING_CALLS;
 use group_offsets::OffsetPool;
 pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing, OffsetWrite};
-pub(crate) use offsets::{LocatedRecord, RecordLookup};
+pub(crate) use offsets::{LocatedRecord, PartitionEnd, RecordLookup};
 use produce::ProducePool;
 pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
@@ -792,7 +792,7 @@ impl IggyBridge {
 ///
 /// Waits for a slot of the sign-in gate, `config.sign_ins`. Then it dials `config.address`, then
 /// each node of the last roster, until one answers. A node that answers and refuses the sign-in
-/// ends the dial, since every node would refuse it.
+/// ends the dial.
 async fn connect_client(config: &IggyBridgeConfig) -> Result<IggyClient, BridgeError> {
     if config.address.trim().is_empty() {
         return Err(BridgeError::InvalidConfig(
@@ -828,7 +828,6 @@ const fn out_of_reach(error: &BridgeError) -> bool {
         BridgeError::Timeout => true,
         BridgeError::Iggy(error) => is_unreachable(error),
         BridgeError::InvalidConfig(_)
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }

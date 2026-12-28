@@ -17,6 +17,7 @@
 
 //! Delete passes on a shard that hosts a tiered primary on disk.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use super::segment_uploads::{
@@ -34,6 +35,8 @@ use partitions::{
     ObjectDeleteOutcome, ObjectDeleteWork, ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome,
     SweptObjects,
 };
+
+mod retired_turns;
 
 /// The last offset the fixture's truncation removes. Every segment holds one
 /// message, so the segments at 0 and 1 go and the one at 2 stays.
@@ -129,7 +132,7 @@ pub(super) async fn truncated_owner(
         super::segment_uploads::seal_segments(&owner).await;
         owner.request_upload_segments(namespace());
         until(&owner, |owner| floor(owner) == Some(SEALED_SEGMENTS - 1)).await;
-        owner.request_truncate_partition(namespace(), TRUNCATED_UP_TO);
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), TRUNCATED_UP_TO);
         until(&owner, |owner| {
             let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
             partition.log.segments()[0].start_offset == TRUNCATED_UP_TO + 1
@@ -212,6 +215,8 @@ pub(super) fn sweep() -> ObjectDeleteWork {
 fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
     ObjectDeleteWork::Delete {
         start_offsets: start_offsets.to_vec(),
+        retry_etags: BTreeMap::new(),
+        bound: TRUNCATED_UP_TO,
     }
 }
 

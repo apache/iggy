@@ -29,6 +29,9 @@ pub enum SegmentDeleteKind {
     /// Answer to a `Query` that the partition primary could not resolve now. The requester refuses
     /// the client request as transient.
     Retry = 2,
+    /// The only offset of the first sealed segment is zero. Older replies
+    /// used Resolved(0) for an empty partition, which remains a no-op.
+    FirstOffset = 3,
 }
 
 /// Resolve a segment count on the partition primary before metadata commits
@@ -177,6 +180,7 @@ mod tests {
             SegmentDeleteKind::Query,
             SegmentDeleteKind::Resolved,
             SegmentDeleteKind::Retry,
+            SegmentDeleteKind::FirstOffset,
         ] {
             let mut original = header();
             original.kind = kind;

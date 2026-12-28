@@ -555,6 +555,28 @@ impl ObjectStore for S3Store {
         })
     }
 
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        let request = S3Request {
+            method: Method::DELETE,
+            path: self.object_path(key),
+            query: Vec::new(),
+            headers: vec![if_match(etag)?],
+            payload_sha256: EMPTY_PAYLOAD_SHA256,
+        };
+        let response = self.send(request, &[], cyper::Body::empty()).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let (status, date, error) = read_failure(response).await;
+        let failure = self.failure(status, date, &error, &Subject::Object(key));
+        if matches!(failure, ObjectStoreError::NotFound { .. }) {
+            Ok(())
+        } else {
+            Err(failure)
+        }
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         validate_delete(keys)?;
         let mut outcome = DeleteOutcome::default();
@@ -1069,20 +1091,22 @@ fn put_condition(mode: &PutMode) -> Result<Option<(String, String)>, ObjectStore
     Ok(match mode {
         PutMode::Overwrite => None,
         PutMode::IfAbsent => Some(("if-none-match".to_owned(), "*".to_owned())),
-        PutMode::IfMatch(tag) => {
-            let tag = xml::unquote_etag(tag);
-            if tag.is_empty()
-                || !tag
-                    .bytes()
-                    .all(|byte| byte.is_ascii_graphic() && byte != b'"')
-            {
-                return Err(ObjectStoreError::Malformed(
-                    "invalid S3 object etag".to_owned(),
-                ));
-            }
-            Some(("if-match".to_owned(), format!("\"{tag}\"")))
-        }
+        PutMode::IfMatch(tag) => Some(if_match(tag)?),
     })
+}
+
+fn if_match(tag: &str) -> Result<(String, String), ObjectStoreError> {
+    let tag = xml::unquote_etag(tag);
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+    {
+        return Err(ObjectStoreError::Malformed(
+            "invalid S3 object etag".to_owned(),
+        ));
+    }
+    Ok(("if-match".to_owned(), format!("\"{tag}\"")))
 }
 
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
@@ -1405,6 +1429,20 @@ mod tests {
             .into(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn given_a_stale_etag_when_deleting_if_match_should_send_the_condition_and_report_the_refusal()
+    {
+        let fake = Recorder::start(|_| error_answer(412, "PreconditionFailed"));
+        let store = static_store(&fake.endpoint);
+        assert!(matches!(
+            run(store.delete_if_match("a/b", "old")),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        let [request] = fake.requests().try_into().unwrap();
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.headers["if-match"], "\"old\"");
     }
 
     #[test]
