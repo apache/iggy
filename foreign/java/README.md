@@ -604,7 +604,7 @@ A `commit` of a checkpoint that the reader did not deliver in the current genera
 The server answers an `OnRead` read before it replicates the offset that the read stored, so a failover of the primary can lose that offset (see [Retained TCP operations](#retained-tcp-operations)).
 The value is kept locally, so stores by other members or sessions do not change it, and a partition that leaves and comes back keeps its earlier value until it stores again.
 When the close looks up the stored offset of a partition to move it back and the server holds none, the close empties the value.
-Under `OnRead` the close moves back only the partitions that the reader still reads, so a partition that left the assignment keeps its value. A partition that handed over nothing moves back to the offset before its first batch that was not handed over. When that batch starts at offset 0, the close deletes the stored offset and empties the value.
+Under `OnRead` the close moves back only the partitions that the reader still reads, so a partition that left the assignment keeps its value. A partition that handed over nothing moves back to the offset before its first batch that was not handed over. When that batch starts at offset 0, the close empties the value, and deletes the stored offset when the server holds one.
 A store with an unknown outcome or a cancelled read leaves it unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
 `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
 
