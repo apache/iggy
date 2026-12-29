@@ -15,10 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::mem;
 use std::time::Duration;
 
 use ext_php_rs::{exception::PhpResult, php_class, php_impl, types::Zval};
 use iggy::prelude::{IggyError, PolledMessages as RustPolledMessages};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::client::optional_unsigned;
@@ -28,19 +30,42 @@ use crate::runtime::runtime;
 
 const ENDED: &str = "the poll already ended";
 
+/// Time to wait for the server's one definitive reply after requesting cancellation of an
+/// in-flight binary committing poll before returning control to PHP.
+const COMMITTING_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub type PollTask = JoinHandle<Result<RustPolledMessages, IggyError>>;
 
+enum PollState {
+    Running {
+        task: PollTask,
+        cancel_committing: Option<watch::Sender<bool>>,
+    },
+    /// A batch or error that arrived before or during `cancel()`, kept for one later `wait()`.
+    Finished(Result<RustPolledMessages, IggyError>),
+    Ended,
+}
+
 /// A poll that runs in the background, from `Client::startPollMessages()`. Wait for its batch in
-/// steps, or cancel it. Destroying it cancels the poll.
+/// steps, or cancel it. Destroying it cancels the poll. A finished poll with
+/// `CommitPolicy::onRead()` skips its messages if nobody calls `wait()`.
 #[php_class]
 #[php(name = "Iggy\\PendingPoll")]
 pub struct PendingPoll {
-    task: Option<PollTask>,
+    state: PollState,
 }
 
-impl From<PollTask> for PendingPoll {
-    fn from(task: PollTask) -> Self {
-        Self { task: Some(task) }
+impl PendingPoll {
+    pub(crate) const fn new(
+        task: PollTask,
+        cancel_committing: Option<watch::Sender<bool>>,
+    ) -> Self {
+        Self {
+            state: PollState::Running {
+                task,
+                cancel_committing,
+            },
+        }
     }
 }
 
@@ -49,47 +74,170 @@ impl PendingPoll {
     /// The batch of the poll. Without `timeout_micros`, the call blocks until the poll ends.
     /// With it, the call returns null while the poll still runs. A deferred poll that found no
     /// message in its max wait returns an empty batch. A failed poll throws, and so does a call
-    /// after the batch was returned or the poll was cancelled.
+    /// after the batch was returned or after an aborted poll was cancelled. If `cancel()` ran
+    /// after the poll had already finished (or while a committing reply was already on its way),
+    /// one subsequent `wait()` still returns that batch or throws its error.
     pub fn wait(&mut self, timeout_micros: Option<&Zval>) -> PhpResult<Option<PolledMessages>> {
         let timeout = optional_unsigned::<u64>(timeout_micros, "timeout_micros")?;
-        let task = self.task.as_mut().ok_or_else(|| to_php_exception(ENDED))?;
-        // The timer needs the runtime context, so it is built inside `block_on`.
-        let joined = runtime().block_on(async {
-            match timeout {
-                Some(micros) => tokio::time::timeout(Duration::from_micros(micros), task)
-                    .await
-                    .ok(),
-                None => Some(task.await),
-            }
-        });
-        let Some(joined) = joined else {
-            return Ok(None);
-        };
-        self.task = None;
-        match joined {
-            Ok(polled) => polled
+        match mem::replace(&mut self.state, PollState::Ended) {
+            PollState::Ended => Err(to_php_exception(ENDED)),
+            PollState::Finished(polled) => polled
                 .map(|batch| Some(PolledMessages::from(batch)))
                 .map_err(to_php_exception),
-            Err(error) => Err(to_php_exception(format!("the poll failed: {error}"))),
+            PollState::Running {
+                mut task,
+                cancel_committing,
+            } => {
+                // The timer needs the runtime context, so it is built inside `block_on`.
+                let joined = runtime().block_on(async {
+                    match timeout {
+                        Some(micros) => {
+                            tokio::time::timeout(Duration::from_micros(micros), &mut task)
+                                .await
+                                .ok()
+                        }
+                        None => Some((&mut task).await),
+                    }
+                });
+                let Some(joined) = joined else {
+                    self.state = PollState::Running {
+                        task,
+                        cancel_committing,
+                    };
+                    return Ok(None);
+                };
+                let cancelled = cancel_committing.is_some_and(|signal| *signal.borrow());
+                match joined {
+                    Ok(Err(IggyError::TransientNotAccepted)) if cancelled => {
+                        Err(to_php_exception(ENDED))
+                    }
+                    Ok(polled) => polled
+                        .map(|batch| Some(PolledMessages::from(batch)))
+                        .map_err(to_php_exception),
+                    Err(error) => Err(to_php_exception(format!("the poll failed: {error}"))),
+                }
+            }
         }
     }
 
-    /// Drops the request. A parked deferred poll is then cancelled on the server, and one with
-    /// `CommitPolicy::onRead()` that the server had not answered stores nothing. It returns after
-    /// the request was dropped and does nothing after the poll ended.
+    /// Requests cancellation once. A completed poll keeps its result for one `wait()`.
+    /// On binary transports a parked `onRead()` poll that accepts cancellation stores nothing.
+    /// If the server can still commit, `cancel()` waits up to two seconds for its reply. A later
+    /// `wait()` can still return the batch or report uncertainty until the original poll settles.
+    /// Over HTTP cancellation stops the local wait. The server can still commit the offset.
+    /// If progress is blocked, check the stored offset and use `abandonOperation()` to resume.
     pub fn cancel(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-            // An aborted task drops the request before the join ends.
-            let _cancelled = runtime().block_on(task);
+        let PollState::Running {
+            task,
+            cancel_committing,
+        } = &mut self.state
+        else {
+            return;
+        };
+        if let Some(signal) = cancel_committing
+            && !task.is_finished()
+        {
+            if signal.send_replace(true) {
+                return;
+            }
+            let joined = runtime()
+                .block_on(async { tokio::time::timeout(COMMITTING_CANCEL_TIMEOUT, task).await });
+            if let Ok(result) = joined {
+                self.state = match result {
+                    Ok(Err(IggyError::TransientNotAccepted)) | Err(_) => PollState::Ended,
+                    Ok(polled) => PollState::Finished(polled),
+                };
+            }
+            return;
         }
+        let cancelled = cancel_committing
+            .as_ref()
+            .is_some_and(|signal| *signal.borrow());
+        task.abort();
+        self.state = match runtime().block_on(task) {
+            Ok(Err(IggyError::TransientNotAccepted)) if cancelled => PollState::Ended,
+            Ok(polled) => PollState::Finished(polled),
+            Err(_) => PollState::Ended,
+        };
     }
 }
 
 impl Drop for PendingPoll {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let PollState::Running { task, .. } = &self.state {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use iggy::prelude::PartitionContext;
+
+    use super::*;
+
+    #[test]
+    fn given_finished_poll_when_cancelled_should_preserve_batch_and_error_for_one_wait() {
+        let batch = RustPolledMessages::new(PartitionContext::default(), 0, 5, 0, Vec::new());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let task = runtime().spawn(async move {
+            assert!(done_tx.send(()).is_ok());
+            Ok(batch)
+        });
+        assert!(runtime().block_on(done_rx).is_ok());
+        while !task.is_finished() {
+            runtime().block_on(tokio::task::yield_now());
+        }
+        let mut poll = PendingPoll::new(task, None);
+
+        poll.cancel();
+        poll.cancel();
+        assert!(matches!(poll.state, PollState::Finished(Ok(_))));
+
+        let (err_done_tx, err_done_rx) = tokio::sync::oneshot::channel();
+        let err_task = runtime().spawn(async move {
+            assert!(err_done_tx.send(()).is_ok());
+            Err(IggyError::FetchProgressUncertain(42))
+        });
+        assert!(runtime().block_on(err_done_rx).is_ok());
+        while !err_task.is_finished() {
+            runtime().block_on(tokio::task::yield_now());
+        }
+        let mut err_poll = PendingPoll::new(err_task, None);
+
+        err_poll.cancel();
+        assert!(matches!(
+            err_poll.state,
+            PollState::Finished(Err(IggyError::FetchProgressUncertain(42)))
+        ));
+    }
+
+    #[test]
+    fn given_a_late_committing_reply_when_cancel_times_out_should_keep_the_result_for_wait() {
+        let (cancel, mut request) = watch::channel(false);
+        let (reply, received) = tokio::sync::oneshot::channel();
+        let task = runtime().spawn(async move {
+            request.changed().await.unwrap();
+            received.await.unwrap()
+        });
+        let mut poll = PendingPoll::new(task, Some(cancel));
+        poll.cancel();
+        poll.cancel();
+        let batch = RustPolledMessages::new(PartitionContext::default(), 0, 5, 0, Vec::new());
+        assert!(reply.send(Ok(batch)).is_ok());
+        assert!(poll.wait(None).unwrap().is_some());
+        assert!(matches!(poll.state, PollState::Ended));
+    }
+
+    #[test]
+    fn given_running_non_committing_poll_when_cancelled_should_end_poll() {
+        let task =
+            runtime().spawn(async { pending::<Result<RustPolledMessages, IggyError>>().await });
+        let mut poll = PendingPoll::new(task, None);
+
+        poll.cancel();
+        assert!(matches!(poll.state, PollState::Ended));
     }
 }

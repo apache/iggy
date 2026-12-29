@@ -1417,3 +1417,17 @@ async fn given_two_unverified_owners_when_the_first_probe_stalls_should_share_th
     );
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_no_close_deadline_when_final_probes_start_should_set_the_deadline_for_rewinds() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+    worker.start_catch_up(0, 5, 13, NEW_OWNER, Some(12));
+    let start = Instant::now();
+    worker.resolve_unverified_catch_ups().await;
+    let deadline = *worker.shared.progress.close_deadline.get().unwrap();
+    assert_eq!(deadline, start + crate::clients::reader::CLOSE_BUDGET);
+    assert_eq!(Instant::now(), deadline);
+}

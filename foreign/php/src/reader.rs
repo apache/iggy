@@ -153,7 +153,8 @@ impl PartitionReader {
         Ok(self.open()?.partitions())
     }
 
-    /// Stops the reader. It waits at most until the deadlines of the reads in flight. Under
+    /// Stops the reader. After started seek writes and committing reads settle, final owner
+    /// checks, offset stores, `onRead()` rewinds and group leave share ten seconds. Under
     /// `CommitPolicy::manual()` it commits nothing, and under `CommitPolicy::auto()` it stores the
     /// latest counted position of each partition. A group reader then leaves its group. A second call does nothing, and
     /// every other method of a closed reader throws.

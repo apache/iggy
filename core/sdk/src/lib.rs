@@ -329,3 +329,6 @@ pub mod websocket;
 /// Rust SDK version sent in the login-register version prefix; must be this
 /// crate's version, see `VsrSessionControl::sdk_version`.
 pub(crate) const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[doc(hidden)]
+pub use links::with_committing_cancel;

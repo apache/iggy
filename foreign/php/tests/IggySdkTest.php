@@ -597,6 +597,75 @@ final class IggySdkTest extends TestCase
         }
     }
 
+    #[TestDox('Cancelling a finished background poll keeps its batch or uncertain error for one later wait()')]
+    public function testCancelledFinishedPendingPollPreservesBatchAndUncertainErrorForWait(): void
+    {
+        $client = new_client();
+        $streamName = unique_name('cancel-finished-stream');
+        $topicName = unique_name('cancel-finished-topic');
+        $uncertainStream = unique_name('cancel-uncertain-stream');
+        $uncertainTopic = unique_name('cancel-uncertain-topic');
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName, 1);
+            $client->sendMessages(
+                $streamName,
+                $topicName,
+                0,
+                [new SendMessage('finished-before-cancel'), new SendMessage('second-message')],
+            );
+            $poller = new_client();
+            $poll = $poller->startPollMessages(
+                $streamName,
+                $topicName,
+                0,
+                self::CONSUMER_ID,
+                PollingStrategy::next(),
+                new PollOptions(count: 1, commit: CommitPolicy::onRead()),
+            );
+
+            $stored = read_until(
+                static fn (): ?int => $client->getConsumerOffset($streamName, $topicName, self::CONSUMER_ID, 0)?->stored_offset,
+                0,
+                5.0,
+            );
+            assert_same(0, $stored, 'expected committing background poll to finish and store offset 0');
+
+            $poll->cancel();
+            $poll->cancel();
+            $batch = $poll->wait(micros(self::DEADLINE_SECONDS));
+            assert_instance_of(PolledMessages::class, $batch);
+            assert_same(['finished-before-cancel'], collect_payloads($batch->messages));
+            assert_throws(static fn () => $poll->wait(self::EMPTY_READ_TIMEOUT_MICROS), 'the poll already ended');
+
+            // A committing poll whose disconnect already produced FetchProgressUncertain keeps
+            // that error (with its operation_id) across cancel() so the caller can abandon it.
+            create_stream_and_topic($client, $uncertainStream, $uncertainTopic, 1);
+            $owner = new_client();
+            $owner->pollMessages($uncertainStream, $uncertainTopic, 0, self::CONSUMER_ID, PollingStrategy::next());
+            $lostPoll = $owner->startPollMessages(
+                $uncertainStream,
+                $uncertainTopic,
+                0,
+                self::CONSUMER_ID,
+                PollingStrategy::next(),
+                new PollOptions(max_wait_micros: micros(self::DEADLINE_SECONDS), commit: CommitPolicy::onRead()),
+            );
+            assert_null($lostPoll->wait(self::EMPTY_READ_TIMEOUT_MICROS));
+            $owner->disconnect();
+            $lostPoll->cancel();
+            $lost = assert_throws(static fn () => $lostPoll->wait(micros(self::DEADLINE_SECONDS)));
+            assert_instance_of(PendingOperationException::class, $lost, $lost->getMessage());
+            assert_same(self::FETCH_PROGRESS_UNCERTAIN_CODE, $lost->getCode());
+            assert_same('fetch_progress_uncertain', $lost->kind);
+            assert_true($lost->operation_id !== '', 'expected non-empty operation_id to abandon');
+            $owner->abandonOperation($lost->operation_id);
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+            cleanup_stream_with_topics($client, $uncertainStream, [$uncertainTopic]);
+        }
+    }
+
     #[TestDox('A committing poll cut off by a disconnect blocks its partition until its operation is abandoned')]
     public function testCommittingPollLostToADisconnectBlocksItsPartitionUntilAbandoned(): void
     {
@@ -956,6 +1025,160 @@ final class IggySdkTest extends TestCase
         }
     }
 
+    #[TestDox('LimitIterator does not skip unread messages across consecutive batches')]
+    public function testLimitIteratorDoesNotSkipMessagesAcrossBatches(): void
+    {
+        $client = new_client();
+        $consumerName = unique_name('consumer-limit-iter');
+        $streamName = unique_name('consumer-limit-stream');
+        $topicName = unique_name('consumer-limit-topic');
+        $partitionId = 0;
+        $messages = ['limit-0', 'limit-1', 'limit-2', 'limit-3', 'limit-4', 'limit-5'];
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName);
+            $client->sendMessages(
+                $streamName,
+                $topicName,
+                $partitionId,
+                array_map(static fn (string $payload): SendMessage => new SendMessage($payload), $messages),
+            );
+
+            $consumer = $client->consumerGroup(
+                $consumerName,
+                $streamName,
+                $topicName,
+                PollingStrategy::next(),
+                new PollOptions(
+                    max_wait_micros: micros(1),
+                    commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing)),
+                ),
+            );
+            $iterator = $consumer->iterMessages();
+            $received = [];
+            foreach (new LimitIterator($iterator, 0, 2) as $message) {
+                $received[] = $message->payload();
+            }
+            foreach (new LimitIterator($iterator, 0, 2) as $message) {
+                $received[] = $message->payload();
+            }
+            unset($iterator, $consumer);
+            assert_same(array_slice($messages, 0, 4), $received);
+            assert_same(3, $client->getConsumerOffset($streamName, $topicName, $consumerName, $partitionId, true)?->stored_offset);
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    #[TestDox('Calling next() or valid() before the first foreach does not skip the first message')]
+    public function testNextOrValidBeforeFirstForeachDoesNotSkipFirstMessage(): void
+    {
+        $client = new_client();
+        $streamName = unique_name('consumer-next-before-stream');
+        $topicName = unique_name('consumer-next-before-topic');
+        $partitionId = 0;
+        $messages = ['first-0', 'first-1', 'first-2'];
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName);
+            $client->sendMessages(
+                $streamName,
+                $topicName,
+                $partitionId,
+                array_map(static fn (string $payload): SendMessage => new SendMessage($payload), $messages),
+            );
+
+            $groupNext = unique_name('group-next-before');
+            $consumer = $client->consumerGroup(
+                $groupNext,
+                $streamName,
+                $topicName,
+                PollingStrategy::next(),
+                new PollOptions(
+                    max_wait_micros: micros(1),
+                    commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing)),
+                ),
+            );
+            $iterator = $consumer->iterMessages();
+            $iterator->next();
+            $seenAfterNext = [];
+            foreach ($iterator as $message) {
+                $seenAfterNext[] = $message->payload();
+                break;
+            }
+            $consumer->shutdown();
+            assert_same(['first-0'], $seenAfterNext);
+            assert_same(0, $client->getConsumerOffset($streamName, $topicName, $groupNext, $partitionId, true)?->stored_offset);
+
+            $groupValid = unique_name('group-valid-before');
+            $consumer2 = $client->consumerGroup($groupValid, $streamName, $topicName, PollingStrategy::first());
+            $iterator2 = $consumer2->iterMessages();
+            assert_true($iterator2->valid(), 'valid() must lazily read the first message');
+            $seenAfterValid = [];
+            foreach ($iterator2 as $message) {
+                $seenAfterValid[] = $message->payload();
+                break;
+            }
+            $consumer2->shutdown();
+            assert_same(['first-0'], $seenAfterValid);
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    public function testIteratorProbeDoesNotDeliverOrCommitAnUnseenMessage(): void
+    {
+        $client = new_client();
+        $stream = unique_name('probe-stream');
+        $topic = unique_name('probe-topic');
+        try {
+            create_stream_and_topic($client, $stream, $topic);
+            $client->sendMessages($stream, $topic, 0, [new SendMessage('first'), new SendMessage('second')]);
+            foreach ([
+                CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing)),
+                CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Delivery)),
+                CommitPolicy::onRead(),
+            ] as $policy) {
+                $group = unique_name('probe-group');
+                $consumer = $client->consumerGroup($group, $stream, $topic, PollingStrategy::first(), new PollOptions(commit: $policy));
+                $iterator = $consumer->iterMessages(micros(5));
+                assert_true($iterator->valid());
+                assert_null($consumer->getLastConsumedOffset(0));
+                $consumer->shutdown();
+                assert_null($iterator->current());
+                assert_null($client->getConsumerOffset($stream, $topic, $group, 0, true)?->stored_offset);
+            }
+        } finally {
+            cleanup_stream_with_topics($client, $stream, [$topic]);
+        }
+    }
+
+    public function testIteratorProbeTracksSeekAndSharedProgress(): void
+    {
+        $client = new_client();
+        $stream = unique_name('seek-stream');
+        $topic = unique_name('seek-topic');
+        try {
+            create_stream_and_topic($client, $stream, $topic);
+            $client->sendMessages($stream, $topic, 0, [new SendMessage('first'), new SendMessage('second'), new SendMessage('third')]);
+            $group = unique_name('seek-group');
+            $consumer = $client->consumerGroup($group, $stream, $topic, PollingStrategy::first(),
+                new PollOptions(commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing))));
+            $first = $consumer->iterMessages(micros(5));
+            $other = $consumer->iterMessages(micros(5));
+            assert_true($first->valid());
+            $consumer->seek(0, PollingStrategy::offset(1));
+            $first->rewind();
+            assert_same('second', $first->current()?->payload());
+            assert_same('third', $other->current()?->payload());
+            $first->next();
+            unset($first, $other, $consumer);
+            assert_same(1, $client->getConsumerOffset($stream, $topic, $group, 0, true)?->stored_offset);
+        } finally {
+            cleanup_stream_with_topics($client, $stream, [$topic]);
+        }
+    }
+
     #[TestDox('A message iterator whose read threw holds no message from before the failure')]
     public function testIteratorHoldsNoMessageAfterAFailedRead(): void
     {
@@ -975,17 +1198,117 @@ final class IggySdkTest extends TestCase
             assert_same('failed-read', $iterator->current()?->payload());
             $client->sendMessages($streamName, $topicName, $partitionId, [new SendMessage('callback-trigger')]);
             $heldAfterFailure = 'not called';
-            // The run holds the consumer, so a read of the iterator in its callback throws.
+            // The run holds the consumer, so a lazy read of the iterator in its callback throws.
             $consumer->consumeMessages(
                 static function (ReceiveMessage $message) use ($iterator, &$heldAfterFailure): void {
-                    assert_throws(static fn () => $iterator->next(), 'iterMessages() ' . self::CONSUMER_BUSY);
-                    $heldAfterFailure = $iterator->valid() ? $iterator->current()?->payload() : null;
+                    $iterator->next();
+                    assert_throws(static fn () => $iterator->valid(), 'iterMessages() ' . self::CONSUMER_BUSY);
+                    assert_same(false, $iterator->valid());
+                    $heldAfterFailure = $iterator->current()?->payload();
                 },
                 1,
             );
 
             assert_null($heldAfterFailure);
             $consumer->shutdown();
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    #[TestDox('An SDK call in a shutdown function still works after the time limit ends a failed read')]
+    public function testPingWorksInShutdownFunctionAfterTimeLimitEndsAFailedRead(): void
+    {
+        $client = new_client();
+        $streamName = unique_name('fatal-runtime-stream');
+        $topicName = unique_name('fatal-runtime-topic');
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName);
+            $script = <<<'PHP'
+<?php
+declare(strict_types=1);
+
+use Iggy\Client;
+use Iggy\PollOptions;
+use Iggy\PollingStrategy;
+
+[, $address, $username, $password, $stream, $topic] = $argv;
+
+$client = new Client($address);
+$client->connect();
+$client->loginUser($username, $password);
+$consumer = $client->consumer(
+    'fatal-runtime',
+    $stream,
+    $topic,
+    [0],
+    PollingStrategy::first(),
+    new PollOptions(max_wait_micros: 100_000),
+    polling_retry_interval_micros: 1_000,
+);
+$iterator = $consumer->iterMessages(10_000_000);
+
+register_shutdown_function(static function () use ($client): void {
+    try {
+        $client->ping();
+        echo "AFTER_FATAL_PING=OK\n";
+    } catch (Throwable $error) {
+        echo 'AFTER_FATAL_PING=ERR:' . $error::class . ':' . $error->getMessage() . "\n";
+    }
+});
+
+set_time_limit(10);
+echo "WAITING\n";
+flush();
+
+try {
+    foreach ($iterator as $message) {
+        echo 'GOT=' . $message->payload() . "\n";
+    }
+    echo "LOOP_RETURNED\n";
+} catch (Throwable $error) {
+    echo 'LOOP_THREW=' . $error::class . "\n";
+}
+PHP;
+
+            $triggered = false;
+            $waitingSince = null;
+            $result = run_php_child(
+                $script,
+                [
+                    server_address(),
+                    env_or_default('IGGY_ROOT_USERNAME', 'iggy'),
+                    env_or_default('IGGY_ROOT_PASSWORD', 'iggy'),
+                    $streamName,
+                    $topicName,
+                ],
+                15.0,
+                [],
+                static function (string $stdout, int $pid) use ($client, $streamName, $topicName, &$triggered, &$waitingSince): void {
+                    if ($triggered || !str_contains($stdout, 'WAITING')) {
+                        return;
+                    }
+                    $waitingSince ??= microtime(true);
+                    if (microtime(true) - $waitingSince < 0.15) {
+                        return;
+                    }
+                    $triggered = true;
+                    exec(sprintf('kill -PROF %d 2>/dev/null', $pid));
+                    $client->deleteTopic($streamName, $topicName);
+                },
+            );
+
+            assert_true(!$result['timed_out'], "child timed out:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}");
+            assert_true($triggered, "child did not reach waiting state:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}");
+            assert_true(
+                str_contains($result['stderr'], 'Maximum execution time'),
+                "expected time limit fatal error in stderr, got:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}",
+            );
+            assert_true(
+                str_contains($result['stdout'], 'AFTER_FATAL_PING=OK'),
+                "expected ping() to succeed after fatal error, got:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}",
+            );
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
         }
@@ -1089,6 +1412,85 @@ final class IggySdkTest extends TestCase
             $consumer->shutdown();
             $consumer->shutdown();
             assert_same(0, $consumer->consumeMessages($collect, 1));
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    #[TestDox('A consumer destroyed without shutdown() stores its counted offsets and leaves its group without counting an uncounted message')]
+    public function testConsumerDestroyedWithoutShutdownStoresCountedOffsetsAndLeavesGroup(): void
+    {
+        $client = new_client();
+        $streamName = unique_name('consumer-drop-stream');
+        $topicName = unique_name('consumer-drop-topic');
+        $groupProcessed = unique_name('consumer-drop-group');
+        $groupFailed = unique_name('consumer-drop-failed');
+        $partitionId = 0;
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName);
+            $messages = array_map(
+                static fn (int $index): SendMessage => new SendMessage("drop-{$index}"),
+                range(0, 9),
+            );
+            $client->sendMessages($streamName, $topicName, $partitionId, $messages);
+
+            $consumer = $client->consumerGroup(
+                $groupProcessed,
+                $streamName,
+                $topicName,
+                PollingStrategy::next(),
+                new PollOptions(
+                    max_wait_micros: micros(1),
+                    commit: CommitPolicy::auto(new AutoCommit(every: CommitEvery::messages(5))),
+                ),
+            );
+            $seen = [];
+            $consumer->consumeMessages(
+                static function (ReceiveMessage $message) use (&$seen): void {
+                    $seen[] = $message->offset();
+                },
+                5,
+                micros(self::DEADLINE_SECONDS),
+            );
+            assert_same([0, 1, 2, 3, 4], $seen);
+            unset($consumer);
+
+            assert_same(
+                4,
+                $client->getConsumerOffset($streamName, $topicName, $groupProcessed, $partitionId, true)?->stored_offset,
+            );
+            assert_same(0, $client->getConsumerGroup($streamName, $topicName, $groupProcessed)?->members_count);
+
+            $failedConsumer = $client->consumerGroup(
+                $groupFailed,
+                $streamName,
+                $topicName,
+                PollingStrategy::next(),
+                new PollOptions(
+                    max_wait_micros: micros(1),
+                    commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing)),
+                ),
+            );
+            assert_throws(
+                static fn () => $failedConsumer->consumeMessages(
+                    static function (ReceiveMessage $message): void {
+                        if ($message->offset() === 2) {
+                            throw new RuntimeException('stop on offset 2');
+                        }
+                    },
+                    5,
+                    micros(self::DEADLINE_SECONDS),
+                ),
+                'stop on offset 2',
+            );
+            unset($failedConsumer);
+
+            assert_same(
+                1,
+                $client->getConsumerOffset($streamName, $topicName, $groupFailed, $partitionId, true)?->stored_offset,
+            );
+            assert_same(0, $client->getConsumerGroup($streamName, $topicName, $groupFailed)?->members_count);
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
         }
@@ -1200,6 +1602,100 @@ final class IggySdkTest extends TestCase
         }
     }
 
+    #[TestDox('Consumer shutdown() succeeds in a shutdown function after a PHP fatal error in the consumeMessages() callback')]
+    public function testConsumerShutdownSucceedsAfterFatalErrorInConsumeMessagesCallback(): void
+    {
+        $client = new_client();
+        $consumerName = unique_name('fatal-callback-group');
+        $streamName = unique_name('fatal-callback-stream');
+        $topicName = unique_name('fatal-callback-topic');
+
+        try {
+            create_stream_and_topic($client, $streamName, $topicName);
+            $client->sendMessages(
+                $streamName,
+                $topicName,
+                0,
+                [new SendMessage('m0'), new SendMessage('m1'), new SendMessage('m2')],
+            );
+
+            $script = <<<'PHP'
+<?php
+declare(strict_types=1);
+
+use Iggy\AutoCommit;
+use Iggy\Client;
+use Iggy\CommitAfter;
+use Iggy\CommitPolicy;
+use Iggy\PollOptions;
+use Iggy\PollingStrategy;
+use Iggy\ReceiveMessage;
+
+[, $address, $username, $password, $stream, $topic, $group] = $argv;
+
+$client = new Client($address);
+$client->connect();
+$client->loginUser($username, $password);
+$consumer = $client->consumerGroup(
+    $group,
+    $stream,
+    $topic,
+    PollingStrategy::next(),
+    poll_options: new PollOptions(
+        max_wait_micros: 100_000,
+        commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing)),
+    ),
+);
+
+register_shutdown_function(static function () use ($consumer): void {
+    try {
+        $consumer->shutdown();
+        echo "SHUTDOWN=OK\n";
+    } catch (Throwable $error) {
+        echo 'SHUTDOWN=ERR:' . $error::class . ':' . $error->getMessage() . "\n";
+    }
+});
+
+$consumer->consumeMessages(
+    static function (ReceiveMessage $message): void {
+        if ($message->offset() === 2) {
+            trigger_error('fatal in callback', E_USER_ERROR);
+        }
+    },
+    3,
+    5_000_000,
+);
+PHP;
+
+            $result = run_php_child(
+                $script,
+                [
+                    server_address(),
+                    env_or_default('IGGY_ROOT_USERNAME', 'iggy'),
+                    env_or_default('IGGY_ROOT_PASSWORD', 'iggy'),
+                    $streamName,
+                    $topicName,
+                    $consumerName,
+                ],
+                15.0,
+            );
+
+            assert_true(!$result['timed_out'], "child timed out:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}");
+            assert_true(
+                str_contains($result['stderr'], 'fatal in callback'),
+                "expected E_USER_ERROR in stderr, got:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}",
+            );
+            assert_true(
+                str_contains($result['stdout'], 'SHUTDOWN=OK'),
+                "expected shutdown() to succeed after fatal error in callback, got:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}",
+            );
+            assert_same(0, $client->getConsumerGroup($streamName, $topicName, $consumerName)?->members_count);
+            assert_same(1, $client->getConsumerOffset($streamName, $topicName, $consumerName, 0, true)?->stored_offset);
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
     #[TestDox('A consumeMessages() callback can commit, and its calls that need the consumer alone throw')]
     public function testConsumeMessagesCallbackCommitsButCannotSeek(): void
     {
@@ -1292,6 +1788,160 @@ final class IggySdkTest extends TestCase
             assert_throws(static fn () => $reader->next(), 'the reader is closed');
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    #[TestDox('PartitionReader::close() ends within its 10 second budget when the server stops answering')]
+    public function testReaderCloseEndsWithinBudgetWhenServerStopsAnswering(): void
+    {
+        $admin = new_client();
+        $streamName = unique_name('close-budget-stream');
+        $topicName = unique_name('close-budget-topic');
+        $groupName = unique_name('close-budget-group');
+        $freezeFile = tempnam(sys_get_temp_dir(), 'iggy-proxy-freeze-');
+        assert_true($freezeFile !== false, 'failed to create freeze control file');
+        @unlink($freezeFile);
+
+        $proxyScript = <<<'PHP'
+<?php
+declare(strict_types=1);
+
+[, $target, $freezeFile] = $argv;
+$server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+if ($server === false) {
+    fwrite(STDERR, "listen failed: {$errstr}\n");
+    exit(1);
+}
+stream_set_blocking($server, false);
+$bound = stream_socket_get_name($server, false);
+echo "PROXY_ADDR={$bound}\n";
+flush();
+
+$pairs = [];
+while (true) {
+    $accepted = @stream_socket_accept($server, 0);
+    if (is_resource($accepted)) {
+        $upstream = @stream_socket_client("tcp://{$target}", $errno, $errstr, 5.0);
+        if (is_resource($upstream)) {
+            stream_set_blocking($accepted, false);
+            stream_set_blocking($upstream, false);
+            $pairs[] = [$accepted, $upstream];
+        } else {
+            fclose($accepted);
+        }
+    }
+    $frozen = file_exists($freezeFile);
+    $read = [$server];
+    if (!$frozen) {
+        foreach ($pairs as [$clientSock, $upSock]) {
+            $read[] = $clientSock;
+            $read[] = $upSock;
+        }
+    }
+    $write = null;
+    $except = null;
+    @stream_select($read, $write, $except, 0, 20_000);
+    if ($frozen) {
+        continue;
+    }
+    foreach ($pairs as $index => [$clientSock, $upSock]) {
+        foreach ([[$clientSock, $upSock], [$upSock, $clientSock]] as [$from, $to]) {
+            if (!in_array($from, $read, true)) {
+                continue;
+            }
+            $data = @fread($from, 65536);
+            if ($data === '' || $data === false) {
+                if (feof($from)) {
+                    @fclose($clientSock);
+                    @fclose($upSock);
+                    unset($pairs[$index]);
+                    break;
+                }
+                continue;
+            }
+            $remaining = $data;
+            while ($remaining !== '') {
+                $written = @fwrite($to, $remaining);
+                if ($written === false || $written === 0) {
+                    break;
+                }
+                $remaining = substr($remaining, $written);
+            }
+        }
+    }
+}
+PHP;
+
+        $proxy = start_php_child($proxyScript, [server_address(), $freezeFile]);
+        try {
+            $proxyAddress = null;
+            $proxyStdout = '';
+            $deadline = microtime(true) + 5.0;
+            while (microtime(true) < $deadline) {
+                $chunk = stream_get_contents($proxy['stdout']);
+                if ($chunk !== false && $chunk !== '') {
+                    $proxyStdout .= $chunk;
+                    if (preg_match('/PROXY_ADDR=([^\s]+)/', $proxyStdout, $matches) === 1) {
+                        $proxyAddress = $matches[1];
+                        break;
+                    }
+                }
+                usleep(10_000);
+            }
+            assert_not_null($proxyAddress, "proxy did not report listen address: {$proxyStdout}");
+
+            create_stream_and_topic($admin, $streamName, $topicName, 2);
+            foreach ([0, 1] as $partitionId) {
+                $admin->sendMessages(
+                    $streamName,
+                    $topicName,
+                    $partitionId,
+                    array_map(
+                        static fn (int $index): SendMessage => new SendMessage("p{$partitionId}-m{$index}"),
+                        range(0, 199),
+                    ),
+                );
+            }
+            $admin->createConsumerGroup($streamName, $topicName, $groupName);
+
+            $client = new IggyClient($proxyAddress);
+            $client->connect();
+            $client->loginUser(
+                env_or_default('IGGY_ROOT_USERNAME', 'iggy'),
+                env_or_default('IGGY_ROOT_PASSWORD', 'iggy'),
+            );
+            $reader = $client->groupReader(
+                $streamName,
+                $topicName,
+                $groupName,
+                PollingStrategy::first(),
+                new PollOptions(
+                    count: 4,
+                    commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Delivery)),
+                ),
+            );
+
+            $seenPartitions = [];
+            while (count($seenPartitions) < 2) {
+                $batch = $reader->next(micros(self::DEADLINE_SECONDS));
+                assert_not_null($batch);
+                $seenPartitions[$batch->partition_id] = true;
+            }
+
+            touch($freezeFile);
+            $started = microtime(true);
+            $error = assert_throws(static fn () => $reader->close());
+            $elapsed = microtime(true) - $started;
+
+            assert_true(
+                $elapsed <= 13.0,
+                sprintf('close() exceeded the 10 s budget: took %.2fs (%s)', $elapsed, $error->getMessage()),
+            );
+        } finally {
+            proc_terminate($proxy['process'], 9);
+            finish_php_child($proxy, 2.0);
+            @unlink($freezeFile);
+            cleanup_stream_with_topics($admin, $streamName, [$topicName]);
         }
     }
 
@@ -1525,6 +2175,51 @@ final class IggySdkTest extends TestCase
             }
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
+    #[TestDox('PartitionReader::seek() over HTTP with CommitPolicy::onRead() ends at the 10 second write deadline')]
+    public function testReaderSeekOverHttpWithOnReadEndsAtWriteDeadline(): void
+    {
+        $admin = new_client();
+        $httpClient = new_transport_client('http');
+        $readerName = unique_name('http-seek-deadline');
+        $streamName = unique_name('http-seek-stream');
+        $topicName = unique_name('http-seek-topic');
+        $partitionId = 0;
+
+        try {
+            create_stream_and_topic($admin, $streamName, $topicName);
+            $admin->sendMessages($streamName, $topicName, $partitionId, [new SendMessage('m0')]);
+            $reader = $httpClient->reader(
+                $streamName,
+                $topicName,
+                $readerName,
+                [$partitionId],
+                PollingStrategy::offset(0),
+                new PollOptions(count: 1, max_wait_micros: micros(15), commit: CommitPolicy::onRead()),
+            );
+            try {
+                assert_not_null($reader->next(micros(5)), 'first message must arrive before the idle poll');
+                assert_null($reader->next(micros(1)), 'empty partition must return null at next() timeout');
+
+                $started = microtime(true);
+                $error = assert_throws(static fn () => $reader->seek($partitionId, PollingStrategy::offset(1)));
+                $elapsed = microtime(true) - $started;
+
+                assert_true(
+                    !$error instanceof PendingOperationException,
+                    'timed-out wait before any write must not report OperationUncertain',
+                );
+                assert_true(
+                    $elapsed <= 12.0,
+                    sprintf('seek() waited %.2fs instead of ending at the 10 s deadline', $elapsed),
+                );
+            } finally {
+                $reader->close();
+            }
+        } finally {
+            cleanup_stream_with_topics($admin, $streamName, [$topicName]);
         }
     }
 

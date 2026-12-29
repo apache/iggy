@@ -91,6 +91,15 @@ tokio::task_local! {
     pub(crate) static CANCEL_COMMITTING: watch::Receiver<bool>;
 }
 
+/// Runs `future` under a committing-cancel signal so cancelling a parked committing poll sends
+/// its cancel frame and still receives the server's one definitive reply.
+pub fn with_committing_cancel<F: Future>(
+    cancel: watch::Receiver<bool>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CANCEL_COMMITTING.scope(cancel, future)
+}
+
 /// Resolves once the committing reads of this task are to cancel. Never without the signal.
 pub async fn committing_cancelled() {
     let Ok(mut cancel) = CANCEL_COMMITTING.try_with(Clone::clone) else {

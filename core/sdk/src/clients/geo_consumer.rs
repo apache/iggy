@@ -303,7 +303,7 @@ pub struct IggyGeoConsumer {
     ready: Arc<ReadyLogs>,
     next_key: u64,
     /// The key of the log that yielded the last message.
-    last_yielded: Option<u64>,
+    last_yielded: Option<(u64, Checkpoint)>,
     search: Option<BoxFuture<'static, Result<Listing, IggyError>>>,
     next_search: Option<Pin<Box<Sleep>>>,
     /// The consumers of shadow topics that are joining their groups.
@@ -642,7 +642,7 @@ impl IggyGeoConsumer {
     /// Under `CommitAfter::Processing`, the message that the consumer yielded last counts once
     /// the consumer is polled again, also when its log does not get the first turn.
     fn count_uncounted(&mut self) {
-        if let Some(key) = self.last_yielded.take()
+        if let Some((key, _)) = self.last_yielded.take()
             && let Some(log) = self.logs.iter_mut().find(|log| log.key == key)
         {
             log.consumer.count_uncounted();
@@ -651,7 +651,7 @@ impl IggyGeoConsumer {
 
     fn remove_log(&mut self, index: usize) -> Log {
         let log = self.logs.remove(index);
-        if self.last_yielded == Some(log.key) {
+        if self.last_yielded.is_some_and(|(key, _)| key == log.key) {
             self.last_yielded = None;
         }
         let _: Option<GeoReadError> = self.missing.remove(&log.key);
@@ -938,10 +938,11 @@ impl IggyGeoConsumer {
 
     /// Polls the logs that woke, in turn order, and returns the first message or error. A log
     /// that yields goes to the end of the turn order.
-    fn poll_logs(
+    fn poll_logs<T>(
         &mut self,
         cx: &Context<'_>,
-    ) -> Poll<Option<Result<GeoReceivedMessage, GeoReadError>>> {
+        poll: impl Fn(&mut dyn LogConsumer, &GeoOrigin, &mut Context<'_>) -> LogPoll<T>,
+    ) -> Poll<Option<Result<T, GeoReadError>>> {
         self.ready.task.register(cx.waker());
         let mut retried = Vec::new();
         let mut deferred = Vec::new();
@@ -962,14 +963,17 @@ impl IggyGeoConsumer {
             log.wake.queued.store(false, Ordering::SeqCst);
             log.wake.paused.store(false, Ordering::SeqCst);
             let mut log_cx = Context::from_waker(&log.waker);
-            match log.consumer.poll_next_unpin(&mut log_cx) {
+            match poll(log.consumer.as_mut(), &log.origin, &mut log_cx) {
                 Poll::Pending => *self.demanded.get_mut() |= self.commits_on_read,
-                Poll::Ready(Some(Ok(received))) => {
-                    // A ready poll leaves no wake behind.
-                    log.wake.enqueue();
-                    self.last_yielded = Some(key);
-                    let received = GeoReceivedMessage::new(received, log.origin.clone());
-                    break Poll::Ready(Some(Ok(received)));
+                Poll::Ready(Some(Ok((item, checkpoint)))) => {
+                    if let Some(checkpoint) = checkpoint {
+                        log.wake.enqueue();
+                        self.last_yielded = Some((key, checkpoint));
+                    } else {
+                        // A probe leaves the next turn with the same log.
+                        log.wake.enqueue_first();
+                    }
+                    break Poll::Ready(Some(Ok(item)));
                 }
                 Poll::Ready(Some(Err(error))) => {
                     let error = GeoReadError::of_log(log, error);
@@ -1027,11 +1031,11 @@ impl IggyGeoConsumer {
         resumed
     }
 
-    fn poll_item(
+    fn poll_item<T>(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<GeoReceivedMessage, GeoReadError>>> {
-        self.count_uncounted();
+        poll: impl Fn(&mut dyn LogConsumer, &GeoOrigin, &mut Context<'_>) -> LogPoll<T>,
+    ) -> Poll<Option<Result<T, GeoReadError>>> {
         self.poll_search(cx);
         self.poll_joins(cx);
         self.poll_checks(cx);
@@ -1039,7 +1043,34 @@ impl IggyGeoConsumer {
         if let Some(error) = self.errors.pop_front() {
             return Poll::Ready(Some(Err(error)));
         }
-        self.poll_logs(cx)
+        self.poll_logs(cx, poll)
+    }
+
+    /// Waits for a message without handing it over. Call end_wait if the wait is cancelled.
+    #[doc(hidden)]
+    pub async fn has_next_message(&mut self) -> Option<Result<(), GeoReadError>> {
+        if !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        let result = poll_fn(|cx| {
+            self.poll_item(cx, |consumer, _, log_cx| {
+                consumer.poll_available(log_cx).map_ok(|()| ((), None))
+            })
+        })
+        .await;
+        self.pause_logs();
+        result
+    }
+
+    /// Counts a message only if it is still the last item handed out.
+    #[doc(hidden)]
+    pub fn finish_message(&mut self, checkpoint: Checkpoint) {
+        if self
+            .last_yielded
+            .is_some_and(|(_, pending)| pending == checkpoint)
+        {
+            self.count_uncounted();
+        }
     }
 
     /// Queues each log whose reads commit and wait for a poll, because the next poll has to ask
@@ -1105,7 +1136,16 @@ impl Stream for IggyGeoConsumer {
                 ))));
             }
         }
-        let item = consumer.poll_item(cx);
+        consumer.count_uncounted();
+        let item = consumer.poll_item(cx, |log, origin, log_cx| {
+            log.poll_next_unpin(log_cx).map_ok(|received| {
+                let checkpoint = received.checkpoint();
+                (
+                    GeoReceivedMessage::new(received, origin.clone()),
+                    Some(checkpoint),
+                )
+            })
+        });
         if item.is_ready() {
             consumer.pause_logs();
         }
@@ -1138,6 +1178,8 @@ impl Drop for GeoRead<'_> {
         }
     }
 }
+
+type LogPoll<T> = Poll<Option<Result<(T, Option<Checkpoint>), ReadError>>>;
 
 /// One topic that the geo consumer reads, through its own consumer.
 struct Log {
@@ -1349,6 +1391,7 @@ pub(crate) trait LogConsumer:
         partition: u32,
         start: PollingStrategy,
     ) -> BoxFuture<'_, Result<(), IggyError>>;
+    fn poll_available(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(), ReadError>>>;
     fn count_uncounted(&mut self);
     /// As [`IggyConsumer::end_wait`].
     fn end_wait(&self) -> bool;
@@ -1432,6 +1475,10 @@ impl LogConsumer for IggyConsumer {
         start: PollingStrategy,
     ) -> BoxFuture<'_, Result<(), IggyError>> {
         Self::seek(self, partition, start).boxed()
+    }
+
+    fn poll_available(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(), ReadError>>> {
+        Self::poll_available(self, cx)
     }
 
     fn count_uncounted(&mut self) {
