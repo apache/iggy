@@ -554,19 +554,70 @@ where
             return true;
         }
         let capacity = self.retry_capacity(table);
-        let pipeline = self.pipeline.borrow();
-        // Queue lengths bound distinct reservations without scanning either queue.
-        if pipeline.len() + pipeline.request_queue_len() < capacity.saturating_sub(table.count()) {
+        {
+            let pipeline = self.pipeline.borrow();
+            // Queue lengths bound distinct reservations without scanning either queue.
+            if pipeline.len() + pipeline.request_queue_len()
+                < capacity.saturating_sub(table.count())
+            {
+                return true;
+            }
+        }
+        self.retry_slots(table).admit(table, client)
+    }
+
+    /// The slots of retry protection that the requests in either queue
+    /// reserve, beside those of `table`, for a caller that predicts which of
+    /// the requests that reach the queues later get one.
+    #[must_use]
+    pub fn retry_slots(&self, table: &crate::ClientTable) -> RetrySlots {
+        let capacity = self.retry_capacity(table);
+        let reserved = self
+            .pipeline
+            .borrow()
+            .pending_client_ids()
+            .filter(|candidate| RetrySlots::reserves(table, *candidate))
+            .collect();
+        RetrySlots { capacity, reserved }
+    }
+}
+
+/// The slots of retry protection of a client table and the clients that hold
+/// a reservation of one, see [`VsrConsensus::retry_slots`].
+#[derive(Debug, Clone)]
+pub struct RetrySlots {
+    capacity: usize,
+    reserved: HashSet<u128>,
+}
+
+impl RetrySlots {
+    /// Whether a new request of `client` gets retry protection from
+    /// `table`, as [`VsrConsensus::has_retry_capacity`] decides it once the
+    /// requests that took a slot here are queued. One that gets it keeps its
+    /// reservation here, so the next client finds that slot taken.
+    pub fn admit(&mut self, table: &crate::ClientTable, client: u128) -> bool {
+        if table.contains(client)
+            || message_bus::is_auto_commit_client(client)
+            || self.reserved.contains(&client)
+        {
             return true;
         }
-        let pending: HashSet<_> = pipeline
-            .pending_client_ids()
-            .filter(|candidate| match ClientKind::of(*candidate) {
-                ClientKind::Reserved | ClientKind::Shared => false,
-                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
-            })
-            .collect();
-        pending.contains(&client) || table.count() + pending.len() < capacity
+        if table.count() + self.reserved.len() >= self.capacity {
+            return false;
+        }
+        if Self::reserves(table, client) {
+            let _: bool = self.reserved.insert(client);
+        }
+        true
+    }
+
+    /// Whether a queued request of `client` holds a slot that `table` does
+    /// not hold already.
+    fn reserves(table: &crate::ClientTable, client: u128) -> bool {
+        match ClientKind::of(client) {
+            ClientKind::Reserved | ClientKind::Shared => false,
+            ClientKind::External | ClientKind::Completion => !table.contains(client),
+        }
     }
 }
 

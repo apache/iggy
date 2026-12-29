@@ -650,34 +650,46 @@ where
     /// no offset.
     #[must_use]
     pub fn send_forecast(&self) -> SendForecast {
-        let queued: Vec<BatchHeader> = self.consensus.with_pipeline(|pipeline| {
-            pipeline
+        let mut forecast = SendForecast::starting_at(self.mint_frontier());
+        self.consensus.with_pipeline(|pipeline| {
+            let queued = pipeline
                 .pending_requests()
                 .filter(|entry| entry.message.header().operation == Operation::SendMessages)
-                .filter_map(|entry| stored_header(entry.message.body()).ok())
-                .collect()
+                .filter_map(|entry| stored_header(entry.message.body()).ok());
+            for batch in queued {
+                let _: Option<ProducerAdmission> = forecast
+                    .take(&batch, &self.producers, || self.uncommitted_batches())
+                    .ok();
+            }
         });
-        let mut forecast = SendForecast::starting_at(self.mint_frontier());
-        for batch in &queued {
-            let _: Option<ProducerAdmission> = self.forecast_send(&mut forecast, batch).ok();
-        }
         forecast
     }
 
-    /// Fold `batch`, the header of a send that reaches the partition after
-    /// the sends of `forecast`, into it, and return the admission that the
-    /// producer check of its promotion gives it, see
-    /// [`Self::answer_to_producer_check`].
+    /// Fold in the send of `header` and `batch`, a send of the node's upload
+    /// path that reaches the partition after the sends of `forecast`, and
+    /// return the admission that the producer check of its promotion gives
+    /// it, see [`Self::answer_to_producer_check`].
     ///
     /// # Errors
-    /// The error that the producer check refuses the send with while this
-    /// replica cannot read an uncommitted prepare.
+    /// [`IggyError::TransientNotAccepted`] for a send whose client gets no
+    /// slot of retry protection once the sends of `forecast` took theirs, as
+    /// admission refuses it, and for a batch of an epoch older than one that
+    /// only the staged sends of `forecast` carry. The error that the producer
+    /// check refuses the send with while this replica cannot read an
+    /// uncommitted prepare.
     pub fn forecast_send(
         &self,
         forecast: &mut SendForecast,
+        header: &RoutedRequestHeader,
         batch: &BatchHeader,
     ) -> Result<ProducerAdmission, IggyError> {
-        forecast.take(batch, &self.producers, || self.uncommitted_batches())
+        if !forecast
+            .retry_slots(|| self.consensus.retry_slots(&self.dedup))
+            .admit(&self.dedup, header.client)
+        {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        forecast.take_staged(batch, &self.producers, || self.uncommitted_batches())
     }
 
     /// The committed state of `producer_id` with its uncommitted batches

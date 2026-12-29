@@ -53,18 +53,23 @@
 //! refuses leaves its messages in the object with nothing that names them.
 //! Each object claims the offsets its batches are expected to take, from
 //! what the partition minted and holds queued when the object is sealed and
-//! from the sends that wait here ahead of them, each put through the
-//! producer check that the partition runs when it prepares a send, so a send
-//! that check refuses, such as one that skips a batch of its producer,
+//! from the sends that wait here ahead of them, each put through the checks
+//! that the partition runs on a send: whether its client gets a slot of
+//! retry protection when the partition admits it, after the clients of the
+//! sends ahead took theirs, and the producer check when it prepares it. So a
+//! send those checks refuse, such as one that skips a batch of its producer,
 //! counts in no claim. The seal puts the sends of its own object through the
-//! same check and answers the ones it refuses as the partition would, so no
-//! object holds them and shifts the claims of the batches behind them. A
-//! send known to be a copy goes into no object either: it is answered at
-//! once, as its partition answers a copy, or as not known to have committed
-//! while the first copy waits here. Nor does a send whose client has an
-//! earlier request that is not answered, in the partition or here, which is
-//! refused at once, as the partition takes one request of a client at a
-//! time.
+//! same checks and answers the ones they refuse as the partition would, so
+//! no object holds them and shifts the claims of the batches behind them. A
+//! batch of an epoch older than one that only a send waiting here carries is
+//! answered as not accepted instead of fenced, as the object of that send
+//! can still fail. A send known to be a copy goes into no object either: it
+//! is answered at once, as its partition answers a copy, or as not known to
+//! have committed while the first copy waits here. Nor does a send whose
+//! client has an earlier request that is not answered, in the partition or
+//! here, which is refused at once, as the partition takes one request of a
+//! client at a time. A partition in a drain or with an open cut takes no
+//! send here, but a copy of one it holds still gets its answer.
 //!
 //! An object describes itself: its index names the partition of each batch,
 //! and carries the proof rows of the batches that the partitions this shard
@@ -115,7 +120,6 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{MessageBus, is_auto_commit_client};
 use metadata::impls::metadata::StreamsFrontend;
-use partitions::producer_state::ProducerAdmission;
 use partitions::{
     FreshObjectUploader, FreshProofs, FreshUploadOutcome, IggyPartition, RebuiltProofs,
 };
@@ -1459,10 +1463,10 @@ where
                     .copied()
                     .collect()
             });
-        let (first_offset, sealed) = if sending.contains(&namespace) && takes_placed_sends {
+        let first_offset = if sending.contains(&namespace) && takes_placed_sends {
             self.forecast_staged(partition, namespace, sequence)
         } else {
-            (0, 0)
+            None
         };
         let more_proofs = |next_to_seal: u64| {
             partition.proves_placed_batches()
@@ -1470,12 +1474,12 @@ where
                     .fresh_proofs()
                     .is_some_and(|proofs| proofs.rows_from(next_to_seal).next().is_some())
         };
-        if sealed == 0 && proof_rows.is_empty() {
+        if first_offset.is_none() && proof_rows.is_empty() {
             return (None, more_proofs(cursor.next_to_seal));
         }
         // Predicted again at each seal, so a send that the partition did not
         // take, whenever and wherever it was refused, counts in no later claim.
-        let claimed_first_offset = if sealed > 0 { first_offset } else { 0 };
+        let claimed_first_offset = first_offset.unwrap_or(0);
         if let Some(last) = proof_rows.last() {
             cursor.next_to_seal = last
                 .base_offset
@@ -1495,25 +1499,25 @@ where
     }
 
     /// Where the batches of the sends of `namespace` in the object
-    /// `sequence` start, and their messages. Ahead of them, `partition`
-    /// takes the sends that wait in its request queue, and then those of
-    /// earlier objects, each but the ones its producer check refuses when
-    /// the partition prepares it. Those take no offset, so counting them
-    /// would leave this object claiming the offsets of a later one.
+    /// `sequence` start, `None` when the partition takes none of them. Ahead
+    /// of them, `partition` takes the sends that wait in its request queue,
+    /// and then those of earlier objects, each but the ones it refuses: for
+    /// want of a slot of retry protection when it admits the send, or by its
+    /// producer check when it prepares it. Those take no offset, so counting
+    /// them would leave this object claiming the offsets of a later one.
     ///
-    /// The sends of the object go through the same check, and the ones it
-    /// refuses are answered here as the partition would answer them and
-    /// leave the object: sealed in it, each would shift the offsets that the
-    /// object claims for the batches behind it.
+    /// The sends of the object go through the same checks, and the ones they
+    /// refuse are answered here as the partition would answer them and leave
+    /// the object: sealed in it, each would shift the offsets that the object
+    /// claims for the batches behind it.
     fn forecast_staged(
         &self,
         partition: &IggyPartition<B, SB>,
         namespace: IggyNamespace,
         sequence: u64,
-    ) -> (u64, u64) {
+    ) -> Option<u64> {
         let mut forecast = partition.send_forecast();
         let mut first_offset = None;
-        let mut sealed = 0;
         let mut refused = Vec::new();
         for (position, send) in self
             .fresh_writes
@@ -1524,49 +1528,60 @@ where
             .flatten()
             .enumerate()
         {
+            let offset = forecast.next_offset();
+            let admission =
+                partition.forecast_send(&mut forecast, send.request.header(), &send.batch);
             if send.object != sequence {
-                let _: Option<ProducerAdmission> =
-                    partition.forecast_send(&mut forecast, &send.batch).ok();
                 continue;
             }
-            let _: &mut u64 = first_offset.get_or_insert_with(|| forecast.next_offset());
-            let admission = partition.forecast_send(&mut forecast, &send.batch);
             match partition.answer_to_producer_check(send.request.header(), admission) {
                 Some(answer) => refused.push((position, answer)),
-                None => sealed += u64::from(send.batch.message_count),
+                None => {
+                    let _: &mut u64 = first_offset.get_or_insert(offset);
+                }
             }
         }
         self.answer_refused_sends(namespace, refused);
-        (
-            first_offset.unwrap_or_else(|| forecast.next_offset()),
-            sealed,
-        )
+        first_offset
     }
 
     /// Answer the staged sends of `namespace` at the `refused` positions of
-    /// its queue, each with the answer its partition would give it, as the
-    /// partition never takes them.
+    /// its queue, in ascending order, each with the answer its partition
+    /// would give it, as the partition never takes them. The others keep
+    /// their order.
     fn answer_refused_sends(
         &self,
         namespace: IggyNamespace,
         refused: Vec<(usize, Message<ReplyHeader>)>,
     ) {
-        for (position, answer) in refused.into_iter().rev() {
-            let send = self
-                .fresh_writes
-                .staged
-                .borrow_mut()
-                .get_mut(&namespace)
-                .and_then(|queue| queue.remove(position));
-            let Some(send) = send else {
-                continue;
+        let Some(&(first, _)) = refused.first() else {
+            return;
+        };
+        let answered = {
+            let mut staged = self.fresh_writes.staged.borrow_mut();
+            let Some(queue) = staged.get_mut(&namespace) else {
+                return;
             };
+            let mut refused = refused.into_iter().peekable();
+            let mut answered = Vec::with_capacity(refused.len());
+            for (position, send) in (first..).zip(queue.split_off(first)) {
+                match refused.next_if(|(at, _)| *at == position) {
+                    Some((_, answer)) => answered.push((send, answer)),
+                    None => queue.push_back(send),
+                }
+            }
+            answered
+        };
+        for (send, answer) in answered {
             self.release_staged_send(namespace, send.bytes);
             self.forget_staged_send(
                 namespace,
                 send.object_id,
                 SendIdentity::all_of(send.request.header(), &send.batch),
             );
+            if answer.header().status == IggyError::TransientNotAccepted.as_code() {
+                self.metrics.record_fresh_send_denied();
+            }
             // A producer that stopped waiting has no use for the answer.
             let _: Option<()> = send.reply.try_send(Some(answer.into_generic())).ok();
         }

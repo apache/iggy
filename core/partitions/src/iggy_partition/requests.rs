@@ -389,10 +389,10 @@ where
         self.looks_for_copies_of(message).then_some(answer)
     }
 
-    /// The answer that the producer check at the promotion of a send gives
-    /// it when its batch gets `admission`, as [`Self::forecast_send`] tells
-    /// it for a send that the partition has yet to take. `None` for a batch
-    /// that the partition appends.
+    /// The answer that the partition gives a send that it has yet to take
+    /// when [`Self::forecast_send`] tells `admission` for it: the refusal of
+    /// its admission or of the producer check at its promotion, or the
+    /// committed copy. `None` for a batch that the partition appends.
     #[must_use]
     pub fn answer_to_producer_check(
         &self,

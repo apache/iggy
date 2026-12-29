@@ -23,6 +23,7 @@
 //! against the committed table and the uncommitted prepares in its journal.
 //! Every replica records a committed batch in op order, so the tables agree.
 
+use consensus::RetrySlots;
 use iggy_binary_protocol::batch::{BatchHeader, BatchProducer};
 use iggy_common::IggyError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,6 +339,14 @@ impl InFlightProducer {
         self.uncommitted = (self.uncommitted + 1).min(PRODUCER_BATCHES_RETAINED);
     }
 
+    /// The epoch of the producer, `None` before its first batch.
+    const fn epoch(&self) -> Option<u16> {
+        match &self.entry {
+            Some(entry) => Some(entry.epoch),
+            None => None,
+        }
+    }
+
     /// Check a batch of the producer against what is folded in. A copy of an
     /// uncommitted batch is in flight.
     #[must_use]
@@ -376,7 +385,8 @@ impl InFlightProducer {
 ///
 /// It follows the producers of those sends as the partition finds them when
 /// it prepares each. A send that the partition refuses then, or answers as a
-/// copy, takes no offset.
+/// copy, takes no offset. Neither does a send of the node's upload path that
+/// the partition refuses for want of a slot of retry protection.
 #[derive(Debug, Clone)]
 pub struct SendForecast {
     next_offset: u64,
@@ -387,6 +397,12 @@ pub struct SendForecast {
     /// replica cannot read one of the uncommitted prepares, which refuses
     /// every such send.
     uncommitted: Option<Result<UncommittedBatches, IggyError>>,
+    /// Of each producer that a staged send was folded in for, the epoch the
+    /// partition holds for it, `None` for one it holds nothing of.
+    held_epochs: BTreeMap<u64, Option<u16>>,
+    /// The slots of retry protection that the staged sends folded in so far
+    /// take, read for the first of them.
+    retry_slots: Option<RetrySlots>,
 }
 
 impl SendForecast {
@@ -396,6 +412,8 @@ impl SendForecast {
             next_offset,
             producers: BTreeMap::new(),
             uncommitted: None,
+            held_epochs: BTreeMap::new(),
+            retry_slots: None,
         }
     }
 
@@ -404,6 +422,12 @@ impl SendForecast {
     #[must_use]
     pub const fn next_offset(&self) -> u64 {
         self.next_offset
+    }
+
+    /// The slots of retry protection that the staged sends folded in so far
+    /// take, which `read` gives before the first of them.
+    pub(crate) fn retry_slots(&mut self, read: impl FnOnce() -> RetrySlots) -> &mut RetrySlots {
+        self.retry_slots.get_or_insert_with(read)
     }
 
     /// Fold in `batch`, the send that the partition prepares next, and
@@ -421,6 +445,35 @@ impl SendForecast {
         committed: &ProducerTable,
         uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
     ) -> Result<ProducerAdmission, IggyError> {
+        self.fold(batch, committed, uncommitted, false)
+    }
+
+    /// [`Self::take`] for a send that waits on the node's upload path, which
+    /// the partition holds nothing of yet. The object of such a send can
+    /// still fail, so a newer epoch that only staged sends carry fences no
+    /// producer for good.
+    ///
+    /// # Errors
+    /// As [`Self::take`], and [`IggyError::TransientNotAccepted`] for a batch
+    /// of an epoch older than one that only staged sends carry: the producer
+    /// sends it again, and the partition fences it only once it holds the
+    /// newer epoch.
+    pub(crate) fn take_staged(
+        &mut self,
+        batch: &BatchHeader,
+        committed: &ProducerTable,
+        uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
+    ) -> Result<ProducerAdmission, IggyError> {
+        self.fold(batch, committed, uncommitted, true)
+    }
+
+    fn fold(
+        &mut self,
+        batch: &BatchHeader,
+        committed: &ProducerTable,
+        uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
+        staged: bool,
+    ) -> Result<ProducerAdmission, IggyError> {
         if let Some(producer) = batch.producer {
             let producer_id = producer.producer_id();
             let by_producer = match self.uncommitted.get_or_insert_with(uncommitted) {
@@ -435,6 +488,17 @@ impl SendForecast {
                 state
             });
             let admission = state.admit(producer, batch.message_count);
+            if staged {
+                let held = *self
+                    .held_epochs
+                    .entry(producer_id)
+                    .or_insert_with(|| state.epoch());
+                if admission == ProducerAdmission::StaleEpoch
+                    && held.is_none_or(|held| producer.epoch() >= held)
+                {
+                    return Err(IggyError::TransientNotAccepted);
+                }
+            }
             if admission != ProducerAdmission::Append {
                 return Ok(admission);
             }
@@ -746,6 +810,41 @@ mod tests {
             producer,
             ..BatchHeader::new(1, 0, 0, message_count)
         }
+    }
+
+    #[test]
+    fn given_a_newer_epoch_only_a_staged_send_carries_when_a_batch_of_the_held_epoch_follows_should_refuse_it_as_not_accepted()
+     {
+        let table = table(&[stamped(0, 0, 1, 100)]);
+        let none = || Ok(UncommittedBatches::new());
+        let batch = |epoch, base_sequence| forecast_batch(Some(producer(epoch, base_sequence)), 1);
+
+        let mut staged = SendForecast::starting_at(101);
+        assert!(matches!(
+            staged.take_staged(&batch(1, 0), &table, none),
+            Ok(ProducerAdmission::Append)
+        ));
+        assert!(
+            matches!(
+                staged.take_staged(&batch(0, 1), &table, none),
+                Err(IggyError::TransientNotAccepted)
+            ),
+            "the object of the newer epoch can still fail"
+        );
+        assert_eq!(staged.next_offset(), 102);
+
+        let mut held = SendForecast::starting_at(101);
+        assert!(matches!(
+            held.take(&batch(1, 0), &table, none),
+            Ok(ProducerAdmission::Append)
+        ));
+        assert!(
+            matches!(
+                held.take_staged(&batch(0, 1), &table, none),
+                Ok(ProducerAdmission::StaleEpoch)
+            ),
+            "the partition holds the newer epoch"
+        );
     }
 
     #[test]
