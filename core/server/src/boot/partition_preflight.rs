@@ -988,8 +988,9 @@ fn check_sole_commits(copy: &OwnedCopy, commit_max: u64, head: u64) -> Result<()
 }
 
 /// Refuse, as boot does, a copy with published history whose chain file
-/// records no trim point under a front it does not account for, see
-/// [`untrimmed_front`].
+/// records no trim point under a front it does not account for, when the
+/// copy holds no segment at all. A copy that holds one serves it and
+/// withholds the trim point, see [`untrimmed_front`].
 fn check_untrimmed_chain(
     copy: &OwnedCopy,
     located: &LocatedCopy,
@@ -997,21 +998,23 @@ fn check_untrimmed_chain(
     history_published: bool,
     replica_count: u8,
 ) -> Result<(), RefusalReason> {
-    let refusal = untrimmed_front(
+    let untrimmed = untrimmed_front(
         segments.front,
         segments.first_gap_start,
         copy.metadata.delete_watermark(),
         replica_count,
     );
-    match refusal {
-        Some(reason) if history_published && segments.untrimmed_chain => {
+    match untrimmed {
+        Some(untrimmed)
+            if history_published && segments.untrimmed_chain && segments.first_start.is_none() =>
+        {
             Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
                 PartitionRecoveryError::Refused {
                     dir: located.effective.clone(),
                     stream_id: copy.namespace.stream_id(),
                     topic_id: copy.namespace.topic_id(),
                     partition_id: copy.namespace.partition_id(),
-                    reason,
+                    reason: untrimmed.refusal(),
                 },
             )))
         }

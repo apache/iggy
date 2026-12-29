@@ -699,14 +699,16 @@ record is gone, as on a disk restored from before it was written.
 - The first `.log` starts later, and the partition has no tiered floor and no
   `.index` or `.anchor` left below it, so nothing was evicted. Retention that
   ran before tiering took effect commits no truncation and leaves such a
-  front, and so does a front that left the disk with the chain. A partition
-  with one replica starts a new chain that records that front. A replicated
-  one is refused and rejoins by state transfer, since a truncation up to that
-  front would reach every replica. A first `.log` whose first batch marks a
-  gap that starts at or below the first offset that retention kept is the
-  exception: a linked log can start after a gap, and a restart before its
-  first chain write finds no chain beside it. Such a partition starts a new
-  chain however many replicas it has.
+  front, as when every replica restarts after the topic turns tiering on and
+  before its first chain write, and so does a front that left the disk with
+  the chain. The store holds nothing below it, so the partition starts a new
+  chain. With one replica, the chain records that front as its trim point. A
+  replicated partition withholds that trim point, as described below, since
+  a truncation up to that front would reach every replica. A first `.log`
+  whose first batch marks a gap that starts at or below the first offset that
+  retention kept is the exception: a linked log can start after a gap and
+  never held the offsets before it, so its chain records the trim point
+  however many replicas it has.
 - Otherwise the node rebuilds the chain from the store before the partition
   serves. It lists the partition's objects, reads the metadata of each segment
   from the first offset retention kept up to the first local `.log`, and
@@ -749,15 +751,32 @@ remote segment from offset 0 makes 0 the front even when the first `.log`
 starts at 3. With no segment at all, the front is the offset after the WAL
 checkpoint, where boot starts the active segment. Retention raises the trim
 point, and an eviction records the segment as remote, before either unlinks a
-`.log`, so a front above them left the disk some other way. A new chain file
-holds the trim point of the front from its first write, so a replicated
-partition with such history whose chain file records no trim point is refused
-too when its front starts above the first offset that the committed
-truncation kept. The one exception is a first `.log` whose first batch marks
-a gap that starts at or below that offset: a linked log can start after a
-gap, and a chain file that an older release created records no trim point for
-it. A partition with one replica serves such a front, as it does when its
-chain file is lost.
+`.log`, so a front above them left the disk some other way. A chain file that
+records no trim point while the front starts above the first offset that the
+committed truncation kept therefore records nothing below that front, and
+retention left it before the chain existed. A replicated partition with such
+history withholds the trim point of that front, as when its chain file is
+lost, and is refused only when no segment is left, since retention never
+removes the active segment. A first `.log` whose first batch marks a gap that
+starts at or below that offset needs no trim point withheld: a linked log can
+start after a gap, and a chain file that an older release created records no
+trim point for it. A partition with one replica serves such a front, as it
+does when its chain file is lost.
+
+A replicated partition that withholds the trim point below its front serves
+its log from there and records no trim point in its chain. Its peers may
+still hold the offsets below that front, and a primary commits its chain's
+trim point as a truncation of every replica. So while it is the primary, it
+commits no truncation and sends no floor advance, which would declare those
+offsets stored, and uploads nothing. It keeps that state across restarts and
+leaves it once a committed truncation or the tiered floor covers the offsets
+before its first segment. While a replica that is not in that state leads,
+uploads run as usual and their floor advances apply here. When every replica
+is in that state, or the one that leads stays in it, uploads wait until
+retention of the tiered topic commits a truncation past that front, as when
+the first segment expires. An operator can commit one at once with
+`iggy segment delete <stream> <topic> <partition> 1`, which deletes the
+oldest sealed segment of the primary on every replica.
 
 Nothing compares a replica's front with the other replicas when its topic
 turns tiering on. A replica that lost its first segments before then starts

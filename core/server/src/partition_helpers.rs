@@ -272,8 +272,8 @@ pub type LoadedPartition = (Option<IggyPartition<Rc<IggyMessageBus>>>, ChainReco
 /// What a load did about a segment chain it found gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainRecovery {
-    /// The chain was there, or nothing below the local log can be missing
-    /// without it.
+    /// The chain was there, or the store holds nothing below the local log,
+    /// so a new chain starts.
     Kept,
     /// The chain was rebuilt from the store, and the partition loaded over it.
     Rebuilt,
@@ -1492,7 +1492,9 @@ fn new_loaded_partition(
 
 /// Recover the segments, the offsets and the consumer offsets of a loaded
 /// copy into `partition`. Returns what the load knows of the chain when the
-/// topic keeps one and the copy found none, see [`LostChain`].
+/// topic keeps one and the copy found none, see [`LostChain`]. A copy whose
+/// front neither a trim point nor the committed truncation accounts for
+/// withholds the trim point below it, see [`untrimmed_front`].
 async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
     partition: &mut IggyPartition<B, SB>,
     boot: &LocalPartitionBoot<'_>,
@@ -1504,20 +1506,29 @@ async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
     let namespace = boot.namespace;
     let partition_metadata = boot.metadata;
     let recovered = recover_partition_segments(boot, &partition.stats, segment_checkpoint).await?;
-    if keeps_chain(boot.runtime)
+    let untrimmed = (keeps_chain(boot.runtime)
         && history_published
         && recovered
             .chain
             .as_ref()
-            .is_some_and(|chain| chain.trim_point().is_none())
-        && let Some(refusal) = untrimmed_front(
+            .is_none_or(|chain| chain.trim_point().is_none()))
+    .then(|| {
+        untrimmed_front(
             recovered.front,
             recovered.front_gap_start,
             partition_metadata.delete_watermark(),
             partition.consensus().replica_count(),
         )
+    })
+    .flatten();
+    // With no segment left, the front is the offset after the WAL checkpoint,
+    // and retention never removes the active segment, so the log left the
+    // disk some other way. Without a chain, the lost chain refuses it below.
+    if let Some(untrimmed) = untrimmed
+        && recovered.segments.is_empty()
+        && recovered.chain.is_some()
     {
-        return Err(refused_copy(partition_dir, namespace, refusal));
+        return Err(refused_copy(partition_dir, namespace, untrimmed.refusal()));
     }
     // Only a directory this incarnation initialized and wrote history to:
     // the store may extend a local log backwards, and never stands in for one.
@@ -1543,6 +1554,9 @@ async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
         recovered,
     )
     .await?;
+    if let Some(untrimmed) = untrimmed {
+        partition.withhold_trim_point(untrimmed.trim_point());
+    }
 
     partition.created_at = partition_metadata.created_at;
     restore_partition_offsets(partition, recovered_state, segment_checkpoint);

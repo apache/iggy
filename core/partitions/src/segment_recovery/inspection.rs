@@ -43,7 +43,8 @@ pub struct SegmentInspection {
     /// Local front and surviving anchors when a tiered chain needs reconstruction.
     pub missing_chain: bool,
     /// The chain file of a tiered partition is there and records no trim
-    /// point, see [`crate::untrimmed_front`].
+    /// point. Boot refuses such a copy with peers that holds no segment
+    /// above an untrimmed front, see [`crate::untrimmed_front`].
     pub untrimmed_chain: bool,
     /// First offset of the recovered log.
     pub first_start: Option<u64>,

@@ -1804,7 +1804,13 @@ where
     /// be created or read, or it records another prefix.
     pub async fn open_segment_chain(&mut self, prefix: ObjectPrefix) -> Result<(), ChainError> {
         let directory = self.partition_dir.clone().ok_or(ChainError::NoDirectory)?;
-        let chain = open(&self.storage(), &directory, prefix, self.front_trim_point()).await?;
+        let chain = open(
+            &self.storage(),
+            &directory,
+            prefix,
+            self.recordable_trim_point(),
+        )
+        .await?;
         self.adopt_segment_chain(&chain)
     }
 

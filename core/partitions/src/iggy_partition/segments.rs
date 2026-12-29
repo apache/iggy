@@ -1698,7 +1698,35 @@ where
     /// one taken, so a pass that cannot read metadata still judges against a
     /// watermark that was committed.
     pub fn note_committed_truncation(&mut self, committed_up_to: Option<u64>) {
+        let withheld = self.withheld_trim_point();
         self.committed_truncation = self.committed_truncation.max(committed_up_to);
+        if withheld.is_some() && self.withheld_trim_point().is_none() {
+            self.request_owed_trim_point();
+        }
+    }
+
+    /// Keep `trim_point`, the last offset before a front that retention left
+    /// before the chain existed, out of the chain until a committed
+    /// truncation or the tiered floor reaches it, see
+    /// [`crate::untrimmed_front`]. Boot calls this on a copy with peers.
+    ///
+    /// Its peers may still hold the offsets up to it, and the primary
+    /// commits the chain's trim point as a truncation of every replica. So
+    /// meanwhile the chain records no trim point, the primary commits none
+    /// and sends no floor advance, since an advance would declare those
+    /// offsets stored, and so it uploads nothing. Retention of the tiered
+    /// topic or a deletion of segments commits such a truncation.
+    pub const fn withhold_trim_point(&mut self, trim_point: u64) {
+        self.untrimmed_trim_point = Some(trim_point);
+    }
+
+    /// The trim point [`Self::withhold_trim_point`] keeps out of the chain,
+    /// while neither a committed truncation nor the tiered floor reaches it.
+    #[must_use]
+    pub fn withheld_trim_point(&self) -> Option<u64> {
+        self.untrimmed_trim_point.filter(|trim_point| {
+            self.committed_truncation < Some(*trim_point) && self.tiered_floor() < Some(*trim_point)
+        })
     }
 
     /// The trim point this primary has to commit as a truncation before it

@@ -235,6 +235,9 @@ where
     /// metadata for this partition, `None` before any. The watermark only
     /// rises, so the one metadata holds now is never below it.
     committed_truncation: Option<u64>,
+    /// The trim point of a front that retention left before the chain
+    /// existed, on a copy with peers, see [`Self::withhold_trim_point`].
+    untrimmed_trim_point: Option<u64>,
     /// What this replica deletes from the object store while it is the
     /// primary.
     object_deletes: ObjectDeletes,

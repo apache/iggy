@@ -217,6 +217,12 @@ A segment whose HEAD shows it missing, or with another size, CRC32C or metadata 
 
 The replica checks the segment again once the tiered floor moves, or otherwise after two cleaner runs. The wait doubles after each job that finds a segment missing or different, up to 64 runs. A segment that the store does not answer for ends its run's check, and the next run starts with the segment after it and asks for it again when the check comes around to it. Boot never waits for this check.
 
+### Trim point when tiering turns on
+
+Before a topic is tiered, retention trims each replica on its own and commits no truncation. When tiering turns on, each replica records the offset before its first segment as its trim point, and the primary commits its trim point as a truncation of every replica. A replica of a replicated partition whose `remote.chain` file is missing or records no trim point, while its log starts above the first offset that the committed truncation kept and nothing shows an eviction, cannot tell retention from a loss. Every replica that restarts after the tiering update and before its first chain write is in this state. Such a replica serves its log from where it starts and keeps the trim point out of its chain. While it is the primary, it commits no truncation and sends no floor advance, since an advance would declare offsets that its peers may still hold as stored, so it uploads nothing. It keeps this state across restarts and leaves it once a committed truncation or the tiered floor covers the offsets before its first segment. While a replica that is not in this state leads, uploads run as usual.
+
+If every replica is in this state, or the one that leads stays in it, uploads wait until retention of the topic commits a truncation that covers the offsets before the leader's first segment, as when that segment expires. To resume them sooner, run `iggy segment delete <stream> <topic> <partition> 1`. It deletes the oldest sealed segment of the primary on every replica, and the truncation it commits reaches past the primary's first segment. A replica whose log starts above that truncation stops the uploads again whenever it leads, until another truncation covers the offsets before its first segment.
+
 ## Metadata plane
 
 Metadata operations (create stream, delete topic, create user, and so on) do not use the partition storage above. They replicate through the metadata consensus group and persist in `local_data/metadata/`:

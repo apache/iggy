@@ -262,75 +262,52 @@ fn given_a_front_at_or_below_the_first_kept_offset_when_deciding_should_open_a_f
 /// Retention of a topic that is not tiered yet trims each replica on its
 /// own and commits no watermark, and leaves a front above the watermark
 /// with nothing evicted. So does the loss of the front with the chain. The
-/// trim point a new chain takes from that front would truncate every
-/// replica, so a copy with peers waits for a state transfer instead.
+/// store holds nothing below that front, and every replica can be in that
+/// state after a restart before its first chain write, so each starts a
+/// fresh chain. A copy with peers withholds its trim point, see
+/// [`untrimmed_front`].
 #[test]
-fn given_a_copy_with_peers_and_a_front_above_the_trim_with_no_trace_of_an_eviction_when_deciding_should_refuse()
+fn given_a_front_above_the_trim_with_no_trace_of_an_eviction_when_deciding_should_open_a_fresh_chain()
  {
-    let unconfirmed = ChainLostReason::AboveFloor { floor: None };
-    assert_eq!(
-        local_front(Some(50), 0, None, &[]),
-        ChainLoss::Refuse(lost(0, 49, unconfirmed))
-    );
-    // Files of segments retention removed say nothing about an eviction.
-    assert_eq!(
-        local_front(Some(50), 20, None, &[10, 20]),
-        ChainLoss::Refuse(lost(21, 49, unconfirmed))
-    );
-}
-
-/// A linked log can start after a gap, and a replica that restarts after
-/// its topic turns tiering on but before its first chain write finds that
-/// front with no chain beside it. Every replica of a `geo_link` partition
-/// can be in that state, so refusing them would leave no donor. A gap from
-/// the first kept offset or lower accounts for the front, and one that
-/// starts above it leaves the offsets between them unaccounted for.
-#[test]
-fn given_a_copy_with_peers_whose_front_starts_after_a_gap_when_deciding_should_refuse_only_a_gap_above_the_first_kept_offset()
- {
-    let decide = |watermark: u64, front_gap_start| {
-        chain_loss(&LocalFront {
-            front: Some(50),
-            watermark: (watermark > 0).then_some(watermark),
-            floor: None,
-            stems_without_log: &[],
-            replica_count: REPLICAS,
-            front_gap_start,
-        })
-    };
-    assert_eq!(decide(0, Some(0)), ChainLoss::Fresh);
-    assert_eq!(decide(20, Some(21)), ChainLoss::Fresh);
-    assert_eq!(decide(20, Some(10)), ChainLoss::Fresh);
-    assert_eq!(
-        decide(20, Some(22)),
-        ChainLoss::Refuse(lost(21, 49, ChainLostReason::AboveFloor { floor: None }))
-    );
-}
-
-/// A sole copy has no peer to restore it from, and the truncation its new
-/// chain leads to reaches no other replica.
-#[test]
-fn given_a_sole_copy_with_a_front_above_the_trim_and_no_trace_of_an_eviction_when_deciding_should_open_a_fresh_chain()
- {
-    assert_eq!(copy_front(Some(50), 0, None, &[], 1), ChainLoss::Fresh);
-    assert_eq!(
-        copy_front(Some(50), 20, None, &[10, 20], 1),
-        ChainLoss::Fresh
-    );
+    for replica_count in [1, REPLICAS] {
+        assert_eq!(
+            copy_front(Some(50), 0, None, &[], replica_count),
+            ChainLoss::Fresh
+        );
+        // Files of segments retention removed say nothing about an eviction.
+        assert_eq!(
+            copy_front(Some(50), 20, None, &[10, 20], replica_count),
+            ChainLoss::Fresh
+        );
+    }
 }
 
 /// A chain without a trim point accounts for no front above the first
-/// offset retention kept, and a sole copy has no peer to restore it from.
+/// offset retention kept. A copy with peers withholds the trim point of
+/// such a front, and a sole copy records it.
 #[test]
-fn given_a_chain_without_a_trim_point_when_deciding_should_refuse_only_a_front_above_the_first_kept_offset_with_peers()
+fn given_a_chain_without_a_trim_point_when_deciding_should_withhold_only_a_front_above_the_first_kept_offset_with_peers()
  {
-    assert!(matches!(
-        untrimmed_front(Some(50), None, Some(20), REPLICAS),
-        Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+    let untrimmed = untrimmed_front(Some(50), None, Some(20), REPLICAS).unwrap();
+    assert_eq!(
+        untrimmed,
+        UntrimmedFront {
             first_start: 50,
             first_kept: 21,
-        })
+        }
+    );
+    assert_eq!(untrimmed.trim_point(), 49);
+    assert!(matches!(
+        untrimmed.refusal(),
+        PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: 50,
+            first_kept: 21,
+        }
     ));
+    assert_eq!(
+        untrimmed_front(Some(50), None, None, REPLICAS).map(|front| front.trim_point()),
+        Some(49)
+    );
     assert!(untrimmed_front(Some(21), None, Some(20), REPLICAS).is_none());
     assert!(untrimmed_front(Some(0), None, None, REPLICAS).is_none());
     assert!(untrimmed_front(None, None, None, REPLICAS).is_none());
@@ -342,18 +319,18 @@ fn given_a_chain_without_a_trim_point_when_deciding_should_refuse_only_a_front_a
 /// or lower accounts for the front, and one that starts above it leaves
 /// the offsets between them unaccounted for.
 #[test]
-fn given_a_chain_without_a_trim_point_when_the_front_starts_after_a_gap_should_refuse_only_a_gap_above_the_first_kept_offset()
+fn given_a_chain_without_a_trim_point_when_the_front_starts_after_a_gap_should_withhold_only_a_gap_above_the_first_kept_offset()
  {
     assert!(untrimmed_front(Some(50), Some(0), None, REPLICAS).is_none());
     assert!(untrimmed_front(Some(50), Some(21), Some(20), REPLICAS).is_none());
     assert!(untrimmed_front(Some(50), Some(10), Some(20), REPLICAS).is_none());
-    assert!(matches!(
+    assert_eq!(
         untrimmed_front(Some(50), Some(22), Some(20), REPLICAS),
-        Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+        Some(UntrimmedFront {
             first_start: 50,
             first_kept: 21,
         })
-    ));
+    );
 }
 
 #[test]

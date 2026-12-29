@@ -126,9 +126,9 @@ where
     /// the chain lacks it: the truncation an advance waits for is committed
     /// only from a recorded trim point, and nothing else wakes an idle lane
     /// for it.
-    fn request_owed_trim_point(&mut self) {
+    pub(super) fn request_owed_trim_point(&mut self) {
         let owed = self
-            .front_trim_point()
+            .recordable_trim_point()
             .is_some_and(|removed| self.chain_trim_point() < Some(removed));
         if owed && let Some(prefix) = self.object_prefix() {
             self.request_tiering(prefix);
@@ -961,13 +961,15 @@ where
     /// `None` when the chain is complete. Moves the scan to the sealed
     /// segment the step hashes.
     pub(super) fn next_tiering_read_len(&mut self) -> Option<usize> {
+        let recordable_trim_point = self.recordable_trim_point();
         let pending = self.maintenance.tiering.as_mut()?;
         let Some(chain) = self.segment_chain.as_ref() else {
             let _: &String = self.partition_dir.as_ref()?;
             return Some(0);
         };
         let segments = self.log.segments();
-        if let Some(removed) = segments.first()?.start_offset.checked_sub(1)
+        let _: &Segment = segments.first()?;
+        if let Some(removed) = recordable_trim_point
             && chain.trim(removed).is_some()
         {
             return Some(0);
@@ -1013,13 +1015,11 @@ where
             return Some(crate::segment_chain::TieringJob::Open {
                 directory: self.partition_dir.clone()?,
                 prefix: pending.prefix,
-                trim_point: self.front_trim_point(),
+                trim_point: self.recordable_trim_point(),
             });
         };
         let segments = self.log.segments();
-        // The trim point is the last offset retention removed, so a front at
-        // zero needs none.
-        if let Some(removed) = segments.first()?.start_offset.checked_sub(1)
+        if let Some(removed) = self.recordable_trim_point()
             && let Some(append) = chain.trim(removed)
         {
             return Some(crate::segment_chain::TieringJob::Append(append));
@@ -1065,6 +1065,15 @@ where
     /// removed before it, `None` for a front at zero.
     pub(crate) fn front_trim_point(&self) -> Option<u64> {
         self.log.segments().first()?.start_offset.checked_sub(1)
+    }
+
+    /// The trim point of the first segment that the chain may record, `None`
+    /// while [`Self::withheld_trim_point`] holds it back.
+    pub(crate) fn recordable_trim_point(&self) -> Option<u64> {
+        self.front_trim_point().filter(|removed| {
+            self.withheld_trim_point()
+                .is_none_or(|withheld| *removed > withheld)
+        })
     }
 
     /// A step that fails leaves the chain as it was and runs again after a

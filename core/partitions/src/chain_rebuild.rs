@@ -298,13 +298,11 @@ impl fmt::Display for ChainLostReason {
 /// first offset retention kept with neither a floor nor such a file was
 /// never evicted. Retention that ran before tiering took effect commits no
 /// watermark and leaves such a front, and so does a front lost with the
-/// chain. A sole copy recovers as it would untiered, and its new chain
-/// records that front. A copy with peers is refused for a state transfer:
-/// its primary would commit the trim point of that front as a truncation
-/// of every replica. A front whose first batch marks a gap that starts at
-/// or below the first offset retention kept lost nothing: a linked log can
-/// start after a gap, and a restart before the first chain write finds no
-/// chain beside it, see [`untrimmed_front`].
+/// chain. Either way the store holds nothing below it, and the partition
+/// starts a fresh chain. A copy with peers starts it without the trim point
+/// of that front, see [`untrimmed_front`]: every replica of the partition
+/// can restart after the tiering update and before its first chain write,
+/// and refusing them would leave no donor.
 ///
 /// A new chain under an existing floor holds no advance for the segments at
 /// or below it. The floor repair, see
@@ -320,43 +318,70 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
             reason: ChainLostReason::NoLocalLog,
         });
     };
-    if front <= from {
-        return ChainLoss::Fresh;
-    }
-    if local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from) {
+    if front > from
+        && (local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from))
+    {
         return ChainLoss::Rebuild;
-    }
-    if local.replica_count > 1 && !never_held(local.front_gap_start, from) {
-        return ChainLoss::Refuse(ChainLost {
-            from,
-            to: front.saturating_sub(1),
-            reason: ChainLostReason::AboveFloor { floor: None },
-        });
     }
     ChainLoss::Fresh
 }
 
-/// Whether a copy whose chain file records no trim point is refused, for a
-/// log that starts at `front` under the truncation `watermark`, in a group
-/// of `replica_count` replicas.
+/// A front above the first offset retention kept that no trim point in the
+/// chain accounts for, see [`untrimmed_front`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UntrimmedFront {
+    /// The first offset of the log.
+    pub first_start: u64,
+    /// The first offset the committed truncation kept.
+    pub first_kept: u64,
+}
+
+impl UntrimmedFront {
+    /// The trim point of the front: the last offset before it.
+    #[must_use]
+    pub const fn trim_point(&self) -> u64 {
+        self.first_start.saturating_sub(1)
+    }
+
+    /// The refusal of a copy that holds no segment at all above this front.
+    #[must_use]
+    pub const fn refusal(&self) -> PartitionRecoveryRefusal {
+        PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: self.first_start,
+            first_kept: self.first_kept,
+        }
+    }
+}
+
+/// The front that a copy with peers serves without its trim point.
+///
+/// The log starts at `front` under the truncation `watermark`, in a group of
+/// `replica_count` replicas, and the chain file records no trim point or is
+/// gone.
 ///
 /// A new chain holds the trim point of a front above zero from its first
-/// write, and retention raises the trim point before it unlinks anything.
-/// So a front above the first offset retention kept left the disk some
-/// other way after the chain was created, unless the log never held the
-/// offsets below it: a linked log can start after a gap, which the first
-/// batch of its first segment records from `front_gap_start`, and a chain
-/// an older build created records no trim point for it. A copy with peers
-/// is refused for a state transfer: its primary would commit the trim point
-/// of that front as a truncation of every replica. A sole copy serves it,
-/// as one that lost its chain does.
+/// write, and retention raises the trim point before it unlinks anything,
+/// and boot refuses a front above a segment the chain records. So a front
+/// above the first offset retention kept is one that retention left before
+/// the chain existed, as when every replica restarts after its topic turns
+/// tiering on and before its first chain write, unless the log never held
+/// the offsets below it: a linked log can start after a gap, which the
+/// first batch of its first segment records from `front_gap_start`, and a
+/// chain an older build created records no trim point for it.
+///
+/// Its primary would commit the trim point of that front as a truncation of
+/// every replica, which removes offsets its peers may still hold. So the
+/// copy neither records nor commits it, and sends no floor advance, until a
+/// committed truncation covers the front, see
+/// [`crate::IggyPartition::withhold_trim_point`]. A sole copy records it, as
+/// one that lost its chain does.
 #[must_use]
 pub const fn untrimmed_front(
     front: Option<u64>,
     front_gap_start: Option<u64>,
     watermark: Option<u64>,
     replica_count: u8,
-) -> Option<PartitionRecoveryRefusal> {
+) -> Option<UntrimmedFront> {
     let first_kept = first_kept(watermark);
     match front {
         Some(first_start)
@@ -364,7 +389,7 @@ pub const fn untrimmed_front(
                 && replica_count > 1
                 && !never_held(front_gap_start, first_kept) =>
         {
-            Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            Some(UntrimmedFront {
                 first_start,
                 first_kept,
             })
