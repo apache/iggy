@@ -6093,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "iggy-cli"
-version = "0.15.1-edge.7"
+version = "0.15.1-edge.8"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",

@@ -718,8 +718,14 @@ impl ProducerCore {
     }
 
     fn prune_uncertain_operations(&self) {
-        self.uncertain_operations()
-            .retain(|op| self.client.retains_operation(*op));
+        // Each check scans every lane of the session, so it runs without the mutex,
+        // which the sends to other partitions need too.
+        let operations: Vec<_> = self.uncertain_operations().iter().copied().collect();
+        for op in operations {
+            if !self.client.retains_operation(op) {
+                let _: bool = self.uncertain_operations().remove(&op);
+            }
+        }
     }
 
     fn encrypt_messages(&self, messages: &mut [IggyMessage]) -> Result<(), IggyError> {

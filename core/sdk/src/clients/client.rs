@@ -635,11 +635,12 @@ impl IggyClient {
     /// the handle do not, and without a heartbeat a link that used up its retries
     /// stays down until the next `connect()` or explicit login.
     ///
-    /// The handle also skips the [`EncryptorKind`] of this `IggyClient`: it neither
-    /// encrypts the messages sent through it nor decrypts the polled ones. With an
-    /// encryptor, send and poll through the `IggyClient`, or through a producer,
-    /// consumer or reader built from it. The [`Partitioner`] applies only to
-    /// producers built with [`producer()`](IggyClient::producer).
+    /// The handle also skips the [`EncryptorKind`] of this `IggyClient`, but not the
+    /// one of an `IggyClient` that it wraps ([`ClientWrapper::Iggy`]), which still
+    /// encrypts and decrypts. To use the encryptor of this `IggyClient`, send and poll
+    /// through it, or through a producer, consumer or reader built from it. The
+    /// [`Partitioner`] applies only to producers built with
+    /// [`producer()`](IggyClient::producer).
     ///
     /// # Examples
     ///
