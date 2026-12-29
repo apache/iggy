@@ -162,7 +162,8 @@ where
             if removal.budget_spent {
                 // A clean pass over this partition only follows the trim
                 // point, so the rest goes without a second trim.
-                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+                let _: bool =
+                    self.request_clean_partition(namespace, now, message_expiry, max_bytes);
             }
             (
                 partition.long_term_retention_end(now, message_expiry, max_bytes),

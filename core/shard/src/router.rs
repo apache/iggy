@@ -1945,8 +1945,9 @@ where
             // budget, so the backlog strictly shrinks; a pass held
             // by the consumer barrier stops at or below the budget
             // and does not re-arm at all. The re-staged pass reports
-            // the start it reaches.
-            self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+            // the start it reaches. A refused one waits for the cleaner's
+            // next pass.
+            let _: bool = self.request_clean_partition(namespace, now, message_expiry, max_bytes);
         } else if !dispatched {
             self.report_retention_start(namespace, partition);
         }

@@ -183,48 +183,50 @@ where
     /// Stage a segment-cleaner pass for `namespace` on this shard's pump. The
     /// timer task resolves retention config off-pump and stamps `now`; the pump
     /// is the single writer of partition state, so the deletion runs there,
-    /// serialized with reads.
+    /// serialized with reads. Returns `false` when this shard's inbox refused
+    /// the pass, so the cleaner starts its next pass there.
     pub fn request_clean_partition(
         &self,
         namespace: IggyNamespace,
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-    ) {
+    ) -> bool {
         let Some(sender) = self.senders.get(self.id as usize) else {
             self.metrics.record_frame_drop(
                 crate::metrics::frame_drop_variant::PARTITION,
                 crate::metrics::frame_drop_reason::UNROUTABLE,
             );
-            return;
+            return false;
         };
-        // Fire-and-forget: a refused pass is picked up by the cleaner's next
-        // maintenance tick, so the drop only has to be visible, not recovered.
-        if let Err(error) = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::CleanPartition {
+        let Err(error) = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::CleanPartition {
             namespace,
             now,
             message_expiry,
             max_bytes,
-        })) {
-            self.metrics.record_frame_drop(
-                crate::metrics::frame_drop_variant::PARTITION,
-                crate::coordinator::classify_try_send_err(&error),
-            );
-            tracing::debug!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = namespace.inner(),
-                "segment cleaner pass refused by own inbox: {error:?}"
-            );
-        }
+        })) else {
+            return true;
+        };
+        self.metrics.record_frame_drop(
+            crate::metrics::frame_drop_variant::PARTITION,
+            crate::coordinator::classify_try_send_err(&error),
+        );
+        tracing::debug!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            "segment cleaner pass refused by own inbox: {error:?}"
+        );
+        false
     }
 
     /// Stage a retention pass for `namespace`, a partition of a tiered or a
     /// `geo_link` topic,
     /// on this shard's pump. `created_revision` is the incarnation the policy
     /// belongs to, and `committed_up_to` the truncation watermark metadata
-    /// already holds for it, `None` while nothing was trimmed. A refused frame is picked up by the cleaner's
-    /// next tick.
+    /// already holds for it, `None` while nothing was trimmed. Returns `false`
+    /// when this shard's inbox refused the pass, so the cleaner starts its
+    /// next pass there.
     pub fn request_retain_partition(
         &self,
         namespace: IggyNamespace,
@@ -233,21 +235,19 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
         committed_up_to: Option<u64>,
-    ) {
-        let Some(sender) = self.senders.get(self.id as usize) else {
-            return;
-        };
-        // The cleaner's next tick stages a refused pass again.
-        let _: Option<()> = sender
-            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainPartition {
-                namespace,
-                created_revision,
-                now,
-                message_expiry,
-                max_bytes,
-                committed_up_to,
-            }))
-            .ok();
+    ) -> bool {
+        self.senders.get(self.id as usize).is_some_and(|sender| {
+            sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainPartition {
+                    namespace,
+                    created_revision,
+                    now,
+                    message_expiry,
+                    max_bytes,
+                    committed_up_to,
+                }))
+                .is_ok()
+        })
     }
 
     /// Run a retention pass over `namespace` on the pump: when its partition
@@ -317,25 +317,24 @@ where
         self.forget_link_holds(namespace);
     }
 
-    /// Stage an eviction pass for `namespace` on this shard's pump. A refused
-    /// frame is picked up by the cleaner's next tick.
+    /// Stage an eviction pass for `namespace` on this shard's pump. Returns
+    /// `false` when this shard's inbox refused the pass, so the cleaner starts
+    /// its next pass there.
     pub fn request_evict_partition(
         &self,
         namespace: IggyNamespace,
         now: IggyTimestamp,
         envelope: partitions::LocalEnvelope,
-    ) {
-        let Some(sender) = self.senders.get(self.id as usize) else {
-            return;
-        };
-        // The cleaner's next tick stages a refused pass again.
-        let _: Option<()> = sender
-            .try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
-                namespace,
-                now,
-                envelope,
-            }))
-            .ok();
+    ) -> bool {
+        self.senders.get(self.id as usize).is_some_and(|sender| {
+            sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
+                    namespace,
+                    now,
+                    envelope,
+                }))
+                .is_ok()
+        })
     }
 
     /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
