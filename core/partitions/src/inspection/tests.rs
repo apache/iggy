@@ -168,11 +168,13 @@ async fn given_a_damaged_offset_file_of_a_retired_group_when_inspecting_should_p
     }));
     assert_eq!(every_file(directory.path()), before);
 
-    let storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
-    let inspection = inspect_offsets(&storage, &config, namespace, |group_id| group_id != 3)
-        .await
-        .expect("offsets load");
-    assert_eq!(inspection.consumer_barrier(), ConsumerBarrier::At(12));
+    let every_damaged_retired = ReadOnlyStorage::new(directory.path()).expect("overlay");
+    let reclaimed = inspect_offsets(&every_damaged_retired, &config, namespace, |group_id| {
+        group_id != 3
+    })
+    .await
+    .expect("offsets load");
+    assert_eq!(reclaimed.consumer_barrier(), ConsumerBarrier::At(12));
 }
 
 #[compio::test]

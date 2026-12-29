@@ -504,8 +504,8 @@ where
         let prefix = self.object_prefix()?;
         let keep_up_to = self.chain_trim_point()?;
         // Before the bound, whose consumer barrier reads every offset table.
-        let deletes = self.object_deletes_of_this_view();
-        if deletes.running.is_some() || !deletes.may_have_work() {
+        let current = self.object_deletes_of_this_view();
+        if current.running.is_some() || !current.may_have_work() {
             return None;
         }
         let bound = self.object_delete_bound(committed_up_to)?;

@@ -276,5 +276,5 @@ async fn given_deletes_due_for_many_turns_when_a_sweep_has_more_to_read_should_g
         deletes < crate::object_delete::DELETES_PER_SWEEP_TURN,
         "the sweep waited for {deletes} deletes"
     );
-    assert!(!queued(&partition).is_empty());
+    assert_ne!(queued(&partition), Vec::<u64>::new(), "no delete was due");
 }

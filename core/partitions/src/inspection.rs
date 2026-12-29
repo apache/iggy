@@ -79,9 +79,10 @@ impl OffsetsInspection {
 }
 
 /// The lowest offset that the consumer offset stores in `prepares` past
-/// `checkpoint_op` name. Boot replays them before it settles a lost chain
-/// and counts them in its consumer barrier, see
-/// `IggyPartition::recovered_offset_barrier`.
+/// `checkpoint_op` name.
+///
+/// Boot replays them before it settles a lost chain and counts them in its
+/// consumer barrier, see `IggyPartition::recovered_offset_barrier`.
 #[must_use]
 pub fn staged_offset_floor(prepares: &[Message<PrepareHeader>], checkpoint_op: u64) -> Option<u64> {
     prepares
@@ -326,10 +327,12 @@ pub async fn verify_remote_segments<S: ObjectStore>(
 }
 
 /// Load the stored offsets of the partition `namespace` through `storage` as
-/// boot does, which removes the offset files that did not load of the
-/// consumer groups that `retired` retires. Boot reads that catalog from the
-/// receipt checkpoint, see [`inspect_retired_consumer_groups`]. A directory
-/// boot has not created yet holds none.
+/// boot does.
+///
+/// Boot removes the offset files that did not load of the consumer groups
+/// that `retired` retires. It reads that catalog from the receipt
+/// checkpoint, see [`inspect_retired_consumer_groups`]. A directory boot has
+/// not created yet holds none.
 ///
 /// # Errors
 /// Returns the loader's error for a directory or a record that cannot be read.
