@@ -1804,6 +1804,10 @@ struct ObjectDeletes {
     /// segment again, so a delete that keeps failing does not hold back the
     /// objects the sweep did not read yet.
     sweep_before_retry: bool,
+    /// The delete jobs that finished since the last sweep started. Once
+    /// [`crate::object_delete::DELETES_PER_SWEEP_TURN`] did, a sweep with
+    /// work goes next as after a failure.
+    deletes_since_sweep: u32,
     /// The job in flight: its number, what it does, and the scope whose end
     /// stops it. Boxed, since a partition holds one only while it runs and an
     /// idle partition fits one allocation size class.
@@ -1814,6 +1818,18 @@ impl ObjectDeletes {
     /// Whether the objects of the incarnation were listed in this tenure.
     fn swept(&self) -> bool {
         self.tenure.is_some_and(|tenure| tenure.swept)
+    }
+
+    /// Whether a job can have work: the tenure has not listed the objects
+    /// yet, or segments are kept or queued.
+    fn may_have_work(&self) -> bool {
+        !self.swept() || !self.kept.is_empty() || !self.retired.is_empty()
+    }
+
+    /// Whether a sweep with work goes before the deletes that are due.
+    const fn sweep_goes_first(&self) -> bool {
+        self.sweep_before_retry
+            || self.deletes_since_sweep >= crate::object_delete::DELETES_PER_SWEEP_TURN
     }
 }
 

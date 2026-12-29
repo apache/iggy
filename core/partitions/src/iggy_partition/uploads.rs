@@ -478,7 +478,9 @@ where
     /// its grace period from `now`. When nothing is due and a listing
     /// stopped reading above the bound, the job lists again and reads on
     /// from there, once nothing is kept or the bound reached that point.
-    /// After a delete that failed on a segment, that sweep goes first.
+    /// After a delete that failed on a segment, and after
+    /// [`crate::object_delete::DELETES_PER_SWEEP_TURN`] deletes in a row,
+    /// that sweep goes first.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops
@@ -500,12 +502,14 @@ where
             return None;
         }
         let prefix = self.object_prefix()?;
-        let bound = self.object_delete_bound(committed_up_to)?;
         let keep_up_to = self.chain_trim_point()?;
+        // Before the bound, whose consumer barrier reads every offset table.
         let deletes = self.object_deletes_of_this_view();
-        if deletes.running.is_some() {
+        if deletes.running.is_some() || !deletes.may_have_work() {
             return None;
         }
+        let bound = self.object_delete_bound(committed_up_to)?;
+        let deletes = &mut self.object_deletes;
         let sweep_from = if deletes.swept() {
             deletes.kept.release(bound, now, &mut deletes.retired);
             deletes.kept.resume_from(bound)
@@ -515,8 +519,8 @@ where
         if sweep_from.is_none() && deletes.retired.is_empty() {
             return None;
         }
-        let retry_waits = deletes.sweep_before_retry && sweep_from.is_some();
-        let due: Box<[_]> = if deletes.swept() && !retry_waits {
+        let sweep_waits = deletes.sweep_goes_first() && sweep_from.is_some();
+        let due: Box<[_]> = if deletes.swept() && !sweep_waits {
             self.due_retired_segments(now, bound).collect()
         } else {
             Box::default()
@@ -524,6 +528,7 @@ where
         let (work, running) = if due.is_empty() {
             let from = sweep_from?;
             self.object_deletes.sweep_before_retry = false;
+            self.object_deletes.deletes_since_sweep = 0;
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
@@ -636,13 +641,20 @@ where
                 let segment_starts = self.segment_start_offsets();
                 let bound = self.object_delete_bound(committed_up_to);
                 let found = bound.map_or_default(|bound| swept.ended_by(&segment_starts, bound));
-                let queued: BTreeSet<u64> = found.iter().map(|(start, _)| *start).collect();
-                let kept: Vec<(u64, u64)> = self
-                    .chain_trim_point()
-                    .map_or_default(|trim_point| swept.ended_by(&segment_starts, trim_point))
-                    .into_iter()
-                    .filter(|(start, _)| !queued.contains(start))
-                    .collect();
+                let trim_point = self.chain_trim_point();
+                // At the trim point the second listing finds what the first
+                // one queued, so nothing is left to keep.
+                let kept: Vec<(u64, u64)> = match trim_point {
+                    Some(trim_point) if bound != Some(trim_point) => {
+                        let queued: BTreeSet<u64> = found.iter().map(|(start, _)| *start).collect();
+                        swept
+                            .ended_by(&segment_starts, trim_point)
+                            .into_iter()
+                            .filter(|(start, _)| !queued.contains(start))
+                            .collect()
+                    }
+                    Some(_) | None => Vec::new(),
+                };
                 let deletes = &mut self.object_deletes;
                 for (start_offset, end_offset) in &found {
                     deletes
@@ -684,8 +696,10 @@ where
                     self.object_deletes.retired.observe_range(start, end, now);
                 }
                 let failures = failed.len();
-                self.object_deletes.retired.settle(&sent, failed);
-                self.object_deletes.sweep_before_retry = failures > 0;
+                let deletes = &mut self.object_deletes;
+                deletes.retired.settle(&sent, failed);
+                deletes.sweep_before_retry = failures > 0;
+                deletes.deletes_since_sweep = deletes.deletes_since_sweep.saturating_add(1);
                 if failures > 0 {
                     warn!(
                         target: "partitions::iggy_partition",

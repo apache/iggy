@@ -95,6 +95,11 @@ const SEGMENTS_PER_DELETE_CALL: usize = MAX_KEYS_PER_REQUEST;
 /// while holding a delete slot shared with other partitions.
 pub const RETIRED_SEGMENTS_PER_TURN: usize = 8;
 
+/// The most delete jobs in a row before a sweep that has more to read gets a
+/// turn, so segments that become due on every pass cannot hold back the
+/// objects the sweep has not read yet.
+pub const DELETES_PER_SWEEP_TURN: u32 = 4;
+
 /// What one job does in the store for a partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectDeleteWork {
@@ -1031,6 +1036,12 @@ impl KeptSegments {
         let kept = self.kept.as_ref()?;
         kept.unread_from
             .filter(|from| kept.end_by_start.is_empty() || bound >= *from)
+    }
+
+    /// Whether nothing is kept and the last sweep read everything it takes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.kept.is_none()
     }
 
     fn drop_if_empty(&mut self) {

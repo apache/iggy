@@ -238,3 +238,43 @@ async fn given_a_delete_that_keeps_failing_when_a_sweep_has_more_to_read_should_
     let _: Option<_> = pass(&mut partition, &deleter, after(due, grace()), moved_on).await;
     assert!(store(&deleter).inner.is_empty());
 }
+
+/// The bound passed every object one sweep kept, so their deletes are due
+/// for many turns, while the sweep has not read the rest yet.
+#[compio::test]
+async fn given_deletes_due_for_many_turns_when_a_sweep_has_more_to_read_should_give_it_a_turn() {
+    let records = [record_of(300), record_of(300), record_of(1)];
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let trim_point = 599;
+    truncate(&mut partition, trim_point).await;
+    regain_primacy(&mut partition);
+    let deleter = deleter();
+    for start_offset in 0..=trim_point {
+        let _: String = put_log(
+            store(&deleter),
+            start_offset,
+            recording(start_offset, start_offset),
+        )
+        .await;
+    }
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), 1).await;
+    assert_eq!(kept(&partition).len(), crate::object_delete::SWEPT_KEPT_MAX);
+    let released = past_the_grace_period();
+    let _: Option<_> = pass(&mut partition, &deleter, released, trim_point).await;
+    let due = after(released, grace());
+
+    let mut deletes = 0;
+    loop {
+        match pass(&mut partition, &deleter, due, trim_point).await {
+            Some(ObjectDeleteWork::Delete { .. }) => deletes += 1,
+            Some(ObjectDeleteWork::Sweep { .. }) => break,
+            other => panic!("{other:?} ran after {deletes} deletes"),
+        }
+    }
+
+    assert!(
+        deletes < crate::object_delete::DELETES_PER_SWEEP_TURN,
+        "the sweep waited for {deletes} deletes"
+    );
+    assert!(!queued(&partition).is_empty());
+}
