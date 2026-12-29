@@ -30,7 +30,7 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
 
-ffunc TestClusterClientUsesWrappedTransport(t *testing.T) {
+func TestClusterClientUsesWrappedTransport(t *testing.T) {
 	var wrapper iggcon.ClusterClient = &IggyClient{Client: struct{ iggcon.Client }{}}
 
 	_, err := wrapper.GetClusterMembersPage(t.Context(), iggcon.PageQuery{})
