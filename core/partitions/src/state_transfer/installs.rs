@@ -1060,6 +1060,12 @@ where
             if install.rewinds_peer {
                 self.follow_committed_peer_manifest();
             }
+        } else if self.fatal.is_none() && !self.materialization_missing {
+            // A failure that leaves the partition serving keeps the old log.
+            // The drain refused the follow of a manifest committed meanwhile,
+            // such as a rewind whose collapse landed then, and nothing else
+            // follows it again.
+            self.follow_committed_peer_manifest();
         }
         let outcome = install.failure.take().map_or_else(
             || {

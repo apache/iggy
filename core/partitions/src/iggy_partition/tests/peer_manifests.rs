@@ -2025,6 +2025,60 @@ async fn given_a_transfer_cut_before_an_applied_rewind_when_it_ends_with_the_log
     assert_eq!((log_shape(&shadow), counts(&shadow)), before);
 }
 
+/// The follow of a committed rewind that comes while an install owns the
+/// peer log, as when the collapse of the rewind lands during the drain, is
+/// refused, and the log keeps the retired writer's segments. Here the
+/// replica applies the rewind at the op the transfer was cut at, so the
+/// transfer no longer shows a rewind it missed and the install fails before
+/// it publishes. The log then follows the rewind, so polls read the
+/// successor's log past it and not the retired writer's.
+#[compio::test]
+async fn given_a_rewind_refused_during_an_install_when_the_install_fails_should_follow_the_rewind()
+{
+    let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = source
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut source, 10, &rewind.requests);
+    let (directory, mut shadow) = committed_follower(&retired_past_the_cutover());
+    set_offset_dirs_under(&mut shadow, directory.path());
+    shadow
+        .queue_state_transfer_install(10, Vec::new(), &transfer_of(&source, 10).encode(), 0)
+        .unwrap();
+    while !shadow.install_owns_peer_log() {
+        assert!(matches!(
+            Box::pin(shadow.resume_io(&repair_config())).await,
+            crate::PartitionIoStep::Progress
+        ));
+    }
+    commit_requests(&mut shadow, 10, &rewind.requests);
+    assert_eq!(shadow.committed_peer_manifest(), Some(&taken));
+    assert_eq!(
+        shadow.peer_log().unwrap().applied().unwrap().floor,
+        Some(29),
+        "the install owns the log"
+    );
+
+    let failed = Box::pin(finish_install_io(&mut shadow)).await;
+
+    assert!(
+        matches!(
+            failed,
+            Err(PartitionInstallError::OfferRewindsDurableData {
+                offer_next_offset: 20,
+                local_next_offset: 30,
+            })
+        ),
+        "{failed:?}"
+    );
+    assert!(shadow.fatal().is_none());
+    assert_eq!(log_shape(&shadow), log_shape(&source));
+    assert_eq!(counts(&shadow), counts(&source));
+    assert_eq!(shadow.offset_frontier(), PUBLISHED_END);
+}
+
 /// The offsets that consumers committed while the retired writer's log
 /// reached 29 stay above the frontier of 20 that the rewind left, on every
 /// replica that applied it. A replica that installs the transfer keeps them
