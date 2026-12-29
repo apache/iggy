@@ -85,12 +85,11 @@ public interface MessagesClient {
      *
      * <p>Over TCP, a poll without a caller context takes the partition context from the
      * client's route to the partition, and the client caches that route. After another
-     * client deletes and recreates the partition, such a poll can fail once with error 87
+     * client deletes and recreates the partition, such a poll can fail with error 87
      * (history unavailable), or 5009 (partition not owned) for a group consumer. The
-     * client returns that error and does not retry it. It drops the failed route, so the
-     * next call routes again. A group poll without a partition ID is the exception for
-     * 5009: it syncs the assignment again and retries once, unless its strategy has a
-     * context.
+     * client returns either error without retrying the poll. Error 87 invalidates the
+     * cached routes for the topic. Error 5009 clears the cached group assignment only
+     * when the caller omitted the partition ID.
      *
      * <p>To continue at an offset from an earlier poll, pass the
      * {@link PolledMessages#context()} of that poll with {@link PollingStrategy#withContext}.

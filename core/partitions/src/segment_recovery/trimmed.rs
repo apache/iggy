@@ -24,9 +24,10 @@ use super::{
     walk_chain_from_anchor,
 };
 use crate::IggyIndex;
-use compio::fs;
+use journal::durable_storage::DurableStorage;
 use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use tracing::warn;
 
 pub(super) fn verify_trimmed_records(
@@ -179,7 +180,7 @@ pub(super) async fn sweep_trimmed_local_segments(load: &SegmentLoad<'_>, trimmed
         let index = format!("{}/{start_offset:020}.index", identity.partition_path);
         let anchor = crate::segment_anchor::anchor_path(identity.partition_path, start_offset);
         for path in [messages, index, anchor] {
-            match fs::remove_file(&path).await {
+            match identity.storage.remove_file(Path::new(&path)).await {
                 Ok(()) => unlinked = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -190,6 +191,8 @@ pub(super) async fn sweep_trimmed_local_segments(load: &SegmentLoad<'_>, trimmed
         }
     }
     if unlinked {
-        let _: Option<()> = fsync_dir(identity.partition_path).await.ok();
+        let _: Option<()> = fsync_dir(identity.storage, identity.partition_path)
+            .await
+            .ok();
     }
 }

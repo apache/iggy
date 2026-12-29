@@ -204,6 +204,7 @@ impl Cluster {
                     continue;
                 }
                 round += 1;
+                self.refresh_suffix(to);
                 assert!(
                     round <= DELIVERIES_PER_ROUND_MAX,
                     "unbounded message loop: {round} messages provoked in one round, \
@@ -222,6 +223,20 @@ impl Cluster {
                     outbox.push_back((index, action));
                 }
             }
+        }
+    }
+
+    /// Snapshot the suffix again once the last snapshot stopped matching, as
+    /// the shard does before every handler. With no journal here, a replica
+    /// holds the shared history up to its head.
+    fn refresh_suffix(&self, index: u8) {
+        let replica = self.replica(index);
+        if replica.local_dvc_suffix_stale() {
+            let head = replica.sequencer().current_sequence();
+            let commit = replica.commit_max().min(head);
+            replica.set_local_dvc_suffix(suffix_all_present(
+                (commit.max(1)..=head).rev().map(prepare).collect(),
+            ));
         }
     }
 
@@ -246,6 +261,8 @@ impl Cluster {
                 self.receive_do_view_change(from, to, action)
             }
             VsrAction::SendRequestStartView { view, group } => {
+                // The shard stamps each probe with the prober's incarnation.
+                let incarnation = self.replica(from).incarnation();
                 let probe = message(0, |header: &mut RequestStartViewHeader| {
                     header.command = Command::RequestStartView;
                     header.cluster = 1;
@@ -253,6 +270,7 @@ impl Cluster {
                     header.replica = from;
                     header.view = *view;
                     header.group = *group;
+                    header.incarnation = incarnation;
                 });
                 receiver.handle_request_start_view(plane, probe.header())
             }
@@ -438,6 +456,7 @@ impl Cluster {
         for tick in 0..ticks {
             let mut outbox = VecDeque::new();
             for index in 0..REPLICA_COUNT {
+                self.refresh_suffix(index);
                 for action in advance_and_tick(self.replica(index), self.plane) {
                     outbox.push_back((index, action));
                 }
@@ -819,6 +838,62 @@ fn given_barred_replica_when_it_only_hears_a_view_change_should_stay_recovering(
     }
 }
 
+/// A barred copy whose durable view is one above a healthy group refuses
+/// every `StartView` below that view, so the group comes up to it.
+#[test]
+fn given_a_barred_replica_whose_durable_view_is_ahead_when_the_group_stays_healthy_should_rejoin() {
+    let mut barred = VsrConsensus::new(
+        1,
+        SURVIVOR,
+        REPLICA_COUNT,
+        group(),
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    barred.restore_view(ViewRestore {
+        durable_view: Some((OLD_VIEW + 1, OLD_VIEW)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    barred.sequencer().set_sequence(COMMITTED);
+    barred.restore_commit_state(COMMITTED - 1, COMMITTED - 1);
+    barred.set_last_prepare_checksum(prepare(COMMITTED).checksum);
+    barred.set_incarnation(0x2222);
+    barred.set_recovery_election_allowed(false);
+    barred.set_recovered_log_complete(false);
+    barred.join(JoinMode::ProbeAsBackup {
+        await_state_transfer: true,
+    });
+    barred.require_recovery_view();
+    for member in [RESTARTED_PRIMARY, LAGGING_BACKUP] {
+        barred.record_recovery_view(RecoveryReply {
+            member,
+            view: OLD_VIEW,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert_eq!(barred.view(), OLD_VIEW + 1);
+    let mut cluster = Cluster {
+        replicas: vec![
+            backup_in_old_view(RESTARTED_PRIMARY),
+            backup_in_old_view(LAGGING_BACKUP),
+            barred,
+        ],
+        plane: PlaneKind::Partitions,
+        do_view_changes: Vec::new(),
+        broadcast_do_view_changes: false,
+        delivered: 0,
+    };
+    assert!(cluster.replica(RESTARTED_PRIMARY).is_acting_primary());
+
+    cluster.run(TICKS, |_, _| true);
+
+    cluster.assert_settled(COMMITTED);
+}
+
 /// A restarted replica still probing may yet elect on its log, which can
 /// hold ops nobody else has. It must not cast an empty vote that would let
 /// the others start a view without that log.
@@ -984,6 +1059,20 @@ fn halted_candidate(plane: PlaneKind) -> VsrConsensus<NoopBus, LocalPipeline> {
     assert_eq!(candidate.status(), Status::ViewChange);
     assert!(candidate.has_untrusted_log());
     candidate
+}
+
+/// The journal can prove the view log during a view change. The untrusted
+/// mark still stands, as only a view the replica is normal in clears it.
+#[test]
+fn given_an_untrusted_candidate_when_its_view_log_proof_settles_in_the_view_change_should_stay_untrusted()
+ {
+    let candidate = halted_candidate(PlaneKind::Partitions);
+    candidate.settle_view_log_proof();
+    assert_eq!(candidate.status(), Status::ViewChange);
+    assert!(
+        candidate.has_untrusted_log(),
+        "the proof cleared the mark of a log that may lack acknowledged ops"
+    );
 }
 
 /// The halt looks like an ordinary stuck view change, so the warning names

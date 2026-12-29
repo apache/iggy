@@ -46,13 +46,12 @@ use iggy_object_store::{
     ObjectStore, ObjectStoreError, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
     TierJobClass, TierJobRequest, TierScope, TierScopeToken, VerificationProgress,
 };
-use server_common::disk_io::{ByteBudget, DiskIo};
+use server_common::disk_io::ByteBudget;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
 use tracing::{error, warn};
 
-use crate::PartitionLeft;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::index_files::{DiskIndexFiles, IndexFiles};
 use crate::io::PartitionIoQuiescence;
@@ -68,6 +67,7 @@ use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::{HASH_STEP_LEN, SegmentRecord};
 use crate::segment_upload::{MAX_SPARSE_INDEX_BYTES, is_recorded_log, is_whole_index};
 use crate::state_transfer::STAGING_SUFFIX;
+use crate::{PartitionLeft, WalStorage};
 
 mod eviction;
 mod handover_checks;
@@ -110,7 +110,7 @@ pub fn version_pass_budget(base: Duration, pairs: usize) -> Duration {
 enum SegmentVerification<'a> {
     Offer,
     Transfer,
-    Eviction(Option<(&'a str, DiskIo)>),
+    Eviction(Option<(&'a str, &'a WalStorage)>),
     Replacement,
 }
 
@@ -731,7 +731,7 @@ impl RemoteSegments {
             objects,
             layout,
             runtime: Rc::new(CompioRuntime),
-            index_files: Rc::new(DiskIndexFiles),
+            index_files: Rc::new(DiskIndexFiles::default()),
             local_eviction_reads: ByteBudget::new((STORED_SEGMENT_CHECKS * HASH_STEP_LEN) as u64),
             rebuild_budget: ReadCache::rebuild_budget(cache),
             index_get_timeout: INDEX_GET_TIMEOUT,
@@ -1259,7 +1259,7 @@ impl RemoteSegments {
         &self,
         prefix: ObjectPrefix,
         record: &SegmentRecord,
-        local: Option<(&str, DiskIo)>,
+        local: Option<(&str, &WalStorage)>,
     ) -> bool {
         self.checked_segment_objects(prefix, record, SegmentVerification::Eviction(local))
             .await

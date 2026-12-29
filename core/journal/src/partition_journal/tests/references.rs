@@ -203,12 +203,8 @@ async fn referenced_bodies_survive_retention_and_checkpoint_without_wal_copies()
     let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
         .await
         .unwrap();
-    let first = sized_prepare(1, 0, size_of::<PrepareHeader>() + REFERENCE_TEST_BODY_BYTES);
-    let second = sized_prepare(
-        2,
-        first.header().checksum,
-        size_of::<PrepareHeader>() + REFERENCE_TEST_BODY_BYTES,
-    );
+    let first = segment_prepare(1, 0, 0, REFERENCE_TEST_BODY_BYTES);
+    let second = segment_prepare(2, first.header().checksum, 1, REFERENCE_TEST_BODY_BYTES);
     let first_reference = write_segment(partition.path(), 0, 0, &first).await;
     let second_reference = write_segment(partition.path(), 0, 1, &second).await;
     journal
@@ -261,12 +257,8 @@ async fn truncating_a_reference_keeps_the_shared_segment_for_its_retained_prefix
     let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
         .await
         .unwrap();
-    let first = sized_prepare(1, 0, size_of::<PrepareHeader>() + REFERENCE_TEST_BODY_BYTES);
-    let second = sized_prepare(
-        2,
-        first.header().checksum,
-        size_of::<PrepareHeader>() + REFERENCE_TEST_BODY_BYTES,
-    );
+    let first = segment_prepare(1, 0, 0, REFERENCE_TEST_BODY_BYTES);
+    let second = segment_prepare(2, first.header().checksum, 1, REFERENCE_TEST_BODY_BYTES);
     let first_reference = write_segment(partition.path(), 0, 0, &first).await;
     let mut segment = DiskStorage::default()
         .open(
@@ -300,11 +292,8 @@ async fn truncating_a_reference_keeps_the_shared_segment_for_its_retained_prefix
     DurableFile::truncate(&segment, first_reference.length)
         .await
         .unwrap();
-    let replacement = sized_prepare(
-        2,
-        first.header().checksum,
-        size_of::<PrepareHeader>() + BATCH_HEADER_SIZE,
-    );
+    let replacement_bytes = BATCH_HEADER_SIZE + 64;
+    let replacement = segment_prepare(2, first.header().checksum, 1, replacement_bytes);
     DurableFile::write(
         &mut segment,
         first_reference.length,
@@ -317,7 +306,7 @@ async fn truncating_a_reference_keeps_the_shared_segment_for_its_retained_prefix
         .append_batch_referenced_buffered(
             &[replacement.clone().into_frozen()],
             &[Some(SegmentReference {
-                length: BATCH_HEADER_SIZE as u64,
+                length: replacement_bytes as u64,
                 ..second_reference
             })],
         )
@@ -346,11 +335,7 @@ async fn references_coexist_with_legacy_records_and_survive_segment_replacement(
         &std::fs::read(directory.join("frontier")).unwrap()[..8],
         STATE_MAGIC
     );
-    let first = sized_prepare(
-        2,
-        legacy.header().checksum,
-        size_of::<PrepareHeader>() + REFERENCE_TEST_BODY_BYTES,
-    );
+    let first = segment_prepare(2, legacy.header().checksum, 0, REFERENCE_TEST_BODY_BYTES);
     let first_reference = write_segment(partition.path(), 0, 0, &first).await;
     journal
         .append_batch_referenced_buffered(&[first.clone().into_frozen()], &[Some(first_reference)])
@@ -370,11 +355,7 @@ async fn references_coexist_with_legacy_records_and_survive_segment_replacement(
         .remove_file(&partition.path().join("00000000000000000000.log"))
         .await
         .unwrap();
-    let second = sized_prepare(
-        3,
-        first.header().checksum,
-        size_of::<PrepareHeader>() + BATCH_HEADER_SIZE,
-    );
+    let second = segment_prepare(3, first.header().checksum, 1, BATCH_HEADER_SIZE + 64);
     let second_reference = write_segment(partition.path(), 1, 0, &second).await;
     journal
         .append_batch_referenced_buffered(

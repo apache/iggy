@@ -755,7 +755,8 @@ impl Preflight<'_> {
             .await
             .map_err(RefusalReason::StoreRead)?;
         let anchors = read_anchors(
-            &located.effective.to_string_lossy(),
+            &located.storage,
+            &located.directory.to_string_lossy(),
             &segments.stems_without_log,
             front,
         )

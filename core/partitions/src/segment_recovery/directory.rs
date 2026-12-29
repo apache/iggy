@@ -18,10 +18,10 @@
 //! Boot-time inspection and cleanup of the partition directory.
 
 use super::{INDEX_EXTENSION, LOG_EXTENSION, PartitionRecoveryError, fsync_dir};
+use crate::WalStorage;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::ChainRecord;
 use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
-use compio::fs;
 use iggy_common::IggyError;
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
@@ -59,6 +59,7 @@ use tracing::{error, warn};
 /// when there is no `.log`, stays, and its start offset comes back beside
 /// them: without a chain it is the only trace of an evicted segment.
 pub(super) async fn sweep_scratch_files_and_collect_offsets(
+    storage: &WalStorage,
     partition_path: &str,
     live: &BTreeMap<u64, ChainRecord>,
     keep_front_stems: bool,
@@ -68,13 +69,13 @@ pub(super) async fn sweep_scratch_files_and_collect_offsets(
     // The recovery opens are read-only, but a failed one fails the partition
     // load, which stops the server at boot, so they count like write opens.
     let listed = match overlay {
-        Some((storage, directory)) => storage.entries(directory).await.map(|entries| {
+        Some((view, directory)) => view.entries(directory).await.map(|entries| {
             entries
                 .into_iter()
                 .map(|entry| Path::new(partition_path).join(entry.name))
                 .collect()
         }),
-        None => segment_dir_entries(partition_path).await,
+        None => segment_dir_entries(storage, partition_path).await,
     };
     let entries =
         match listed.note_descriptor_exhaustion(|| format!("listing directory {partition_path}")) {
@@ -139,7 +140,7 @@ pub(super) async fn sweep_scratch_files_and_collect_offsets(
         }
         !matches!(live.get(&start_offset), Some(ChainRecord::Remote(_)))
     }));
-    sweep_orphaned_files(partition_path, &swept, expiry, first_log, overlay).await?;
+    sweep_orphaned_files(storage, partition_path, &swept, expiry, first_log, overlay).await?;
     Ok(SweptDirectory {
         start_offsets,
         stems_without_log: stems_without_log.into_iter().collect(),
@@ -148,6 +149,7 @@ pub(super) async fn sweep_scratch_files_and_collect_offsets(
 }
 
 async fn sweep_orphaned_files(
+    storage: &WalStorage,
     partition_path: &str,
     swept: &[PathBuf],
     expiry: Option<u64>,
@@ -163,12 +165,12 @@ async fn sweep_orphaned_files(
                     .is_some_and(|start| start <= through)
         });
         let result = match overlay {
-            Some((storage, directory)) if expired => {
+            Some((view, directory)) if expired => {
                 let name = path.file_name().ok_or(IggyError::CannotReadPartitions)?;
-                storage.check_file_or_absent(&directory.join(name))
+                view.check_file_or_absent(&directory.join(name))
             }
             Some(_) => continue,
-            None => fs::remove_file(path).await,
+            None => storage.remove_file(path).await,
         };
         if let Err(error) = result
             && error.kind() != io::ErrorKind::NotFound
@@ -184,7 +186,7 @@ async fn sweep_orphaned_files(
         && overlay.is_none()
         && first_log.is_none_or(|first| first > through)
     {
-        fsync_dir(partition_path).await?;
+        fsync_dir(storage, partition_path).await?;
     }
     Ok(())
 }

@@ -24,10 +24,16 @@
 
 use super::*;
 use crate::geo_positions::GeoPositions;
+use crate::iggy_partition::tests::{repair_config, test_partition_with_replicas};
+use crate::peer_manifests::PEER_MANIFEST_MACHINE;
 use crate::state_machine::PartitionStateMachine;
+use consensus::client_table::RequestStatus;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
-use server_common::disk_io::direct_test_supported;
+use iggy_object_store::PartitionManifest;
+use journal::read_only_storage::ReadOnlyStorage;
+use journal::superblock::{PingPongSuperblock, SuperblockContents, SuperblockStore};
+use server_common::disk_io::{DataFile, direct_test_supported};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -60,12 +66,18 @@ async fn given_direct_io_when_reusing_a_staged_link_should_require_exact_length_
         consensus::StateArtifact::for_bytes(consensus::artifact_kind::SEGMENT_LOG, 0, &bytes);
     let mut padded = bytes.clone();
     padded.resize(padded.len().next_multiple_of(BLOCK_SIZE), 0);
-    write_staging_file(&staged, padded, mode).await.unwrap();
+    write_staging_file(&WalStorage::new(mode), &staged, padded, mode)
+        .await
+        .unwrap();
     compio::fs::hard_link(&staged, &live).await.unwrap();
     let name = live.to_str().unwrap();
     let data = DataFile::open(&live, mode).await.unwrap();
     assert_eq!(data.cached_pages().unwrap(), 0);
-    assert!(read_reusable_segment(&staged, &entry, mode).await.is_none());
+    assert!(
+        read_reusable_segment(&staged, &entry, &WalStorage::new(mode))
+            .await
+            .is_none()
+    );
     assert_eq!(
         load_verified_segment_artifact(name, &entry, mode)
             .await
@@ -81,11 +93,11 @@ async fn given_direct_io_when_reusing_a_staged_link_should_require_exact_length_
     );
     assert_eq!(data.cached_pages().unwrap(), 0);
 
-    write_staging_file(&staged, bytes.clone(), mode)
+    write_staging_file(&WalStorage::new(mode), &staged, bytes.clone(), mode)
         .await
         .unwrap();
     assert_eq!(
-        read_reusable_segment(&staged, &entry, mode)
+        read_reusable_segment(&staged, &entry, &WalStorage::new(mode))
             .await
             .unwrap()
             .as_slice(),
@@ -126,7 +138,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             geo_positions[0],
         ),
         (
-            29,
+            30,
             *b"ICO1",
             8,
             9,
@@ -210,7 +222,7 @@ fn given_segment_read_error_when_classifying_should_tell_local_faults_from_stale
 #[compio::test]
 async fn given_transient_offset_io_failure_when_retried_should_succeed_without_exhausting_budget() {
     let attempts = std::cell::Cell::new(0);
-    let result = retry_offset_mutation(|| {
+    let result = retry_offset_mutation(&crate::read_runtime::CompioRuntime, || {
         attempts.set(attempts.get() + 1);
         std::future::ready(if attempts.get() == 1 { Err(()) } else { Ok(7) })
     })
@@ -222,7 +234,7 @@ async fn given_transient_offset_io_failure_when_retried_should_succeed_without_e
 #[compio::test]
 async fn given_persistent_offset_io_failure_when_retried_should_stop_at_attempt_limit() {
     let attempts = std::cell::Cell::new(0);
-    let result = retry_offset_mutation(|| {
+    let result = retry_offset_mutation(&crate::read_runtime::CompioRuntime, || {
         attempts.set(attempts.get() + 1);
         std::future::ready(Err::<(), _>(7))
     })
@@ -275,6 +287,218 @@ fn dedup_entry(client: u128, watermark: u64, latest_commit: u64) -> DedupWaterma
         latest_commit,
         committed_window: 0b1011,
     }
+}
+
+#[compio::test]
+async fn given_a_boot_storage_view_when_restoring_should_replay_its_receipt_and_keep_its_checkpoint()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let mut partition = test_partition_with_replicas(1);
+    partition.set_partition_dir(root.path().to_str().unwrap().to_owned());
+    let through = 4;
+    let path = partition.retry_checkpoint_path(through).unwrap();
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    let obsolete = partition.retry_checkpoint_path(0).unwrap();
+    std::fs::write(&obsolete, b"old checkpoint").unwrap();
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    let wire = ConsumerOffsetsWire {
+        next_offset: 10,
+        prepare_checksum: Some(7),
+        dedup_capacity: partition.dedup().capacity(),
+        dedup: vec![dedup_entry(11, 4, through)],
+        producers: vec![producer_entry(7, &[(0, 0, 9)])],
+        ..Default::default()
+    };
+    let bytes = retry_checkpoint_bytes(
+        partition.consensus().group(),
+        partition.created_revision(),
+        through,
+        &wire,
+    );
+    storage
+        .open(&path, OpenMode::CreateWriteOnly)
+        .await
+        .unwrap()
+        .write(0, bytes)
+        .await
+        .unwrap();
+
+    let frontier = partition
+        .restore_retry_checkpoint_frontier_with_storage(&storage, through)
+        .await
+        .unwrap();
+    assert_eq!(frontier.confirmed(Some(7)).unwrap(), Some(10));
+    let receipt = &wire.dedup[0];
+    let RequestStatus::Duplicate(reply) = partition.dedup().check_partition_request(
+        receipt.client,
+        receipt.user_id,
+        receipt.session,
+        receipt.watermark,
+        Operation::StoreConsumerOffset,
+    ) else {
+        panic!("boot must restore the original reply for a retried request");
+    };
+    assert_eq!(reply.into_wire_bytes().as_slice(), receipt.reply);
+    assert_eq!(partition.producer_entries(), wire.producers);
+    assert!(!storage.exists(&obsolete).await.unwrap());
+    assert!(storage.exists(&path).await.unwrap());
+    assert_eq!(std::fs::read(obsolete).unwrap(), b"old checkpoint");
+    assert!(!path.exists());
+}
+
+fn install_receiver(root: &Path) -> crate::IggyPartition {
+    let mut receiver = test_partition_with_replicas(1);
+    receiver.set_partition_dir(root.to_string_lossy().into_owned());
+    let dirs = ["consumers", "groups", "external_groups"].map(|name| {
+        let dir = root.join("offsets").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    });
+    receiver.configure_consumer_offset_storage(dirs, BTreeMap::new(), BTreeMap::new());
+    receiver
+}
+
+fn trimmed_peer_offer(prefix: ObjectPrefix, next_offset: u64) -> Vec<u8> {
+    let floor = next_offset.checked_sub(1);
+    let manifest = PartitionManifest {
+        prefix,
+        published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
+        floor,
+        trim_point: floor,
+        segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
+        segments: Vec::new(),
+    };
+    ConsumerOffsetsWire {
+        next_offset,
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        machines: Some(StateMachineSnapshot::from_parts(
+            1,
+            &[(PEER_MANIFEST_MACHINE, &manifest.encode())],
+        )),
+        ..Default::default()
+    }
+    .encode()
+}
+
+#[compio::test]
+async fn given_a_shadow_before_manifest_replay_when_admitting_or_draining_should_protect_its_durable_frontier()
+ {
+    let prefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 1,
+        partition_id: 0,
+        created_revision: 5,
+    };
+    let stale = trimmed_peer_offer(prefix, 29);
+    let current = trimmed_peer_offer(prefix, 30);
+    for queued_before_sync in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Rc::new(PingPongSuperblock::open(directory.path()).await.unwrap());
+        let mut shadow = Box::new(install_receiver(directory.path()));
+        shadow.register_builtin_state_machines().unwrap();
+        let mut record = shadow.consensus().vsr_state(0, 0);
+        record.offset_frontier = 30;
+        record.offset_reserved = 30;
+        if queued_before_sync {
+            shadow.set_superblock(Rc::clone(&store), None);
+        } else {
+            store.write(&record.to_bytes()).await.unwrap();
+            shadow.set_superblock(Rc::clone(&store), Some(&record));
+        }
+        shadow.recover_peer_log("peer".to_owned(), prefix).unwrap();
+        assert_eq!(shadow.offset_frontier(), 0);
+        assert!(shadow.peer_log().unwrap().applied().is_none());
+
+        let error = if queued_before_sync {
+            shadow
+                .queue_state_transfer_install(1, vec![], &stale, 0)
+                .unwrap();
+            assert!(matches!(
+                shadow.drive_install_io().await,
+                crate::PartitionIoStep::Progress
+            ));
+            // The peer floor write completes after the offsets stage, before the WAL drain.
+            let write = crate::io::SuperblockIoJob {
+                superblock: Rc::clone(&store),
+                state: record.clone(),
+            };
+            assert!(shadow.accept_superblock(write.execute().await, false));
+            loop {
+                let step = shadow.drive_install_io().await;
+                if let crate::PartitionIoStep::InstallFinished { outcome, .. } = step {
+                    break outcome.unwrap_err();
+                }
+                assert!(
+                    matches!(step, crate::PartitionIoStep::Progress),
+                    "a stale snapshot must be discarded before touching live files"
+                );
+            }
+        } else {
+            shadow
+                .queue_state_transfer_install(1, vec![], &stale, 0)
+                .unwrap_err()
+        };
+        assert!(
+            matches!(
+                error,
+                PartitionInstallError::OfferRewindsDurableData {
+                    offer_next_offset: 29,
+                    local_next_offset: 30,
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(shadow.transition.is_none());
+        assert!(shadow.committed_peer_manifest().is_none());
+        assert_eq!(shadow.offset_frontier(), 0);
+        assert_eq!(
+            store.read_latest().await.unwrap(),
+            SuperblockContents::Present(record.to_bytes())
+        );
+        shadow
+            .queue_state_transfer_install(1, vec![], &current, 0)
+            .unwrap();
+    }
+}
+
+#[compio::test]
+async fn given_an_unused_local_reservation_when_installing_should_reclaim_it_at_the_offered_frontier()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let mut receiver = Box::new(install_receiver(directory.path()));
+    let store = Rc::new(PingPongSuperblock::open(directory.path()).await.unwrap());
+    let mut previous = receiver.consensus().vsr_state(0, 0);
+    previous.offset_reserved = 100;
+    store.write(&previous.to_bytes()).await.unwrap();
+    receiver.set_superblock(Rc::clone(&store), Some(&previous));
+    receiver.restore_offset_frontier(Some(&previous));
+    assert_eq!(
+        (receiver.offset_frontier(), receiver.mint_frontier()),
+        (0, 100)
+    );
+
+    let wire = ConsumerOffsetsWire {
+        next_offset: 30,
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        ..Default::default()
+    };
+    Box::pin(receiver.install_state_transfer(&repair_config(), 1, vec![], &wire.encode()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (receiver.offset_frontier(), receiver.mint_frontier()),
+        (30, 30)
+    );
+    let SuperblockContents::Present(bytes) = store.read_latest().await.unwrap() else {
+        panic!("the installed frontier must survive restart");
+    };
+    let installed = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert_eq!(
+        (installed.offset_frontier, installed.offset_reserved),
+        (30, 30)
+    );
 }
 
 #[test]
@@ -624,6 +848,96 @@ fn given_local_expiry_when_decoding_a_reserved_tail_should_require_its_record_an
         ConsumerOffsetsWire::decode(&damaged),
         Err(ConsumerOffsetsWireError::InvalidAppendReservation)
     );
+}
+
+#[compio::test]
+async fn given_an_expiry_offer_when_retrying_chunks_after_a_new_snapshot_should_keep_the_accepted_proof_and_reservation()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let directory_name = directory.path().to_str().unwrap();
+    let mut donor = test_partition_with_replicas(1);
+    donor.set_partition_dir(directory_name.to_owned());
+    let expiry = LocalExpiry {
+        group: donor.namespace().inner(),
+        incarnation: donor.created_revision(),
+        through: 9,
+    };
+    expiry.replace(directory_name).await.unwrap();
+    let mut plan = TransferPlan {
+        commit_op: 100,
+        segments: Vec::new(),
+        gaps: Vec::new(),
+        checked_anchors: Cell::new(0),
+        expected_expiry: Some(expiry),
+        expiry_read: RefCell::default(),
+        chain: None,
+        offsets: ConsumerOffsetsWire {
+            next_offset: 10,
+            reserved_append_offset: Some(AppendReservation {
+                offset: 100,
+                sealed_start: None,
+            }),
+            ..table()
+        },
+    };
+    let offer = PartitionStateTransferOffer {
+        commit_op: plan.commit_op,
+        segments: Vec::new(),
+        chain: None,
+        offsets: donor.offered_offsets(&plan).await.unwrap(),
+    };
+    let entry = offer.manifest()[0];
+    let Some(PartitionArtifactSource::Offsets(bytes)) = offer.artifact_at(0) else {
+        panic!("an empty offer carries its offsets artifact");
+    };
+    let mut artifacts = [TransferArtifact::Pending(ArtifactProgress {
+        entry,
+        buf: Vec::new(),
+    })];
+    let split = 21;
+    assert!(consensus::append_chunk(
+        &mut artifacts,
+        0,
+        0,
+        &bytes[..split]
+    ));
+
+    plan.offsets.reserved_append_offset = Some(AppendReservation {
+        offset: 200,
+        sealed_start: None,
+    });
+    let (new_entry, new_bytes) = donor.offered_offsets(&plan).await.unwrap();
+    assert_ne!(new_entry.checksum, entry.checksum);
+    let mut mixed = artifacts[0].pending().unwrap().buf.clone();
+    mixed.extend_from_slice(&new_bytes[split..]);
+    assert!(!consensus::verify_state_artifact(&entry, &mixed));
+    let (updated, proofs) = ConsumerOffsetsWire::decode_with_proofs(&new_bytes).unwrap();
+    assert_eq!(updated.append_start(), 200);
+    assert_eq!(proofs.local_expiry, Some(expiry));
+    std::fs::remove_file(directory.path().join(LOCAL_EXPIRY_FILE)).unwrap();
+    assert!(matches!(
+        donor.offered_offsets(&plan).await,
+        Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset: 200 })
+    ));
+
+    assert!(!consensus::append_chunk(
+        &mut artifacts,
+        0,
+        0,
+        &bytes[..split]
+    ));
+    let (index, offset, _) = consensus::next_pending_chunk(&artifacts, entry.len).unwrap();
+    assert!(consensus::append_chunk(
+        &mut artifacts,
+        index,
+        offset,
+        &bytes[usize::try_from(offset).unwrap()..]
+    ));
+    let received = &artifacts[0].pending().unwrap().buf;
+    assert!(consensus::verify_state_artifact(&entry, received));
+    let (original, proofs) = ConsumerOffsetsWire::decode_with_proofs(received).unwrap();
+    assert_eq!((original.next_offset, original.append_start()), (10, 100));
+    assert_eq!(proofs.local_expiry, Some(expiry));
 }
 
 #[test]
@@ -1488,17 +1802,33 @@ async fn given_a_chain_when_quarantining_should_move_it_with_the_segment_files()
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("partition");
     std::fs::create_dir(&directory).unwrap();
-    for name in ["00000000000000000000.log", CHAIN_FILE] {
+    let files = [
+        "00000000000000000000.log",
+        CHAIN_FILE,
+        LOCAL_EXPIRY_FILE,
+        EXPIRY_RESERVATION_FILE,
+    ];
+    for name in files {
         std::fs::write(directory.join(name), name).unwrap();
     }
+    let link = "00000000000000000001.log";
+    let missing = Path::new("missing");
+    std::os::unix::fs::symlink(missing, directory.join(link)).unwrap();
 
     let fenced = quarantine_partition_files(&directory.to_string_lossy(), None)
         .await
         .unwrap();
 
-    assert!(!directory.join(CHAIN_FILE).exists());
+    for name in files {
+        assert!(!directory.join(name).exists());
+        assert_eq!(
+            std::fs::read(Path::new(&fenced).join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
+    assert!(!directory.join(link).is_symlink());
     assert_eq!(
-        std::fs::read(Path::new(&fenced).join(CHAIN_FILE)).unwrap(),
-        CHAIN_FILE.as_bytes()
+        std::fs::read_link(Path::new(&fenced).join(link)).unwrap(),
+        missing
     );
 }

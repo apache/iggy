@@ -600,6 +600,15 @@ impl DurableStorage for ReadOnlyStorage {
         self.handle(key, inode).await
     }
 
+    async fn create_directory(&self, path: &Path) -> io::Result<()> {
+        let key = self.key(path)?;
+        if !matches!(self.find(&key)?, Found::Absent) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.require_parent(&key)?;
+        self.create_directories(path).await
+    }
+
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
         let key = self.key(path)?;
         let root = self.overlay.borrow().root.clone();

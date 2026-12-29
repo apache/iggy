@@ -128,8 +128,10 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
 Revision 24 adds transfer of an empty reserved tail. Revision 25 transfers its sealed predecessor and verifies the learner's gap before a singleton cut. Revision 26 distinguishes a sealed first offset from an empty truncate.
-Revision 27 carries the verified anchor across later transfers after the reserved segment receives data. Revision 28 preserves local expiry through idle singleton moves, including a move before the next append reservation.
-Revision 29 combines the replicated first-offset truncate with the gap proofs and local expiry transfer. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-29).
+
+On the 0.10.1-edge.16 line, revision 27 carries verified gap anchors after the reserved segment receives data. Revision 28 added local expiry transfer for idle singleton moves. Another build with the same release and revision combined gap anchors with the first-offset truncate. Revision 29 supports all three.
+
+On the 0.10.1-edge.17 line, revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revision 30 combines these sealed batches with the transfer formats of edge.16 revision 29. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-30).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -322,8 +324,11 @@ it as 57, and C# throws
 its outcome is unknown, and the write can still commit. The body `id` 57
 (`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
 the cause. Read the state before writing again, because a resend is a new
-request that can apply twice. The Rust, C# and Java SDKs never resend such a
-write, and the Rust SDK reports it as 57.
+request that can apply twice. The Rust, C# and Java SDKs never resend such a write. The Rust SDK reports it
+as 57. For message sends, offset stores and offset deletes, the C# SDK throws
+`VsrRequestOutcomeUnknownException`. A C# metadata write can throw
+`IggyInvalidStatusCodeException` with status 57 (or -1 for a non-JSON 502 or
+504 proxy response).
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with
@@ -457,8 +462,9 @@ receipt still replays its original result, but a lost receipt cannot prevent
 another execution. NoAck and internal auto-commit polls retain their weaker
 completion contracts.
 
-Auto-commit polls are at-most-once: the owner can advance an offset before the
-gateway's final authorization check. If the session ends or permissions are
+An auto-commit poll can return messages before the offset replicates.
+After failover, the next primary can return those messages again.
+The owner can also advance an offset before the gateway's final authorization check. If the session ends or permissions are
 revoked during that return hop, the response is denied and the batch can be lost.
 
 Topics have an immutable `partition_resize_policy` creation option. The default,
@@ -648,10 +654,11 @@ segment's `.index`, that left because their partition was over its limit, and th
 
 During state transfer, only the contiguous prefix of stored segments can travel
 as chain records alone. That prefix includes segments already evicted from the
-donor and segments still on disk whose remote log and index pass the final
-version check. At the first failed check, the donor sends the available local
-log bytes for that segment and the segments after it. The receiver needs the
-object store to read segments transferred as records alone.
+donor and segments still on disk whose remote copies pass the final version
+check. A missing sparse index is acceptable if the donor verified that the
+recorded log can rebuild it. At the first failed check, the donor sends the
+available local log bytes for that segment and the segments after it. The
+receiver needs the object store to read segments transferred as records alone.
 
 Each partition of a tiered topic also has a manifest object,
 `<prefix>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`.
@@ -687,9 +694,11 @@ the segments whose `.log` left the disk. A node that finds no chain file for
 such a partition, when the directory held its history before, decides from
 what is left on disk:
 
-- No segment `.log` is left: the node refuses the partition. The store holds
-  only the segments that were uploaded, never everything that was
-  acknowledged, so it never stands in for a lost log.
+- If no segment `.log` is left, the node checks the local expiry record for
+  this partition incarnation. It can recreate the empty successor when the
+  record covers exactly the last offset of a full WAL checkpoint and the
+  recovered WAL tail ends at that checkpoint. Otherwise it refuses the
+  partition. The store alone cannot account for every acknowledged message.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on.
@@ -1436,8 +1445,8 @@ streams and topics of a retired peer. See
 The primary of each partition of a geo topic publishes a manifest of the
 partition's segments in its cluster's store, under
 `<prefix>/meta/<stream_id>/<topic_id>/<partition_id>/<created_revision>/manifest.bin`.
-A shadow partition serves the segments that the last manifest it committed
-lists, at the peer's offsets.
+A shadow partition serves the segments in its last applied manifest at
+the peer's offsets.
 
 Every `[geo] manifest_poll_interval` (5 seconds by default), shard 0 of each
 node lists `<prefix>/meta/<stream_id>/` of each peer stream that a shadow
@@ -1447,14 +1456,17 @@ manifest differs from the one that the shadow partition committed, the shard
 that owns the partition reads the manifest. The partition's primary checks the manifest
 against what the partition holds and commits it through the partition's
 consensus. A command lists only the segments that changed, and a large
-catch-up takes several commands. Every replica applies the same commands, so
-every replica serves the same range, and a restart does not go back.
+catch-up takes several commands. A replica records an advancing manifest
+floor in its partition superblock before exposing the new range. Pending
+advances can share a write. After a restart, the replica can refuse polls
+with `TransientNotAccepted` until replay restores the manifest covering
+the recorded offset.
 
 The manifests are all that a node reads of a peer's partitions, apart from
 the segments that polls read: it reads none of the peer's fresh objects. A
-message reaches a shadow topic once the peer's rewrite put it in a long-term
-segment and stored the manifest, and this cluster listed and committed that
-manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
+message reaches a shadow topic after the peer publishes its segment and
+this cluster commits the manifest and records the new offset. See the
+[delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
@@ -1708,7 +1720,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 29 when connecting to peers. When moving from revisions 23 through 28, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-29) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 30 when connecting to peers. When upgrading from an earlier build, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-30) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1716,7 +1728,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Before starting revision 29 on reused directories, check the [storage preflight requirements](../../docs/server/upgrading.mdx#storage-preflight).
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 30.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 
@@ -1884,10 +1896,10 @@ cargo test -p integration -- cluster::partition_state_transfer::disk_io
 
 Deterministic simulator evidence applies to its recorded head, seed, plane,
 fault settings and enabled oracles. A run that never exercises an acceptance
-condition does not prove that condition. In-memory simulator partitions do not
-serve file-based partition state transfer; that path requires separate storage
-and integration coverage. Simulator convergence alone does not establish
-production disk, network or performance behavior.
+condition does not prove that condition. A partition transfer run needs an
+observed nonempty install and verification of the recovered data. Simulator
+convergence alone does not establish production disk, network or performance
+behavior.
 
 ## Systemd integration
 

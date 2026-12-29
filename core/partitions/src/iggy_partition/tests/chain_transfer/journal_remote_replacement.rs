@@ -854,7 +854,11 @@ async fn given_an_unaccepted_trim_when_its_only_replacement_is_missing_should_ke
     let chain = chain_path(&directory);
     let saved = root.path().join("saved-chain");
     std::fs::rename(&chain, &saved).unwrap();
-    let result = receiver.capture_segment_removal().unwrap().execute().await;
+    let result = receiver
+        .capture_segment_removal()
+        .unwrap()
+        .execute(&receiver.storage())
+        .await;
     assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
     std::fs::rename(saved, chain).unwrap();
     assert!(receiver.retention_trim_pending());

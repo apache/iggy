@@ -300,21 +300,29 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// Revision 25 binds a reserved append position to its preceding sealed segment
 /// in partition offsets artifact version 14 and in the learner's cut proof.
 ///
-/// Revision 26 branches from revision 23. It distinguishes a sealed first offset from an empty partition in a
-/// segment delete reply and in the replicated truncate. Unmarked entries replay
-/// with the original zero-watermark rules.
+/// Revision 26 branches from revision 23. It distinguishes a sealed first
+/// offset from an empty partition in a segment delete reply and in the
+/// replicated truncate. Unmarked entries replay with the original zero-watermark
+/// rules.
 ///
-/// Revision 27 transfers verified gaps between populated partition segments in
-/// offsets artifact version 15. Earlier receivers cannot install that artifact.
+/// In 0.10.1-edge.16, revision 27 adds offsets artifact version 15 for
+/// verified gaps between populated partition segments. One revision 28 build
+/// adds revision 26's first-offset truncate to that format. Another adds
+/// transfer-only artifact version 16 for an empty non-tiered singleton, with
+/// or without an append reservation. Its record binds the last expired offset
+/// to the partition group and creation revision. Revision 29 combines the
+/// first-offset truncate, populated gap proofs and local expiry transfer.
 ///
-/// Revision 28 adds transfer-only offsets artifact version 16 for an empty
-/// non-tiered singleton, with or without an append reservation. Its record binds
-/// the last expired offset to the partition group and creation revision.
-/// Revision 27 cannot read this artifact.
+/// In 0.10.1-edge.17, revision 27 branches from revision 26 and includes the
+/// batch in the identity of a `SendMessages` prepare. The seal binds the header
+/// and the stored message checksums of a whole batch. It retains source stamps
+/// on imports and excludes fields the primary stamps on local sends. Older
+/// message prepares have a zero body seal. Builds from the edge.16 line cannot
+/// replay the new sealed entries.
 ///
-/// Revision 29 combines revision 26's replicated first-offset truncate with
-/// revision 27's populated gap proofs and revision 28's local expiry transfer.
-pub const REPLICA_WIRE_REVISION: u32 = 29;
+/// Revision 30 combines edge.17's sealed prepares with edge.16 revision 29's
+/// truncate and partition transfer formats.
+pub const REPLICA_WIRE_REVISION: u32 = 30;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

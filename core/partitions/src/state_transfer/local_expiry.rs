@@ -19,11 +19,12 @@ mod reservation;
 
 pub use reservation::{EXPIRY_RESERVATION_FILE, ExpiryReservation};
 
-use super::{STAGING_SUFFIX, write_staging_file};
-use crate::segment_anchor::read_anchor;
-use compio::io::AsyncReadAtExt;
+use super::{STAGING_SUFFIX, write_scratch_file};
+use crate::WalStorage;
+use crate::segment_anchor::read_anchor_with_storage;
 use consensus::le_cursor::{LeCursor, split_verified_trailer};
 use consensus::state_artifact_checksum;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use server_common::disk_io::DiskIo;
 use server_common::fatal::NoteDescriptorExhaustion;
 use std::{io, path::Path};
@@ -79,23 +80,45 @@ impl LocalExpiry {
         cursor.remaining().is_empty().then_some(expiry)
     }
 
+    #[cfg(test)]
     pub(crate) async fn read(directory: &str) -> io::Result<Option<Self>> {
-        let bytes = read_record::<{ Self::ENCODED_LEN }>(directory, LOCAL_EXPIRY_FILE).await?;
+        Self::read_with_storage(&WalStorage::default(), directory).await
+    }
+
+    pub(crate) async fn read_with_storage(
+        storage: &WalStorage,
+        directory: &str,
+    ) -> io::Result<Option<Self>> {
+        let bytes = read_record(storage, directory, LOCAL_EXPIRY_FILE, Self::ENCODED_LEN).await?;
         Ok(bytes.and_then(|bytes| Self::decode(&bytes)))
     }
 
-    /// Returns whether a prefix covers this removal. A missing older prefix leaves
-    /// retention free to remove the segment, but cannot authorize a later transfer.
-    /// The caller pins and validates any present log before extending the prefix.
+    #[cfg(test)]
     pub(crate) async fn advance(
         self,
         directory: &str,
         start_offset: u64,
         log_present: bool,
     ) -> Result<bool, ExpiryAdvanceError> {
-        let previous = Self::read(directory).await?.filter(|previous| {
-            previous.group == self.group && previous.incarnation == self.incarnation
-        });
+        self.advance_with_storage(&WalStorage::default(), directory, start_offset, log_present)
+            .await
+    }
+
+    /// Returns whether a prefix covers this removal. A missing older prefix leaves
+    /// retention free to remove the segment, but cannot authorize a later transfer.
+    /// The caller pins and validates any present log before extending the prefix.
+    pub(crate) async fn advance_with_storage(
+        self,
+        storage: &WalStorage,
+        directory: &str,
+        start_offset: u64,
+        log_present: bool,
+    ) -> Result<bool, ExpiryAdvanceError> {
+        let previous = Self::read_with_storage(storage, directory)
+            .await?
+            .filter(|previous| {
+                previous.group == self.group && previous.incarnation == self.incarnation
+            });
         if previous.is_some_and(|previous| previous.through >= self.through) {
             // A crash can leave both this decision and the segment on disk.
             return Ok(true);
@@ -113,7 +136,7 @@ impl LocalExpiry {
                 return Ok(false);
             }
             if previous.through.checked_add(1) != Some(start_offset) {
-                let anchored = read_anchor(directory, start_offset)
+                let anchored = read_anchor_with_storage(storage, directory, start_offset)
                     .await?
                     .is_some_and(|anchor| {
                         anchor.planted_start == start_offset
@@ -121,25 +144,47 @@ impl LocalExpiry {
                             && anchor.sealed_start <= anchor.sealed_end
                     });
                 if !anchored
-                    && !ExpiryReservation::matches(directory, previous, start_offset).await?
+                    && !ExpiryReservation::matches_with_storage(
+                        storage,
+                        directory,
+                        previous,
+                        start_offset,
+                    )
+                    .await?
                 {
                     return Ok(false);
                 }
             }
         }
-        self.replace(directory).await?;
+        self.replace_with_storage(storage, directory).await?;
         Ok(true)
     }
 
-    /// The caller syncs the directory before unlinking or publishing segments.
+    #[cfg(test)]
     pub(crate) async fn replace(self, directory: &str) -> io::Result<()> {
-        replace_record(directory, LOCAL_EXPIRY_FILE, self.encode()).await
+        self.replace_with_storage(&WalStorage::default(), directory)
+            .await
+    }
+
+    /// The caller syncs the directory before unlinking or publishing segments.
+    pub(crate) async fn replace_with_storage(
+        self,
+        storage: &WalStorage,
+        directory: &str,
+    ) -> io::Result<()> {
+        replace_record(storage, directory, LOCAL_EXPIRY_FILE, self.encode()).await
     }
 }
 
-async fn read_record<const N: usize>(directory: &str, name: &str) -> io::Result<Option<[u8; N]>> {
+async fn read_record(
+    storage: &WalStorage,
+    directory: &str,
+    name: &str,
+    length: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let path = Path::new(directory).join(name);
-    let file = match compio::fs::File::open(&path)
+    let file = match storage
+        .open(&path, OpenMode::Read)
         .await
         .note_descriptor_exhaustion(|| format!("opening {}", path.display()))
     {
@@ -147,17 +192,20 @@ async fn read_record<const N: usize>(directory: &str, name: &str) -> io::Result<
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if file.metadata().await?.len() != N as u64 {
+    if file.length().await? != length as u64 {
         return Ok(None);
     }
-    let (result, bytes) = file.read_exact_at([0; N], 0).await.into();
-    result?;
-    Ok(Some(bytes))
+    file.read(0, length).await.map(Some)
 }
 
-async fn replace_record(directory: &str, name: &str, bytes: Vec<u8>) -> io::Result<()> {
+async fn replace_record(
+    storage: &WalStorage,
+    directory: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
     let dir = Path::new(directory);
     let temporary = dir.join(format!("{name}{STAGING_SUFFIX}"));
-    write_staging_file(&temporary, bytes, DiskIo::Buffered).await?;
-    compio::fs::rename(temporary, dir.join(name)).await
+    write_scratch_file(storage, &temporary, bytes, DiskIo::Buffered).await?;
+    storage.rename(&temporary, &dir.join(name)).await
 }

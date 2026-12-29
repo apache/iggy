@@ -804,12 +804,13 @@ where
                     .filter(|persistence| persistence.segment_checkpoint().is_some())
             {
                 self.start_persistence();
-                self.maintenance.flush_drain = Some(persistence.begin_drain());
+                self.maintenance.flush_drain =
+                    Some(persistence.begin_drain(self.consensus.message_bus().monotonic_now()));
             }
             if let Some(drain) = self.maintenance.flush_drain.as_ref()
                 && let Some(persistence) = self.persistence.as_ref()
                 && !persistence
-                    .observe_drain(drain)
+                    .observe_drain(drain, self.consensus.message_bus().monotonic_now())
                     .map_err(|_| IggyError::CannotSyncFile)?
             {
                 return Ok(crate::PartitionIoStep::Pending);
@@ -901,9 +902,10 @@ where
         ) = &mut self.transition
         {
             if let Some(persistence) = &self.persistence {
-                let drain = drain.get_or_insert_with(|| persistence.begin_drain());
+                let now = self.consensus.message_bus().monotonic_now();
+                let drain = drain.get_or_insert_with(|| persistence.begin_drain(now));
                 if !persistence
-                    .observe_drain(drain)
+                    .observe_drain(drain, now)
                     .map_err(|_| IggyError::CannotSyncFile)?
                 {
                     return Ok(crate::PartitionIoStep::Pending);
@@ -951,11 +953,12 @@ where
                             .message_bus()
                             .spawn(Rc::clone(persistence).run());
                     }
-                    *drain = Some(persistence.begin_drain());
+                    *drain =
+                        Some(persistence.begin_drain(self.consensus.message_bus().monotonic_now()));
                 }
                 let drain = drain.as_ref().expect("truncate drain exists");
                 if !persistence
-                    .observe_drain(drain)
+                    .observe_drain(drain, self.consensus.message_bus().monotonic_now())
                     .map_err(|_| IggyError::CannotSyncFile)?
                 {
                     return Ok(crate::PartitionIoStep::Pending);
@@ -1192,22 +1195,7 @@ where
                 self.capture_materialization(config)?
             }
             crate::PartitionIoContinuation::Install => self.capture_install_io(config)?,
-            crate::PartitionIoContinuation::Quarantine => {
-                let Some(PendingPartitionTransition::Quarantine { phase, .. }) =
-                    self.transition.as_mut()
-                else {
-                    return Ok(None);
-                };
-                *phase = QuarantinePhase::Submitted;
-                Some(crate::PartitionIoJob::Quarantine {
-                    directory: self
-                        .partition_dir
-                        .clone()
-                        .ok_or(IggyError::CannotDeleteFile)?,
-                    revision: self.created_revision(),
-                    replicated: self.consensus.replica_count() > 1,
-                })
-            }
+            crate::PartitionIoContinuation::Quarantine => self.capture_quarantine_io()?,
             crate::PartitionIoContinuation::Retention
             | crate::PartitionIoContinuation::RetentionCleanup
             | crate::PartitionIoContinuation::RetentionSidecars => {
@@ -1264,6 +1252,7 @@ where
         self.io_sequence.set(sequence);
         self.io_active.set(Some(identity));
         Ok(Some(crate::CapturedPartitionIo {
+            storage: self.storage(),
             identity,
             job,
             gate,
@@ -1353,15 +1342,7 @@ where
                 let crate::PartitionIoResult::Superblock(result) = result else {
                     return Err(IggyError::CannotWriteToFile);
                 };
-                let succeeded = self.accept_superblock(result, backoff);
-                self.superblock_completed.set(Some((intent, succeeded)));
-                if !succeeded
-                    && matches!(intent, SuperblockIntent::Advance { .. })
-                    && !self.io_active.is_retiring()
-                    && self.superblock_intent.get().is_none()
-                {
-                    self.superblock_intent.set(Some(intent));
-                }
+                self.finish_superblock_io(intent, backoff, result);
                 Ok(())
             }
         };
@@ -1373,6 +1354,50 @@ where
         }
         self.notify_io();
         outcome
+    }
+
+    fn capture_quarantine_io(&mut self) -> Result<Option<crate::PartitionIoJob<SB>>, IggyError> {
+        let Some(PendingPartitionTransition::Quarantine { phase, .. }) = self.transition.as_mut()
+        else {
+            return Ok(None);
+        };
+        *phase = QuarantinePhase::Submitted;
+        Ok(Some(crate::PartitionIoJob::Quarantine {
+            directory: self
+                .partition_dir
+                .clone()
+                .ok_or(IggyError::CannotDeleteFile)?,
+            revision: self.created_revision(),
+            replicated: self.consensus.replica_count() > 1,
+        }))
+    }
+
+    fn finish_superblock_io(
+        &mut self,
+        intent: SuperblockIntent,
+        backoff: bool,
+        result: crate::io::SuperblockIoResult,
+    ) {
+        let succeeded = self.accept_superblock(result, backoff);
+        self.superblock_completed.set(Some((intent, succeeded)));
+        if succeeded
+            && !self.io_active.is_retiring()
+            && self.peer_log().is_some_and(|peer| {
+                peer.applied().and_then(|applied| applied.floor)
+                    < self
+                        .committed_peer_manifest()
+                        .and_then(|manifest| manifest.floor)
+            })
+        {
+            self.follow_committed_peer_manifest();
+        }
+        if !succeeded
+            && matches!(intent, SuperblockIntent::Advance { .. })
+            && !self.io_active.is_retiring()
+            && self.superblock_intent.get().is_none()
+        {
+            self.superblock_intent.set(Some(intent));
+        }
     }
 
     /// Fails or drops the work of `continuation` when its file job could not
@@ -1748,11 +1773,12 @@ where
             persistence.sync();
         }
         self.start_persistence();
+        let now = self.consensus.message_bus().monotonic_now();
         let drain = self
             .maintenance
             .shutdown_drain
-            .get_or_insert_with(|| persistence.begin_drain());
-        match persistence.observe_drain(drain) {
+            .get_or_insert_with(|| persistence.begin_drain(now));
+        match persistence.observe_drain(drain, now) {
             Ok(false) => None,
             Ok(true) => Some(Ok(())),
             Err(error) => Some(Err(error)),

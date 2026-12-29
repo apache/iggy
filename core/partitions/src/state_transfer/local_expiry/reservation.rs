@@ -16,6 +16,7 @@
 // under the License.
 
 use super::{LocalExpiry, read_record, replace_record};
+use crate::WalStorage;
 use consensus::state_artifact_checksum;
 use std::io;
 
@@ -44,7 +45,17 @@ impl ExpiryReservation {
         bytes
     }
 
+    #[cfg(test)]
     pub(crate) async fn matches(
+        directory: &str,
+        prefix: LocalExpiry,
+        start: u64,
+    ) -> io::Result<bool> {
+        Self::matches_with_storage(&WalStorage::default(), directory, prefix, start).await
+    }
+
+    pub(crate) async fn matches_with_storage(
+        storage: &WalStorage,
         directory: &str,
         prefix: LocalExpiry,
         start: u64,
@@ -57,15 +68,28 @@ impl ExpiryReservation {
         {
             return Ok(false);
         }
-        Ok(
-            read_record::<{ Self::ENCODED_LEN }>(directory, EXPIRY_RESERVATION_FILE)
-                .await?
-                .is_some_and(|bytes| bytes.as_slice() == expected.encode()),
+        Ok(read_record(
+            storage,
+            directory,
+            EXPIRY_RESERVATION_FILE,
+            Self::ENCODED_LEN,
         )
+        .await?
+        .is_some_and(|bytes| bytes.as_slice() == expected.encode()))
     }
 
+    #[cfg(test)]
     pub(crate) async fn replace(&self, directory: &str) -> io::Result<()> {
-        replace_record(directory, EXPIRY_RESERVATION_FILE, self.encode()).await
+        self.replace_with_storage(&WalStorage::default(), directory)
+            .await
+    }
+
+    pub(crate) async fn replace_with_storage(
+        &self,
+        storage: &WalStorage,
+        directory: &str,
+    ) -> io::Result<()> {
+        replace_record(storage, directory, EXPIRY_RESERVATION_FILE, self.encode()).await
     }
 }
 

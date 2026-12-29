@@ -180,6 +180,7 @@ async fn collect_segment_files(
     // The sweep and the segment plan use the same directory listing. An unreadable
     // partition directory must stop recovery before either uses an incomplete set.
     sweep_scratch_files_and_collect_offsets(
+        load.identity.storage,
         load.identity.partition_path,
         &evidence.live,
         keep_front_stems,
@@ -398,7 +399,7 @@ impl SegmentLoad<'_> {
             return Ok((backing.to_string_lossy().into_owned(), size));
         }
         let path = format!("{}/{name}", self.identity.partition_path);
-        let size = file_len(&path).await?;
+        let size = file_len(self.identity.storage, &path).await?;
         Ok((path, size))
     }
 }

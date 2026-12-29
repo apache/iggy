@@ -200,7 +200,8 @@ enum Requests {
         guard let targetsCount = UInt32(exactly: targets.count) else {
             throw IggyError(.invalidCommand, context: "a fetch cannot name \(targets.count) partitions")
         }
-        var writer = ByteWriter()
+        let estimatedCapacity = 1 + consumer.id.encodedSize + streamID.encodedSize + topicID.encodedSize + 33 + targets.count * 33
+        var writer = ByteWriter(capacity: estimatedCapacity)
         try consumer.encode(into: &writer)
         try streamID.encode(into: &writer)
         try topicID.encode(into: &writer)

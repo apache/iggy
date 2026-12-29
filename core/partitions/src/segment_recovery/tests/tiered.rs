@@ -901,6 +901,52 @@ async fn given_a_foreign_trim_record_when_recovering_should_refuse_before_unlink
 }
 
 #[compio::test]
+async fn given_a_position_only_tiered_load_when_applying_a_trim_should_check_its_incarnation() {
+    let fixture = fixture();
+    fixture.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+    let storage = WalStorage::new(fixture.config.disk_io);
+    let stats = PartitionStats::default();
+    let recover = || {
+        load_segments(
+            &fixture.config,
+            IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID),
+            fixture.config.segment_size,
+            false,
+            &stats,
+            None,
+            RecoverySource {
+                storage: &storage,
+                files: SegmentFiles::TieredLogs,
+            },
+        )
+    };
+    assert!(matches!(
+        recover().await,
+        Err(PartitionRecoveryError::Refused {
+            reason: PartitionRecoveryRefusal::TrimWithoutIncarnation { trim_point: 2 },
+            ..
+        })
+    ));
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+    crate::write_created_revision(&fixture.directory, PREFIX.created_revision + 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        recover().await,
+        Err(PartitionRecoveryError::Refused {
+            reason: PartitionRecoveryRefusal::ForeignChain { recorded: PREFIX },
+            ..
+        })
+    ));
+    assert_eq!(fs::read(fixture.messages_path(0)).unwrap(), fixture.logs[0]);
+    crate::write_created_revision(&fixture.directory, PREFIX.created_revision)
+        .await
+        .unwrap();
+    assert_eq!(recover().await.unwrap().first_start, Some(3));
+    assert!(!Path::new(&fixture.messages_path(0)).exists());
+}
+
+#[compio::test]
 async fn given_a_live_chain_record_for_a_trimmed_file_when_recovering_should_refuse() {
     for remote in [false, true] {
         let fixture = fixture();

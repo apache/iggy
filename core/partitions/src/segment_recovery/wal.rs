@@ -19,15 +19,15 @@
 
 use super::{
     PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
-    RecoveredLog, RecoveredSegment, ScanScratch, SegmentFiles, SegmentLoad, load_segments,
-    open_planned_segment, plan_local_segment,
+    RecoveredLog, RecoveredSegment, RecoverySource, ScanScratch, SegmentFiles, SegmentLoad,
+    open_planned_segment, plan_local_segment, recover_segments,
 };
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{
     Chain, ChainError, ChainRecord, ObjectPrefix, SegmentHashes, SegmentRecord, object_prefix,
-    read_chain,
+    read_chain_with_storage,
 };
-use crate::{PartitionPersistence, PartitionsConfig};
+use crate::{PartitionPersistence, PartitionsConfig, WalStorage};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, PartitionStats, TopicRuntimeOptions};
 use journal::durable_storage::DurableStorage;
@@ -62,8 +62,40 @@ pub async fn load_wal_segments(
     evidence: WalRecoveryEvidence,
     replicated_prepares: Option<&[Message<PrepareHeader>]>,
 ) -> Result<RecoveredLog, PartitionRecoveryError> {
+    let storage = wal.storage().to_owned();
+    load_wal_segments_with_storage(
+        &storage,
+        config,
+        namespace,
+        runtime,
+        stats,
+        wal,
+        evidence,
+        replicated_prepares,
+    )
+    .await
+}
+
+/// Recover the segment layout on the same filesystem as the verified WAL.
+///
+/// # Errors
+/// As [`load_wal_segments`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit WAL, recovery evidence and filesystem"
+)]
+pub async fn load_wal_segments_with_storage(
+    storage: &WalStorage,
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    runtime: TopicRuntimeOptions,
+    stats: &PartitionStats,
+    wal: &mut PartitionPersistence,
+    evidence: WalRecoveryEvidence,
+    replicated_prepares: Option<&[Message<PrepareHeader>]>,
+) -> Result<RecoveredLog, PartitionRecoveryError> {
     let files = SegmentFiles::for_topic(runtime);
-    load_segments(
+    recover_segments(
         config,
         namespace,
         runtime.effective_segment_size(),
@@ -74,7 +106,7 @@ pub async fn load_wal_segments(
             evidence,
             replicated_prepares,
         },
-        files,
+        RecoverySource { storage, files },
     )
     .await
 }
@@ -99,14 +131,21 @@ impl<'a> RecoveryCheckpoint<'a> {
     pub(super) async fn resolve(
         self,
         identity: PartitionIdentity<'_>,
+        files: SegmentFiles,
     ) -> Result<RecoveryInput<'a>, PartitionRecoveryError> {
         Ok(match self {
-            Self::Position(checkpoint, expected) => RecoveryInput {
-                checkpoint,
-                wal: None,
-                replicated_prepares: None,
-                evidence: WalRecoveryEvidence::read_for(identity, expected, 0).await?,
-            },
+            Self::Position(checkpoint, expected) => {
+                let evidence = WalRecoveryEvidence::read_for(identity, expected, 0).await?;
+                if expected.is_none() && files == SegmentFiles::TieredLogs {
+                    evidence.verify_trim_owner(identity).await?;
+                }
+                RecoveryInput {
+                    checkpoint,
+                    wal: None,
+                    replicated_prepares: None,
+                    evidence,
+                }
+            }
             Self::Wal {
                 wal,
                 evidence,
@@ -143,8 +182,29 @@ impl WalRecoveryEvidence {
         committed_frontier: u64,
         disk_io: DiskIo,
     ) -> Result<Self, PartitionRecoveryError> {
+        Self::read_with_storage(
+            &WalStorage::new(disk_io),
+            partition_path,
+            namespace,
+            created_revision,
+            committed_frontier,
+        )
+        .await
+    }
+
+    /// Read the chain from the filesystem that holds the WAL.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    pub async fn read_with_storage(
+        storage: &WalStorage,
+        partition_path: &str,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        committed_frontier: u64,
+    ) -> Result<Self, PartitionRecoveryError> {
         let identity = PartitionIdentity {
-            disk_io,
+            storage,
             partition_path,
             stream_id: namespace.stream_id(),
             topic_id: namespace.topic_id(),
@@ -180,6 +240,43 @@ impl WalRecoveryEvidence {
         })
     }
 
+    // The position-only API supplies no incarnation. Do not let it unlink a
+    // reused partition's files on the strength of the chain's own header.
+    async fn verify_trim_owner(
+        &self,
+        identity: PartitionIdentity<'_>,
+    ) -> Result<(), PartitionRecoveryError> {
+        let Some(chain) = self.chain.as_ref() else {
+            return Ok(());
+        };
+        let Some(trim_point) = chain.trim_point() else {
+            return Ok(());
+        };
+        let marker = crate::partition_storage::read_revision_record_with_storage(
+            identity.storage,
+            identity.partition_path,
+            crate::partition_storage::CREATED_REVISION_FILE,
+        )
+        .await
+        .map_err(|source| {
+            error!(partition_path = identity.partition_path, %source, "cannot read the incarnation for tiered trim recovery");
+            IggyError::CannotReadFile
+        })?;
+        let Some(marker) = marker else {
+            return Err(
+                identity.refusal(PartitionRecoveryRefusal::TrimWithoutIncarnation { trim_point })
+            );
+        };
+        let namespace =
+            IggyNamespace::new(identity.stream_id, identity.topic_id, identity.partition_id);
+        if chain.prefix != object_prefix(namespace, marker.revision) {
+            return Err(identity.refusal(PartitionRecoveryRefusal::ForeignChain {
+                recorded: chain.prefix,
+            }));
+        }
+        Ok(())
+    }
+
     pub(super) async fn local_expiry_through(
         &self,
         identity: PartitionIdentity<'_>,
@@ -190,7 +287,7 @@ impl WalRecoveryEvidence {
         let namespace =
             IggyNamespace::new(identity.stream_id, identity.topic_id, identity.partition_id);
         let directory = identity.partition_path;
-        matching_local_expiry(directory, namespace, revision)
+        matching_local_expiry(identity.storage, directory, namespace, revision)
             .await
             .map_err(|source| {
                 error!(directory, %source, "failed to read the local expiry during recovery");
@@ -210,16 +307,69 @@ impl WalRecoveryEvidence {
         namespace: IggyNamespace,
         created_revision: u64,
     ) -> io::Result<bool> {
-        let Some(through) = matching_local_expiry(directory, namespace, created_revision).await?
+        Self::has_expired_wal_tail_with_storage(
+            &WalStorage::default(),
+            directory,
+            namespace,
+            created_revision,
+        )
+        .await
+    }
+
+    /// Check the local expiry and verify the recovered WAL tail in a private view.
+    ///
+    /// # Errors
+    /// As [`Self::has_expired_wal_tail`].
+    pub async fn has_expired_wal_tail_with_storage(
+        storage: &WalStorage,
+        directory: &str,
+        namespace: IggyNamespace,
+        created_revision: u64,
+    ) -> io::Result<bool> {
+        let root = Path::new(directory);
+        #[cfg(feature = "simulator")]
+        if let WalStorage::Injected(_) = storage {
+            let private = storage.inspection_copy().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the injected filesystem has no private recovery view",
+                )
+            })?;
+            let Some(through) =
+                matching_local_expiry(&private, directory, namespace, created_revision).await?
+            else {
+                return Ok(false);
+            };
+            return Self::verify_expired_tail(private, root, namespace, created_revision, through)
+                .await;
+        }
+        let Some(through) =
+            matching_local_expiry(storage, directory, namespace, created_revision).await?
         else {
             return Ok(false);
         };
-        let root = Path::new(directory);
+        Self::verify_expired_tail(
+            ReadOnlyStorage::new(root)?,
+            root,
+            namespace,
+            created_revision,
+            through,
+        )
+        .await
+    }
+
+    async fn verify_expired_tail<S: DurableStorage + Clone>(
+        private: S,
+        root: &Path,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        through: u64,
+    ) -> io::Result<bool> {
         let (wal, _) = Box::pin(PartitionPersistence::open_with_storage(
             &root.join(format!("prepares-{created_revision}")),
             namespace.inner(),
             created_revision,
-            ReadOnlyStorage::new(root)?,
+            private,
         ))
         .await?;
         Ok(wal.segment_checkpoint_is_full()
@@ -251,16 +401,19 @@ impl WalRecoveryEvidence {
 }
 
 async fn matching_local_expiry(
+    storage: &WalStorage,
     directory: &str,
     namespace: IggyNamespace,
     created_revision: u64,
 ) -> io::Result<Option<u64>> {
-    Ok(crate::state_transfer::LocalExpiry::read(directory)
-        .await?
-        .filter(|expiry| {
-            expiry.group == namespace.inner() && expiry.incarnation == created_revision
-        })
-        .map(|expiry| expiry.through))
+    Ok(
+        crate::state_transfer::LocalExpiry::read_with_storage(storage, directory)
+            .await?
+            .filter(|expiry| {
+                expiry.group == namespace.inner() && expiry.incarnation == created_revision
+            })
+            .map(|expiry| expiry.through),
+    )
 }
 
 pub(super) struct SealedTailRepair {
@@ -279,6 +432,7 @@ impl SealedTailRepair {
         wal.roll_sealed_checkpoint(cursor, self.retained_commit, |next| async move {
             if let Some((storage, directory)) = load.overlay {
                 if let Some(anchor) = crate::segment_anchor::plan_wal_gap_anchor(
+                    identity.storage,
                     identity.partition_path,
                     cursor,
                     next.start_offset,
@@ -290,7 +444,8 @@ impl SealedTailRepair {
                 }
                 Ok(())
             } else {
-                crate::segment_anchor::anchor_wal_gap(
+                crate::segment_anchor::anchor_wal_gap_with_storage(
+                    identity.storage,
                     identity.partition_path,
                     cursor,
                     next.start_offset,
@@ -361,7 +516,7 @@ async fn publish_recovered_tail(
 async fn read_partition_chain(
     identity: PartitionIdentity<'_>,
 ) -> Result<Option<Chain>, PartitionRecoveryError> {
-    let chain = match read_chain(identity.partition_path).await {
+    let chain = match read_chain_with_storage(identity.storage, identity.partition_path).await {
         Ok(chain) => chain,
         Err(ChainError::Header) => {
             return Err(

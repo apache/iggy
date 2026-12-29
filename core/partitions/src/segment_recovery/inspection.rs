@@ -26,7 +26,7 @@ use super::{
 use crate::segment::SegmentLocation;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::{SegmentChain, SegmentRecord, chain_path};
-use crate::{PartitionPersistence, PartitionsConfig};
+use crate::{PartitionPersistence, PartitionsConfig, WalStorage};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, TopicRuntimeOptions};
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
@@ -232,8 +232,9 @@ pub async fn inspect_segments(
         namespace.topic_id(),
         namespace.partition_id(),
     );
+    let backing = WalStorage::new(config.disk_io);
     let load = SegmentLoad {
-        identity: inspection_identity(config, namespace, partition_path),
+        identity: inspection_identity(&backing, namespace, partition_path),
         checkpoint,
         either_shape: files == SegmentFiles::EitherShape,
         durable_segments,
@@ -278,8 +279,9 @@ pub async fn inspect_wal_segments(
         namespace.partition_id(),
     );
     let checkpoint = wal.segment_checkpoint();
+    let backing = WalStorage::new(config.disk_io);
     let load = SegmentLoad {
-        identity: inspection_identity(config, namespace, partition_path),
+        identity: inspection_identity(&backing, namespace, partition_path),
         checkpoint,
         either_shape: files == SegmentFiles::EitherShape,
         durable_segments: runtime.durability.is_persisted(),
@@ -430,12 +432,12 @@ pub(super) async fn replace_projected_file(
 }
 
 const fn inspection_identity<'a>(
-    config: &PartitionsConfig,
+    storage: &'a WalStorage,
     namespace: IggyNamespace,
     partition_path: &'a str,
 ) -> PartitionIdentity<'a> {
     PartitionIdentity {
-        disk_io: config.disk_io,
+        storage,
         partition_path,
         stream_id: namespace.stream_id(),
         topic_id: namespace.topic_id(),
@@ -486,7 +488,11 @@ async fn inspect_plan(
             .collect();
     }
     if let Some(chain) = evidence.chain.as_ref().filter(|chain| chain.torn_tail) {
-        let from = file_len(&chain_path(load.identity.partition_path)).await?;
+        let from = file_len(
+            load.identity.storage,
+            &chain_path(load.identity.partition_path),
+        )
+        .await?;
         inspection.repairs.push(SegmentRepair::CutChain {
             from,
             to: chain.valid_len,
@@ -544,7 +550,7 @@ async fn inspect_planned_segment(
                 .repairs
                 .push(SegmentRepair::RebuildIndex { start_offset });
         } else {
-            let index_on_disk = file_len(&plan.index_path).await?;
+            let index_on_disk = file_len(identity.storage, &plan.index_path).await?;
             if index_on_disk > plan.index_size {
                 inspection.repairs.push(SegmentRepair::CutIndex {
                     start_offset,

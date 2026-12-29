@@ -130,13 +130,13 @@ async fn given_a_sealed_placed_checkpoint_when_planning_should_hash_every_stored
     fs::write(&path, &placed).unwrap();
     let size = placed.len() as u64;
     let identity = PartitionIdentity {
-        disk_io: fixture.config.disk_io,
+        storage: &WalStorage::new(fixture.config.disk_io),
         partition_path: &fixture.directory,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
         partition_id: PARTITION_ID,
     };
-    let hashes = crate::segment_chain::hash_segment_file(&path, size, identity.disk_io)
+    let hashes = crate::segment_chain::hash_segment_file(&path, size, fixture.config.disk_io)
         .await
         .unwrap();
     let seal = SegmentRecord {
@@ -185,7 +185,7 @@ async fn given_a_sealed_placed_checkpoint_when_planning_should_hash_every_stored
 async fn given_an_indexed_segment_when_planning_should_reuse_only_a_complete_walk() {
     let fixture = Fixture::new();
     let identity = PartitionIdentity {
-        disk_io: fixture.config.disk_io,
+        storage: &WalStorage::new(fixture.config.disk_io),
         partition_path: &fixture.directory,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,

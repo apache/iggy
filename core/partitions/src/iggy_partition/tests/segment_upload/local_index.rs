@@ -246,7 +246,13 @@ async fn given_an_early_log_precondition_failure_when_repairing_a_hint_should_ch
             }
             let original = store.head(&index_key).await.ok();
             assert_eq!(original.is_some(), legacy);
-            let retry = || uploader.upload(next.clone(), scope.token());
+            let retry = || {
+                uploader.upload(
+                    next.clone(),
+                    scope.token(),
+                    crate::WalStorage::new(next.disk_io),
+                )
+            };
 
             std::fs::write(&next.index_path, &wrong).unwrap();
             let failure = retry().await.unwrap().unwrap_err();

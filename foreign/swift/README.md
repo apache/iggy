@@ -92,17 +92,15 @@ let topic = try await client.createTopic(streamID: "orders", name: "created", op
 await client.shutdown()
 ```
 
-One client owns one connection and is safe to share between tasks. The connection carries
-many requests at once. The server holds a deferred poll or fetch until messages arrive or its
-wait ends. Meanwhile, the other requests of the client go on, one after another. In a cluster,
-the client opens one more connection to each primary that it polls or stores offsets on, bound
-to the same session. Without automatic reconnection, it does not dial such a connection again
-after it closed, until the next `connect()`. `disconnect()` cancels the polls and fetches that
-the server holds and closes the connections until the next `connect()`, `shutdown()` is final.
+One client can serve many tasks. While the server holds a deferred poll or fetch, the client can send other requests on the same connection. In a cluster, sends go to the partition primary. A send reuses the coordinator connection when its endpoint and session match the primary. Otherwise the client opens a data connection to that primary and binds it to the same session. Polls and offset writes also use data connections in a cluster.
+
+With automatic reconnection disabled, a closed data connection stays closed until the next `connect()`. Calling `disconnect()` cancels outstanding polls and fetches and closes the connections until the next `connect()`. Calling `shutdown()` closes the client for good.
 
 A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
-A logout is the exception. The server can end the session before it answers. So the client
-closes the connection, and the next request binds the session again or signs in. If the server
+A logout is the exception. Once a logout frame may have been written, the server may already have
+ended the session before answering, so a failed logout withdraws automatic sign-in and resets the
+session locally: the next request fails with `disconnected` or `unauthenticated` and never signs
+back in automatically. If the server
 goes silent, the client closes the connection, and the next request dials again. A deferred poll
 or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
 One that reads from `.next` and every request with `.onRead` fail instead.
@@ -321,8 +319,7 @@ place until a resolution, an abandon, or a new session takes it.
 
 If a timeout or an outage leaves the client disconnected, the next call or heartbeat
 reconnects it. The reconnect needs credentials to sign in with. It signs in as the caller
-last signed in. Before the caller signs in, it uses the configured `autoLogin`. After
-`logout()`, the client does not sign in by itself. Only the next `login`, or the first
+last signed in. Before the caller signs in, it uses the configured `autoLogin`. After `logout()` (including a failed logout whose frame may have been written), the client signs out locally and does not sign in by itself. Only the next `login`, or the first
 `connect()` after `disconnect()`, ends this. In a cluster, the client signs in, reads the
 roster, and moves to the leader. If a node answers that it is not the primary, the client
 moves to the next node.
@@ -335,22 +332,32 @@ sent. If the outcome of the call is unknown, it fails with `operationUncertain` 
 session that sent it is still bound, and with `transientNotCommitted` once that session
 ended. Otherwise it fails with `unauthenticated`.
 
-If the server refuses the credentials of the automatic sign-in, a call that waits for it
-fails with `unauthenticated`. The error has the refusal as its context. For example, the
-server refuses a wrong password, or a personal access token that is invalid or expired.
-Then the client stays signed out, and only a sign-in by the caller ends this.
+If the server refuses the credentials for automatic sign-in, `connect()` closes the
+connection, sets the state to `.disconnected` and throws that refusal. It does not try
+another node. Calls that waited for that automatic sign-in fail with `unauthenticated`
+and the reason for the refusal; later calls while disconnected fail with `disconnected`.
+Only a successful explicit `login()` enables automatic sign-in again. After a refusal
+with automatic reconnection disabled, a later `connect()` connects without signing in;
+then sign in with `login()`.
 
-An explicit `login` supersedes automatic sign-in and uses the credentials supplied by
-the caller. Any failed explicit attempt, including invalid input or a timeout, disables
-automatic sign-in until another explicit sign-in succeeds. A disconnect followed by a
-connect does not lift that restriction. Older or queued sign-ins cannot restore credentials
-after a newer attempt has failed. A public sign-in failure also discards any session
-that Register already created and closes its connection, so reconnect cannot bind that
-session. Best-effort roster discovery does not turn a successful sign-in into a failure.
+An explicit `login()` supersedes automatic sign-in. A failed explicit attempt, including invalid input or a timeout, also disables automatic sign-in. A disconnect followed by a connect leaves this restriction in place. The client discards any session that Register created for the failed attempt. An older sign-in cannot restore the credentials.
+
+The client publishes `signedIn` after the leader check. Calls that arrive during an explicit sign-in wait within their own deadlines. A refusal to provide the roster alone does not fail sign-in. A lost connection or an expired sign-in deadline can still fail `login()` before it returns.
 
 ### Messages
 
 `sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after an unknown outcome carries the same ids.
+
+Balanced and keyed sends cache the topic's partition count for 30 seconds. Concurrent
+sends on a missing or invalidated entry share one topic lookup; once the 30-second TTL
+expires, sends keep using the cached count while one background lookup refreshes it. If
+the partition route disagrees with the cached count, the partition disappeared, or its
+history changed after topic recreation, the client invalidates the cache and chooses a
+partition again once while the write is still safe to retry. A second partition-count
+mismatch stops the send with `transientNotAccepted`
+(`"the partition count changed during routing"`). Because recreating a topic with a
+different partition count can map a `messagesKey` to another partition, per-key ordering
+does not span a topic recreation. An explicit `.partition` keeps its id.
 
 `pollMessages` reads one partition with one request, starting where the strategy says, within the limits of `PollOptions`:
 
@@ -433,7 +440,9 @@ The partitions that a read served go last in the next read of their group, so a 
   Unless a later message was delivered, `close()` stores that offset again. A partition whose start found no stored offset, and that delivered nothing, gets no stored offset again at the close. A store with an unknown outcome can move the stored offset back. Until a new batch arrives, `close()` then stores the offset from before that store. For a group member, an unknown outcome that ends after a new session, or after the partition left the assignment, changes nothing.
 
   A seek cancelled before its first store or delete moves nothing. A seek cancelled after that throws `CancellationError` at once. The seek still finishes, and it moves on success. The reader then logs a failure as a warning. A later seek and `close()` wait for it.
-  A seek after the start of the close fails with `invalidCommand`. A seek to another strategy stores nothing. The seeks of a partition move it in the order of their calls. Each seek waits for the writes of the seeks before it. A seek that stores nothing waits too.
+  A seek fails with `invalidCommand` if the reader starts to close before the seek or the partition leaves the assignment while the seek waits. Every seek under `.onRead` waits for committing reads of the current assignment and earlier seeks of that partition.
+
+  If the server stored messages that the reader did not deliver, a seek to `.next` stores the last delivered offset. For example, after delivery through 5, the reader stores 5 and resumes at 6. If it delivered nothing, it restores the offset before the start or deletes the stored offset for a start at zero. With nothing to restore, `.next` stores nothing. A seek to `.last` or to a timestamp without a matching message also stores nothing.
 
   A partition that a lost read of another caller on the same client blocks reports `partitionLaneBlocked` once and reads again after that operation was abandoned.
 
@@ -441,19 +450,17 @@ The partitions that a read served go last in the next read of their group, so a 
 
   `AutoCommit.default` stores every 10,000 messages or 5 seconds after `.processing`. A store only moves forward, and a position of an older generation is dropped.
 
-A failed read is thrown as a `ReadError` with the partition, the `IggyError` and, for a message that does not decode, its offset, its record and `skip`, the continuation after it. For a lost range it has `lost`.
-The reader reads its partitions again after `retryInterval`. A message that does not decode, `historyUnavailable` for a position read in a history that is gone, and `tieredReadFailed` for tiered data that the object store refuses for good, stop the partition until a seek. A lost range itself does not stop the partition and needs no seek.
-A read refused with `tieredReadFailed` is never sent again.
+A failed read throws a `ReadError` with the partition and the `IggyError`. Check `stopsPartition` before a seek. A record that fails to decode can stop an assigned partition. The error then includes the offset, the record and a `skip` continuation when available. A missing history (`historyUnavailable`) or a permanent tiered storage failure (`tieredReadFailed`) also stops the partition until a seek.
 
-`consumerGroupPartitionNotOwned` on a read of a group member is not a leave. A new session and a move of the partition away and back look the same. The partition keeps its position and what `close()` needs of it. The reader syncs its assignment and reads the partition again after `retryInterval`.
-Each further refusal in a row doubles that wait, up to 32 times `retryInterval` at the sixth. The sixth refusal in a row also makes `next()` throw one `ReadError` for the partition, the partition reads on, and the count starts again.
+If a partition leaves the assignment after a committing read, the reader delivers any valid prefix of the reply and reports the known lost offsets in `ReadError.lost`. A lost range needs no seek. The reader can continue with the other partitions.
 
-When the reader joins again after a new session or a lost membership, the count starts again and the partition reads at once. If the application joins the member (`autoJoinConsumerGroup` is `false`), a new session starts the count again in the same way. Only a leave that a sync shows drops the state of the partition.
+A read refused with `consumerGroupPartitionNotOwned` triggers an assignment sync. The reader retries after `retryInterval` and doubles the delay for each consecutive refusal, up to 32 times the interval. After six refusals, `next()` reports one error for that partition and the count starts again. Rejoining the group or starting a new session also resets the count.
 
-After a new session, the server installs the owner again under a new generation. Until a read of the new session names that owner, the reads and offset writes of the partition name owner generation 0. If such a write carries a metadata op at or after the install, the server binds it to the installed owner. When the client sends such a write, it raises the metadata op of the write to the newest op that it saw. A read keeps its op.
+A partition can leave a member and return between syncs. After a session change or an ownership refusal, the reader compares the stored offset with its starting point, confirmed stores and possible results of unresolved operations. If another member advanced the offset, the reader discards stale checkpoints and resumes from that progress. An offset alone cannot distinguish another member's store from a lost read that could have stored the same offset.
 
-A store or delete refused as not owned is not a leave either. Another member can own a partition that left, or can have read it while it was away. So if the reader no longer reads the partition, or the write belongs to an assignment of the partition that ended, the write fails with the refusal.
-Otherwise the reader syncs its assignment, reads the partition once without a commit, and sends the write once more under the owner of that read. Only the context of that read counts, so a message that does not decode does not fail it. If that read fails other than by a transient refusal, or reads another history of the partition, the write fails with the refusal.
+A store or delete refused as not owned can retry once. The reader first checks the assignment, reads the installed owner without a commit and checks the stored offset. It retries only when the assignment, history and offset still match. If another member made progress, the reader discards obsolete automatic stores and close rewinds. A refused explicit write can return the ownership error.
+
+Once a read identifies the installed owner, writes carry that generation so a later move makes the server refuse them. Until then, a verified write after a session change can name owner generation zero with the latest metadata operation.
 
 While a transient refusal or `notPrimary` answers that read, the reader reads again after `retryInterval`. A cancel of the caller of the write ends that retry, and so does the start of `close()`. Then the write fails with the refusal, and the answer of a read in flight at that end sends no write. So `close()` waits for a `commit(_:)` no longer than one request in flight.
 The same rule holds for a seek write and an `.auto` store in the background. If no caller waits for such a failure, the reader logs it.
@@ -492,13 +499,17 @@ try await background.send(["queued"])
 await background.shutdown()
 ```
 
-A direct send splits a batch into requests of at most `batchLength` messages, each
-within the server's 64 MiB frame limit, and returns their confirmations; a failure,
-cancellation included, throws `ProducerSendError` with the confirmations so far and the
-unconfirmed tail. A background send returns once queued and reports write failures to
-`errorHandler`; `shutdown()` writes what is still buffered, and the producer is closed
-by then, so a resend from `errorHandler` during that final flush fails with
-`producerClosed`.
+A direct send splits the batch at `batchLength`, the server's 64 MiB frame limit or a timestamp span above `UInt32.max` microseconds. It returns the confirmations in order. A failure during the send, including cancellation, throws `ProducerSendError` with the confirmations so far and the unconfirmed tail.
+
+A background send rejects an invalid key with `invalidKeyValueLength` or an excessive timestamp span with `invalidMessageTimestampDelta` before it queues anything. Configuring a producer with a `.messagesKey` outside 1 to 255 bytes also throws `invalidKeyValueLength` when building the producer. It queues an accepted batch as one request and reports later write failures to `errorHandler`.
+
+Calling `shutdown()` stops a direct send before its next write, including a first
+request that waits for topic discovery, linger or a retry. The in-flight direct send
+throws `ProducerSendError` with `cause` set to `producerClosed` (a send started after
+`shutdown()` throws a plain `IggyError` with `producerClosed`). An earlier request can
+still finish or need resolution. A stream or topic creation that `initialize()` already
+sent can also finish. A background producer drains its queue during shutdown. A resend
+from `errorHandler` during that drain fails with `producerClosed`.
 
 The producer retries only a request the server refused to admit or that found no
 connection, since a retry is a new request: anything that may have committed, such as
@@ -543,7 +554,12 @@ A handler that throws leaves its message uncounted and ends `consumeMessages(_:)
 
 It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read of another caller blocks the partition until `abandonOperation(_:)` takes that operation, after which the reader reads it again by itself. Without `allowReplay` a message at or below the last one handed over from the same partition history is skipped, unless `seek(partitionID:to:)` moved the partition back.
 
-`shutdown()` counts the last message under `.processing` and closes the reader. The close stores the counted positions under `.auto`. Under `.onRead`, it moves the offset of each partition back to the last message handed over. Then it leaves the group. At `offsetDrainTimeout`, `shutdown()` cancels the close and waits for its end, as described for `PartitionReader`.
+Consumer shutdown interrupts initialization retries and stops new group creates and joins. It lets an outstanding group write finish. It waits for active `consumeMessages(_:)` handlers within `offsetDrainTimeout`.
+
+Under `.processing`, the handler must return successfully before the final flush for its message to count. A handler that calls `shutdown()` from the handler task or tasks it creates (not detached tasks) does not wait for itself, so its message can replay. Once the handlers finish or the timeout expires, `commit(_:)` and `mark(_:)` on `IggyConsumer` fail with `invalidCommand`.
+
+Closing the reader stores the counted positions under `.auto`, rewinds undelivered messages under `.onRead` and leaves the group. If the drain deadline expires, the consumer cancels the close, waits for it to end and logs any late error.
+
 After that, `shutdown()` can wait up to 30 seconds for each offset write and lookup in flight or not sent yet. It can also wait up to the request timeout of `pollOptions` for each read in flight. The leave first waits for a join in flight, which sends up to three requests. So the leave can take up to four times the client `requestTimeout`.
 
 Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create, join or leave whose reply was lost: it abandons that write, and the next build joins again. A store of a partition waits for a read in flight that reads or moves the stored offset of that partition. No such read starts while the store waits. Then the store waits for the send of the partition in flight. While the client keeps a send of the partition with an unknown outcome, the store fails with `laneBlocked`.
@@ -561,7 +577,7 @@ for try await received in consumer {
 }
 ```
 
-A thrown `GeoReadError` leaves the consumer usable: call `next()` again. `shutdown()` leaves the group of each topic.
+A thrown `GeoReadError` leaves the consumer usable: call `next()` again. `shutdown()` waits for any in-flight `next()` hand-over within `offsetDrainTimeout`, forgets its topics, and leaves the group of each topic. Commit any outstanding message before shutdown.
 
 ### Raw requests
 

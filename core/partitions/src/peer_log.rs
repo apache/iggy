@@ -632,6 +632,30 @@ where
         origin: impl Into<String>,
         prefix: ObjectPrefix,
     ) -> Result<(), PeerLogError> {
+        self.attach_peer_log(origin.into(), prefix, false)
+    }
+
+    /// Only for a partition that committed metadata identifies as a non-linked
+    /// shadow. Its superblock can count peer offsets before the first peer
+    /// manifest reaches a checkpoint. Replay restores the listed segments.
+    ///
+    /// # Errors
+    /// Returns [`PeerLogError`] if the partition holds a local log, has
+    /// unreplayed sends, or already follows a peer.
+    pub fn recover_peer_log(
+        &mut self,
+        origin: String,
+        prefix: ObjectPrefix,
+    ) -> Result<(), PeerLogError> {
+        self.attach_peer_log(origin, prefix, true)
+    }
+
+    fn attach_peer_log(
+        &mut self,
+        origin: String,
+        prefix: ObjectPrefix,
+        recovering_shadow: bool,
+    ) -> Result<(), PeerLogError> {
         if self.peer_log.is_some() {
             return Err(PeerLogError::Following);
         }
@@ -641,11 +665,16 @@ where
         if self.is_tiered() || self.pending_tiering().is_some() {
             return Err(PeerLogError::Tiered);
         }
-        // A partition that committed peer manifests before a restart counts
-        // its offsets from them, and still holds no message of its own.
-        let counts_peer_offsets = self.committed_peer_manifest().is_some();
-        if (!counts_peer_offsets
+        let has_manifest = self.committed_peer_manifest().is_some();
+        if (!has_manifest
+            && !recovering_shadow
             && (self.offset_space.committed_seeded || self.offset_space.append_live))
+            || self.log.journal().inner.resident_messages() > 0
+            || (self.requires_state_transfer()
+                && self
+                    .persistence
+                    .as_ref()
+                    .is_some_and(|wal| wal.may_hold_unreplayed_sends()))
             || self
                 .log
                 .segments()
@@ -662,7 +691,7 @@ where
         self.plant_peer_tail(0);
         self.stats.increment_segments_count(1);
         self.clear_remote_segments();
-        self.peer_log = Some(Box::new(PeerLog::new(origin.into(), prefix)));
+        self.peer_log = Some(Box::new(PeerLog::new(origin, prefix)));
         self.follow_committed_peer_manifest();
         Ok(())
     }
@@ -708,7 +737,7 @@ where
             });
         }
         if let Some(manifest) = manifest {
-            peer.check(manifest)
+            self.check_peer_manifest_progress(manifest)
                 .map_err(PartitionInstallError::PeerManifest)?;
         } else if peer.applied().is_some() || self.committed_peer_manifest().is_some() {
             return Err(PartitionInstallError::MissingPeerManifest);
@@ -728,6 +757,27 @@ where
     #[must_use]
     pub fn peer_log(&self) -> Option<&PeerLog> {
         self.peer_log.as_deref()
+    }
+
+    /// An install retires the whole log, including the remote prefix that
+    /// an incremental manifest update would keep. The peer identity stays.
+    pub(crate) fn forget_peer_segments(&mut self) {
+        if let Some(peer) = self.peer_log.as_deref_mut() {
+            peer.segments.clear();
+            peer.applied = None;
+            peer.keyed_by_both_offsets = false;
+            // The new poll history counts the restored prefix again.
+            self.committed_bytes = 0;
+        }
+    }
+
+    /// A durable peer offset survives a restart even when its manifest still
+    /// has to be replayed. A poll must wait for the corresponding segments.
+    pub(crate) fn peer_log_awaiting_replay(&self) -> bool {
+        self.peer_log().is_some_and(|peer| {
+            peer.applied().and_then(|applied| applied.floor)
+                < self.peer_replay_frontier().checked_sub(1)
+        })
     }
 
     /// The trim point of the last applied manifest, `None` for a partition
@@ -764,7 +814,7 @@ where
                 .as_deref()
                 .is_some_and(|peer| !peer.holds(&run))
         });
-        trimmed || replaced
+        trimmed || replaced || self.peer_log_awaiting_replay()
     }
 
     /// Bring the log to what `manifest` lists: drop the segments it trimmed

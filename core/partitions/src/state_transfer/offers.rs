@@ -24,6 +24,7 @@ use super::{
 };
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
+use crate::read_runtime::yield_between_chunks;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
@@ -35,7 +36,6 @@ use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -279,6 +279,13 @@ where
         }
     }
 
+    /// Whether a simulator liveness check can expect an offer from this copy.
+    #[cfg(feature = "simulator")]
+    #[must_use]
+    pub fn can_offer_state_transfer(&self) -> bool {
+        self.check_serves_offer().is_ok()
+    }
+
     async fn build_state_transfer_offer(
         &mut self,
         config: &PartitionsConfig,
@@ -345,16 +352,7 @@ where
         // ops proven to hold none, so this primary holds every message the
         // group committed. A receiver that holds data refuses an offer that
         // would erase it.
-        let expiry = self.offered_local_expiry(&plan).await?;
-        let offsets_bytes = Rc::new(expiry.map_or_else(
-            || plan.offsets.encode_with_anchors(&plan.gaps),
-            |expiry| plan.offsets.encode_with_expiry(expiry),
-        ));
-        let offsets_entry = consensus::StateArtifact::for_bytes(
-            artifact_kind::CONSUMER_OFFSETS,
-            plan.commit_op,
-            &offsets_bytes,
-        );
+        let offsets = self.offered_offsets(&plan).await?;
         let chain = plan.chain.as_ref().map(|chain| {
             let bytes = Rc::new(chain.encode());
             let entry = consensus::StateArtifact::for_bytes(
@@ -368,7 +366,7 @@ where
             commit_op: plan.commit_op,
             segments,
             chain,
-            offsets: (offsets_entry, offsets_bytes),
+            offsets,
         });
         // A new build can send a local log if its remote pair changed, or
         // omit it if a previously unreadable pair has since been repaired.
@@ -411,6 +409,22 @@ where
         }
     }
 
+    pub(super) async fn offered_offsets(
+        &self,
+        plan: &TransferPlan,
+    ) -> Result<(consensus::StateArtifact, Rc<Vec<u8>>), PartitionTransferUnavailable> {
+        let bytes = Rc::new(self.offered_local_expiry(plan).await?.map_or_else(
+            || plan.offsets.encode_with_anchors(&plan.gaps),
+            |expiry| plan.offsets.encode_with_expiry(expiry),
+        ));
+        let entry = consensus::StateArtifact::for_bytes(
+            artifact_kind::CONSUMER_OFFSETS,
+            plan.commit_op,
+            &bytes,
+        );
+        Ok((entry, bytes))
+    }
+
     async fn offered_local_expiry(
         &self,
         plan: &TransferPlan,
@@ -424,6 +438,7 @@ where
             .ok_or(PartitionTransferUnavailable::NoPartitionDir)?;
         // The mounted shard must keep ticking during a slow disk read. Only
         // the pinned plan that requested the proof can consume the result.
+        let storage = self.storage();
         let read = if self.has_io_dispatcher() {
             let mut pending = plan.expiry_read.borrow_mut();
             if let Some(receiver) = pending.as_mut() {
@@ -436,12 +451,12 @@ where
                 *pending = Some(receiver);
                 let directory = directory.to_owned();
                 self.consensus().message_bus().spawn(async move {
-                    drop(sender.send(LocalExpiry::read(&directory).await));
+                    drop(sender.send(LocalExpiry::read_with_storage(&storage, &directory).await));
                 });
                 return Err(PartitionTransferUnavailable::AnchorCheckPending);
             }
         } else {
-            LocalExpiry::read(directory).await
+            LocalExpiry::read_with_storage(&storage, directory).await
         };
         let proof = read.map_err(PartitionTransferUnavailable::LocalExpiryUnreadable)?;
         if proof == Some(expected) {
@@ -479,6 +494,7 @@ where
         } else {
             total
         };
+        let storage = self.storage();
         for anchor in plan
             .gaps
             .iter()
@@ -487,13 +503,16 @@ where
             .skip(checked)
             .take(end - checked)
         {
-            if crate::segment_anchor::read_anchor(directory, anchor.planted_start)
-                .await
-                .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
-                    start_offset: anchor.planted_start,
-                    source,
-                })?
-                != Some(anchor)
+            if crate::segment_anchor::read_anchor_with_storage(
+                &storage,
+                directory,
+                anchor.planted_start,
+            )
+            .await
+            .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
+                start_offset: anchor.planted_start,
+                source,
+            })? != Some(anchor)
             {
                 return Err(PartitionTransferUnavailable::UnprovenAppendReservation {
                     offset: anchor.planted_start,
@@ -512,12 +531,6 @@ where
             return Err(PartitionTransferUnavailable::NotCaughtUpPrimary);
         }
         if self.partition_dir.is_none() {
-            // Also defuses the in-memory trap where `segment.size` grows with
-            // no bytes on disk ("simulated in-memory batch persistence").
-            // TODO: simulator cluster partitions have no directory, so the
-            // simulator never serves or installs a partition state transfer.
-            // A simulated replica that needs one stays behind until the
-            // simulator models partition state transfer.
             return Err(PartitionTransferUnavailable::NoPartitionDir);
         }
         if self.repair().is_some() {
@@ -1072,7 +1085,7 @@ where
             target,
             &mut hasher,
             None,
-            self.disk_io(),
+            self.storage(),
         )
         .await
         .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
@@ -1165,9 +1178,6 @@ where
         })?;
         // Durable state is the only store of external offsets, so no live map can disagree.
         let external_groups = self.snapshot_offset_kind(ConsumerKind::ExternalGroup, |_| true)?;
-        // The append counter, not the segment end: retention can GC every
-        // sealed segment while the counter stands at N, and the receiver
-        // must resume minting at N either way.
         let next_offset = self.snapshot_message_frontier();
         let dedup = self.dedup().watermarks_sorted();
         let commit_op = self.consensus().commit_min();
@@ -1282,7 +1292,7 @@ impl RemoteSegments {
                 break;
             }
             if versions.len() < records.len() {
-                yield_to_reactor().await;
+                yield_between_chunks().await;
             }
         }
         records.truncate(versions.len());

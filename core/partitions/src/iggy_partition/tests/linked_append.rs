@@ -86,9 +86,7 @@ pub(super) async fn hand_over<B: MessageBus>(
     partition.on_linked_request(request, gap, None).await
 }
 
-/// Hand over and commit every batch of `batches`, which continue the log.
-/// The committed batches stay in the journal, where a poll reads them: a
-/// partition without files has nowhere else to read them from.
+/// Keep committed batches in the journal until the test explicitly flushes.
 async fn append_committed(partition: &mut IggyPartition<IggyMessageBus>, batches: &[Vec<u8>]) {
     for batch in batches {
         assert_eq!(hand_over(partition, batch, LinkedGap::Refuse).await, Ok(()));
@@ -205,7 +203,8 @@ async fn given_a_batch_above_the_next_offset_when_no_gap_is_allowed_should_refus
 
 #[compio::test]
 async fn given_an_empty_log_when_a_batch_continues_it_above_zero_should_start_the_log_there() {
-    let mut partition = linked_partition();
+    let (_directory, mut partition) = disk_poll_partition(&repair_config()).await;
+    partition.set_linked(true);
     let batches = [origin_batch(100, 2), origin_batch(102, 1)];
 
     assert_eq!(
@@ -230,7 +229,8 @@ async fn given_an_empty_log_when_a_batch_continues_it_above_zero_should_start_th
 #[compio::test]
 async fn given_a_log_with_messages_when_a_batch_continues_it_after_a_gap_should_open_a_segment_at_its_base()
  {
-    let mut partition = linked_partition();
+    let (_directory, mut partition) = disk_poll_partition(&repair_config()).await;
+    partition.set_linked(true);
     let batches = [origin_batch(0, 2), origin_batch(50, 2), origin_batch(52, 1)];
     append_committed(&mut partition, &batches[..1]).await;
 
@@ -287,6 +287,32 @@ async fn given_a_partition_no_link_feeds_when_a_linked_batch_arrives_should_refu
     backup.on_replicate(retained_prepare(&primary, 1)).await;
     assert_eq!(backup.consensus.sequencer().current_sequence(), 0);
     assert!(backup.log.journal().inner.repair_entry(1).is_none());
+}
+
+#[compio::test]
+async fn given_a_linked_request_when_the_client_is_external_should_refuse_it_before_projection() {
+    let mut partition = linked_partition();
+    let request = linked_request(
+        partition.namespace(),
+        partition.created_revision(),
+        0,
+        &origin_batch(0, 1),
+    )
+    .unwrap()
+    .transmute_header(|original, header: &mut RoutedRequestHeader| {
+        *header = RoutedRequestHeader {
+            client: 1,
+            ..original
+        };
+    });
+
+    assert_eq!(
+        partition
+            .on_linked_request(request, LinkedGap::Refuse, None)
+            .await,
+        Err(LinkedAppendError::NotLinkedBatch)
+    );
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
 }
 
 #[compio::test]
@@ -355,7 +381,8 @@ async fn direct_linked_polls_charge_replacement_headers_and_continue_from_a_shor
 
 #[compio::test]
 async fn given_linked_batches_when_polling_by_timestamp_should_read_by_the_origin_timestamps() {
-    let mut partition = linked_partition();
+    let (_directory, mut partition) = disk_poll_partition(&repair_config()).await;
+    partition.set_linked(true);
     let batches = [origin_batch(0, 2), origin_batch(2, 2), origin_batch(4, 2)];
     append_committed(&mut partition, &batches).await;
     // The prepares were stamped by this cluster, long after the origin.

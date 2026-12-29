@@ -138,7 +138,11 @@ Partition incarnation fields fence an old partition history. Consumer ownership 
 
 ## Frame integrity
 
-Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. Metadata prepare bodies have their own seal. Message batches carry their batch checksums.
+Replica control frames use an XxHash3-64 frame seal widened to u128. Prepare and RepairPrepare use a prepare identity hash, and a parent identity links the history. The prepare identity covers the body seal. Server 0.10.1-edge.17 writes sealed message prepares on revisions 27 and 30. Both revisions also read older message prepares with a zero body seal.
+
+For a whole batch, the seal covers the batch header and each stored message checksum in order. The sender checks each message at admission. Receivers and journal recovery check each message against its stored checksum.
+
+A linked import keeps its source offsets and timestamp in the seal. A local send sets the base offset, base timestamp, linked flags, gap start and batch checksum to zero for the seal. The batch checksum covers the stamped fields. A placed batch stores zero in that field and uses a separate placement checksum over the stamped header and placement data. The seal covers the placement data but excludes the placement checksum.
 
 The prepare identity covers the whole header except `checksum`, `view` and `configuration_epoch`, so a prepare keeps its identity when a later view or configuration re-sends it. These unkeyed hashes detect corruption, not a malicious peer. Authentication and TLS provide separate protection.
 
@@ -261,7 +265,7 @@ A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk kno
 
 A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags`, `incarnation` and `retired_nodes` are zero in kinds 0 and 1. In a recovery frame `retired_nodes` is a bitmask of node ids: in a metadata probe the nodes it asks the receiver to retire as lost, in a reply the nodes its sender retired.
 
-In revisions 24, 25 and 27 through 29, kinds 4 and 5 check a singleton partition learner before cut. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. Revisions 25 and 27 through 29 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
+On wire revision 30, kinds 4 and 5 check a singleton partition learner before cut. Server 0.10.1-edge.16 also used these kinds on revisions 24, 25 and 27 through 29. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. All of these builds except edge.16 revision 24 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
 
 ### StartViewChangeHeader
 
@@ -432,9 +436,11 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revision 27 for sealed batches and revision 30 for the combined protocol. Check both the server release and the wire revision.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revision 29 combines the revision 26 replicated first-offset truncate with the revision 27 gap proofs and revision 28 local expiry transfer. It uses the formats below and requires a [coordinated restart](/docs/server/upgrading#upgrade-to-replica-wire-revision-29).
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13.
+
+Revision 30 combines the edge.17 batch seal with the edge.16 first-offset truncate, populated gap proofs and local expiry transfer. It uses the formats below. Upgrading from either development line requires a [coordinated restart](/docs/server/upgrading#upgrade-to-replica-wire-revision-30).
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -458,15 +464,17 @@ A replicated `TruncatePartition` body has four valid suffix encodings after its 
 
 Unmarked client truncates at zero replay as no-ops. A guarded retention truncate at zero still covers the first offset. Other suffix lengths or marker values fail decoding. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-26).
 
+On edge.17, revision 27 adds the batch seal to the prepare identity and uses revision 26's transfer formats. The edge.16 builds cannot replay sealed message prepares. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27).
+
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
 
 Revision 24 adds offsets artifact version 13. Its reserved append position follows the committed `next_offset` as a little-endian u64. When it is present, the transfer carries no segment data and its trim covers only the committed frontier.
 
 Revision 25 adds offsets artifact version 14. It appends the little-endian u64 start of the sealed predecessor immediately after the reserved position. Its end is `next_offset - 1`. When building the offer, the source checks both bounds and the reserved position against the on-disk anchor. The receiver checks the last staged log or verified remote record and persists the anchor before publishing the empty tail. A restarted singleton at op zero can offer version 13 when its marked WAL proves empty genesis and its superblock covers that cursor. Partition checkpoints retain their previous formats.
 
-Revision 27 uses offsets artifact version 15 when a transfer carries anchors between populated segments. After `ICO1` and the version byte comes one byte selecting the inner layout (9, 11, 12, 13 or 14), followed by a nonzero little-endian u32 anchor count. Each 40-byte record stores `IGGYANCH`, the planted start, the sealed start and end, and the record checksum. Records are ordered by planted start. The inner offsets body follows the last record. Offers without these gaps and on-disk receipt checkpoints keep their existing layouts.
+On edge.16, revision 27 uses offsets artifact version 15 when a transfer carries anchors between populated segments. After `ICO1` and the version byte comes one byte selecting the inner layout (9, 11, 12, 13 or 14), followed by a nonzero little-endian u32 anchor count. Each 40-byte record stores `IGGYANCH`, the planted start, the sealed start and end, and the record checksum. Records are ordered by planted start. The inner offsets body follows the last record. Offers without these gaps and on-disk receipt checkpoints keep their existing layouts.
 
-Revision 28 adds transfer-only offsets artifact version 16. An empty non-tiered singleton sends its local expiry record when its sole empty segment starts at the committed frontier or at its WAL-backed reservation.
+The edge.16 expiry-transfer build of revision 28 adds transfer-only offsets artifact version 16. Another edge.16/28 build combined v15 gap anchors with the first-offset truncate and cannot read v16. Revision 29 supports both histories. An empty non-tiered singleton sends its local expiry record when its sole empty segment starts at the committed frontier or at its WAL-backed reservation.
 
 ```text
 ICO1 | 16 (u8) | inner layout (u8) | 40-byte local expiry record | inner body | outer checksum (u64 LE)

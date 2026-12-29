@@ -81,6 +81,7 @@ where
             let _: Option<StagedSegmentMeta> = memo.adopted.remove(&entry.frontier);
         }
         Ok(SegmentSpillJob {
+            storage: self.storage(),
             disk_io: self.disk_io(),
             placed: self.keeps_long_term_log(),
             hash_seals,
@@ -179,7 +180,7 @@ where
             .map(|(entry, index)| (index, *entry, self.held_segment(entry)))
             .collect();
         Some(ReuseScanJob {
-            disk_io: self.disk_io(),
+            storage: self.storage(),
             placed: self.keeps_long_term_log(),
             hash_seals: manifest
                 .iter()
@@ -315,11 +316,11 @@ where
                 };
                 let hash_seals = transfer.hash_seals;
                 let placed = self.keeps_long_term_log();
-                let disk_io = self.disk_io();
+                let storage = self.storage();
                 let read =
                     self.spawn_local_work(prefix_read_stopped, move |cancelled| async move {
                         read_segment_prefix(
-                            &log_path, entry, len, placed, hash_seals, &cancelled, disk_io,
+                            &log_path, entry, len, placed, hash_seals, &cancelled, storage,
                         )
                         .await
                     });

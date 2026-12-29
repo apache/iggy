@@ -37,11 +37,12 @@ Options are key-value pairs sent with `CreateTopic`, and some of them can change
 | `read_cache_size` | the node's `[tiered_storage]` setting | `0`, or at least 512 KiB | Per-node cache budget for object store reads and, in direct mode, local segment reads. See [Read cache](#read-cache). |
 | `read_ahead` | the node's `[tiered_storage]` setting | `0`, or at least 128 KiB. At most an eighth of a positive `read_cache_size` the topic sets | Maximum bytes to fetch ahead of a sequential poll from the object store or, in direct mode, local segments. See [Read cache](#read-cache). |
 
-A tiered partition drops its local copy only after it verifies the remote log and index.
-If either object is missing, unreadable, or has changed, the partition keeps the local copy.
+Before local eviction, a tiered partition verifies the remote log and its sparse index.
+If the index is missing, the partition checks that it can rebuild the index from the recorded log.
+A failed check keeps the segment on disk.
 Disk usage can stay above the size threshold and segments can stay past the age threshold until verification succeeds.
 
-Both retention policies can be active at once. The size limit excludes the active segment. The server's segment cleaner (`[data_maintenance.messages]`, enabled by default) deletes only sealed segments. For local storage, the cleaner can ask the primary to seal a nonempty active segment once its newest message expires. The lowest stored consumer or consumer-group offset holds back message deletion beyond that offset. With no stored offsets, this barrier is absent.
+Both retention policies can be active at once. The size limit excludes the active segment. The server's segment cleaner (`[data_maintenance.messages]`, enabled by default) deletes only sealed segments. For local storage, the cleaner can ask the primary to seal a nonempty active segment once its newest message expires. The lowest committed consumer or consumer-group offset holds back message deletion beyond that offset. With no committed offsets, the barrier is absent.
 
 On a `geo_link` topic, the position of each peer that pulls it, among the peers that the node names in `[[geo.peers]]`, also holds retention, so a peer that lags keeps the messages it did not pull yet. The hold is capped by the node's `[geo]` settings: `link_hold_max_age` (`"7 days"` by default) past `message_expiry`, and `link_hold_max_size` (`"unlimited"` by default) past each partition's share of `max_topic_size`. Past the cap, retention removes those messages, and the peer skips them when it pulls again. Without `tiered_storage` the held messages stay on the local disks of the topic's cluster.
 

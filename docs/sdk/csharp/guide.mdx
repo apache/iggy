@@ -61,7 +61,7 @@ using var client = IggyClientFactory.CreateClient(new IggyClientConfigurator
 await client.ConnectAsync();
 ```
 
-With TCP auto-login configured, the client logs in once connected. Successful manual username/password or PAT login is also remembered for reconnects. HTTP `ConnectAsync` does no network work and does not auto-login. Call `LoginUserAsync` or `LoginWithPersonalAccessTokenAsync` explicitly.
+For TCP, call `ConnectAsync` before `LoginUserAsync` or `LoginWithPersonalAccessTokenAsync`. Both login methods throw `NotConnectedException` before the first successful connect and after `DisconnectAsync`. With auto-login enabled, `ConnectAsync` signs in for you. For HTTP, use either login method directly. HTTP `ConnectAsync` does no network work.
 
 #### `IggyClientConfigurator`
 
@@ -82,7 +82,7 @@ With TCP auto-login configured, the client logs in once connected. Successful ma
 
 #### Heartbeat
 
-The TCP client pings the server on its own every `HeartbeatInterval` while connected, so an idle session survives the server's heartbeat verification and consumer-group memberships and assignments stay fresh. The ping goes through the regular request path: a lost session is repaired by the same reconnect and auto-login any other request would trigger. Heartbeat failures are logged and the loop keeps going until the client is disposed.
+The TCP client pings each ready replica on its own every `HeartbeatInterval` while connected, so an idle session survives the server's heartbeat verification and consumer-group memberships and assignments stay fresh. If two consecutive pings time out with no reply bytes received on an idle link, the client closes that link and reports `Disconnected` whenever no ready link remains. A lost session is repaired by the same reconnect and auto-login any other request would trigger. Heartbeat failures are logged and the loop keeps going until the client is disposed.
 
 #### `TlsSettings`
 
@@ -104,7 +104,7 @@ The TCP client pings the server on its own every `HeartbeatInterval` while conne
 | `UseExponentialBackoff` | `bool` | `true` | Use exponential backoff for delays |
 | `BackoffMultiplier` | `double` | `2.0` | Multiplier for exponential backoff |
 
-> **Warning:** TCP reconnection is **on by default** with **unlimited retries**. A failed pass tries the known roster addresses before consuming one retry. Connection and TLS handshake failures can be retried. An invalid local CA file stops after the pass, and rejected login credentials are surfaced. Pass a `CancellationToken` or set `MaxRetries` to bound connection attempts, or set `Enabled = false` to disable reconnection. Request replay also has its own deadline and requires configured or remembered login credentials.
+> **Warning:** TCP reconnection is **on by default** with **unlimited retries**. A failed pass tries the known roster addresses before consuming one retry. `MaxRetries` bounds direct `ConnectAsync` attempts and each burst for replica links and session recovery; background recovery continues across bursts until canceled or stopped. Between sweeps (when `MaxRetries` is `0`) and between failed bursts (when `MaxRetries > 0`), session recovery releases the connect gate so a manual `ConnectAsync` can intervene. Connection and TLS handshake failures can be retried. An invalid local CA file stops recovery and surfaces the error, and rejected login credentials are surfaced. Pass a `CancellationToken` to bound connection attempts, or set `Enabled = false` to disable reconnection. Request replay also has its own deadline and requires configured or remembered login credentials.
 
 During startup, a replica can accept TCP before it is ready to bind a session. If it temporarily refuses `BindSession`, the client retries on the same connection until the request deadline, even with `Enabled = false`.
 
@@ -117,7 +117,7 @@ During startup, a replica can accept TCP before it is ready to bind a session. I
 | `Password` | `string` | `""` | Password for auto-login |
 | `PersonalAccessToken` | `string` | `""` | Personal access token to sign in with instead of a username and password. Takes precedence over them when set |
 
-All properties are init-only: build the settings with an object initializer or the static factories `AutoLoginSettings.For(username, password)` and `AutoLoginSettings.ForPersonalAccessToken(token)`. TCP reconnects use configured auto-login credentials first, then credentials remembered from a successful manual login. Without either, a reconnect cannot restore the authenticated session.
+All properties are init-only. Build the settings with an object initializer or the static factories `AutoLoginSettings.For(username, password)` and `AutoLoginSettings.ForPersonalAccessToken(token)`. TCP reconnects use the last successful manual login first and fall back to configured auto-login credentials when no login was recorded. An explicit logout disables automatic sign-in until the next successful manual login. Without either, a reconnect cannot restore the authenticated session.
 
 ## Message encryption
 
@@ -148,12 +148,12 @@ Things to know:
 
 - The encryptor applies to **every message on the connection** - topics mixing encrypted and plaintext messages are not supported.
 - You own the encryptor and must dispose it once the client is done with it.
-- With an encryptor configured, polling with `autoCommit: true` throws `InvalidOperationException` by default: the server commits the offset **before the client decrypts**, so a decryption failure would silently skip the whole batch. Poll with `autoCommit: false` and store offsets after processing, or opt in with `AllowAutoCommitWithEncryptor = true`. `IggyConsumer` separately rejects wire auto-commit with encryption. Use `AfterReceive` or `Disabled` there.
+- With an encryptor configured, polling with `autoCommit: true` throws `InvalidOperationException` by default: the server commits the offset **before the client decrypts**, so a decryption failure would silently skip the whole batch. Poll with `autoCommit: false` and store offsets after processing, or opt in with `AllowAutoCommitWithEncryptor = true`. `IggyConsumer` separately rejects wire auto-commit with encryption. Use `CommitPolicy.Auto()` or `CommitPolicy.Manual` there.
 - On the high-level builders, `WithEncryptor(...)` is only valid when the builder creates its own client. For an external client, set `MessageEncryptor` on the configurator instead.
 
 ## Connection events
 
-TCP clients publish connection state changes, useful for reacting to reconnects. HTTP subscription methods are no-ops:
+Read `client.State` for the current `ConnectionState` (fixed to `Authenticated` on HTTP). TCP clients also publish connection state transitions to subscribed handlers. Each handler runs its callbacks one after another in order on its own background queue outside client locks, so a slow handler delays only itself and queued transitions can still finish shortly after `Dispose`. HTTP subscription methods do nothing.
 
 ```csharp
 Func<ConnectionStateChangedEventArgs, Task> handler = async args =>
@@ -361,6 +361,8 @@ await client.DeletePartitionsAsync(streamId, topicId, partitionsCount: 2);
 ## Publishing messages
 
 ### Sending messages
+
+An HTTP message send has a 30-second deadline that includes partition discovery and retries. Canceling before dispatch or while waiting to retry a refusal raises `OperationCanceledException`. Once an HTTP send, offset store or offset delete is in flight, a cancellation, timeout or lost reply can leave the outcome unknown. The SDK throws `VsrRequestOutcomeUnknownException` in that case, including for a 502, a 504 or an unreadable send confirmation. Check the stored state before you send again. A new request can duplicate a committed write.
 
 A `Message` takes an id (`Guid` or `UInt128`) and a payload:
 

@@ -30,19 +30,36 @@ use crate::state_transfer::{
     ExpiryReservation, LOCAL_EXPIRY_FILE, LocalExpiry, STAGING_SUFFIX, fsync_dir,
 };
 use crate::{
-    CapturedPartitionIo, IggyPartition, PartitionIoContinuation, PartitionIoJob, PartitionIoResult,
-    PartitionIoStep, Segment, SegmentRemoval,
+    CapturedPartitionIo, IggyPartition, Partition, PartitionIoContinuation, PartitionIoJob,
+    PartitionIoResult, PartitionIoStep, PollingConsumer, Segment, SegmentRemoval,
     iggy_partition::{
         SEGMENT_REMOVAL_BUDGET_PER_PASS, leading_expired_end, leading_oversized_end,
         nth_oldest_sealed_end,
     },
 };
-use iggy_common::{ConsumerKind, IggyByteSize, IggyDuration, IggyError, IggyExpiry, IggyTimestamp};
+use iggy_common::{
+    ConsumerKind, ConsumerOffset, IggyByteSize, IggyDuration, IggyError, IggyExpiry, IggyTimestamp,
+};
 use journal::superblock::PingPongSuperblock;
 use message_bus::IggyMessageBus;
 use server_common::SegmentStorage;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::{fs, io, rc::Rc, time::Duration};
+
+pub(super) const CONSUMER_ID: u32 = 7;
+
+pub(super) fn seed_consumer_offset(
+    partition: &IggyPartition<IggyMessageBus>,
+    id: u32,
+    offset: u64,
+) {
+    partition.consumer_offsets.borrow_mut().insert(
+        id as usize,
+        ConsumerOffset::new(ConsumerKind::Consumer, id, offset, String::new()),
+    );
+    partition.seed_recovered_consumer_offset(ConsumerKind::Consumer, id, offset, offset);
+}
 
 fn segment(end_offset: u64, max_timestamp: u64, size: u64, sealed: bool) -> Segment {
     let mut segment = Segment::new(0, IggyByteSize::from(0u64));
@@ -106,7 +123,7 @@ fn partition_with_sealed_run(sealed_count: u64) -> IggyPartition<IggyMessageBus>
     partition.log.add_persisted_segment(
         Segment::new(
             sealed_count * MESSAGES_PER_SEGMENT,
-            IggyByteSize::from(0u64),
+            IggyByteSize::from(BYTES_PER_SEGMENT),
         ),
         SegmentStorage::default(),
         None,
@@ -116,6 +133,11 @@ fn partition_with_sealed_run(sealed_count: u64) -> IggyPartition<IggyMessageBus>
     stats.increment_segments_count(u32::try_from(sealed_count).expect("run fits a u32"));
     stats.increment_messages_count(sealed_count * MESSAGES_PER_SEGMENT);
     stats.increment_size_bytes(sealed_count * BYTES_PER_SEGMENT);
+    let end = sealed_count * MESSAGES_PER_SEGMENT - 1;
+    stats.set_current_offset(end);
+    partition.offset.store(end, Ordering::Release);
+    partition.dirty_offset.store(end, Ordering::Relaxed);
+    partition.set_offset_space_used(true);
     partition
 }
 
@@ -310,7 +332,12 @@ async fn given_durable_trim_without_acceptance_when_retention_retries_should_ove
     let first_end = partition.log.segments()[0].end_offset;
     partition.io_notifier.borrow_mut().take();
     let job = partition.capture_segment_removal().unwrap();
-    job.trim.as_ref().unwrap().execute().await.unwrap();
+    job.trim
+        .as_ref()
+        .unwrap()
+        .execute(&partition.storage())
+        .await
+        .unwrap();
     drop(job);
     let before = chain_records(&directory).await;
     assert_eq!(before.last(), Some(&ChainRecord::TrimPoint(first_end)));
@@ -363,7 +390,8 @@ async fn given_retention_cancelled_after_unlink_when_history_writes_resume_shoul
         let log = directory.join(format!("{:020}.log", second.start_offset));
         {
             let job = partition.capture_segment_removal().unwrap();
-            let mut execution = Box::pin(job.execute());
+            let storage = partition.storage();
+            let mut execution = Box::pin(job.execute(&storage));
             compio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     // Even a completed job can be dropped without accepting its result.
@@ -612,6 +640,34 @@ fn nth_oldest_sealed_end_none_for_lone_active_segment() {
 }
 
 #[compio::test]
+async fn given_an_unreplicated_auto_commit_when_cleaning_should_keep_the_expired_segment() {
+    let mut partition = partition_with_sealed_run(1);
+    let end = partition.log.segments()[0].end_offset;
+    seed_consumer_offset(&partition, CONSUMER_ID, 0);
+    let consumer = PollingConsumer::Consumer(CONSUMER_ID as usize, 0);
+    let poll = super::poll_read_result(&partition, consumer, true, Some(end));
+    let replication = partition.complete_poll(poll).unwrap().replication.unwrap();
+    assert_eq!(partition.get_consumer_offset(consumer), Some(end));
+
+    let now = IggyTimestamp::now();
+    let removal = partition
+        .clean_expired_segments(now, one_second(), None)
+        .await;
+    assert_eq!(removal.segments, 0);
+
+    partition.replicate_poll_completion(replication).await;
+    super::commit_log(&mut partition).await;
+    assert_eq!(
+        partition.committed_offset(ConsumerKind::Consumer, CONSUMER_ID),
+        Some(end)
+    );
+    let removal = partition
+        .clean_expired_segments(now, one_second(), None)
+        .await;
+    assert_eq!(removal.segments, 1);
+}
+
+#[compio::test]
 async fn removal_spends_the_per_pass_budget_and_resumes_on_the_next_pass() {
     let budget = u64::try_from(SEGMENT_REMOVAL_BUDGET_PER_PASS).expect("budget fits a u64");
     let sealed_count = budget + 3;
@@ -711,11 +767,7 @@ async fn given_two_matching_replicas_when_only_one_trims_should_refuse_the_missi
     let mut copies = (0..2)
         .map(|_| partition_with_sealed_run(2))
         .collect::<Vec<_>>();
-    for copy in &mut copies {
-        copy.offset.store(19, std::sync::atomic::Ordering::Release);
-        copy.dirty_offset
-            .store(19, std::sync::atomic::Ordering::Relaxed);
-        copy.set_offset_space_used(true);
+    for copy in &copies {
         assert_eq!(
             (copy.migration_start_offset(), copy.migration_end_offset()),
             (0, 20)
@@ -954,7 +1006,7 @@ async fn given_a_directory_sync_failure_when_expiring_should_retry_only_the_unfi
         let expected = prefix(&partition, 9);
         let mut calls = 0;
         let result = expiry
-            .remove(&job.paths, async |directory: &str| {
+            .remove(&partition.storage(), &job.paths, async |directory: &str| {
                 calls += 1;
                 assert_eq!(LocalExpiry::read(directory).await?, Some(expected));
                 assert_eq!((log.exists(), index.exists()), (calls == 1, calls == 1));
@@ -984,7 +1036,7 @@ async fn given_a_directory_sync_failure_when_expiring_should_retry_only_the_unfi
         let expiry = job.expiry.expect("expected the retained expiry decision");
         let mut observations = Vec::new();
         let result = expiry
-            .remove(&job.paths, async |directory: &str| {
+            .remove(&partition.storage(), &job.paths, async |directory: &str| {
                 observations.push((log.exists(), index.exists()));
                 fsync_dir(directory).await
             })

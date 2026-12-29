@@ -19,6 +19,7 @@ use super::{
     CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, checked_batch_last_offset,
     nth_oldest_sealed_end, prepare_body_length,
 };
+use crate::persistence::PartitionPersistence;
 use crate::segment_chain::EmptyFrontTrim;
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
 use crate::{PartitionRecoveryError, PartitionRecoveryRefusal, PartitionsConfig};
@@ -30,6 +31,7 @@ use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
 use journal::Journal;
+use journal::durable_storage::DurableStorage;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -39,6 +41,7 @@ use server_common::send_messages::{
 };
 use server_common::sharding::IggyNamespace;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use tracing::{error, warn};
@@ -164,8 +167,11 @@ where
         // fsyncs no directory of its own, so a swallowed error here is the whole
         // promise gone.
         if retired > 0
-            && let Some(partition_dir) = self.partition_dir.clone()
-            && let Err(error) = crate::state_transfer::fsync_dir(&partition_dir).await
+            && let Some(partition_dir) = self.partition_dir.as_deref()
+            && let Err(error) = self
+                .storage()
+                .sync_directory(Path::new(partition_dir))
+                .await
         {
             error!(
                 target: "iggy.partitions.diag",
@@ -233,6 +239,7 @@ where
             return Ok(());
         }
         let tiered_floor = self.tiered_floor();
+        let storage = self.storage();
         let namespace = self.namespace();
         let Some(chain) = self.segment_chain.as_mut() else {
             return Ok(());
@@ -252,7 +259,7 @@ where
             })?;
         match trim {
             EmptyFrontTrim::Untracked => return Ok(()),
-            EmptyFrontTrim::Covered => chain.sync_file().await.map_err(|error| {
+            EmptyFrontTrim::Covered => chain.sync_file(&storage).await.map_err(|error| {
                 error!(
                     namespace_raw = namespace.inner(),
                     offset_frontier = frontier,
@@ -262,7 +269,7 @@ where
                 IggyError::CannotSyncFile
             })?,
             EmptyFrontTrim::Append(append) => {
-                append.execute().await.map_err(|error| {
+                append.execute(&storage).await.map_err(|error| {
                     error!(
                         namespace_raw = namespace.inner(),
                         path = append.path,
@@ -278,7 +285,8 @@ where
         // A valid chain can also be visible after a rename that did not sync
         // its directory. Make the name durable before relying on the trim.
         if let Some(directory) = &self.partition_dir {
-            crate::state_transfer::fsync_dir(directory)
+            storage
+                .sync_directory(Path::new(directory))
                 .await
                 .map_err(|error| {
                     error!(
@@ -305,6 +313,7 @@ where
         namespace: IggyNamespace,
     ) -> Result<usize, IggyError> {
         let mut retired = 0usize;
+        let backend = self.storage();
         while let Some(tail) = self.log.segments().last() {
             if tail.size.as_bytes_u64() > 0 || tail.start_offset >= frontier {
                 break;
@@ -318,27 +327,21 @@ where
                 .chain(index_path)
                 .chain(self.anchor_cleanup_path(segment.start_offset))
             {
-                match compio::fs::remove_file(&path).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        // Refused, not logged. The segment is already out of the
-                        // in-memory chain, so a file left behind becomes a
-                        // non-tail empty segment as soon as the plant lands --
-                        // `[sized][stale empty][planted]` -- which the next boot
-                        // refuses outright as `EmptyNonTailSegment`. Failing boot
-                        // here says so while the directory is still readable.
-                        error!(
-                            target: "iggy.partitions.diag",
-                            plane = "partitions",
-                            namespace_raw = namespace.inner(),
-                            path = %path,
-                            %error,
-                            "failed to unlink a stale empty segment during the boot \
-                             re-anchor; refusing to plant beside it"
-                        );
-                        return Err(IggyError::CannotDeleteFile);
-                    }
+                if let Err(error) =
+                    crate::state_transfer::remove_if_present(&backend, Path::new(&path)).await
+                {
+                    // Planting beside the stale file would leave an empty
+                    // non-tail segment that the next boot refuses.
+                    error!(
+                        target: "iggy.partitions.diag",
+                        plane = "partitions",
+                        namespace_raw = namespace.inner(),
+                        path = %path,
+                        %error,
+                        "failed to unlink a stale empty segment during the boot \
+                         re-anchor; refusing to plant beside it"
+                    );
+                    return Err(IggyError::CannotDeleteFile);
                 }
             }
             tracing::info!(
@@ -453,7 +456,13 @@ where
             sealed_start,
             sealed_end,
         };
-        if let Err(error) = crate::segment_anchor::write_anchor(&partition_dir, anchor).await {
+        if let Err(error) = crate::segment_anchor::write_anchor_with_storage(
+            &self.storage(),
+            &partition_dir,
+            anchor,
+        )
+        .await
+        {
             error!(
                 target: "iggy.partitions.diag",
                 plane = "partitions",
@@ -658,16 +667,27 @@ where
         {
             return RepairIngest::Unvouched;
         }
-        let held = journal.header_by_op(header.op).is_some();
+        let held = journal.header_by_op(header.op).map(|held| held.checksum);
         // A frame of an earlier request arrives late too, and would end the
         // wait of this one before its answer.
         if self.requested_ops.get().contains(header.op) {
             self.note_repair_answer();
         }
+        // A proven frame shows that another entry held at its op is not the
+        // view's. In the fenced window nothing above the op is acknowledged, so
+        // drop the entry as a broken proof would, and refetch the frame after the
+        // cut. Outside it the proof walk sizes the cut.
+        if held.is_some_and(|held| held != header.checksum)
+            && evidence == RepairEvidence::Proven
+            && self.view_fence_covers(header.op)
+        {
+            self.drop_unproven_from(header.op).await;
+            return RepairIngest::Handled;
+        }
         // A held frame is no progress: a peer that re-serves the same chunk
         // every round must still spend the budget, or it cannot be rotated
         // away from.
-        if held {
+        if held.is_some() {
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }
@@ -1352,13 +1372,30 @@ where
         &mut self,
         message: Message<PrepareHeader>,
     ) -> Result<(), IggyError> {
+        self.append_stored_send_messages(message, None).await
+    }
+
+    pub(super) async fn append_stored_send_messages(
+        &mut self,
+        message: Message<PrepareHeader>,
+        recovered: Option<&PartitionPersistence>,
+    ) -> Result<(), IggyError> {
         let write_lock = self.write_lock.clone();
         let _guard = write_lock.lock().await;
-        if !self.prepare_history_available(message.header()) {
+        let header = message.header();
+        if !self.prepare_history_available(header) {
             return Err(IggyError::HistoryUnavailable);
         }
-        let batch = self.decode_received_batch(&message)?.header;
-        let _: Frozen<4096> = self.append_canonical_send_messages(message, batch).await?;
+        let batch = if let Some(wal) = recovered
+            && wal.segment_reference(header.op).is_some()
+        {
+            self.check_received_batch(header.op, decode_prepare_batch_trusted(message.as_slice())?)?
+        } else {
+            self.decode_received_batch(&message)?
+        };
+        let _: Frozen<4096> = self
+            .append_canonical_send_messages(message, batch.header)
+            .await?;
         Ok(())
     }
 

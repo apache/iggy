@@ -29,7 +29,6 @@ use iggy_common::{IggyError, IggyTimestamp};
 use iggy_object_store::{ObjectPrefix, TierScope};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use server_common::SegmentStorage;
 use server_common::poll::PollHistoryId;
 use std::cell::Cell;
 use std::num::NonZeroU64;
@@ -984,7 +983,6 @@ where
             .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
             .ok()?;
         Some(crate::segment_chain::TieringJob::Hash {
-            disk_io: self.disk_io(),
             log_path: self.log.storages()[index].segment_and_index_paths().0?,
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
@@ -1174,7 +1172,7 @@ where
             return false;
         };
         let path = self.eviction_log_path();
-        let disk_io = self.disk_io();
+        let storage = self.storage();
         let history = self.poll_history;
         let store = Rc::clone(store);
         let scope = TierScope::new();
@@ -1196,7 +1194,7 @@ where
                 .run_until_cancelled(read.confirms_eviction(
                     prefix,
                     &record,
-                    path.as_deref().map(|path| (path, disk_io)),
+                    path.as_deref().map(|path| (path, &storage)),
                 ))
                 .await
             {
@@ -1230,11 +1228,12 @@ where
             return false;
         };
         let path = self.eviction_log_path();
+        let storage = self.storage();
         store
             .confirms_eviction(
                 prefix,
                 &record,
-                path.as_deref().map(|path| (path, self.disk_io())),
+                path.as_deref().map(|path| (path, &storage)),
             )
             .await
     }
@@ -1306,17 +1305,10 @@ where
         config: &PartitionsConfig,
         start_offset: u64,
     ) -> Result<(), IggyError> {
-        if self.partition_dir.is_none() && self.persistence.is_none() {
-            self.log.add_persisted_segment(
-                Segment::new(start_offset, self.effective_segment_size()),
-                SegmentStorage::default(),
-                None,
-                None,
-            );
-            return Ok(());
-        }
         let job = self.prepare_empty_segment(config, start_offset);
-        let segment = job.execute().await?;
+        let segment = job
+            .execute_with_storage(&self.storage(), self.consensus.message_bus())
+            .await?;
         self.accept_empty_segment(segment);
         Ok(())
     }

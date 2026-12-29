@@ -63,7 +63,9 @@ where
                 }),
                 InstallFilePhase::Backup,
             ),
-            InstallPhase::RemoveSegments => self.remove_segment_job()?,
+            InstallPhase::RemoveSegments => {
+                self.remove_segment_job(pending.recovery.backup_ready)?
+            }
             InstallPhase::Sweep => self.sweep_job(pending),
             InstallPhase::RenameIndexes(cursor) => Self::rename_index_job(pending, *cursor),
             InstallPhase::IndexDirectory => (
@@ -168,12 +170,14 @@ where
 
     fn remove_segment_job<Store>(
         &mut self,
+        has_backup: bool,
     ) -> Result<(crate::PartitionIoJob<Store>, InstallFilePhase), iggy_common::IggyError> {
         let log = self.capture_install_log_removal()?;
         Ok((
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
                 log,
+                has_backup,
             },
             InstallFilePhase::RemoveSegment,
         ))
@@ -267,15 +271,17 @@ where
                 self.prepare_empty_segment(config, install.append_start()),
             )
         } else {
-            crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment {
-                directory: install.partition_dir.clone(),
-                meta: install.staged[cursor].clone(),
-                segment_size: self.effective_segment_size(),
-                persisted: self.durability().is_persisted(),
-                preallocate: self.effective_preallocate_segments(config),
-                bodies: self.uses_segment_bodies(),
-                active: cursor + 1 == install.staged.len() && !install.plant_empty_tail,
-            })
+            crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment(
+                crate::io::OpenSegmentJob {
+                    directory: install.partition_dir.clone(),
+                    meta: install.staged[cursor].clone(),
+                    segment_size: self.effective_segment_size(),
+                    durability: self.durability(),
+                    preallocate: self.effective_preallocate_segments(config),
+                    bodies: self.uses_segment_bodies(),
+                    active: cursor + 1 == install.staged.len() && !install.plant_empty_tail,
+                },
+            ))
         };
         (job, InstallFilePhase::OpenSegment(cursor))
     }

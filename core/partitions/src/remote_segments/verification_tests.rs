@@ -662,8 +662,8 @@ async fn given_a_failed_range_when_verifying_a_segment_should_identify_the_faile
         .await
         .unwrap();
     std::fs::write(local.path(), &body.bytes).unwrap();
-    let eviction =
-        SegmentVerification::Eviction(Some((local.path().to_str().unwrap(), DiskIo::Buffered)));
+    let storage = WalStorage::default();
+    let eviction = SegmentVerification::Eviction(Some((local.path().to_str().unwrap(), &storage)));
     let remote = RemoteSegments::new(store.clone(), layout);
 
     for (verification, failed_key, expected_stage) in [
@@ -748,7 +748,7 @@ async fn given_an_index_inside_a_payload_when_confirming_a_remote_pair_should_re
                 .confirms_eviction(
                     prefix,
                     &record,
-                    Some((local.path().to_str().unwrap(), DiskIo::Buffered))
+                    Some((local.path().to_str().unwrap(), &WalStorage::default()))
                 )
                 .await
         );

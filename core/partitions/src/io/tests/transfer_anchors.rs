@@ -44,6 +44,7 @@ async fn sweep(
     sync_directory: impl AsyncFnMut(&str) -> io::Result<()>,
 ) -> Result<(), PartitionInstallError> {
     let result = TransferFileJob::sweep(
+        &crate::WalStorage::default(),
         directory.to_owned(),
         vec![],
         false,

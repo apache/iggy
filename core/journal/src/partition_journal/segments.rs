@@ -30,7 +30,7 @@ use server_common::disk_io::{BLOCK_SIZE, covering_extent};
 use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use server_common::{DISK_USAGE, DiskCharge, unreserved_bytes};
 
-use super::direct::Tail;
+use super::direct::{Tail, verify_messages};
 use super::{
     JournalState, PartitionPrepareJournal, REWRITE_EXTENT_BYTES, SegmentReference, StoredPrepare,
     encode_record_into, invalid, segment_path,
@@ -1331,7 +1331,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 && decode_batch(prepare.as_slice())?.base_offset
                     >= segments.tail.position.next_offset
             {
-                // Validate the complete migration before rewrite can modify files.
+                // Replay trusts referenced messages. An inline record gains
+                // its first reference here, after the initial WAL scan.
+                if !is_placed(prepare.as_slice()) {
+                    verify_messages(prepare.as_slice(), self.file.is_direct()).await?;
+                }
                 let _: (Option<SegmentReference>, Option<u64>) =
                     segments.reserve(&header, prepare.as_slice())?;
                 convertible = true;

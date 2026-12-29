@@ -245,9 +245,11 @@ Boot rules:
 - Tiered segments are always a prefix of the chain, below the WAL checkpoint-cursor segment.
   Contiguity uses marker bounds, a missing middle `.log` with no marker is still a hole, and an
   `.anchor` gap is admitted whichever side is tiered.
-- The first segment must start at or below the trim point plus one, or boot refuses the partition.
-  The check is local on purpose: metadata at boot can trail the last truncation this replica
-  enforced, so comparing with `deleted_up_to_offset` would refuse healthy replicas.
+- A crash can leave local files behind a durable trim. Boot checks the chain's partition
+  identity and verifies that the trim covers each retired log completely. It checks the WAL
+  checkpoint and the retained chain before reclaiming those files. The first live segment
+  must start at or below the trim point plus one. Metadata at boot can trail the last
+  truncation the replica enforced.
 - A missing chain file is not a refusal by itself, since boot cannot tell it from a crash between
   the enable and the file's creation. A replica whose local log starts where nothing can be missing
   starts a new chain. Otherwise it rebuilds its markers from the store, only below its first local
@@ -602,9 +604,11 @@ shard loses primacy or whose incarnation retires is cancelled for good.
 
 - **State transfer.** The chain file travels as one artifact rather than one entry per segment,
   since the transfer manifest's entry count is capped. The receiver installs it, trim point
-  included, with the machines' snapshot, and fetches indexes lazily. No segment bytes cross between
-  replicas for data the store holds, including a stored segment the sender still keeps on disk once
-  the store confirms it.
+  included, with the machines' snapshot, and fetches indexes lazily. Only the contiguous stored
+  prefix travels as chain records alone. At the first unconfirmed local segment the sender
+  includes its log bytes and those of the remaining local suffix. Before retiring a local
+  backup in favor of remote records, the receiver verifies the replacements and rechecks
+  their object versions.
 - **Delete.** The history fence of a two-phase delete is an op of the same sequence, so no floor
   command commits after it, and the next incarnation starts with an empty floor. When metadata
   completes the delete, the reconciler removes the directory, and the metadata primary queues its

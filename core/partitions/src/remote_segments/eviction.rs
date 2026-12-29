@@ -17,13 +17,15 @@
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::Path;
 
 use iggy_object_store::{
     IndexWalk, ObjectMeta, ObjectRange, ObjectStoreError, verify_indexed_ranges,
 };
-use server_common::disk_io::{DataFile, DiskIo};
+use journal::durable_storage::{DurableStorage, OpenMode};
 
 use super::{RemoteSegments, SegmentIndexCheck, SegmentVerification};
+use crate::WalStorage;
 use crate::io::ReadWindow;
 use crate::segment_chain::{HASH_STEP_LEN, SegmentHasher, SegmentRecord};
 use crate::state_transfer::ChunkHasher;
@@ -38,12 +40,12 @@ impl RemoteSegments {
         read: impl AsyncFn(&str, Range<u64>) -> Result<ObjectRange, ObjectStoreError>,
     ) -> Result<(), (&'static str, ObjectStoreError)> {
         let check = SegmentIndexCheck::from(record);
-        if let SegmentVerification::Eviction(Some((path, disk_io))) = verification
+        if let SegmentVerification::Eviction(Some((path, storage))) = verification
             && log.crc32c == Some(record.crc32c)
         {
             let _window = self.local_eviction_reads.acquire(HASH_STEP_LEN).await;
             if let Some(result) =
-                Box::pin(check_local_log(path, disk_io, record, index, &check, &read)).await
+                Box::pin(check_local_log(path, storage, record, index, &check, &read)).await
             {
                 result
                     .map_err(|error| ("checking the remote index against the local log", error))?;
@@ -87,13 +89,16 @@ impl RemoteSegments {
 /// damaged local copy leaves the caller to verify the remote log directly.
 async fn check_local_log(
     path: &str,
-    disk_io: DiskIo,
+    storage: &WalStorage,
     record: &SegmentRecord,
     (key, index): (&str, &ObjectMeta),
     check: &SegmentIndexCheck,
     read: impl AsyncFn(&str, Range<u64>) -> Result<ObjectRange, ObjectStoreError>,
 ) -> Option<Result<(), ObjectStoreError>> {
-    let file = DataFile::open(path, disk_io).await.ok()?;
+    let file = storage
+        .open_data(Path::new(path), OpenMode::Read)
+        .await
+        .ok()?;
     let mut walk = match IndexWalk::new(key, index.size, index.crc32c, check, record.size) {
         Ok(walk) => walk,
         Err(error) => return Some(Err(error)),
@@ -106,7 +111,7 @@ async fn check_local_log(
         let len = usize::try_from(record.size - position)
             .unwrap_or(usize::MAX)
             .min(HASH_STEP_LEN);
-        window.read(&file, position, len).await.ok()?;
+        window.read_segment(&file, position, len).await.ok()?;
         let bytes = window.as_slice();
         hasher.update(bytes);
         if verified.is_ok() {
