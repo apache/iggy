@@ -306,7 +306,9 @@ pub struct PartitionReport {
     /// objects are still in the store.
     pub segments_left: Vec<SegmentLeftReport>,
     /// How many consumers had stored an offset past the cutover, and go on
-    /// from the cutover.
+    /// from the cutover. A build from before consumer positions came back
+    /// wrote no such field.
+    #[serde(default)]
     pub positions_moved_back: usize,
     /// `geo` or `geo_tiered`, as the topic object last named it.
     pub geo_mode: String,
