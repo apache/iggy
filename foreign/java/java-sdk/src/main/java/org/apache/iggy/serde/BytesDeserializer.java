@@ -21,6 +21,7 @@ package org.apache.iggy.serde;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
+import io.netty.util.internal.PlatformDependent;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.iggy.cluster.ClusterIdentity;
 import org.apache.iggy.cluster.ClusterMetadata;
@@ -36,7 +37,6 @@ import org.apache.iggy.consumergroup.ConsumerGroupMember;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
-import org.apache.iggy.message.BytesMessageId;
 import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.HeaderKey;
@@ -44,6 +44,7 @@ import org.apache.iggy.message.HeaderKind;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
+import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.SendConfirmation;
 import org.apache.iggy.message.SendMessagesResponse;
@@ -78,8 +79,11 @@ import org.apache.iggy.user.UserInfoDetails;
 import org.apache.iggy.user.UserStatus;
 
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -121,6 +125,8 @@ public final class BytesDeserializer {
     // The user id of a client that has not signed in, WIRE_NO_USER_ID in core/common/src/wire_conversions.rs. The
     // root user has id 0.
     private static final long NO_USER_ID = 0xFFFF_FFFFL;
+    private static final boolean USE_DIRECT_UNSAFE =
+            PlatformDependent.hasUnsafe() && !PlatformDependent.BIG_ENDIAN_NATIVE_ORDER;
 
     private BytesDeserializer() {}
 
@@ -308,7 +314,8 @@ public final class BytesDeserializer {
 
     /** Reads the batch records of a poll reply or of a fetch section, which must hold {@code count} messages. */
     public static List<Message> readMessages(ByteBuf records, long count) {
-        var messages = new ArrayList<Message>();
+        int capacity = (int) Math.min(Math.max(0, count), records.readableBytes() / MessageHeader.SIZE);
+        var messages = new ArrayList<Message>(capacity);
         while (records.isReadable()) {
             readBatchRecord(records, messages);
         }
@@ -333,10 +340,27 @@ public final class BytesDeserializer {
             } catch (RuntimeException malformed) {
                 return Optional.of(framingFailure(malformed, records, batchStart));
             }
-            int blobStart = records.readerIndex();
-            ByteBuf blob = records.readSlice(batch.blobLength());
-            while (blob.isReadable()) {
-                int frameStart = blobStart + blob.readerIndex();
+            if (USE_DIRECT_UNSAFE && records.hasMemoryAddress()) {
+                int framesStart = records.readerIndex();
+                long baseAddr = records.memoryAddress() + framesStart;
+                long endAddr = baseAddr + batch.blobLength();
+                long pos = baseAddr;
+                while (pos < endAddr) {
+                    int frameOffset = framesStart + (int) (pos - baseAddr);
+                    try {
+                        long next = readBatchMessageDirect(pos, endAddr, batch, messages);
+                        pos = next;
+                    } catch (RuntimeException malformed) {
+                        records.readerIndex(framesStart + batch.blobLength());
+                        return Optional.of(framingFailure(malformed, records, frameOffset));
+                    }
+                }
+                records.readerIndex(framesStart + batch.blobLength());
+                continue;
+            }
+            ByteBuffer blob = batch.readFrames(records);
+            while (blob.hasRemaining()) {
+                int frameStart = records.readerIndex() - blob.remaining();
                 try {
                     messages.add(readBatchMessage(blob, batch));
                 } catch (RuntimeException malformed) {
@@ -408,10 +432,68 @@ public final class BytesDeserializer {
      */
     private static void readBatchRecord(ByteBuf response, List<Message> messages) {
         BatchHeader batch = readBatchHeader(response);
-        ByteBuf blob = response.readSlice(batch.blobLength());
-        while (blob.isReadable()) {
+        if (USE_DIRECT_UNSAFE && response.hasMemoryAddress()) {
+            int framesStart = response.readerIndex();
+            long pos = response.memoryAddress() + framesStart;
+            long end = pos + batch.blobLength();
+            while (pos < end) {
+                pos = readBatchMessageDirect(pos, end, batch, messages);
+            }
+            response.readerIndex(framesStart + batch.blobLength());
+            return;
+        }
+        ByteBuffer blob = batch.readFrames(response);
+        while (blob.hasRemaining()) {
             messages.add(readBatchMessage(blob, batch));
         }
+    }
+
+    private static long readBatchMessageDirect(long pos, long end, BatchHeader batch, List<Message> messages) {
+        long remaining = end - pos;
+        if (remaining < MessageHeader.SIZE) {
+            throw new IggyMalformedResponseException("Truncated message frame header: " + remaining + " bytes left");
+        }
+        var checksum = unsignedLong(PlatformDependent.getLong(pos));
+        var id = new DecodedMessageId(
+                PlatformDependent.getLong(pos + Long.BYTES), PlatformDependent.getLong(pos + 2L * Long.BYTES));
+        var offsetDelta = Integer.toUnsignedLong(PlatformDependent.getInt(pos + 24));
+        var timestampDelta = Integer.toUnsignedLong(PlatformDependent.getInt(pos + 28));
+        var userHeadersLength = Integer.toUnsignedLong(PlatformDependent.getInt(pos + 32));
+        var payloadLength = Integer.toUnsignedLong(PlatformDependent.getInt(pos + 36));
+        if (PlatformDependent.getLong(pos + 40) != 0) {
+            throw new IggyMalformedResponseException("Message frame reserved bytes must be zero");
+        }
+        long bodyPos = pos + MessageHeader.SIZE;
+        long bodyRemaining = end - bodyPos;
+        if (payloadLength + userHeadersLength > bodyRemaining) {
+            throw new IggyMalformedResponseException("Message frame length " + (payloadLength + userHeadersLength)
+                    + " exceeds remaining batch of " + bodyRemaining + " bytes");
+        }
+        var header = new MessageHeader(
+                checksum,
+                id,
+                addDelta(batch.baseOffset(), batch.baseOffsetRaw(), offsetDelta),
+                batch.baseTimestamp(),
+                addDelta(batch.originTimestamp(), batch.originTimestampRaw(), timestampDelta),
+                userHeadersLength,
+                payloadLength,
+                BigInteger.ZERO);
+        var payload = new byte[(int) payloadLength];
+        if (payloadLength != 0) {
+            PlatformDependent.copyMemory(bodyPos, payload, 0, payloadLength);
+        }
+        long headersPos = bodyPos + payloadLength;
+        Map<HeaderKey, HeaderValue> userHeaders = userHeadersLength == 0
+                ? Collections.emptyMap()
+                : readUserHeadersDirect(headersPos, (int) userHeadersLength);
+        messages.add(new Message(header, payload, userHeaders));
+        return headersPos + userHeadersLength;
+    }
+
+    private static Map<HeaderKey, HeaderValue> readUserHeadersDirect(long address, int userHeadersLength) {
+        byte[] raw = new byte[userHeadersLength];
+        PlatformDependent.copyMemory(address, raw, 0, userHeadersLength);
+        return readUserHeaders(ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN), userHeadersLength);
     }
 
     private static BatchHeader readBatchHeader(ByteBuf response) {
@@ -421,85 +503,99 @@ public final class BytesDeserializer {
         }
         var headerStart = response.readerIndex();
         response.skipBytes(Long.BYTES); // partition_id, already carried by the poll response header
-        var baseOffset = readU64AsBigInteger(response);
+        long baseOffsetRaw = response.readLongLE();
+        var baseOffset = unsignedLong(baseOffsetRaw);
         var baseTimestamp = readU64AsBigInteger(response);
-        var batchOriginTimestamp = readU64AsBigInteger(response);
-        var batchLength = readU64AsBigInteger(response);
+        long originTimestampRaw = response.readLongLE();
+        var batchOriginTimestamp = unsignedLong(originTimestampRaw);
+        long batchLength = response.readLongLE();
         response.readerIndex(headerStart + BytesSerializer.BATCH_HEADER_SIZE);
 
-        var blobLength = batchLength.subtract(BigInteger.valueOf(BytesSerializer.BATCH_HEADER_SIZE));
-        if (blobLength.signum() < 0 || blobLength.compareTo(BigInteger.valueOf(response.readableBytes())) > 0) {
-            throw new IggyMalformedResponseException("Batch length " + batchLength + " exceeds remaining payload of "
-                    + response.readableBytes() + " bytes");
+        if (batchLength < BytesSerializer.BATCH_HEADER_SIZE
+                || batchLength - BytesSerializer.BATCH_HEADER_SIZE > response.readableBytes()) {
+            throw new IggyMalformedResponseException("Batch length " + Long.toUnsignedString(batchLength)
+                    + " exceeds remaining payload of " + response.readableBytes() + " bytes");
         }
-        return new BatchHeader(baseOffset, baseTimestamp, batchOriginTimestamp, blobLength.intValueExact());
+        int blobLength = (int) (batchLength - BytesSerializer.BATCH_HEADER_SIZE);
+        return new BatchHeader(
+                baseOffset, baseOffsetRaw, baseTimestamp, batchOriginTimestamp, originTimestampRaw, blobLength);
     }
 
-    private static Message readBatchMessage(ByteBuf blob, BatchHeader batch) {
-        if (blob.readableBytes() < MessageHeader.SIZE) {
+    private static Message readBatchMessage(ByteBuffer blob, BatchHeader batch) {
+        if (blob.remaining() < MessageHeader.SIZE) {
             throw new IggyMalformedResponseException(
-                    "Truncated message frame header: " + blob.readableBytes() + " bytes left");
+                    "Truncated message frame header: " + blob.remaining() + " bytes left");
         }
-        var checksum = readU64AsBigInteger(blob);
-        var id = readBytesMessageId(blob);
-        var offsetDelta = blob.readUnsignedIntLE();
-        var timestampDelta = blob.readUnsignedIntLE();
-        var userHeadersLength = blob.readUnsignedIntLE();
-        var payloadLength = blob.readUnsignedIntLE();
-        var reserved = readU64AsBigInteger(blob);
-        if (reserved.signum() != 0) {
+        var checksum = unsignedLong(blob.getLong());
+        var id = readDecodedMessageId(blob);
+        var offsetDelta = Integer.toUnsignedLong(blob.getInt());
+        var timestampDelta = Integer.toUnsignedLong(blob.getInt());
+        var userHeadersLength = Integer.toUnsignedLong(blob.getInt());
+        var payloadLength = Integer.toUnsignedLong(blob.getInt());
+        if (blob.getLong() != 0) {
             throw new IggyMalformedResponseException("Message frame reserved bytes must be zero");
         }
-        if (payloadLength + userHeadersLength > blob.readableBytes()) {
+        if (payloadLength + userHeadersLength > blob.remaining()) {
             throw new IggyMalformedResponseException("Message frame length " + (payloadLength + userHeadersLength)
-                    + " exceeds remaining batch of " + blob.readableBytes() + " bytes");
+                    + " exceeds remaining batch of " + blob.remaining() + " bytes");
         }
         var header = new MessageHeader(
                 checksum,
                 id,
-                batch.baseOffset().add(BigInteger.valueOf(offsetDelta)),
+                addDelta(batch.baseOffset(), batch.baseOffsetRaw(), offsetDelta),
                 batch.baseTimestamp(),
-                batch.originTimestamp().add(BigInteger.valueOf(timestampDelta)),
+                addDelta(batch.originTimestamp(), batch.originTimestampRaw(), timestampDelta),
                 userHeadersLength,
                 payloadLength,
                 BigInteger.ZERO);
-        var payload = newByteArray(payloadLength);
-        blob.readBytes(payload);
-        return new Message(header, payload, readUserHeaders(blob, userHeadersLength));
+        var payload = new byte[(int) payloadLength];
+        blob.get(payload);
+        return new Message(header, payload, readUserHeaders(blob, (int) userHeadersLength));
+    }
+
+    private static BigInteger addDelta(BigInteger base, long baseRaw, long delta) {
+        if (delta == 0) {
+            return base;
+        }
+        if (baseRaw >= 0 && baseRaw <= Long.MAX_VALUE - delta) {
+            return BigInteger.valueOf(baseRaw + delta);
+        }
+        return base.add(BigInteger.valueOf(delta));
     }
 
     /**
      * User headers ride the frame as opaque bytes, so another SDK may put non-TLV data there;
      * such bytes decode to an empty map while {@code userHeadersLength} still reports them.
      */
-    private static Map<HeaderKey, HeaderValue> readUserHeaders(ByteBuf frame, Long userHeadersLength) {
-        Map<HeaderKey, HeaderValue> userHeaders = new HashMap<>();
+    private static Map<HeaderKey, HeaderValue> readUserHeaders(ByteBuffer frame, int userHeadersLength) {
         if (userHeadersLength == 0) {
-            return userHeaders;
+            return Collections.emptyMap();
         }
-        ByteBuf slice = frame.readSlice(toInt(userHeadersLength));
-        while (slice.isReadable()) {
+        Map<HeaderKey, HeaderValue> userHeaders = new HashMap<>();
+        ByteBuffer slice = frame.slice(frame.position(), userHeadersLength).order(ByteOrder.LITTLE_ENDIAN);
+        frame.position(frame.position() + userHeadersLength);
+        while (slice.hasRemaining()) {
             var key = readUserHeaderField(slice);
             var value = key == null ? null : readUserHeaderField(slice);
             if (value == null) {
-                return new HashMap<>();
+                return Collections.emptyMap();
             }
             userHeaders.put(new HeaderKey(key.kind(), key.value()), new HeaderValue(value.kind(), value.value()));
         }
         return userHeaders;
     }
 
-    private static UserHeaderField readUserHeaderField(ByteBuf slice) {
-        if (slice.readableBytes() < 1 + Integer.BYTES) {
+    private static UserHeaderField readUserHeaderField(ByteBuffer slice) {
+        if (slice.remaining() < 1 + Integer.BYTES) {
             return null;
         }
-        var kindCode = slice.readUnsignedByte();
-        var length = slice.readUnsignedIntLE();
-        if (length > slice.readableBytes()) {
+        var kindCode = Byte.toUnsignedInt(slice.get());
+        var length = Integer.toUnsignedLong(slice.getInt());
+        if (length > slice.remaining()) {
             return null;
         }
-        byte[] value = newByteArray(length);
-        slice.readBytes(value);
+        byte[] value = new byte[(int) length];
+        slice.get(value);
         try {
             return new UserHeaderField(HeaderKind.fromCode(kindCode), value);
         } catch (IggyInvalidArgumentException unknownKind) {
@@ -1006,17 +1102,27 @@ public final class BytesDeserializer {
     }
 
     static BigInteger readU64AsBigInteger(ByteBuf buffer) {
-        var bytesArray = new byte[8];
-        buffer.readBytes(bytesArray, 0, 8);
-        ArrayUtils.reverse(bytesArray);
-        return new BigInteger(1, bytesArray);
+        return unsignedLong(buffer.readLongLE());
     }
 
-    private static BytesMessageId readBytesMessageId(ByteBuf buffer) {
-        var bytesArray = new byte[16];
-        buffer.readBytes(bytesArray);
-        ArrayUtils.reverse(bytesArray);
-        return new BytesMessageId(bytesArray);
+    private static BigInteger unsignedLong(long value) {
+        if (value >= 0) {
+            return BigInteger.valueOf(value);
+        }
+        return new BigInteger(1, new byte[] {
+            (byte) (value >>> 56),
+            (byte) (value >>> 48),
+            (byte) (value >>> 40),
+            (byte) (value >>> 32),
+            (byte) (value >>> 24),
+            (byte) (value >>> 16),
+            (byte) (value >>> 8),
+            (byte) value
+        });
+    }
+
+    private static MessageId readDecodedMessageId(ByteBuffer buffer) {
+        return new DecodedMessageId(buffer.getLong(), buffer.getLong());
     }
 
     private static int toInt(Long size) {
@@ -1028,7 +1134,16 @@ public final class BytesDeserializer {
     }
 
     private record BatchHeader(
-            BigInteger baseOffset, BigInteger baseTimestamp, BigInteger originTimestamp, int blobLength) {}
+            BigInteger baseOffset,
+            long baseOffsetRaw,
+            BigInteger baseTimestamp,
+            BigInteger originTimestamp,
+            long originTimestampRaw,
+            int blobLength) {
+        ByteBuffer readFrames(ByteBuf records) {
+            return records.readSlice(blobLength).nioBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        }
+    }
 
     private record UserHeaderField(HeaderKind kind, byte[] value) {}
 }

@@ -76,7 +76,7 @@ public class PersonalAccessTokensTcpClient implements PersonalAccessTokensClient
 
         log.debug("Creating personal access token: {}", name);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.PersonalAccessToken.CREATE.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readRawPersonalAccessToken(response);
@@ -92,7 +92,7 @@ public class PersonalAccessTokensTcpClient implements PersonalAccessTokensClient
 
         log.debug("Getting all personal access tokens");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.PersonalAccessToken.GET_ALL.getValue(), payload), response -> {
                     try {
                         List<PersonalAccessTokenInfo> tokens = new ArrayList<>();
@@ -125,7 +125,7 @@ public class PersonalAccessTokensTcpClient implements PersonalAccessTokensClient
 
         log.debug("Logging in with personal access token");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.PersonalAccessToken.LOGIN.getValue(), payload, deadline), response -> {
                     try {
                         var userId = response.readUnsignedIntLE();

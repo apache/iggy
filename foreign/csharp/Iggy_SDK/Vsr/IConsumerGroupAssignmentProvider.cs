@@ -47,4 +47,15 @@ internal interface IConsumerGroupAssignmentProvider
     ///     watermark is at or after the op of every join that returned.
     /// </summary>
     ulong MetadataWatermark { get; }
+
+    /// <summary>
+    ///     Joins the consumer group and returns the session generation that carried the committed join, or
+    ///     <c>null</c> when the provider does not report one.
+    /// </summary>
+    async Task<ulong?> JoinConsumerGroupForSessionAsync(IIggyClient client, Identifier streamId, Identifier topicId,
+        Identifier groupId, CancellationToken token = default)
+    {
+        await client.JoinConsumerGroupAsync(streamId, topicId, groupId, token);
+        return null;
+    }
 }
