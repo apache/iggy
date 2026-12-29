@@ -320,7 +320,9 @@ export const deserializeBatchMessages = (
 };
 
 /**
- * Deserializes an array of messages from a buffer of batch records.
+ * Deserializes an array of messages from a buffer of batch records in a single
+ * pass without allocating intermediate `BatchMessage`, `BatchHeader`, or
+ * `FrameHeader` objects.
  *
  * @param b - Buffer containing serialized batch records
  * @param pos - Starting position in the buffer
@@ -329,32 +331,92 @@ export const deserializeBatchMessages = (
  * headers of a message do not decode, then with the offset and the frame of
  * that message as its `offset` and `record`
  */
-export const deserializeMessages = (b: Buffer, pos = 0): Message[] =>
-  deserializeBatchMessages(b, pos).map((message) => ({
-    headers: {
-      checksum: message.checksum,
-      id: message.id,
-      offset: message.offset,
-      timestamp: toDate(message.timestamp),
-      originTimestamp: toDate(message.originTimestamp),
-      userHeadersLength: message.userHeaders.length,
-      payloadLength: message.payload.length,
-      reserved: 0n,
-    },
-    payload: message.payload,
-    userHeaders: deserializeUserHeaders(message),
-  }));
-
-const deserializeUserHeaders = (message: BatchMessage): ParsedHeaderEntry[] => {
-  if (message.userHeaders.length === 0) return [];
-  try {
-    return deserializeHeaders(message.userHeaders);
-  } catch (cause) {
-    throw new DeserializeError(
-      `user headers of the message at offset ${message.offset} do not decode`,
-      { cause, offset: message.offset, record: message.frame },
-    );
+export const deserializeMessages = (b: Buffer, pos = 0, expectedCount?: number): Message[] => {
+  const len = b.length;
+  const maxPossible = len > pos ? Math.floor((len - pos) / FRAME_HEADER_SIZE) : 0;
+  const preallocated = expectedCount !== undefined && expectedCount > 0
+    ? Math.min(expectedCount, maxPossible) : 0;
+  const messages: Message[] = preallocated > 0 ? new Array<Message>(preallocated) : [];
+  let outIndex = 0;
+  const dv = new DataView(b.buffer, b.byteOffset, len);
+  while (pos < len) {
+    if (pos + BATCH_HEADER_SIZE > len)
+      throw new DeserializeError("truncated batch header in poll response", { record: b.subarray(pos) });
+    const baseOffset = dv.getBigUint64(pos + 8, true);
+    const baseTimestamp = dv.getBigUint64(pos + 16, true);
+    const originTimestamp = dv.getBigUint64(pos + 24, true);
+    const batchLengthBig = dv.getBigUint64(pos + 32, true);
+    const batchLength = Number(batchLengthBig);
+    const recordEnd = pos + batchLength;
+    if (batchLength < BATCH_HEADER_SIZE || recordEnd > len)
+      throw new DeserializeError(`invalid batch length ${batchLengthBig} in poll response`, {
+        record: b.subarray(pos),
+      });
+    const baseTimestampMs = Number(baseTimestamp / 1000n);
+    const originBaseMs = Number(originTimestamp / 1000n);
+    const originRemUs = Number(originTimestamp % 1000n);
+    const fastOrigin = originBaseMs <= 9_007_199_250_000_000;
+    pos += BATCH_HEADER_SIZE;
+    while (pos < recordEnd) {
+      if (pos + FRAME_HEADER_SIZE > recordEnd)
+        throw new DeserializeError("truncated message frame in poll response", { record: b.subarray(pos) });
+      const checksum = dv.getBigUint64(pos, true);
+      const idLo = dv.getBigUint64(pos + 8, true);
+      const idHi = dv.getBigUint64(pos + 16, true);
+      const id = idHi === 0n ? idLo : (idLo | (idHi << 64n));
+      const offsetDelta = dv.getUint32(pos + 24, true);
+      const timestampDelta = dv.getUint32(pos + 28, true);
+      const userHeadersLength = dv.getUint32(pos + 32, true);
+      const payloadLength = dv.getUint32(pos + 36, true);
+      if ((dv.getUint32(pos + 40, true) | dv.getUint32(pos + 44, true)) !== 0) {
+        const reserved = dv.getBigUint64(pos + 40, true);
+        throw new DeserializeError(`non-zero reserved field ${reserved} in message frame`, {
+          record: b.subarray(pos),
+        });
+      }
+      const payloadStart = pos + FRAME_HEADER_SIZE;
+      const payloadEnd = payloadStart + payloadLength;
+      const frameEnd = payloadEnd + userHeadersLength;
+      if (frameEnd > recordEnd)
+        throw new DeserializeError("truncated message frame in poll response", { record: b.subarray(pos) });
+      const offset = baseOffset + BigInt(offsetDelta);
+      let userHeaders: ParsedHeaderEntry[];
+      if (userHeadersLength === 0) {
+        userHeaders = [];
+      } else {
+        try {
+          userHeaders = deserializeHeaders(b.subarray(payloadEnd, frameEnd));
+        } catch (cause) {
+          throw new DeserializeError(
+            `user headers of the message at offset ${offset} do not decode`,
+            { cause, offset, record: b.subarray(pos, frameEnd) },
+          );
+        }
+      }
+      const message: Message = {
+        headers: {
+          checksum,
+          id,
+          offset,
+          timestamp: new Date(baseTimestampMs),
+          originTimestamp: fastOrigin
+            ? new Date(timestampDelta === 0 ? originBaseMs : originBaseMs + Math.floor((originRemUs + timestampDelta) / 1000))
+            : toDate(originTimestamp + BigInt(timestampDelta)),
+          userHeadersLength,
+          payloadLength,
+          reserved: 0n,
+        },
+        payload: b.subarray(payloadStart, payloadEnd),
+        userHeaders,
+      };
+      if (outIndex < preallocated) messages[outIndex] = message;
+      else messages.push(message);
+      outIndex += 1;
+      pos = frameEnd;
+    }
   }
+  if (outIndex < preallocated) messages.length = outIndex;
+  return messages;
 };
 
 /** The partition, current offset, count and context before the records of a poll response. */
@@ -377,11 +439,14 @@ export const deserializePollMessages = (r: Buffer, pos = 0) => {
   const records = r.subarray(pos + POLL_RESPONSE_HEADER_SIZE);
   let messages: Message[];
   try {
-    messages = deserializeMessages(records);
+    messages = deserializeMessages(records, 0, count);
     if (messages.length !== count)
       throw new DeserializeError("poll response count does not match its messages", { record: records });
   } catch (error) {
-    if (error instanceof DeserializeError) error.context = context;
+    if (error instanceof DeserializeError) {
+      error.context = context;
+      error.count = count;
+    }
     throw error;
   }
 
