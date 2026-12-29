@@ -221,7 +221,7 @@ ipnet = "2.12.2"
 journal = { path = "core/journal" }
 js-sys = "0.3"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
-kafka-protocol = { version = "0.18.0", default-features = false, features = ["broker"] }
+kafka-protocol = { version = "0.19.0", default-features = false, features = ["broker"] }
 keyring-core = "1.0.1"
 # Pinned exactly: `metadata::stm::stream`'s keyed stats evictions lean on
 # left-right draining the previous batch's `absorb_second` before the current
@@ -269,7 +269,7 @@ pin-project-lite = "0.2.17"
 predicates = "3.1.4"
 proc-macro2 = "1"
 prometheus-client = "0.26.0"
-quick-xml = { version = "0.42.0", features = ["overlapped-lists", "serialize"] }
+quick-xml = { version = "0.43.0", features = ["overlapped-lists", "serialize"] }
 quinn = { version = "0.11.12", default-features = false, features = [
     "log",
     "platform-verifier",
@@ -368,7 +368,7 @@ web-sys = { version = "0.3", features = [
     "DomRect",
 ] }
 webpki-roots = "1.0.11"
-whichever = { version = "0.10.2", default-features = false }
+whichever = { version = "0.11.0", default-features = false }
 windows-native-keyring-store = "1.1.0"
 wiremock = "0.6"
 x509-parser = "0.18.1"
