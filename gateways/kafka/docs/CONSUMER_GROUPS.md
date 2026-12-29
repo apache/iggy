@@ -123,9 +123,7 @@ stay too. If a scan fails, the groups of the last scan that found them stay the 
 first scan runs, both APIs answer 14 as above. If every scan so far failed, both APIs report only
 the groups in the map.
 
-A negative commit, or `OffsetDelete`, deletes an offset but not the Iggy group. So a group whose
-offsets were all deleted that way still shows as `Empty`, until `DeleteGroups` deletes it. Without
-a bridge, no group holds offsets, and both APIs report only the groups in the map.
+A negative `OffsetCommit` or `OffsetDelete` removes an offset. On a geo or shadow topic, it can create the local Iggy group to reset an adopted offset. After the last offset is deleted the group still appears as `Empty` until `DeleteGroups` removes it. Without a bridge, both APIs report only groups in the map.
 
 ## Deleting groups and offsets
 
@@ -173,11 +171,7 @@ looks on the client that deleted the group, which reads what it wrote. When the 
 another group, the gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs
 no longer find it.
 
-`OffsetDelete` first finds out whether a group with no members here holds offsets. When the change
-log, or the last scan, shows the group, that answers. Otherwise the gateway asks each requested
-topic, which also finds a group that another gateway committed for a moment ago. Only a group that
-no requested topic holds then takes the groups of the change log, or waits for a scan. They tell
-whether the group holds offsets on another topic.
+`OffsetDelete` checks the change log or the last scan for a group without local members. If the group is missing, the gateway checks the requested topics and partitions. An adopted offset on a geo or shadow partition is enough for the gateway to create the local group and reset the offset. Otherwise a listing or scan checks whether the group has offsets on another topic.
 
 While a deletion runs, the group takes no commit, and no join that can add a topic. `JoinGroup` and
 `OffsetCommit` answer `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. Each `JoinGroup` that a

@@ -6242,48 +6242,29 @@ func TestPartitionReader_OnReadRewindAfterIncarnationChange(t *testing.T) {
 
 func TestPartitionReader_BackgroundFlushSkipsPartitionHeldByManualCommit(t *testing.T) {
 	client := newFakeClient()
-	store1Started := make(chan struct{}, 1)
-	releaseStore1 := make(chan struct{})
-	defer close(releaseStore1)
+	client.storeStarted, client.storeRelease = make(chan context.Context, 2), make(chan struct{})
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
 	auto := iggcon.AutoCommit{
-		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1},
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 2},
 		After: iggcon.CommitAfterDelivery,
 	}
 	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
-	client.nextRead(t).answer(section(1, 0))
-	batch1 := next(t, reader)
-	require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
-
-	// Hold a manual Commit on partition 1 via storeStarted/storeRelease.
-	client.mu.Lock()
-	client.storeStarted = make(chan context.Context, 4)
-	client.storeRelease = make(chan struct{})
-	client.mu.Unlock()
-	client.nextRead(t).answer(section(1, 1))
-	batch1b := next(t, reader)
-	cp1b, ok := batch1b.Checkpoint()
+	client.nextRead(t).answer(section(1, 0), section(2, 0, 1))
+	checkpoint, ok := next(t, reader).Checkpoint()
 	require.True(t, ok)
-	// Drain any auto store on partition 1 if it started first; hold the write slot on partition 1.
-	commitDone := make(chan error, 1)
-	go func() {
-		commitDone <- reader.Commit(context.Background(), cp1b)
-	}()
-	<-client.storeStarted
-	close(store1Started)
+	require.Equal(t, uint32(1), checkpoint.PartitionID())
 
-	// Now deliver partition 2 while partition 1's write is blocked.
-	_ = batch1
-	client.nextRead(t).answer(section(2, 0))
-	next(t, reader)
-	// Partition 2's store must reach storeStarted even while partition 1's Commit is still blocked.
-	select {
-	case <-client.storeStarted:
-	case <-time.After(testTimeout):
-		close(client.storeRelease)
-		t.Fatal("background flush stalled on partition 1 instead of skipping it to flush partition 2")
-	}
-	close(client.storeRelease)
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- reader.Commit(t.Context(), checkpoint) }()
+	storeStarts(t, client)
+
+	require.Equal(t, uint32(2), next(t, reader).PartitionId)
+	storeStarts(t, client)
+	release()
 	require.NoError(t, <-commitDone)
+	require.NoError(t, reader.Close(t.Context()))
+	require.ElementsMatch(t, []store{{1, 0}, {2, 1}}, client.recordedStores())
 }
 
 func TestPartitionReader_CommitReturnsNotOwnedWhenPartitionLeavesDuringWait(t *testing.T) {

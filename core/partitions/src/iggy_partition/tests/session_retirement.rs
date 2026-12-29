@@ -1320,6 +1320,7 @@ async fn checkpoint_receipts_survive_deferred_completion_and_state_transfer() {
                 prepare_checksum: Some(transferred.header().checksum),
                 checkpoint_prepare: transferred.as_slice().to_vec(),
                 next_offset: 2,
+                reserved_append_offset: None,
                 emptied_at: 0,
                 consumers: Vec::new(),
                 groups: Vec::new(),
