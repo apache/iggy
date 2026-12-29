@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::primary_rebalance::{PeerReachability, consensus_ready};
+use crate::retention_starts::{floor_key, walked_keys};
 use crate::{
     IggyShard, MetadataSubmit, RestorableMetadataStm, ShardsTable, dispatch_vsr_actions,
     refresh_metadata_dvc_suffix, split_local_actions,
@@ -35,7 +36,7 @@ use metadata::stm::placement_operation::PlacementRecord;
 use metadata::stm::retention_floor::RetentionFloor;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, trace, warn};
 
@@ -144,9 +145,11 @@ impl RetentionFloorProposals {
     /// to propose at `now`: each one not proposed within
     /// [`RETENTION_FLOOR_RETRY`], at most `slots` of them. Keeps a proposal
     /// of the walked keys only while its floor is still confirmed, so one
-    /// that committed or is held is forgotten. A floor past `slots` stays
-    /// unrecorded and the next walk starts at it, so it goes without waiting
-    /// for the retry or for the rest of the walk.
+    /// that committed or is held is forgotten. Only the walked range is
+    /// visited, so the work stays bounded by the walk. A floor past `slots`
+    /// stays unrecorded and the next walk starts at it, so it goes without
+    /// waiting for the retry or for the rest of the walk. A floor counts as
+    /// proposed only once [`Self::proposed`] records it.
     fn due(
         &mut self,
         confirmed: Vec<RetentionFloor>,
@@ -154,16 +157,20 @@ impl RetentionFloorProposals {
         now: Instant,
         slots: usize,
     ) -> Vec<RetentionFloor> {
-        let walked = |key: &(u64, u64)| *key >= from && next.is_none_or(|next| *key < next);
-        let keys: Vec<(u64, u64)> = confirmed
-            .iter()
-            .map(|floor| (floor.namespace.inner(), floor.created_revision))
+        let keys: BTreeSet<(u64, u64)> = confirmed.iter().map(floor_key).collect();
+        let dropped: Vec<(u64, u64)> = self
+            .proposed
+            .range(walked_keys(from, next))
+            .map(|(key, _)| *key)
+            .filter(|key| !keys.contains(key))
             .collect();
-        self.proposed
-            .retain(|key, _| !walked(key) || keys.contains(key));
+        for key in dropped {
+            let _: Option<(u64, Instant)> = self.proposed.remove(&key);
+        }
         self.from = next.unwrap_or_default();
         let mut due = Vec::new();
-        for (floor, key) in confirmed.into_iter().zip(keys) {
+        for floor in confirmed {
+            let key = floor_key(&floor);
             let retrying = self.proposed.get(&key).is_some_and(|&(up_to_offset, at)| {
                 up_to_offset == floor.up_to_offset
                     && now.saturating_duration_since(at) < RETENTION_FLOOR_RETRY
@@ -175,10 +182,23 @@ impl RetentionFloorProposals {
                 self.from = key;
                 break;
             }
-            let _: Option<(u64, Instant)> = self.proposed.insert(key, (floor.up_to_offset, now));
             due.push(floor);
         }
         due
+    }
+
+    /// Shard 0's inbox took `floor` at `now`, so the same floor waits for
+    /// [`RETENTION_FLOOR_RETRY`] before it goes again.
+    fn proposed(&mut self, floor: &RetentionFloor, now: Instant) {
+        let _: Option<(u64, Instant)> = self
+            .proposed
+            .insert(floor_key(floor), (floor.up_to_offset, now));
+    }
+
+    /// Shard 0's inbox refused `floor`, so the next walk starts at it and
+    /// proposes it without waiting for the retry.
+    const fn refused(&mut self, floor: &RetentionFloor) {
+        self.from = floor_key(floor);
     }
 }
 
@@ -272,9 +292,11 @@ where
     /// waits for a free slot in the metadata pipeline, and visits at most
     /// [`RETENTION_FLOOR_WALK`] reported partitions, resuming on the next walk
     /// where it stopped. Each walk proposes no more floors than the pipeline
-    /// has free slots, since a submit past them is refused. A partition with
-    /// no member set of its own stores a copy on every node of the partition
-    /// roster, which metadata voter changes do not grow.
+    /// has free slots, since a submit past them is refused. A floor that
+    /// shard 0's inbox refused ends the walk's proposals, and the next walk
+    /// starts at it. A partition with no member set of its own stores a copy
+    /// on every node of the partition roster, which metadata voter changes do
+    /// not grow.
     pub(crate) fn tick_retention_floor_commit(&self) {
         let metadata = self.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
@@ -313,11 +335,17 @@ where
             proposals.due(confirmed, (from, next), now, slots)
         };
         for floor in floors {
-            self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
+            let submitted = self.try_forward_metadata_submit(MetadataSubmit::RetentionTruncate {
                 namespace: floor.namespace,
                 created_revision: floor.created_revision,
                 up_to_offset: None,
             });
+            let mut coordinator = self.placement_coordinator.borrow_mut();
+            if !submitted {
+                coordinator.retention_floors.refused(&floor);
+                break;
+            }
+            coordinator.retention_floors.proposed(&floor, now);
         }
     }
 
@@ -936,6 +964,59 @@ mod tests {
         consensus.advance_commit_min(1);
         consensus.clear_pipeline();
         assert_eq!(shard.take_retention_floor(namespace, incarnation), Some(19));
+    }
+
+    /// A voter can repeat its start, install the history below it from a
+    /// peer that still holds it, and lose its retraction. The reports that
+    /// raise the floor afterwards came after that repeat, so the floor goes
+    /// no higher than the one the repeats confirmed.
+    #[compio::test]
+    async fn given_a_floor_that_rose_after_its_repeats_when_proposing_should_propose_the_floor_they_confirmed()
+     {
+        let (shard, inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let incarnation = report_starts(&shard, namespace, 0..REPLICAS);
+        confirm_floors(&shard, &[(namespace, incarnation)], 0..REPLICAS);
+
+        let streams = shard.plane.metadata().mux_stm.streams();
+        for node in 0..REPLICAS {
+            let report = ReportClusterTransitionRequest::RetentionStart {
+                namespace: namespace.inner(),
+                incarnation,
+                configuration_epoch: 0,
+                node,
+                start_offset: 50,
+            };
+            streams.seed_cluster_report(report, 20 + u64::from(node));
+            shard.note_retention_start(&report);
+        }
+
+        assert_eq!(proposed_offsets(&shard, &inbox), [(namespace, 19)]);
+    }
+
+    /// A floor that shard 0's inbox refused was never proposed, so it goes
+    /// on the next walk instead of waiting for the retry.
+    #[compio::test]
+    async fn given_a_full_shard_inbox_when_proposing_floors_should_propose_the_refused_floor_on_the_next_walk()
+     {
+        let (shard, single_frame_inbox) = owner();
+        let reported: Vec<(IggyNamespace, u64)> = (0..2)
+            .map(|partition_id| {
+                let namespace = IggyNamespace::new(1, 1, partition_id);
+                (namespace, report_starts(&shard, namespace, 0..REPLICAS))
+            })
+            .collect();
+        let start = shard.bus.monotonic_now();
+
+        confirm_floors(&shard, &reported, 0..REPLICAS);
+        assert_eq!(proposed_floors(&single_frame_inbox), reported[..1]);
+
+        shard
+            .bus
+            .now
+            .set(Some(start + 2 * RETENTION_FLOOR_INTERVAL));
+        shard.tick_retention_floor_commit();
+        assert_eq!(proposed_floors(&single_frame_inbox), reported[1..]);
     }
 
     /// Seed `namespace` and a retention start of 20 from each of `nodes`,

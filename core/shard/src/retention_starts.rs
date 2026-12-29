@@ -34,6 +34,7 @@ use partitions::IggyPartition;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 /// How many drains of the retention start queue commit at once.
 ///
@@ -75,6 +76,12 @@ pub(crate) struct RetentionStartQueue {
 #[derive(Debug)]
 struct FloorCandidate {
     configuration_epoch: u64,
+    /// The lowest floor read since the candidate opened, the highest one its
+    /// repeats confirm. A repeat that arrived before the voters reported the
+    /// starts of a higher floor proves nothing about that floor: its voter can
+    /// have installed the history between the two from a peer since, and its
+    /// retraction can be lost. A higher floor waits for a new candidate.
+    up_to_offset: u64,
     repeated: BTreeMap<u8, u64>,
 }
 
@@ -163,8 +170,9 @@ where
     /// the metadata view that opened the floor, while a report of the
     /// partition is queued or being submitted, while the metadata pipeline
     /// may hold a cluster transition report or a membership change, and until
-    /// every voter repeated a start above the floor read now. Takes the
-    /// floor, so a later one waits for new repeats.
+    /// every voter repeated a start above the floor read now. The floor goes
+    /// no higher than the lowest one read since its candidate opened. Takes
+    /// the floor, so a later one waits for new repeats.
     pub fn take_retention_floor(
         &self,
         namespace: IggyNamespace,
@@ -182,7 +190,11 @@ where
             .read(|inner| inner.ready_retention_floor(namespace, created_revision, nodes))?;
         let mut queue = self.retention_starts.borrow_mut();
         let key = (namespace.inner(), created_revision);
-        if queue.view != Some(consensus.view()) || queue.waits_on(key) || !queue.confirms(&floor) {
+        if queue.view != Some(consensus.view()) || queue.waits_on(key) {
+            return None;
+        }
+        let floor = queue.capped(&floor)?;
+        if !queue.confirms(&floor) {
             return None;
         }
         let _: Option<FloorCandidate> = queue.candidates.remove(&key);
@@ -291,11 +303,13 @@ where
 impl RetentionStartQueue {
     /// The floors of `walk`, a part of the walk from `from` on, whose every
     /// voter repeated a start above the floor since it became ready, and
-    /// whose partition has no report queued or being submitted. Opens a
-    /// candidate for each other ready floor, and drops the candidates of the
-    /// walked keys whose floor is no longer ready. A new metadata `view`
-    /// drops every candidate: a repeat that an earlier view counted can
-    /// predate a voter's restart.
+    /// whose partition has no report queued or being submitted. Each floor
+    /// goes no higher than the lowest one read since its candidate opened.
+    /// Opens a candidate for each other ready floor, and drops the candidates
+    /// of the walked keys whose floor is no longer ready. Only the walked
+    /// range is visited, so the work stays bounded by the walk. A new
+    /// metadata `view` drops every candidate: a repeat that an earlier view
+    /// counted can predate a voter's restart.
     pub(crate) fn confirmed_floors(
         &mut self,
         view: u32,
@@ -307,14 +321,20 @@ impl RetentionStartQueue {
             self.candidates.clear();
         }
         let ready: BTreeSet<(u64, u64)> = walk.floors.iter().map(floor_key).collect();
-        let walked = |key: &(u64, u64)| *key >= from && walk.next.is_none_or(|next| *key < next);
-        self.candidates
-            .retain(|key, _| !walked(key) || ready.contains(key));
+        let dropped: Vec<(u64, u64)> = self
+            .candidates
+            .range(walked_keys(from, walk.next))
+            .map(|(key, _)| *key)
+            .filter(|key| !ready.contains(key))
+            .collect();
+        for key in dropped {
+            let _: Option<FloorCandidate> = self.candidates.remove(&key);
+        }
         walk.floors
             .into_iter()
-            .filter(|floor| {
-                self.open(floor);
-                self.confirms(floor) && !self.waits_on(floor_key(floor))
+            .filter_map(|floor| {
+                let floor = self.open(&floor);
+                (self.confirms(&floor) && !self.waits_on(floor_key(&floor))).then_some(floor)
             })
             .collect()
     }
@@ -396,19 +416,39 @@ impl RetentionStartQueue {
     }
 
     /// Open the candidate of `floor`, or open it again when its partition
-    /// was reconfigured.
-    fn open(&mut self, floor: &RetentionFloor) {
+    /// was reconfigured. Returns `floor` lowered to the lowest floor read
+    /// since the candidate opened, which the candidate keeps.
+    fn open(&mut self, floor: &RetentionFloor) -> RetentionFloor {
         let candidate = self
             .candidates
             .entry(floor_key(floor))
             .or_insert_with(|| FloorCandidate {
                 configuration_epoch: floor.configuration_epoch,
+                up_to_offset: floor.up_to_offset,
                 repeated: BTreeMap::new(),
             });
         if candidate.configuration_epoch != floor.configuration_epoch {
             candidate.configuration_epoch = floor.configuration_epoch;
+            candidate.up_to_offset = floor.up_to_offset;
             candidate.repeated.clear();
         }
+        candidate.up_to_offset = candidate.up_to_offset.min(floor.up_to_offset);
+        RetentionFloor {
+            up_to_offset: candidate.up_to_offset,
+            ..*floor
+        }
+    }
+
+    /// `floor` lowered to the lowest floor read since its candidate opened,
+    /// or `None` when no candidate of its configuration is open.
+    fn capped(&self, floor: &RetentionFloor) -> Option<RetentionFloor> {
+        self.candidates
+            .get(&floor_key(floor))
+            .filter(|candidate| candidate.configuration_epoch == floor.configuration_epoch)
+            .map(|candidate| RetentionFloor {
+                up_to_offset: candidate.up_to_offset.min(floor.up_to_offset),
+                ..*floor
+            })
     }
 
     /// Whether every voter of `floor` repeated a start above it since its
@@ -442,8 +482,20 @@ const fn start_key(report: &ReportClusterTransitionRequest) -> Option<StartKey> 
     }
 }
 
-const fn floor_key(floor: &RetentionFloor) -> (u64, u64) {
+pub(crate) const fn floor_key(floor: &RetentionFloor) -> (u64, u64) {
     (floor.namespace.inner(), floor.created_revision)
+}
+
+/// A range of `(namespace, incarnation)` keys.
+pub(crate) type KeyRange = (Bound<(u64, u64)>, Bound<(u64, u64)>);
+
+/// The `(namespace, incarnation)` keys that a walk from `from` to `next`
+/// visited, as a range of the maps keyed by them.
+pub(crate) const fn walked_keys(from: (u64, u64), next: Option<(u64, u64)>) -> KeyRange {
+    match next {
+        Some(next) => (Bound::Included(from), Bound::Excluded(next)),
+        None => (Bound::Included(from), Bound::Unbounded),
+    }
 }
 
 #[cfg(test)]
@@ -472,6 +524,14 @@ mod tests {
             configuration_epoch: 0,
             members: ReplicaSet::all(3),
             up_to_offset: 19,
+        }
+    }
+
+    /// [`floor`] at `up_to_offset`.
+    fn floor_at(namespace: u64, up_to_offset: u64) -> RetentionFloor {
+        RetentionFloor {
+            up_to_offset,
+            ..floor(namespace)
         }
     }
 
@@ -617,6 +677,69 @@ mod tests {
             queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)])),
             [floor(5)],
             "only the walked key lost its repeats"
+        );
+    }
+
+    #[test]
+    fn given_a_walk_that_resumes_past_a_candidate_when_its_floors_are_no_longer_ready_should_keep_the_candidate_before_it()
+     {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)]));
+        for namespace in [1, 5] {
+            for node in 0..3 {
+                queue.note(&start(namespace, node, 20));
+            }
+        }
+
+        assert_eq!(queue.confirmed_floors(VIEW, (4, 0), walk(Vec::new())), []);
+
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)])),
+            [floor(1)],
+            "only the keys from where the walk resumed lost their repeats"
+        );
+    }
+
+    /// A voter can repeat its start, install the history below it from a
+    /// peer that still holds it, and lose its retraction. The peers' later
+    /// reports then raise the floor over that history, which the repeat
+    /// never saw.
+    #[test]
+    fn given_a_floor_that_rose_after_its_candidate_opened_when_walking_should_confirm_only_the_floor_it_opened_at()
+     {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> = queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)]));
+        for node in 0..3 {
+            queue.note(&start(1, node, 50));
+        }
+
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 49)])),
+            [floor(1)]
+        );
+    }
+
+    #[test]
+    fn given_a_floor_that_fell_after_its_candidate_opened_when_it_rises_again_should_stay_at_the_lowest()
+     {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 49)]));
+        for node in 0..3 {
+            queue.note(&start(1, node, 50));
+        }
+        queue.note(&start(1, 0, 30));
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 29)])),
+            [floor_at(1, 29)]
+        );
+
+        queue.note(&start(1, 0, 50));
+        assert_eq!(
+            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 49)])),
+            [floor_at(1, 29)],
+            "a higher floor waits for a new candidate"
         );
     }
 }
