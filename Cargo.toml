@@ -299,6 +299,7 @@ rust-embed = "8.13.0"
 rustix = { version = "1.1.6", features = ["event", "process"] }
 rustls = "0.23.46"
 rustls-pemfile = "2.2.0"
+same-file = "1.0.6"
 scopeguard = "1.2.0"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
