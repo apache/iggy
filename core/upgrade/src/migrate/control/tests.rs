@@ -471,6 +471,49 @@ async fn refuse_capture_and_release_guards(refusal: IggyError) -> MigrationError
     error
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_refused_capture_when_its_diagnosis_is_cut_short_should_release_both_guards() {
+    let directory = tempdir().expect("directory");
+    let source = deployment(directory.path(), "source");
+    let target = deployment(directory.path(), "target");
+    let mut journal = accepted(&source.journal.join(DIRECTORY));
+    let plan = journal.state().open_plan().expect("plan");
+    for (deployment, uid) in [
+        (&source, plan.plan.source.uid),
+        (&target, plan.plan.target.uid),
+    ] {
+        reserve(
+            journal.directory(),
+            plan,
+            &mut lock(deployment).expect("lock"),
+            uid,
+        )
+        .expect("reserve");
+    }
+    let mut world = Fake {
+        capture_failure: Some(IggyError::ClusterMigrationUnsupportedProfile),
+        hang_explaining: true,
+        ..Fake::default()
+    };
+    // The diagnosis never returns, as when the operator stops the supervisor
+    // while it scans the source topics.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            drive(&mut journal, &mut world, false)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(world.captures, 1);
+    drop(journal);
+    let (reopened, _) = Journal::open(&source.journal.join(DIRECTORY)).expect("reopen");
+    assert!(reopened.state().open_plan().is_none());
+    assert_eq!(terminal(&reopened).unwrap(), Terminal::Cancelled);
+    ensure_available(&source).expect("source");
+    ensure_available(&target).expect("target");
+}
+
 #[tokio::test]
 async fn given_a_resent_capture_when_refused_by_a_catalog_change_should_keep_the_plan_open() {
     let directory = tempdir().expect("directory");
@@ -906,6 +949,8 @@ struct Fake {
     committed: Option<bool>,
     lose_reply: Option<Effect>,
     hang: Option<Effect>,
+    /// Never finish explaining a refused capture.
+    hang_explaining: bool,
     source_only: bool,
     source_directories: Vec<PathBuf>,
     unreachable_destination: bool,
@@ -993,6 +1038,13 @@ impl World for Fake {
             return Err(MigrationError::Pending);
         }
         Ok(())
+    }
+
+    async fn explain_capture_refusal(&mut self, _plan: &Plan, _error: &IggyError) {
+        yield_now().await;
+        if self.hang_explaining {
+            std::future::pending::<()>().await;
+        }
     }
 
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome> {

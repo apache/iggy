@@ -94,6 +94,10 @@ pub(super) trait World {
     /// The decision the source committed for this transfer, `None` while undecided.
     async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>>;
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
+    /// Log what the source checks behind a refused capture. Called only after
+    /// the journal settles the refusal, because a scan cut short before that
+    /// leaves the capture unrecorded and both reservations held.
+    async fn explain_capture_refusal(&mut self, _plan: &Plan, _error: &IggyError) {}
 }
 
 /// Whether a destination check at the grant step failed only to reach the
@@ -365,6 +369,18 @@ impl World for Deployments<'_> {
                 Ok(Outcome::Verified(control::now()?))
             }
             Effect::Retire => self.retire(plan).await,
+        }
+    }
+
+    async fn explain_capture_refusal(&mut self, plan: &Plan, error: &IggyError) {
+        if !matches!(error, IggyError::ClusterMigrationUnsupportedProfile) {
+            return;
+        }
+        match self.source_client(plan).await {
+            Ok(client) => log_unsupported_profile(check_topics(client).await),
+            Err(cause) => {
+                tracing::warn!(%cause, "Cannot read the source topics to explain the refused capture");
+            }
         }
     }
 }
@@ -692,12 +708,6 @@ impl<'a> Deployments<'a> {
                     // A legacy intent lacks the revision of the first send. Only
                     // the matching primary record can settle a conflicting retry.
                     Err(IggyError::ClusterRequestMismatch) => None,
-                    Err(IggyError::ClusterMigrationUnsupportedProfile) => {
-                        log_unsupported_profile(check_topics(client).await);
-                        return Err(MigrationError::from_capture(
-                            IggyError::ClusterMigrationUnsupportedProfile,
-                        ));
-                    }
                     Err(error) => return Err(MigrationError::from_capture(error)),
                 };
                 let found = match lookup().await {

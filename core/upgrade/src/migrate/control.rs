@@ -1736,6 +1736,7 @@ async fn execute_intent(
             // release both reservations while an earlier copy still commits, so
             // leave the plan open for the operator to resume.
             if uncertain && !MigrationError::capture_refusal_is_final(&error) {
+                world.explain_capture_refusal(current, &error).await;
                 return Err(MigrationError::CaptureHeld(error));
             }
             let cancelling = current.cancel_requested;
@@ -1750,6 +1751,9 @@ async fn execute_intent(
             }
             remove_signing_key(journal.directory(), id)?;
             let _finished = journal.append(JournalEntry::CancellationApplied { generation })?;
+            if let Some(closed) = journal.state().latest_plan() {
+                world.explain_capture_refusal(closed, &error).await;
+            }
             Err(MigrationError::closed_capture(error))
         }
         Err(error) if error.should_abort(intent.effect) => {
