@@ -983,6 +983,7 @@ mod tests {
     use metadata::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopic};
     use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Partition, Stream, Topic};
+    use shard::geo_positions::LocalLog;
 
     use super::*;
 
@@ -1689,6 +1690,54 @@ mod tests {
             Some(BTreeMap::new()),
             "the peer holds no positions of the log"
         );
+    }
+
+    #[compio::test]
+    async fn given_a_partition_that_no_node_answered_for_when_collecting_a_hand_out_should_leave_it_out_and_drop_its_view()
+     {
+        let peer = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(positions(11, 5))
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        assert!(pass.fresh.contains(&shadow_link()));
+        let answered = IggyNamespace::new(1, 0, 0);
+        let unanswered = IggyNamespace::new(1, 0, 1);
+        let linked = LinkLocalLog {
+            link: shadow_link(),
+            local: LocalLog {
+                log: shadow_link().log,
+                stream_id: 1,
+                topic_id: 0,
+                partitions: vec![(0, answered, 3), (1, unanswered, 3)],
+            },
+        };
+        let mut fresh = vec![HandOutBatch::default()];
+
+        collect_linked_log(
+            &linked,
+            &pass,
+            PartitionShards::new(1, false),
+            &BTreeSet::new(),
+            &mut fresh,
+            &mut [HandOutBatch::default()],
+        );
+
+        assert_eq!(
+            fresh[0].partitions,
+            [(answered, 3, BTreeMap::from([(billing(), at(5))]))],
+            "a partition that no node read since it started keeps its resume wait"
+        );
+        assert_eq!(fresh[0].invalidate_views, [unanswered]);
     }
 
     #[compio::test]
