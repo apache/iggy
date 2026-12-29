@@ -649,7 +649,7 @@ use_pair edge10 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 select_build OLD edge16 22
 select_build NEW candidate
-candidate_case 'Edge.16 wire 22 to edge.17 wire 27 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
+candidate_case 'Edge.16 wire 22 to edge.17 wire 28 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
 # The regular Rust CI runs SAME_BUILD_RESTART_EVIDENCE through the upgrade supervisor.
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
@@ -666,4 +666,4 @@ if [[ $evidence_cases != 20 ]]; then
   echo "Incomplete upgrade evidence: $evidence_cases of 20 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (20 exact test executions including ten stopped builds restarting on wire 23 and published edge.16 restarting on wire 27).'
+report 'Upgrade evidence passed (20 exact test executions including ten stopped builds restarting on wire 23 and published edge.16 restarting on wire 28).'
