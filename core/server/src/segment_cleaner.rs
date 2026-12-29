@@ -97,6 +97,9 @@ pub struct CleanerMemory {
     /// The partition whose retention pass or retention start an inbox
     /// refused first in the last pass, where the next pass starts.
     resume: Option<IggyNamespace>,
+    /// The inbox refused an upload pass in the last pass, so this pass
+    /// stages the upload passes before the retention starts.
+    uploads_first: bool,
 }
 
 /// Stage a cleaner pass for every partition this shard owns whose topic has a
@@ -108,13 +111,16 @@ pub struct CleanerMemory {
 /// last trim.
 ///
 /// The reports share shard 0's bounded inbox, which on shard 0 also takes the
-/// retention passes. A pass starts at the partition whose retention pass or
-/// report an inbox refused first in the last pass, so the partitions early in
-/// the slot order cannot keep the later ones from reporting or from enforcing
-/// their retention.
+/// retention and upload passes. A pass starts at the partition whose
+/// retention pass or report an inbox refused first in the last pass, so the
+/// partitions early in the slot order cannot keep the later ones from
+/// reporting or from enforcing their retention. After the first refused
+/// report the rest wait for the next pass, and a pass after the inbox refused
+/// an upload pass reports after its upload passes.
 pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemory) {
     let now = IggyTimestamp::now();
     let namespaces = memory.pass_order(shard.plane.partitions().namespaces().copied().collect());
+    let mut reports = Reports::new(std::mem::take(&mut memory.uploads_first));
     let streams = shard.plane.metadata().mux_stm.streams();
     let tiered_storage_ready = shard
         .plane
@@ -124,7 +130,8 @@ pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemor
     let max_message_size = u64::try_from(shard.bus_max_message_size()).unwrap_or(u64::MAX);
     let mut tiered = Vec::new();
     for namespace in namespaces {
-        if stage_retired_peer(shard, namespace, now) {
+        if let Some(taken) = stage_retired_peer(shard, namespace, now) {
+            memory.staged(namespace, taken);
             continue;
         }
         let Some((message_expiry, max_topic_size, partition_count, segment_size)) =
@@ -164,7 +171,9 @@ pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemor
         if let Some(created_revision) = long_term {
             let retention = (message_expiry, max_bytes);
             let local = long_term_local_envelope(streams, namespace, partition_count);
-            stage_long_term_passes(shard, namespace, created_revision, now, retention, local);
+            let taken =
+                stage_long_term_passes(shard, namespace, created_revision, now, retention, local);
+            memory.staged(namespace, taken);
         }
 
         if let Some((age, size)) =
@@ -178,43 +187,17 @@ pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemor
                 let taken = shard.request_evict_partition(namespace, now, envelope);
                 memory.staged(namespace, taken);
             }
-            // One lookup, so both passes name the incarnation the watermark
-            // was read for.
-            let Some((created_revision, committed_up_to)) = streams
-                .with_committed_partition(namespace, |partition| {
-                    (partition.created_revision, partition.delete_watermark())
-                })
-            else {
-                continue;
-            };
-            // Staged after the loop, where the shard orders them.
-            tiered.push((namespace, created_revision, committed_up_to));
-            // Staged before the deletes, which wait for a manifest that
-            // stopped listing what they remove.
-            shard.request_publish_manifest(namespace, created_revision, now);
-            // Staged whatever the topic's policy is: a truncation a client
-            // asked for leaves objects behind as well. The same frame starts
-            // the jobs that verify the stored segments.
-            shard.request_delete_objects(namespace, created_revision, now, committed_up_to);
-            // Retention of a tiered topic covers its remote segments too, so
-            // no replica expires its own: the partition primary decides, and
-            // the decision reaches every replica as a committed truncation.
-            if has_expiry || budget.is_some() {
-                let taken = shard.request_retain_partition(
-                    namespace,
-                    created_revision,
-                    now,
-                    message_expiry,
-                    max_bytes,
-                    committed_up_to,
-                );
-                memory.staged(namespace, taken);
-            }
+            let retention = (has_expiry || budget.is_some()).then_some((message_expiry, max_bytes));
+            // The upload passes are staged after the loop, where the shard
+            // orders them.
+            tiered.extend(stage_tiered_passes(
+                shard, streams, memory, namespace, now, retention,
+            ));
             continue;
         }
         if !has_expiry && budget.is_none() {
             if long_term.is_none() {
-                memory.staged(namespace, shard.report_unretained_start(namespace));
+                reports.report(shard, memory, namespace);
             }
             continue;
         }
@@ -241,7 +224,54 @@ pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemor
     // The timed pass is what retries an upload the store refused and an
     // advance that did not commit. It is also the only upload pass that
     // knows the committed truncation watermark.
-    shard.request_upload_passes(&tiered, now);
+    memory.uploads_first = !shard.request_upload_passes(&tiered, now);
+    reports.release(shard, memory);
+}
+
+/// The retention starts of one cleaner pass, which share shard 0's bounded
+/// inbox.
+struct Reports {
+    /// Hold the reports until the upload passes are staged.
+    after_uploads: bool,
+    held: Vec<IggyNamespace>,
+    /// Shard 0's inbox refused a report of this pass, and would refuse the
+    /// rest as well.
+    refused: bool,
+}
+
+impl Reports {
+    const fn new(after_uploads: bool) -> Self {
+        Self {
+            after_uploads,
+            held: Vec::new(),
+            refused: false,
+        }
+    }
+
+    /// Report the retained start of `namespace` now, or after the upload
+    /// passes.
+    fn report(
+        &mut self,
+        shard: &ServerShard,
+        memory: &mut CleanerMemory,
+        namespace: IggyNamespace,
+    ) {
+        if self.after_uploads {
+            self.held.push(namespace);
+        } else if !self.refused {
+            let taken = shard.report_unretained_start(namespace);
+            memory.staged(namespace, taken);
+            self.refused = !taken;
+        }
+    }
+
+    /// Report the starts held for after the upload passes.
+    fn release(mut self, shard: &ServerShard, memory: &mut CleanerMemory) {
+        self.after_uploads = false;
+        for namespace in std::mem::take(&mut self.held) {
+            self.report(shard, memory, namespace);
+        }
+    }
 }
 
 impl CleanerMemory {
@@ -268,6 +298,48 @@ impl CleanerMemory {
     }
 }
 
+/// Stage the passes of `namespace`, a partition of a tiered topic, for its
+/// committed incarnation, and return its timed upload pass. `retention` is
+/// the topic's expiry and the partition's byte budget, `None` when the topic
+/// has no policy. `None` when no incarnation of the partition is committed.
+fn stage_tiered_passes(
+    shard: &ServerShard,
+    streams: &Streams,
+    memory: &mut CleanerMemory,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    retention: Option<(IggyExpiry, Option<u64>)>,
+) -> Option<(IggyNamespace, u64, Option<u64>)> {
+    // One lookup, so every pass names the incarnation the watermark was
+    // read for.
+    let (created_revision, committed_up_to) = streams
+        .with_committed_partition(namespace, |partition| {
+            (partition.created_revision, partition.delete_watermark())
+        })?;
+    // Staged before the deletes, which wait for a manifest that stopped
+    // listing what they remove.
+    shard.request_publish_manifest(namespace, created_revision, now);
+    // Staged whatever the topic's policy is: a truncation a client asked for
+    // leaves objects behind as well. The same frame starts the jobs that
+    // verify the stored segments.
+    shard.request_delete_objects(namespace, created_revision, now, committed_up_to);
+    // Retention of a tiered topic covers its remote segments too, so no
+    // replica expires its own: the partition primary decides, and the
+    // decision reaches every replica as a committed truncation.
+    if let Some((message_expiry, max_bytes)) = retention {
+        let taken = shard.request_retain_partition(
+            namespace,
+            created_revision,
+            now,
+            message_expiry,
+            max_bytes,
+            committed_up_to,
+        );
+        memory.staged(namespace, taken);
+    }
+    Some((namespace, created_revision, committed_up_to))
+}
+
 /// Stage the retention of a partition that expires its own segments by
 /// `message_expiry` and `max_bytes`, unless its topic is a `geo_link` topic
 /// of this cluster, whose primary decides it. Returns `false` when this
@@ -286,14 +358,16 @@ fn stage_local_retention(
 
 /// Stage the retention of `namespace` when it is a shadow partition whose
 /// origin retired: the topic's expiry in the peer, and its size shared
-/// evenly between its partitions. Returns whether it is one.
-fn stage_retired_peer(shard: &ServerShard, namespace: IggyNamespace, now: IggyTimestamp) -> bool {
+/// evenly between its partitions. `None` when it is not one, and otherwise
+/// whether this shard's inbox took the pass.
+fn stage_retired_peer(
+    shard: &ServerShard,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+) -> Option<bool> {
     let streams = shard.plane.metadata().mux_stm.streams();
-    let Some((created_revision, retention, partition_count)) =
-        streams.retired_shadow_retention(namespace)
-    else {
-        return false;
-    };
+    let (created_revision, retention, partition_count) =
+        streams.retired_shadow_retention(namespace)?;
     let message_expiry = retention
         .expiry_micros()
         .map_or(IggyExpiry::NeverExpire, |micros| {
@@ -302,8 +376,13 @@ fn stage_retired_peer(shard: &ServerShard, namespace: IggyNamespace, now: IggyTi
     let max_bytes = retention
         .max_bytes()
         .map(|bytes| bytes / u64::try_from(partition_count.max(1)).unwrap_or(u64::MAX));
-    shard.request_retain_retired_peer(namespace, created_revision, now, message_expiry, max_bytes);
-    true
+    Some(shard.request_retain_retired_peer(
+        namespace,
+        created_revision,
+        now,
+        message_expiry,
+        max_bytes,
+    ))
 }
 
 /// The incarnation of the partition of `namespace` when it is on this shard
@@ -385,7 +464,8 @@ fn report_floored_budget(
 /// that left `local`.
 ///
 /// The retention pass is staged whatever the policy, so a replica follows a
-/// trim that committed before the policy was taken away.
+/// trim that committed before the policy was taken away. Returns `false`
+/// when this shard's inbox refused the retention pass.
 fn stage_long_term_passes(
     shard: &ServerShard,
     namespace: IggyNamespace,
@@ -393,17 +473,33 @@ fn stage_long_term_passes(
     now: IggyTimestamp,
     retention: (IggyExpiry, Option<u64>),
     local: Option<LocalEnvelope>,
-) {
+) -> bool {
     shard.request_rewrite_segments(namespace, created_revision);
-    if let Some(local) = local {
-        shard.request_retain_long_term_within(namespace, created_revision, now, retention, local);
-    } else {
-        let (message_expiry, max_bytes) = retention;
-        shard.request_retain_long_term(namespace, created_revision, now, message_expiry, max_bytes);
-    }
+    let (message_expiry, max_bytes) = retention;
+    let taken = local.map_or_else(
+        || {
+            shard.request_retain_long_term(
+                namespace,
+                created_revision,
+                now,
+                message_expiry,
+                max_bytes,
+            )
+        },
+        |local| {
+            shard.request_retain_long_term_within(
+                namespace,
+                created_revision,
+                now,
+                retention,
+                local,
+            )
+        },
+    );
     shard.request_publish_manifest(namespace, created_revision, now);
     // The long-term log alone bounds these deletes, so no watermark.
     shard.request_delete_objects(namespace, created_revision, now, None);
+    taken
 }
 
 /// What one partition of a topic that keeps the long-term log keeps on local
