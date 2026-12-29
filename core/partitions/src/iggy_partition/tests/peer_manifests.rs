@@ -471,7 +471,7 @@ async fn given_an_unpublished_peer_floor_when_receiving_a_manifest_should_protec
             )),
             ..ConsumerOffsetsWire::default()
         };
-        shadow.check_transferred_peer_log(&wire, false, false)
+        shadow.check_transferred_peer_log(&wire, 2, false, false)
     };
 
     let stale = run_of(None, 0, 1);
@@ -1918,6 +1918,165 @@ async fn given_a_lower_frontier_that_no_rewind_explains_when_installed_should_re
         );
         assert_eq!(receiver.offset_frontier(), 30);
     }
+}
+
+/// A shadow that committed the retired writer's log past the cutover, the
+/// rewind to the segments the successor took, and `successor` after it.
+fn rewound_follower(
+    successor: &PartitionManifest,
+) -> (tempfile::TempDir, Box<IggyPartition<IggyMessageBus>>) {
+    let (directory, mut shadow) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = shadow
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut shadow, 10, &rewind.requests);
+    if shadow.committed_peer_manifest() != Some(successor) {
+        let steps = deltas(shadow.committed_peer_manifest(), successor).unwrap();
+        for (op, delta) in (10 + u64::try_from(rewind.requests.len()).unwrap()..).zip(&steps) {
+            commit(&mut shadow, op, delta);
+        }
+    }
+    assert_eq!(shadow.committed_peer_manifest(), Some(successor));
+    (directory, shadow)
+}
+
+/// A shadow that restarts without its files restores its machines from the
+/// receipt at its checkpoint and commits nothing, so only what its machines
+/// applied tells a stale transfer from a newer one. Past a rewind to a
+/// successor that has not reached the retired end yet, a transfer cut before
+/// the rewind carries the retired writer's manifest, which ends past the
+/// committed one, whether it contradicts the successor's log or only adds
+/// segments to it. The shadow refuses it and keeps the successor's log.
+#[compio::test]
+async fn given_a_transfer_cut_before_an_applied_rewind_when_it_ends_past_the_log_should_refuse_it()
+{
+    let (_source_directory, source) = committed_follower(&retired_past_the_cutover());
+    let stale = transfer_of(&source, 1);
+    for (segments, frontier) in [
+        (&[(0, 9), (10, 19)][..], 20),
+        (&[(0, 9), (10, 19), (20, 24)][..], 25),
+    ] {
+        let successor = written_by(SUCCESSOR_WRITER, manifest_of(None, segments));
+        let (directory, mut shadow) = rewound_follower(&successor);
+        assert_eq!(
+            (
+                stale.next_offset,
+                shadow.offset_frontier(),
+                shadow.consensus().commit_min()
+            ),
+            (30, frontier, 0)
+        );
+        let before = (log_shape(&shadow), counts(&shadow));
+
+        let refused = install(&mut shadow, &directory, 1, &stale).await;
+
+        assert!(
+            matches!(
+                refused,
+                Err(PartitionInstallError::PeerManifest(
+                    PeerManifestRefusal::GoesBack {
+                        floor: Some(29),
+                        ..
+                    }
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(shadow.committed_peer_manifest(), Some(&successor));
+        assert_eq!((log_shape(&shadow), counts(&shadow)), before);
+        assert_eq!(shadow.offset_frontier(), frontier);
+    }
+}
+
+/// A transfer cut before a rewind can also carry a retired manifest that
+/// ends where the successor's log ends now and contradicts it. Only a
+/// transfer newer than what the machines applied can show a rewind that the
+/// shadow missed, so the shadow refuses it as the progress check does.
+#[compio::test]
+async fn given_a_transfer_cut_before_an_applied_rewind_when_it_ends_with_the_log_should_refuse_it()
+{
+    let (_source_directory, source) = committed_follower(&retired_past_the_cutover());
+    let stale = transfer_of(&source, 1);
+    let successor = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(None, &[(0, 9), (10, 19), (20, 24), (25, 29)]),
+    );
+    let (directory, mut shadow) = rewound_follower(&successor);
+    assert_eq!((stale.next_offset, shadow.offset_frontier()), (30, 30));
+    let before = (log_shape(&shadow), counts(&shadow));
+
+    let refused = install(&mut shadow, &directory, 1, &stale).await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(PartitionInstallError::PeerManifest(
+                PeerManifestRefusal::Diverged {
+                    start_offset: 20,
+                    ..
+                }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(shadow.committed_peer_manifest(), Some(&successor));
+    assert_eq!((log_shape(&shadow), counts(&shadow)), before);
+}
+
+/// The follow of a committed rewind that comes while an install owns the
+/// peer log, as when the collapse of the rewind lands during the drain, is
+/// refused, and the log keeps the retired writer's segments. Here the
+/// replica applies the rewind at the op the transfer was cut at, so the
+/// transfer no longer shows a rewind it missed and the install fails before
+/// it publishes. The log then follows the rewind, so polls read the
+/// successor's log past it and not the retired writer's.
+#[compio::test]
+async fn given_a_rewind_refused_during_an_install_when_the_install_fails_should_follow_the_rewind()
+{
+    let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = source
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut source, 10, &rewind.requests);
+    let (directory, mut shadow) = committed_follower(&retired_past_the_cutover());
+    set_offset_dirs_under(&mut shadow, directory.path());
+    shadow
+        .queue_state_transfer_install(10, Vec::new(), &transfer_of(&source, 10).encode(), 0)
+        .unwrap();
+    while !shadow.install_owns_peer_log() {
+        assert!(matches!(
+            Box::pin(shadow.resume_io(&repair_config())).await,
+            crate::PartitionIoStep::Progress
+        ));
+    }
+    commit_requests(&mut shadow, 10, &rewind.requests);
+    assert_eq!(shadow.committed_peer_manifest(), Some(&taken));
+    assert_eq!(
+        shadow.peer_log().unwrap().applied().unwrap().floor,
+        Some(29),
+        "the install owns the log"
+    );
+
+    let failed = Box::pin(finish_install_io(&mut shadow)).await;
+
+    assert!(
+        matches!(
+            failed,
+            Err(PartitionInstallError::OfferRewindsDurableData {
+                offer_next_offset: 20,
+                local_next_offset: 30,
+            })
+        ),
+        "{failed:?}"
+    );
+    assert!(shadow.fatal().is_none());
+    assert_eq!(log_shape(&shadow), log_shape(&source));
+    assert_eq!(counts(&shadow), counts(&source));
+    assert_eq!(shadow.offset_frontier(), PUBLISHED_END);
 }
 
 /// The offsets that consumers committed while the retired writer's log

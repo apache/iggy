@@ -770,12 +770,15 @@ where
     /// A transfer that shows a rewind this replica missed lists a log of the
     /// successor's that contradicts the kept one, so the kept log only has
     /// to be able to rebase onto it, as
-    /// [`Self::follow_committed_peer_manifest`] does after the swap.
-    /// `rewinds_peer` says that the transfer also ends below the log, which
-    /// `proves_peer_rewind` checked.
+    /// [`Self::follow_committed_peer_manifest`] does after the swap. Only a
+    /// transfer at a `commit_op` past what the machines applied can show a
+    /// rewind this replica missed, and one at or below it must not end past
+    /// the committed manifest. `rewinds_peer` says that the transfer also
+    /// ends below the log, which `proves_peer_rewind` checked.
     pub(crate) fn check_transferred_peer_log(
         &self,
         offsets: &ConsumerOffsetsWire,
+        commit_op: u64,
         has_local_segments: bool,
         rewinds_peer: bool,
     ) -> Result<(), PartitionInstallError> {
@@ -813,8 +816,24 @@ where
             });
         }
         if let Some(manifest) = manifest {
+            let committed = self.committed_peer_manifest();
+            let newer = commit_op > self.state_machines.applied_op();
             if rewinds_peer {
                 peer.check_rebase(manifest)
+            } else if let Some(committed) =
+                committed.filter(|committed| !newer && manifest.floor > committed.floor)
+            {
+                // A committed manifest ends below an earlier one only after a
+                // rewind, so a transfer no newer than the machines that ends
+                // past the committed one was cut before a rewind they applied.
+                Err(PeerManifestRefusal::GoesBack {
+                    floor: manifest.floor,
+                    trim_point: manifest.trim_point,
+                    segments: manifest.segments.len(),
+                    applied_floor: committed.floor,
+                    applied_trim_point: committed.trim_point,
+                    applied_segments: committed.segments.len(),
+                })
             } else {
                 self.check_peer_manifest_progress(manifest)
                     .or_else(|refusal| {
@@ -822,11 +841,13 @@ where
                         // successor's manifest contradicts the kept log,
                         // which the follow after the swap rebases onto it.
                         // The machine rewinds only to a manifest of another
-                        // writer than the committed one's.
+                        // writer than the committed one's. Only a transfer
+                        // newer than the machines can show such a rewind: an
+                        // older one can carry the retired writer's manifest.
                         let writer = manifest.writer.cluster_uid;
-                        let successor = writer != 0
-                            && self
-                                .committed_peer_manifest()
+                        let successor = newer
+                            && writer != 0
+                            && committed
                                 .is_some_and(|committed| committed.writer.cluster_uid != writer);
                         if successor {
                             peer.check_rebase(manifest).map_err(|_| refusal)

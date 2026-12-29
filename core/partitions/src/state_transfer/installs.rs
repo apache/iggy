@@ -523,8 +523,12 @@ where
         // A selected commit or a read-side update could have advanced the
         // mirror since the offer was queued. No live files have changed yet.
         if self.peer_log().is_some()
-            && let Err(error) =
-                self.check_transferred_peer_log(&install.offsets_wire, false, install.rewinds_peer)
+            && let Err(error) = self.check_transferred_peer_log(
+                &install.offsets_wire,
+                install.commit_op,
+                false,
+                install.rewinds_peer,
+            )
         {
             self.fail_install(install, error);
             return;
@@ -1056,6 +1060,12 @@ where
             if install.rewinds_peer {
                 self.follow_committed_peer_manifest();
             }
+        } else if self.fatal.is_none() && !self.materialization_missing {
+            // A failure that leaves the partition serving keeps the old log.
+            // The drain refused the follow of a manifest committed meanwhile,
+            // such as a rewind whose collapse landed then, and nothing else
+            // follows it again.
+            self.follow_committed_peer_manifest();
         }
         let outcome = install.failure.take().map_or_else(
             || {
@@ -1990,6 +2000,7 @@ where
             self.check_transfer_frontiers(&offsets_wire, commit_op, isolated_retry)?;
         self.check_transferred_peer_log(
             &offsets_wire,
+            commit_op,
             !staged.is_empty()
                 || chain_bytes.is_some()
                 || !proofs.anchors.is_empty()
