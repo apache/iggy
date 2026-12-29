@@ -82,7 +82,7 @@ impl OffsetsInspection {
 /// `checkpoint_op` name.
 ///
 /// Boot replays them before it settles a lost chain and counts them in its
-/// consumer barrier, see `IggyPartition::recovered_offset_barrier`.
+/// consumer barrier, see `IggyPartition::staged_offset_barrier`.
 #[must_use]
 pub fn staged_offset_floor(prepares: &[Message<PrepareHeader>], checkpoint_op: u64) -> Option<u64> {
     prepares

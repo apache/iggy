@@ -508,18 +508,18 @@ where
     }
 
     /// The lowest offset a consumer or a consumer group committed on this
-    /// replica. Unlike `min_committed_offset`, it does not move with a poll
-    /// the primary served before the poll's automatic commit applied. It is
-    /// not known while a key is stranded, with a file that boot could not
-    /// load or that a delete could not remove, until a store or a delete of
-    /// that key applies: a peer may hold any offset for it.
+    /// replica, the one `min_committed_offset` reads, while every offset
+    /// file loaded. A key is stranded when boot could not load its file,
+    /// torn or corrupt, or a delete could not remove it. Its offset is then
+    /// not known, since a peer may hold any offset for it, and the barrier
+    /// stays `Unknown` until a store or a delete of that key applies. Boot
+    /// keeps such a file, so the hold lasts across restarts.
     ///
     /// The stranded key of a group that the installed catalog retires bounds
     /// nothing, since group ids are never reused and no store or delete of
     /// it follows. Its file stays on disk.
     #[must_use]
     pub fn committed_offset_barrier(&self) -> ConsumerBarrier {
-        const KINDS: [ConsumerKind; 2] = [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup];
         let consumers_stranded = self
             .consumer_offset_capacity_for(ConsumerKind::Consumer)
             .stranded_count()
@@ -527,25 +527,26 @@ where
         let groups_stranded = self
             .consumer_offset_capacity_for(ConsumerKind::ConsumerGroup)
             .any_stranded(|group_id| !self.consumer_group_retired(u64::from(group_id)));
-        let lowest_loaded = KINDS
-            .into_iter()
-            .filter_map(|kind| self.durable_consumer_offsets.min_committed(kind))
-            .min();
+        let lowest_loaded = self.min_committed_offset().map(|(offset, _, _)| offset);
         if consumers_stranded || groups_stranded {
             return ConsumerBarrier::Unknown { lowest_loaded };
         }
         lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
     }
 
-    /// [`Self::committed_offset_barrier`] with the consumer offset stores that
-    /// the load replayed from the WAL past its checkpoint. They apply only
-    /// once they commit after the load, while the offset files hold what the
-    /// checkpoint flushed, so a committed store that rewound a consumer is
-    /// not in them yet. A staged store applies or fails, so it only lowers
-    /// the barrier, and a staged delete may fail, so the offset it would
-    /// remove still counts.
+    /// [`Self::committed_offset_barrier`] with the consumer offset stores
+    /// that are staged and have not applied yet.
+    ///
+    /// At boot they are the stores the load replayed from the WAL past its
+    /// checkpoint. They apply only once they commit after the load, while
+    /// the offset files hold what the checkpoint flushed, so a committed
+    /// store that rewound a consumer is not in them yet. On a primary they
+    /// are the stores it prepared, which apply only after their commit and
+    /// the write of their offset file. A staged store applies or fails, so
+    /// it only lowers the barrier, and a staged delete may fail, so the
+    /// offset it would remove still counts.
     #[must_use]
-    pub fn recovered_offset_barrier(&self) -> ConsumerBarrier {
+    pub fn staged_offset_barrier(&self) -> ConsumerBarrier {
         self.committed_offset_barrier().lowered_by(
             self.pending_consumer_offset_commits
                 .values()

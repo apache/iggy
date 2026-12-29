@@ -1578,7 +1578,7 @@ async fn settle_lost_chain<B: MessageBus, SB: SuperblockStore>(
     // The floor is known only now: advances the WAL holds past its
     // checkpoint count, as a replica may have evicted on them.
     let floor = partition.recovered_tiered_floor();
-    match chain_loss(&lost.local_front(floor, partition.recovered_offset_barrier())) {
+    match chain_loss(&lost.local_front(floor, partition.staged_offset_barrier())) {
         ChainLoss::Fresh => Ok(()),
         ChainLoss::Refuse(refusal) => {
             partition.stats.zero_out_all();
@@ -1609,7 +1609,7 @@ fn report_skipped_offsets(
         return;
     };
     *skipped = partition
-        .recovered_offset_barrier()
+        .staged_offset_barrier()
         .skipped_before(partition.first_retained_offset());
     if let Some(skipped) = skipped {
         error!(
@@ -1681,7 +1681,7 @@ async fn rebuild_lost_chain<B: MessageBus, SB: SuperblockStore>(
     store_view: Option<&StoreView>,
 ) -> Result<(), ServerError> {
     let namespace = lost.namespace;
-    let local = lost.local_front(floor, partition.recovered_offset_barrier());
+    let local = lost.local_front(floor, partition.staged_offset_barrier());
     let front = lost.front.unwrap_or_default();
     let local_sealed: Vec<(u64, u64)> = partition
         .log

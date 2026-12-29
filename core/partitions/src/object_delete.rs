@@ -128,7 +128,10 @@ pub enum ObjectDeleteWork {
         start_offsets: Vec<u64>,
         /// Conditional deletes that did not confirm durability on an earlier turn.
         retry_etags: BTreeMap<u64, (SegmentObject, String)>,
-        /// Lower of the committed and local trim watermarks at dispatch.
+        /// The last offset a deleted segment may hold: the lowest of the
+        /// committed truncation watermark, the primary's own trim point and
+        /// the lowest offset a consumer or a consumer group committed or
+        /// the primary staged, at dispatch.
         bound: u64,
     },
     /// Delete every segment object and the manifest of the incarnation,

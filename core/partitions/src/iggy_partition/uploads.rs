@@ -439,16 +439,19 @@ where
 
     /// The last offset a segment may hold for its objects to be deleted: the
     /// lowest of the committed truncation watermark, this replica's own trim
-    /// point and the committed consumer barrier. `None` while the watermark
-    /// or the trim point is missing, or the barrier is not known.
+    /// point and the consumer barrier with the stores this primary staged.
+    /// `None` while the watermark or the trim point is missing, or the
+    /// barrier is not known.
     ///
     /// Each replica enforces the watermark against its own barrier, at a
     /// moment no partition commit orders, so a peer can keep a segment that
     /// this replica removed. The peer then reads that segment from these
-    /// objects for as long as a committed offset needs it.
+    /// objects for as long as a committed offset needs it. A store that
+    /// rewinds a consumer can commit, and a peer apply it, before its offset
+    /// file is written here, so a staged store counts from its prepare on.
     pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
         let bound = committed_up_to?.min(self.chain_trim_point()?);
-        match self.committed_offset_barrier() {
+        match self.staged_offset_barrier() {
             ConsumerBarrier::None => Some(bound),
             ConsumerBarrier::At(barrier) => Some(bound.min(barrier)),
             ConsumerBarrier::Unknown { .. } => None,
@@ -723,18 +726,19 @@ where
         None
     }
 
-    /// Cancel the delete in flight when a consumer offset committed at
-    /// `committed_offset` lies below the bound the job deletes up to. Its
-    /// segments stay queued, and a later pass takes up those the bound
-    /// passes then.
+    /// Cancel the delete in flight when the consumer offset that `offset`
+    /// reads, one that applied or that the primary staged, lies below the
+    /// bound the job deletes up to. Its segments stay queued, and a later
+    /// pass takes up those the bound passes then. `offset` is read only
+    /// while a delete runs.
     ///
     /// The bound and not the queued ends decide: the job deletes a `.log`
     /// object whose recorded end reaches up to the bound, and a log stored
     /// by another replica can end past the local segment it was queued as.
-    pub(super) fn stop_object_deletes_needed_after(&self, committed_offset: u64) {
+    pub(super) fn stop_object_deletes_needed_after(&self, offset: impl FnOnce() -> Option<u64>) {
         if let Some(running) = &self.object_deletes.running
             && let RunningObjectDelete::Delete { bound, .. } = &running.1
-            && *bound > committed_offset
+            && offset().is_some_and(|offset| *bound > offset)
         {
             // The job sends no request after this, but one it already sent
             // still lands.
