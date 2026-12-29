@@ -60,6 +60,7 @@ const UI_SSO_PATH: &str = "/ui/auth/sso";
 const LOGIN_COOKIE: &str = "iggy_oidc_login";
 const SESSION_COOKIE: &str = "iggy_oidc_session";
 const APPLY_BUDGET: Duration = Duration::from_secs(20);
+const LOG_BUDGET: Duration = Duration::from_secs(10);
 
 /// How the provider signs the next ID token.
 #[derive(Clone, Copy)]
@@ -449,6 +450,22 @@ fn assert_secrets_stay_out_of_logs(harness: &TestHarness, secrets: &[(&str, &str
     }
 }
 
+/// The log of the server once it holds every marker. The server writes its log
+/// in the background, so a line can arrive after the response.
+async fn wait_for_log(harness: &TestHarness, markers: &[&str]) -> String {
+    tokio::time::timeout(LOG_BUDGET, async {
+        loop {
+            let log = harness.server().stdout_plain();
+            if markers.iter().all(|marker| log.contains(marker)) {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the log must hold {markers:?} within {LOG_BUDGET:?}"))
+}
+
 fn oidc_envs(issuer: &str) -> HashMap<String, String> {
     [
         ("IGGY_HTTP_WEB_UI", "true"),
@@ -826,7 +843,7 @@ async fn given_foreign_session_request_when_received_should_refuse_it() {
         let response = browser.take_session(server, cookie, origin).await;
         assert_eq!(response.status(), status, "{case}");
     }
-    let log = harness.server().stdout_plain();
+    let log = wait_for_log(&harness, &["compare the JWT keys"]).await;
     let warnings = log
         .lines()
         .filter(|line| line.contains("WARN") && line.contains("compare the JWT keys"))
@@ -935,13 +952,7 @@ async fn given_failing_key_endpoint_when_signing_in_again_should_keep_blaming_th
         assert_refused(&response, "provider_unavailable", case);
     }
     assert_eq!(provider.calls_to("/jwks").await, 1, "one fetch per window");
-    assert!(
-        harness
-            .server()
-            .stdout_plain()
-            .contains("the key endpoint answered HTTP 503"),
-        "the log must name the status"
-    );
+    wait_for_log(&harness, &["the key endpoint answered HTTP 503"]).await;
 }
 
 #[tokio::test]
@@ -962,7 +973,7 @@ async fn given_callbacks_with_invented_codes_when_another_call_fails_should_stil
     let response = browser.finish_login(server, &login, &code).await;
     assert_refused(&response, "provider_rejected", "no userinfo");
 
-    let log = harness.server().stdout_plain();
+    let log = wait_for_log(&harness, &["call=\"code exchange\"", "call=\"userinfo\""]).await;
     let warnings = |call: &str| {
         log.lines()
             .filter(|line| line.contains("WARN") && line.contains(&format!("call=\"{call}\"")))
@@ -970,6 +981,38 @@ async fn given_callbacks_with_invented_codes_when_another_call_fails_should_stil
     };
     assert_eq!(warnings("code exchange"), 1, "one warning per interval");
     assert_eq!(warnings("userinfo"), 1, "its own warning");
+}
+
+#[tokio::test]
+async fn given_slow_discovery_when_several_sign_ins_start_should_share_the_first_read() {
+    const DISCOVERY: &str = "/.well-known/openid-configuration";
+    let provider = FakeProvider::start().await;
+    let issuer = provider.server.uri();
+    Mock::given(method("GET"))
+        .and(path(DISCOVERY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(1))
+                .set_body_json(json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "jwks_uri": format!("{issuer}/jwks"),
+                })),
+        )
+        .with_priority(1)
+        .mount(&provider.server)
+        .await;
+    let (_harness, server, _root) = start_server(&provider).await;
+    let browser = Browser::new();
+
+    // Each checks that it was sent to the provider.
+    let _: (PendingLogin, PendingLogin, PendingLogin) = tokio::join!(
+        browser.start_login(server),
+        browser.start_login(server),
+        browser.start_login(server)
+    );
+    assert_eq!(provider.calls_to(DISCOVERY).await, 1);
 }
 
 #[tokio::test]

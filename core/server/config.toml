@@ -206,8 +206,9 @@ client_id = ""
 # the provider supports only that one of the two.
 client_secret = ""
 
-# Origin at which browsers reach this server, without a path. Register
-# `<public_url>/auth/callback` as the redirect URL at the provider.
+# Origin at which browsers reach this server, without a path. Register this
+# origin plus `/auth/callback` as the redirect URL at the provider, with a
+# lowercase host, no default port and no trailing slash.
 public_url = ""
 
 # Scopes to request. "openid" is required.

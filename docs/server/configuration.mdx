@@ -184,7 +184,7 @@ On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connec
 | `issuer` | `""` (empty) | Issuer URL, exactly as the discovery document of the provider gives it. |
 | `client_id` | `""` (empty) | Client ID that the provider assigned. |
 | `client_secret` | `""` (empty) | Client secret that the provider assigned. Empty for a public client. Set it with `IGGY_HTTP_OIDC_CLIENT_SECRET`. |
-| `public_url` | `""` (empty) | Origin at which browsers reach the server, without a path. The redirect URL is `<public_url>/auth/callback`. |
+| `public_url` | `""` (empty) | Origin at which browsers reach the server, without a path. The redirect URL is this origin plus `/auth/callback`, with a lowercase host, no default port and no trailing slash. |
 | `scopes` | `["openid", "email", "profile"]` | Scopes to request. `openid` is required. |
 | `username_claim` | `"email"` | Claim whose value is the Iggy username. `email` also needs `email_verified = true`. |
 | `required_claims` | `{}` | Claims that must be present with the given value. A list claim must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. Can only be set in the config file. |
@@ -196,7 +196,7 @@ An unknown key in this section stops the server from starting, and so does an un
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Expose Prometheus metrics. |
-| `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. |
+| `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. It cannot be `/ping` or `/ready`, or `/auth/login` or `/auth/callback` while `http.oidc` is enabled. |
 | `topic_gauges` | `true` | On master (edge builds). Export the series for each topic: `topic_size_bytes`, `topic_messages`, `topic_max_size_bytes`, and the `topic_partition_long_term_lag_*` series of geo topics. `false` drops them and keeps the node totals, which makes a scrape cheaper on a node with many topics. |
 
 The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. The series for each topic and those about the server's disk are only in the reply to a user with the `read_servers` or `manage_servers` permission. Scrapers present a JWT or a personal access token as the bearer:

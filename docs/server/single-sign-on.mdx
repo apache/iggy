@@ -17,7 +17,7 @@ Providers that offer only OAuth, such as GitHub, and SAML or LDAP directories do
 
 ## Set it up
 
-1. Register a web application at the provider. Set its redirect URL to `<public_url>/auth/callback`, for example `https://iggy.example.com/auth/callback`.
+1. Register a web application at the provider. Set its redirect URL to the origin of `public_url` plus `/auth/callback`, for example `https://iggy.example.com/auth/callback`. Write the origin as the server sends it: a lowercase host, no default port (443 for `https`, 80 for `http`) and no trailing slash. For `public_url = "https://Iggy.Example.com:443/"`, the redirect URL is the same as in the example. Many providers accept only an exact match.
 2. Create an Iggy user for each person, named exactly like the claim that `username_claim` selects, and give it the permissions that the person needs. The root user cannot sign in this way.
 
 ```bash
@@ -48,7 +48,7 @@ username_claim = "email"
 export IGGY_HTTP_OIDC_CLIENT_SECRET=your-client-secret
 ```
 
-5. Open `<public_url>/ui` and select the button of the provider, for example **Sign in with Okta**.
+5. Open `<public_url>/ui` and select the button of the provider, for example **Sign in with Okta**. The Web UI opens on **Overview**, which shows a permission error to the user of this example, because server statistics need the `read_servers` permission. The sign-in still worked. Select **Streams** to check it.
 
 Keep the client secret out of the config file. A public client has none, so skip step 4 for it. The server uses PKCE in both cases.
 
@@ -98,9 +98,11 @@ Upgrade every node before you enable single sign-on. An older node does not know
 
 The server chart has no value for the client secret, and it ignores `valueFrom` in `server.env`. A plain `value` there is stored in the Helm release, where anyone who can read the release can read it.
 
-With a Deployment, put the `[http.oidc]` section with the secret and `required_claims` in a TOML file in a Kubernetes Secret. Mount it with `server.extraVolumes` and `server.extraVolumeMounts`, and set `IGGY_CONFIG_PATH` in `server.env` to its path.
+With a Deployment that lists its nodes or runs a single server, put the `[http.oidc]` section with the secret and `required_claims` in a TOML file in a Kubernetes Secret. Mount it with `server.extraVolumes` and `server.extraVolumeMounts`, and set `IGGY_CONFIG_PATH` in `server.env` to its path.
 
 A [fixed StatefulSet](/docs/server/helm#install-a-fixed-statefulset) accepts no config file, so `required_claims` is not available there, and the client secret can only be a plain `value`. Use one Deployment release per member if you need either.
+
+A Deployment that joins a cluster with `server.cluster.join.enabled: true` and `server.cluster.nodes: []` accepts no config file either. The chart sets `IGGY_CONFIG_PATH` itself there and refuses a second entry in `server.env`. The same limits apply: no `required_claims`, and the client secret only as a plain `value`. If your other nodes use `required_claims`, leave single sign-on off on this node and keep it out of the load balancer behind `public_url`. Otherwise it signs in users whom the other nodes refuse.
 
 ## Routes
 
@@ -118,7 +120,11 @@ Single sign-on covers the embedded Web UI only. The standalone Web UI image, the
 
 ## Troubleshooting
 
-A failed sign-in returns to the sign-in page, which says what went wrong. The address of the page holds the exact code, as `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens. It shows `login_expired`, and `server_unavailable` while a node recovers, only at the `debug` level. It limits warnings that anyone can cause to one of each kind per 10 seconds, and logs the rest at the `debug` level.
+Most failed sign-ins return to the sign-in page, which says what went wrong. The address of the page holds the exact code, as `/ui/auth/sign-in?error=<code>`. The server log has the details, without codes or tokens. It shows `login_expired`, and `server_unavailable` while a node recovers, only at the `debug` level. It limits warnings that anyone can cause to one of each kind per 10 seconds, and logs the rest at the `debug` level.
+
+The last request is different, because the Web UI sends it itself. If it cannot reach the server, or gets an unexpected answer, the browser stays on `/ui/auth/sso` and shows **Could not finish signing in** with the error. Select **Retry** within 60 seconds of the sign-in at the provider. After that, the Web UI returns to the sign-in page with `login_expired`, and you start again.
+
+These codes appear when the browser returns to the sign-in page:
 
 | Code | Meaning |
 | --- | --- |

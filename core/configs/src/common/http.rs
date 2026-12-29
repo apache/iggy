@@ -190,6 +190,7 @@ pub struct HttpOidcConfig {
     /// Scopes to request. `openid` is required.
     pub scopes: Vec<String>,
     /// Claim whose value is the Iggy username.
+    #[config_env(raw_string)]
     pub username_claim: String,
     /// Claims that must be present with the given value. A list claim matches
     /// when it contains the value. It can only be set in the config file, and

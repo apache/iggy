@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn given_oidc_when_building_the_config_should_name_the_provider_and_login_url() {
-        let oidc = crate::http::oidc::login::tests::oidc_login();
+        let oidc = crate::http::oidc::login::tests::with_web_ui::oidc_login();
         let config: serde_json::Value =
             serde_json::from_slice(&runtime_config(None, Some(&oidc))).unwrap();
         assert_eq!(

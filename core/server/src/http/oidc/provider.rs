@@ -27,6 +27,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use aws_lc_rs::digest;
 use configs::http::HttpConfig;
 use iggy_common::{IggyError, text};
@@ -88,7 +89,11 @@ pub(super) struct Provider {
     redirect_uri: String,
     scope: String,
     clock_skew_secs: u64,
-    discovery: Mutex<Discovery>,
+    /// Replaced as a whole, so sign-ins can use it while one of them reads a
+    /// newer document.
+    discovery: ArcSwap<Discovery>,
+    /// Held by the sign-in that reads the document.
+    discovery_read: Mutex<()>,
     /// Apart from the client of `http.jwt.trusted_issuers`, whose cache is
     /// keyed by issuer and could hold keys of another `jwks_url`.
     jwks: JwksClient,
@@ -152,7 +157,8 @@ impl Provider {
             redirect_uri,
             scope: config.scopes.join(" "),
             clock_skew_secs: u64::from(http.jwt.clock_skew.as_secs()),
-            discovery: Mutex::default(),
+            discovery: ArcSwap::default(),
+            discovery_read: Mutex::default(),
             jwks: JwksClient::new(get_http_client),
         }
     }
@@ -212,35 +218,36 @@ impl Provider {
         Ok(claims)
     }
 
-    /// The discovery document, read on first use and again once it is old. An
-    /// old document stays in use while the provider cannot give a new one. The
-    /// lock is held across the read, so concurrent sign-ins share one request.
+    /// The discovery document, read on first use and again once it is old. One
+    /// sign-in reads it at a time. The others go on with the old document, and
+    /// wait for the read only when there is none. An old document stays in use
+    /// while the provider cannot give a new one.
     async fn endpoints(&self) -> Result<Arc<Endpoints>, SignInError> {
-        let mut discovery = self.discovery.lock().await;
-        let (max_age, limit) = match (&discovery.endpoints, discovery.refresh_failed) {
-            (None, _) => (DISCOVERY_RETRY_INTERVAL, CALL_TIMEOUT),
-            (Some(_), false) => (DISCOVERY_MAX_AGE, DISCOVERY_REFRESH_TIMEOUT),
-            (Some(_), true) => (DISCOVERY_REFRESH_RETRY, CALL_TIMEOUT),
+        let known = self.discovery.load_full();
+        if !known.is_due() {
+            return known.usable();
+        }
+        let _reading = match (self.discovery_read.try_lock(), &known.endpoints) {
+            (Ok(reading), _) => reading,
+            (Err(_), Some(old)) => return Ok(Arc::clone(old)),
+            (Err(_), None) => self.discovery_read.lock().await,
         };
-        if discovery.read_at.is_some_and(|at| at.elapsed() < max_age) {
-            return discovery
-                .endpoints
-                .clone()
-                .ok_or(SignInError::ProviderUnavailable);
+        // Another sign-in may have finished the read during the wait.
+        let latest = self.discovery.load_full();
+        if !latest.is_due() {
+            return latest.usable();
         }
-        let read = self.read_discovery(limit).await;
-        // Set after the read, so a client that disconnects during it does not
-        // use up the attempt for everyone else.
-        discovery.read_at = Some(Instant::now());
-        discovery.refresh_failed = read.is_err();
-        match read {
-            Ok(endpoints) => {
-                let endpoints = Arc::new(endpoints);
-                discovery.endpoints = Some(Arc::clone(&endpoints));
-                Ok(endpoints)
-            }
-            Err(error) => discovery.endpoints.clone().ok_or(error),
-        }
+        let read = self.read_discovery(latest.read_limit()).await;
+        // Stored after the read, so a client that disconnects during it does
+        // not use up the attempt for everyone else.
+        let refresh_failed = read.is_err();
+        let current = Arc::new(Discovery {
+            endpoints: read.map_or_else(|_| latest.endpoints.clone(), |new| Some(Arc::new(new))),
+            read_at: Some(Instant::now()),
+            refresh_failed,
+        });
+        self.discovery.store(Arc::clone(&current));
+        current.usable()
     }
 
     async fn read_discovery(&self, limit: Duration) -> Result<Endpoints, SignInError> {
@@ -355,6 +362,32 @@ impl Provider {
             return Err(SignInError::InvalidIdToken);
         }
         Ok(claims)
+    }
+}
+
+impl Discovery {
+    fn is_due(&self) -> bool {
+        let max_age = match (&self.endpoints, self.refresh_failed) {
+            (None, _) => DISCOVERY_RETRY_INTERVAL,
+            (Some(_), false) => DISCOVERY_MAX_AGE,
+            (Some(_), true) => DISCOVERY_REFRESH_RETRY,
+        };
+        self.read_at.is_none_or(|at| at.elapsed() >= max_age)
+    }
+
+    /// Longest wait for the next read.
+    const fn read_limit(&self) -> Duration {
+        if self.endpoints.is_some() && !self.refresh_failed {
+            DISCOVERY_REFRESH_TIMEOUT
+        } else {
+            CALL_TIMEOUT
+        }
+    }
+
+    fn usable(&self) -> Result<Arc<Endpoints>, SignInError> {
+        self.endpoints
+            .clone()
+            .ok_or(SignInError::ProviderUnavailable)
     }
 }
 
@@ -606,7 +639,13 @@ fn form_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use configs::http::HttpOidcConfig;
+    use futures::poll;
+    use message_bus::transports::tls::install_default_crypto_provider;
     use serde_json::json;
+    use std::net::TcpListener;
+    use std::pin::pin;
+    use std::task::Poll;
 
     fn endpoints(document: &Value) -> Endpoints {
         let mut merged = json!({
@@ -623,6 +662,59 @@ mod tests {
 
     fn claims(value: Value) -> Claims {
         serde_json::from_value(value).expect("claims are an object")
+    }
+
+    /// A provider that takes connections and never answers.
+    fn silent_provider() -> (TcpListener, Provider) {
+        install_default_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = HttpConfig {
+            oidc: HttpOidcConfig {
+                issuer: format!("http://{}", listener.local_addr().unwrap()),
+                ..HttpOidcConfig::default()
+            },
+            ..HttpConfig::default()
+        };
+        (listener, Provider::new(&http, String::new()))
+    }
+
+    #[compio::test]
+    async fn given_old_document_when_one_sign_in_refreshes_it_should_not_hold_up_the_others() {
+        let (_listener, provider) = silent_provider();
+        for refresh_failed in [false, true] {
+            provider.discovery.store(Arc::new(Discovery {
+                endpoints: Some(Arc::new(endpoints(&json!({})))),
+                read_at: None,
+                refresh_failed,
+            }));
+            let mut refreshing = pin!(provider.endpoints());
+            assert!(poll!(refreshing.as_mut()).is_pending());
+            for _ in 0..2 {
+                let other = poll!(pin!(provider.endpoints()));
+                assert!(matches!(other, Poll::Ready(Ok(_))), "{other:?}");
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn given_no_document_when_several_sign_ins_wait_should_share_the_first_read() {
+        let (_listener, provider) = silent_provider();
+        let reading = provider.discovery_read.lock().await;
+        let mut first = pin!(provider.endpoints());
+        let mut second = pin!(provider.endpoints());
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(second.as_mut()).is_pending());
+
+        provider.discovery.store(Arc::new(Discovery {
+            endpoints: Some(Arc::new(endpoints(&json!({})))),
+            read_at: Some(Instant::now()),
+            refresh_failed: false,
+        }));
+        drop(reading);
+        // Neither asks the provider, which would never answer.
+        for waiting in [first, second] {
+            assert!(waiting.await.is_ok());
+        }
     }
 
     #[test]

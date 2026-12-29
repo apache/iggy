@@ -131,7 +131,7 @@ pub struct BoundHttp {
 /// `http_config.jwt`, `[http.oidc]` cannot be served by this build or host,
 /// the `[http.cors]` config is invalid, the `[http.tls]` forwarding
 /// credentials cannot be loaded, or the `[http.metrics]` endpoint is not a
-/// route path.
+/// free route path.
 pub fn prepare(
     addr: SocketAddr,
     http_config: &HttpConfig,
@@ -168,8 +168,9 @@ pub fn prepare(
         .then(|| configure_cors(&http_config.cors))
         .transpose()?;
     // Same early-fail rule for the scrape path: axum panics on a route
-    // without a leading '/', so reject it as a config error instead.
-    let metrics_endpoint = metrics::validated_endpoint(&http_config.metrics)?;
+    // without a leading '/' and on a second handler for the same route, so
+    // reject both as a config error instead.
+    let metrics_endpoint = metrics::validated_endpoint(&http_config.metrics, oidc.is_some())?;
     Ok(PreparedHttp {
         addr,
         jwt,
@@ -434,6 +435,7 @@ fn router(
         .is_some()
         .then(|| state.metrics.request_counter());
     let oidc = state.oidc.clone();
+    let has_oidc_redirects = oidc.is_some();
     let forwardable = forwardable_routes(state.clone());
     let partitions = partition_routes(state.clone());
     let local = Router::new()
@@ -478,11 +480,13 @@ fn router(
         .layer(from_fn(move |request: Request, next: Next| {
             let view_source = view_source.clone();
             // Public probes must not expose the metadata view or applied op,
-            // and neither must the public redirects of a single sign-on.
-            let suppress_view = matches!(
-                request.uri().path(),
-                PING_PATH | READY_PATH | oidc::LOGIN_PATH | oidc::CALLBACK_PATH
-            );
+            // and neither must the public redirects of a single sign-on. Without
+            // one, their paths are free for the metrics endpoint.
+            let suppress_view = match request.uri().path() {
+                PING_PATH | READY_PATH => true,
+                oidc::LOGIN_PATH | oidc::CALLBACK_PATH => has_oidc_redirects,
+                _ => false,
+            };
             async move {
                 let response = next.run(request).await;
                 if suppress_view {

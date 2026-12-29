@@ -1420,6 +1420,46 @@ pub(in crate::http) mod tests {
     }
 
     #[compio::test]
+    async fn given_metrics_on_a_sign_on_path_without_oidc_when_scraping_should_keep_the_applied_op()
+    {
+        let state = read_state();
+        commit_user_request(
+            &state,
+            READER_CREATED_AT,
+            Operation::CreateUser,
+            &create_reader_request().to_bytes(),
+        );
+        let token = state
+            .jwt
+            .generate(
+                READER_ID,
+                CredentialProof::account(READER_CREATED_AT, READER_CREATED_AT),
+                CLUSTER_UID,
+                u64::MAX,
+            )
+            .unwrap()
+            .access_token;
+        for path in ["/auth/login", "/auth/callback"] {
+            let service = TowerToHyperService::new(router(
+                state.clone(),
+                state.forward.body_limit,
+                None,
+                Some(path),
+                false,
+            ));
+            let request = Request::get(path)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = service.call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            for header in ["iggy-applied-op", "iggy-view"] {
+                assert!(response.headers().contains_key(header), "{path}: {header}");
+            }
+        }
+    }
+
+    #[compio::test]
     async fn given_token_issued_at_an_op_this_node_has_not_applied_when_presented_should_ask_for_a_retry()
      {
         const CHANGED_AT: u64 = READER_CREATED_AT + 5;

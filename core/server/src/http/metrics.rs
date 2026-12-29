@@ -37,6 +37,8 @@ use server_common::{DISK_USAGE, DiskUsage};
 use shard::metrics::{LongTermLag, ShardMetrics};
 use tracing::error;
 
+use crate::http::oidc::{CALLBACK_PATH, LOGIN_PATH};
+
 /// Exports the process-wide clamped-rollup count as a counter series, read at
 /// encode time rather than mirrored into one.
 ///
@@ -517,14 +519,17 @@ impl HttpMetrics {
 ///
 /// axum's `Router::route` panics on a path without a leading `/`, so an
 /// enabled endpoint missing one is rejected as a configuration error before
-/// the router is assembled.
+/// the router is assembled. It also panics on a second `GET` handler for one
+/// path, so the redirects of an enabled single sign-on are reserved.
 ///
 /// # Errors
 ///
 /// Returns [`IggyError::InvalidConfiguration`] when metrics are enabled and
-/// the endpoint lacks a leading `/` or conflicts with a public probe.
+/// the endpoint lacks a leading `/` or conflicts with a public probe or, with
+/// `oidc_enabled`, with a redirect of the single sign-on.
 pub(in crate::http) fn validated_endpoint(
     config: &HttpMetricsConfig,
+    oidc_enabled: bool,
 ) -> Result<Option<String>, IggyError> {
     if !config.enabled {
         return Ok(None);
@@ -543,6 +548,13 @@ pub(in crate::http) fn validated_endpoint(
         error!(
             endpoint = %config.endpoint,
             "invalid http.metrics.endpoint: the path is reserved for a health probe"
+        );
+        return Err(IggyError::InvalidConfiguration);
+    }
+    if oidc_enabled && matches!(config.endpoint.as_str(), LOGIN_PATH | CALLBACK_PATH) {
+        error!(
+            endpoint = %config.endpoint,
+            "invalid http.metrics.endpoint: http.oidc serves the single sign-on at this path"
         );
         return Err(IggyError::InvalidConfiguration);
     }
@@ -880,14 +892,14 @@ mod tests {
     #[test]
     fn validated_endpoint_disabled_yields_none() {
         assert!(matches!(
-            validated_endpoint(&metrics_config(false, "/metrics")),
+            validated_endpoint(&metrics_config(false, "/metrics"), false),
             Ok(None)
         ));
     }
 
     #[test]
     fn validated_endpoint_returns_enabled_path() {
-        let endpoint = validated_endpoint(&metrics_config(true, "/metrics")).unwrap();
+        let endpoint = validated_endpoint(&metrics_config(true, "/metrics"), false).unwrap();
         assert_eq!(endpoint.as_deref(), Some("/metrics"));
     }
 
@@ -1042,16 +1054,36 @@ mod tests {
     fn validated_endpoint_rejects_probe_paths() {
         for path in ["/ready", "/ping"] {
             assert!(matches!(
-                validated_endpoint(&metrics_config(true, path)),
+                validated_endpoint(&metrics_config(true, path), false),
                 Err(IggyError::InvalidConfiguration)
             ));
         }
     }
 
     #[test]
+    fn given_single_sign_on_path_when_validating_the_endpoint_should_only_reject_it_with_oidc() {
+        for path in [LOGIN_PATH, CALLBACK_PATH] {
+            let config = metrics_config(true, path);
+            assert!(matches!(
+                validated_endpoint(&config, true),
+                Err(IggyError::InvalidConfiguration)
+            ));
+            assert_eq!(
+                validated_endpoint(&config, false).unwrap().as_deref(),
+                Some(path)
+            );
+            assert!(
+                validated_endpoint(&metrics_config(false, path), true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn validated_endpoint_rejects_missing_leading_slash() {
         assert!(matches!(
-            validated_endpoint(&metrics_config(true, "metrics")),
+            validated_endpoint(&metrics_config(true, "metrics"), false),
             Err(IggyError::InvalidConfiguration)
         ));
     }

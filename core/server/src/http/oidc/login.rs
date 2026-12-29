@@ -198,17 +198,12 @@ impl StepCookie {
 #[cfg(test)]
 pub(in crate::http) mod tests {
     use super::*;
-    use axum::http::HeaderValue;
     use configs::http::HttpOidcConfig;
     use message_bus::transports::tls::install_default_crypto_provider;
 
-    pub(in crate::http) fn oidc_login() -> OidcLogin {
-        login_at("https://Iggy.Example.com:443/")
-    }
-
-    fn login_at(public_url: &str) -> OidcLogin {
+    fn enabled_at(public_url: &str) -> HttpConfig {
         install_default_crypto_provider();
-        let http = HttpConfig {
+        HttpConfig {
             oidc: HttpOidcConfig {
                 enabled: true,
                 display_name: "Example".to_owned(),
@@ -218,17 +213,7 @@ pub(in crate::http) mod tests {
                 ..HttpOidcConfig::default()
             },
             ..HttpConfig::default()
-        };
-        OidcLogin::build(&http)
-            .expect("a complete section builds")
-            .expect("the section is enabled")
-    }
-
-    fn cookies(values: &[&'static str]) -> HeaderMap {
-        values
-            .iter()
-            .map(|value| (header::COOKIE, HeaderValue::from_static(value)))
-            .collect()
+        }
     }
 
     #[test]
@@ -240,60 +225,94 @@ pub(in crate::http) mod tests {
         );
     }
 
+    #[cfg(not(feature = "iggy-web"))]
     #[test]
-    fn given_public_url_when_building_should_normalize_its_origin() {
-        let oidc = oidc_login();
-        assert_eq!(oidc.origin, "https://iggy.example.com");
-        assert_eq!(oidc.login_url, "https://iggy.example.com/auth/login");
-        assert_eq!(
-            login_at("http://localhost:3000").origin,
-            "http://localhost:3000"
-        );
+    fn given_build_without_web_ui_when_building_should_refuse_an_enabled_section() {
+        let refused = OidcLogin::build(&enabled_at("https://iggy.example.com"));
+        assert!(matches!(
+            refused,
+            Err(ServerError::OidcSetup { reason }) if reason.contains("iggy-web")
+        ));
     }
 
-    #[test]
-    fn given_https_when_writing_cookies_should_tie_them_to_the_host() {
-        let oidc = oidc_login();
-        assert_eq!(
-            oidc.set_cookie(StepCookie::Login, "value"),
-            "__Host-iggy_oidc_login=value; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
-        );
-        assert_eq!(
-            oidc.clear_cookie(StepCookie::Session),
-            "__Host-iggy_oidc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
-        );
-    }
+    /// An enabled section only builds together with the web UI.
+    #[cfg(feature = "iggy-web")]
+    pub(in crate::http) mod with_web_ui {
+        use super::*;
+        use axum::http::HeaderValue;
 
-    #[test]
-    fn given_plain_http_when_writing_cookies_should_limit_them_to_their_route() {
-        let oidc = login_at("http://localhost:3000");
-        assert_eq!(
-            oidc.set_cookie(StepCookie::Login, "value"),
-            "iggy_oidc_login=value; Path=/auth/callback; Max-Age=600; HttpOnly; SameSite=Lax"
-        );
-        assert_eq!(
-            oidc.set_cookie(StepCookie::Session, "value"),
-            "iggy_oidc_session=value; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"
-        );
-    }
+        pub(in crate::http) fn oidc_login() -> OidcLogin {
+            login_at("https://Iggy.Example.com:443/")
+        }
 
-    #[test]
-    fn given_several_cookies_when_reading_one_should_match_its_whole_name() {
-        let headers = cookies(&[
-            "a=1; iggy_oidc_session_old=no",
-            "iggy_oidc_session=yes; b=2",
-        ]);
-        let oidc = login_at("http://localhost:3000");
-        assert_eq!(oidc.cookie(&headers, StepCookie::Session), Some("yes"));
-        assert_eq!(oidc.cookie(&headers, StepCookie::Login), None);
-        assert_eq!(oidc.cookie(&HeaderMap::new(), StepCookie::Login), None);
-    }
+        fn login_at(public_url: &str) -> OidcLogin {
+            OidcLogin::build(&enabled_at(public_url))
+                .expect("a complete section builds")
+                .expect("the section is enabled")
+        }
 
-    #[test]
-    fn given_https_when_reading_a_cookie_without_the_host_prefix_should_ignore_it() {
-        let headers = cookies(&["iggy_oidc_session=planted; iggy_oidc_login=planted"]);
-        let oidc = oidc_login();
-        assert_eq!(oidc.cookie(&headers, StepCookie::Session), None);
-        assert_eq!(oidc.cookie(&headers, StepCookie::Login), None);
+        fn cookies(values: &[&'static str]) -> HeaderMap {
+            values
+                .iter()
+                .map(|value| (header::COOKIE, HeaderValue::from_static(value)))
+                .collect()
+        }
+
+        #[test]
+        fn given_public_url_when_building_should_normalize_its_origin() {
+            let oidc = oidc_login();
+            assert_eq!(oidc.origin, "https://iggy.example.com");
+            assert_eq!(oidc.login_url, "https://iggy.example.com/auth/login");
+            assert_eq!(
+                login_at("http://localhost:3000").origin,
+                "http://localhost:3000"
+            );
+        }
+
+        #[test]
+        fn given_https_when_writing_cookies_should_tie_them_to_the_host() {
+            let oidc = oidc_login();
+            assert_eq!(
+                oidc.set_cookie(StepCookie::Login, "value"),
+                "__Host-iggy_oidc_login=value; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
+            );
+            assert_eq!(
+                oidc.clear_cookie(StepCookie::Session),
+                "__Host-iggy_oidc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
+            );
+        }
+
+        #[test]
+        fn given_plain_http_when_writing_cookies_should_limit_them_to_their_route() {
+            let oidc = login_at("http://localhost:3000");
+            assert_eq!(
+                oidc.set_cookie(StepCookie::Login, "value"),
+                "iggy_oidc_login=value; Path=/auth/callback; Max-Age=600; HttpOnly; SameSite=Lax"
+            );
+            assert_eq!(
+                oidc.set_cookie(StepCookie::Session, "value"),
+                "iggy_oidc_session=value; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"
+            );
+        }
+
+        #[test]
+        fn given_several_cookies_when_reading_one_should_match_its_whole_name() {
+            let headers = cookies(&[
+                "a=1; iggy_oidc_session_old=no",
+                "iggy_oidc_session=yes; b=2",
+            ]);
+            let oidc = login_at("http://localhost:3000");
+            assert_eq!(oidc.cookie(&headers, StepCookie::Session), Some("yes"));
+            assert_eq!(oidc.cookie(&headers, StepCookie::Login), None);
+            assert_eq!(oidc.cookie(&HeaderMap::new(), StepCookie::Login), None);
+        }
+
+        #[test]
+        fn given_https_when_reading_a_cookie_without_the_host_prefix_should_ignore_it() {
+            let headers = cookies(&["iggy_oidc_session=planted; iggy_oidc_login=planted"]);
+            let oidc = oidc_login();
+            assert_eq!(oidc.cookie(&headers, StepCookie::Session), None);
+            assert_eq!(oidc.cookie(&headers, StepCookie::Login), None);
+        }
     }
 }

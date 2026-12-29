@@ -1549,6 +1549,23 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn given_digits_in_oidc_text_variables_when_loading_should_keep_leading_zeros() {
+        let config = load_with_env_vars(&[
+            ("IGGY_HTTP_OIDC_DISPLAY_NAME", "007"),
+            ("IGGY_HTTP_OIDC_CLIENT_ID", "007"),
+            ("IGGY_HTTP_OIDC_CLIENT_SECRET", "007"),
+            ("IGGY_HTTP_OIDC_USERNAME_CLAIM", "007"),
+        ])
+        .expect("digits are text in these keys");
+        let oidc = config.http.oidc;
+        assert_eq!(oidc.display_name, "007");
+        assert_eq!(oidc.client_id, "007");
+        assert_eq!(oidc.client_secret, "007");
+        assert_eq!(oidc.username_claim, "007");
+    }
+
+    #[test]
     fn given_file_only_keys_when_listing_variables_should_have_none_for_them() {
         let names = ServerConfig::all_env_var_names();
         for key in SERVER_FILE_ONLY_KEYS {
