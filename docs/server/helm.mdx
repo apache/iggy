@@ -568,7 +568,7 @@ Check reachability on the metadata primary and verify that a test write and read
 
 ## Upgrade a cluster to replica wire revision 30
 
-[Revision 30](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-30) refuses replica links from revisions 17 through 27. Verify that the 0.10.1-edge.20 image reports revision 30. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 30 image. To roll back, restore the coordinated backup.
+[Revision 30](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-30) refuses replica links from revisions 17 through 27. Verify that the 0.10.1-edge.20 image reports revision 30. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure with the revision 30 image. To roll back, restore the coordinated backup.
 
 ## Kafka gateway
 
