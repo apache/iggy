@@ -2036,21 +2036,20 @@ async fn reseal_after_a_power_loss(
     for extension in ["log", "index"] {
         std::fs::remove_file(directory.join(format!("{planted:020}.{extension}"))).unwrap();
     }
-    let mut checkpoint = None;
-    if cut {
+    let checkpoint = cut.then(|| {
         let log = directory.join(format!("{:020}.log", 2));
         let bytes = std::fs::read(&log).unwrap();
         let first_batch = batch_length(&bytes, 0);
         std::fs::write(&log, &bytes[..usize::try_from(first_batch).unwrap()]).unwrap();
         // Boot verifies a seal against the bytes the checkpoint covers, and
         // the WAL owns the rest of the cursor's segment.
-        checkpoint = Some(journal::partition_journal::SegmentPosition {
+        journal::partition_journal::SegmentPosition {
             start_offset: 2,
             length: first_batch,
             next_offset: 3,
             first_timestamp: 0,
-        });
-    }
+        }
+    });
     let mut partition = Box::pin(reboot_at(config, false, checkpoint)).await;
     assert_eq!(partition.log.active_segment().start_offset, 2);
     Box::pin(partition.rotate_segment(config)).await.unwrap();
