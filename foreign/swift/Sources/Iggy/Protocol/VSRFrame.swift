@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import NIOCore
+
 /// The consensus wire framing the SDK speaks over TCP: every frame in both
 /// directions is a fixed 256-byte header followed by the body, with no outer
 /// length prefix. A port of `core/binary_protocol/src/consensus/header.rs`.
@@ -96,8 +98,10 @@ enum VSRFrame {
     }
 
     /// A request frame ready for the wire, plus the id it was stamped with.
-    struct EncodedRequest {
-        private(set) var bytes: [UInt8]
+    struct EncodedRequest: Sendable {
+        /// Complete wire frame (`header` + `body`) in a single `ByteBuffer`
+        /// so SwiftNIO writes it without copying.
+        private(set) var buffer: ByteBuffer
         private(set) var requestID: UInt64
         let operation: ConsensusOperation
         /// The session the frame was stamped under, which decides whether it
@@ -108,14 +112,18 @@ enum VSRFrame {
         /// takes new ids before it goes out again.
         var needsRestamp = false
 
+        /// Wire bytes copy for tests and diagnostic paths.
+        var bytes: [UInt8] {
+            buffer.getBytes(at: buffer.readerIndex, length: buffer.readableBytes) ?? []
+        }
+
         /// Stamps this frame afresh under `session`, as ``VSRFrame/encodeRequest(session:code:payload:partitionContext:)``
         /// stamps a new one, and keeps its body and partition context. The
-        /// header is rewritten in place, so a request that holds the only
-        /// reference to its bytes copies nothing.
+        /// header is rewritten in place when uniquely referenced.
         mutating func restamp(session: inout ConsensusSession) throws {
             let identity = try VSRFrame.identity(of: operation, session: &session)
-            bytes.withUnsafeMutableBytes { buffer in
-                VSRFrame.write(identity, clientID: session.clientID, into: buffer)
+            buffer.withUnsafeMutableReadableBytes { raw in
+                VSRFrame.write(identity, clientID: session.clientID, into: raw)
             }
             requestID = identity.requestID
             clientID = session.clientID
@@ -129,20 +137,62 @@ enum VSRFrame {
         /// must follow the request on the same connection, so the server sees
         /// the request queued or admitted when the cancellation arrives. Nil
         /// for any other request.
-        var deferredCancellation: [UInt8]? {
-            let code = UInt32(littleEndianBytes: bytes[RequestOffset.reserved..<RequestOffset.reserved + 4])
-            guard operation == .nonReplicated, CommandCode.isDeferred(code) else {
+        var deferredCancellationBuffer: ByteBuffer? {
+            guard operation == .nonReplicated,
+                let code = buffer.getInteger(at: buffer.readerIndex + RequestOffset.reserved, endianness: .little, as: UInt32.self),
+                CommandCode.isDeferred(code),
+                var frame = buffer.getSlice(at: buffer.readerIndex, length: VSRFrame.headerSize)
+            else {
                 return nil
             }
-            var frame = Array(bytes[..<VSRFrame.headerSize])
-            frame.withUnsafeMutableBytes { buffer in
-                buffer.storeBytes(of: UInt32(VSRFrame.headerSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
-                buffer.storeBytes(of: CommandCode.cancelDeferredRequest.rawValue.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
+            // Copy just the 256-byte header into its own small buffer so the
+            // cancellation does not retain a large body or mutate `self.buffer`.
+            var cancelBuf = ByteBufferAllocator().buffer(capacity: VSRFrame.headerSize)
+            cancelBuf.writeBuffer(&frame)
+            cancelBuf.withUnsafeMutableReadableBytes { raw in
+                raw.storeBytes(of: UInt32(VSRFrame.headerSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
+                raw.storeBytes(of: CommandCode.cancelDeferredRequest.rawValue.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
+                raw.storeBytes(of: UInt64(0), toByteOffset: RequestOffset.partitionIncarnation, as: UInt64.self)
+                raw.storeBytes(of: UInt64(0), toByteOffset: RequestOffset.ownerGeneration, as: UInt64.self)
+                raw.storeBytes(of: UInt64(0), toByteOffset: RequestOffset.minimumMetadataOp, as: UInt64.self)
             }
-            let context = RequestOffset.partitionIncarnation..<RequestOffset.minimumMetadataOp + 8
-            frame.replaceSubrange(context, with: repeatElement(0, count: context.count))
-            return frame
+            return cancelBuf
         }
+
+        var deferredCancellation: [UInt8]? {
+            deferredCancellationBuffer.flatMap { $0.getBytes(at: $0.readerIndex, length: $0.readableBytes) }
+        }
+    }
+
+    /// Stamps the leading 256-byte zeroed VSR header slot of a pre-framed
+    /// `ByteBuffer` in place without copying the payload.
+    static func stampFrame(
+        session: inout ConsensusSession, code: UInt32, frame: ByteBuffer, partitionContext: PartitionContext = .empty
+    ) throws -> EncodedRequest {
+        let totalSize = frame.readableBytes
+        guard totalSize >= headerSize, totalSize <= UInt32.max else {
+            throw IggyError(.invalidConfiguration, context: "request of \(totalSize) bytes exceeds the frame size limit")
+        }
+        let operation = ConsensusOperation.forCode(code)
+        let identity = try identity(of: operation, session: &session)
+        var stamped = frame
+        stamped.withUnsafeMutableReadableBytes { buffer in
+            if let base = buffer.baseAddress {
+                base.initializeMemory(as: UInt8.self, repeating: 0, count: headerSize)
+            }
+            buffer.storeBytes(of: UInt32(totalSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
+            buffer[RequestOffset.command] = Command.request.rawValue
+            write(identity, clientID: session.clientID, into: buffer)
+            buffer[RequestOffset.operation] = operation.rawValue
+            if operation == .nonReplicated {
+                buffer.storeBytes(of: code.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
+            }
+            buffer.storeBytes(of: partitionContext.incarnation.littleEndian, toByteOffset: RequestOffset.partitionIncarnation, as: UInt64.self)
+            buffer.storeBytes(of: partitionContext.ownerGeneration.littleEndian, toByteOffset: RequestOffset.ownerGeneration, as: UInt64.self)
+            buffer.storeBytes(of: partitionContext.metadataOp.littleEndian, toByteOffset: RequestOffset.minimumMetadataOp, as: UInt64.self)
+        }
+        return EncodedRequest(
+            buffer: stamped, requestID: identity.requestID, operation: operation, clientID: session.clientID, session: identity.session)
     }
 
     /// Builds the complete request frame for a command code and its encoded
@@ -165,24 +215,29 @@ enum VSRFrame {
         let operation = ConsensusOperation.forCode(code)
         let identity = try identity(of: operation, session: &session)
 
-        var frame = [UInt8]()
-        frame.reserveCapacity(totalSize)
-        frame.append(contentsOf: repeatElement(0, count: headerSize))
-        frame.withUnsafeMutableBytes { buffer in
-            buffer.storeBytes(of: UInt32(totalSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
-            buffer[RequestOffset.command] = Command.request.rawValue
-            write(identity, clientID: session.clientID, into: buffer)
-            buffer[RequestOffset.operation] = operation.rawValue
+        var frame = ByteBufferAllocator().buffer(capacity: totalSize)
+        frame.writeWithUnsafeMutableBytes(minimumWritableBytes: totalSize) { raw in
+            guard let base = raw.baseAddress else { return 0 }
+            base.initializeMemory(as: UInt8.self, repeating: 0, count: headerSize)
+            raw.storeBytes(of: UInt32(totalSize).littleEndian, toByteOffset: RequestOffset.size, as: UInt32.self)
+            raw[RequestOffset.command] = Command.request.rawValue
+            write(identity, clientID: session.clientID, into: raw)
+            raw[RequestOffset.operation] = operation.rawValue
             if operation == .nonReplicated {
-                buffer.storeBytes(of: code.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
+                raw.storeBytes(of: code.littleEndian, toByteOffset: RequestOffset.reserved, as: UInt32.self)
             }
-            buffer.storeBytes(of: partitionContext.incarnation.littleEndian, toByteOffset: RequestOffset.partitionIncarnation, as: UInt64.self)
-            buffer.storeBytes(of: partitionContext.ownerGeneration.littleEndian, toByteOffset: RequestOffset.ownerGeneration, as: UInt64.self)
-            buffer.storeBytes(of: partitionContext.metadataOp.littleEndian, toByteOffset: RequestOffset.minimumMetadataOp, as: UInt64.self)
+            raw.storeBytes(of: partitionContext.incarnation.littleEndian, toByteOffset: RequestOffset.partitionIncarnation, as: UInt64.self)
+            raw.storeBytes(of: partitionContext.ownerGeneration.littleEndian, toByteOffset: RequestOffset.ownerGeneration, as: UInt64.self)
+            raw.storeBytes(of: partitionContext.metadataOp.littleEndian, toByteOffset: RequestOffset.minimumMetadataOp, as: UInt64.self)
+            if !payload.isEmpty {
+                payload.withUnsafeBytes { src in
+                    base.advanced(by: headerSize).copyMemory(from: src.baseAddress!, byteCount: payload.count)
+                }
+            }
+            return totalSize
         }
-        frame.append(contentsOf: payload)
         return EncodedRequest(
-            bytes: frame, requestID: identity.requestID, operation: operation, clientID: session.clientID, session: identity.session)
+            buffer: frame, requestID: identity.requestID, operation: operation, clientID: session.clientID, session: identity.session)
     }
 
     /// The ids that sequence one request of `operation` in `session`.
@@ -429,5 +484,121 @@ enum VSRFrame {
             }
         }
         return body[(start + sectionLength)...]
+    }
+
+    // MARK: Zero-copy ByteBuffer frame readers
+
+    @inline(__always)
+    static func peekCommand(_ buffer: ByteBuffer) -> Command? {
+        guard buffer.readableBytes > ReplyOffset.command,
+            let raw = buffer.getInteger(at: buffer.readerIndex + ReplyOffset.command, as: UInt8.self)
+        else {
+            return nil
+        }
+        return Command(rawValue: raw)
+    }
+
+    @inline(__always)
+    static func readSize(_ buffer: ByteBuffer) -> UInt32? {
+        guard buffer.readableBytes >= ReplyOffset.size + 4 else { return nil }
+        return buffer.getInteger(at: buffer.readerIndex + ReplyOffset.size, endianness: .little, as: UInt32.self)
+    }
+
+    @inline(__always)
+    static func readReplyRequestID(_ buffer: ByteBuffer) -> UInt64? {
+        guard buffer.readableBytes >= ReplyOffset.request + 8 else { return nil }
+        return buffer.getInteger(at: buffer.readerIndex + ReplyOffset.request, endianness: .little, as: UInt64.self)
+    }
+
+    @inline(__always)
+    static func readReplyCommit(_ buffer: ByteBuffer) -> UInt64? {
+        guard buffer.readableBytes >= ReplyOffset.commit + 8 else { return nil }
+        return buffer.getInteger(at: buffer.readerIndex + ReplyOffset.commit, endianness: .little, as: UInt64.self)
+    }
+
+    @inline(__always)
+    static func readReplyStatus(_ buffer: ByteBuffer) -> UInt32? {
+        guard buffer.readableBytes >= ReplyOffset.status + 4 else { return nil }
+        return buffer.getInteger(at: buffer.readerIndex + ReplyOffset.status, endianness: .little, as: UInt32.self)
+    }
+
+    @inline(__always)
+    static func readReplyOperation(_ buffer: ByteBuffer) -> ConsensusOperation? {
+        guard buffer.readableBytes > ReplyOffset.operation,
+            let raw = buffer.getInteger(at: buffer.readerIndex + ReplyOffset.operation, as: UInt8.self)
+        else {
+            return nil
+        }
+        return ConsensusOperation(rawValue: raw)
+    }
+
+    @inline(__always)
+    static func hasCommittedResult(_ buffer: ByteBuffer) -> Bool {
+        buffer.readableBytes >= headerSize && peekCommand(buffer) == .reply
+            && readReplyStatus(buffer) == 0
+            && buffer.getInteger(at: buffer.readerIndex + ReplyOffset.committedResult, as: UInt8.self) == committedResultMarker
+    }
+
+    static func readEviction(_ buffer: ByteBuffer) -> Eviction? {
+        guard buffer.readableBytes >= headerSize else { return nil }
+        let base = buffer.readerIndex
+        guard let rawReason = buffer.getInteger(at: base + EvictionOffset.reason, as: UInt8.self),
+            let version = buffer.getInteger(at: base + EvictionOffset.serverProtocolVersion, endianness: .little, as: UInt32.self),
+            let versionMin = buffer.getInteger(at: base + EvictionOffset.serverProtocolVersionMin, endianness: .little, as: UInt32.self)
+        else {
+            return nil
+        }
+        return Eviction(reason: EvictionReason(rawValue: rawReason), rawReason: rawReason, serverProtocolVersion: version, serverProtocolVersionMin: versionMin)
+    }
+
+    /// Zero-copy reply decoder operating directly on a `RawFrame`'s
+    /// `ByteBuffer`, returning a sliced `ByteBuffer` view of the reply body
+    /// without allocating or copying payload bytes.
+    static func decodeReply(_ frame: RawFrame) throws -> ByteBuffer {
+        let buffer = frame.buffer
+        guard buffer.readableBytes >= headerSize, let eviction = readEviction(buffer) else {
+            throw IggyError(.invalidCommand, context: "reply header is \(min(buffer.readableBytes, headerSize)) bytes, expected \(headerSize)")
+        }
+        switch peekCommand(buffer) {
+        case .eviction:
+            throw eviction.error
+        case .reply:
+            break
+        default:
+            throw IggyError(.invalidCommand, context: "unexpected frame command")
+        }
+        guard let size = readSize(buffer), size >= UInt32(headerSize), size <= UInt32(maxFrameSize) else {
+            throw IggyError(.invalidCommand, context: "reply declares an invalid frame size")
+        }
+        let expected = Int(size) - headerSize
+        let bodyAvailable = buffer.readableBytes - headerSize
+        guard bodyAvailable >= expected else {
+            throw IggyError(.invalidCommand, context: "reply body is shorter than declared")
+        }
+        if let status = readReplyStatus(buffer), status != 0 {
+            throw IggyError(wireCode: status)
+        }
+        guard let operation = readReplyOperation(buffer) else {
+            throw IggyError(.invalidCommand, context: "reply carries an unknown operation")
+        }
+        var body = buffer.getSlice(at: buffer.readerIndex + headerSize, length: expected) ?? ByteBuffer()
+        let framed = operation.isResultFramed || (operation == .register && body.readableBytes > 0)
+        guard framed else {
+            return body
+        }
+        guard body.readableBytes >= 4,
+            let count = body.getInteger(at: body.readerIndex, endianness: .little, as: UInt32.self)
+        else {
+            throw IggyError(.invalidCommand, context: "result section is truncated")
+        }
+        guard count <= (body.readableBytes - 4) / 8 else {
+            throw IggyError(.invalidCommand, context: "result section claims more entries than the body holds")
+        }
+        let sectionLength = 4 + Int(count) * 8
+        if count > 0, let code = body.getInteger(at: body.readerIndex + 8, endianness: .little, as: UInt32.self), code != 0 {
+            throw IggyError(wireCode: code)
+        }
+        body.moveReaderIndex(forwardBy: sectionLength)
+        return body
     }
 }

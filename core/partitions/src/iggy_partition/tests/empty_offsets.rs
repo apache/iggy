@@ -52,6 +52,7 @@ async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_sho
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(7, 5)],
         groups: vec![(8, 5)],
@@ -792,6 +793,7 @@ async fn given_table_emptied_by_a_delete_when_the_donor_restarts_should_offer_th
         EMPTIED_AT,
     ))
     .await;
+    assert_eq!(donor.durable_consumer_offsets.emptied_at(), EMPTIED_AT);
     // A view change makes the restarted replica the primary.
     donor.consensus.set_view(1);
     donor.consensus.mark_superblock_durable(1, 0);
@@ -925,19 +927,6 @@ async fn given_donor_that_lost_one_of_two_offset_files_when_it_deletes_that_offs
         None
     );
     assert_eq!(donor.durable_consumer_offsets.emptied_at(), 0);
-}
-
-/// The simulator's restart image keeps the emptied-at op, as boot reads the
-/// marker back from disk.
-#[compio::test]
-async fn given_emptied_table_when_retained_across_a_restart_should_keep_the_emptied_op() {
-    let (_directory, mut origin) = emptied_external_origin().await;
-    let retained = origin.take_retained_state();
-    let (mut restarted, _) = recording_partition_at(0, 3);
-
-    restarted.adopt_retained_log(retained);
-
-    assert_eq!(restarted.durable_consumer_offsets.emptied_at(), 2);
 }
 
 /// A crash that beats the directory sync can bring back an offset file the

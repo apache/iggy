@@ -237,6 +237,14 @@ where
             .is_some_and(|fence| fence.through > self.consensus.commit_min())
     }
 
+    /// Whether `op` lies in the fenced window, which nothing commits or
+    /// acknowledges until the view's log proves it.
+    pub(super) fn view_fence_covers(&self, op: u64) -> bool {
+        self.view_fence
+            .as_ref()
+            .is_some_and(|fence| op > self.fence_floor() && op <= fence.through)
+    }
+
     /// Whether the fence is still waiting for its anchor.
     #[must_use]
     pub fn view_fence_unanchored(&self) -> bool {
@@ -377,7 +385,7 @@ where
         Some(verdict)
     }
 
-    async fn drop_unproven_from(&mut self, op: u64) {
+    pub(super) async fn drop_unproven_from(&mut self, op: u64) {
         // The evicted ring holds only the applied prefix, so a broken entry above
         // `commit_min` is always resident.
         debug_assert!(self.log.journal().inner.holds_op(op));
@@ -571,7 +579,7 @@ where
                 self.recovered_durable_offset
                     .map_or(0, |offset| offset.saturating_add(1)),
             )
-            .max(self.installed_frontier.unwrap_or(0));
+            .max(self.installed_frontier.map_or(0, u64::from));
         let restored_position = active_size
             .checked_add(retained_info.size.as_bytes_u64())
             .ok_or(IggyError::CannotAppendMessage)?;

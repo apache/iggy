@@ -691,7 +691,7 @@ async fn settle_partition_io<B: MessageBus, SB: SuperblockStore>(
 ) {
     const STEPS_MAX: usize = 64;
     for _ in 0..STEPS_MAX {
-        match partition.resume_io(config).await {
+        match Box::pin(partition.resume_io(config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, config, plan).await;
             }
@@ -717,7 +717,7 @@ async fn execute_partition_io_plan<B: MessageBus, SB: SuperblockStore>(
     plan: crate::PartitionIoPlan,
 ) {
     let captured = partition.capture_io(plan, config).unwrap().unwrap();
-    let result = captured.job.execute().await;
+    let result = Box::pin(captured.job.execute()).await;
     partition.accept_io(captured.identity, result).unwrap();
     if let Some(gate) = captured.gate {
         gate.release();
@@ -1313,8 +1313,8 @@ pub(super) fn recording_partition_at(
 
 /// The offer `partition` serves once the store answered its check and the I/O
 /// turn pinned its plan.
-async fn serve_offer(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn serve_offer<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
 ) -> Rc<crate::state_transfer::PartitionStateTransferOffer> {
     let config = repair_config();
     let first = after_store_check(partition, &config).await;
@@ -1323,12 +1323,12 @@ async fn serve_offer(
         "{first:?}"
     );
     settle_partition_io(partition, &config).await;
-    partition.state_transfer_offer(&config).await.unwrap()
+    after_store_check(partition, &config).await.unwrap()
 }
 
 /// The first offer round of `partition` that does not wait for the store.
-async fn after_store_check(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn after_store_check<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
     config: &PartitionsConfig,
 ) -> Result<Rc<crate::state_transfer::PartitionStateTransferOffer>, PartitionTransferUnavailable> {
     const ROUNDS_MAX: usize = 100;
@@ -1414,8 +1414,8 @@ fn log_inode(directory: &Path, start_offset: u64) -> u64 {
 
 /// Runs a reuse scan the way a session does: in a detached task, and then
 /// accepted on the pump. Returns what the pump accepted.
-async fn reuse_scan(
-    receiver: &mut IggyPartition<IggyMessageBus>,
+async fn reuse_scan<B: MessageBus>(
+    receiver: &mut IggyPartition<B>,
     manifest: &[consensus::StateArtifact],
 ) -> Vec<(u32, crate::state_transfer::StagedSegmentMeta)> {
     let scan = receiver.begin_reuse_scan(manifest);
@@ -1655,6 +1655,21 @@ async fn partition_with_committed_send(
     PartitionsConfig,
     u128,
 ) {
+    partition_with_committed_send_at(root, durability, replica_count, 0).await
+}
+
+/// [`partition_with_committed_send`] whose primary stamped op 1 at `timestamp`.
+async fn partition_with_committed_send_at(
+    root: &std::path::Path,
+    durability: iggy_common::Durability,
+    replica_count: u8,
+    timestamp: u64,
+) -> (
+    IggyPartition<RecordingBus>,
+    SentFrames,
+    PartitionsConfig,
+    u128,
+) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
@@ -1671,7 +1686,7 @@ async fn partition_with_committed_send(
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-    let prepare = checksummed_segment_prepare(1, 0, 0, b"first");
+    let prepare = stamped_segment_prepare(1, 0, 0, b"first", timestamp);
     let header = *prepare.header();
     persistence
         .append(prepare.clone().into_frozen(), durability.is_persisted())
@@ -1920,7 +1935,7 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
     let config = repair_config();
     for _ in 0..STEPS_MAX {
         let _ = partition.persist_superblock_if_needed().await;
-        match partition.resume_io(&config).await {
+        match Box::pin(partition.resume_io(&config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, &config, plan).await;
             }
@@ -1931,9 +1946,9 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
                         .drain_with_timeout(compio::runtime::time::sleep)
                         .await
                         .unwrap();
-                } else {
-                    compio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
+                // The WAL can already be drained while the store check is pending.
+                compio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
             crate::PartitionIoStep::WireActions(_)
@@ -1947,8 +1962,8 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
     panic!("install did not finish in {STEPS_MAX} steps");
 }
 
-/// [`DiskStorage`] whose read-only opens and link-following existence
-/// checks of one path fail with `EIO`.
+/// [`DiskStorage`] whose read-only opens, directory syncs and link-following
+/// existence checks of one path fail with `EIO`.
 struct FailingPathStorage(std::path::PathBuf);
 
 impl FailingPathStorage {
@@ -1977,6 +1992,7 @@ impl DurableStorage for FailingPathStorage {
     }
 
     async fn sync_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.check(path)?;
         DiskStorage::default().sync_directory(path).await
     }
 
@@ -2199,6 +2215,8 @@ mod eviction;
 mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
+mod geo_position_races;
+mod geo_position_room;
 mod geo_positions;
 mod handover_recovery;
 mod history;
@@ -2250,6 +2268,7 @@ mod state_transfer_offer;
 mod state_transfer_segments;
 mod superblock;
 mod tiering;
+mod timestamp_floor;
 mod topic_object;
 mod total_retention;
 mod transfer_ownership;

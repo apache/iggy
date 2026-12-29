@@ -40,6 +40,10 @@ final class AsyncSemaphore: Sendable {
         state = NIOLockedValueBox(State(available: permits))
     }
 
+    var hasWaiters: Bool {
+        state.withLockedValue { !$0.waiters.isEmpty }
+    }
+
     var availablePermits: Int {
         state.withLockedValue { $0.available }
     }
@@ -61,6 +65,11 @@ final class AsyncSemaphore: Sendable {
     /// caller leaves the queue with `CancellationError` and holds nothing; one
     /// the permits were already handed to keeps them.
     func acquire(_ count: Int, deadline: ContinuousClock.Instant? = nil) async throws -> Bool {
+        try Task.checkCancellation()
+        // Uncontended fast path avoids allocating an expiry Task and continuation.
+        if tryAcquire(count) {
+            return true
+        }
         let id = state.withLockedValue { state -> UInt64 in
             state.nextID &+= 1
             return state.nextID
@@ -101,7 +110,8 @@ final class AsyncSemaphore: Sendable {
     /// Gives `count` permits back and serves waiters in order while they fit.
     func release(_ count: Int) {
         let served = state.withLockedValue { state -> [CheckedContinuation<Bool, Error>] in
-            state.available += count
+            let (sum, overflow) = state.available.addingReportingOverflow(count)
+            state.available = overflow ? .max : sum
             return Self.serve(&state)
         }
         for continuation in served {

@@ -86,8 +86,11 @@ impl PartitionContext {
 ///
 /// Get it from `ReceiveMessage.checkpoint()` or `PolledMessages.checkpoint()`, and commit it
 /// with `PartitionReader.commit()` or `IggyConsumer.commit()`. A commit after the partition was
-/// deleted and created again, or after its consumer group owner changed, is refused instead of
-/// landing on the new partition.
+/// deleted and created again is refused instead of landing on the new partition. If the consumer
+/// group owner changed while the partition stayed assigned, the reader or consumer checks the
+/// server's stored offset against its own progress and retries under the installed owner only
+/// when the offset is consistent; conflicting progress ends the assignment and fails with
+/// `ConsumerGroupPartitionNotOwned` (5009).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[gen_stub_pyclass]
 #[pyclass(eq, frozen)]

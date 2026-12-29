@@ -118,7 +118,7 @@ class DeferredPollingFixtureTest {
                         strategy(target.get("strategy")).withContext(fence));
             }
             ByteBuf body = FetchMessages.payload(
-                    PollRouter.takeBytes(BytesSerializer.toBytes(consumer(request.get("consumer")))),
+                    PollPayloads.takeBytes(BytesSerializer.toBytes(consumer(request.get("consumer")))),
                     topic(request),
                     targets,
                     request.get("count").asLong(),
@@ -249,7 +249,7 @@ class DeferredPollingFixtureTest {
         } finally {
             topicPart.release();
         }
-        return PollRouter.takeBytes(topic);
+        return PollPayloads.takeBytes(topic);
     }
 
     private static Consumer consumer(JsonNode consumer) {

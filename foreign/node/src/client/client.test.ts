@@ -276,7 +276,7 @@ describe('Client lifecycle events', () => {
       const socket = raw.getReadStream() as Socket;
       socket.once('close', () => order.push('close'));
       client.on('end', () => order.push('public end'));
-      raw.once('sessionReset', () => { throw failure; });
+      raw.once('session', () => { throw failure; });
       await assert.rejects(client.destroy(), (error) => error === failure);
       order.push('rejected');
       assert.deepEqual(order, ['close', 'public end', 'rejected']);
@@ -303,7 +303,7 @@ describe('Client lifecycle events', () => {
       socket.destroy = (error?: Error) => { setTimeout(() => destroySocket(error), 25); return socket; };
       socket.once('close', () => order.push('close'));
       client.on('end', () => order.push('public end'));
-      replacement.once('sessionReset', () => { throw failure; });
+      replacement.once('session', () => { throw failure; });
       await assert.rejects(client.destroy(), (error) => error === failure);
       order.push('rejected');
       assert.deepEqual(order, ['close', 'public end', 'rejected']);
@@ -723,7 +723,7 @@ describe('Client lifecycle events', () => {
       client.clientProvider = async () => { provided += 1; return replacement; };
       await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
       const socket = replacement.getReadStream() as Socket;
-      original.once('sessionReset', () => {
+      original.once('session', () => {
         reentrant = client.destroy();
         throw failure;
       });

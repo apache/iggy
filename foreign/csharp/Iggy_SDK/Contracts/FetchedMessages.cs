@@ -65,9 +65,7 @@ internal sealed class FetchedMessages : IDisposable
         }
     }
 
-    /// <summary>A reference on the reply buffer for one rental, released when the rental is disposed.</summary>
-    /// <exception cref="ObjectDisposedException">The reply was disposed.</exception>
-    internal IMemoryOwner<byte> Acquire()
+    internal void AddRef()
     {
         while (true)
         {
@@ -75,12 +73,20 @@ internal sealed class FetchedMessages : IDisposable
             ObjectDisposedException.ThrowIf(references == 0 || Volatile.Read(ref _disposed) == 1, this);
             if (Interlocked.CompareExchange(ref _references, references + 1, references) == references)
             {
-                return new Reference(this);
+                return;
             }
         }
     }
 
-    private void Release()
+    /// <summary>A reference on the reply buffer for one rental, released when the rental is disposed.</summary>
+    /// <exception cref="ObjectDisposedException">The reply was disposed.</exception>
+    internal IMemoryOwner<byte> Acquire()
+    {
+        AddRef();
+        return new Reference(this);
+    }
+
+    internal void Release()
     {
         if (Interlocked.Decrement(ref _references) == 0)
         {
@@ -158,8 +164,21 @@ internal sealed class FetchedSection
     /// <exception cref="ObjectDisposedException">The reply was disposed.</exception>
     public PolledMessages Decode()
     {
-        using var rental = DecodeRented();
-        return BinaryMapper.MaterializeMessages(rental);
+        if (Status != 0)
+        {
+            throw Refusal();
+        }
+
+        _reply.AddRef();
+        try
+        {
+            return BinaryMapper.MapMaterializedRecords(Records.Span, PartitionId, CurrentOffset, MessagesCount, Context,
+                _encryptor);
+        }
+        finally
+        {
+            _reply.Release();
+        }
     }
 
     /// <summary>

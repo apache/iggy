@@ -141,7 +141,7 @@ func isSameSocket(_ lhs: String, _ rhs: String) -> Bool {
     return left == right
 }
 
-private func socketAddress(_ address: String) -> SocketAddress? {
+func socketAddress(_ address: String) -> SocketAddress? {
     guard let endpoint = try? Endpoint(parsing: address) else {
         return nil
     }

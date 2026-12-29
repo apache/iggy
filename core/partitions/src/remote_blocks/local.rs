@@ -20,12 +20,14 @@
 //! are returned and none of its short block is retained.
 
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use iggy_object_store::ObjectPrefix;
-use server_common::disk_io::{BLOCK_SIZE, BytePermit, DataFile, DiskIo, covering_extent};
+use journal::durable_storage::{DurableStorage, OpenMode};
+use server_common::disk_io::{BLOCK_SIZE, BytePermit, covering_extent};
 use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use tracing::warn;
 
@@ -33,8 +35,9 @@ use super::{
     AheadFetch, BlockSender, BlockSource, FetchKind, Flight, HeldBlocks, NextSegment, OWN_STORE,
     ObjectId, ObjectName, ReadCache, ReadOwner, RunOutcome, assemble, deliver,
 };
-use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, REPLY_COPY_STRIDE};
+use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, LocalReads, REPLY_COPY_STRIDE};
 use crate::remote_segments::ReadPolicy;
+use crate::{WalFile, WalStorage};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LocalSegmentId(u64);
@@ -89,35 +92,41 @@ struct Cached {
     prefix: ObjectPrefix,
     segment: LocalSegment,
     policy: ReadPolicy,
+    reads: LocalReads,
 }
 
 /// A poll's read-only handle. Bulk scans and buffered nodes bypass the cache.
 pub struct LocalFile {
-    file: DataFile,
+    file: WalFile,
     cached: Option<Cached>,
 }
 
 impl LocalFile {
     pub(crate) fn new(
-        file: DataFile,
+        file: impl Into<WalFile>,
         cache: Option<Rc<ReadCache>>,
         prefix: ObjectPrefix,
         segment: LocalSegment,
         policy: ReadPolicy,
+        reads: &LocalReads,
     ) -> Self {
         Self {
-            file,
+            file: file.into(),
             cached: cache.map(|cache| Cached {
                 cache,
                 prefix,
                 segment,
                 policy,
+                reads: reads.clone(),
             }),
         }
     }
 
-    pub(crate) const fn uncached(file: DataFile) -> Self {
-        Self { file, cached: None }
+    pub(crate) fn uncached(file: impl Into<WalFile>) -> Self {
+        Self {
+            file: file.into(),
+            cached: None,
+        }
     }
 
     /// The last incomplete block of the active file always bypasses the cache.
@@ -160,6 +169,7 @@ impl LocalFile {
             prefix,
             segment,
             policy,
+            reads,
         }) = &self.cached
         else {
             return read_file(&self.file, offset, length).await;
@@ -186,7 +196,7 @@ impl LocalFile {
         {
             let cached_end = self.active_tail_start().map_or(end, |tail| end.min(tail));
             let range = offset..cached_end;
-            let source = BlockSource::Local(&self.file);
+            let source = BlockSource::Local(&self.file, reads.runtime());
             let object = segment.object();
             if cached_end == end
                 && length <= REPLY_COPY_STRIDE
@@ -296,7 +306,8 @@ impl Flight {
         }
         let file = match source {
             LocalSource::Open(file) => file,
-            LocalSource::Next(path) => DataFile::open(path, DiskIo::Direct)
+            LocalSource::Next(path, storage) => storage
+                .open_data(Path::new(&path), OpenMode::Read)
                 .await
                 .map_err(|_| DiskFault::Retryable)?,
         };
@@ -373,12 +384,12 @@ impl Flight {
 }
 
 pub(super) enum LocalSource {
-    Open(DataFile),
-    Next(String),
+    Open(WalFile),
+    Next(String, WalStorage),
 }
 
 async fn read_file(
-    file: &DataFile,
+    file: &WalFile,
     offset: u64,
     length: usize,
 ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
@@ -394,7 +405,7 @@ fn read_width(block_bytes: u64) -> u64 {
     (DISK_POLL_CHUNK_MAX / block_bytes).clamp(1, IOV_MAX as u64)
 }
 
-async fn read_blocks(file: &DataFile, range: Range<u64>, block_bytes: u64) -> RunOutcome {
+async fn read_blocks(file: &WalFile, range: Range<u64>, block_bytes: u64) -> RunOutcome {
     let count = (range.end - range.start).div_ceil(block_bytes);
     // Sequential read-ahead usually advances by one block. A scalar read
     // fills spare capacity without initializing a readv buffer first.
@@ -404,6 +415,18 @@ async fn read_blocks(file: &DataFile, range: Range<u64>, block_bytes: u64) -> Ru
         return Ok(vec![Bytes::from_owner(block)]);
     }
     debug_assert!(count <= read_width(block_bytes));
+    #[cfg(feature = "simulator")]
+    let WalFile::Disk(file) = file else {
+        let length = usize::try_from(range.end - range.start).map_err(|_| DiskFault::Unreadable)?;
+        let width = usize::try_from(block_bytes).map_err(|_| DiskFault::Unreadable)?;
+        let bytes = read_file(file, range.start, length).await?;
+        // Evicting a block must release its bytes independently of adjacent blocks.
+        return Ok(bytes
+            .as_slice()
+            .chunks(width)
+            .map(Bytes::copy_from_slice)
+            .collect());
+    };
     let count = usize::try_from(count).map_err(|_| DiskFault::Unreadable)?;
     let start = range.start;
     let mut buffers = Vec::with_capacity(count);

@@ -79,7 +79,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Getting server statistics");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.GET_STATS.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readStats(response);
@@ -95,7 +95,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Describing {} options", scope);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.DESCRIBE_OPTIONS.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readOptionSpecs(response);
@@ -133,7 +133,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Reading metadata changes");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.GET_METADATA_CHANGES.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readMetadataChanges(response);
@@ -158,7 +158,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Getting cluster metadata");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.GET_CLUSTER_METADATA.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readClusterMetadata(response);
@@ -174,7 +174,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Getting cluster identity");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.GET_CLUSTER_IDENTITY.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readClusterIdentity(response);
@@ -190,7 +190,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Getting current client info");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.GET_ME.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readClientInfoDetails(response);
@@ -217,7 +217,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Getting all clients");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.GET_ALL_CLIENTS.getValue(), payload), response -> {
                     try {
                         List<ClientInfo> clients = new ArrayList<>();
@@ -237,7 +237,7 @@ public class SystemTcpClient implements SystemClient {
 
         log.debug("Pinging server");
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.System.PING.getValue(), payload), response -> {
                     response.release();
                     return "pong";
@@ -324,7 +324,7 @@ public class SystemTcpClient implements SystemClient {
     private static <T> CompletableFuture<T> clusterRequest(
             Supplier<CompletableFuture<ByteBuf>> send, Function<ByteBuf, T> decode) {
         try {
-            return AsyncTcpConnection.mapResponse(send.get(), response -> {
+            return TcpConnectionSupport.mapResponse(send.get(), response -> {
                 try {
                     return decode.apply(response);
                 } finally {

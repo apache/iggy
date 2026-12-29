@@ -511,6 +511,7 @@ async fn load_owned_partitions(
                 partition_stats,
                 partition_metadata: &partition_metadata,
                 topic_runtime,
+                peer_prefix: peer_log.as_ref().map(|(_, prefix)| *prefix),
                 cluster_id: topology.cluster_id,
                 self_replica_id: topology.self_replica_id,
             },
