@@ -98,6 +98,40 @@ async fn given_a_replicated_tiered_copy_that_lost_every_log_below_its_checkpoint
     assert_waits_for_a_state_transfer(&directory, &partition);
 }
 
+/// The disk was restored from before the copy's initialization record was
+/// written, so boot takes the load for a first build. The prepare WAL still
+/// holds the frontier an earlier process published, which proves the copy
+/// had a life, and a front it lost then is as unaccounted for as on a copy
+/// that kept its record: with a header-only chain, or with none at all.
+#[compio::test]
+async fn given_a_replicated_tiered_copy_without_its_initialization_record_when_its_wal_proves_history_and_its_first_segment_is_lost_should_wait_for_a_state_transfer()
+ {
+    for header_only_chain in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(lose_the_first_segment(&config)).await;
+        let directory = config.get_partition_path(1, 1, 0);
+        if header_only_chain {
+            partitions::segment_chain::create_chain(
+                &directory,
+                &partitions::object_prefix(namespace(), 0),
+            )
+            .await
+            .unwrap();
+        }
+        std::fs::remove_dir_all(partition_initialization_path(
+            &config.get_system_path(),
+            namespace(),
+        ))
+        .unwrap();
+
+        let (partition, _) = Box::pin(load_tiered_copy(&config, runtime)).await;
+        let partition = partition.expect("the copy is built again for a state transfer");
+
+        assert_waits_for_a_state_transfer(&directory, &partition);
+    }
+}
+
 fn namespace() -> IggyNamespace {
     IggyNamespace::new(1, 1, 0)
 }

@@ -685,7 +685,9 @@ Each replica of a partition of a tiered topic records its segments in the file
 `remote.chain` in the partition's directory, which is the only local record of
 the segments whose `.log` left the disk. A node that finds no chain file for
 such a partition, when the directory held its history before, decides from
-what is left on disk:
+what is left on disk. A prepare WAL whose frontier an earlier process
+published proves that history, even when the partition's initialization
+record is gone, as on a disk restored from before it was written.
 
 - No segment `.log` is left: the node refuses the partition. The store holds
   only the segments that were uploaded, never everything that was
@@ -746,9 +748,9 @@ with no `.log` left, the offset after the WAL checkpoint, where boot starts
 the active segment. Retention raises the trim point, and an eviction records
 the segment as remote, before either unlinks a `.log`, so such a front left
 the disk some other way. A new chain file holds the trim point of the front
-from its first write, so a replicated partition whose chain file records no
-trim point is refused too when its front starts above the first offset that
-the committed truncation kept. The one exception is a first `.log` whose
+from its first write, so a replicated partition with such history whose
+chain file records no trim point is refused too when its front starts above
+the first offset that the committed truncation kept. The one exception is a first `.log` whose
 first batch marks a gap that starts at or below that offset: a linked log can
 start after a gap, and a chain file that an older release created records no
 trim point for it. A partition with one replica serves such a front, as it

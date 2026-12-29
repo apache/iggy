@@ -136,6 +136,8 @@ impl LocatedCopy {
 /// What the prepare WAL of a copy recovered.
 struct WalFacts {
     head: u64,
+    /// The WAL holds a frontier an earlier process published.
+    recovered_frontier: bool,
     proven_commit: u64,
     tiered_floor: Option<u64>,
     import_end: Option<u64>,
@@ -550,21 +552,13 @@ impl Preflight<'_> {
         .map_err(RefusalReason::Replay)?;
         let commit_max = recovered.map_or(0, |state| state.commit_max);
         let head = persistence.head();
-        if replicas == 1 && commit_max > head {
-            if metadata.configuration_epoch == 0
-                && runtime.topic.durability.is_persisted()
-                && runtime.topic.consumer_offset_durability.is_persisted()
-            {
-                return Err(RefusalReason::MissingCommits { commit_max, head });
-            }
-            eprintln!(
-                "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
-                PartitionCopy(*namespace)
-            );
+        if replicas == 1 {
+            check_sole_commits(copy, commit_max, head)?;
         }
         let proven_commit = persistence.replay_commit(&prepares, replicas);
         Ok(WalFacts {
             head,
+            recovered_frontier: persistence.recovered_frontier(),
             proven_commit: proven_commit.max(commit_max),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
             import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
@@ -641,8 +635,11 @@ impl Preflight<'_> {
                     position.kind, position.id, position.offset
                 )
             });
-        check_untrimmed_chain(copy, located, &segments, initialized, replica_count)?;
-        let rebuild = if initialized && segments.missing_chain {
+        // As boot, which counts a published frontier as history even when
+        // the initialization record is gone.
+        let history_published = initialized || wal.recovered_frontier;
+        check_untrimmed_chain(copy, located, &segments, history_published, replica_count)?;
+        let rebuild = if history_published && segments.missing_chain {
             self.check_missing_chain(copy, located, wal, &mut segments, replica_count)
                 .await?
         } else {
@@ -969,13 +966,35 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
     })
 }
 
-/// Refuse, as boot does, an initialized copy whose chain file records no
-/// trim point under a front it does not account for, see [`untrimmed_front`].
+/// Refuse a sole copy whose superblock `commit_max` is above the recovered
+/// WAL `head` at configuration epoch 0 with both durabilities persisted, and
+/// warn of one otherwise.
+fn check_sole_commits(copy: &OwnedCopy, commit_max: u64, head: u64) -> Result<(), RefusalReason> {
+    if commit_max <= head {
+        return Ok(());
+    }
+    let topic = &copy.runtime.topic;
+    if copy.metadata.configuration_epoch == 0
+        && topic.durability.is_persisted()
+        && topic.consumer_offset_durability.is_persisted()
+    {
+        return Err(RefusalReason::MissingCommits { commit_max, head });
+    }
+    eprintln!(
+        "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
+        PartitionCopy(copy.namespace)
+    );
+    Ok(())
+}
+
+/// Refuse, as boot does, a copy with published history whose chain file
+/// records no trim point under a front it does not account for, see
+/// [`untrimmed_front`].
 fn check_untrimmed_chain(
     copy: &OwnedCopy,
     located: &LocatedCopy,
     segments: &SegmentInspection,
-    initialized: bool,
+    history_published: bool,
     replica_count: u8,
 ) -> Result<(), RefusalReason> {
     let refusal = untrimmed_front(
@@ -985,15 +1004,17 @@ fn check_untrimmed_chain(
         replica_count,
     );
     match refusal {
-        Some(reason) if initialized && segments.untrimmed_chain => Err(RefusalReason::Segments(
-            SegmentInspectionError::Recovery(PartitionRecoveryError::Refused {
-                dir: located.effective.clone(),
-                stream_id: copy.namespace.stream_id(),
-                topic_id: copy.namespace.topic_id(),
-                partition_id: copy.namespace.partition_id(),
-                reason,
-            }),
-        )),
+        Some(reason) if history_published && segments.untrimmed_chain => {
+            Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+                PartitionRecoveryError::Refused {
+                    dir: located.effective.clone(),
+                    stream_id: copy.namespace.stream_id(),
+                    topic_id: copy.namespace.topic_id(),
+                    partition_id: copy.namespace.partition_id(),
+                    reason,
+                },
+            )))
+        }
         _ => Ok(()),
     }
 }

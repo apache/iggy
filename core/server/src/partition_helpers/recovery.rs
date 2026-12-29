@@ -212,9 +212,10 @@ impl LocalPartitionBoot<'_> {
         store_view: Option<&StoreView>,
     ) -> Result<(Instant, Instant), ServerError> {
         let wal = &recovered.0;
-        let history_published = !self.first_initialization
-            && wal.recovered_frontier()
-            && (!unbuilt_learner || wal.head() != 0);
+        // A published frontier proves an earlier life even when the
+        // initialization record is gone, as on a disk restored from before
+        // it was written.
+        let history_published = wal.recovered_frontier() && (!unbuilt_learner || wal.head() != 0);
         self.restore_checkpoint(partition, wal.checkpoint_op())
             .await
             .map_err(|source| {
