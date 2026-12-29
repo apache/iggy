@@ -57,7 +57,8 @@ env:
 jobs:
   build:
     name: build
-    runs-on: ${{ ((github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
+    # setup-rust saves caches only on GitHub-hosted runners.
+    runs-on: ${{ (inputs.save-cache || github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v7.0.1

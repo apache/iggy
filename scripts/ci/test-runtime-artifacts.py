@@ -614,6 +614,113 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual(outputs, {})
 
 
+class RunnerSelection(unittest.TestCase):
+    def select(self, workflow, job="run", *, component="", task="", event="pull_request",
+               repository="apache/iggy", head_repository="apache/iggy", opt_out=False,
+               save_cache=False):
+        document = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())
+        expression = document["jobs"][job]["runs-on"]
+        if not isinstance(expression, str) or not expression.startswith("${{"):
+            return expression
+        context = {
+            "github": {
+                "repository": repository,
+                "event_name": event,
+                "event": {"pull_request": {"head": {"repo": {"full_name": head_repository}}}}
+                if event == "pull_request" else {},
+            },
+            "vars": {"ASF_INFRA_RUNNER": "false" if opt_out else ""},
+            "inputs": {"save-cache": save_cache},
+            "matrix": {"component": component, "task": task},
+        }
+        # These selectors use only boolean operators and the functions below.
+        script = """
+            const vm = require('node:vm');
+            const context = JSON.parse(process.argv[2]);
+            context.fromJSON = JSON.parse;
+            context.contains = (values, value) => values.includes(value);
+            context.startsWith = (value, prefix) => value.startsWith(prefix);
+            const expression = process.argv[1].slice(3, -2)
+                .replaceAll('inputs.save-cache', 'inputs["save-cache"]');
+            process.stdout.write(JSON.stringify(vm.runInNewContext(expression, context)));
+        """
+        result = run("node", "-e", script, expression, json.dumps(context))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_fixed_port_suites_use_separate_hosts(self):
+        for component, task in [
+            ("sdk-python", "test"), ("sdk-java", "test"), ("sdk-cpp", "test"),
+            ("sdk-go", "e2e"), ("sdk-node", "e2e"),
+            ("sdk-csharp", "e2e-net8.0"), ("sdk-csharp", "e2e-net10.0"),
+        ]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+        for workflow in ("_test_conformance", "_test_examples"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(self.select(workflow), "ubuntu-26.04")
+
+    def test_shared_sysroot_and_missing_toolchains_stay_hosted(self):
+        self.assertEqual(self.select("_rust", "checks", task="miri"), "ubuntu-26.04")
+        for component, task in [
+            ("sdk-cpp", "build"), ("sdk-php", "lint"), ("sdk-swift", "lint"),
+        ]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+
+    def test_cache_warming_uses_a_host_that_can_save_the_cache(self):
+        self.assertEqual(self.select("_build_ci_artifacts", "build", save_cache=True), "ubuntu-26.04")
+        self.assertEqual(self.select("_build_ci_artifacts", "build"),
+                         ["self-hosted", "asf-infra-public-runner"])
+
+    def test_forks_and_opt_out_never_select_infra(self):
+        for workflow, job in [
+            ("asf-runner-probe", "probe"), ("_build_ci_artifacts", "build"),
+            ("_rust", "checks"), ("_test", "run"),
+        ]:
+            for options in [
+                {"head_repository": "contributor/iggy"},
+                {"repository": "contributor/iggy", "head_repository": "contributor/iggy"},
+                {"opt_out": True}, {"opt_out": True, "event": "workflow_dispatch"},
+            ]:
+                with self.subTest(workflow=workflow, options=options):
+                    self.assertEqual(self.select(workflow, job, **options), "ubuntu-26.04")
+
+    def test_supported_jobs_still_use_infra(self):
+        for component in ("sdk-go", "sdk-node", "sdk-java", "sdk-csharp", "sdk-cpp"):
+            with self.subTest(component=component):
+                self.assertEqual(self.select("_test", component=component, task="lint"),
+                                 ["self-hosted", "asf-infra-public-runner"])
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertEqual(self.select("asf-runner-probe", "probe", event=event),
+                                 ["self-hosted", "asf-infra-public-runner"])
+
+    def test_native_build_targets_keep_their_hosts(self):
+        for task, expected in [
+            ("build-aarch64-gnu", "ubuntu-26.04-arm"),
+            ("build-aarch64-musl", "ubuntu-26.04-arm"),
+            ("build-macos-aarch64", "macos-15"),
+            ("clippy-macos-aarch64", "macos-15"),
+            ("build-windows-sdk", "windows-latest"),
+        ]:
+            with self.subTest(task=task):
+                self.assertEqual(self.select("_rust", "checks", task=task), expected)
+        self.assertEqual(self.select("_test", component="sdk-swift", task="build-macos"), "macos-15")
+
+    def test_probe_checks_out_trusted_scripts_before_running_them(self):
+        document = yaml.safe_load((REPO_ROOT / ".github/workflows/asf-runner-probe.yml").read_text())
+        steps = document["jobs"]["probe"]["steps"]
+        checkout = next(index for index, step in enumerate(steps)
+                        if step.get("uses", "").startswith("actions/checkout@"))
+        packages = next(index for index, step in enumerate(steps)
+                        if "./scripts/ci/apt-install.sh" in step.get("run", ""))
+        self.assertLess(checkout, packages)
+        self.assertEqual(steps[checkout]["with"]["ref"],
+                         "${{ github.event.pull_request.base.sha || github.sha }}")
+        self.assertFalse(steps[checkout]["with"]["persist-credentials"])
+
+
 class RuntimeConsumers(unittest.TestCase):
     def test_conformance_restores_runtime_after_rust_setup_and_before_corpus(self):
         action = yaml.safe_load((REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml").read_text())

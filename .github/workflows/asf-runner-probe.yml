@@ -32,13 +32,19 @@ permissions:
 jobs:
   probe:
     name: probe ${{ matrix.copy }}
-    runs-on: ["self-hosted", "asf-infra-public-runner"]
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         copy: [1, 2, 3, 4]
     steps:
+      - name: Checkout trusted package checks
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
       - name: Runner facts
         run: |
           echo "runner: $RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
@@ -130,8 +136,9 @@ jobs:
           else
             echo "no dockerd of this user"
           fi
+          echo "memlock in container:"
           timeout 180 docker run --rm --ulimit memlock=-1:-1 alpine:3.22 \
-            sh -c 'echo "memlock in container: $(ulimit -l)"' \
+            sh -c 'ulimit -l' \
             || echo "docker run --ulimit memlock=-1:-1 failed"
 
       # Step 3 of #3016: do jobs on different runners still see one network,
@@ -147,7 +154,11 @@ jobs:
           touch "$marker"
           sleep 20
           echo "probe markers this run sees in /tmp:"
-          ls /tmp | grep "asf-probe-${GITHUB_RUN_ID}-" || true
+          for visible in /tmp/asf-probe-"${GITHUB_RUN_ID}"-*; do
+            if [ -e "$visible" ]; then
+              printf '%s\n' "${visible##*/}"
+            fi
+          done
           rm -f "$marker"
           echo "TCP listeners (another runner's jobs show here on a shared network):"
           ss -ltnH 2>/dev/null | awk '{print $4}' | sort -u | head -40

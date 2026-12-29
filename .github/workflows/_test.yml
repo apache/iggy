@@ -41,12 +41,14 @@ jobs:
     strategy:
       fail-fast: ${{ inputs.fail-fast }}
       matrix: ${{ fromJSON(inputs.matrix) }}
-    # Select runner based on build target. The ASF Infra runner takes only
-    # the tasks proven on it, see pre-merge.yml.
+    # Server tests need separate networks. Infra also lacks Bazel and the PHP/Swift toolchains.
     runs-on: ${{
       matrix.task == 'build-macos' && 'macos-15' ||
       !(github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) &&
       !contains(fromJSON('["sdk-php", "sdk-swift"]'), matrix.component) &&
+      !startsWith(matrix.task, 'e2e') &&
+      !(matrix.task == 'test' && contains(fromJSON('["sdk-python", "sdk-java", "sdk-cpp"]'), matrix.component)) &&
+      !(matrix.component == 'sdk-cpp' && matrix.task == 'build') &&
       fromJSON('["self-hosted", "asf-infra-public-runner"]') ||
       'ubuntu-26.04'
       }}
