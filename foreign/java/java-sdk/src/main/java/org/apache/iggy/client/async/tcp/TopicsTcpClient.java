@@ -73,7 +73,7 @@ public class TopicsTcpClient implements TopicsClient {
         payload.writeBytes(toBytes(streamId));
         payload.writeBytes(toBytes(topicId));
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.Topic.GET.getValue(), payload), response -> {
                     try {
                         if (response.isReadable()) {
@@ -103,7 +103,7 @@ public class TopicsTcpClient implements TopicsClient {
         var payload = BytesSerializer.toCreateTopic(
                 streamId, name, partitionsCount, TopicOptions.withDurabilityDefaults(options));
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.Topic.CREATE.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readTopicDetails(response);
@@ -126,7 +126,7 @@ public class TopicsTcpClient implements TopicsClient {
         payload.writeBytes(toBytes(streamId));
         payload.writeBytes(toBytes(topicId));
 
-        return AsyncTcpConnection.mapResponse(connection().send(CommandCode.Topic.DELETE, payload), response -> {
+        return TcpConnectionSupport.mapResponse(connection().send(CommandCode.Topic.DELETE, payload), response -> {
             response.release();
             topologyChanged.run();
             return null;

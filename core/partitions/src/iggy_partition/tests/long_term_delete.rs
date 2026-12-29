@@ -484,7 +484,12 @@ async fn counted_pass(
     let (job, scope) = partition.begin_object_delete(now, None).unwrap();
     let (id, work) = (job.id, job.work.clone());
     let outcome = deleter.run(job, scope).await;
-    (work, partition.finish_object_delete(id, outcome, now))
+    (
+        work,
+        partition
+            .finish_object_delete(id, outcome, now)
+            .long_term_deleted,
+    )
 }
 
 /// What waits for its delete and what a delete removed are what an operator

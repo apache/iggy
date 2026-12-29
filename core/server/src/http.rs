@@ -18,18 +18,21 @@
 //! Shard-0 HTTP/REST listener. This root binds the listener and assembles the
 //! router; the rest is split across submodules: the `state` bridge and axum
 //! `State`, the bearer `extractor`, the `jwt` issuer and its `jwks` resolver,
-//! the route `handlers`, the `reads` gates, the `submit` write paths, `wire`
-//! request mapping, partition-write `admission`, committed-reply `reply`
-//! decoding, the rejection `error` types, and per-credential `session` state.
+//! the route `handlers`, the `node_metrics` route, the `reads` gates, the
+//! `submit` write paths, `wire` request mapping, partition-write `admission`,
+//! committed-reply `reply` decoding, the rejection `error` types, and
+//! per-credential `session` state.
 
 mod admission;
 mod error;
+mod external_auth;
 mod extractor;
 mod forward;
 mod handlers;
 mod jwks;
 mod jwt;
 mod metrics;
+mod node_metrics;
 mod peer;
 mod reads;
 mod relay_proof;
@@ -381,8 +384,9 @@ const READY_PATH: &str = "/ready";
 /// primary instead of failing with a transient 503 (reads under that layer
 /// still serve locally unless `?consistency=linearizable`). The partition
 /// routes go to the primary of their partition instead. The local routes
-/// never need a primary: health, the login/refresh flows (STM read + JWT
-/// mint), node-local reads, and the metadata floor another node reads here,
+/// are not relayed: health, the login/refresh flows (STM read + JWT mint; a
+/// login that needs the external auth callout answers 503 off the primary),
+/// node-local reads, and the metadata floor another node reads here,
 /// whose caller proves itself with a relay proof instead of a bearer.
 ///
 /// `max_request_size` becomes the router-wide `DefaultBodyLimit` (413 past
@@ -401,8 +405,8 @@ const READY_PATH: &str = "/ready";
 ///
 /// `metrics_endpoint`, present only when `[http.metrics]` is enabled, mounts
 /// the auth-only scrape route among the local routes (a scrape must describe
-/// the serving node, never a forwarded primary) and switches on the
-/// request-counting layer.
+/// the serving node, never a forwarded primary), mounts the route that names
+/// the node to scrape, and switches on the request-counting layer.
 fn router(
     state: HttpState,
     max_request_size: usize,
@@ -458,7 +462,7 @@ fn router(
     // `with_state` above, which would otherwise stay boxed handlers that
     // axum rebuilds per request. Identity on already-finalized routes, so
     // both the plain and the TLS serve paths share the finalized form.
-    merge_web_ui(router, web_ui).with_state(())
+    merge_web_ui(router, web_ui, metrics_endpoint).with_state(())
 }
 
 /// The routes that never need a primary: health, the login and refresh flows,
@@ -705,11 +709,19 @@ fn close_connection(version: Version, mut response: Response) -> Response {
 ///
 /// Without the `iggy-web` feature the assets are not compiled in, so an enabled
 /// flag only warns instead of serving.
-fn merge_web_ui(router: Router, web_ui: bool) -> Router {
+fn merge_web_ui(
+    router: Router,
+    web_ui: bool,
+    #[cfg_attr(
+        not(feature = "iggy-web"),
+        expect(unused_variables, reason = "only the embedded UI reads it")
+    )]
+    metrics_endpoint: Option<&str>,
+) -> Router {
     #[cfg(feature = "iggy-web")]
     let router = if web_ui {
         info!("Web UI enabled at /ui");
-        router.merge(web::router())
+        router.merge(web::router(metrics_endpoint))
     } else {
         router
     };

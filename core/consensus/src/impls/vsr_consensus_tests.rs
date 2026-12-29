@@ -24,10 +24,13 @@
 
 use super::*;
 use crate::test_bus::advance_and_tick;
+use crate::view_change_quorum::{DvcSuffix, StoredDvc};
 use crate::vsr_timeout::{TickClock, TimeoutKind};
 use crate::{RecoveryReply, ViewChangeReason};
 use futures::FutureExt;
-use iggy_binary_protocol::{Operation, RequestStartViewHeader, StartViewHeader};
+use iggy_binary_protocol::{
+    DoViewChangeHeader, HEADER_SIZE, Operation, RequestStartViewHeader, StartViewHeader,
+};
 use message_bus::{BusMessage, SendError};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
@@ -428,6 +431,22 @@ fn given_a_commit_point_that_reaches_the_head_when_advancing_should_keep_the_ret
     assert!(consensus.timeouts.borrow().fired(TimeoutKind::Prepare));
 }
 
+/// Only a primary's pipeline holds a prepare to resend, so a commit point
+/// that a backup learns leaves the timer stopped.
+#[test]
+fn given_a_backup_when_a_commit_leaves_ops_above_it_should_not_start_the_prepare_timer() {
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(2);
+
+    consensus.advance_commit_max(1);
+
+    assert!(
+        !prepare_ticking(&consensus),
+        "a backup with an empty pipeline runs the prepare retransmit timer"
+    );
+}
+
 #[test]
 fn given_a_sequencer_when_allocating_should_hand_out_the_next_op_and_keep_it() {
     let sequencer = LocalSequencer::new(41);
@@ -520,10 +539,163 @@ fn given_sparse_members_when_counting_the_roster_should_address_members_not_node
     let recovery = RecoveryView {
         responders: 0b001,
         retired_reports: 1 << 7,
+        retired_round: 0b001,
         ..RecoveryView::default()
     };
     assert_eq!(consensus.waived_members(&recovery), 0b010);
     assert_eq!(consensus.merge_quorums().replica_count, 2);
+}
+
+/// The partition group of the retired-seat tests.
+const RETIRED_SEAT_GROUP: u64 = 7;
+
+/// Hash-chained prepares of view 1 for ops `1..=through` of
+/// `RETIRED_SEAT_GROUP`, indexed by op.
+fn chained_prepares(through: u64) -> Vec<PrepareHeader> {
+    let mut headers = vec![PrepareHeader::default()];
+    for op in 1..=through {
+        let mut header = PrepareHeader {
+            command: Command::Prepare,
+            cluster: 1,
+            group: RETIRED_SEAT_GROUP,
+            timestamp: op,
+            operation: Operation::SendMessages,
+            size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
+            op,
+            commit: op - 1,
+            parent: headers[usize::try_from(op - 1).unwrap()].checksum,
+            view: 1,
+            ..PrepareHeader::default()
+        };
+        header.checksum = header.identity_checksum();
+        headers.push(header);
+    }
+    headers
+}
+
+/// The candidate of view 2 in a group of four. It holds the header of op 2
+/// but not its body, and the commit point is op 1.
+fn retired_seat_candidate() -> VsrConsensus<StageNoopBus> {
+    let mut candidate = VsrConsensus::new(
+        1,
+        2,
+        4,
+        RETIRED_SEAT_GROUP,
+        StageNoopBus,
+        LocalPipeline::new(),
+    );
+    candidate.restore_view(ViewRestore {
+        durable_view: Some((1, 1)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    candidate.init_as_backup();
+    candidate.sequencer().set_sequence(2);
+    candidate.restore_commit_state(1, 1);
+    candidate.enter_view_change(
+        PlaneKind::Partitions,
+        2,
+        ViewChangeReason::ReceivedStartViewChange,
+    );
+    candidate
+}
+
+fn view_one_vote(replica: u8, op: u64, suffix: DvcSuffix, untrusted_log: bool) -> StoredDvc {
+    StoredDvc {
+        replica,
+        log_view: 1,
+        op,
+        commit: 1,
+        suffix,
+        untrusted_log,
+        log_scanned: true,
+    }
+}
+
+/// Replica 0 restarted without its unsynced tail and seated an untrusted vote.
+/// Then its node is retired, which lowers the voters the merge waits for to
+/// three. Replica 3 reports, and replica 1, which holds op 2 with its body, has
+/// not: the retired seat must not stand in for it.
+#[test]
+fn given_a_seated_vote_when_its_voter_is_retired_should_not_count_it_as_a_report() {
+    let plane = PlaneKind::Partitions;
+    let history = chained_prepares(2);
+    for retire in [false, true] {
+        let candidate = retired_seat_candidate();
+        let votes = [
+            view_one_vote(
+                2,
+                2,
+                DvcSuffix::new(vec![history[2], history[1]], 0, 0b10),
+                false,
+            ),
+            view_one_vote(
+                0,
+                1,
+                crate::dvc_merge::suffix_all_present(vec![history[1]]),
+                true,
+            ),
+        ];
+        for vote in votes {
+            assert!(candidate.record_dvc(vote));
+        }
+        if retire {
+            candidate.note_retired_nodes(1 << candidate.member_node(0));
+        }
+        assert!(candidate.record_dvc(view_one_vote(
+            3,
+            1,
+            crate::dvc_merge::suffix_all_present(vec![history[1]]),
+            false,
+        )));
+        candidate.complete_view_change_as_primary(plane);
+        assert_eq!(
+            candidate.with_pending_view_log(|pending| pending.op_head),
+            None,
+            "retire={retire}: the merge decided while replica 1, which holds op 2, never reported"
+        );
+    }
+}
+
+/// A vote that a retired voter sent, parked until its boot registered, comes
+/// back after the retirement. It must not take a seat.
+#[test]
+fn given_a_retired_voter_when_its_do_view_change_arrives_should_not_seat_it() {
+    let history = chained_prepares(1);
+    let candidate = retired_seat_candidate();
+    candidate.note_retired_nodes(1 << candidate.member_node(0));
+    let vote = view_one_vote(
+        0,
+        1,
+        crate::dvc_merge::suffix_all_present(vec![history[1]]),
+        false,
+    );
+    let mut message = Message::<DoViewChangeHeader>::new(HEADER_SIZE + vote.suffix.encoded_len())
+        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+            header.command = Command::DoViewChange;
+            header.cluster = 1;
+            header.size = u32::try_from(HEADER_SIZE + vote.suffix.encoded_len()).unwrap();
+            header.replica = vote.replica;
+            header.view = 2;
+            header.log_view = vote.log_view;
+            header.op = vote.op;
+            header.commit = vote.commit;
+            header.group = RETIRED_SEAT_GROUP;
+            header.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.nack_bitset = vote.suffix.nack_bitset();
+            header.present_bitset = vote.suffix.present_bitset();
+        });
+    vote.suffix
+        .encode_into(&mut message.as_mut_slice()[HEADER_SIZE..]);
+    candidate.handle_do_view_change(
+        PlaneKind::Partitions,
+        message.header(),
+        &message.as_slice()[HEADER_SIZE..],
+    );
+    assert!(
+        crate::dvc_iter(&candidate.dvc_quorum()).all(|seat| seat.replica != 0),
+        "the vote of retired replica 0 took a seat"
+    );
 }
 
 #[test]

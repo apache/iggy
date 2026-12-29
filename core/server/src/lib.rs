@@ -115,7 +115,7 @@ pub(crate) mod personal_access_token_cleaner;
 pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
 pub(crate) mod shadow_topics;
-pub use shadow_topics::peer_log_of;
+pub use shadow_topics::{attach_peer_log, peer_log_of};
 /// The record of a metadata voter transition that this node keeps on disk,
 /// and the roster that the cluster formed with.
 pub mod metadata_bootstrap;
@@ -128,7 +128,7 @@ pub(crate) mod store_identity;
 pub use store_identity::{TierHandlers, own_cluster_uid};
 pub(crate) mod sysinfo_printer;
 pub(crate) mod tiered_storage;
-pub use tiered_storage::serve as serve_tiered_storage;
+pub use tiered_storage::{read_cache, serve as serve_tiered_storage};
 pub(crate) mod upload_sweep;
 
 // support: shared plumbing.
@@ -138,7 +138,9 @@ pub(crate) mod external_auth;
 /// it keeps on disk.
 pub mod join;
 pub(crate) mod partition_helpers;
-pub use partition_helpers::{GroupPlacement, ResolvedGroup};
+pub use partition_helpers::{
+    GroupPlacement, LocalPartitionBoot, RecoveredPersistence, ResolvedGroup,
+};
 /// The errors of boot and of the shard runtime.
 pub mod server_error;
 pub(crate) mod sysinfo_probe;

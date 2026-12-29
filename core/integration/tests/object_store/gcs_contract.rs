@@ -59,13 +59,15 @@ macro_rules! gcs_parts_store {
 
 iggy_object_store::contract_cases!(gcs_store);
 iggy_object_store::if_absent_contract_cases!(gcs_store);
-gcs_store!(given_racing_puts_when_matching_one_etag_should_replace_it_once);
-// fake-gcs-server composes over an object whatever `ifGenerationMatch` says,
-// and answers a compose of a missing source with 500, not 404, so the cases
-// of a refused or a lost upload in parts run against S3 and a real bucket
-// only, and the server puts every object whole on the emulator.
+gcs_store!(
+    given_racing_puts_when_matching_one_etag_should_replace_it_once,
+    given_a_replaced_object_when_deleting_if_match_should_keep_the_new_version,
+);
+// The emulator returns 500 for a compose of a missing source. The aborted
+// upload contract that requires 404 runs against S3 and a real GCS bucket.
 gcs_parts_store!(
     given_parts_when_completing_should_create_the_whole_object_once,
+    given_an_object_under_the_key_when_completing_a_create_only_upload_should_refuse_and_keep_it,
     given_an_abandoned_upload_when_sweeping_should_remove_it_only_past_the_grace,
 );
 
