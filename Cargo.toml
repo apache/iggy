@@ -190,7 +190,7 @@ futures-core = { version = "0.3.34", default-features = false }
 futures-rustls = "0.26.0"
 futures-util = "0.3.34"
 getrandom = { version = "0.4", features = ["wasm_js"] }
-git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22.0", default-features = false, features = ["vendored-libgit2"] }
 gloo = "0.13"
 gloo-net = { version = "0.8.0", default-features = false, features = ["http", "json"] }
 gloo-timers = { version = "0.4.0", features = ["futures"] }
@@ -352,7 +352,7 @@ ulid = "3.0.0"
 upgrade = { path = "core/upgrade" }
 url = "2.5.8"
 uuid = { version = "1.29.0", features = ["v4", "v7", "fast-rng", "serde", "zerocopy"] }
-vergen-git2 = { version = "10.0.1", features = ["build", "cargo", "rustc", "si"] }
+vergen-git2 = { version = "10.2.1", features = ["build", "cargo", "rustc", "si"] }
 walkdir = "3.0.0"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
