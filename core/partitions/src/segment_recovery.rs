@@ -62,7 +62,7 @@ mod index_anchor;
 mod inspection;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
-use front::{check_front, planned_front, remote_segments, tiered_prefix};
+use front::{LiveRecords, check_front, planned_front, tiered_prefix};
 use index_anchor::{find_provable_index_anchor, index_is_consistent, load_index_anchors};
 pub use inspection::{SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments};
 
@@ -1149,7 +1149,10 @@ async fn plan_segments(
     // Read before the sweep, which must keep the `.index` and `.anchor` of
     // every segment whose `.log` left the disk.
     let chain = read_partition_chain(identity).await?;
-    let remote = chain.as_ref().map_or_default(remote_segments);
+    let LiveRecords {
+        remote,
+        first_sealed,
+    } = chain.as_ref().map_or_default(LiveRecords::read);
     let keep_front_stems = files == SegmentFiles::TieredLogs && chain.is_none();
     // ONE directory walk feeds both: the sweep only ever unlinks `.staging` and
     // orphan `.index` files, never a `.log`, so the log stems it already
@@ -1193,7 +1196,8 @@ async fn plan_segments(
 
     check_front(
         identity,
-        chain.as_ref(),
+        chain.as_ref().and_then(Chain::trim_point),
+        first_sealed,
         planned_front(&planned, checkpoint),
     )?;
 

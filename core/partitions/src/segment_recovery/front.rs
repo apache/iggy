@@ -37,17 +37,18 @@ pub(super) fn planned_front(
     )
 }
 
-/// Refuse a log that starts at `front` when `chain` does not account for it:
-/// more than one offset above the trim point, or above a segment the chain
-/// records as sealed.
+/// Refuse a log that starts at `front` when the chain does not account for
+/// it: more than one offset above its `trim_point`, or above the segment
+/// `first_sealed` that it records as sealed, see [`LiveRecords`].
 pub(super) fn check_front(
     identity: PartitionIdentity<'_>,
-    chain: Option<&Chain>,
+    trim_point: Option<u64>,
+    first_sealed: Option<u64>,
     front: Option<u64>,
 ) -> Result<(), PartitionRecoveryError> {
     // Local on purpose: metadata at boot can trail the last truncation this
     // replica enforced, so comparing with it would refuse healthy replicas.
-    if let (Some(trim_point), Some(first_start)) = (chain.and_then(Chain::trim_point), front)
+    if let (Some(trim_point), Some(first_start)) = (trim_point, front)
         && first_start > trim_point.saturating_add(1)
     {
         return Err(
@@ -59,11 +60,8 @@ pub(super) fn check_front(
     }
     // Retention retires a record with the trim point, and an eviction makes
     // it remote, before either unlinks the segment.
-    if let (Some(chain), Some(first_start)) = (chain, front)
-        && let Some(sealed_start) = chain
-            .live_segments()
-            .range(..first_start)
-            .find_map(|(start, record)| matches!(record, ChainRecord::Sealed(_)).then_some(*start))
+    if let (Some(sealed_start), Some(first_start)) = (first_sealed, front)
+        && sealed_start < first_start
     {
         return Err(
             identity.refusal(PartitionRecoveryRefusal::FrontAboveSealedRecord {
@@ -75,13 +73,32 @@ pub(super) fn check_front(
     Ok(())
 }
 
-/// The segments whose latest live record is remote, by start offset.
-pub(super) fn remote_segments(chain: &Chain) -> BTreeMap<u64, SegmentRecord> {
-    chain
-        .remote_segments()
-        .into_iter()
-        .map(|segment| (segment.start_offset, segment))
-        .collect()
+/// What boot needs of the segments a chain has not retired, read in one
+/// pass over the chain's records.
+#[derive(Default)]
+pub(super) struct LiveRecords {
+    /// The segments whose latest record is remote, by start offset.
+    pub(super) remote: BTreeMap<u64, SegmentRecord>,
+    /// The first segment whose latest record is sealed.
+    pub(super) first_sealed: Option<u64>,
+}
+
+impl LiveRecords {
+    pub(super) fn read(chain: &Chain) -> Self {
+        let mut live = Self::default();
+        for (start_offset, record) in chain.live_segments() {
+            match record {
+                ChainRecord::Remote(segment) => {
+                    let _: Option<SegmentRecord> = live.remote.insert(start_offset, segment);
+                }
+                ChainRecord::Sealed(_) => {
+                    let _: &mut u64 = live.first_sealed.get_or_insert(start_offset);
+                }
+                ChainRecord::TrimPoint(_) | ChainRecord::Advanced(_) => {}
+            }
+        }
+        live
+    }
 }
 
 /// The remote segments whose `.log` is gone, which must be the front of the
