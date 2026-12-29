@@ -630,7 +630,7 @@ class RunnerSelection(unittest.TestCase):
                 if event == "pull_request" else {},
             },
             "vars": {"ASF_INFRA_RUNNER": "false" if opt_out else ""},
-            "inputs": {"save-cache": save_cache},
+            "inputs": {"task": task, "save-cache": save_cache},
             "matrix": {"component": component, "task": task},
         }
         # These selectors use only boolean operators and the functions below.
@@ -639,7 +639,8 @@ class RunnerSelection(unittest.TestCase):
             const context = JSON.parse(process.argv[2]);
             context.fromJSON = JSON.parse;
             context.contains = (values, value) => values.includes(value);
-            context.startsWith = (value, prefix) => value.startsWith(prefix);
+            context.format = (pattern, component, task) =>
+                pattern.replace('{0}', component).replace('{1}', task);
             const expression = process.argv[1].slice(3, -2)
                 .replaceAll('inputs.save-cache', 'inputs["save-cache"]');
             process.stdout.write(JSON.stringify(vm.runInNewContext(expression, context)));
@@ -668,15 +669,26 @@ class RunnerSelection(unittest.TestCase):
             with self.subTest(component=component, task=task):
                 self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
 
-    def test_cache_warming_uses_a_host_that_can_save_the_cache(self):
-        self.assertEqual(self.select("_build_ci_artifacts", "build", save_cache=True), "ubuntu-26.04")
-        self.assertEqual(self.select("_build_ci_artifacts", "build"),
-                         ["self-hosted", "asf-infra-public-runner"])
+    def test_rust_artifacts_and_shards_use_the_same_hosted_image(self):
+        image = self.select("_rust_tests", "tests")
+        self.assertEqual(image, "ubuntu-26.04")
+        for task in ("test-build", "runtime"):
+            for save_cache in (False, True):
+                with self.subTest(task=task, save_cache=save_cache):
+                    self.assertEqual(self.select("_build_ci_artifacts", "build", task=task,
+                                                 save_cache=save_cache), image)
+        self.assertEqual(self.select("_rust", "checks", task="test-storage-compat"), image)
+        self.assertEqual(self.select("_test_conformance", "conformance-matrix"), image)
+
+    def test_helm_tools_and_smoke_cluster_stay_hosted(self):
+        for component, task in [("helm", "smoke"), ("helm", "validate"), ("helm-release", "validate")]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
 
     def test_forks_and_opt_out_never_select_infra(self):
-        for workflow, job in [
-            ("asf-runner-probe", "probe"), ("_build_ci_artifacts", "build"),
-            ("_rust", "checks"), ("_test", "run"),
+        for workflow, job, component, task in [
+            ("asf-runner-probe", "probe", "", ""),
+            ("_rust", "checks", "rust", "clippy"), ("_test", "run", "sdk-go", "lint"),
         ]:
             for options in [
                 {"head_repository": "contributor/iggy"},
@@ -684,9 +696,14 @@ class RunnerSelection(unittest.TestCase):
                 {"opt_out": True}, {"opt_out": True, "event": "workflow_dispatch"},
             ]:
                 with self.subTest(workflow=workflow, options=options):
-                    self.assertEqual(self.select(workflow, job, **options), "ubuntu-26.04")
+                    self.assertEqual(self.select(workflow, job, component=component, task=task,
+                                                 **options), "ubuntu-26.04")
 
     def test_supported_jobs_still_use_infra(self):
+        for task in ("clippy", "deny", "verify-publish", "test-scaling-compat"):
+            with self.subTest(task=task):
+                self.assertEqual(self.select("_rust", "checks", task=task),
+                                 ["self-hosted", "asf-infra-public-runner"])
         for component in ("sdk-go", "sdk-node", "sdk-java", "sdk-csharp", "sdk-cpp"):
             with self.subTest(component=component):
                 self.assertEqual(self.select("_test", component=component, task="lint"),
