@@ -45,9 +45,9 @@ pub struct SimSeeds {
     /// Task-poll and timer-fire ordering in `DetExecutor`. Separate so shaking out
     /// order-dependence never perturbs the network or workload traces.
     pub executor: u64,
-    /// Which shard of a replica receives each inbound packet, modelling the
-    /// coordinator's connection homing. One draw per delivered packet, the
-    /// highest-rate stream here.
+    /// The shard draw of each inbound packet, modelling the coordinator's
+    /// connection homing. A shell client connection keeps the draw of its first
+    /// packet. One draw per delivered packet, the highest-rate stream here.
     pub entry_shard: u64,
     /// Crash and restart scheduling. Separate so a run with both probabilities at
     /// zero draws nothing and replays bit-identically to one with no injector.

@@ -35,7 +35,7 @@ use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessag
 use iggy_binary_protocol::{
     Command, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
     Operation, PartitionContext, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
-    WireIdentifier, WireName, WirePollingStrategy, result_code,
+    WireError, WireIdentifier, WireName, WirePollingStrategy, result_code,
 };
 use iggy_common::{ConsumerKind, Durability, IggyError, TopicCreateOptions};
 use journal::Journal;
@@ -2077,16 +2077,10 @@ impl Cluster {
                 code: reply.header().status,
             });
         }
-        let delivered = PollMessagesResponse::decode(reply.body())
-            .ok()
-            .and_then(|response| {
-                response
-                    .messages
-                    .filter_map(Result::ok)
-                    .map(|message| message.offset)
-                    .last()
-            });
-        if let Some(last) = delivered {
+        let delivered = polled_offsets(&reply).unwrap_or_else(|error| {
+            panic!("malformed auto-commit read: {error}: {}", self.describe())
+        });
+        if let Some(&last) = delivered.last() {
             let consumer = u32::try_from(CLIENT).expect("the client id fits a consumer id");
             self.ledger
                 .stores
@@ -2384,14 +2378,19 @@ impl Cluster {
             return true;
         }
         self.sim.submit_handshake(&self.client, target);
+        // A replayed login reply of another voter can arrive meanwhile.
         let session = (0..REPLY_STEPS).find_map(|_| {
-            self.sim.step().into_iter().find_map(|reply| {
-                (reply.header().client == CLIENT
-                    && reply.header().operation == Operation::Register
-                    && reply.header().status == 0)
-                    .then(|| self.sim.handshake_session(&reply))
-                    .flatten()
-            })
+            self.sim
+                .step_with_senders()
+                .into_iter()
+                .find_map(|(from, reply)| {
+                    (from == target
+                        && reply.header().client == CLIENT
+                        && reply.header().operation == Operation::Register
+                        && reply.header().status == 0)
+                        .then(|| self.sim.handshake_session(&reply))
+                        .flatten()
+                })
         });
         let Some(session) = session else {
             return false;
@@ -2739,6 +2738,15 @@ fn given_reordered_records_when_checking_receipts_should_reject_the_permutation(
 fn producer_of(namespace: IggyNamespace, sequence: u32) -> BatchProducer {
     BatchProducer::new(PRODUCER_BASE + namespace.partition_id() as u64, 0, sequence)
         .expect("a producer within the field limits")
+}
+
+/// The offset of every message in a poll reply. One record that does not
+/// decode fails the whole reply.
+fn polled_offsets(reply: &Message<ReplyHeader>) -> Result<Vec<u64>, WireError> {
+    PollMessagesResponse::decode(reply.body())?
+        .messages
+        .map(|message| message.map(|message| message.offset))
+        .collect()
 }
 
 fn base_offset(reply: &Message<ReplyHeader>) -> Option<u64> {

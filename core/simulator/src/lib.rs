@@ -390,11 +390,12 @@ pub struct Simulator {
     /// Drives every shard pump. Scheduling picks and virtual time both derive from
     /// the seed, so the schedule replays with it.
     executor: DetExecutor,
-    /// Picks which shard receives each inbound packet, modelling the coordinator's
+    /// Draws a shard for each inbound packet, modelling the coordinator's
     /// connection homing: production round-robins inbound connections, so the shard
-    /// receiving a peer's bytes is unrelated to the one owning the target group. Own
-    /// stream ([`SimSeeds::entry_shard`]) so one draw per delivered packet cannot
-    /// perturb the network or workload traces.
+    /// receiving a peer's bytes is unrelated to the one owning the target group. A
+    /// shell client connection keeps its first draw, see [`Self::client_homes`].
+    /// Own stream ([`SimSeeds::entry_shard`]) so one draw per delivered packet
+    /// cannot perturb the network or workload traces.
     entry_rng: Xoshiro256PlusPlus,
     /// Network seed, kept for livelock diagnostics.
     seed: u64,
@@ -1293,10 +1294,11 @@ impl Simulator {
                     if !self.crashed.contains(&id)
                         && let Some(replica) = self.replicas.get(id as usize)
                     {
-                        // Seeded homing: the receiving shard is usually NOT the
+                        // Seeded homing: each packet draws a shard, usually NOT the
                         // owner, so the frame takes the real router hop (dispatch,
                         // mesh, owning pump), as when the coordinator homes a peer
-                        // connection on an arbitrary shard.
+                        // connection on an arbitrary shard. A shell client
+                        // connection keeps the draw of its first packet.
                         let entry = self.entry_rng.random_range(0..replica.shards.len());
                         match packet.from {
                             // Shell mode: client requests enter through the real
@@ -1501,7 +1503,7 @@ impl Simulator {
             client_id,
             ping: client.ping().into_generic(),
             period,
-            next: self.network.current_tick() + period,
+            next: self.network.current_tick().saturating_add(period),
         });
     }
 
@@ -1519,7 +1521,7 @@ impl Simulator {
             if now < heartbeat.next || !self.network.is_process_up(client) {
                 continue;
             }
-            heartbeat.next = now + heartbeat.period;
+            heartbeat.next = now.saturating_add(heartbeat.period);
             for replica in 0..self.replica_count {
                 let voter = ProcessId::Replica(replica);
                 self.network

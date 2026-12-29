@@ -22,10 +22,9 @@ use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::primitives::cluster::WireNodeStopKind;
 use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
-use iggy_binary_protocol::responses::messages::PollMessagesResponse;
 use iggy_binary_protocol::{
-    Command, Operation, RoutedRequestHeader, WireDecode, WireEncode, WirePollingStrategy,
-    result_code, result_section_len,
+    Command, Operation, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
+    WirePollingStrategy, result_code, result_section_len,
 };
 use iggy_common::ConsumerKind;
 use message_bus::MessageBus;
@@ -38,7 +37,7 @@ use shard::PROBE_TIMEOUT;
 use super::{
     AUTO_COMMIT_COUNT, AUTO_COMMIT_TIMEOUT_US, CLIENT, Cluster, Guards, NODES, ORDERS, Patience,
     REFUSAL_STEPS, REPLY_STEPS, RETRY_STEPS, SETTLE_STEPS, Topology, Violation,
-    live_partition_primary, metadata_primary, step_until,
+    live_partition_primary, metadata_primary, polled_offsets, step_until,
 };
 use crate::Simulator;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
@@ -318,10 +317,11 @@ fn given_a_lost_auto_commit_reply_when_polling_again_should_start_after_the_stor
     let primary = live_partition_primary(&cluster.sim, namespace).expect("a partition primary");
     assert!(cluster.connect(primary), "{}", cluster.describe());
     let request = auto_commit_read(&cluster, namespace);
+    let request_id = request.header().request;
 
     // The primary stores the offset of the last message it delivers before
     // the reply leaves, so a lost reply still moves the offset.
-    drop_client_replies(&mut cluster.sim, true);
+    hold_client_replies(&mut cluster.sim, true);
     cluster
         .sim
         .submit_request(CLIENT, primary, request.into_generic());
@@ -337,11 +337,10 @@ fn given_a_lost_auto_commit_reply_when_polling_again_should_start_after_the_stor
     for _ in 0..REPLY_STEPS {
         cluster.sim.step();
     }
-    drop_client_replies(&mut cluster.sim, false);
+    lose_held_reply(&mut cluster, request_id);
     cluster.trace(format!("the lost read stored offset {newest}"));
 
-    // The primary delivers each message at most once, so a fresh read starts
-    // after the stored offset.
+    // The replicas committed the offset, so a fresh read starts after it.
     cluster
         .send(namespace)
         .unwrap_or_else(|violation| cluster.fail(&violation));
@@ -351,17 +350,9 @@ fn given_a_lost_auto_commit_reply_when_polling_again_should_start_after_the_stor
     let reply = cluster
         .submit(Some(namespace), &fresh, "fresh auto-commit read")
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    let delivered: Vec<u64> =
-        PollMessagesResponse::decode(reply.body()).map_or_default(|response| {
-            response
-                .messages
-                .filter_map(Result::ok)
-                .map(|message| message.offset)
-                .collect()
-        });
     assert_eq!(
-        delivered,
-        [next],
+        polled_offsets(&reply),
+        Ok(vec![next]),
         "a fresh read must start after the stored offset: {}",
         cluster.describe()
     );
@@ -385,9 +376,11 @@ fn swarm_rolled(seed_index: usize, order_index: usize, topology: Topology) {
     if topology == Topology::Checkpointing {
         cluster.force_checkpoint();
     }
-    // An auto-commit read delivers each message at most once, so a lost reply
-    // stores an offset past messages that the client never saw. The ledger
-    // records a store only from a reply, so the swarm runs leave these reads out.
+    // The primary moves the offset of an auto-commit read before the reply
+    // leaves, and the ledger records it only from the reply. So a lost reply
+    // can leave the ledger behind the committed offset, and the swarm runs
+    // leave these reads out. A new primary can also deliver a batch again, if
+    // the old one lost the offset before it replicated.
     cluster.auto_commit_reads = false;
     let faults = PacketSimulatorOptions::swarm(seed);
     cluster.trace(format!("network faults on: {faults:?}"));
@@ -418,7 +411,7 @@ fn lost_window_reply(seed: u64, change_primary: bool) {
     let node = (primary + 1) % NODES;
     let request = cluster.manage_request(&WireClusterAction::MaintainNode { node });
 
-    drop_client_replies(&mut cluster.sim, true);
+    hold_client_replies(&mut cluster.sim, true);
     cluster
         .sim
         .submit_request(CLIENT, primary, request.deep_copy().into_generic());
@@ -436,7 +429,7 @@ fn lost_window_reply(seed: u64, change_primary: bool) {
     for _ in 0..REPLY_STEPS {
         cluster.sim.step();
     }
-    drop_client_replies(&mut cluster.sim, false);
+    lose_held_reply(&mut cluster, request.header().request);
     cluster.trace(format!("the reply to the window of node {node} was lost"));
 
     if change_primary {
@@ -554,12 +547,12 @@ fn one_way(sim: &mut Simulator, from: u8, to: u8, blocked: bool) {
         .set_link_filter(ProcessId::Replica(from), ProcessId::Replica(to), !blocked);
 }
 
-/// Drop every reply from a voter to the client, or stop dropping them.
-fn drop_client_replies(sim: &mut Simulator, dropped: bool) {
+/// Hold back every reply from a voter to the client, or stop holding them.
+fn hold_client_replies(sim: &mut Simulator, held: bool) {
     for replica in 0..NODES {
         *sim.network
-            .link_drop_packet_fn(ProcessId::Replica(replica), ProcessId::Client(CLIENT)) =
-            if dropped { Some(is_reply) } else { None };
+            .link_capture_packet_fn(ProcessId::Replica(replica), ProcessId::Client(CLIENT)) =
+            if held { Some(is_reply) } else { None };
     }
 }
 
@@ -567,36 +560,39 @@ fn is_reply(packet: &Packet) -> bool {
     packet.message.header().command == Command::Reply
 }
 
+/// Let replies through again and discard the held ones. Fails unless one of
+/// them answers `request`, so no later reply can be the original.
+fn lose_held_reply(cluster: &mut Cluster, request: u64) {
+    hold_client_replies(&mut cluster.sim, false);
+    let lost = cluster.sim.network.take_captured().iter().any(|packet| {
+        packet
+            .message
+            .try_as_typed::<ReplyHeader>()
+            .is_ok_and(|reply| reply.header().client == CLIENT && reply.header().request == request)
+    });
+    assert!(
+        lost,
+        "the reply to request {request} was not held: {}",
+        cluster.describe()
+    );
+}
+
 /// The operation ids of the active maintenance windows of `node`, read on
 /// the live voter that applied the most metadata.
 fn maintain_windows(sim: &Simulator, node: u8) -> Vec<u64> {
-    let Some(reader) = (0..NODES)
-        .filter(|replica| !sim.is_crashed(*replica))
-        .max_by_key(|replica| {
-            sim.replicas[usize::from(*replica)].shards[0]
-                .plane
-                .metadata()
-                .applied_frontier()
-                .get()
-        })
-    else {
+    let Some(metadata) = sim.latest_metadata() else {
         return Vec::new();
     };
-    sim.replicas[usize::from(reader)].shards[0]
-        .plane
-        .metadata()
-        .mux_stm
-        .streams()
-        .read(|inner| {
-            inner
-                .cluster
-                .active_placements()
-                .filter(|record| {
-                    matches!(record.kind, PlacementKind::Maintain { node: maintained } if maintained == node)
-                })
-                .map(|record| record.operation_id)
-                .collect()
-        })
+    metadata.mux_stm.streams().read(|inner| {
+        inner
+            .cluster
+            .active_placements()
+            .filter(|record| {
+                matches!(record.kind, PlacementKind::Maintain { node: maintained } if maintained == node)
+            })
+            .map(|record| record.operation_id)
+            .collect()
+    })
 }
 
 /// Whether the metadata primary holds fresh voter evidence of `node`, as
@@ -618,7 +614,7 @@ fn heard_by_primary(sim: &Simulator, node: u8) -> bool {
     })
 }
 
-/// The offset that `node` holds for the client's own consumer on `namespace`.
+/// The committed offset of the client's own consumer on `namespace` at `node`.
 fn own_offset(sim: &Simulator, node: u8, namespace: IggyNamespace) -> Option<u64> {
     let consumer = u32::try_from(CLIENT).ok()?;
     sim.replicas[usize::from(node)]
@@ -626,9 +622,7 @@ fn own_offset(sim: &Simulator, node: u8, namespace: IggyNamespace) -> Option<u64
         .plane
         .partitions()
         .peek_by_ns(&namespace)?
-        .retained_consumer_offsets(ConsumerKind::Consumer)
-        .into_iter()
-        .find_map(|(held, offset)| (held == consumer).then_some(offset))
+        .committed_offset(ConsumerKind::Consumer, consumer)
 }
 
 /// A deferred read of the client's own consumer that stores the offset of

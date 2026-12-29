@@ -235,9 +235,9 @@ impl SimClient {
     /// nothing, because `ClientTable` admits anything above the watermark
     /// (`client_table.rs`: "There is no `RequestGap`").
     ///
-    /// The server ignores the id of a `NonReplicated` read. The SDK still spends
-    /// one per bound read, so a link can match each reply to its request, and
-    /// [`Self::poll_messages_at`] does the same.
+    /// The server ignores the id of a `NonReplicated` read. A bound SDK session
+    /// still spends one per read, so each reply names one request, and every
+    /// bound read here does the same.
     fn next_request_id(&self) -> u64 {
         let next = self.request_counter.get() + 1;
         self.request_counter.set(next);
@@ -281,7 +281,7 @@ impl SimClient {
             iggy_binary_protocol::codes::BIND_SESSION_CODE,
             METADATA_GROUP,
             &request.to_bytes(),
-            self.request_counter.get(),
+            self.next_request_id(),
         )
     }
 
@@ -960,9 +960,9 @@ impl SimClient {
     /// Build a `NonReplicated` request: `code` in the header's `reserved`
     /// prefix, `group` as the routing namespace, `body` already encoded.
     ///
-    /// The server ignores `request` for ops its `ClientTable` never sees. The
-    /// setup and fixture reads echo the current counter without advancing it, so
-    /// the request ids their hand-written scenarios pin stay put.
+    /// The server ignores `request` for ops its `ClientTable` never sees. A read
+    /// passes a fresh id, so a late reply to an earlier request, such as a
+    /// `PING` before login, cannot answer it.
     ///
     /// # Panics
     /// Panics if no session is bound or the request buffer is invalid.
@@ -1044,7 +1044,7 @@ impl SimClient {
             POLL_MESSAGES_CODE,
             group.inner(),
             &body,
-            self.request_counter.get(),
+            self.next_request_id(),
         )
     }
 
@@ -1262,7 +1262,7 @@ impl SimClient {
             GET_STREAM_CODE,
             METADATA_GROUP,
             &body,
-            self.request_counter.get(),
+            self.next_request_id(),
         )
     }
 
@@ -1480,5 +1480,22 @@ mod tests {
             (bound.header().session, bound.header().request),
             (1, PING_REQUEST)
         );
+    }
+
+    /// The late reply to a ping before login names request 0, so no read of
+    /// the new session may use it.
+    #[test]
+    fn given_a_new_session_when_reading_should_spend_a_request_id_per_read() {
+        let client = SimClient::new(7);
+        client.bind_session(1);
+
+        let ids = [
+            client.bind_session_request(0),
+            client.get_stream("stream"),
+            client.poll_messages(IggyNamespace::new(0, 0, 0), 1),
+        ]
+        .map(|read| read.header().request);
+
+        assert_eq!(ids, [1, 2, 3]);
     }
 }

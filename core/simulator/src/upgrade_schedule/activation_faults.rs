@@ -387,13 +387,13 @@ struct ActivationWatch {
     inventory: Option<BTreeMap<ActivationGroupKey, Vec<ActivationBinding>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Seen {
     level: u32,
     phase: u8,
-    crossed: BTreeMap<ActivationGroupKey, u32>,
-    /// The groups whose barrier the replica showed.
-    barriers: BTreeSet<ActivationGroupKey>,
+    /// The receipt mask of each group and whether it showed a barrier, in
+    /// the order of the frozen inventory.
+    groups: Vec<(u32, bool)>,
 }
 
 impl ActivationWatch {
@@ -413,29 +413,23 @@ impl ActivationWatch {
                 self.seen[index] = None;
                 continue;
             }
-            let seen = sim.replicas[index].shards[0]
+            sim.replicas[index].shards[0]
                 .plane
                 .metadata()
                 .mux_stm
                 .streams()
                 .read(|state| self.inspect(node, &state.cluster.activation))?;
-            let Some(seen) = seen else {
-                continue;
-            };
-            if let Some(previous) = &self.seen[index] {
-                check_progress(node, previous, &seen)?;
-            }
-            self.seen[index] = Some(seen);
         }
         Ok(())
     }
 
-    /// Check the activation state of one running replica in place, and
-    /// return what the next step compares it with.
-    fn inspect(&mut self, node: u8, activation: &ActivationState) -> Result<Option<Seen>, String> {
+    /// Check the activation state of one running replica in place, against
+    /// what it showed last.
+    fn inspect(&mut self, node: u8, activation: &ActivationState) -> Result<(), String> {
+        let index = usize::from(node);
         let level = activation.level();
         let Some(operation) = activation.latest() else {
-            if self.seen[usize::from(node)].is_some() {
+            if self.seen[index].is_some() {
                 return Err(format!(
                     "node {node} lost its activation record while it ran"
                 ));
@@ -445,24 +439,12 @@ impl ActivationWatch {
                     "node {node} publishes level {level} without an operation"
                 ));
             }
-            return Ok(None);
+            return Ok(());
         };
         self.check_operation(node, operation)?;
-        Ok(Some(Seen {
-            level,
-            phase: rank(operation.phase),
-            crossed: operation
-                .groups
-                .iter()
-                .map(|(key, group)| (*key, group.crossed_slots))
-                .collect(),
-            barriers: operation
-                .groups
-                .iter()
-                .filter(|(_, group)| group.barrier.is_some())
-                .map(|(key, _)| *key)
-                .collect(),
-        }))
+        self.seen[index]
+            .get_or_insert_default()
+            .advance(node, level, operation)
     }
 
     fn check_operation(&mut self, node: u8, operation: &ActivationOperation) -> Result<(), String> {
@@ -529,33 +511,47 @@ impl ActivationWatch {
     }
 }
 
-/// A running replica never lowers its level, its phase or a receipt bit,
-/// and never loses a barrier.
-fn check_progress(node: u8, previous: &Seen, seen: &Seen) -> Result<(), String> {
-    if seen.level < previous.level {
-        return Err(format!(
-            "node {node} lowered its level from {} to {}",
-            previous.level, seen.level
-        ));
-    }
-    if seen.phase < previous.phase {
-        return Err(format!(
-            "node {node} moved its phase back from {} to {}",
-            previous.phase, seen.phase
-        ));
-    }
-    for (key, before) in &previous.crossed {
-        let now = seen.crossed.get(key).copied().unwrap_or_default();
-        if now & before != *before {
+impl Seen {
+    /// Record what the running `node` shows now. It never lowers its level,
+    /// its phase or a receipt bit, and never loses a barrier.
+    fn advance(
+        &mut self,
+        node: u8,
+        level: u32,
+        operation: &ActivationOperation,
+    ) -> Result<(), String> {
+        let phase = rank(operation.phase);
+        if level < self.level {
             return Err(format!(
-                "node {node} lost a receipt of group {key:?}: {before:#b} became {now:#b}"
+                "node {node} lowered its level from {} to {level}",
+                self.level
             ));
         }
+        if phase < self.phase {
+            return Err(format!(
+                "node {node} moved its phase back from {} to {phase}",
+                self.phase
+            ));
+        }
+        self.level = level;
+        self.phase = phase;
+        // `check_operation` pins the inventory, so each group keeps its place.
+        self.groups.resize(operation.groups.len(), (0, false));
+        for ((receipts, barrier), (key, group)) in self.groups.iter_mut().zip(&operation.groups) {
+            let now = group.crossed_slots;
+            if now & *receipts != *receipts {
+                return Err(format!(
+                    "node {node} lost a receipt of group {key:?}: {receipts:#b} became {now:#b}"
+                ));
+            }
+            if *barrier && group.barrier.is_none() {
+                return Err(format!("node {node} lost the barrier of group {key:?}"));
+            }
+            *receipts = now;
+            *barrier = group.barrier.is_some();
+        }
+        Ok(())
     }
-    if let Some(key) = previous.barriers.difference(&seen.barriers).next() {
-        return Err(format!("node {node} lost the barrier of group {key:?}"));
-    }
-    Ok(())
 }
 
 const fn rank(phase: ActivationPhase) -> u8 {
@@ -591,18 +587,7 @@ fn published_anywhere(sim: &Simulator) -> bool {
 /// Apply `f` to the latest activation on the live voter that applied the
 /// most metadata, without copying it.
 fn with_latest<R>(sim: &Simulator, f: impl FnOnce(&ActivationOperation) -> R) -> Option<R> {
-    let reader = (0..NODES)
-        .filter(|node| !sim.is_crashed(*node))
-        .max_by_key(|node| {
-            sim.replicas[usize::from(*node)].shards[0]
-                .plane
-                .metadata()
-                .applied_frontier()
-                .get()
-        })?;
-    sim.replicas[usize::from(reader)].shards[0]
-        .plane
-        .metadata()
+    sim.latest_metadata()?
         .mux_stm
         .streams()
         .read(|state| state.cluster.activation.latest().map(f))

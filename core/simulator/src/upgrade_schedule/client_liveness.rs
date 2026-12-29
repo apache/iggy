@@ -28,8 +28,8 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 use super::{
-    CLIENT, Cluster, GROUP, NODES, Patience, SETTLE_STEPS, SHELL_SHARDS, STREAM, TOPIC, Topology,
-    Violation, live_partition_primary, step_until,
+    CLIENT, Cluster, GROUP, NODES, Patience, REPLY_STEPS, SETTLE_STEPS, SHELL_SHARDS, STREAM,
+    TOPIC, Topology, Violation, live_partition_primary, step_until,
 };
 use crate::Simulator;
 use crate::client::SimClient;
@@ -53,23 +53,7 @@ const NEW_CLIENT_SEED: u64 = 0x5EED_097E;
 
 #[test]
 fn given_a_new_client_when_it_pings_every_voter_before_login_should_get_an_answer_from_each() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-    let network = PacketSimulatorOptions {
-        node_count: NODES,
-        client_count: 1,
-        seed: NEW_CLIENT_SEED,
-        ..PacketSimulatorOptions::default()
-    };
-    let mut sim = Simulator::with_shards_shell(
-        usize::from(NODES),
-        SHELL_SHARDS,
-        std::iter::once(CLIENT),
-        network,
-    );
+    let mut sim = new_client_cluster();
     let ping = SimClient::new(CLIENT).ping();
     for node in 0..NODES {
         sim.submit_request(CLIENT, node, ping.deep_copy().into_generic());
@@ -100,13 +84,24 @@ fn given_a_new_client_when_it_pings_every_voter_before_login_should_get_an_answe
 }
 
 #[test]
+fn given_a_ping_period_past_the_last_tick_when_stepping_should_send_no_ping() {
+    let mut sim = new_client_cluster();
+    // At tick 0 the next deadline still fits.
+    sim.step();
+    sim.start_client_heartbeats(&SimClient::new(CLIENT), u64::MAX);
+    for _ in 0..REPLY_STEPS {
+        assert!(sim.step().is_empty(), "a voter answered an early ping");
+    }
+}
+
+#[test]
 fn given_a_pinging_group_member_when_it_idles_past_the_session_timeout_should_keep_its_partitions()
 {
     let (mut cluster, group_id, session) = idle_group_member(PINGING_SEED, Idle::Pinging);
     let namespaces = cluster.persisted_namespaces();
     assert!(
         owned_by(&cluster.sim, &namespaces, group_id, session),
-        "a pinging member lost its partitions: {}",
+        "could not verify that the pinging member owns every partition: {}",
         cluster.describe()
     );
     assert!(
@@ -158,11 +153,32 @@ fn given_an_ended_session_when_storing_a_group_offset_should_join_again_and_stor
             group_id,
             cluster.client.session_id()
         ),
-        "the new session owns no partition: {describe}"
+        "could not verify that the new session owns every partition: {describe}"
     );
     cluster
         .check_every_node()
         .unwrap_or_else(|violation| cluster.fail(&violation));
+}
+
+/// A shell cluster whose only client did not log in.
+fn new_client_cluster() -> Simulator {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let network = PacketSimulatorOptions {
+        node_count: NODES,
+        client_count: 1,
+        seed: NEW_CLIENT_SEED,
+        ..PacketSimulatorOptions::default()
+    };
+    Simulator::with_shards_shell(
+        usize::from(NODES),
+        SHELL_SHARDS,
+        std::iter::once(CLIENT),
+        network,
+    )
 }
 
 /// What a group member that sends no request still does.
@@ -250,7 +266,7 @@ impl Cluster {
         if !step_until(&mut self.sim, SETTLE_STEPS, installed) {
             return Err(Violation::NotCaughtUp {
                 detail: format!(
-                    "no partition installed session {session} as its owner: {}",
+                    "could not verify that session {session} owns every partition: {}",
                     self.describe()
                 ),
             });
