@@ -48,8 +48,8 @@ pub struct PartitionBatch {
 pub enum PartitionSendError {
     /// The batch failed for good. An [`IggyError::ProducerSendFailed`] holds its messages.
     Failed(IggyError),
-    /// The partition does not exist, so nothing of the batch was written, and another partition
-    /// of the topic can take it. The worker asks
+    /// The partition is missing or its history changed. The refusal proves the batch was
+    /// unwritten. The worker asks
     /// [`ProducerCoreBackend::retarget_partition`](super::ProducerCoreBackend::retarget_partition)
     /// for that one and keeps the order of the batches that wait for it.
     Missing {
@@ -301,6 +301,15 @@ impl ProducerCore {
             .join(&key, || count_lookup(self.client.clone(), key.clone()));
         let count = lookup.clone().await;
         self.count_lookups.forget(&key, &lookup);
+        if matches!(
+            count,
+            Err(IggyError::StreamIdNotFound(..)
+                | IggyError::StreamNameNotFound(..)
+                | IggyError::TopicIdNotFound(..)
+                | IggyError::TopicNameNotFound(..))
+        ) {
+            self.topic_orders.invalidate(stream, topic);
+        }
         count
     }
 }

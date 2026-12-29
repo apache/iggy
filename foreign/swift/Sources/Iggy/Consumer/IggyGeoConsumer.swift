@@ -114,11 +114,12 @@ public actor IggyGeoConsumer: AsyncSequence {
     private let commitsOnRead: Bool
     /// A message counts once ``next()`` is called again.
     private let countsAfterProcessing: Bool
+    private let offsetDrainTimeout: Duration
     private let logger: Logger
     private let reading = AsyncMutex()
     private var initialization: Task<Void, any Error>?
     private var isInitialized = false
-    private var isShutDown = false
+    private(set) var isShutDown = false
     private var shutdownTask: Task<Void, Never>?
     private var discovery: Task<Void, Never>?
     /// The joins and the shutdowns of topics, which the shutdown waits for.
@@ -147,7 +148,7 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     init(
         name: String, sources: GeoSources, discoveryInterval: Duration, catalog: any GeoCatalog, commitsOnRead: Bool,
-        countsAfterProcessing: Bool, logger: Logger
+        countsAfterProcessing: Bool, offsetDrainTimeout: Duration = ConsumerConfiguration().offsetDrainTimeout, logger: Logger
     ) {
         self.name = name
         self.sources = sources
@@ -155,6 +156,7 @@ public actor IggyGeoConsumer: AsyncSequence {
         self.catalog = catalog
         self.commitsOnRead = commitsOnRead
         self.countsAfterProcessing = countsAfterProcessing
+        self.offsetDrainTimeout = offsetDrainTimeout
         self.logger = logger
     }
 
@@ -215,32 +217,51 @@ public actor IggyGeoConsumer: AsyncSequence {
     }
 
     private func start() async throws {
-        if sources == .shadowsOnly {
-            names = try await catalog.findNames()
-        } else {
-            let local = try await catalog.findLocal()
-            guard local.shadowOrigin == nil else {
-                throw IggyError(.invalidConfiguration, context: "stream \(local.names.stream) is a shadow stream")
+        do {
+            if sources == .shadowsOnly {
+                names = try await catalog.findNames()
+                guard !isShutDown else {
+                    return
+                }
+            } else {
+                let local = try await catalog.findLocal()
+                guard !isShutDown else {
+                    return
+                }
+                guard local.shadowOrigin == nil else {
+                    throw IggyError(.invalidConfiguration, context: "stream \(local.names.stream) is a shadow stream")
+                }
+                guard local.isGeo else {
+                    throw IggyError(.invalidConfiguration, context: "topic \(local.names.topic) is not a geo topic")
+                }
+                let consumer = try await catalog.openLocal()
+                guard !isShutDown else {
+                    await consumer.shutdown()
+                    return
+                }
+                names = local.names
+                addLog(Log(origin: .local, stream: names.stream, topic: names.topic, shadow: nil, consumer: consumer))
             }
-            guard local.isGeo else {
-                throw IggyError(.invalidConfiguration, context: "topic \(local.names.topic) is not a geo topic")
+            if sources != .localOnly, !isShutDown {
+                await search()
+                if !isShutDown {
+                    discovery = Task { await self.discover() }
+                }
             }
-            let consumer = try await catalog.openLocal()
-            names = local.names
-            addLog(Log(origin: .local, stream: names.stream, topic: names.topic, shadow: nil, consumer: consumer))
+            guard !isShutDown else {
+                return
+            }
+            isInitialized = true
+        } catch is ConsumerInitCancelledError {
+            return
         }
-        if sources != .localOnly {
-            await search()
-            if !isShutDown {
-                discovery = Task { await self.discover() }
-            }
-        }
-        isInitialized = true
     }
 
     /// Shuts down the consumer of each topic, as ``IggyConsumer/shutdown()``
-    /// does, also of the shadow topics that still join or leave. Every caller
-    /// waits for the same shutdown. Failures are logged.
+    /// does, also of the shadow topics that still join or leave. Waits for an
+    /// in-flight ``next()`` hand-over and log consumer drains within a shared
+    /// ``ConsumerConfiguration/offsetDrainTimeout`` bound. Every caller waits
+    /// for the same shutdown. Failures are logged.
     public func shutdown() async {
         if let shutdownTask {
             await shutdownTask.value
@@ -254,21 +275,37 @@ public actor IggyGeoConsumer: AsyncSequence {
 
     private func drain() async {
         signalChange()
+        await catalog.cancelInitWait()
         if let initialization {
             _ = try? await initialization.value
         }
         discovery?.cancel()
+        let deadline = ContinuousClock.now + offsetDrainTimeout
+        // Interrupt any log reader waiting for sign-in or ownership retries
+        // inside an in-flight `next()` -> `takeHeld()` without shutting down
+        // the log consumer before a ready hand-over completes.
+        var openBeforeWait = logs
+        if let lastHanded, lastHanded.isDropped {
+            openBeforeWait.append(lastHanded)
+        }
+        for log in openBeforeWait {
+            await log.consumer.stopWaitingForShutdown()
+        }
+        let locked = (try? await reading.lock(deadline: deadline)) == true
         var open = logs
         if let lastHanded, lastHanded.isDropped {
             open.append(lastHanded)
         }
         logs = []
         lastHanded = nil
+        if locked {
+            reading.unlock()
+        }
         for log in open {
             log.demand?.cancel()
             log.resume?.yield()
             let consumer = log.consumer
-            track { await consumer.shutdown() }
+            track { await consumer.shutdown(deadline: deadline) }
         }
         while let task = work.values.first {
             await task.value
@@ -349,7 +386,28 @@ public actor IggyGeoConsumer: AsyncSequence {
             let log = logs[index]
             turn = index + 1
             lastHanded = log
-            if let received = await log.consumer.takeHeld() {
+            let received: ReceivedMessage?
+            do {
+                received = try await log.consumer.takeHeld()
+            } catch is CancellationError {
+                if let dropped = lastHanded, dropped.isDropped {
+                    retire(dropped)
+                }
+                lastHanded = nil
+                throw CancellationError()
+            } catch {
+                if let dropped = lastHanded, dropped.isDropped {
+                    retire(dropped)
+                }
+                lastHanded = nil
+                let stayed = logs.indices.contains(index) && logs[index].token === log.token
+                if let current = stayed ? index : position(of: log.token) {
+                    logs[current].hasHeld = false
+                    resume(at: current)
+                }
+                throw (error as? GeoReadError) ?? GeoReadError(origin: log.origin, stream: log.stream, error: error)
+            }
+            if let received {
                 // Also when a search dropped the log meanwhile: the log then
                 // stays open for the checkpoint of this message.
                 return GeoReceivedMessage(
@@ -784,6 +842,7 @@ extension IggyClient {
         return IggyGeoConsumer(
             name: name, sources: sources, discoveryInterval: discoveryInterval, catalog: catalog,
             commitsOnRead: configuration.pollOptions.commitsOnRead,
-            countsAfterProcessing: configuration.pollOptions.autoCommit?.after == .processing, logger: logger)
+            countsAfterProcessing: configuration.pollOptions.autoCommit?.after == .processing,
+            offsetDrainTimeout: configuration.offsetDrainTimeout, logger: logger)
     }
 }

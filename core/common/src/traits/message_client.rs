@@ -152,11 +152,11 @@ pub trait MessageClient {
     /// ends. They report any other 507 as `TransientNotCommitted` (57), because
     /// a proxy can answer 507 after the server stored the send.
     ///
-    /// Binary clients refresh the partition context once after a definitive
-    /// `HistoryUnavailable` (87) refusal. A refusal after an uncertain send
-    /// keeps its original context and returns `OperationUncertain(op)`.
-    /// `Balanced` and `MessagesKey` sends select a new partition once after a
-    /// definitive `PartitionNotFound` refusal.
+    /// After a definitive `HistoryUnavailable` (87) or `PartitionNotFound` (3007) refusal, binary
+    /// clients refresh the partition count and retry a `Balanced` or `MessagesKey` send once. An
+    /// explicit ID stays fixed and only its context refreshes on 87. An uncertain send keeps its
+    /// original context and returns `OperationUncertain(op)` if a refusal leaves its outcome
+    /// unknown.
     async fn send_messages(
         &self,
         stream_id: &Identifier,

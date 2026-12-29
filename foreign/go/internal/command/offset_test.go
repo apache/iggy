@@ -19,6 +19,7 @@ package command
 
 import (
 	"bytes"
+	"encoding"
 	"testing"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -114,6 +115,18 @@ func TestConsumerOffsetCommandsMarshalBinary(t *testing.T) {
 			}
 			if !bytes.Equal(got, test.want) {
 				t.Fatalf("command body = %v, want %v", got, test.want)
+			}
+			appender, ok := test.request.(encoding.BinaryAppender)
+			if !ok {
+				t.Fatalf("%T must implement encoding.BinaryAppender", test.request)
+			}
+			prefix := []byte{0xaa, 0xbb, 0xcc}
+			appended, err := appender.AppendBinary(append([]byte(nil), prefix...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(appended[:len(prefix)], prefix) || !bytes.Equal(appended[len(prefix):], test.want) {
+				t.Fatalf("AppendBinary = %v, want prefix %v + %v", appended, prefix, test.want)
 			}
 		})
 	}

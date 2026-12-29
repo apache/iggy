@@ -60,33 +60,45 @@ enum XXH3 {
         0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
     ]
 
+    /// Immortal read-only pointer to the 192-byte default secret so hot hashing
+    /// skips Array buffer bridging and ARC overhead on every message.
+    private nonisolated(unsafe) static let secretBuffer: UnsafeRawBufferPointer = {
+        let ptr = UnsafeMutableRawPointer.allocate(byteCount: secret.count, alignment: 8)
+        secret.withUnsafeBytes { src in
+            ptr.copyMemory(from: src.baseAddress!, byteCount: secret.count)
+        }
+        return UnsafeRawBufferPointer(start: UnsafeRawPointer(ptr), count: secret.count)
+    }()
+
+    @inline(__always)
     static func hash64(_ bytes: [UInt8]) -> UInt64 {
         bytes.withUnsafeBytes { hash64($0) }
     }
 
+    @inline(__always)
     static func hash64(_ bytes: ArraySlice<UInt8>) -> UInt64 {
         bytes.withUnsafeBytes { hash64($0) }
     }
 
+    @inline(__always)
     static func hash64(_ input: UnsafeRawBufferPointer) -> UInt64 {
-        secret.withUnsafeBytes { secret in
-            let length = input.count
-            switch length {
-            case 0:
-                return avalanche64(secret.loadLittleEndianUInt64(at: 56) ^ secret.loadLittleEndianUInt64(at: 64))
-            case 1...3:
-                return hash1to3(input, secret)
-            case 4...8:
-                return hash4to8(input, secret)
-            case 9...16:
-                return hash9to16(input, secret)
-            case 17...128:
-                return hash17to128(input, secret)
-            case 129...240:
-                return hash129to240(input, secret)
-            default:
-                return hashLong(input, secret)
-            }
+        let secret = secretBuffer
+        let length = input.count
+        switch length {
+        case 0:
+            return avalanche64(secret.loadLittleEndianUInt64(at: 56) ^ secret.loadLittleEndianUInt64(at: 64))
+        case 1...3:
+            return hash1to3(input, secret)
+        case 4...8:
+            return hash4to8(input, secret)
+        case 9...16:
+            return hash9to16(input, secret)
+        case 17...128:
+            return hash17to128(input, secret)
+        case 129...240:
+            return hash129to240(input, secret)
+        default:
+            return hashLong(input, secret)
         }
     }
 
@@ -202,72 +214,146 @@ enum XXH3 {
         return avalanche(accumulator)
     }
 
-    private static let initialAccumulators: [UInt64] = [prime32_3, prime64_1, prime64_2, prime64_3, prime64_4, prime32_2, prime64_5, prime32_1]
-
-    /// The accumulators live in a stack allocation: this path runs for every
-    /// input over 240 bytes, so it must not hit the heap.
+    /// Keeps all eight 64-bit accumulators in a SIMD8 vector on little-endian
+    /// platforms (and scalar registers otherwise) so LLVM lowers the 512-bit
+    /// stripes to vector multiply-add instructions without stack aliasing.
     private static func hashLong(_ input: UnsafeRawBufferPointer, _ secret: UnsafeRawBufferPointer) -> UInt64 {
         let length = input.count
         let blocks = (length - 1) / blockLength
-        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: accumulatorCount) { accumulators in
-            for index in 0..<accumulatorCount {
-                accumulators.initializeElement(at: index, to: initialAccumulators[index])
+        #if _endian(little)
+            guard let base = input.baseAddress, let sec = secret.baseAddress else {
+                return 0
             }
+            var acc = SIMD8<UInt64>(prime32_3, prime64_1, prime64_2, prime64_3, prime64_4, prime32_2, prime64_5, prime32_1)
             for block in 0..<blocks {
-                accumulate(accumulators, input, block * blockLength, secret, stripes: stripesPerBlock)
-                scramble(accumulators, secret, secretLength - stripeLength)
+                let blockPtr = base.advanced(by: block * blockLength)
+                for stripe in 0..<stripesPerBlock {
+                    accumulate512Simd(&acc, blockPtr.advanced(by: stripe * stripeLength), sec.advanced(by: stripe * secretConsumeRate))
+                }
+                scrambleSimd(&acc, sec.advanced(by: secretLength - stripeLength))
             }
-            let stripes = ((length - 1) - blockLength * blocks) / stripeLength
-            accumulate(accumulators, input, blocks * blockLength, secret, stripes: stripes)
-            accumulate512(accumulators, input, length - stripeLength, secret, secretLength - stripeLength - secretLastAccumulatorStart)
-            return mergeAccumulators(accumulators, secret, secretMergeAccumulatorsStart, start: UInt64(length) &* prime64_1)
-        }
+            let lastBlockOffset = blocks * blockLength
+            let stripes = ((length - 1) - lastBlockOffset) / stripeLength
+            let lastPtr = base.advanced(by: lastBlockOffset)
+            for stripe in 0..<stripes {
+                accumulate512Simd(&acc, lastPtr.advanced(by: stripe * stripeLength), sec.advanced(by: stripe * secretConsumeRate))
+            }
+            accumulate512Simd(
+                &acc, base.advanced(by: length - stripeLength), sec.advanced(by: secretLength - stripeLength - secretLastAccumulatorStart))
+
+            let mergeOffset = secretMergeAccumulatorsStart
+            var result = UInt64(length) &* prime64_1
+            result &+= mul128Fold64(acc[0] ^ secret.loadLittleEndianUInt64(at: mergeOffset), acc[1] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 8))
+            result &+= mul128Fold64(acc[2] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 16), acc[3] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 24))
+            result &+= mul128Fold64(acc[4] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 32), acc[5] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 40))
+            result &+= mul128Fold64(acc[6] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 48), acc[7] ^ secret.loadLittleEndianUInt64(at: mergeOffset + 56))
+            return avalanche(result)
+        #else
+            var a0 = prime32_3
+            var a1 = prime64_1
+            var a2 = prime64_2
+            var a3 = prime64_3
+            var a4 = prime64_4
+            var a5 = prime32_2
+            var a6 = prime64_5
+            var a7 = prime32_1
+
+            for block in 0..<blocks {
+                let blockOffset = block * blockLength
+                for stripe in 0..<stripesPerBlock {
+                    accumulate512(
+                        &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7,
+                        input, blockOffset + stripe * stripeLength, secret, stripe * secretConsumeRate)
+                }
+                scramble(&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, secret, secretLength - stripeLength)
+            }
+            let lastBlockOffset = blocks * blockLength
+            let stripes = ((length - 1) - lastBlockOffset) / stripeLength
+            for stripe in 0..<stripes {
+                accumulate512(
+                    &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7,
+                    input, lastBlockOffset + stripe * stripeLength, secret, stripe * secretConsumeRate)
+            }
+            accumulate512(
+                &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7,
+                input, length - stripeLength, secret, secretLength - stripeLength - secretLastAccumulatorStart)
+
+            let mergeOffset = secretMergeAccumulatorsStart
+            var result = UInt64(length) &* prime64_1
+            result &+= mul128Fold64(a0 ^ secret.loadLittleEndianUInt64(at: mergeOffset), a1 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 8))
+            result &+= mul128Fold64(a2 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 16), a3 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 24))
+            result &+= mul128Fold64(a4 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 32), a5 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 40))
+            result &+= mul128Fold64(a6 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 48), a7 ^ secret.loadLittleEndianUInt64(at: mergeOffset + 56))
+            return avalanche(result)
+        #endif
     }
+
+    #if _endian(little)
+        @inline(__always)
+        private static func accumulate512Simd(_ acc: inout SIMD8<UInt64>, _ input: UnsafeRawPointer, _ secret: UnsafeRawPointer) {
+            let d = input.loadUnaligned(as: SIMD8<UInt64>.self)
+            let s = secret.loadUnaligned(as: SIMD8<UInt64>.self)
+            let k = d ^ s
+            let lo = k & 0xFFFF_FFFF
+            let hi = k &>> 32
+            let swapped = SIMD8<UInt64>(d[1], d[0], d[3], d[2], d[5], d[4], d[7], d[6])
+            acc &+= swapped &+ (lo &* hi)
+        }
+
+        @inline(__always)
+        private static func scrambleSimd(_ acc: inout SIMD8<UInt64>, _ secret: UnsafeRawPointer) {
+            let s = secret.loadUnaligned(as: SIMD8<UInt64>.self)
+            acc = ((acc ^ (acc &>> 47)) ^ s) &* prime32_1
+        }
+    #endif
 
     @inline(__always)
     private static func accumulate512(
-        _ accumulators: UnsafeMutableBufferPointer<UInt64>, _ input: UnsafeRawBufferPointer, _ inputOffset: Int, _ secret: UnsafeRawBufferPointer,
-        _ secretOffset: Int
+        _ a0: inout UInt64, _ a1: inout UInt64, _ a2: inout UInt64, _ a3: inout UInt64,
+        _ a4: inout UInt64, _ a5: inout UInt64, _ a6: inout UInt64, _ a7: inout UInt64,
+        _ input: UnsafeRawBufferPointer, _ inputOffset: Int, _ secret: UnsafeRawBufferPointer, _ secretOffset: Int
     ) {
-        for lane in 0..<accumulatorCount {
-            let dataValue = input.loadLittleEndianUInt64(at: inputOffset + 8 * lane)
-            let dataKey = dataValue ^ secret.loadLittleEndianUInt64(at: secretOffset + 8 * lane)
-            accumulators[lane ^ 1] &+= dataValue
-            accumulators[lane] &+= UInt64(UInt32(truncatingIfNeeded: dataKey)) &* (dataKey >> 32)
-        }
+        let d0 = input.loadLittleEndianUInt64(at: inputOffset)
+        let d1 = input.loadLittleEndianUInt64(at: inputOffset + 8)
+        let d2 = input.loadLittleEndianUInt64(at: inputOffset + 16)
+        let d3 = input.loadLittleEndianUInt64(at: inputOffset + 24)
+        let d4 = input.loadLittleEndianUInt64(at: inputOffset + 32)
+        let d5 = input.loadLittleEndianUInt64(at: inputOffset + 40)
+        let d6 = input.loadLittleEndianUInt64(at: inputOffset + 48)
+        let d7 = input.loadLittleEndianUInt64(at: inputOffset + 56)
+
+        let k0 = d0 ^ secret.loadLittleEndianUInt64(at: secretOffset)
+        let k1 = d1 ^ secret.loadLittleEndianUInt64(at: secretOffset + 8)
+        let k2 = d2 ^ secret.loadLittleEndianUInt64(at: secretOffset + 16)
+        let k3 = d3 ^ secret.loadLittleEndianUInt64(at: secretOffset + 24)
+        let k4 = d4 ^ secret.loadLittleEndianUInt64(at: secretOffset + 32)
+        let k5 = d5 ^ secret.loadLittleEndianUInt64(at: secretOffset + 40)
+        let k6 = d6 ^ secret.loadLittleEndianUInt64(at: secretOffset + 48)
+        let k7 = d7 ^ secret.loadLittleEndianUInt64(at: secretOffset + 56)
+
+        a0 &+= d1 &+ UInt64(UInt32(truncatingIfNeeded: k0)) &* (k0 >> 32)
+        a1 &+= d0 &+ UInt64(UInt32(truncatingIfNeeded: k1)) &* (k1 >> 32)
+        a2 &+= d3 &+ UInt64(UInt32(truncatingIfNeeded: k2)) &* (k2 >> 32)
+        a3 &+= d2 &+ UInt64(UInt32(truncatingIfNeeded: k3)) &* (k3 >> 32)
+        a4 &+= d5 &+ UInt64(UInt32(truncatingIfNeeded: k4)) &* (k4 >> 32)
+        a5 &+= d4 &+ UInt64(UInt32(truncatingIfNeeded: k5)) &* (k5 >> 32)
+        a6 &+= d7 &+ UInt64(UInt32(truncatingIfNeeded: k6)) &* (k6 >> 32)
+        a7 &+= d6 &+ UInt64(UInt32(truncatingIfNeeded: k7)) &* (k7 >> 32)
     }
 
     @inline(__always)
-    private static func accumulate(
-        _ accumulators: UnsafeMutableBufferPointer<UInt64>, _ input: UnsafeRawBufferPointer, _ inputOffset: Int, _ secret: UnsafeRawBufferPointer,
-        stripes: Int
+    private static func scramble(
+        _ a0: inout UInt64, _ a1: inout UInt64, _ a2: inout UInt64, _ a3: inout UInt64,
+        _ a4: inout UInt64, _ a5: inout UInt64, _ a6: inout UInt64, _ a7: inout UInt64,
+        _ secret: UnsafeRawBufferPointer, _ secretOffset: Int
     ) {
-        for stripe in 0..<stripes {
-            accumulate512(accumulators, input, inputOffset + stripe * stripeLength, secret, stripe * secretConsumeRate)
-        }
-    }
-
-    @inline(__always)
-    private static func scramble(_ accumulators: UnsafeMutableBufferPointer<UInt64>, _ secret: UnsafeRawBufferPointer, _ secretOffset: Int) {
-        for lane in 0..<accumulatorCount {
-            let key = secret.loadLittleEndianUInt64(at: secretOffset + 8 * lane)
-            var value = accumulators[lane]
-            value ^= value >> 47
-            value ^= key
-            value &*= prime32_1
-            accumulators[lane] = value
-        }
-    }
-
-    private static func mergeAccumulators(
-        _ accumulators: UnsafeMutableBufferPointer<UInt64>, _ secret: UnsafeRawBufferPointer, _ secretOffset: Int, start: UInt64
-    ) -> UInt64 {
-        var result = start
-        for pair in 0..<4 {
-            let low = accumulators[2 * pair] ^ secret.loadLittleEndianUInt64(at: secretOffset + 16 * pair)
-            let high = accumulators[2 * pair + 1] ^ secret.loadLittleEndianUInt64(at: secretOffset + 16 * pair + 8)
-            result &+= mul128Fold64(low, high)
-        }
-        return avalanche(result)
+        a0 = ((a0 ^ (a0 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset)) &* prime32_1
+        a1 = ((a1 ^ (a1 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 8)) &* prime32_1
+        a2 = ((a2 ^ (a2 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 16)) &* prime32_1
+        a3 = ((a3 ^ (a3 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 24)) &* prime32_1
+        a4 = ((a4 ^ (a4 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 32)) &* prime32_1
+        a5 = ((a5 ^ (a5 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 40)) &* prime32_1
+        a6 = ((a6 ^ (a6 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 48)) &* prime32_1
+        a7 = ((a7 ^ (a7 >> 47)) ^ secret.loadLittleEndianUInt64(at: secretOffset + 56)) &* prime32_1
     }
 }

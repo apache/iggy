@@ -631,6 +631,17 @@ TEST(ReadExceptionTest, IsLastingRefusalFollowsTheBridgeFlag) {
     }
 }
 
+TEST(ReadExceptionTest, RevokedReadCanHaveAnUnknownOrZeroFirstMissingOffset) {
+    iggy::ffi::ReadErrorInfo read_error{};
+    read_error.revoked = true;
+    const auto unknown = iggy::ReadExceptionTestPeer::FromBridge(read_error);
+    EXPECT_TRUE(unknown.Revoked());
+    EXPECT_FALSE(unknown.FirstMissing().has_value());
+    read_error.has_first_missing = true;
+    const auto known             = iggy::ReadExceptionTestPeer::FromBridge(read_error);
+    EXPECT_EQ(known.FirstMissing(), 0U);
+}
+
 TEST(GeoReadExceptionTest, ErrorOfTheSearchIsAReadExceptionWithoutAnOrigin) {
     iggy::ffi::GeoReadErrorInfo read_error{};
     read_error.read.has_partition_id = true;
