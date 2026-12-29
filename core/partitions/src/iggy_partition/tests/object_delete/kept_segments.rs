@@ -80,6 +80,87 @@ async fn given_an_object_below_the_front_and_above_the_trim_point_when_sweeping_
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
 }
 
+/// Another replica sealed the first segment later, so its `.log` holds the
+/// offsets of the second one too, and this replica trimmed only the first.
+/// The log waits until the bound covers its recorded end.
+#[compio::test]
+async fn given_a_log_that_ends_past_the_trim_point_when_a_primary_sweeps_should_keep_it_until_the_bound_covers_its_end()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    let _wide = put_log(
+        store(&deleter),
+        SEALED[0].0,
+        recording(SEALED[0].0, SEALED[1].1),
+    )
+    .await;
+    truncate(&mut partition, SEALED[0].1).await;
+    regain_primacy(&mut partition);
+
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), SEALED[0].1).await;
+    assert_eq!(kept(&partition), [SEALED[0].0]);
+    assert_eq!(queued(&partition), [0_u64; 0]);
+
+    truncate(&mut partition, SEALED[1].1).await;
+    let mut now = past_the_grace_period();
+    for _ in 0..3 {
+        for _ in 0..4 {
+            let _: Option<_> = pass(&mut partition, &deleter, now, SEALED[1].1).await;
+        }
+        now = after(now, grace());
+    }
+    assert!(store(&deleter).inner.is_empty());
+}
+
+/// More objects lie below the bound than the queue takes at once, as when
+/// a consumer offset held the bound below them for long.
+#[compio::test]
+async fn given_more_objects_below_the_bound_than_the_queue_takes_when_passes_run_should_delete_them_all()
+ {
+    let half = u32::try_from(crate::object_delete::RETIRED_SEGMENTS_MAX / 2).unwrap() + 4;
+    let records = [record_of(half), record_of(half), record_of(1)];
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let trim_point = 2 * u64::from(half) - 1;
+    truncate(&mut partition, trim_point).await;
+    regain_primacy(&mut partition);
+    let deleter = deleter();
+    for start_offset in 0..=trim_point {
+        let _: String = put_log(
+            store(&deleter),
+            start_offset,
+            recording(start_offset, start_offset),
+        )
+        .await;
+    }
+
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), trim_point).await;
+    assert_eq!(
+        queued(&partition).len(),
+        crate::object_delete::RETIRED_SEGMENTS_MAX
+    );
+
+    let mut now = past_the_grace_period();
+    for _ in 0..4 {
+        for _ in 0..1_000 {
+            if pass(&mut partition, &deleter, now, trim_point)
+                .await
+                .is_none()
+            {
+                break;
+            }
+        }
+        now = after(now, grace());
+    }
+    let left = store(&deleter).inner.keys();
+    assert!(
+        left.is_empty(),
+        "{} objects are left, from {:?}",
+        left.len(),
+        left.first()
+    );
+}
+
 /// The HEAD of the object above the bound keeps failing.
 #[compio::test]
 async fn given_a_head_that_fails_above_the_bound_when_a_primary_sweeps_should_delete_what_lies_below_it_and_read_the_rest_again()
@@ -277,4 +358,41 @@ async fn given_deletes_due_for_many_turns_when_a_sweep_has_more_to_read_should_g
         "the sweep waited for {deletes} deletes"
     );
     assert_ne!(queued(&partition), Vec::<u64>::new(), "no delete was due");
+}
+
+/// A sweep took its turn in a run of deletes, and more deletes are due.
+#[compio::test]
+async fn given_a_sweep_that_takes_a_turn_in_a_run_of_deletes_when_more_are_due_should_ask_for_the_next_pass()
+ {
+    let records = [record_of(300), record_of(300), record_of(1)];
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let trim_point = 599;
+    truncate(&mut partition, trim_point).await;
+    regain_primacy(&mut partition);
+    let deleter = deleter();
+    for start_offset in 0..=trim_point {
+        let _: String = put_log(
+            store(&deleter),
+            start_offset,
+            recording(start_offset, start_offset),
+        )
+        .await;
+    }
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), 1).await;
+    let released = past_the_grace_period();
+    let _: Option<_> = pass(&mut partition, &deleter, released, trim_point).await;
+    let due = after(released, grace());
+
+    loop {
+        let (job, scope) = partition
+            .begin_object_delete(due, Some(trim_point))
+            .expect("a turn of the run starts");
+        let (id, work) = (job.id, job.work.clone());
+        let outcome = deleter.run(job, scope).await;
+        let progress = partition.finish_object_delete(id, outcome, due);
+        assert_eq!(progress.continue_through, Some(trim_point), "{work:?}");
+        if matches!(work, ObjectDeleteWork::Sweep { .. }) {
+            break;
+        }
+    }
 }
