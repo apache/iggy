@@ -526,13 +526,13 @@ impl GroupState {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.members.is_empty() && self.pending.is_empty()
     }
 
     /// Joined members, not pending ids. A v4+ first join holds only a pending id and Kafka
     /// reports that group as `Empty`, which is what `--list --state Empty` filters on.
-    fn reported_state(&self) -> &'static str {
+    const fn reported_state(&self) -> &'static str {
         if self.members.is_empty() {
             GROUP_STATE_EMPTY
         } else {
@@ -596,7 +596,7 @@ impl GroupState {
 
     /// Whether the group has more members than `config` admits. Only a new member is refused
     /// then: the members that the group has can rejoin.
-    fn over_member_count(&self, config: &GroupCoordinatorConfig) -> bool {
+    const fn over_member_count(&self, config: &GroupCoordinatorConfig) -> bool {
         self.members.len() > config.max_members_per_group
     }
 

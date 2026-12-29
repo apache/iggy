@@ -331,7 +331,7 @@ impl StateChecker {
     /// Number of ops in the canonical chain. Tests assert this is non-zero, so a
     /// green run cannot mean "never compared anything".
     #[must_use]
-    pub fn chain_len(&self) -> usize {
+    pub const fn chain_len(&self) -> usize {
         self.commits.len()
     }
 

@@ -360,7 +360,7 @@ async fn given_failed_expiry_preparation_when_a_truncation_waits_for_open_should
         fs::create_dir(&blocked).unwrap();
         let old_job = if inline {
             partition.io_notifier.borrow_mut().take();
-            let mut cleanup = Box::pin(queue_expiry(&mut partition));
+            let mut cleanup = std::pin::pin!(queue_expiry(&mut partition));
             assert!(cleanup.as_mut().now_or_never().is_none());
             None
         } else {
