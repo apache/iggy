@@ -34,9 +34,12 @@ use tokio::sync::{RwLock, Semaphore};
 
 use crate::client::{PyIggyError, to_runtime_error};
 use crate::duration::{duration_repr, iggy_duration_to_py_delta, py_delta_to_iggy_duration};
-use crate::event_loop::{attach_unless_exiting, future_into_py};
+use crate::event_loop::{attach_unless_exiting, future_into_py, send_into_py};
 use crate::partitioning::Partitioning;
-use crate::send_message::{SendMessage, SendMessagesConfirmation, SendMessagesResponse};
+use crate::send_message::{
+    SendMessage, SendMessagesConfirmation, SendMessagesResponse, extract_messages,
+};
+use crate::shutdown::ShutdownTask;
 
 const DEFAULT_BACKGROUND_NUM_SHARDS: usize = 1;
 const DEFAULT_BACKGROUND_BATCH_SIZE: usize = 1024 * 1024;
@@ -509,13 +512,60 @@ impl ProducerSendError {
 #[pyclass(from_py_object)]
 pub struct IggyProducer {
     inner: Arc<RwLock<Option<RustIggyProducer>>>,
+    closing: ShutdownTask,
+    background: bool,
 }
 
 impl IggyProducer {
-    pub(crate) fn new(producer: RustIggyProducer) -> Self {
+    pub(crate) fn new(producer: RustIggyProducer, background: bool) -> Self {
         Self {
             inner: Arc::new(RwLock::new(Some(producer))),
+            closing: ShutdownTask::default(),
+            background,
         }
+    }
+
+    fn send_batch<'py>(
+        &self,
+        py: Python<'py>,
+        messages: Vec<RustIggyMessage>,
+        partitioning: Option<&Partitioning>,
+        destination: Option<(Arc<Identifier>, Arc<Identifier>)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let partitioning = partitioning.map(|value| Arc::clone(&value.inner));
+        let inner = Arc::clone(&self.inner);
+        send_into_py(
+            py,
+            async move {
+                let producer = inner.read().await;
+                let producer = producer
+                    .as_ref()
+                    .ok_or_else(|| PyRuntimeError::new_err("producer has been shut down"))?;
+                match destination {
+                    Some((stream, topic)) => {
+                        producer
+                            .send_to(stream, topic, messages, partitioning)
+                            .await
+                    }
+                    None => {
+                        producer
+                            .send_with_partitioning(messages, partitioning)
+                            .await
+                    }
+                }
+                .map(SendMessagesResponse::from)
+                .map_err(to_send_error)
+            },
+            self.background,
+        )
+    }
+
+    fn shutting_down(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<impl Future<Output = PyResult<()>> + use<>> {
+        let inner = Arc::clone(&self.inner);
+        self.closing.run(py, move || shutdown(inner))
     }
 }
 
@@ -535,48 +585,14 @@ impl IggyProducer {
         py: Python<'py>,
         #[gen_stub(override_type(type_repr = "list[SendMessage]"))] messages: &Bound<'_, PyList>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let messages = extract_messages(messages)?;
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            // Every send keeps a read guard for its full future. Concurrent sends
-            // remain possible while shutdown cannot consume an active producer.
-            let producer = inner.read().await;
-            let producer = producer
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("producer has been shut down"))?;
-            producer
-                .send(messages)
-                .await
-                .map(SendMessagesResponse::from)
-                .map_err(to_send_error)
-        })
+        self.send_batch(py, extract_messages(messages)?, None, None)
     }
 
     /// Sends one message to the producer's bound stream and topic.
     /// It has the same mode-dependent completion semantics as `send()`.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[SendMessagesResponse]", imports=("collections.abc")))]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "the Python method extracts these arguments through PyO3"
-    )]
-    fn send_one<'py>(
-        &self,
-        py: Python<'py>,
-        message: PyRef<'_, SendMessage>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let message = clone_rust_message(&message);
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            let producer = inner.read().await;
-            let producer = producer
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("producer has been shut down"))?;
-            producer
-                .send_one(message)
-                .await
-                .map(SendMessagesResponse::from)
-                .map_err(to_send_error)
-        })
+    fn send_one<'py>(&self, py: Python<'py>, message: SendMessage) -> PyResult<Bound<'py, PyAny>> {
+        self.send_batch(py, vec![message.inner], None, None)
     }
 
     /// Sends a batch with an optional per-call partitioning override.
@@ -591,20 +607,7 @@ impl IggyProducer {
             &Partitioning,
         >,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let messages = extract_messages(messages)?;
-        let partitioning = partitioning.map(|value| value.inner.clone());
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            let producer = inner.read().await;
-            let producer = producer
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("producer has been shut down"))?;
-            producer
-                .send_with_partitioning(messages, partitioning)
-                .await
-                .map(SendMessagesResponse::from)
-                .map_err(to_send_error)
-        })
+        self.send_batch(py, extract_messages(messages)?, partitioning, None)
     }
 
     /// Sends a batch to another existing stream and topic.
@@ -630,20 +633,12 @@ impl IggyProducer {
     ) -> PyResult<Bound<'py, PyAny>> {
         let stream = Arc::new(extract_send_to_identifier(stream, "stream")?);
         let topic = Arc::new(extract_send_to_identifier(topic, "topic")?);
-        let messages = extract_messages(messages)?;
-        let partitioning = partitioning.map(|value| value.inner.clone());
-        let inner = self.inner.clone();
-        future_into_py(py, async move {
-            let producer = inner.read().await;
-            let producer = producer
-                .as_ref()
-                .ok_or_else(|| PyRuntimeError::new_err("producer has been shut down"))?;
-            producer
-                .send_to(stream, topic, messages, partitioning)
-                .await
-                .map(SendMessagesResponse::from)
-                .map_err(to_send_error)
-        })
+        self.send_batch(
+            py,
+            extract_messages(messages)?,
+            partitioning,
+            Some((stream, topic)),
+        )
     }
 
     #[gen_stub(skip)]
@@ -652,10 +647,12 @@ impl IggyProducer {
     }
 
     /// Waits for active sends and closes the producer. Repeated calls are safe.
-    /// Background shutdown flushes every accepted buffered message before returning.
+    /// Background shutdown waits for the workers to finish their flush attempts. A failed
+    /// write can still be discarded. If a call is cancelled or times out, shutdown continues
+    /// in the background. Await `shutdown()` again to observe the same result.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn shutdown<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        future_into_py(py, shutdown(self.inner.clone()))
+        future_into_py(py, self.shutting_down(py)?)
     }
 
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[IggyProducer]", imports=("collections.abc")))]
@@ -671,9 +668,9 @@ impl IggyProducer {
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
+        let shutting_down = self.shutting_down(py)?;
         future_into_py(py, async move {
-            shutdown(inner).await?;
+            shutting_down.await?;
             Ok(false)
         })
     }
@@ -833,7 +830,7 @@ fn opaque_stub_default(py: Python<'_>) -> Bound<'_, PyAny> {
     py.None().into_bound(py).get_type().into_any()
 }
 
-async fn shutdown(inner: Arc<RwLock<Option<RustIggyProducer>>>) -> PyResult<()> {
+async fn shutdown(inner: Arc<RwLock<Option<RustIggyProducer>>>) -> Result<(), IggyError> {
     // A send that waits for buffer space keeps its read guard until a retried
     // write gives the space back, so the retries end before the write lock.
     if let Some(producer) = inner.read().await.as_ref() {
@@ -846,16 +843,6 @@ async fn shutdown(inner: Arc<RwLock<Option<RustIggyProducer>>>) -> PyResult<()> 
         producer.shutdown().await;
     }
     Ok(())
-}
-
-fn extract_messages(messages: &Bound<'_, PyList>) -> PyResult<Vec<RustIggyMessage>> {
-    messages
-        .iter()
-        .map(|item| {
-            let message = item.extract::<PyRef<'_, SendMessage>>()?;
-            Ok(clone_rust_message(&message))
-        })
-        .collect()
 }
 
 fn extract_send_to_identifier(value: &Bound<'_, PyAny>, parameter: &str) -> PyResult<Identifier> {
@@ -871,10 +858,6 @@ fn extract_send_to_identifier(value: &Bound<'_, PyAny>, parameter: &str) -> PyRe
     Err(PyTypeError::new_err(format!(
         "'{parameter}' must be a string or an integer"
     )))
-}
-
-fn clone_rust_message(message: &SendMessage) -> RustIggyMessage {
-    message.clone().inner
 }
 
 #[expect(
@@ -1097,7 +1080,7 @@ mod tests {
             .extract::<Vec<Py<SendMessage>>>()
             .unwrap();
         assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].borrow(py).inner.payload.as_ref(), b"failed");
+        assert_eq!(failed[0].get().inner.payload.as_ref(), b"failed");
         assert_eq!(
             error
                 .value(py)

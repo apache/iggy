@@ -29,14 +29,16 @@ use iggy::prelude::{
 };
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration};
 use pyo3::prelude::*;
-use pyo3_async_runtimes::tokio::get_runtime;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
 use tokio::sync::{Mutex, watch};
 
 use crate::client::{to_geo_read_error, to_runtime_error};
-use crate::event_loop::{future_into_py, on_event_loop};
+use crate::event_loop::{
+    ensure_open, future_into_py, is_forked_child, on_event_loop, spawn_if_same_process,
+};
 use crate::identifier::PyIdentifier;
 use crate::receive_message::{Checkpoint, PollingStrategy, ReceiveMessage};
+use crate::shutdown::ShutdownTask;
 
 /// The topics of a geo topic that an `IggyGeoConsumer` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,6 +170,7 @@ pub struct IggyGeoConsumer {
     turn: Arc<Mutex<()>>,
     /// Set by `shutdown()` to end a parked iteration.
     stopping: Arc<watch::Sender<bool>>,
+    closing: ShutdownTask,
     name: String,
     stream: PyIdentifier,
     topic: PyIdentifier,
@@ -240,6 +243,7 @@ impl IggyGeoConsumer {
         let inner = Arc::clone(&self.inner);
         let origin = origin.inner.clone();
         let start = start.inner;
+        ensure_open()?;
         let mut stopping = self.stopping.subscribe();
         future_into_py(py, async move {
             let seek = async {
@@ -265,7 +269,7 @@ impl IggyGeoConsumer {
     /// Raises the first error of the shutdowns. Every log shuts down whatever the others return.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn shutdown<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
-        future_into_py(py, self.shutting_down())
+        future_into_py(py, self.shutting_down(py)?)
     }
 
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[IggyGeoConsumer]", imports=("collections.abc")))]
@@ -290,7 +294,7 @@ impl IggyGeoConsumer {
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let body_failed = !exc_type.is_none();
-        let shutting_down = self.shutting_down();
+        let shutting_down = self.shutting_down(py)?;
         future_into_py(py, async move {
             crate::consumer::finish_exit(shutting_down.await, body_failed, "Geo consumer shutdown")
         })
@@ -313,19 +317,19 @@ impl IggyGeoConsumer {
 }
 
 impl IggyGeoConsumer {
-    /// The shutdown runs in a task of its own, so a cancel of the awaiting coroutine, as
-    /// asyncio does to `__aexit__` at the end of a program, does not leave a member in a group
-    /// until its session ends.
-    fn shutting_down(&self) -> impl Future<Output = PyResult<()>> + use<> {
-        let _: bool = self.stopping.send_replace(true);
+    /// The shutdown runs in one shared task of its own, so a cancel of the awaiting coroutine,
+    /// as asyncio does to `__aexit__` at the end of a program, does not leave a member in a
+    /// group until its session ends, and every caller shares the same outcome.
+    fn shutting_down(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<impl Future<Output = PyResult<()>> + use<>> {
+        let stopping = Arc::clone(&self.stopping);
         let inner = Arc::clone(&self.inner);
-        let shutdown = get_runtime().spawn(async move { inner.lock().await.shutdown().await });
-        async move {
-            shutdown
-                .await
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-                .map_err(to_runtime_error)
-        }
+        self.closing.run(py, move || {
+            let _: bool = stopping.send_replace(true);
+            async move { inner.lock().await.shutdown().await }
+        })
     }
 }
 
@@ -345,6 +349,7 @@ impl GeoReceivedMessageIterator {
 
     #[pyo3(name = "_next")]
     async fn next_message(&self) -> PyResult<GeoReceivedMessage> {
+        ensure_open()?;
         let mut stopping = self.stopping.subscribe();
         on_event_loop(async {
             let next = async {
@@ -400,11 +405,14 @@ impl Drop for Waiting {
             return;
         };
         // A seek can hold the lock for long, and it ends the wait itself first.
+        if is_forked_child() {
+            return;
+        }
         if let Ok(locked) = consumer.try_lock() {
             locked.end_wait();
             return;
         }
-        drop(get_runtime().spawn(async move { consumer.lock().await.end_wait() }));
+        spawn_if_same_process(async move { consumer.lock().await.end_wait() });
     }
 }
 
@@ -426,6 +434,7 @@ impl GeoConsumerOpener {
     // cancel never drops a consumer that Python received and nobody holds.
     #[pyo3(name = "_open")]
     async fn open(&self) -> PyResult<IggyGeoConsumer> {
+        ensure_open()?;
         let builder = self
             .0
             .lock()
@@ -446,6 +455,7 @@ impl GeoConsumerOpener {
                 inner: Arc::new(Mutex::new(opening.into_consumer()?)),
                 turn: Arc::default(),
                 stopping: Arc::new(watch::Sender::new(false)),
+                closing: ShutdownTask::default(),
             })
         })
         .await
@@ -469,7 +479,9 @@ impl Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         if let Some(mut consumer) = self.0.take() {
-            drop(get_runtime().spawn(async move { consumer.shutdown().await }));
+            spawn_if_same_process(async move {
+                drop(consumer.shutdown().await);
+            });
         }
     }
 }

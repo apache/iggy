@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
-use iggy::prelude::PartitionReader as RustPartitionReader;
+use iggy::prelude::{PartitionReader as RustPartitionReader, ReaderBuilder};
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use crate::client::{to_read_error, to_runtime_error};
 use crate::event_loop::{future_into_py, on_event_loop};
 use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
+use crate::shutdown::{GroupOpen, ShutdownTask, run_guarded_open};
 
 /// Reads the partitions of a topic in batches, with routing, prefetch and the position of each
 /// partition inside. Build one with `IggyClient.reader()`.
@@ -60,13 +61,26 @@ use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 #[pyclass]
 pub struct PartitionReader {
     inner: Arc<Mutex<Option<RustPartitionReader>>>,
+    closing: ShutdownTask,
 }
 
 impl PartitionReader {
     pub(crate) fn new(reader: RustPartitionReader) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(reader))),
+            closing: ShutdownTask::default(),
         }
+    }
+
+    fn closing(&self, py: Python<'_>) -> PyResult<impl Future<Output = PyResult<()>> + use<>> {
+        let inner = Arc::clone(&self.inner);
+        self.closing.run(py, move || async move {
+            let reader = inner.lock().await.take();
+            match reader {
+                Some(reader) => reader.close().await,
+                None => Ok(()),
+            }
+        })
     }
 }
 
@@ -201,18 +215,22 @@ impl PartitionReader {
     /// Stops the reader. It waits at most until the deadlines of the reads in flight. With
     /// `CommitPolicy.Manual()` it commits nothing. With `CommitPolicy.Auto`, it counts the last
     /// batch under `CommitAfter.Processing` and stores the latest counted position of each
-    /// partition. A group reader then leaves its group. Repeated calls are safe.
+    /// partition. A group reader then leaves its group.
     ///
     /// With `CommitPolicy.OnRead()`, it moves the offset of each partition with undelivered
     /// batches back to its last delivered message. A partition that delivered nothing and
     /// started at `Next` gets the offset before its first undelivered message, or no offset at
     /// offset 0.
     ///
+    /// Concurrent and repeated calls await the same close and share its outcome, including any
+    /// error. If a call is cancelled or times out, the close continues in the background (waiting
+    /// for any pending `next()` to finish first). Await `close()` again to observe completion.
+    ///
     /// Raises `IggyError` for the first failed store of the `OnRead` or the `Auto` close, or else
     /// `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another reader starts. Use `abandon_operation()` for an unresolved poll.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn close<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
-        future_into_py(py, closing(self.inner.clone()))
+        future_into_py(py, self.closing(py)?)
     }
 
     const fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -254,18 +272,44 @@ impl PartitionReader {
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let body_failed = !exc_type.is_none();
-        let closing = closing(self.inner.clone());
+        let closing = self.closing(py)?;
         future_into_py(py, async move {
             crate::consumer::finish_exit(closing.await, body_failed, "Reader close")
         })
     }
 }
 
-async fn closing(inner: Arc<Mutex<Option<RustPartitionReader>>>) -> PyResult<()> {
-    let reader = inner.lock().await.take();
-    match reader {
-        Some(reader) => reader.close().await.map_err(to_runtime_error),
-        None => Ok(()),
+/// The coroutine that builds the reader and joins the group of a group reader.
+pub fn opened_reader(
+    py: Python<'_>,
+    builder: ReaderBuilder,
+    group: Option<GroupOpen>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let opener = ReaderOpener(StdMutex::new(Some((builder, group))));
+    Bound::new(py, opener)?.call_method0("_open")
+}
+
+#[pyclass]
+struct ReaderOpener(StdMutex<Option<(ReaderBuilder, Option<GroupOpen>)>>);
+
+#[pymethods]
+impl ReaderOpener {
+    // Runs on the event loop so a finished open hands the reader to Python in the same step
+    // and never drops a joined group reader that Python did not receive.
+    #[pyo3(name = "_open")]
+    async fn open(&self) -> PyResult<PartitionReader> {
+        crate::event_loop::ensure_open()?;
+        let (builder, group) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("the reader was already opened"))?;
+        let reader = run_guarded_open(group, builder.build(), |reader| async move {
+            drop(reader.close().await);
+        })
+        .await?;
+        Ok(PartitionReader::new(reader.into_inner()?))
     }
 }
 

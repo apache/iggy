@@ -38,7 +38,11 @@ from apache_iggy import (
 )
 from apache_iggy import SendMessage as Message
 
-from .utils import read_offsets_with_cancels, wait_for_consumer_group_assignment
+from .utils import (
+    HoldableTcpRelay,
+    read_offsets_with_cancels,
+    wait_for_consumer_group_assignment,
+)
 
 INVALID_COMMAND = 3
 FEATURE_UNAVAILABLE = 5
@@ -394,6 +398,165 @@ class TestPartitionReader:
             await _next(reader)
 
     @pytest.mark.asyncio
+    async def test_cancelled_reader_close_still_rewinds_and_leaves_group(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a cancelled close() rewinds OnRead offsets and leaves the group."""
+        group_name = unique_name()
+        stream_name, topic_name = await _create_topic(iggy_client, unique_name)
+        await iggy_client.create_consumer_group(stream_name, topic_name, group_name)
+        await _send(iggy_client, stream_name, topic_name, [PARTITION_ID], count=5)
+
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+            reader = await client.reader(
+                stream_name,
+                topic_name,
+                consumer=Consumer.Group(group_name),
+                options=PollOptions(
+                    count=ONE_MESSAGE,
+                    max_wait=POLL_WAIT,
+                    commit=CommitPolicy.OnRead(),
+                ),
+            )
+            await wait_for_consumer_group_assignment(
+                iggy_client, stream_name, topic_name, group_name, members_count=1
+            )
+            first_batch = await asyncio.wait_for(reader.next(), READ_TIMEOUT_SECONDS)
+            delivered_last = first_batch.messages[-1].offset()
+            # Drain to the end, then cancel a long-polling next() and send more
+            # messages so the in-flight OnRead poll commits an undelivered batch.
+            while delivered_last < 4:
+                batch = await asyncio.wait_for(reader.next(), READ_TIMEOUT_SECONDS)
+                delivered_last = batch.messages[-1].offset()
+            pending = asyncio.ensure_future(reader.next())
+            await asyncio.sleep(0.05)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await _send(iggy_client, stream_name, topic_name, [PARTITION_ID], count=5)
+            # Wait until the in-flight OnRead poll stores past delivered_last.
+            async with asyncio.timeout(5):
+                while True:
+                    info = await iggy_client.get_consumer_offset(
+                        stream_name,
+                        topic_name,
+                        consumer=Consumer.Group(group_name),
+                        partition_id=PARTITION_ID,
+                    )
+                    if info is not None and info.stored_offset > delivered_last:
+                        break
+                    await asyncio.sleep(0.01)
+
+            relay.hold_replies()
+            first = asyncio.ensure_future(reader.close())
+            await relay.wait_until_reply_held()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            second = asyncio.ensure_future(reader.close())
+            await asyncio.sleep(0.05)
+            assert not second.done(), (
+                "second close() returned before the first finished closing"
+            )
+            relay.release_replies()
+            await asyncio.wait_for(second, timeout=5)
+            await client.disconnect()
+
+        group = await iggy_client.get_consumer_group(
+            stream_name, topic_name, group_name
+        )
+        assert group is not None
+        assert group.members_count == 0
+        offset = await iggy_client.get_consumer_offset(
+            stream_name,
+            topic_name,
+            consumer=Consumer.Group(group_name),
+            partition_id=PARTITION_ID,
+        )
+        assert offset is not None
+        assert offset.stored_offset == delivered_last
+
+    @pytest.mark.asyncio
+    async def test_concurrent_reader_closes_wait_for_offset_store_and_share_errors(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test concurrent close() calls wait for offset storage and share failures."""
+        stream_name, topic_name = await _create_topic(iggy_client, unique_name)
+        await _send(iggy_client, stream_name, topic_name, [PARTITION_ID], count=10)
+
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+            reader = await client.reader(
+                stream_name,
+                topic_name,
+                consumer=Consumer.Single(CONSUMER_ID),
+                partitions=[PARTITION_ID],
+                options=PollOptions(
+                    count=5,
+                    max_wait=POLL_WAIT,
+                    commit=CommitPolicy.Auto(
+                        AutoCommit(
+                            interval=timedelta(minutes=10),
+                            after=CommitAfter.Processing,
+                        )
+                    ),
+                ),
+            )
+            batch = await asyncio.wait_for(reader.next(), READ_TIMEOUT_SECONDS)
+            last_delivered = batch.messages[-1].offset()
+
+            relay.hold_replies()
+            first = asyncio.ensure_future(reader.close())
+            second = asyncio.ensure_future(reader.close())
+            await relay.wait_until_reply_held()
+            await asyncio.sleep(0.05)
+            assert not first.done() and not second.done(), (
+                "a concurrent close() returned before the offset store completed"
+            )
+            relay.release_replies()
+            assert await asyncio.gather(first, second) == [None, None]
+            await client.disconnect()
+
+        stored = await iggy_client.get_consumer_offset(
+            stream_name,
+            topic_name,
+            consumer=Consumer.Single(CONSUMER_ID),
+            partition_id=PARTITION_ID,
+        )
+        assert stored is not None
+        assert stored.stored_offset == last_delivered
+
+        # Concurrent closes must also both receive the error when offset store fails.
+        err_stream, err_topic = await _create_topic(iggy_client, unique_name)
+        await _send(iggy_client, err_stream, err_topic, [PARTITION_ID], count=5)
+        failing_reader = await iggy_client.reader(
+            err_stream,
+            err_topic,
+            consumer=Consumer.Single(CONSUMER_ID),
+            partitions=[PARTITION_ID],
+            options=PollOptions(
+                count=5,
+                max_wait=POLL_WAIT,
+                commit=CommitPolicy.Auto(
+                    AutoCommit(
+                        interval=timedelta(minutes=10),
+                        after=CommitAfter.Processing,
+                    )
+                ),
+            ),
+        )
+        await asyncio.wait_for(failing_reader.next(), READ_TIMEOUT_SECONDS)
+        await iggy_client.delete_topic(err_stream, err_topic)
+        results = await asyncio.gather(
+            failing_reader.close(),
+            failing_reader.close(),
+            return_exceptions=True,
+        )
+        assert all(isinstance(result, IggyError) for result in results), results
+
+    @pytest.mark.asyncio
     async def test_reader_refuses_an_invalid_configuration(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -514,6 +677,95 @@ class TestPartitionReader:
         assert left is not None
         assert left.members_count == 0
         assert left.members == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reader", [True, False])
+    async def test_cancelled_open_preserves_an_explicit_group_join(
+        self, iggy_client: IggyClient, unique_name, reader: bool
+    ):
+        stream, topic = await _create_topic(iggy_client, unique_name)
+        group = unique_name()
+        await iggy_client.create_consumer_group(stream, topic, group)
+        await _send(iggy_client, stream, topic, [0], count=1)
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+            try:
+                await client.join_consumer_group(stream, topic, group)
+                relay.hold_replies()
+                opening = asyncio.ensure_future(
+                    client.reader(stream, topic, consumer=Consumer.Group(group))
+                    if reader
+                    else client.consumer_group(group, stream, topic)
+                )
+                await relay.wait_until_reply_held()
+                opening.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await opening
+                relay.release_replies()
+                await asyncio.sleep(0.2)
+                batch = await client.poll_messages(
+                    stream,
+                    topic,
+                    consumer=Consumer.Group(group),
+                    partition_id=0,
+                    polling_strategy=PollingStrategy.First(),
+                    options=PollOptions(count=1),
+                )
+                assert len(batch.messages) == 1
+                await client.leave_consumer_group(stream, topic, group)
+            finally:
+                await client.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_group_reader_open_leaves_no_stranded_member(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a cancelled group reader() open cleans up its group membership."""
+        group_name = unique_name()
+        stream_name, topic_name = await _create_topic(
+            iggy_client, unique_name, partitions_count=len(PARTITIONS)
+        )
+        await iggy_client.create_consumer_group(stream_name, topic_name, group_name)
+
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+
+            async def joined_on_server() -> bool:
+                details = await iggy_client.get_consumer_group(
+                    stream_name, topic_name, group_name
+                )
+                return details is not None and details.members_count == 1
+
+            relay.hold_replies_when(joined_on_server)
+            opening = asyncio.ensure_future(
+                client.reader(
+                    stream_name,
+                    topic_name,
+                    consumer=Consumer.Group(group_name),
+                )
+            )
+            await relay.wait_until_reply_held()
+            opening.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+
+            relay.release_replies()
+            await wait_for_consumer_group_assignment(
+                iggy_client,
+                stream_name,
+                topic_name,
+                group_name,
+                members_count=0,
+                timeout=5,
+            )
+
+            reopened = await client.reader(
+                stream_name,
+                topic_name,
+                consumer=Consumer.Group(group_name),
+            )
+            await reopened.close()
+            await client.disconnect()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("transport_client", ["http"], indirect=True)

@@ -21,6 +21,8 @@
 import asyncio
 import contextlib
 import gc
+import logging
+import threading
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -43,6 +45,7 @@ from apache_iggy import (
 from apache_iggy import SendMessage as Message
 
 from .utils import (
+    HoldableTcpRelay,
     get_server_config,
     read_offsets_with_cancels,
     wait_for_consumer_group_assignment,
@@ -2304,6 +2307,64 @@ class TestConsumerGroup:
         assert group.members_count == 0
 
     @pytest.mark.asyncio
+    async def test_cancelled_consumer_group_open_leaves_no_stranded_member(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a cancelled consumer_group() open cleans up its group membership."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(
+            stream=stream_name,
+            name=topic_name,
+            options=TopicOptions(partitions_count=4),
+        )
+        await iggy_client.create_consumer_group(stream_name, topic_name, consumer_name)
+
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+
+            async def joined_on_server() -> bool:
+                details = await iggy_client.get_consumer_group(
+                    stream_name, topic_name, consumer_name
+                )
+                return details is not None and details.members_count == 1
+
+            relay.hold_replies_when(joined_on_server)
+            opening = asyncio.ensure_future(
+                client.consumer_group(
+                    consumer_name,
+                    stream_name,
+                    topic_name,
+                    create_consumer_group_if_not_exists=False,
+                )
+            )
+            await relay.wait_until_reply_held()
+            opening.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+
+            relay.release_replies()
+            await wait_for_consumer_group_assignment(
+                iggy_client,
+                stream_name,
+                topic_name,
+                consumer_name,
+                members_count=0,
+                timeout=5,
+            )
+
+            reopened = await client.consumer_group(
+                consumer_name,
+                stream_name,
+                topic_name,
+                create_consumer_group_if_not_exists=False,
+            )
+            await reopened.shutdown()
+            await client.disconnect()
+
+    @pytest.mark.asyncio
     async def test_negative_offset_drain_timeout_fails(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2385,6 +2446,126 @@ class TestConsumerGroup:
         assert resumed_messages == test_messages[yielded_count:]
 
     @pytest.mark.asyncio
+    async def test_cancelled_consumer_shutdown_still_rewinds_and_leaves_group(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a cancelled shutdown() finishes rewinding and leaving the group."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        partition_id = 0
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(
+            stream_name,
+            topic_name,
+            partition_id,
+            [Message(f"msg-{i}") for i in range(5)],
+        )
+
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+            consumer = await client.consumer_group(
+                consumer_name,
+                stream_name,
+                topic_name,
+                polling_strategy=PollingStrategy.Next(),
+                poll_options=PollOptions(
+                    count=5,
+                    max_wait=POLL_WAIT,
+                    commit=CommitPolicy.OnRead(),
+                ),
+            )
+            iterator = consumer.iter_messages()
+            yielded = [
+                await asyncio.wait_for(anext(iterator), timeout=5) for _ in range(2)
+            ]
+            assert yielded[-1].offset() == 1
+
+            relay.hold_replies()
+            first = asyncio.ensure_future(consumer.shutdown())
+            await relay.wait_until_reply_held()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            second = asyncio.ensure_future(consumer.shutdown())
+            await asyncio.sleep(0.05)
+            assert not second.done(), (
+                "second shutdown() returned before the first finished leaving"
+            )
+            relay.release_replies()
+            await asyncio.wait_for(second, timeout=5)
+            await client.disconnect()
+
+        group = await iggy_client.get_consumer_group(
+            stream_name, topic_name, consumer_name
+        )
+        assert group is not None
+        assert group.members_count == 0
+        offset = await iggy_client.get_consumer_offset(
+            stream_name,
+            topic_name,
+            consumer=Consumer.Group(consumer_name),
+            partition_id=partition_id,
+        )
+        assert offset is not None
+        assert offset.stored_offset == 1
+
+    @pytest.mark.asyncio
+    async def test_cancelled_consumer_shutdown_behind_run_still_closes(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a shutdown() cancelled behind a run still closes the consumer."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(
+            stream_name, topic_name, 0, [Message(f"msg-{i}") for i in range(3)]
+        )
+
+        consumer = await iggy_client.consumer_group(
+            consumer_name,
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        in_callback = asyncio.Event()
+        release_callback = asyncio.Event()
+        shutdown_event = asyncio.Event()
+
+        async def take(_message: ReceiveMessage) -> None:
+            in_callback.set()
+            await release_callback.wait()
+
+        run = asyncio.ensure_future(consumer.consume_messages(take, shutdown_event))
+        await asyncio.wait_for(in_callback.wait(), timeout=RUN_TIMEOUT_SECONDS)
+
+        first = asyncio.ensure_future(consumer.shutdown())
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        shutdown_event.set()
+        release_callback.set()
+        await asyncio.wait_for(run, timeout=RUN_TIMEOUT_SECONDS)
+
+        await wait_for_consumer_group_assignment(
+            iggy_client,
+            stream_name,
+            topic_name,
+            consumer_name,
+            members_count=0,
+            timeout=5,
+        )
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(consumer.iter_messages()), timeout=2)
+
+    @pytest.mark.asyncio
     async def test_cancelled_iterations_lose_and_repeat_no_message(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2464,6 +2645,132 @@ class TestConsumerGroup:
             await consumer.shutdown()
 
         assert refusals == ["seek() cannot run while consume_messages() runs"]
+
+    @pytest.mark.asyncio
+    async def test_seek_completes_while_another_task_iterates_idle_topic(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test seek() runs while another task is parked iterating an idle topic."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        partition_id = 0
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(
+            stream_name, topic_name, partition_id, [Message("first")]
+        )
+
+        consumer = await iggy_client.consumer_group(
+            consumer_name,
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        received: list[str] = []
+        first_seen = asyncio.Event()
+        second_seen = asyncio.Event()
+
+        async def iterate() -> None:
+            async for message in consumer.iter_messages():
+                received.append(message.payload().decode())
+                if len(received) == 1:
+                    first_seen.set()
+                elif len(received) == 2:
+                    second_seen.set()
+
+        iterating = asyncio.create_task(iterate())
+        try:
+            await asyncio.wait_for(first_seen.wait(), timeout=RUN_TIMEOUT_SECONDS)
+            await asyncio.sleep(0.1)
+            await asyncio.wait_for(
+                consumer.seek(partition_id, PollingStrategy.First()),
+                timeout=3,
+            )
+            await asyncio.wait_for(second_seen.wait(), timeout=RUN_TIMEOUT_SECONDS)
+        finally:
+            await asyncio.wait_for(consumer.shutdown(), timeout=RUN_TIMEOUT_SECONDS)
+            await asyncio.wait_for(iterating, timeout=RUN_TIMEOUT_SECONDS)
+
+        assert received == ["first", "first"]
+
+    @pytest.mark.asyncio
+    async def test_stopped_run_behind_idle_iterator_releases_seek(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        stream, topic = unique_name(), unique_name()
+        await iggy_client.create_stream(stream)
+        await iggy_client.create_topic(stream=stream, name=topic)
+        consumer = await iggy_client.consumer(
+            unique_name(),
+            stream,
+            topic,
+            partitions=[0],
+            poll_options=PollOptions(
+                count=1, max_wait=POLL_WAIT, commit=CommitPolicy.OnRead()
+            ),
+        )
+
+        async def take(_message: ReceiveMessage) -> None:
+            pytest.fail("the stopped run must not receive the message")
+
+        parked = asyncio.ensure_future(anext(consumer.iter_messages()))
+        try:
+            await asyncio.sleep(0)
+            stop = asyncio.Event()
+            running = consumer.consume_messages(take, stop)
+            stop.set()
+            await asyncio.wait_for(running, 3)
+            await asyncio.wait_for(consumer.seek(0, PollingStrategy.Next()), 3)
+            await iggy_client.send_messages(stream, topic, 0, [Message("after seek")])
+            assert (await asyncio.wait_for(parked, 3)).payload() == b"after seek"
+        finally:
+            parked.cancel()
+            await asyncio.gather(parked, return_exceptions=True)
+            await consumer.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_seek_right_after_consume_messages_raises_instead_of_waiting(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test seek() called right after consume_messages() raises immediately."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        consumer = await iggy_client.consumer_group(
+            consumer_name,
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+
+        async def take(_message: ReceiveMessage) -> None:
+            pass
+
+        try:
+            for _ in range(20):
+                shutdown_event = asyncio.Event()
+                run = asyncio.ensure_future(
+                    consumer.consume_messages(take, shutdown_event)
+                )
+                try:
+                    with pytest.raises(
+                        RuntimeError,
+                        match=r"seek\(\) cannot run while consume_messages\(\) runs",
+                    ):
+                        await asyncio.wait_for(
+                            consumer.seek(0, PollingStrategy.First()), timeout=0.5
+                        )
+                finally:
+                    shutdown_event.set()
+                    await asyncio.wait_for(run, timeout=RUN_TIMEOUT_SECONDS)
+        finally:
+            await asyncio.wait_for(consumer.shutdown(), timeout=RUN_TIMEOUT_SECONDS)
 
     @pytest.mark.asyncio
     async def test_consume_messages_without_an_event_runs_until_cancelled(
@@ -2587,6 +2894,111 @@ class TestConsumerGroup:
         assert consumer.get_last_stored_offset(0) == 0
 
     @pytest.mark.asyncio
+    async def test_raising_callback_is_logged_under_commit_after_delivery(
+        self, iggy_client: IggyClient, unique_name, caplog
+    ):
+        """Test callback exceptions under non-Processing policies are logged."""
+        stream_name, topic_name = unique_name(), unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(
+            stream_name, topic_name, 0, [Message(f"Delivery {i}") for i in range(3)]
+        )
+        consumer = await iggy_client.consumer_group(
+            unique_name(),
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=PollOptions(
+                count=10,
+                max_wait=POLL_WAIT,
+                commit=CommitPolicy.Auto(
+                    AutoCommit(every=CommitEvery.Message(), after=CommitAfter.Delivery)
+                ),
+            ),
+        )
+        handled: list[int] = []
+        shutdown_event = asyncio.Event()
+
+        async def take(message: ReceiveMessage) -> None:
+            if message.offset() == 1:
+                raise ValueError("delivery callback boom")
+            handled.append(message.offset())
+            if message.offset() == 2:
+                shutdown_event.set()
+
+        with caplog.at_level(logging.ERROR, logger="apache_iggy"):
+            try:
+                await asyncio.wait_for(
+                    consumer.consume_messages(take, shutdown_event),
+                    timeout=RUN_TIMEOUT_SECONDS,
+                )
+            finally:
+                await consumer.shutdown()
+
+        assert handled == [0, 2]
+        assert any(
+            record.exc_info is not None
+            and record.exc_info[0] is ValueError
+            and "delivery callback boom" in str(record.exc_info[1])
+            for record in caplog.records
+        ), caplog.records
+
+    @pytest.mark.asyncio
+    async def test_callback_exception_wins_when_shutdown_event_wait_is_cancelled(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a callback exception is not replaced by CancelledError from wait()."""
+        stream_name, topic_name = unique_name(), unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(
+            stream_name, topic_name, 0, [Message("m0"), Message("m1")]
+        )
+        consumer = await iggy_client.consumer_group(
+            unique_name(),
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=PollOptions(
+                count=10,
+                max_wait=POLL_WAIT,
+                commit=CommitPolicy.Auto(AutoCommit(every=CommitEvery.Message())),
+            ),
+        )
+        shutdown_event = asyncio.Event()
+        in_callback = asyncio.Event()
+        release = asyncio.Event()
+
+        async def take(_message: ReceiveMessage) -> None:
+            in_callback.set()
+            await release.wait()
+            raise ValueError("callback failed during wait cancel")
+
+        async def cancel_wait_task() -> None:
+            await asyncio.wait_for(in_callback.wait(), timeout=RUN_TIMEOUT_SECONDS)
+            for task in asyncio.all_tasks():
+                coro = task.get_coro()
+                if getattr(coro, "__qualname__", "") != "Event.wait":
+                    continue
+                frame = getattr(coro, "cr_frame", None)
+                if frame is not None and frame.f_locals.get("self") is shutdown_event:
+                    task.cancel()
+            await asyncio.sleep(0.05)
+            release.set()
+
+        driver = asyncio.create_task(cancel_wait_task())
+        try:
+            with pytest.raises(ValueError, match="callback failed during wait cancel"):
+                await asyncio.wait_for(
+                    consumer.consume_messages(take, shutdown_event),
+                    timeout=RUN_TIMEOUT_SECONDS,
+                )
+        finally:
+            await driver
+            await consumer.shutdown()
+
+    @pytest.mark.asyncio
     async def test_auto_commit_after_marked_stores_only_the_marked_position(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2688,6 +3100,136 @@ class TestConsumerGroup:
         ]
 
     @pytest.mark.asyncio
+    async def test_plain_callback_returning_shutdown_raises_instead_of_hanging(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a plain function returning consumer.shutdown() raises RuntimeError."""
+        stream_name, topic_name = unique_name(), unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(stream_name, topic_name, 0, [Message("plain")])
+        consumer = await iggy_client.consumer_group(
+            unique_name(),
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=PollOptions(
+                count=10,
+                max_wait=POLL_WAIT,
+                commit=CommitPolicy.Auto(AutoCommit(every=CommitEvery.Message())),
+            ),
+        )
+
+        def take(_message: ReceiveMessage):
+            return consumer.shutdown()
+
+        try:
+            with pytest.raises(
+                RuntimeError,
+                match=r"shutdown\(\) cannot run in a consume_messages\(\) callback",
+            ):
+                await asyncio.wait_for(consumer.consume_messages(take, None), timeout=5)
+        finally:
+            await asyncio.wait_for(consumer.shutdown(), timeout=5)
+
+    @pytest.mark.asyncio
+    async def test_task_started_in_callback_can_shut_down_after_run_ends(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a task spawned by a callback can shut down once the run ends."""
+        group_name, stream_name, topic_name = (
+            unique_name(),
+            unique_name(),
+            unique_name(),
+        )
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        await iggy_client.send_messages(stream_name, topic_name, 0, [Message("spawn")])
+        consumer = await iggy_client.consumer_group(
+            group_name,
+            stream_name,
+            topic_name,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        shutdown_event = asyncio.Event()
+        run_ended = asyncio.Event()
+        spawned: list[asyncio.Task[None]] = []
+
+        async def watchdog() -> None:
+            await run_ended.wait()
+            await consumer.shutdown()
+
+        async def take(_message: ReceiveMessage) -> None:
+            if not spawned:
+                spawned.append(asyncio.create_task(watchdog()))
+            shutdown_event.set()
+
+        await asyncio.wait_for(
+            consumer.consume_messages(take, shutdown_event), timeout=RUN_TIMEOUT_SECONDS
+        )
+        run_ended.set()
+        await asyncio.wait_for(spawned[0], timeout=RUN_TIMEOUT_SECONDS)
+
+        group = await iggy_client.get_consumer_group(
+            stream_name, topic_name, group_name
+        )
+        assert group is not None
+        assert group.members_count == 0
+
+    @pytest.mark.asyncio
+    async def test_nested_consumer_callback_refuses_outer_consumer_shutdown(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test shutting down an outer consumer in a nested callback raises."""
+        stream_name = unique_name()
+        topic_a, topic_b = unique_name(), unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_a)
+        await iggy_client.create_topic(stream=stream_name, name=topic_b)
+        await iggy_client.send_messages(stream_name, topic_a, 0, [Message("a")])
+        await iggy_client.send_messages(stream_name, topic_b, 0, [Message("b")])
+
+        consumer_a = await iggy_client.consumer_group(
+            unique_name(),
+            stream_name,
+            topic_a,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        consumer_b = await iggy_client.consumer_group(
+            unique_name(),
+            stream_name,
+            topic_b,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        event_a = asyncio.Event()
+        event_b = asyncio.Event()
+        refusals: list[str] = []
+
+        async def take_b(_message: ReceiveMessage) -> None:
+            try:
+                await consumer_a.shutdown()
+            except RuntimeError as error:
+                refusals.append(str(error))
+            event_b.set()
+
+        async def take_a(_message: ReceiveMessage) -> None:
+            await consumer_b.consume_messages(take_b, event_b)
+            event_a.set()
+
+        try:
+            await asyncio.wait_for(
+                consumer_a.consume_messages(take_a, event_a), timeout=5
+            )
+        finally:
+            await asyncio.wait_for(consumer_b.shutdown(), timeout=5)
+            await asyncio.wait_for(consumer_a.shutdown(), timeout=5)
+
+        assert refusals == ["shutdown() cannot run in a consume_messages() callback"]
+
+    @pytest.mark.asyncio
     async def test_shutdown_ends_a_parked_iteration(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2715,6 +3257,69 @@ class TestConsumerGroup:
 
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(parked, timeout=RUN_TIMEOUT_SECONDS)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_completes_when_iteration_waits_on_stopped_loop(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test shutdown() succeeds even if an iteration is parked on a stopped loop."""
+        consumer_name = unique_name()
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        host, port = get_server_config()
+        other_loop = asyncio.new_event_loop()
+        state: dict[str, object] = {}
+
+        async def park_iteration() -> None:
+            client = IggyClient(f"{host}:{port}")
+            await client.connect()
+            await client.login_user("iggy", "iggy")
+            consumer = await client.consumer_group(
+                consumer_name,
+                stream_name,
+                topic_name,
+                polling_strategy=PollingStrategy.First(),
+                poll_options=POLL_OPTIONS,
+            )
+            parked = asyncio.ensure_future(anext(consumer.iter_messages()))
+            await asyncio.sleep(0.2)
+            assert not parked.done()
+            state["client"] = client
+            state["consumer"] = consumer
+            state["parked"] = parked
+
+        def run_once() -> None:
+            asyncio.set_event_loop(other_loop)
+            other_loop.run_until_complete(park_iteration())
+            asyncio.set_event_loop(None)
+
+        thread = threading.Thread(target=run_once)
+        thread.start()
+        await asyncio.to_thread(thread.join, 10)
+        assert not thread.is_alive()
+
+        consumer = state["consumer"]
+        try:
+            # pyrefly: ignore  # missing-attribute
+            await asyncio.wait_for(consumer.shutdown(), timeout=5)
+            group = await iggy_client.get_consumer_group(
+                stream_name, topic_name, consumer_name
+            )
+            assert group is not None
+            assert group.members_count == 0
+        finally:
+            parked = state.get("parked")
+            if isinstance(parked, asyncio.Future) and not parked.done():
+                parked.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.to_thread(other_loop.run_until_complete, parked)
+            client = state.get("client")
+            if isinstance(client, IggyClient):
+                await client.disconnect()
+            other_loop.close()
 
     @pytest.mark.asyncio
     async def test_cancel_of_a_run_with_an_event_ends_the_run(

@@ -16,59 +16,208 @@
 // under the License.
 
 use std::future::poll_fn;
+use std::ops::{Deref, DerefMut};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 use futures::StreamExt;
 use futures::future::{Either, select};
 use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
 use iggy::prelude::{
-    Consumer as RustConsumer, ConsumerGroup as RustConsumerGroup,
-    ConsumerGroupDetails as RustConsumerGroupDetails,
+    CommitAfter as RustCommitAfter, CommitPolicy as RustCommitPolicy, Consumer as RustConsumer,
+    ConsumerGroup as RustConsumerGroup, ConsumerGroupDetails as RustConsumerGroupDetails,
     ConsumerGroupMember as RustConsumerGroupMember, Identifier, IggyConsumer as RustIggyConsumer,
-    IggyConsumerState as RustIggyConsumerState, IggyError, ReceivedMessage,
+    IggyConsumerBuilder, IggyConsumerState as RustIggyConsumerState, IggyError,
+    ReadError as RustReadError, ReceivedMessage,
 };
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration};
 use pyo3::intern;
-
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyTuple};
 use pyo3_async_runtimes::tokio::{get_current_locals, get_runtime, into_future, scope};
 use pyo3_async_runtimes::{TaskLocals, into_future_with_locals};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pymethods};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, MutexGuard, Notify, oneshot, watch};
+use tokio::task::JoinError;
 
 use crate::client::{to_read_error, to_runtime_error};
 use crate::event_loop::{
-    attach_unless_exiting, exit_gate_closed, future_into_py, gated, on_event_loop,
+    attach_unless_exiting, ensure_buffered_read, ensure_open, exit_gate_closed, future_into_py,
+    gated, on_event_loop, spawn_if_same_process,
 };
 use crate::identifier::PyIdentifier;
 use crate::poll_options::CommitPolicy;
 use crate::receive_message::{Checkpoint, PollingStrategy, ReceiveMessage};
+use crate::shutdown::{GroupOpen, ShutdownTask, run_guarded_open};
 
-/// Names the consumer whose `consume_messages()` callback runs in the current context, so a call
-/// that would wait for the run that waits for the callback raises instead.
+/// Holds the tuple of active `consume_messages()` run ids in the current context, so a call
+/// that would wait for an active run waiting on this callback raises instead.
 static CONSUMING_CALLBACK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// Generates unique process-wide ids for `consume_messages()` runs.
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Exclusive access to the inner consumer that notifies non-queuing waiters on release.
+#[derive(Clone)]
+pub struct ConsumerLock {
+    inner: Arc<Mutex<RustIggyConsumer>>,
+    released: Arc<Notify>,
+}
+
+impl ConsumerLock {
+    fn new(consumer: RustIggyConsumer) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(consumer)),
+            released: Arc::new(Notify::new()),
+        }
+    }
+
+    async fn lock(&self) -> ConsumerGuard<'_> {
+        let guard = self.inner.lock().await;
+        ConsumerGuard {
+            guard,
+            _notify: ReleaseNotifier(&self.released),
+        }
+    }
+
+    fn try_lock(&self) -> Option<ConsumerGuard<'_>> {
+        self.inner.try_lock().ok().map(|guard| ConsumerGuard {
+            guard,
+            _notify: ReleaseNotifier(&self.released),
+        })
+    }
+
+    fn try_next_buffered(&self) -> Option<ReceivedMessage> {
+        self.inner.try_lock().ok()?.try_next_buffered()
+    }
+}
+
+struct ReleaseNotifier<'a>(&'a Notify);
+
+impl Drop for ReleaseNotifier<'_> {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+/// Drops the `MutexGuard` before notifying waiters so the lock is already free on wake.
+struct ConsumerGuard<'a> {
+    guard: MutexGuard<'a, RustIggyConsumer>,
+    _notify: ReleaseNotifier<'a>,
+}
+
+impl Deref for ConsumerGuard<'_> {
+    type Target = RustIggyConsumer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ConsumerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+/// Active `consume_messages()` runs on one consumer.
+#[derive(Clone, Default)]
+pub struct ActiveRuns {
+    count: Arc<AtomicUsize>,
+    ids: Arc<StdMutex<Vec<u64>>>,
+}
+
+impl ActiveRuns {
+    fn enter(&self, run_id: u64) -> RunGuard {
+        let _: usize = self.count.fetch_add(1, Ordering::AcqRel);
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(run_id);
+        RunGuard {
+            count: Arc::clone(&self.count),
+            ids: Arc::clone(&self.ids),
+            run_id,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+    }
+
+    fn contains_any(&self, candidates: &[u64]) -> bool {
+        if candidates.is_empty() || !self.is_active() {
+            return false;
+        }
+        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        candidates.iter().any(|candidate| ids.contains(candidate))
+    }
+}
+
+struct RunGuard {
+    count: Arc<AtomicUsize>,
+    ids: Arc<StdMutex<Vec<u64>>>,
+    run_id: u64,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = ids.iter().position(|&id| id == self.run_id) {
+            let _: u64 = ids.swap_remove(pos);
+        }
+        drop(ids);
+        let _: usize = self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// A Python class representing the Iggy consumer.
 /// It provides asynchronous functionality through the contained runtime.
-// `inner` stays locked for the whole duration of a consumption run, so everything that can
-// be served from `state` or from a snapshot must not touch it.
+// Iteration and `consume_messages()` take `turn` before `inner`. A seek or shutdown only needs `inner`.
 #[gen_stub_pyclass]
 #[pyclass]
 pub struct IggyConsumer {
-    pub(crate) inner: Arc<Mutex<RustIggyConsumer>>,
+    pub(crate) inner: ConsumerLock,
+    /// Serializes iterations and `consume_messages()` because the core consumer wakes one task.
+    pub(crate) turn: Arc<Mutex<()>>,
     pub(crate) state: RustIggyConsumerState,
     pub(crate) name: String,
     pub(crate) stream: PyIdentifier,
     pub(crate) topic: PyIdentifier,
-    /// Set while `consume_messages()` holds `inner`, so a `seek()` from its callback fails
-    /// instead of waiting for the run that waits for the callback.
-    pub(crate) consuming: Arc<AtomicBool>,
-    /// Set by `shutdown()` before it waits for `inner`, which a parked iteration holds.
+    /// Active `consume_messages()` runs, checked by `seek()` and callback refusals.
+    pub(crate) active_runs: ActiveRuns,
+    /// Set by `shutdown()` to end a parked iteration or a retrying `seek()`.
     pub(crate) stopping: Arc<watch::Sender<bool>>,
+    /// Lock-free mirror of `stopping` for the buffered iteration fast path.
+    pub(crate) stopped: Arc<AtomicBool>,
+    /// Runs `shutdown()` once on Tokio so a cancelled caller cannot cut it short.
+    pub(crate) closing: ShutdownTask,
+}
+
+impl IggyConsumer {
+    pub(crate) fn new(
+        consumer: RustIggyConsumer,
+        state: RustIggyConsumerState,
+        name: String,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
+    ) -> Self {
+        Self {
+            inner: ConsumerLock::new(consumer),
+            turn: Arc::default(),
+            state,
+            name,
+            stream,
+            topic,
+            active_runs: ActiveRuns::default(),
+            stopping: Arc::new(watch::Sender::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            closing: ShutdownTask::default(),
+        }
+    }
 }
 
 #[gen_stub_pymethods]
@@ -77,8 +226,9 @@ impl IggyConsumer {
     /// Get the last offset handed over for this partition, or `None` until a message
     /// from the partition has been consumed.
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
-    fn get_last_consumed_offset(&self, partition_id: u32) -> Option<u64> {
-        self.state.get_last_consumed_offset(partition_id)
+    fn get_last_consumed_offset(&self, partition_id: u32) -> PyResult<Option<u64>> {
+        ensure_open()?;
+        Ok(self.state.get_last_consumed_offset(partition_id))
     }
 
     /// Get the last offset successfully stored for this partition, or `None` until
@@ -86,8 +236,9 @@ impl IggyConsumer {
     /// until a commit. Under `CommitPolicy.OnRead()` it is the end of the last batch that the
     /// consumer took from its reader.
     #[gen_stub(override_return_type(type_repr = "builtins.int | None"))]
-    fn get_last_stored_offset(&self, partition_id: u32) -> Option<u64> {
-        self.state.get_last_stored_offset(partition_id)
+    fn get_last_stored_offset(&self, partition_id: u32) -> PyResult<Option<u64>> {
+        ensure_open()?;
+        Ok(self.state.get_last_stored_offset(partition_id))
     }
 
     /// Gets the name of the consumer group.
@@ -163,6 +314,7 @@ impl IggyConsumer {
     /// Raises `IggyError` with `InvalidCommand` (3) without `CommitPolicy.Auto` and for a
     /// checkpoint that this consumer did not yield.
     fn mark(&self, checkpoint: &Checkpoint) -> PyResult<()> {
+        ensure_open()?;
         self.state.mark(checkpoint.inner).map_err(to_runtime_error)
     }
 
@@ -189,7 +341,8 @@ impl IggyConsumer {
     /// an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
     /// partition has an unknown outcome (resolve any offset write first), the errors of the read,
     /// lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
-    /// also from its callback: seek after the run ends.
+    /// including from its callback: seek after the run ends. `seek()` can run while another task
+    /// waits for the next item from `iter_messages()` on an idle topic.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn seek<'a>(
         &self,
@@ -197,20 +350,28 @@ impl IggyConsumer {
         partition_id: u32,
         start: &PollingStrategy,
     ) -> PyResult<Bound<'a, PyAny>> {
-        if self.consuming.load(Ordering::SeqCst) {
+        if self.active_runs.is_active() {
             return Err(PyRuntimeError::new_err(
                 "seek() cannot run while consume_messages() runs",
             ));
         }
         let inner = self.inner.clone();
         let start = start.inner;
+        ensure_open()?;
+        let mut stopping = self.stopping.subscribe();
         future_into_py(py, async move {
-            inner
-                .lock()
-                .await
-                .seek(partition_id, start)
-                .await
-                .map_err(to_runtime_error)
+            let seek = async {
+                let mut consumer = inner.lock().await;
+                // Under OnRead, pause any parked or cancelled iteration before seeking so
+                // it does not keep reading while the seek runs.
+                let _: bool = consumer.end_wait();
+                consumer.seek(partition_id, start).await
+            };
+            let stopped = stopping.wait_for(|stopping| *stopping);
+            match select(pin!(stopped), pin!(seek)).await {
+                Either::Left(_) => Err(to_runtime_error(IggyError::InvalidConfiguration)),
+                Either::Right((sought, _)) => sought.map_err(to_runtime_error),
+            }
         })
     }
 
@@ -238,7 +399,9 @@ impl IggyConsumer {
     /// closes the reader and leaves the consumer group. With `CommitPolicy.OnRead()`, it moves
     /// the offset back to the last yielded message, which a dropped consumer does not do.
     /// It ends a parked iteration at once, which then raises `StopAsyncIteration`, and it waits
-    /// for a running `consume_messages()` to end. Repeated calls are safe.
+    /// for a running `consume_messages()` to end. Concurrent and repeated calls await the same
+    /// shutdown and share its outcome, including any error. If a call is cancelled or times out,
+    /// shutdown continues in the background. Await `shutdown()` again to observe completion.
     /// Raises `IggyError` for a failed auto-commit drain store (with a non-zero
     /// `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
     /// `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another consumer starts. Use `abandon_operation()` for an unresolved poll. Raises `RuntimeError` in a
@@ -293,8 +456,10 @@ impl IggyConsumer {
     fn iter_messages(&self) -> ReceiveMessageIterator {
         ReceiveMessageIterator {
             inner: self.inner.clone(),
+            turn: Arc::clone(&self.turn),
             stopping: self.stopping.clone(),
-            owner: self.owner(),
+            stopped: Arc::clone(&self.stopped),
+            active_runs: self.active_runs.clone(),
         }
     }
 
@@ -313,12 +478,10 @@ impl IggyConsumer {
     /// `consume_messages()` again without abandoning or seeking.
     /// For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
     /// Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
-    /// the callback.
+    /// the callback. Both `async def` and plain callbacks run inside a copy of the context marked
+    /// for the active run, while tasks started in a callback can call `shutdown()` once that run
+    /// ends.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "keep the guard through the operation it serializes"
-    )]
     fn consume_messages<'a>(
         &self,
         py: Python<'a>,
@@ -327,20 +490,33 @@ impl IggyConsumer {
         #[gen_stub(override_type(type_repr="asyncio.Event | None", imports=("asyncio")))]
         shutdown_event: Option<Bound<'a, PyAny>>,
     ) -> PyResult<Bound<'a, PyAny>> {
-        refuse_in_callback(py, self.owner(), "consume_messages()")?;
+        ensure_open()?;
+        refuse_in_callback(py, &self.active_runs, "consume_messages()")?;
         let inner = self.inner.clone();
-        let consuming = self.consuming.clone();
+        let turn = Arc::clone(&self.turn);
+        let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
         let locals = get_current_locals(py)?;
         let callback_context = locals.context(py).call_method0("copy")?;
-        let _: Bound<'_, PyAny> = callback_context.call_method1(
-            "run",
-            (consuming_callback(py)?.getattr("set")?, self.owner()),
-        )?;
+        let var = consuming_callback(py)?;
+        let mut active_context_ids = callback_context
+            .call_method1("get", (var, PyTuple::empty(py)))?
+            .extract::<Vec<u64>>()?;
+        active_context_ids.push(run_id);
+        let updated_ids = PyTuple::new(py, active_context_ids)?;
+        let _: Bound<'_, PyAny> =
+            callback_context.call_method1("run", (var.getattr("set")?, updated_ids))?;
+        let stops_on_callback_error = matches!(
+            self.state.commit_policy(),
+            RustCommitPolicy::Auto(auto) if auto.after == RustCommitAfter::Processing
+        );
         let failure = Arc::new(StdMutex::new(None));
+        let callback_context_ref = callback_context.clone().unbind();
         let consumer = PyCallbackConsumer {
             callback: Arc::new(callback.unbind()),
+            callback_context: Arc::new(callback_context_ref),
             task_locals: Arc::new(Mutex::new(locals.clone().with_context(callback_context))),
             failure: failure.clone(),
+            stops_on_callback_error,
         };
         let shutdown = shutdown_event
             .map(|event| -> PyResult<_> {
@@ -349,6 +525,9 @@ impl IggyConsumer {
                 Ok((event.unbind(), requested))
             })
             .transpose()?;
+        // Register before `future_into_py` so a `seek()` in the same turn raises immediately.
+        // The guard moves into the spawned run and clears on drop even if the future is dropped.
+        let run_guard = self.active_runs.enter(run_id);
 
         future_into_py(py, async move {
             // The event holds the only strong reference to the task of its `wait()`, so a caller
@@ -362,9 +541,16 @@ impl IggyConsumer {
             // too.
             let (stop, stopped) = oneshot::channel::<()>();
             let run = get_runtime().spawn(async move {
-                let mut inner = inner.lock().await;
-                let _consuming = Consuming::start(consuming);
-                let mut consume = pin!(inner.consume_messages(&consumer, stopped));
+                let _run_guard = run_guard;
+                let acquire = async {
+                    let turn = turn.lock().await;
+                    (turn, inner.lock().await)
+                };
+                let ((_turn, mut locked), stopped) = match select(pin!(acquire), stopped).await {
+                    Either::Left(acquired) => acquired,
+                    Either::Right(_) => return Ok(()),
+                };
+                let mut consume = pin!(locked.consume_messages(&consumer, stopped));
                 // Behind the closed exit gate no callback runs, so a run that went on would
                 // count and store messages that no callback saw.
                 poll_fn(|cx| {
@@ -376,58 +562,96 @@ impl IggyConsumer {
                 })
                 .await
             });
-            let outcome = match shutdown_requested {
-                None => run.await,
+            let (outcome, wait_result) = match shutdown_requested {
+                None => (run.await, None),
                 Some(shutdown_requested) => match select(run, pin!(shutdown_requested)).await {
-                    Either::Left((outcome, _)) => outcome,
+                    Either::Left((outcome, _)) => (outcome, None),
                     Either::Right((requested, run)) => {
                         // A closed receiver only means consuming has already stopped, so the
-                        // result of the run is the one worth reporting.
+                        // result of the run takes precedence over the wait error.
                         let _: Option<()> = stop.send(()).ok();
-                        let outcome = run.await;
-                        let _: Py<PyAny> = requested?;
-                        outcome
+                        (run.await, Some(requested))
                     }
                 },
             };
-            match outcome.map_err(|error| PyRuntimeError::new_err(error.to_string()))? {
-                Ok(()) => Ok(()),
-                // A run that a callback ended raises the exception of that callback.
-                Err(error) if error.error == IggyError::CannotReadMessage => {
-                    let mut callback_failure =
-                        failure.lock().unwrap_or_else(PoisonError::into_inner);
-                    Err(callback_failure
-                        .take()
-                        .unwrap_or_else(|| to_read_error(error)))
-                }
-                Err(error) => Err(to_read_error(error)),
-            }
+            let callback_failure = failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            finish_consume_run(
+                outcome,
+                callback_failure,
+                wait_result,
+                stops_on_callback_error,
+            )
         })
     }
 }
 
 impl IggyConsumer {
-    /// Identifies this consumer to the guard of its callbacks.
-    fn owner(&self) -> usize {
-        Arc::as_ptr(&self.consuming) as usize
-    }
-
-    /// Ends a parked iteration and returns the shutdown, which waits for the consumer.
+    /// Ends a parked iteration and returns the shutdown, which runs to completion in one
+    /// shared task so a cancel cannot leave a member in the group.
     fn shutting_down(
         &self,
         py: Python<'_>,
     ) -> PyResult<impl Future<Output = PyResult<()>> + use<>> {
-        refuse_in_callback(py, self.owner(), "shutdown()")?;
-        let _: bool = self.stopping.send_replace(true);
+        refuse_in_callback(py, &self.active_runs, "shutdown()")?;
+        let stopping = Arc::clone(&self.stopping);
+        let stopped = Arc::clone(&self.stopped);
         let inner = self.inner.clone();
-        Ok(async move {
-            inner
-                .lock()
-                .await
-                .shutdown()
-                .await
-                .map_err(to_runtime_error)
+        self.closing.run(py, move || {
+            stopped.store(true, Ordering::Release);
+            let _: bool = stopping.send_replace(true);
+            async move { inner.lock().await.shutdown().await }
         })
+    }
+}
+
+/// The coroutine that builds the consumer and initializes it, joining a group member.
+pub fn opened_consumer(
+    py: Python<'_>,
+    builder: IggyConsumerBuilder,
+    group: Option<GroupOpen>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let opener = ConsumerOpener(StdMutex::new(Some((builder, group))));
+    Bound::new(py, opener)?.call_method0("_open")
+}
+
+#[pyclass]
+struct ConsumerOpener(StdMutex<Option<(IggyConsumerBuilder, Option<GroupOpen>)>>);
+
+#[pymethods]
+impl ConsumerOpener {
+    // Runs on the event loop so a finished open hands the consumer to Python in the same step
+    // and never drops a joined group consumer that Python did not receive.
+    #[pyo3(name = "_open")]
+    async fn open(&self) -> PyResult<IggyConsumer> {
+        ensure_open()?;
+        let (builder, group) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("the consumer was already opened"))?;
+        let guard = run_guarded_open(
+            group,
+            async move {
+                let mut consumer = builder.build();
+                consumer.init().await?;
+                Ok(consumer)
+            },
+            |mut consumer| async move {
+                drop(consumer.shutdown().await);
+            },
+        )
+        .await?;
+        let consumer_ref = guard.as_ref()?;
+        let state = consumer_ref.state();
+        let name = consumer_ref.name().to_owned();
+        let stream = PyIdentifier::try_from(consumer_ref.stream())?;
+        let topic = PyIdentifier::try_from(consumer_ref.topic())?;
+        let consumer = guard.into_inner()?;
+        Ok(IggyConsumer::new(consumer, state, name, stream, topic))
     }
 }
 
@@ -445,13 +669,17 @@ fn consuming_callback(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
         .map(|variable| variable.bind(py))
 }
 
-/// Refuses `call` in a `consume_messages()` callback of the consumer `owner`, which would wait
-/// for the run that waits for the callback.
-fn refuse_in_callback(py: Python<'_>, owner: usize, call: &str) -> PyResult<()> {
+/// Refuses `call` when the current context belongs to an active `consume_messages()` run of
+/// this consumer, which would wait for the run that waits for the callback.
+fn refuse_in_callback(py: Python<'_>, active_runs: &ActiveRuns, call: &str) -> PyResult<()> {
+    if !active_runs.is_active() {
+        return Ok(());
+    }
+    ensure_open()?;
     let running = consuming_callback(py)?
-        .call_method1("get", (py.None(),))?
-        .extract::<Option<usize>>()?;
-    if running == Some(owner) {
+        .call_method1("get", (PyTuple::empty(py),))?
+        .extract::<Vec<u64>>()?;
+    if active_runs.contains_any(&running) {
         return Err(PyRuntimeError::new_err(format!(
             "{call} cannot run in a consume_messages() callback"
         )));
@@ -459,20 +687,26 @@ fn refuse_in_callback(py: Python<'_>, owner: usize, call: &str) -> PyResult<()> 
     Ok(())
 }
 
-/// Marks a `consume_messages()` run while it holds the consumer. The drop also clears the mark
-/// of a run that panics.
-struct Consuming(Arc<AtomicBool>);
-
-impl Consuming {
-    fn start(consuming: Arc<AtomicBool>) -> Self {
-        consuming.store(true, Ordering::SeqCst);
-        Self(consuming)
-    }
-}
-
-impl Drop for Consuming {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+/// Maps the final outcome of a `consume_messages()` run. Precedence: callback exception
+/// (only under `CommitAfter.Processing`), then `ReadError`, then any error of the shutdown
+/// event wait.
+fn finish_consume_run(
+    outcome: Result<Result<(), RustReadError>, JoinError>,
+    callback_failure: Option<PyErr>,
+    wait_result: Option<PyResult<Py<PyAny>>>,
+    stops_on_callback_error: bool,
+) -> PyResult<()> {
+    match outcome.map_err(|error| PyRuntimeError::new_err(error.to_string()))? {
+        Ok(()) => {
+            if let Some(requested) = wait_result {
+                let _: Py<PyAny> = requested?;
+            }
+            Ok(())
+        }
+        Err(error) if stops_on_callback_error && error.error == IggyError::CannotReadMessage => {
+            Err(callback_failure.unwrap_or_else(|| to_read_error(error)))
+        }
+        Err(error) => Err(to_read_error(error)),
     }
 }
 
@@ -667,30 +901,40 @@ impl ConsumerGroupMember {
     }
 }
 
-#[pyclass]
+#[pyclass(frozen)]
 pub struct ReceiveMessageIterator {
-    pub(crate) inner: Arc<Mutex<RustIggyConsumer>>,
+    pub(crate) inner: ConsumerLock,
+    pub(crate) turn: Arc<Mutex<()>>,
     pub(crate) stopping: Arc<watch::Sender<bool>>,
-    pub(crate) owner: usize,
+    pub(crate) stopped: Arc<AtomicBool>,
+    pub(crate) active_runs: ActiveRuns,
 }
 
 #[pymethods]
 impl ReceiveMessageIterator {
     // pyo3 builds no slot from an `async fn`, so the slot returns the coroutine of `_next`.
     pub fn __anext__<'a>(slf: &Bound<'a, Self>) -> PyResult<Bound<'a, PyAny>> {
-        refuse_in_callback(slf.py(), slf.borrow().owner, "Iterating the consumer")?;
+        refuse_in_callback(slf.py(), &slf.get().active_runs, "Iterating the consumer")?;
         slf.call_method0(intern!(slf.py(), "_next"))
     }
 
     #[pyo3(name = "_next")]
     async fn next_message(&self) -> PyResult<ReceiveMessage> {
+        ensure_buffered_read()?;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(PyStopAsyncIteration::new_err("No more messages"));
+        }
+        if let Ok(_turn) = self.turn.try_lock()
+            && let Some(received) = self.inner.try_next_buffered()
+        {
+            return Ok(ReceiveMessage::from(received));
+        }
         let mut stopping = self.stopping.subscribe();
         on_event_loop(async {
             let next = async {
-                let mut inner = self.inner.lock().await;
-                inner.next().await
+                let _turn = self.turn.lock().await;
+                next_of(&self.inner).await
             };
-            // The iteration holds the consumer while it waits, so a shutdown ends it first.
             let stopped = stopping.wait_for(|stopping| *stopping);
             match select(pin!(next), pin!(stopped)).await {
                 Either::Left((Some(message), _)) => {
@@ -709,27 +953,70 @@ impl ReceiveMessageIterator {
     }
 }
 
+/// Polls the next item of the consumer while holding `inner` only during each poll, never while
+/// parked, and without joining `inner`'s Mutex queue so a stopped event loop cannot pin the lock.
+async fn next_of(consumer: &ConsumerLock) -> Option<Result<ReceivedMessage, RustReadError>> {
+    let mut waiting = Waiting(Some(consumer.clone()));
+    let mut notified = pin!(consumer.released.notified());
+    poll_fn(|cx| {
+        loop {
+            if let Ok(mut locked) = consumer.inner.try_lock()
+                && let Poll::Ready(message) = locked.poll_next_unpin(cx)
+            {
+                waiting.0 = None;
+                return Poll::Ready(message);
+            }
+            ready!(notified.as_mut().poll(cx));
+            notified.set(consumer.released.notified());
+        }
+    })
+    .await
+}
+
+/// Ends the wait of an iteration that the caller cancelled, so under `OnRead` the consumer does
+/// not keep committing batches that nobody asks for.
+struct Waiting(Option<ConsumerLock>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(consumer) = self.0.take() else {
+            return;
+        };
+        if crate::event_loop::is_forked_child() {
+            return;
+        }
+        if let Some(locked) = consumer.try_lock() {
+            let _: bool = locked.end_wait();
+            return;
+        }
+        spawn_if_same_process(async move {
+            let _: bool = consumer.lock().await.end_wait();
+        });
+    }
+}
+
 struct PyCallbackConsumer {
     callback: Arc<Py<PyAny>>,
+    callback_context: Arc<Py<PyAny>>,
     task_locals: Arc<Mutex<TaskLocals>>,
-    /// The exception of the last callback, so a run that it ends raises it.
+    /// The exception of the callback that ended the run under `CommitAfter.Processing`.
     failure: Arc<StdMutex<Option<PyErr>>>,
+    stops_on_callback_error: bool,
 }
 
 impl MessageConsumer for PyCallbackConsumer {
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "keep the guard through the operation it serializes"
-    )]
     async fn consume(&self, received: ReceivedMessage) -> Result<(), IggyError> {
-        let callback = self.callback.clone();
+        let partition_id = received.partition_id;
+        let offset = received.message.header.offset;
+        let callback = Arc::clone(&self.callback);
+        let callback_context = Arc::clone(&self.callback_context);
         let task_locals = self.task_locals.lock().await.clone();
         let message = ReceiveMessage::from(received);
         let called = get_runtime()
             .spawn(scope(task_locals, async move {
                 gated(attach_unless_exiting(|py| {
-                    let callback = callback.bind(py);
-                    let result = callback.as_any().call1((message,))?;
+                    let context = callback_context.bind(py).call_method0("copy")?;
+                    let result = context.call_method1("run", (callback.bind(py), message))?;
                     into_future(result)
                 })?)
                 .await
@@ -737,18 +1024,45 @@ impl MessageConsumer for PyCallbackConsumer {
             .await
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
             .and_then(|called| called);
-        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
         match called {
             Ok(_) => {
-                *failure = None;
+                if self.stops_on_callback_error {
+                    *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                }
                 Ok(())
             }
             Err(error) => {
-                *failure = Some(error);
+                if self.stops_on_callback_error {
+                    *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                } else {
+                    log_callback_exception(&error, partition_id, offset);
+                }
                 Err(IggyError::CannotReadMessage)
             }
         }
     }
+}
+
+fn log_callback_exception(error: &PyErr, partition_id: u32, offset: u64) {
+    // Log outside any mutex so a custom logging handler cannot deadlock or panic into Rust.
+    drop(attach_unless_exiting(|py| {
+        let logger = py
+            .import("logging")?
+            .call_method1("getLogger", ("apache_iggy",))?;
+        let kwargs = PyDict::new(py);
+        let exc_info = (error.get_type(py), error.value(py), error.traceback(py));
+        kwargs.set_item("exc_info", exc_info)?;
+        let _: Bound<'_, PyAny> = logger.call_method(
+            "error",
+            (
+                "consume_messages() callback raised for partition %s at offset %s",
+                partition_id,
+                offset,
+            ),
+            Some(&kwargs),
+        )?;
+        Ok(())
+    }));
 }
 
 pub fn finish_exit(result: PyResult<()>, body_failed: bool, action: &str) -> PyResult<bool> {
@@ -777,7 +1091,10 @@ pub fn finish_exit(result: PyResult<()>, body_failed: bool, action: &str) -> PyR
 
 #[cfg(test)]
 mod tests {
+    use pyo3::exceptions::PyValueError;
+
     use super::*;
+    use crate::client::ReadError;
 
     #[test]
     fn given_a_cleanup_error_when_exiting_should_preserve_an_active_exception() {
@@ -788,5 +1105,58 @@ mod tests {
             assert!(!finish_exit(failure(), true, action).unwrap());
             assert!(!finish_exit(Ok(()), true, action).unwrap());
         }
+    }
+
+    #[test]
+    fn given_non_processing_policy_when_run_ends_with_cannot_read_message_should_raise_read_error()
+    {
+        Python::initialize();
+        Python::attach(|py| {
+            let stale_callback = PyValueError::new_err("stale callback error");
+            let read_error = RustReadError::new(Some(0), IggyError::CannotReadMessage);
+
+            let mapped = finish_consume_run(Ok(Err(read_error)), Some(stale_callback), None, false)
+                .unwrap_err();
+
+            assert!(mapped.is_instance_of::<ReadError>(py));
+            assert!(!mapped.is_instance_of::<PyValueError>(py));
+        });
+    }
+
+    #[test]
+    fn given_processing_policy_when_wait_fails_alongside_run_error_should_preserve_run_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let callback_err = PyValueError::new_err("callback boom");
+            let cannot_read = RustReadError::new(Some(0), IggyError::CannotReadMessage);
+
+            let mapped_callback = finish_consume_run(
+                Ok(Err(cannot_read)),
+                Some(callback_err),
+                Some(Err(PyRuntimeError::new_err("wait cancelled"))),
+                true,
+            )
+            .unwrap_err();
+            assert!(mapped_callback.is_instance_of::<PyValueError>(py));
+
+            let read_error = RustReadError::new(Some(2), IggyError::HistoryUnavailable);
+            let mapped_read = finish_consume_run(
+                Ok(Err(read_error)),
+                None,
+                Some(Err(PyRuntimeError::new_err("wait cancelled"))),
+                true,
+            )
+            .unwrap_err();
+            assert!(mapped_read.is_instance_of::<ReadError>(py));
+
+            let mapped_wait = finish_consume_run(
+                Ok(Ok(())),
+                None,
+                Some(Err(PyRuntimeError::new_err("wait cancelled"))),
+                true,
+            )
+            .unwrap_err();
+            assert!(mapped_wait.is_instance_of::<PyRuntimeError>(py));
+        });
     }
 }
