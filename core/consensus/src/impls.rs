@@ -27,6 +27,9 @@ use crate::{
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
+use iggy_binary_protocol::requests::consumer_offsets::{
+    PREPARED_OFFSET_OVERHEAD, PREPARED_OFFSET_TAG,
+};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
     PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
@@ -1873,6 +1876,10 @@ where
     /// only a safeguard: each runs at boot, before anything but `join` sets
     /// the flag, and `join` sets it after `init_as_backup` returns.
     rejoined_on_recovered_log: Cell<bool>,
+    /// This replica began its view probe from normal status on a log it has
+    /// kept since: every op in it was acknowledged in `log_view`, so a late
+    /// `StartView` of that view must not rewind it.
+    probing_acknowledged_log: Cell<bool>,
     /// This replica left `Recovering` through the probe-exhaustion election
     /// on a log read back after a restart (see
     /// [`Self::rejoined_on_recovered_log`]) while
@@ -1892,7 +1899,7 @@ where
     /// holds. See [`Self::begin_storage_recovery`].
     storage_recovering: Cell<bool>,
     storage_recovering_durable: Cell<bool>,
-    recovery_view: Cell<Option<RecoveryView>>,
+    recovery_view: RefCell<Option<Box<RecoveryView>>>,
     /// This learner's disk may be an old copy of one that already voted, so it
     /// enters a configuration as a recovering voter.
     entry_fenced: Cell<bool>,
@@ -1928,12 +1935,12 @@ where
     /// replica's log, and silently retracting one lets the new primary assemble a
     /// quorum that never simultaneously existed.
     ///
-    /// Tagged by `(op, commit, journal_mutations)`, not by view, because that is
-    /// what the suffix describes: a view advance leaves the log alone so the
-    /// snapshot survives, while anything moving the head, the commit point or the
-    /// journal's contents makes the tag mismatch, which reads as no snapshot at
-    /// all.
-    local_dvc_suffix: RefCell<Option<(u64, u64, u64, DvcSuffix)>>,
+    /// Tagged by `(op, commit, journal_mutations, log_view)`, not by view,
+    /// because that is what the suffix describes: a view advance leaves the log
+    /// alone so the snapshot survives, while anything moving the head, the
+    /// commit point, the journal's contents or the view of the log makes the tag
+    /// mismatch, which reads as no snapshot at all.
+    local_dvc_suffix: RefCell<Option<(LocalDvcSuffixTag, DvcSuffix)>>,
 
     /// Counts mutations of the journal this replica's suffix is read from.
     ///
@@ -2131,6 +2138,16 @@ pub enum ConfigurationInstallError {
     },
 }
 
+/// What a cached `DoViewChange` suffix was built from. A snapshot whose tag no
+/// longer matches the replica reads as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalDvcSuffixTag {
+    op: u64,
+    commit: u64,
+    journal_mutations: u64,
+    log_view: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct RecoveryView {
     responders: u32,
@@ -2140,8 +2157,15 @@ struct RecoveryView {
     /// Voters whose copy is gone from a disk that began after the partition.
     gone: u32,
     highest: u32,
-    /// Nodes every counted responder reported retired as lost.
+    /// Nodes that every responder of the current round reported retired as
+    /// lost.
     retired_reports: u32,
+    /// The responders whose answers the current round holds. A round restarts
+    /// when this node retires a node the round's intersection lacks, or when an
+    /// answer names such a node. That answer is newer than the round, or it
+    /// predates the lift of a retirement, which only makes the round ask its
+    /// responders again.
+    retired_round: u32,
     /// Members whose latest reply said they retired this node.
     retired_by: u32,
     established: bool,
@@ -2366,7 +2390,7 @@ where
 
     #[expect(
         clippy::expect_used,
-        reason = "an admitted request is within the message size limit, so 8 more bytes fit a `u32`"
+        reason = "an admitted request is within the message size limit, so the offset context fits a `u32`"
     )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareHeader> {
         let message = if matches!(
@@ -2374,20 +2398,24 @@ where
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             let header = *self.header();
+            let body_start = size_of::<RoutedRequestHeader>();
             let payload_end = header.size as usize;
-            let total_size = payload_end
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE;
+            let total_size = payload_end + PREPARED_OFFSET_OVERHEAD;
             let mut prepared = if message_bus::is_auto_commit_client(header.client)
                 && self.as_slice().len() == total_size
             {
-                self
+                let mut prepared = self;
+                prepared
+                    .as_mut_slice()
+                    .copy_within(body_start..payload_end, body_start + 1);
+                prepared
             } else {
                 let mut prepared = Self::new(total_size);
-                prepared.as_mut_slice()[size_of::<RoutedRequestHeader>()..payload_end]
-                    .copy_from_slice(self.body());
+                prepared.as_mut_slice()[body_start + 1..=payload_end].copy_from_slice(self.body());
                 prepared
             };
-            prepared.as_mut_slice()[payload_end..total_size]
+            prepared.as_mut_slice()[body_start] = PREPARED_OFFSET_TAG;
+            prepared.as_mut_slice()[payload_end + 1..total_size]
                 .copy_from_slice(&header.owner_generation.to_le_bytes());
             prepared.transmute_header(|_, expanded: &mut RoutedRequestHeader| {
                 *expanded = header;

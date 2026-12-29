@@ -1905,25 +1905,17 @@ pub enum LifecycleFrame {
         max_bytes: Option<u64>,
     },
     /// Shard 0 asks the shard for the consumer group positions of its geo
-    /// and shadow partitions, for the round `round`, of the topics in
-    /// `scope` by stream and topic id, or of every log. The primaries here
-    /// propose to fold what their groups committed first.
-    ReportGeoPositions {
-        /// The round to answer.
-        round: u64,
-        /// The topics to report, by stream and topic id. `None` reports every log.
-        scope: Option<Vec<(usize, usize)>>,
-    },
+    /// and shadow partitions for a round. The primaries here propose to fold
+    /// what their groups committed first.
+    ReportGeoPositions(geo_positions::GeoReportRequest),
     /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
     /// the round with the partitions' positions now.
-    ReportGeoPositionsFolded {
-        /// The round to answer.
-        round: u64,
-        /// The topics to report, by stream and topic id. `None` reports every log.
-        scope: Option<Vec<(usize, usize)>>,
-    },
+    ReportGeoPositionsFolded(geo_positions::GeoReportRequest),
     /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
     GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),
+    /// Shard 0 accepted a shard's followed-partition report for these
+    /// `(namespace, followed_epoch, refresh_epoch)` markers.
+    GeoFollowedAccepted(Vec<(IggyNamespace, u64, u64)>),
     /// What the store took of a round's objects, sent to shard 0 by the task
     /// that stored them.
     GeoPositionsStored(Box<geo_positions::FinishedPositionsStore>),
@@ -3146,8 +3138,8 @@ where
     parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
     /// Retirements of lost voters shard 0 decided and has not persisted yet.
     retirement_changes: Cell<RetirementChanges>,
-    /// Nodes whose refused retirement this shard already logged.
-    retirement_refusals_logged: Cell<u32>,
+    /// What shard 0 noted about retirements in this boot.
+    retirement_notes: Cell<retirement::RetirementNotes>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -4865,8 +4857,15 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    let op_head = pending.map_or_else(
+        || partition.consensus().sequencer().current_sequence(),
+        |pending| pending.op_head,
+    );
+    // Nothing is cut for a head below the fence floor: a merged log that ends
+    // there is forfeited when its view would start (`start_pending_view`).
     if !partition.consensus().view_log_unproven()
         || partition.consensus().view_log_repair_op().is_some()
+        || op_head < partition.fence_floor()
     {
         return None;
     }
@@ -4874,12 +4873,6 @@ where
     let committed_floor = partition
         .fence_floor()
         .max(partition.log.journal().inner.evicted_through());
-    let op_head = pending.map_or_else(
-        || partition.consensus().sequencer().current_sequence(),
-        |pending| pending.op_head,
-    );
-    // An adopted head never omits a known commit (`handle_start_view`).
-    debug_assert!(op_head >= partition.fence_floor());
     let above_head = op_head.max(committed_floor).checked_add(1)?;
     partition
         .log

@@ -252,7 +252,7 @@
 //! [`IggyClient::consumer`]: crate::prelude::IggyClient::consumer
 //! [`IggyProducer`]: crate::prelude::IggyProducer
 //! [`IggyConsumer`]: crate::prelude::IggyConsumer
-//! [`MessageClient`]: crate::prelude::MessageClient
+//! [`MessageClient`]: trait@crate::prelude::MessageClient
 //! [`send_messages`]: crate::prelude::MessageClient::send_messages
 //! [`poll_messages`]: crate::prelude::MessageClient::poll_messages
 //! [`DirectConfig`]: crate::prelude::DirectConfig
@@ -274,7 +274,7 @@
 //! [`QuicClient`]: crate::quic::quic_client::QuicClient
 //! [`WebSocketClient`]: crate::prelude::WebSocketClient
 //! [`HttpClient`]: crate::http::http_client::HttpClient
-//! [`Client`]: crate::prelude::Client
+//! [`Client`]: trait@crate::prelude::Client
 //! [`BinaryTransport::send_raw_with_response`]: crate::binary::BinaryTransport::send_raw_with_response
 //! [`IggyClient::send_binary_request`]: crate::prelude::IggyClient::send_binary_request
 //! [`IggyClient::send_http_request`]: crate::prelude::IggyClient::send_http_request
