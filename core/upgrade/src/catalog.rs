@@ -173,8 +173,16 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         migrating("0.10.1-edge.15", 21, v0_12_7, 29, 30, 12),
         migrating(EDGE_16_SERVER_RELEASE, 22, v0_12_7, 29, 30, 12),
         migrating(EDGE_16_SERVER_RELEASE, 23, v0_12_7, 29, 30, 12),
+        migrating(EDGE_16_SERVER_RELEASE, 24, v0_12_7, 29, 30, 12),
+        migrating(EDGE_16_SERVER_RELEASE, 25, v0_12_7, 29, 30, 12),
         migrating(EDGE_16_SERVER_RELEASE, 26, v0_12_7, 29, 30, 12),
+        migrating(EDGE_16_SERVER_RELEASE, 27, v0_12_7, 29, 30, 12),
+        // Omit edge.16/28: two different transfer formats share that release key.
+        migrating(EDGE_16_SERVER_RELEASE, 29, v0_12_7, 29, 30, 12),
         migrating(EDGE_17_SERVER_RELEASE, 27, v0_12_7, 29, 30, 12),
+        migrating(EDGE_17_SERVER_RELEASE, 28, v0_12_7, 29, 30, 12),
+        migrating(EDGE_17_SERVER_RELEASE, 30, v0_12_7, 29, 30, 12),
+        migrating(EDGE_17_SERVER_RELEASE, 31, v0_12_7, 29, 30, 12),
     ]
     .into_iter()
     .collect()

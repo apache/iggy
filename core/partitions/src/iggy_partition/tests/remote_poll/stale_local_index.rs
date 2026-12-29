@@ -75,6 +75,8 @@ async fn given_a_stale_local_index_when_polling_remote_should_retry_without_skip
 async fn given_a_stale_local_index_and_a_damaged_log_when_rebuilding_should_preserve_the_fault() {
     let (directory, mut partition, store, _) = Box::pin(uploaded_partition()).await;
     let entry = stale_entry(&store).await;
+    attach(&mut partition, store.clone());
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let log = object_key(0, SegmentObject::Log);
     let mut damaged = ObjectStore::get_range(&*store, &log, 0..u64::MAX)
         .await
@@ -92,8 +94,6 @@ async fn given_a_stale_local_index_and_a_damaged_log_when_rebuilding_should_pres
             .is_complete()
     );
 
-    attach(&mut partition, store);
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let path = index_path(directory.path(), 0);
     let stale = IggyIndexCache::serialize(&entry);
     std::fs::write(&path, &stale).unwrap();
@@ -144,13 +144,14 @@ impl RemoteObjects for HoldFirstRead {
 async fn given_a_poll_using_the_old_entry_when_another_poll_repairs_it_should_retry() {
     let (directory, mut partition, store, local) = Box::pin(uploaded_partition()).await;
     let entry = stale_entry(&store).await;
+    attach(&mut partition, store.clone());
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let (release, gate) = oneshot::channel();
     let objects = Rc::new(HoldFirstRead {
         store,
         release: RefCell::new(Some(gate)),
     });
     attach(&mut partition, objects.clone());
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     std::fs::write(
         index_path(directory.path(), 0),
         IggyIndexCache::serialize(&entry),

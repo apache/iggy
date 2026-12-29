@@ -150,8 +150,18 @@ pub async fn write_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Res
     write_anchor_with_storage(&WalStorage::default(), partition_dir, anchor).await
 }
 
-pub(crate) async fn write_anchor_with_storage(
-    storage: &WalStorage,
+pub(crate) async fn write_anchor_with_storage<S: DurableStorage>(
+    storage: &S,
+    partition_dir: &str,
+    anchor: SegmentAnchor,
+) -> io::Result<()> {
+    replace_anchor(storage, partition_dir, anchor).await?;
+    storage.sync_directory(Path::new(partition_dir)).await
+}
+
+/// Sync and rename the record. The caller syncs the directory before relying on it.
+pub(crate) async fn replace_anchor<S: DurableStorage>(
+    storage: &S,
     partition_dir: &str,
     anchor: SegmentAnchor,
 ) -> io::Result<()> {
@@ -174,10 +184,72 @@ pub(crate) async fn write_anchor_with_storage(
         .note_descriptor_exhaustion(|| format!("creating {tmp_path}"))?;
     file.write(0, anchor.to_bytes().to_vec()).await?;
     file.sync_all().await?;
-    storage
-        .rename(Path::new(&tmp_path), Path::new(&path))
-        .await?;
-    storage.sync_directory(Path::new(partition_dir)).await
+    storage.rename(Path::new(&tmp_path), Path::new(&path)).await
+}
+
+/// Persist the gap before a zero-byte WAL checkpoint hides its first batch.
+#[cfg(test)]
+pub(crate) async fn anchor_wal_gap(
+    partition_dir: &str,
+    previous: journal::partition_journal::SegmentPosition,
+    planted_start: u64,
+) -> io::Result<()> {
+    anchor_wal_gap_with_storage(
+        &WalStorage::default(),
+        partition_dir,
+        previous,
+        planted_start,
+    )
+    .await
+}
+
+pub(crate) async fn anchor_wal_gap_with_storage<S: DurableStorage>(
+    storage: &S,
+    partition_dir: &str,
+    previous: journal::partition_journal::SegmentPosition,
+    planted_start: u64,
+) -> io::Result<()> {
+    match plan_wal_gap_anchor(storage, partition_dir, previous, planted_start).await? {
+        Some(anchor) => write_anchor_with_storage(storage, partition_dir, anchor).await,
+        // A previous rename may be visible after its directory sync failed.
+        // The WAL is about to publish a cursor that depends on this name.
+        None => storage.sync_directory(Path::new(partition_dir)).await,
+    }
+}
+
+pub(crate) async fn plan_wal_gap_anchor<S: DurableStorage>(
+    storage: &S,
+    partition_dir: &str,
+    previous: journal::partition_journal::SegmentPosition,
+    planted_start: u64,
+) -> io::Result<Option<SegmentAnchor>> {
+    let (sealed_start, sealed_end) = if previous.length > 0 {
+        (previous.start_offset, previous.next_offset - 1)
+    } else {
+        let prior = read_anchor_with_storage(storage, partition_dir, previous.start_offset)
+            .await?
+            .filter(|prior| prior.planted_start == previous.start_offset)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an empty WAL reservation has no predecessor anchor",
+                )
+            })?;
+        (prior.sealed_start, prior.sealed_end)
+    };
+    let anchor = SegmentAnchor {
+        planted_start,
+        sealed_start,
+        sealed_end,
+    };
+    match read_anchor_with_storage(storage, partition_dir, planted_start).await? {
+        Some(existing) if existing == anchor => Ok(None),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a different anchor already describes the WAL gap successor",
+        )),
+        None => Ok(Some(anchor)),
+    }
 }
 
 /// Read the anchor beside the segment starting at `start_offset`.
@@ -206,8 +278,8 @@ pub async fn read_anchor(
 ///
 /// # Errors
 /// As [`read_anchor`].
-pub async fn read_anchor_with_storage(
-    storage: &WalStorage,
+pub async fn read_anchor_with_storage<S: DurableStorage>(
+    storage: &S,
     partition_dir: &str,
     start_offset: u64,
 ) -> io::Result<Option<SegmentAnchor>> {
