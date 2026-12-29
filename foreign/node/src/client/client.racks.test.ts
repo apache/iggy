@@ -686,9 +686,12 @@ describe('rack-aware client', () => {
       await balancedSend(cluster.client);
       movedIn = true;
       context.mock.timers.tick(RACKS_TTL_MS + 1);
+      // The partition count expires with the racks. A send refreshes it in the background, and that lookup of
+      // partition 0 learns its primary again. Refreshing it first keeps the sends independent of when it returns.
+      await cluster.client.partitionCount(1, 2, {});
       for (let send = 0; send < 6; send++) await balancedSend(cluster.client);
       // Each primary older than the racks counts as unknown, so a send to it learns it again.
-      assert.deepEqual(cluster.sent, [0, 0, 2, 3, 0, 1, 0, 1]);
+      assert.deepEqual(cluster.sent, [0, 0, 2, 0, 1, 3, 0, 1]);
     } finally {
       context.mock.timers.reset();
       await cluster.close();
