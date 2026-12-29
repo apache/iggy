@@ -19,8 +19,10 @@
 
 package org.apache.iggy.client.async.tcp.vsr;
 
+import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.DecoderException;
 import org.junit.jupiter.api.AfterEach;
@@ -189,6 +191,95 @@ class VsrFrameDecoderTest {
             decoded.release();
         } finally {
             tightenedChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void shouldAccumulateLargeMultiChunkFrameAndFollowingFrameWithoutRepeatedLimitChecks() {
+        int largeSize = 200 * 1024;
+        int smallSize = VsrHeaders.HEADER_SIZE + 16;
+        AtomicInteger limitCalls = new AtomicInteger();
+        EmbeddedChannel chunked =
+                new EmbeddedChannel(new VsrFrameDecoder(VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE, request -> {
+                    limitCalls.incrementAndGet();
+                    return VsrFrameDecoder.DEFAULT_MAX_FRAME_SIZE;
+                }));
+        ByteBuf wire = Unpooled.buffer(largeSize + smallSize);
+        wire.writeZero(largeSize);
+        wire.setIntLE(VsrHeaders.SIZE_OFFSET, largeSize);
+        wire.setLongLE(VsrHeaders.REPLY_REQUEST_OFFSET, 7L);
+        wire.setLongLE(largeSize - Long.BYTES, 0x1122334455667788L);
+        int secondStart = wire.writerIndex();
+        wire.writeZero(smallSize);
+        wire.setIntLE(secondStart + VsrHeaders.SIZE_OFFSET, smallSize);
+        wire.setLongLE(secondStart + VsrHeaders.REPLY_REQUEST_OFFSET, 8L);
+        wire.setLongLE(secondStart + VsrHeaders.HEADER_SIZE, 0xCAFEBABEL);
+        try {
+            int step = 17 * 1024;
+            for (int offset = 0; offset < wire.readableBytes(); offset += step) {
+                int len = Math.min(step, wire.readableBytes() - offset);
+                chunked.writeInbound(wire.retainedSlice(offset, len));
+            }
+            ByteBuf first = chunked.readInbound();
+            ByteBuf second = chunked.readInbound();
+            try {
+                assertThat(first.readableBytes()).isEqualTo(largeSize);
+                assertThat(first.getLongLE(largeSize - Long.BYTES)).isEqualTo(0x1122334455667788L);
+                assertThat(second.readableBytes()).isEqualTo(smallSize);
+                assertThat(second.getLongLE(VsrHeaders.HEADER_SIZE)).isEqualTo(0xCAFEBABEL);
+                assertThat(limitCalls).hasValue(2);
+            } finally {
+                if (first != null) {
+                    first.release();
+                }
+                if (second != null) {
+                    second.release();
+                }
+            }
+        } finally {
+            wire.release();
+            chunked.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void shouldReleaseCumulationAndIncomingBufferWhenCumulationAllocationThrowsOom() {
+        EmbeddedChannel oomChannel = new EmbeddedChannel(new VsrFrameDecoder());
+        oomChannel.config().setAllocator(new AbstractByteBufAllocator(false) {
+            @Override
+            public boolean isDirectBufferPooled() {
+                return false;
+            }
+
+            @Override
+            protected ByteBuf newHeapBuffer(int initialCapacity, int maxCapacity) {
+                if (initialCapacity >= VsrHeaders.HEADER_SIZE + 4096) {
+                    throw new OutOfMemoryError("simulated direct/heap exhaustion");
+                }
+                return UnpooledByteBufAllocator.DEFAULT.heapBuffer(initialCapacity, maxCapacity);
+            }
+
+            @Override
+            protected ByteBuf newDirectBuffer(int initialCapacity, int maxCapacity) {
+                throw new OutOfMemoryError("simulated direct memory exhaustion");
+            }
+        });
+        ByteBuf firstChunk = Unpooled.buffer(VsrHeaders.HEADER_SIZE, VsrHeaders.HEADER_SIZE);
+        firstChunk.writeZero(VsrHeaders.HEADER_SIZE);
+        firstChunk.setIntLE(VsrHeaders.SIZE_OFFSET, VsrHeaders.HEADER_SIZE + 4096);
+        ByteBuf secondChunk = Unpooled.buffer(64);
+        secondChunk.writeZero(64);
+        try {
+            oomChannel.writeInbound(firstChunk);
+            assertThatThrownBy(() -> oomChannel.writeInbound(secondChunk)).isInstanceOf(OutOfMemoryError.class);
+            assertThat(firstChunk.refCnt()).isZero();
+            assertThat(secondChunk.refCnt()).isZero();
+        } finally {
+            try {
+                oomChannel.finishAndReleaseAll();
+            } catch (RuntimeException | Error ignored) {
+                // Expected after simulated OOM.
+            }
         }
     }
 }

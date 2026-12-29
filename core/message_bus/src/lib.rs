@@ -109,6 +109,7 @@ pub use transports::tls::TlsServerCredentials;
 
 pub use compio::runtime::JoinHandle;
 use configs::server::ServerConfig;
+pub use iggy_binary_protocol::consensus::AUTO_COMMIT_CLIENT_ID;
 use iggy_binary_protocol::{Command, GenericHeader, ReplyHeader};
 use iggy_common::StorageIncarnation;
 use prometheus_client::metrics::gauge::Gauge;
@@ -2266,16 +2267,6 @@ pub const fn client_id_owning_shard(client_id: u128) -> u16 {
 /// Server-originated operations have no session or cached receipt. Wire
 /// validation rejects this id, so no external client can claim it.
 pub const RESERVED_CLIENT_ID: u128 = 0;
-
-/// Reserved client id stamped on server-generated auto-commit
-/// `StoreConsumerOffset` ops (a poll's `auto_commit` replicated for failover).
-///
-/// Never belongs to a live connection: `mint_client_id` puts the shard in the
-/// top 16 bits and no real shard is `u16::MAX`, so `u128::MAX` is
-/// unreachable. The commit path recognises it and skips the (unwaited) reply,
-/// keeping an unrequested frame off a real client's lockstep stream. Nonzero,
-/// so it still satisfies the wire header's `client != 0` validation.
-pub const AUTO_COMMIT_CLIENT_ID: u128 = u128::MAX;
 
 /// Internal clients cannot collide with minted ids, whose shard is below `u16::MAX`.
 const SERVER_INTERNAL_CLIENT_HIGH: u128 = u128::MAX << u64::BITS;

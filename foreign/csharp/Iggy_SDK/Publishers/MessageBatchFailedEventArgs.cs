@@ -46,16 +46,60 @@ public class MessageBatchFailedEventArgs : EventArgs
     public int AttemptedRetries { get; }
 
     /// <summary>
+    ///     Gets the number of message payloads omitted from <see cref="FailedMessages" /> because the subscriber's
+    ///     buffered failure payloads exceeded the memory cap. Headers and <see cref="Exception" /> are still preserved.
+    /// </summary>
+    public int DroppedPayloadCount { get; }
+
+    /// <summary>
     ///     Initializes a new instance of the <see cref="MessageBatchFailedEventArgs" /> class.
     /// </summary>
     /// <param name="exception">The exception that caused the batch to fail.</param>
     /// <param name="failedMessages">The array of messages that failed to send.</param>
     /// <param name="attemptedRetries">The number of retry attempts that were made.</param>
-    public MessageBatchFailedEventArgs(Exception exception, Message[] failedMessages, int attemptedRetries = 0)
+    /// <param name="droppedPayloadCount">The number of message payloads omitted due to backpressure.</param>
+    public MessageBatchFailedEventArgs(Exception exception, Message[] failedMessages, int attemptedRetries = 0,
+        int droppedPayloadCount = 0)
     {
         Exception = exception;
         FailedMessages = failedMessages;
         Timestamp = DateTime.UtcNow;
         AttemptedRetries = attemptedRetries;
+        DroppedPayloadCount = droppedPayloadCount;
+    }
+
+    internal long EstimatedPayloadBytes()
+    {
+        long total = 0;
+        for (var i = 0; i < FailedMessages.Length; i++)
+        {
+            total += FailedMessages[i].Payload.Length + FailedMessages[i].RawUserHeaders.Length;
+        }
+
+        return total;
+    }
+
+    internal MessageBatchFailedEventArgs WithPayloadsDropped()
+    {
+        var headersOnly = new Message[FailedMessages.Length];
+        var dropped = 0;
+        for (var i = 0; i < FailedMessages.Length; i++)
+        {
+            var source = FailedMessages[i];
+            if (!source.Payload.IsEmpty || !source.RawUserHeaders.IsEmpty)
+            {
+                dropped++;
+            }
+
+            headersOnly[i] = new Message
+            {
+                Header = source.Header,
+                Payload = default,
+                UserHeaders = source.UserHeaders
+            };
+        }
+
+        return new MessageBatchFailedEventArgs(Exception, headersOnly, AttemptedRetries,
+            DroppedPayloadCount + dropped);
     }
 }

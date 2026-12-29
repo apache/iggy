@@ -53,15 +53,13 @@ async fn given_a_last_start_when_reads_return_nothing_should_keep_it_until_one_r
         let client = worker.config.client.clone();
         let _blocked_connection = client.write().await;
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
-        if on_read {
-            worker.schedule();
-            assert_eq!(
-                worker.active[&0].kind,
-                FetchKind::Lookup,
-                "a `Last` start applies only to a partition without a stored offset"
-            );
-            worker.complete(looked_up(&worker, 0, Ok(false)));
-        }
+        worker.schedule();
+        assert_eq!(
+            worker.active[&0].kind,
+            FetchKind::Lookup,
+            "an explicit group start captures the stored offset before reading"
+        );
+        worker.complete(looked_up(&worker, 0, Ok(false)));
         worker.schedule();
         assert_eq!(
             worker.active[&0].kind, kind,
@@ -234,7 +232,10 @@ async fn given_http_when_a_committing_reply_is_lost_should_keep_its_partition_bl
     assert_eq!(worker.shared.progress.blocked(0), Some(OPERATION));
     assert_eq!(
         next_error(&mut receiver),
-        ReadError::new(Some(0), IggyError::FetchProgressUncertain(OPERATION))
+        ReadError {
+            first_missing: Some(5),
+            ..ReadError::new(Some(0), IggyError::FetchProgressUncertain(OPERATION))
+        }
     );
     assert_eq!(worker.abandoning, Vec::<(u64, Vec<u32>)>::new());
 }
