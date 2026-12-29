@@ -561,7 +561,7 @@ impl IggyService {
     }
 
     #[tool(
-        description = "Resolve a write with an unknown outcome, using operation_id from an uncertain or blocked tool error. Success proves that the original write committed, but does not return its original response body. An uncertain result keeps the operation for another resolve. A committing poll (auto_commit=true or strategy=next) cannot be resolved and stays uncertain; use abandon_operation for it. Requires the read, create, update or delete permission. The admin permission alone is not enough.",
+        description = "Resolve a write with an unknown outcome, using operation_id from an uncertain or blocked tool error. Success proves that the original write committed, but does not return its original response body. An uncertain result keeps the operation for another resolve. This tool cannot replay a committing poll (auto_commit=true or strategy=next). A definitive late binary reply can release its block. Otherwise use abandon_operation. Requires the read, create, update or delete permission. The admin permission alone is not enough.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -585,7 +585,7 @@ impl IggyService {
     }
 
     #[tool(
-        description = "Abandon a write or a committing poll with an unknown outcome, using operation_id from an uncertain or blocked tool error. A committing poll (auto_commit=true or strategy=next) with an unknown outcome, such as a lost reply, blocks later polls and offset writes of its partition until it is abandoned. Abandoning drops only the recovery state of this MCP server. It does not undo the operation or learn its outcome, so the stored offset of such a poll stays unknown. Requires the read, create, update or delete permission. The admin permission alone is not enough.",
+        description = "Abandon a write or a committing poll with an unknown outcome, using operation_id from an uncertain or blocked tool error. A committing poll (auto_commit=true or strategy=next) with an unknown outcome blocks next polls, polls with auto_commit=true and offset writes on its partition. Explicit offset reads with auto_commit=false still work. A definitive late binary reply releases the block, in which case abandonment returns operation_not_retained. Abandoning frees local recovery state without stopping the request or learning its outcome. Requires the read, create, update or delete permission. The admin permission alone is not enough.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

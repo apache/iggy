@@ -301,6 +301,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         }
         let from_replica = header.replica;
+        // `merge_quorums` stops waiting for a retired voter, so its vote must not
+        // count either. A parked vote replayed after the retirement ends here.
+        if self.is_retired_member(from_replica) {
+            return Vec::new();
+        }
         // Refused before the vote can pull this replica into its view: an earlier
         // life of the sender may have sent it before losing what it promised.
         if !self.admits_vote_of(from_replica, header.incarnation) {
@@ -322,8 +327,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         };
 
-        // Ignore DVCs for old views
-        if msg_view < self.view.get() {
+        // Ignore DVCs for old views, and for views below one this life voted in:
+        // it may acknowledge nothing there, so it must neither enter nor lead one.
+        if msg_view < self.view.get() || msg_view < self.vote_view.get() {
             return Vec::new();
         }
 
@@ -442,9 +448,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             namespace_raw = self.group,
             "beginning view probe"
         );
+        // Only the caller knows whether the log survived: see
+        // `handle_normal_heartbeat_timeout`.
+        self.probing_acknowledged_log.set(false);
         self.status.set(Status::Recovering);
         self.probe_attempts.set(0);
         self.withdraw_view_change_vote();
+        // A primary that steps down here leaves its view as surely as one that
+        // starts a view change, so its waiters retry on the next primary. The
+        // parked log stays: a backup checks repaired bodies against it.
+        self.release_waiters();
         self.heartbeat_due.set(false);
         let mut timeouts = self.timeouts.borrow_mut();
         timeouts.stop(TimeoutKind::Prepare);
@@ -555,12 +568,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Peer side of the probe (sent by a Recovering replica at boot, or by
     /// a `ViewChange` backup whose copy of the concluding `StartView` was
     /// lost). Only the current view's PRIMARY answers, with a `StartView`;
-    /// backups stay silent and the prober retries. Special case: a probe
-    /// FROM the replica that is the current view's primary-by-index proves
-    /// that primary cannot lead (a probing replica has either lost its
-    /// state or abandoned the view), so a peer receiving it votes for the
-    /// next view immediately instead of waiting out the heartbeat timeout on
-    /// a slot known to be dead.
+    /// backups stay silent and the prober retries. Two probes move the group
+    /// instead of drawing an answer:
+    ///
+    /// - A probe FROM the replica that is the current view's primary-by-index
+    ///   proves that primary cannot lead (a probing replica has either lost
+    ///   its state or abandoned the view), so a peer receiving it votes for
+    ///   the next view immediately instead of waiting out the heartbeat
+    ///   timeout on a slot known to be dead.
+    /// - A probe from a voter of this configuration stamped with a view above
+    ///   the primary's own makes the primary enter a view change, because the
+    ///   prober refuses every `StartView` below its view.
     ///
     /// # Panics
     /// Panics when the probe is routed to the wrong group.
@@ -600,12 +618,62 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if self.log_view.get() != self.view.get() {
             return Vec::new();
         }
+        // The prober's view is above this one, and it refuses every `StartView`
+        // below its view. Lead the group up to it, as a TigerBeetle replica
+        // joins the view change of a message from a newer view. Only a voter of
+        // this configuration can pull the group along: a frame of another epoch
+        // names a member index of another roster. A prober that is the primary
+        // of its own view cannot lead it, as above, so the group goes one view
+        // further.
+        if header.view > self.view.get()
+            && header.replica < self.replica_count.get()
+            && header.configuration_epoch == self.configuration_epoch.get()
+        {
+            let target = if self.primary_index(header.view) == header.replica {
+                header.view.checked_add(1)
+            } else {
+                Some(header.view)
+            };
+            return target.map_or_else(Vec::new, |view| {
+                self.enter_view_change(
+                    plane,
+                    view.max(self.vote_view.get()),
+                    ViewChangeReason::ProbeFromNewerView,
+                )
+            });
+        }
+        vec![self.start_view_reply(header)]
+    }
+
+    /// The `StartView` that a settled primary sends a learner that asks for
+    /// it, or nothing. It never moves the group: a learner, or a voter of an
+    /// older configuration that repairs through the learner path, cannot pull
+    /// the group along.
+    ///
+    /// # Panics
+    /// Panics when the probe is routed to the wrong group.
+    #[must_use]
+    pub fn learner_start_view(&self, header: &RequestStartViewHeader) -> Option<VsrAction> {
+        assert_eq!(
+            header.group, self.group,
+            "RequestStartView routed to wrong group"
+        );
+        (!self.is_learner()
+            && self.status.get() == Status::Normal
+            && self.is_primary()
+            && !self.ceded_primaryship.get()
+            && self.log_view.get() == self.view.get())
+        .then(|| self.start_view_reply(header))
+    }
+
+    /// The `StartView` of the current view, addressed to the prober alone.
+    fn start_view_reply(&self, header: &RequestStartViewHeader) -> VsrAction {
         // Echo the requester's incarnation so it can prove this StartView
         // post-dates its restart (a probe reply, not a stale in-flight message).
         // Addressed to the requester alone: the nonce proves freshness for that
         // replica only, and a peer recovering at the same time would read it as
         // foreign and reject a StartView that is in fact current.
-        vec![VsrAction::SendStartView {
+        VsrAction::SendStartView {
             view: self.view.get(),
             op: self.sequencer.current_sequence(),
             commit: self.dvc_commit(),
@@ -617,7 +685,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // commit point and applies its own stale entry.
             suffix: self.local_dvc_suffix().headers().to_vec(),
             group: self.group,
-        }]
+        }
     }
 
     /// Set the commit floor after journal repair filled `(floor, commit_max]`:
@@ -936,7 +1004,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let msg_op = header.op;
         let msg_commit = header.commit;
 
-        if let Some(recovery) = self.recovery_view.get()
+        if let Some(recovery) = self.recovery_view()
             && (!recovery.established
                 || msg_view < recovery.highest
                 || (msg_view == recovery.highest && header.incarnation != self.incarnation()))
@@ -989,12 +1057,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Within one view the primary's log only grows. A Normal replica already
         // in that log_view must keep its acknowledged head when a StartView arrives
         // late or forwarded prepares overtake it. Only its commit watermark can advance.
-        // Normal only: a restarted replica re-derives its head from a journal that
-        // can still hold a suffix the view discarded. Skipping on that head would
-        // drop the answer to its own probe, and its election would push the
-        // discarded suffix back.
+        // A live replica that probes behind a newer view keeps its head too, as
+        // it never restarted. A restarted replica re-derives its head from a
+        // journal that can still hold a suffix the view discarded. Skipping on
+        // that head would drop the answer to its own probe, and its election
+        // would push the discarded suffix back.
         let head = self.sequencer.current_sequence();
-        if self.status.get() == Status::Normal
+        let status = self.status.get();
+        let holds_acknowledged_head = status == Status::Normal
+            || (status == Status::Recovering && self.probing_acknowledged_log.get());
+        if holds_acknowledged_head
             && !self.view_log_unproven()
             && msg_view == self.log_view.get()
             && msg_op <= head
@@ -1009,7 +1081,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Adoption may discard an uncommitted WAL suffix, never a committed prefix. A
         // newer view's head covers every op committed before that view, the skip
         // above keeps what a Normal replica acked in its view, and this guard keeps
-        // what this replica knows is committed. A restarted replica relies on no
+        // what this replica knows is committed, except for commits it never held
+        // (see `may_adopt_below_known_commit`). A restarted replica relies on no
         // StartView sent before its restart reaching it; the incarnation guard
         // enforces that for probe answers when incarnations are set.
         //
@@ -1017,7 +1090,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // cannot truncate it; the plane sweeps it on every adoption
         // (`reconcile_{metadata,partition}_view_divergence`, above-head branch)
         // before the primary's next prepare can land on a relic.
-        if msg_op < self.commit_max() {
+        if msg_op < self.commit_max() && !self.may_adopt_below_known_commit(msg_view, msg_op) {
             tracing::warn!(
                 target: "consensus::impls",
                 group = self.group,
@@ -1038,6 +1111,24 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         ControlFlow::Continue(())
+    }
+
+    /// Whether a `StartView` of `msg_view` with head `msg_op` below
+    /// `commit_max` discards only commits that this replica heard of and never
+    /// held.
+    ///
+    /// Under `replicated` durability a view change can drop an op with every
+    /// replica that held it (`MergeQuorums::unservable_discards`). A backup
+    /// that learned of its commit from a heartbeat cannot bring it back, and
+    /// refusing the view keeps it out of an idle group for good. Only a newer
+    /// view than the log's can drop it: within one view the primary's log only
+    /// grows, so a `StartView` of the log's own view below a known commit is
+    /// a late one.
+    fn may_adopt_below_known_commit(&self, msg_view: u32, msg_op: u64) -> bool {
+        msg_view > self.log_view.get()
+            && !self.recovered_log_complete.get()
+            && msg_op >= self.commit_min()
+            && msg_op >= self.commit_max().min(self.sequencer.current_sequence())
     }
 
     /// Adopt the view of a `StartView` whose evidence passed: install its log,
@@ -1079,12 +1170,27 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.merge_deadlocked.set(false);
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
+        self.probing_acknowledged_log.set(false);
         self.ceded_primaryship.set(false);
         // The view's log comes from a settled primary, but until repair fills this
         // replica's holes from it the log can still lack acknowledged ops, so a
         // later view change must not count it as trusted.
         if !needs_reconciliation {
             self.untrusted_log.set(false);
+        }
+        // The view lost commits this replica never held. Forget them, so that
+        // the prepare that reuses one of their op numbers waits for its own.
+        if msg_op < self.commit_max.get() {
+            tracing::warn!(
+                target: "consensus::impls",
+                group = self.group,
+                replica = self.replica.get(),
+                view = msg_view,
+                op = msg_op,
+                commit_max = self.commit_max.get(),
+                "adopting a view that lost ops this replica heard committed but never held"
+            );
+            self.commit_max.set(msg_commit.max(self.commit_min.get()));
         }
         self.advance_commit_max(msg_commit);
         self.reset_view_change_state();
@@ -1094,7 +1200,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view_log_unproven.set(needs_reconciliation);
         self.view_log_unproven_through.set(u64::MAX);
         self.view_log_missing_op.set(None);
-        self.pipeline.borrow_mut().clear();
+        self.clear_pipeline();
 
         // Cross-check the announced head against the headers published with it: a
         // suffix head disagreeing with `header.op` means an inconsistently built
@@ -1102,6 +1208,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let announced = self.adopt_start_view_suffix(header, suffix);
         *self.adopted_view.borrow_mut() = Some(adopted);
         self.adopted_view_dirty.set(true);
+        // The snapshot describes the log of the previous `log_view`. A view that
+        // keeps the head, the commit point and the journal would leave it
+        // matching its tag, and the next vote would present it under this view.
+        self.invalidate_local_dvc_suffix();
         self.sequencer.set_sequence(announced);
         // Settle a gated suffix's fate as a backup too, so a later election inherits
         // a decided barrier rather than a latched one.

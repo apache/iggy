@@ -191,7 +191,7 @@ Each topic is an ordinary group of the same name, with its own offsets and its o
 
 `getMetadataChanges()` follows the metadata log. `sendBinaryRequestToReplica()` sends supported non-replicated commands to a selected node. See [Metadata changes](/docs/sdk/metadata-changes).
 
-Retained mutation errors expose an operation ID. Use `resolveOperation()` on the same client to retry its retained identity, or `abandonOperation()` to accept the unknown result and release local state. A lost committing poll throws `FetchProgressUncertain` and blocks progress for the partition until abandonment.
+Retained mutation errors expose an operation ID. Use `resolveOperation()` on the same client to retry its retained identity, or `abandonOperation()` to accept the unknown result and release local state. A lost committing poll throws `FetchProgressUncertain` and blocks progress for the partition until a definitive late binary reply settles it or abandonment.
 
 ## Examples
 

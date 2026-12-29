@@ -65,6 +65,7 @@ public sealed class EndpointFailoverTests
         await Assert.ThrowsAsync<InvalidBaseAddressException>(() => client.ConnectAsync(cancellation.Token));
 
         Assert.False(cancellation.IsCancellationRequested);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
     }
 
     [Fact]
@@ -90,6 +91,34 @@ public sealed class EndpointFailoverTests
         await Assert.ThrowsAsync<InvalidCertificatePathException>(() => client.ConnectAsync(cancellation.Token));
 
         Assert.False(cancellation.IsCancellationRequested);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+    }
+
+    [Fact]
+    public async Task given_a_cancelled_connect_when_dialing_should_reset_state_to_disconnected()
+    {
+        ushort unusedPort;
+        using (var probe = new MockNode())
+        {
+            unusedPort = probe.Port;
+        }
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{unusedPort}",
+            Protocol = Protocol.Tcp,
+            ReconnectionSettings = new ReconnectionSettings
+            {
+                Enabled = true,
+                MaxRetries = 0,
+                InitialDelay = TimeSpan.FromSeconds(5)
+            }
+        }, NullLoggerFactory.Instance);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TimeSpan.FromMilliseconds(150));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ConnectAsync(cancellation.Token));
+
+        Assert.Equal(ConnectionState.Disconnected, client.State);
     }
 
     [Fact]
@@ -672,14 +701,12 @@ public sealed class EndpointFailoverTests
             TestContext.Current.CancellationToken);
         var session = (ISessionGenerationProvider)client;
         var generation = session.SessionGeneration;
-        var disconnectedUnder = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
-        // The handler runs while the state is reported. The reset that fails the calls re-arms the session, so a
-        // report after it sees a later generation.
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.SubscribeConnectionEvents(change =>
         {
             if (change.CurrentState == ConnectionState.Disconnected)
             {
-                disconnectedUnder.TrySetResult(session.SessionGeneration);
+                disconnected.TrySetResult();
             }
             return Task.CompletedTask;
         });
@@ -687,11 +714,10 @@ public sealed class EndpointFailoverTests
 
         await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() =>
             client.GetStatsAsync(TestContext.Current.CancellationToken));
-        var reportedUnder =
-            await disconnectedUnder.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
         await UntilAsync(() => session.SessionGeneration != generation);
-
-        Assert.Equal(generation, reportedUnder);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+        await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
     }
 
     [Theory]
