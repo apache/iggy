@@ -184,6 +184,12 @@ pub enum MigrationError {
     /// A mapped user password has an invalid length or spans multiple lines.
     #[error("password file {0} must contain one line within the server password length limits")]
     Password(PathBuf),
+    /// A source user in the mapping is missing from the frozen catalog.
+    #[error("source user {username} is mapped but missing from the frozen catalog")]
+    MappedUserMissing {
+        /// The source username.
+        username: String,
+    },
     /// An expiry or size cap can trim the frozen transfer.
     #[error("topic {stream}/{topic} has expiry or a finite size limit")]
     Retention {
@@ -1965,13 +1971,15 @@ impl MigrationError {
 
     fn should_abort(&self, effect: MigrationEffect) -> bool {
         // Each of these repeats on every resume. Capture froze the catalog, so
-        // no client can remove a topic or user that does not fit.
+        // no client can remove a topic or user that does not fit, or restore a
+        // mapped user deleted before capture.
         if effect == MigrationEffect::Export {
             return matches!(
                 self,
                 Self::Retention { .. }
                     | Self::Tiered { .. }
                     | Self::UnsupportedTopic { .. }
+                    | Self::MappedUserMissing { .. }
                     | Self::Transfer(
                         TransferError::RangeConflict { .. }
                             | TransferError::UnmappedUser { .. }

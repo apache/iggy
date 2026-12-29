@@ -28,7 +28,7 @@ use crate::migration::export::{
 };
 use crate::migration::import::Importer;
 use crate::migration::records::{
-    FeatureSet, FinalManifest, Manifest, SCHEMA_VERSION, TransferIdentity,
+    Catalog, FeatureSet, FinalManifest, Manifest, SCHEMA_VERSION, TransferIdentity,
 };
 use crate::selection::read_root_identity;
 use crate::supervisor::{Supervisor, digest_file};
@@ -306,6 +306,7 @@ impl World for Deployments<'_> {
                 let source = self.link(plan, Side::Source).await?;
                 check_topics(source.client()).await?;
                 let manifest = export_manifest(source, plan.identity(), &mapping).await?;
+                check_frozen_users(&mapping, &manifest.catalog)?;
                 source.check_coverage(&manifest).await?;
                 let capture = phase(
                     source.client(),
@@ -1584,6 +1585,27 @@ pub(super) fn check_users<'a>(
     Ok(())
 }
 
+/// Refuse a mapping that names a source user the frozen catalog lacks.
+/// [`check_users`] matched the mapping when the plan was accepted, but a user
+/// deleted before capture leaves its target id vacant, and a gap the plan did
+/// not count can make the destination refuse every copy of the users.
+pub(super) fn check_frozen_users(mapping: &UserMapping, catalog: &Catalog) -> Result<()> {
+    let frozen = catalog
+        .users
+        .iter()
+        .map(|user| user.target_id.0)
+        .collect::<BTreeSet<_>>();
+    match mapping
+        .iter()
+        .find(|(_, target)| !frozen.contains(&target.id))
+    {
+        Some((username, _)) => Err(MigrationError::MappedUserMissing {
+            username: username.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
 pub(super) async fn inventory(
     deployment: &Deployment,
     side: Side,
@@ -1985,6 +2007,7 @@ async fn phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migration::records::{UserEntry, UserId};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
@@ -2044,6 +2067,41 @@ mod tests {
         assert!(error.to_string().contains("mount point"));
         let directory = tempfile::tempdir().unwrap();
         check_retirement_path(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn given_a_mapped_user_deleted_before_capture_when_exporting_should_refuse_and_name_it() {
+        let target = |id: u32, username: &str| TargetUser {
+            id,
+            username: username.to_owned(),
+            password: "secret".to_owned(),
+        };
+        let mapping = UserMapping::from([
+            ("alice".to_owned(), target(1, "alice-target")),
+            ("bob".to_owned(), target(2, "bob-target")),
+        ]);
+        let frozen = |ids: &[u32]| Catalog {
+            streams: Vec::new(),
+            users: ids
+                .iter()
+                .map(|&id| UserEntry {
+                    source_id: UserId(id + 10),
+                    target_id: UserId(id),
+                    username: format!("target-{id}"),
+                    active: true,
+                    permissions: None,
+                })
+                .collect(),
+        };
+        assert!(matches!(
+            check_frozen_users(&mapping, &frozen(&[1])),
+            Err(MigrationError::MappedUserMissing { username }) if username == "bob"
+        ));
+        assert!(matches!(
+            check_frozen_users(&mapping, &frozen(&[])),
+            Err(MigrationError::MappedUserMissing { username }) if username == "alice"
+        ));
+        check_frozen_users(&mapping, &frozen(&[1, 2])).unwrap();
     }
 
     #[test]

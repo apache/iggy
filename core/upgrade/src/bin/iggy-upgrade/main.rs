@@ -386,6 +386,7 @@ impl CommandError {
                 | MigrationError::Tiered { .. }
                 | MigrationError::Retention { .. }
                 | MigrationError::UnsupportedTopic { .. }
+                | MigrationError::MappedUserMissing { .. }
                 | MigrationError::Encrypted(_)
                 | MigrationError::ChecksumValidation(_)
                 | MigrationError::Missing

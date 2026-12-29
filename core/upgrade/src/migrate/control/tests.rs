@@ -1784,6 +1784,12 @@ async fn given_a_frozen_catalog_outside_the_profile_when_exporting_should_abort_
                 username: "late".to_owned(),
             }),
         ),
+        (
+            "mapped user deleted before capture",
+            MigrationError::MappedUserMissing {
+                username: "gone".to_owned(),
+            },
+        ),
     ];
     for (case, failure) in cases {
         let directory = tempdir().expect("directory");
