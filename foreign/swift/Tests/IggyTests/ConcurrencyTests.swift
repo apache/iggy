@@ -98,7 +98,7 @@ struct ConcurrencyTests {
     }
 
     @Test func callersShareOneFlight() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let runs = Locked(0)
         let release = Locked(false)
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -122,9 +122,9 @@ struct ConcurrencyTests {
     }
 
     @Test func flightSurvivesWhileACallerRemains() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let release = Locked(false)
-        let work: SingleFlight.Work = {
+        let work: SingleFlight<Void>.Work = {
             while !release.withLock({ $0 }) {
                 try await Task.sleep(for: .milliseconds(2))
             }
@@ -141,7 +141,7 @@ struct ConcurrencyTests {
     }
 
     @Test func flightIsCancelledWhenItsLastCallerLeaves() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let sawCancellation = Locked(false)
         let caller = Task {
             try await gate.run {
@@ -163,7 +163,7 @@ struct ConcurrencyTests {
     /// A caller that arrives while an abandoned flight unwinds must not share
     /// its cancellation: it gets a flight of its own once that one has ended.
     @Test func callerArrivingDuringUnwindingStartsANewFlight() async throws {
-        let gate = SingleFlight()
+        let gate = SingleFlight<Void>()
         let unwound = Locked(false)
         let runs = Locked(0)
         let first = Task {
@@ -338,7 +338,7 @@ struct ConcurrencyTests {
         try session.bind(1)
         let frame = try VSRFrame.encodeRequest(session: &session, code: CommandCode.deleteStream.rawValue, payload: [])
         _ = writes.retain(
-            RetainedWrites.Write(request: frame, code: CommandCode.deleteStream.rawValue, payload: [], context: .empty, lane: .metadata, reservation: third),
+            RetainedWrites.Write(request: frame, code: CommandCode.deleteStream.rawValue, context: .empty, lane: .metadata, reservation: third),
             cause: IggyError(.disconnected))
         writes.free(second)
         await expectCode(.transientNotAccepted) { _ = try await writes.reserve(bytes: 600, deadline: .now + .milliseconds(30)) }
@@ -359,7 +359,7 @@ struct ConcurrencyTests {
             let reservation = try await writes.reserve(bytes: frame.bytes.count, deadline: .now + .seconds(1))
             _ = writes.retain(
                 RetainedWrites.Write(
-                    request: frame, code: CommandCode.deleteStream.rawValue, payload: [], context: .empty, lane: .metadata, reservation: reservation),
+                    request: frame, code: CommandCode.deleteStream.rawValue, context: .empty, lane: .metadata, reservation: reservation),
                 cause: IggyError(.disconnected))
             let id = UInt128Value(frame.requestID)
             let replayed = try #require(try await writes.resume(id, deadline: .now + .seconds(1)))

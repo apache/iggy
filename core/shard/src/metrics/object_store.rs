@@ -659,12 +659,26 @@ impl ShardMetrics {
         let _: u64 = match answer {
             CommitAnswer::Committed => self.geo_positions_commits_confirmed_total.inc(),
             CommitAnswer::Uncertain => self.geo_positions_commits_uncertain_total.inc(),
+            CommitAnswer::Refused => self.geo_positions_commits_refused_total.inc(),
         };
     }
 
     /// Whether the group polls here wait for the positions of the geo peers.
     pub fn set_positions_resume_waiting(&self, waiting: bool) {
         let _: i64 = self.geo_positions_resume_waiting.set(i64::from(waiting));
+    }
+
+    /// A crowded geo partition stopped waiting for missing peer views after
+    /// `positions_resume_timeout` and folded unknown holders anyway.
+    pub fn record_positions_crowded_wait_timeout(&self) {
+        let _: u64 = self.geo_positions_crowded_wait_timeouts_total.inc();
+    }
+
+    /// Number of crowded peer-view wait timeouts recorded on this shard.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn positions_crowded_wait_timeouts(&self) -> u64 {
+        self.geo_positions_crowded_wait_timeouts_total.get()
     }
 
     /// The counts of the manifest requests to the geo peer `origin` and of

@@ -28,6 +28,7 @@ use iggy_examples::shared::messages::{
 };
 use std::error::Error;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -36,7 +37,7 @@ use tracing_subscriber::{EnvFilter, Registry};
 #[tokio::main]
 #[expect(
     clippy::significant_drop_tightening,
-    reason = "`consume_messages` polls with `consumer` up to the last line of `main`"
+    reason = "the consumer must stay alive through shutdown"
 )]
 async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     let args = Args::parse_with_defaults("new-sdk-consumer");
@@ -73,9 +74,14 @@ async fn main() -> anyhow::Result<(), Box<dyn Error>> {
     .build();
 
     consumer.init().await?;
-    consume_messages(&args, &client, &mut consumer).await?;
-
-    Ok(())
+    let result = consume_messages(&args, &client, &mut consumer).await;
+    if let Err(error) = consumer.shutdown().await {
+        if result.is_ok() {
+            return Err(error.into());
+        }
+        warn!(%error, "Consumer shutdown also failed");
+    }
+    result
 }
 
 async fn consume_messages(
@@ -125,35 +131,53 @@ async fn resume_partition(
     client: &IggyClient,
     consumer: &mut IggyConsumer,
     error: ReadError,
-) -> Result<(), IggyError> {
+) -> Result<(), Box<dyn Error>> {
     let Some(partition_id) = error.partition_id else {
         return Ok(());
     };
-    // A report of lost messages stops nothing, and a seek would drop the batch that follows it.
-    if error.lost.is_some() {
+    // A seek could discard a retained batch or move the position of a new assignment.
+    if error.lost.is_some() || error.revoked {
         return Ok(());
     }
     if error.is_lasting_refusal() {
-        return Err(error.error);
+        return Err(error.error.into());
+    }
+    if let Some(first_missing) = error.first_missing {
+        return Err(format!(
+            "partition {partition_id} stopped with potentially missing messages starting at offset {first_missing}: {}",
+            error.error
+        )
+        .into());
     }
     let start = match (error.error, error.skip) {
-        (
-            IggyError::FetchProgressUncertain(operation)
-            | IggyError::PartitionLaneBlocked(_, operation),
-            _,
-        ) => {
-            match client.abandon_operation(operation).await {
-                // A lost fetch stops each of its partitions, and the first abandon frees them all.
+        (IggyError::PartitionLaneBlocked(_, operation), _) => {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            match client.resolve_operation(operation, deadline).await {
                 Ok(()) | Err(IggyError::OperationNotRetained(_)) => {}
-                Err(abandon_error) => return Err(abandon_error),
+                Err(IggyError::FetchProgressUncertain(_) | IggyError::FeatureUnavailable) => {
+                    abandon_poll(client, operation).await?;
+                }
+                Err(resolution_error) => return Err(resolution_error.into()),
             }
+            PollingStrategy::next()
+        }
+        (IggyError::FetchProgressUncertain(operation), _) => {
+            abandon_poll(client, operation).await?;
             PollingStrategy::next()
         }
         (_, Some(skip)) => skip,
         (IggyError::HistoryUnavailable, None) => PollingStrategy::next(),
         _ => return Ok(()),
     };
-    consumer.seek(partition_id, start).await
+    consumer.seek(partition_id, start).await?;
+    Ok(())
+}
+
+async fn abandon_poll(client: &IggyClient, operation: u64) -> Result<(), IggyError> {
+    match client.abandon_operation(operation).await {
+        Ok(()) | Err(IggyError::OperationNotRetained(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn handle_message(message: &ReceivedMessage) -> anyhow::Result<(), Box<dyn Error>> {

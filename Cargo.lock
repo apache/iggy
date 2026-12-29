@@ -5987,7 +5987,7 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "iggy"
-version = "0.12.1-edge.11"
+version = "0.12.1-edge.12"
 dependencies = [
  "async-broadcast",
  "async-dropper",
@@ -6267,7 +6267,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_common"
-version = "0.12.1-edge.9"
+version = "0.12.1-edge.10"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -8314,6 +8314,7 @@ dependencies = [
  "journal",
  "message_bus",
  "nix",
+ "same-file",
  "server_common",
  "smallvec",
  "tempfile",
@@ -10390,7 +10391,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.16"
+version = "0.10.1-edge.17"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -10579,6 +10580,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "compio",
+ "configs",
  "consensus",
  "crc32c",
  "crossfire",

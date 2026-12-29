@@ -61,9 +61,12 @@ use crate::iggy_partition::settle_cleaned_segment;
 #[cfg(any(test, feature = "simulator"))]
 use crate::index_files::IndexFiles;
 use crate::long_term::concatenated;
+use crate::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use crate::poll_plan::PeerSegmentRun;
 use crate::remote_segments::index_file_name;
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_machine::{PartitionStateMachine, StateMachineError};
+use crate::state_transfer::{ConsumerOffsetsWire, PartitionInstallError};
 use crate::{IggyPartition, PollReadResult};
 
 /// The partition incarnation of another cluster that a partition follows,
@@ -149,6 +152,9 @@ impl PeerManifestApplied {
 /// nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerManifestRefusal {
+    /// A state transfer owns the log until it publishes or rolls back.
+    #[error("a state transfer is installing the peer log")]
+    InstallInProgress,
     /// The partition follows no other cluster's log.
     #[error("the partition follows no other cluster's log")]
     NotFollowing,
@@ -538,7 +544,7 @@ impl PeerLog {
 /// one before it, and the floor is where the last one ends, or the trim
 /// point when it lists none. A decoded manifest already starts above its
 /// trim point, and one built in memory is checked the same way.
-fn check_shape(manifest: &PartitionManifest) -> Result<(), PeerManifestRefusal> {
+pub fn check_shape(manifest: &PartitionManifest) -> Result<(), PeerManifestRefusal> {
     let mut previous_end = manifest.trim_point;
     for (at, segment) in manifest.segments.iter().enumerate() {
         let follows = match previous_end {
@@ -626,6 +632,30 @@ where
         origin: impl Into<String>,
         prefix: ObjectPrefix,
     ) -> Result<(), PeerLogError> {
+        self.attach_peer_log(origin.into(), prefix, false)
+    }
+
+    /// Only for a partition that committed metadata identifies as a non-linked
+    /// shadow. Its superblock can count peer offsets before the first peer
+    /// manifest reaches a checkpoint. Replay restores the listed segments.
+    ///
+    /// # Errors
+    /// Returns [`PeerLogError`] if the partition holds a local log, has
+    /// unreplayed sends, or already follows a peer.
+    pub fn recover_peer_log(
+        &mut self,
+        origin: String,
+        prefix: ObjectPrefix,
+    ) -> Result<(), PeerLogError> {
+        self.attach_peer_log(origin, prefix, true)
+    }
+
+    fn attach_peer_log(
+        &mut self,
+        origin: String,
+        prefix: ObjectPrefix,
+        recovering_shadow: bool,
+    ) -> Result<(), PeerLogError> {
         if self.peer_log.is_some() {
             return Err(PeerLogError::Following);
         }
@@ -635,11 +665,16 @@ where
         if self.is_tiered() || self.pending_tiering().is_some() {
             return Err(PeerLogError::Tiered);
         }
-        // A partition that committed peer manifests before a restart counts
-        // its offsets from them, and still holds no message of its own.
-        let counts_peer_offsets = self.committed_peer_manifest().is_some();
-        if (!counts_peer_offsets
+        let has_manifest = self.committed_peer_manifest().is_some();
+        if (!has_manifest
+            && !recovering_shadow
             && (self.offset_space.committed_seeded || self.offset_space.append_live))
+            || self.log.journal().inner.resident_messages() > 0
+            || (self.requires_state_transfer()
+                && self
+                    .persistence
+                    .as_ref()
+                    .is_some_and(|wal| wal.may_hold_unreplayed_sends()))
             || self
                 .log
                 .segments()
@@ -656,8 +691,57 @@ where
         self.plant_peer_tail(0);
         self.stats.increment_segments_count(1);
         self.clear_remote_segments();
-        self.peer_log = Some(Box::new(PeerLog::new(origin.into(), prefix)));
+        self.peer_log = Some(Box::new(PeerLog::new(origin, prefix)));
         self.follow_committed_peer_manifest();
+        Ok(())
+    }
+
+    /// The transferred machine supplies the whole peer log. Check its bytes,
+    /// incarnation and progression while the receiver still owns its old log.
+    pub(crate) fn check_transferred_peer_log(
+        &self,
+        offsets: &ConsumerOffsetsWire,
+        has_local_segments: bool,
+    ) -> Result<(), PartitionInstallError> {
+        let part = offsets.machines.as_ref().and_then(|snapshot| {
+            snapshot
+                .machines()
+                .find(|(id, _)| *id == PEER_MANIFEST_MACHINE)
+        });
+        let Some(peer) = self.peer_log() else {
+            return if part.is_some() {
+                Err(PartitionInstallError::PeerManifest(
+                    PeerManifestRefusal::NotFollowing,
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        if has_local_segments {
+            return Err(PartitionInstallError::LocalSegmentsOnShadow);
+        }
+        let mut machine = PeerManifests::default();
+        if let Some((id, bytes)) = part {
+            machine.restore(bytes).map_err(|source| {
+                PartitionInstallError::StateMachines(StateMachineError::Restore { id, source })
+            })?;
+        }
+        let manifest = machine.applied();
+        let next_offset = manifest
+            .and_then(|m| m.floor)
+            .map_or(0, |floor| floor.saturating_add(1));
+        if offsets.next_offset != next_offset {
+            return Err(PartitionInstallError::PeerFrontierMismatch {
+                offer_next_offset: offsets.next_offset,
+                manifest_next_offset: next_offset,
+            });
+        }
+        if let Some(manifest) = manifest {
+            self.check_peer_manifest_progress(manifest)
+                .map_err(PartitionInstallError::PeerManifest)?;
+        } else if peer.applied().is_some() || self.committed_peer_manifest().is_some() {
+            return Err(PartitionInstallError::MissingPeerManifest);
+        }
         Ok(())
     }
 
@@ -673,6 +757,27 @@ where
     #[must_use]
     pub fn peer_log(&self) -> Option<&PeerLog> {
         self.peer_log.as_deref()
+    }
+
+    /// An install retires the whole log, including the remote prefix that
+    /// an incremental manifest update would keep. The peer identity stays.
+    pub(crate) fn forget_peer_segments(&mut self) {
+        if let Some(peer) = self.peer_log.as_deref_mut() {
+            peer.segments.clear();
+            peer.applied = None;
+            peer.keyed_by_both_offsets = false;
+            // The new poll history counts the restored prefix again.
+            self.committed_bytes = 0;
+        }
+    }
+
+    /// A durable peer offset survives a restart even when its manifest still
+    /// has to be replayed. A poll must wait for the corresponding segments.
+    pub(crate) fn peer_log_awaiting_replay(&self) -> bool {
+        self.peer_log().is_some_and(|peer| {
+            peer.applied().and_then(|applied| applied.floor)
+                < self.peer_replay_frontier().checked_sub(1)
+        })
     }
 
     /// The trim point of the last applied manifest, `None` for a partition
@@ -709,7 +814,7 @@ where
                 .as_deref()
                 .is_some_and(|peer| !peer.holds(&run))
         });
-        trimmed || replaced
+        trimmed || replaced || self.peer_log_awaiting_replay()
     }
 
     /// Bring the log to what `manifest` lists: drop the segments it trimmed
@@ -736,11 +841,15 @@ where
     /// it contradicts the segments of the log
     /// ([`PeerManifestRefusal::Diverged`]), when it names another
     /// incarnation or keys its segments unlike the ones the log holds, and
-    /// when its own segments are no run of offsets.
+    /// when its own segments are no run of offsets. An install that has drained
+    /// the partition owns the log until publication.
     pub fn apply_peer_manifest(
         &mut self,
         manifest: &PartitionManifest,
     ) -> Result<PeerManifestApplied, PeerManifestRefusal> {
+        if self.install_owns_peer_log() {
+            return Err(PeerManifestRefusal::InstallInProgress);
+        }
         // A partition without files names this directory after the peer log
         // it follows, so it is read before the log leaves the partition.
         let index_dir = self.fetched_index_dir();

@@ -19,6 +19,7 @@
 
 package org.apache.iggy.serde;
 
+import io.netty.buffer.Unpooled;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
@@ -37,17 +38,19 @@ class MessageIdGeneratorTest {
 
     @Test
     void shouldMintSixteenBytes() {
-        assertThat(MessageIdGenerator.mint()).hasSize(16);
+        var out = Unpooled.buffer(16);
+        try {
+            MessageIdGenerator.writeTo(out);
+            assertThat(out.readableBytes()).isEqualTo(16);
+        } finally {
+            out.release();
+        }
     }
 
     @Test
     void shouldMintDistinctIdsWithinAThread() {
         var count = 100_000;
-        Set<BigInteger> ids = new HashSet<>(count * 2);
-        for (var i = 0; i < count; i++) {
-            ids.add(new BigInteger(1, MessageIdGenerator.mint()));
-        }
-        assertThat(ids).hasSize(count);
+        assertThat(new HashSet<>(mint(count))).hasSize(count);
     }
 
     @Test
@@ -59,11 +62,7 @@ class MessageIdGeneratorTest {
         for (var t = 0; t < threads; t++) {
             List<BigInteger> mine = new ArrayList<>(perThread);
             perThreadIds.add(mine);
-            var worker = new Thread(() -> {
-                for (var i = 0; i < perThread; i++) {
-                    mine.add(new BigInteger(1, MessageIdGenerator.mint()));
-                }
-            });
+            var worker = new Thread(() -> mine.addAll(mint(perThread)));
             workers.add(worker);
             worker.start();
         }
@@ -76,5 +75,23 @@ class MessageIdGeneratorTest {
             all.addAll(ids);
         }
         assertThat(all).hasSize(threads * perThread);
+    }
+
+    private static List<BigInteger> mint(int count) {
+        var out = Unpooled.buffer(count * 16);
+        try {
+            for (int index = 0; index < count; index++) {
+                MessageIdGenerator.writeTo(out);
+            }
+            List<BigInteger> ids = new ArrayList<>(count);
+            byte[] id = new byte[16];
+            while (out.isReadable()) {
+                out.readBytes(id);
+                ids.add(new BigInteger(1, id));
+            }
+            return ids;
+        } finally {
+            out.release();
+        }
     }
 }

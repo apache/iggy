@@ -36,6 +36,7 @@ import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.PollingKind;
 import org.apache.iggy.message.PollingStrategy;
+import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -114,6 +115,25 @@ class AsyncIggyTcpClientRawRequestTest {
             OPERATION_SEND_MESSAGES, SEND_CODE,
             OPERATION_STORE_CONSUMER_OFFSET, STORE_OFFSET_CODE,
             OPERATION_DELETE_CONSUMER_OFFSET, DELETE_OFFSET_CODE);
+
+    @Test
+    void shouldRefuseRawSessionCommandsBeforeLookingForAConnection() throws Exception {
+        AsyncIggyTcpClient client = AsyncIggyTcpClient.builder().build();
+        try {
+            for (CommandCode command : List.of(
+                    CommandCode.User.LOGIN,
+                    CommandCode.User.LOGOUT,
+                    CommandCode.User.LOGIN_REGISTER,
+                    CommandCode.PersonalAccessToken.LOGIN,
+                    CommandCode.PersonalAccessToken.LOGIN_REGISTER)) {
+                assertServerError(
+                        client.sendBinaryRequest(command.getValue(), new byte[0]),
+                        IggyErrorCode.INVALID_COMMAND.getCode());
+            }
+        } finally {
+            client.close().get(5, TimeUnit.SECONDS);
+        }
+    }
 
     @Test
     void shouldStampARawSendToAnExplicitPartitionWithACachedSendContext() throws Exception {

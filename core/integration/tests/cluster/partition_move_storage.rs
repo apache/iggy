@@ -25,6 +25,7 @@ use super::metadata_membership::{
 use super::placement_operations::{ClusterAction, assert_removed, run};
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
+use super::tiered_storage_fs::wait_for_identity_checks;
 use crate::server::geo_shadow_fs as shadow;
 use crate::server::http_client::{HttpClient, node_url};
 use crate::server::tiered_storage_fs::{
@@ -436,7 +437,7 @@ async fn given_a_geo_origin_partition_when_it_moves_should_keep_its_objects_and_
     let mut harness = cluster(envs);
     harness.start().await.expect("the cluster boots");
     let client = harness.tcp_root_client().await.expect("tcp root client");
-    let stored = seed_geo_origin(&client, GEO_STREAM, store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, GEO_STREAM, store.path()).await;
     let stream = Identifier::named(GEO_STREAM).expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
     move_geo_origin(&harness, &client, (&stream, &topic), store.path(), &stored).await;
@@ -462,7 +463,7 @@ async fn audit_fixed_count_origin_move() {
         origin.assert_running(node, slot);
     }
     let client = harness.tcp_root_client().await.expect("origin client");
-    let stored = seed_geo_origin(&client, "orders", store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, "orders", store.path()).await;
     let stream = Identifier::named("orders").expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
 
@@ -506,7 +507,13 @@ async fn audit_fixed_count_origin_move() {
     .await;
 }
 
-async fn seed_geo_origin(client: &IggyClient, stream_name: &str, store: &Path) -> Vec<String> {
+async fn seed_geo_origin(
+    harness: &TestHarness,
+    client: &IggyClient,
+    stream_name: &str,
+    store: &Path,
+) -> Vec<String> {
+    wait_for_identity_checks(harness, [true; NODES]).await;
     client
         .create_stream(stream_name, &StreamCreateOptions::default())
         .await
@@ -1058,6 +1065,14 @@ async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 22 edge.16 and wire 28 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 28))).await;
+}
+
+#[cfg(target_os = "linux")]
 struct RestartBuild {
     wire: u32,
     executable: blake3::Hash,
@@ -1096,7 +1111,7 @@ impl RestartBuild {
                 match edge {
                     11 => 0x3005,
                     12 | 13 => 0x3006,
-                    14..=16 => 0x3007,
+                    14..=17 => 0x3007,
                     _ => panic!("unexpected server release {release}"),
                 }
             );
@@ -1151,11 +1166,18 @@ fn pin_restart_builds(
         13 => 19,
         14 => 20,
         15 => 21,
+        16 => 22,
         _ => panic!("unexpected source edge {edge}"),
+    };
+    let destination_edge = match wire {
+        18 => 12,
+        23 => 16,
+        28 => 17,
+        _ => panic!("unexpected destination wire revision {wire}"),
     };
     (
         RestartBuild::pin("OLD", old_build, edge, source_wire),
-        RestartBuild::pin("NEW", new_build, if wire == 23 { 16 } else { 12 }, wire),
+        RestartBuild::pin("NEW", new_build, destination_edge, wire),
     )
 }
 

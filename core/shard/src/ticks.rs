@@ -1638,7 +1638,7 @@ where
                 return;
             };
             let journal_recovered = partition.transfer_rearm.is_some()
-                && !partition.requires_state_transfer()
+                && !(partition.requires_state_transfer() || partition.needs_append_restage())
                 && partition.holds_known_commits();
             match partition.transfer_rearm {
                 Some(pending) if pending.retry_at > self.ticks() && !journal_recovered => None,

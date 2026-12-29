@@ -21,6 +21,7 @@ use super::{
     Sender, ShardFrame, parked_footprint,
 };
 
+use crate::geo_commits::CommitAnswer;
 use crate::poll::ConsumerAttachment;
 use crate::send_routes::SendRoute;
 use crate::shards_table::ShardsTable;
@@ -867,7 +868,7 @@ where
     /// producer once it commits.
     pub(crate) async fn submit_direct_send(
         &self,
-        request: Message<RoutedRequestHeader>,
+        mut request: Message<RoutedRequestHeader>,
         reply: Sender<Option<Message<GenericHeader>>>,
     ) where
         B: MessageBus + 'static,
@@ -877,7 +878,32 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        let hold = self.geo_commit_hold(&request);
+        if let Some(error) = self.geo_adoption_submit_refusal(&mut request) {
+            let _: bool = Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+            return;
+        }
+        let hold = match self.geo_commit_hold(&request) {
+            Err(error) => {
+                let _: bool =
+                    Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                return;
+            }
+            Ok(Some(hold)) => match self.reserve_geo_position_slot(
+                hold.namespace(),
+                hold.reader().kind,
+                hold.reader().id,
+            ) {
+                Ok(reservation) => Some(hold.with_reservation(reservation)),
+                Err(error) => {
+                    self.metrics
+                        .record_geo_commit_answered(CommitAnswer::Refused);
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    return;
+                }
+            },
+            Ok(None) => None,
+        };
         let sends = request.header().operation == Operation::SendMessages;
         // Counted until its reply settles, so that the shard's rewrites keep
         // to their share while it waits.

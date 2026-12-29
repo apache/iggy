@@ -249,6 +249,17 @@ pub(super) fn submit_send_to(
     answer
 }
 
+fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
+    answer
+        .try_recv()
+        .unwrap()
+        .unwrap()
+        .try_into_typed::<ReplyHeader>()
+        .unwrap()
+        .header()
+        .status
+}
+
 /// [`submit_send`] that waits for room in the shard's inbox, for a test that
 /// submits more sends at once than the inbox holds.
 async fn submit_send_when_room(
