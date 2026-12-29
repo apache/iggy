@@ -28,8 +28,8 @@ use iggy_object_store::{
     InlineTierExecutor, KeyLayout, MemoryStore, ObjectStoreError, TierJobCancelled, TierScopeToken,
 };
 use partitions::{
-    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadError,
-    UploadOutcome,
+    ExecutorUploader, LocalEnvelope, RemoteSegments, SegmentLocation, SegmentUpload,
+    SegmentUploader, UploadError, UploadOutcome, upload_segment,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -145,6 +145,40 @@ pub(super) async fn tiered_owner(directory: &Path) -> IoTestShard {
         .await
         .unwrap();
     owner
+}
+
+/// Attach to the fixture's partition a store that holds every sealed segment
+/// as the primary uploads it. A replica asks the store before a `.log` leaves
+/// the disk.
+async fn attach_stored_segments(owner: &IoTestShard) {
+    let layout = KeyLayout::new("segments").unwrap();
+    let uploads: Vec<_> = {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        (0..SEALED_SEGMENTS as usize)
+            .map(|slot| {
+                let start_offset = partition.log.segments()[slot].start_offset;
+                let (log_path, index_path) =
+                    partition.log.storages()[slot].segment_and_index_paths();
+                SegmentUpload {
+                    disk_io: partition.disk_io(),
+                    prefix: partitions::object_prefix(namespace(), 0),
+                    record: partition.sealed_segment_record(start_offset).unwrap(),
+                    log_path: log_path.unwrap(),
+                    index_path: index_path.unwrap(),
+                }
+            })
+            .collect()
+    };
+    let store = Rc::new(MemoryStore::new());
+    for upload in &uploads {
+        upload_segment(&*store, &layout, upload).await.unwrap();
+    }
+    owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .unwrap()
+        .set_remote_segments(Rc::new(RemoteSegments::new(store, layout)));
 }
 
 /// How long the pump of [`pumped`] may take to stop once the body ended.
@@ -1156,6 +1190,7 @@ async fn given_a_lost_advance_when_the_next_upload_would_store_before_a_timed_pa
 
     pumped(&owner, async {
         seal_segments(&owner).await;
+        attach_stored_segments(&owner).await;
         owner.set_segment_uploader(Some(uploader.clone()));
         let partition = owner
             .plane
