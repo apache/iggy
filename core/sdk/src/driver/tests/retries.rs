@@ -673,6 +673,49 @@ async fn given_87_on_a_send_when_refreshed_should_start_one_new_operation_under_
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_recreated_topic_and_new_session_when_a_send_becomes_uncertain_should_block_the_new_incarnation_lane()
+ {
+    let f = Fixture::new().await;
+    let fence = f.driver.session.fence();
+    f.cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [route_body(ROUTE)],
+    );
+    f.script_sends([Answer::Refuse(IggyError::NotPrimary), Answer::HangUp]);
+    let send = f.send_messages();
+    tokio::pin!(send);
+    tokio::select! {
+        result = &mut send => panic!("first send ended early: {result:?}"),
+        () = eventually("first send got NotPrimary under old incarnation", || {
+            f.sends().len() == 1
+        }) => {}
+    }
+
+    // Topic is recreated under RECREATED incarnation and the session resets.
+    *f.cluster.route.lock().unwrap() = Some(RECREATED);
+    *f.cluster.session.lock().unwrap() = None;
+    for id in 0..REPLICAS {
+        f.cluster.drop_connections(&endpoint(id));
+    }
+    tokio::select! {
+        result = &mut send => panic!("first send ended before hanging up on recreated topic: {result:?}"),
+        () = eventually("second attempt sent under new session and recreated incarnation", || {
+            f.driver.session.fence() > fence && f.sends().len() == 2
+        }) => {}
+    }
+    f.cluster.down.lock().unwrap().insert(endpoint(PRIMARY));
+    let first = send.await;
+    let op = f.sends()[1].header.request;
+    assert_eq!(first.unwrap_err(), IggyError::OperationUncertain(op));
+    assert_eq!(stamped_context(&f.sends()[1]), RECREATED.context());
+
+    f.cluster.down.lock().unwrap().clear();
+    let second = f.send_messages().await;
+    assert_eq!(second.unwrap_err(), IggyError::LaneBlocked(op));
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_send_that_cannot_start_over_when_its_history_is_gone_should_fail_with_history_unavailable()
  {
     // Without a context, a send starts over once. A captured context

@@ -53,6 +53,28 @@ class PartitionReaderCancelTest {
     static final FetchedMessages TRANSIENT_REFUSAL =
             FakeTransport.refused(1, IggyErrorCode.TRANSIENT_NOT_ACCEPTED.getCode());
 
+    @Test
+    void shouldNotRetryCancelledCommitWhenOwnerReplyIsQueued() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, MANUAL);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        try {
+            Checkpoint checkpoint = deliveredUnderANewOwner(reader, transport);
+            CompletableFuture<Void> commit = reader.commit(checkpoint);
+            Read owner = nextPoll(transport);
+            ExecutorService executor = loop(reader);
+            executor.execute(release::join);
+            owner.answer(section(1, INSTALLED, 12));
+            assertThat(commit.cancel(false)).isTrue();
+            release.complete(null);
+            executor.submit(() -> {}).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.sent).containsExactly(new Store(1, 11));
+        } finally {
+            release.complete(null);
+            closeGroupReader(reader, transport);
+        }
+    }
+
     /**
      * The close belongs to its first caller, so the cancel of a later close ends nothing. The cancel of the first ends
      * the owner read of the move back. The leave and the stop of the reader still run, and a later close waits for them.

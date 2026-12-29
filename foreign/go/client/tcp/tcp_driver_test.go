@@ -888,6 +888,96 @@ func TestDriverLifecycleRetryKeepsLaneAheadOfQueuedMutation(t *testing.T) {
 	require.Less(t, reads[1].requestID(), reads[2].requestID())
 }
 
+func TestDriverOffsetReadKeepsProgressLaneAcrossLostReplyAndSessionReplacement(t *testing.T) {
+	var offsetReads, registrations atomic.Int32
+	var sessionLost atomic.Bool
+	firstReadSeen := make(chan struct{})
+	registerPaused, releaseRegister := make(chan struct{}), make(chan struct{})
+	var readOnce, regOnce sync.Once
+	var releaseOnce sync.Once
+	unblockRegister := func() { releaseOnce.Do(func() { close(releaseRegister) }) }
+	defer unblockRegister()
+
+	var server *testListener
+	server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.operation() == vsr.OperationRegister:
+			num := registrations.Add(1)
+			if num == 2 {
+				regOnce.Do(func() { close(registerPaused) })
+				<-releaseRegister
+			}
+			return registerReplyFrame(7, managedLinkSession+uint64(num))
+		case read.code() == uint32(command.BindSessionCode):
+			if sessionLost.Load() && read.sessionID() == managedLinkSession+1 {
+				return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+			}
+			return bindReplyFrame(7, read.sessionID())
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			return clusterMetadataFrame(t, 0, server.address())
+		case read.code() == uint32(command.GetPartitionRouteCode):
+			return partitionRouteFrame(routedIncarnation, 1)
+		case read.code() == uint32(command.GetOffsetCode):
+			if offsetReads.Add(1) == 1 {
+				sessionLost.Store(true)
+				readOnce.Do(func() { close(firstReadSeen) })
+				// Drop the connection without answering so uncertain becomes true.
+				return nil
+			}
+			// Return a valid ConsumerOffsetInfo (partition 0, current 10, stored 5).
+			body := make([]byte, 20)
+			return replyFrame(vsr.OperationNonReplicated, body)
+		case read.operation() == vsr.OperationStoreConsumerOffset:
+			return committedReply(read, 0)
+		default:
+			return replyFrame(read.operation(), nil)
+		}
+	})
+
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+
+	streamID, err := iggcon.NewIdentifier(uint32(1))
+	require.NoError(t, err)
+	topicID, err := iggcon.NewIdentifier(uint32(1))
+	require.NoError(t, err)
+	partitionID := uint32(0)
+	consumer := iggcon.DefaultConsumer()
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := client.GetConsumerOffset(ctx, consumer, streamID, topicID, &partitionID)
+		readDone <- err
+	}()
+	select {
+	case <-firstReadSeen:
+	case <-ctx.Done():
+		t.Fatal("first GetConsumerOffset did not arrive")
+	}
+	select {
+	case <-registerPaused:
+	case <-ctx.Done():
+		t.Fatal("recovery did not reach Register")
+	}
+
+	// Let GetConsumerOffset loop out of driveOperation after session replacement,
+	// then verify it still holds the progress lane so a later offset store cannot
+	// overtake it.
+	progressKey := (laneKey{incarnation: routedIncarnation, partition: 0}).progressLane()
+	require.Never(t, func() bool {
+		client.operations.mu.Lock()
+		defer client.operations.mu.Unlock()
+		l := client.operations.lanes[progressKey]
+		return l == nil || !l.active
+	}, 100*time.Millisecond, 2*time.Millisecond, "GetConsumerOffset must not release its progress lane across a lost reply and session replacement")
+
+	unblockRegister()
+	require.NoError(t, <-readDone)
+}
+
 func TestPendingConfigurationRejectsInvalidLimitsBeforeDial(t *testing.T) {
 	for _, limits := range [][2]int{{0, DefaultMaxPendingOperationBytes}, {1, 0}, {-1, DefaultMaxPendingOperationBytes}, {1, -1}} {
 		client := NewIggyTcpClient(nil, WithServerAddress("invalid"), WithPendingOperations(limits[0], limits[1]))

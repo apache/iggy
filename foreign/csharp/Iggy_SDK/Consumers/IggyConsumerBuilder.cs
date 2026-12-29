@@ -456,11 +456,10 @@ public class IggyConsumerBuilder
         if (Config.Consumer.Type == ConsumerType.ConsumerGroup)
         {
             if (Config.Consumer.ConsumerId.Kind == IdKind.Numeric &&
-                Config.CreateConsumerGroupIfNotExists &&
                 string.IsNullOrWhiteSpace(Config.ConsumerGroupName))
             {
                 throw new InvalidOperationException(
-                    "ConsumerGroupName must be provided when using numeric consumer group ID with CreateConsumerGroupIfNotExists enabled.");
+                    "ConsumerGroupName must be provided when using a numeric consumer group ID (the consumer joins by group name, not by the numeric ID).");
             }
         }
     }

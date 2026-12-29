@@ -211,7 +211,13 @@ func parseFetch(body []byte) (fetchRequest, error) {
 // the next fetch look them up again. A fetch that a replica in the rack of
 // the client can serve goes to that replica first, as replicaFor decides.
 func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) ([]byte, []iggcon.FetchMessagesSection, error) {
-	if err := c.fenceTargets(ctx, &fetch); err != nil {
+	committing := storesOnRead(command.FetchMessagesCode, fetch.body)
+	if committing {
+		var stop context.CancelFunc
+		ctx, _, stop = c.closeBoundContext(ctx)
+		defer stop()
+	}
+	if err := c.fenceTargets(ctx, &fetch, committing); err != nil {
 		return nil, nil, err
 	}
 	primaryCtx := ctx
@@ -354,7 +360,7 @@ func fetchRefusedBeforeAdmission(err error, section bool) bool {
 
 // Zero wire incarnations select the current history. Resolve them before
 // lane admission so raw and typed calls share the same progress identity.
-func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest) error {
+func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest, committing bool) error {
 	var unfenced []int
 	var partitions []uint32
 	for offset := fetch.targets; offset < len(fetch.body); offset += fetchTargetSize {
@@ -369,6 +375,9 @@ func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest) e
 	}
 	routes, err := c.partitionRoutes(ctx, fetch.topic, partitions)
 	if err != nil {
+		if committing && c.closeCtx.Err() != nil {
+			return ierror.ErrClientShutdown
+		}
 		return err
 	}
 	fetch.body = append([]byte(nil), fetch.body...)

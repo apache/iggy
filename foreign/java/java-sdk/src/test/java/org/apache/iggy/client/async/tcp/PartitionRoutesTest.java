@@ -127,7 +127,7 @@ class PartitionRoutesTest {
         assertThat(routes.get(NAME).primaryReplica()).isEqualTo(1);
     }
 
-    private static PollRouter.Route route(long epoch, long view, int primary) {
+    static PollRouter.Route route(long epoch, long view, int primary) {
         return route(epoch, view, primary, 10);
     }
 
@@ -152,6 +152,7 @@ class PartitionRoutesTest {
                 0,
                 false,
                 null,
+                0L,
                 new RouteConfirmation(0));
     }
 }

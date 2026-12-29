@@ -21,6 +21,37 @@ use iggy_binary_protocol::StartViewChangeHeader;
 use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 
 #[compio::test]
+async fn given_a_corrupt_inline_send_when_replaying_should_reject_the_payload() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _) = recording_partition_at(0, 1);
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    // The active segment starts past this batch, so migration leaves it inline.
+    partition.log.retire_front().unwrap();
+    partition
+        .install_empty_segment(&repair_config(), 1)
+        .await
+        .unwrap();
+    let mut wal = journal::PartitionPrepareJournal::open(
+        &directory.path().join("prepares-0"),
+        partition.consensus().group(),
+        0,
+    )
+    .await
+    .unwrap();
+    let mut prepare = checksummed_segment_prepare(1, 0, 0, b"inline");
+    *prepare.as_mut_slice().last_mut().unwrap() ^= 1;
+    wal.append(prepare.into_frozen()).await.unwrap();
+    drop(wal);
+
+    let replay = partition.open_persistence().await;
+    assert!(
+        matches!(replay, Err(IggyError::InvalidMessageChecksum(..))),
+        "{replay:?}"
+    );
+    assert!(partition.log.journal().inner.header_by_op(1).is_none());
+}
+
+#[compio::test]
 async fn given_wal_lane_published_persisted_runs_when_idle_should_leave_the_tick_retry_set() {
     const RUNS: u64 = 4;
     const IDLE_TURNS_MAX: usize = 64;

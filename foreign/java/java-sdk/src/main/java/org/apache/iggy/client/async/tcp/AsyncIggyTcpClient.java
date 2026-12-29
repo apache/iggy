@@ -37,6 +37,8 @@ import org.apache.iggy.client.async.UsersClient;
 import org.apache.iggy.client.async.reader.PartitionReader;
 import org.apache.iggy.client.async.reader.PartitionReaderBuilder;
 import org.apache.iggy.client.async.tcp.AsyncTcpConnection.TcpConnectionPoolConfig;
+import org.apache.iggy.client.async.tcp.ConfiguredCredentials.PendingReplay;
+import org.apache.iggy.client.async.tcp.ConfiguredCredentials.RememberedLogin;
 import org.apache.iggy.client.async.tcp.vsr.VsrFrameDecoder;
 import org.apache.iggy.client.async.tcp.vsr.VsrOperation;
 import org.apache.iggy.cluster.ClusterMetadata;
@@ -173,8 +175,7 @@ public class AsyncIggyTcpClient {
 
     private final ConnectionInfo seedConnectionInfo;
     private final AtomicReference<Object> reconnecting = new AtomicReference<>();
-    private volatile Optional<String> username;
-    private volatile Optional<String> password;
+    private final ConfiguredCredentials credentials;
     private final Optional<Duration> connectionTimeout;
     private final Optional<Duration> acquireTimeout;
     private final Optional<Duration> requestTimeout;
@@ -252,6 +253,7 @@ public class AsyncIggyTcpClient {
     private final Set<CompletableFuture<Void>> pendingFailovers = new HashSet<>();
 
     private volatile boolean closed;
+    private volatile boolean permanentlyClosed;
     private MessagesClient messagesClient;
     private ConsumerGroupsClient consumerGroupsClient;
     private ConsumerOffsetsClient consumerOffsetsClient;
@@ -309,8 +311,7 @@ public class AsyncIggyTcpClient {
             EventLoopShutdown eventLoopShutdown) {
         this.connectionInfo = new ConnectionInfo(host, port);
         this.seedConnectionInfo = this.connectionInfo;
-        this.username = Optional.ofNullable(username);
-        this.password = Optional.ofNullable(password);
+        this.credentials = new ConfiguredCredentials(username, password);
         this.connectionTimeout = Optional.ofNullable(connectionTimeout);
         this.acquireTimeout = Optional.ofNullable(acquireTimeout);
         this.requestTimeout = Optional.ofNullable(requestTimeout);
@@ -351,7 +352,11 @@ public class AsyncIggyTcpClient {
      * @return a {@link CompletableFuture} that completes when the connection is established
      */
     public CompletableFuture<Void> connect() {
+        if (permanentlyClosed) {
+            return CompletableFuture.failedFuture(new IggyNotConnectedException("Client is closed"));
+        }
         closed = false;
+        pollRouter.reopen();
         session.endLineage();
         session.reset();
         pollRouter.clearSession();
@@ -359,10 +364,19 @@ public class AsyncIggyTcpClient {
         AsyncTcpConnection newConnection = openConnection(target);
         AsyncTcpConnection previousConnection;
         // Under the lock of replay(), so a replay records the connection that carries its Register.
+        PendingReplay replay;
+        List<CompletableFuture<Void>> failovers;
         synchronized (this) {
-            pendingReplay = null;
+            reconnecting.set(null);
             previousConnection = connection.getAndSet(newConnection);
+            replay = pendingReplay != null && pendingReplay.connection() == previousConnection ? pendingReplay : null;
+            if (replay != null) {
+                pendingReplay = null;
+            }
+            failovers = List.copyOf(pendingFailovers);
+            pendingFailovers.clear();
         }
+        finishRecoveryAbort(replay, failovers);
         if (previousConnection != null) {
             previousConnection.close();
         }
@@ -407,13 +421,10 @@ public class AsyncIggyTcpClient {
             if (usersClient == null) {
                 throw new IggyNotConnectedException();
             }
-            if (username.isEmpty() || password.isEmpty()) {
+            if (!credentials.isPresent()) {
                 throw new IggyMissingCredentialsException();
             }
-            return loginOnLeader(
-                    deadline -> usersClient.loginWithoutRedirect(username.get(), password.get(), deadline),
-                    true,
-                    generation);
+            return loginOnLeader(deadline -> credentials.loginWith(usersClient, deadline), true, generation);
         } catch (RuntimeException failure) {
             discardExplicitSignIn(generation);
             throw failure;
@@ -470,7 +481,7 @@ public class AsyncIggyTcpClient {
      */
     public CompletableFuture<byte[]> sendBinaryRequest(int code, byte[] payload) {
         Objects.requireNonNull(payload, "payload cannot be null");
-        if (isSessionControlCode(code)) {
+        if (TcpConnectionSupport.isSessionControlCode(code)) {
             return CompletableFuture.failedFuture(
                     IggyServerException.fromTcpResponse(INVALID_COMMAND_ERROR_CODE, new byte[0]));
         }
@@ -480,7 +491,7 @@ public class AsyncIggyTcpClient {
         }
 
         return pollRouter.onClientLoop(
-                AsyncTcpConnection.mapResponse(raw.send(code, payload), AsyncIggyTcpClient::responsePayload));
+                TcpConnectionSupport.mapResponse(raw.send(code, payload), TcpConnectionSupport::responsePayload));
     }
 
     /**
@@ -507,8 +518,8 @@ public class AsyncIggyTcpClient {
      */
     public CompletableFuture<byte[]> sendBinaryRequestToReplica(int code, byte[] payload, int replicaId) {
         Objects.requireNonNull(payload, "payload cannot be null");
-        if (isSessionControlCode(code)
-                || AsyncTcpConnection.isPartitionCommand(code)
+        if (TcpConnectionSupport.isSessionControlCode(code)
+                || TcpConnectionSupport.isPartitionCommand(code)
                 || code == CommandCode.Messages.CANCEL_DEFERRED_REQUEST.getValue()
                 || VsrOperation.operationForCode(code) != VsrOperation.NON_REPLICATED) {
             return CompletableFuture.failedFuture(
@@ -517,10 +528,8 @@ public class AsyncIggyTcpClient {
         if (connection.get() == null || rawRequests == null) {
             throw new IggyNotConnectedException();
         }
-        return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
-                ReplicaRequests.send(
-                        pollRouter, connection::get, replicaId, code, payload, pollRouter.operationDeadline()),
-                AsyncIggyTcpClient::responsePayload));
+        return pollRouter.onClientLoop(TcpConnectionSupport.mapResponse(
+                pollRouter.replicaRequest(replicaId, code, payload), TcpConnectionSupport::responsePayload));
     }
 
     /**
@@ -557,7 +566,7 @@ public class AsyncIggyTcpClient {
             throw new IggyNotConnectedException();
         }
         try {
-            return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
+            return pollRouter.onClientLoop(TcpConnectionSupport.mapResponse(
                     pollRouter.resolve(operationId, Duration.ofNanos(timeoutNanos)), response -> {
                         try {
                             byte[] body = new byte[response.readableBytes()];
@@ -741,15 +750,16 @@ public class AsyncIggyTcpClient {
     }
 
     /**
-     * Drops the connections without a sign-out, as a lost network does, and keeps the event loop group. Every pending
-     * request fails. A poll or fetch with {@code autoCommit} fails with {@code FETCH_PROGRESS_UNCERTAIN}, because the
-     * server can still store its offsets, and the progress of its partitions stays blocked on this client until
-     * {@link #abandonOperation(long)}. {@link #connect()} and a sign-in continue the client.
+     * Drops the connections without a sign-out, as a lost network does, and keeps the event loop group. Ends any
+     * running redial burst, automatic sign-in and pending failover, and fails every pending request. A poll or fetch
+     * with {@code autoCommit} fails with {@code FETCH_PROGRESS_UNCERTAIN}, because the server can still store its
+     * offsets, and the progress of its partitions stays blocked on this client until {@link #abandonOperation(long)}.
+     * {@link #connect()} and a sign-in continue the client.
      *
      * @return a {@link CompletableFuture} that completes when the connections are closed
      */
     public CompletableFuture<Void> disconnect() {
-        return dropConnections();
+        return dropConnections(false);
     }
 
     /**
@@ -762,9 +772,10 @@ public class AsyncIggyTcpClient {
      * that group down. After you call this method, you cannot reuse the client. If you need
      * a client again, create a new instance.
      *
-     * <p>A close first waits for the reply of every pending poll or fetch with {@code autoCommit}, at
-     * most until its request timeout, because a cancel can lose the messages that the server
-     * committed for it. It cancels every other pending request.
+     * <p>A close first refuses any new poll or fetch with {@code autoCommit} before sending and waits for the reply of
+     * every pending or cancelled committing read already in flight, at most until its request timeout, because a cancel
+     * can lose the messages that the server committed for it. It then ends any running redial burst, automatic sign-in
+     * and pending failover, and cancels every other pending request.
      * A fetch whose outcome stays unknown does not fail the close. The close logs it, and its recovery
      * stays until {@link #abandonOperation(long)} releases it, so the close of a blocking client in
      * try-with-resources does not throw.
@@ -772,7 +783,8 @@ public class AsyncIggyTcpClient {
      * @return a {@link CompletableFuture} that completes when all resources are released
      */
     public CompletableFuture<Void> close() {
-        CompletableFuture<Void> committingFetches = pollRouter.committingReadsEnded();
+        CompletableFuture<Void> committingFetches =
+                pollRouter.committingReadsEnded().thenCompose(ignored -> session.cancelledReadsSettled());
         if (committingFetches.isDone()) {
             return closeNow();
         }
@@ -781,7 +793,8 @@ public class AsyncIggyTcpClient {
     }
 
     private CompletableFuture<Void> closeNow() {
-        return dropConnections()
+        permanentlyClosed = true;
+        return dropConnections(true)
                 .thenCompose(ignored -> {
                     IoEventLoopGroup owned;
                     synchronized (this) {
@@ -813,17 +826,30 @@ public class AsyncIggyTcpClient {
                 });
     }
 
-    private CompletableFuture<Void> dropConnections() {
+    private CompletableFuture<Void> dropConnections(boolean permanent) {
         // Closing is caller intent, like a logout: connect() clears `closed`
         // again, and a session the caller ended must not come back with the
         // credentials the earlier sign-in used.
+        PendingReplay replay;
+        List<CompletableFuture<Void>> failovers;
         synchronized (this) {
             closed = true;
+            reconnecting.set(null);
             explicitLoginGeneration++;
             rememberedLogin = null;
+            replay = pendingReplay;
+            pendingReplay = null;
+            failovers = List.copyOf(pendingFailovers);
+            pendingFailovers.clear();
         }
         AsyncTcpConnection currentConnection = connection.get();
+        if (permanent) {
+            pollRouter.markClosed();
+        } else {
+            pollRouter.markDisconnected();
+        }
         session.endLineage();
+        finishRecoveryAbort(replay, failovers);
         CompletableFuture<Void> dataClosed = pollRouter.clearSession();
         session.reset();
         return currentConnection == null ? dataClosed : dataClosed.thenCompose(ignored -> currentConnection.close());
@@ -841,6 +867,12 @@ public class AsyncIggyTcpClient {
     }
 
     private synchronized IoEventLoopGroup eventLoopGroup() {
+        if (permanentlyClosed) {
+            throw new IggyNotConnectedException("Client is closed");
+        }
+        if (closed) {
+            throw new IggyNotConnectedException("Client is disconnected");
+        }
         if (eventLoopGroup == null) {
             eventLoopGroup = sharedEventLoopGroup.orElseGet(() -> AsyncTcpConnection.newEventLoopGroup(ioThreads));
         }
@@ -864,13 +896,9 @@ public class AsyncIggyTcpClient {
                 this::onSessionReset,
                 this::onLinkFailure);
         opened.followSession(session);
-        opened.onHeartbeat(
-                () -> signInIfOwed(opened),
-                () -> !closed
-                        && rememberedLogin != null
-                        && (reconnecting.get() != null
-                                || retryPolicy.orElse(DEFAULT_RECONNECT_POLICY).getMaxRetries() != 0));
+        attachHeartbeat(opened);
         opened.onCredentialsRefreshed(this::refreshLogin);
+        opened.onTokenCredentialsRefreshed(this::refreshConfiguredCredentials);
         opened.onSignInRefused(this::forgetRefusedLogin);
         return opened;
     }
@@ -892,9 +920,20 @@ public class AsyncIggyTcpClient {
                 this::onSessionReset,
                 this::onLinkFailure);
         // A poll connection becomes the coordinator when the leader moves to its node.
+        attachHeartbeat(opened);
         opened.onCredentialsRefreshed(this::refreshLogin);
+        opened.onTokenCredentialsRefreshed(this::refreshConfiguredCredentials);
         opened.onSignInRefused(this::forgetRefusedLogin);
         return opened;
+    }
+
+    private void attachHeartbeat(AsyncTcpConnection opened) {
+        opened.onHeartbeat(
+                () -> signInIfOwed(opened),
+                () -> !closed
+                        && rememberedLogin != null
+                        && (reconnecting.get() != null
+                                || retryPolicy.orElse(DEFAULT_RECONNECT_POLICY).getMaxRetries() != 0));
     }
 
     /**
@@ -1022,8 +1061,8 @@ public class AsyncIggyTcpClient {
                                             ? retarget(target.get(), requestDeadlineNanos, pending)
                                             : CompletableFuture.completedFuture(null))
                             : walkRoster(requestDeadlineNanos, failoverState, pending);
-                    return recheck.thenCompose(
-                            ignoredWalk -> signInAfterFailover(source, failover, requestDeadlineNanos, rejection));
+                    return recheck.thenCompose(ignoredWalk -> signInAfterFailover(
+                            source, failover, failoverState.lineage(), requestDeadlineNanos, rejection));
                 })
                 .whenComplete((ignored, error) -> {
                     // An explicit sign-in that ended this failover completes it.
@@ -1047,9 +1086,11 @@ public class AsyncIggyTcpClient {
      * at that moment: a credential change can commit during the walk. This Register is an automatic sign-in, so an
      * explicit sign-in ends it like a replay.
      */
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private CompletableFuture<Void> signInAfterFailover(
             AsyncTcpConnection source,
             CompletableFuture<Void> failover,
+            long failoverLineage,
             long requestDeadlineNanos,
             Throwable rejection) {
         AsyncTcpConnection current = connection.get();
@@ -1062,7 +1103,7 @@ public class AsyncIggyTcpClient {
         long generation = session.generation();
         CompletableFuture<Void> signIn = new CompletableFuture<>();
         synchronized (this) {
-            if (!pendingFailovers.contains(failover)) {
+            if (!pendingFailovers.contains(failover) || session.lineage() != failoverLineage) {
                 return CompletableFuture.completedFuture(null);
             }
             pendingReplay = new PendingReplay(current, signIn);
@@ -1070,14 +1111,19 @@ public class AsyncIggyTcpClient {
         try {
             // On the loop that abortSignIn runs on, so an ended sign-in either finds this Register on a channel that
             // it closes or keeps it from being sent.
-            current.eventLoop().execute(() -> sendSignIn(source, current, signIn, requestDeadlineNanos));
+            current.eventLoop()
+                    .execute(() -> sendSignIn(source, current, signIn, failoverLineage, requestDeadlineNanos));
         } catch (RejectedExecutionException loopGone) {
             signIn.completeExceptionally(new IggyNotConnectedException());
         }
         // Before the failover ends, so the call that waits for it sees the lineage end.
         return signIn.whenComplete((ignored, error) -> {
             synchronized (this) {
-                if (isSignInRejection(unwrap(error)) && session.refuseSignIn(generation, error)) {
+                if (!signIn.isCancelled()
+                        && pendingFailovers.contains(failover)
+                        && session.lineage() == failoverLineage
+                        && isSignInRejection(unwrap(error))
+                        && session.refuseSignIn(generation, error)) {
                     log.warn(
                             "The server refused the sign-in ({}). The client forgets the credentials.",
                             unwrap(error).getMessage());
@@ -1088,12 +1134,18 @@ public class AsyncIggyTcpClient {
     }
 
     /** Sends the login that {@code source} holds now on {@code target}, unless {@code signIn} already ended. */
+    @SuppressWarnings("checkstyle:CyclomaticComplexity")
     private synchronized void sendSignIn(
             AsyncTcpConnection source,
             AsyncTcpConnection target,
             CompletableFuture<Void> signIn,
+            long failoverLineage,
             long requestDeadlineNanos) {
         if (signIn.isDone()) {
+            return;
+        }
+        if (source.sessionOwner().lineage() != failoverLineage) {
+            signIn.completeExceptionally(source.sessionOwner().lineageEnded(failoverLineage, null));
             return;
         }
         Optional<AsyncTcpConnection.AuthenticationSnapshot> authentication = source.authenticationSnapshot();
@@ -1101,7 +1153,6 @@ public class AsyncIggyTcpClient {
             signIn.complete(null);
             return;
         }
-        long lineage = source.sessionOwner().lineage();
         CompletableFuture<ByteBuf> sent = target.send(
                 authentication.get().commandCode(), authentication.get().payload(), requestDeadlineNanos);
         signIn.whenComplete((ignored, error) -> {
@@ -1110,13 +1161,13 @@ public class AsyncIggyTcpClient {
             }
         });
         sent.whenComplete((response, error) -> {
-            AsyncTcpConnection.releaseIfPresent(response);
+            TcpConnectionSupport.releaseIfPresent(response);
             synchronized (this) {
                 if (signIn.isDone()) {
                     return;
                 }
-                if (source.sessionOwner().lineage() != lineage) {
-                    signIn.completeExceptionally(source.sessionOwner().lineageEnded(lineage, error));
+                if (source.sessionOwner().lineage() != failoverLineage) {
+                    signIn.completeExceptionally(source.sessionOwner().lineageEnded(failoverLineage, error));
                 } else if (error == null) {
                     target.followLogin(source.sessionLogin());
                     signIn.complete(null);
@@ -1124,7 +1175,7 @@ public class AsyncIggyTcpClient {
                         && source.isAuthenticated()
                         && source.sessionLogin().version()
                                 != authentication.get().version()) {
-                    sendSignIn(source, target, signIn, requestDeadlineNanos);
+                    sendSignIn(source, target, signIn, failoverLineage, requestDeadlineNanos);
                 } else {
                     signIn.completeExceptionally(error);
                 }
@@ -1156,7 +1207,7 @@ public class AsyncIggyTcpClient {
         }
         log.warn("Connection to {} lost ({}), starting redial", connectionInfo.serverAddress(), cause.getMessage());
         RetryPolicy policy = retryPolicy.orElse(DEFAULT_RECONNECT_POLICY);
-        redialAttempt(1, policy).whenComplete((ignored, error) -> reconnecting.compareAndSet(recovery, null));
+        redialAttempt(recovery, 1, policy).whenComplete((ignored, error) -> reconnecting.compareAndSet(recovery, null));
     }
 
     /**
@@ -1184,8 +1235,12 @@ public class AsyncIggyTcpClient {
             return;
         }
         log.warn("The session on {} was lost, signing in again", connectionInfo.serverAddress());
-        replaySignInOn(connectionInfo, redialCandidates(), 0, 1, policy)
+        replaySignInOn(recovery, connectionInfo, redialCandidates(), 0, 1, policy)
                 .whenComplete((ignored, error) -> reconnecting.compareAndSet(recovery, null));
+    }
+
+    private boolean isActiveBurst(Object recovery) {
+        return !closed && reconnecting.get() == recovery;
     }
 
     private static boolean isConnectionLoss(Throwable cause) {
@@ -1195,8 +1250,8 @@ public class AsyncIggyTcpClient {
                 || cause instanceof IggyTimeoutException;
     }
 
-    private CompletableFuture<Void> redialAttempt(int attempt, RetryPolicy policy) {
-        if (closed) {
+    private CompletableFuture<Void> redialAttempt(Object recovery, int attempt, RetryPolicy policy) {
+        if (!isActiveBurst(recovery)) {
             return CompletableFuture.completedFuture(null);
         }
         List<ConnectionInfo> candidates = redialCandidates();
@@ -1221,9 +1276,12 @@ public class AsyncIggyTcpClient {
         // only pushes the failover past the window the caller waits in, and the
         // node just lost may be gone for good.
         Duration delay = attempt == 1 && candidates.size() > 1 ? Duration.ZERO : ReconnectPlan.delay(policy, attempt);
+        return redialDelay(delay).thenCompose(ignored -> sweepCandidates(recovery, candidates, 0, attempt, policy));
+    }
+
+    CompletableFuture<Void> redialDelay(Duration delay) {
         Executor delayedExecutor = CompletableFuture.delayedExecutor(delay.toMillis(), TimeUnit.MILLISECONDS);
-        return CompletableFuture.supplyAsync(() -> null, delayedExecutor)
-                .thenCompose(ignored -> sweepCandidates(candidates, 0, attempt, policy));
+        return CompletableFuture.supplyAsync(() -> null, delayedExecutor);
     }
 
     /**
@@ -1234,12 +1292,12 @@ public class AsyncIggyTcpClient {
      * two-node survivor two delays in.
      */
     private CompletableFuture<Void> sweepCandidates(
-            List<ConnectionInfo> candidates, int index, int attempt, RetryPolicy policy) {
-        if (closed) {
+            Object recovery, List<ConnectionInfo> candidates, int index, int attempt, RetryPolicy policy) {
+        if (!isActiveBurst(recovery)) {
             return CompletableFuture.completedFuture(null);
         }
         if (index >= candidates.size()) {
-            return redialAttempt(attempt + 1, policy);
+            return redialAttempt(recovery, attempt + 1, policy);
         }
         ConnectionInfo target = candidates.get(index);
         // A policy of zero retries that knows several endpoints still gets the
@@ -1254,8 +1312,13 @@ public class AsyncIggyTcpClient {
                 index + 1,
                 candidates.size());
         boolean bound = session.isBound();
-        return retarget(target)
+        long deadline = System.nanoTime()
+                + requestTimeout.orElse(PollRouter.POLL_TIMEOUT).toNanos();
+        return retarget(target, deadline, () -> isActiveBurst(recovery))
                 .handle((retargeted, dialError) -> {
+                    if (!isActiveBurst(recovery)) {
+                        return CompletableFuture.<Void>completedFuture(null);
+                    }
                     if (dialError != null) {
                         log.warn("Redial to {} failed: {}", target.serverAddress(), dialError.getMessage());
                         // A refused bind ended the session on a node that is up, so the node gets one more try,
@@ -1263,9 +1326,9 @@ public class AsyncIggyTcpClient {
                         // keeps still counts as signed in, so no heartbeat signs in again. The next request on it
                         // signs in before it is sent.
                         int next = bound && !session.isBound() ? index : index + 1;
-                        return sweepCandidates(candidates, next, attempt, policy);
+                        return sweepCandidates(recovery, candidates, next, attempt, policy);
                     }
-                    return replaySignInOn(target, candidates, index, attempt, policy);
+                    return replaySignInOn(recovery, target, candidates, index, attempt, policy);
                 })
                 .thenCompose(Function.identity());
     }
@@ -1279,12 +1342,20 @@ public class AsyncIggyTcpClient {
      * next rotation and leave the client connected but unauthenticated anyway.
      * The rejected credentials are dropped so nothing replays them.
      */
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
     private CompletableFuture<Void> replaySignInOn(
-            ConnectionInfo target, List<ConnectionInfo> candidates, int index, int attempt, RetryPolicy policy) {
-        Object recovery = reconnecting.get();
+            Object recovery,
+            ConnectionInfo target,
+            List<ConnectionInfo> candidates,
+            int index,
+            int attempt,
+            RetryPolicy policy) {
+        if (!isActiveBurst(recovery)) {
+            return CompletableFuture.completedFuture(null);
+        }
         long generation = session.generation();
         RememberedLogin replay = rememberedLogin;
-        LongFunction<CompletableFuture<IdentityInfo>> credentials = replay == null ? null : replay.login;
+        LongFunction<CompletableFuture<IdentityInfo>> loginCredentials = replay == null ? null : replay.login();
         CompletableFuture<Void> restored =
                 connection.get().isAuthenticated() ? CompletableFuture.completedFuture(null) : replayLogin(replay);
         return restored.handle((ok, loginError) -> {
@@ -1292,27 +1363,30 @@ public class AsyncIggyTcpClient {
                         // Roster lookup tolerates a lost link. The burst retires before it checks the link, since a
                         // loss that the failure listener saw first found this burst running and started none. A loss
                         // after the retire starts its own burst, and this one stops.
-                        reconnecting.compareAndSet(recovery, null);
-                        if (rememberedLogin == replay
+                        if (!reconnecting.compareAndSet(recovery, null)) {
+                            return CompletableFuture.<Void>completedFuture(null);
+                        }
+                        if (!closed
+                                && rememberedLogin == replay
                                 && !connection.get().hasOpenChannel()
                                 && reconnecting.compareAndSet(null, recovery)) {
-                            return sweepCandidates(candidates, index + 1, attempt, policy);
+                            return sweepCandidates(recovery, candidates, index + 1, attempt, policy);
                         }
                         log.info("Reconnected to {}", target.serverAddress());
                         return CompletableFuture.<Void>completedFuture(null);
                     }
                     // An explicit sign-in, a sign-out or a close ended this sign-in, so nothing is left to restore.
-                    if (rememberedLogin != replay) {
+                    if (!isActiveBurst(recovery) || rememberedLogin != replay) {
                         log.info("The caller ended the sign-in on {}, so the redial stops", target.serverAddress());
                         return CompletableFuture.<Void>completedFuture(null);
                     }
                     // A rejection of credentials that a refresh replaced meanwhile says nothing about the new ones.
-                    if (!isSignInRejection(unwrap(loginError)) || replay.login != credentials) {
+                    if (!isSignInRejection(unwrap(loginError)) || replay.login() != loginCredentials) {
                         log.warn(
                                 "The sign-in on {} did not complete: {}",
                                 target.serverAddress(),
                                 loginError.getMessage());
-                        return sweepCandidates(candidates, index + 1, attempt, policy);
+                        return sweepCandidates(recovery, candidates, index + 1, attempt, policy);
                     }
                     log.error(
                             "Reconnected to {} but the sign-in was rejected: {}. The connection stands"
@@ -1406,6 +1480,7 @@ public class AsyncIggyTcpClient {
         CompletableFuture<IdentityInfo> callerFuture = new CompletableFuture<>();
         CompletableFuture<Void> queued = previous.thenApply(ignored -> null);
         queued.orTimeout(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        AtomicReference<AsyncTcpConnection> carrierRef = new AtomicReference<>();
         CompletableFuture<IdentityInfo> transaction = queued.thenCompose(ignored -> {
             if (!takeTurn(loginAttempt, explicit, generation)) {
                 return explicit
@@ -1428,7 +1503,8 @@ public class AsyncIggyTcpClient {
                     .thenCompose(cleared -> loginAndSettleOnLeader(
                             explicit ? loginAttempt : replayDeadline -> replay(loginAttempt, replayDeadline),
                             deadline,
-                            () -> ownsSignIn(generation, callerFuture)));
+                            () -> ownsSignIn(generation, callerFuture),
+                            carrierRef));
         });
         callerFuture.whenComplete((identity, error) -> {
             if (explicit && callerFuture.isCancelled()) {
@@ -1441,8 +1517,13 @@ public class AsyncIggyTcpClient {
             // next loss would replay a sign-in the caller had ended.
             synchronized (this) {
                 if (explicit && error == null && ownsSignIn(generation, callerFuture)) {
-                    rememberedLogin =
-                            new RememberedLogin(loginAttempt, connection.get().sessionLogin());
+                    AsyncTcpConnection carrier = carrierRef.get();
+                    if (carrier == null) {
+                        carrier = connection.get();
+                    }
+                    SessionLogin carrierLogin = carrier.sessionLogin();
+                    rememberedLogin = new RememberedLogin(loginAttempt, carrierLogin, carrier.authenticatedUserId());
+                    credentials.recordPasswordLogin(carrierLogin, carrier.authenticatedUserId());
                     session.finishSignIn();
                 }
             }
@@ -1469,6 +1550,7 @@ public class AsyncIggyTcpClient {
     }
 
     private synchronized long beginExplicitSignIn() {
+        reconnecting.set(null);
         explicitLoginGeneration++;
         session.beginSignIn();
         endAutomaticSignIn();
@@ -1515,9 +1597,14 @@ public class AsyncIggyTcpClient {
         synchronized (this) {
             rememberedLogin = null;
             replay = pendingReplay;
+            pendingReplay = null;
             failovers = List.copyOf(pendingFailovers);
             pendingFailovers.clear();
         }
+        finishRecoveryAbort(replay, failovers);
+    }
+
+    private static void finishRecoveryAbort(PendingReplay replay, List<CompletableFuture<Void>> failovers) {
         CompletableFuture<?> aborted = CompletableFuture.completedFuture(null);
         if (replay != null && replay.connection() != null) {
             replay.connection().abortSignIn(replay.signIn());
@@ -1535,32 +1622,44 @@ public class AsyncIggyTcpClient {
      */
     private synchronized CompletableFuture<IdentityInfo> replay(
             LongFunction<CompletableFuture<IdentityInfo>> loginAttempt, long deadline) {
-        if (rememberedLogin != loginAttempt) {
+        RememberedLogin remembered = rememberedLogin;
+        if (remembered != loginAttempt) {
             return CompletableFuture.failedFuture(
                     new CancellationException("This sign-in is no longer the one to replay"));
         }
         AsyncTcpConnection carrier = connection.get();
         CompletableFuture<IdentityInfo> signIn = loginAttempt.apply(deadline);
         pendingReplay = new PendingReplay(carrier, signIn);
-        return signIn.thenApply(identity -> {
+        return signIn.thenCompose(identity -> {
+            if (identity != null && identity.userId() != remembered.userId()) {
+                IggyServerException mismatch = new IggyServerException(IggyErrorCode.UNAUTHENTICATED.getCode());
+                carrier.discardAuthentication();
+                session.reset();
+                return CompletableFuture.failedFuture(mismatch);
+            }
             synchronized (this) {
                 if (rememberedLogin == loginAttempt) {
-                    carrier.followLogin(rememberedLogin.credentials);
+                    carrier.followLogin(rememberedLogin.credentials());
                 }
             }
-            return identity;
+            return CompletableFuture.completedFuture(identity);
         });
     }
 
     private CompletableFuture<IdentityInfo> loginAndSettleOnLeader(
-            LongFunction<CompletableFuture<IdentityInfo>> loginAttempt, long deadline, BooleanSupplier wanted) {
+            LongFunction<CompletableFuture<IdentityInfo>> loginAttempt,
+            long deadline,
+            BooleanSupplier wanted,
+            AtomicReference<AsyncTcpConnection> carrierRef) {
         CompletableFuture<IdentityInfo> registration;
+        AsyncTcpConnection carrier;
         synchronized (this) {
             if (!wanted.getAsBoolean()) {
                 return CompletableFuture.failedFuture(
                         new IggyNotConnectedException(AsyncTcpConnection.SIGN_IN_REPLACED));
             }
-            AsyncTcpConnection carrier = connection.get();
+            carrier = connection.get();
+            carrierRef.set(carrier);
             registration = loginAttempt.apply(deadline);
             registeringConnection = carrier;
             registration.whenComplete((identity, error) -> {
@@ -1571,16 +1670,17 @@ public class AsyncIggyTcpClient {
                 }
             });
         }
+        BooleanSupplier stillCarrier = () -> wanted.getAsBoolean() && connection.get() == carrier;
         return registration.thenCompose(identity -> {
-            if (!wanted.getAsBoolean()) {
+            if (!stillCarrier.getAsBoolean()) {
                 return CompletableFuture.completedFuture(identity);
             }
-            ConnectionInfo currentTarget = LeaderAwareness.reachedNode(connection.get(), connectionInfo);
+            ConnectionInfo currentTarget = LeaderAwareness.reachedNode(carrier, connectionInfo);
             return findLeaderElsewhere(currentTarget, deadline).thenCompose(leaderTarget -> {
-                if (leaderTarget.isEmpty() || !wanted.getAsBoolean()) {
+                if (leaderTarget.isEmpty() || !stillCarrier.getAsBoolean()) {
                     return CompletableFuture.completedFuture(identity);
                 }
-                return retarget(leaderTarget.get(), deadline, wanted).handle((ignored, error) -> {
+                return retarget(leaderTarget.get(), deadline, stillCarrier).handle((ignored, error) -> {
                     if (error != null) {
                         log.warn(
                                 "Failed to reconnect to leader at {}: {}, connection will continue on server node {}",
@@ -1668,7 +1768,7 @@ public class AsyncIggyTcpClient {
                 ? remaining
                 : LeaderAwareness.LEADERLESS_POLL_INTERVAL;
         return LeaderAwareness.findLeaderElsewhere(
-                        () -> AsyncTcpConnection.mapResponse(
+                        () -> TcpConnectionSupport.mapResponse(
                                 connection
                                         .get()
                                         .send(
@@ -1830,27 +1930,6 @@ public class AsyncIggyTcpClient {
         return CompletableFuture.completedFuture(null);
     }
 
-    private static byte[] responsePayload(ByteBuf response) {
-        try {
-            if (response.readableBytes() <= 1) {
-                return new byte[0];
-            }
-            byte[] payload = new byte[response.readableBytes()];
-            response.readBytes(payload);
-            return payload;
-        } finally {
-            response.release();
-        }
-    }
-
-    private static boolean isSessionControlCode(int code) {
-        return code == CommandCode.User.LOGIN.getValue()
-                || code == CommandCode.User.LOGOUT.getValue()
-                || code == CommandCode.User.LOGIN_REGISTER.getValue()
-                || code == CommandCode.PersonalAccessToken.LOGIN.getValue()
-                || code == CommandCode.PersonalAccessToken.LOGIN_REGISTER.getValue();
-    }
-
     /**
      * Follows a committed password change or rename of the signed-in user: the configured credentials of that user
      * and the remembered sign-in take the new values.
@@ -1860,11 +1939,12 @@ public class AsyncIggyTcpClient {
             String oldUsername,
             Optional<String> nextUsername,
             Optional<String> nextPassword) {
-        if (username.filter(oldUsername::equals).isPresent()) {
-            nextUsername.ifPresent(value -> username = Optional.of(value));
-            nextPassword.ifPresent(value -> password = Optional.of(value));
-        }
+        credentials.refreshFromPasswordSession(source, oldUsername, nextUsername, nextPassword);
         rememberLoginOf(source);
+    }
+
+    private void refreshConfiguredCredentials(SessionLogin.ParsedChange change) {
+        credentials.refreshFromTokenSession(change, usersClient);
     }
 
     /**
@@ -1889,21 +1969,23 @@ public class AsyncIggyTcpClient {
         } finally {
             authentication.payload().release();
         }
-        remembered.credentials = source.sessionLogin();
         // mapResponse passes a cancel on to the send, which endAutomaticSignIn relies on.
-        remembered.login = deadline -> AsyncTcpConnection.mapResponse(
-                connection.get().send(authentication.commandCode(), Unpooled.wrappedBuffer(payload), deadline),
-                response -> {
-                    try {
-                        return new IdentityInfo(response.readUnsignedIntLE(), Optional.empty());
-                    } finally {
-                        response.release();
-                    }
-                });
+        remembered.update(
+                deadline -> TcpConnectionSupport.mapResponse(
+                        connection.get().send(authentication.commandCode(), Unpooled.wrappedBuffer(payload), deadline),
+                        response -> {
+                            try {
+                                return new IdentityInfo(response.readUnsignedIntLE(), Optional.empty());
+                            } finally {
+                                response.release();
+                            }
+                        }),
+                source.sessionLogin());
     }
 
     private synchronized void forgetLogin(long generation) {
         if (generation == explicitLoginGeneration) {
+            explicitLoginGeneration++;
             rememberedLogin = null;
             routingState.clearAssignments();
             pollRouter.clearSession(connection.get());
@@ -1913,24 +1995,6 @@ public class AsyncIggyTcpClient {
     private synchronized void forgetRefusedLogin(long endedLineage) {
         if (session.lineage() == endedLineage) {
             rememberedLogin = null;
-        }
-    }
-
-    private record PendingReplay(AsyncTcpConnection connection, CompletableFuture<?> signIn) {}
-
-    /** The login that automatic sign-ins replay. Its identity marks one explicit sign-in, its login can change. */
-    private static final class RememberedLogin implements LongFunction<CompletableFuture<IdentityInfo>> {
-        private volatile LongFunction<CompletableFuture<IdentityInfo>> login;
-        private SessionLogin credentials;
-
-        private RememberedLogin(LongFunction<CompletableFuture<IdentityInfo>> login, SessionLogin credentials) {
-            this.login = login;
-            this.credentials = credentials;
-        }
-
-        @Override
-        public CompletableFuture<IdentityInfo> apply(long deadline) {
-            return login.apply(deadline);
         }
     }
 }

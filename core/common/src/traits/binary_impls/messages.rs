@@ -33,7 +33,6 @@ use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::WireError;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::codec::WireEncode;
-use iggy_binary_protocol::codes::SEND_MESSAGES_CODE;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     FetchMessagesRequest, FetchMessagesTarget, PollMessagesRequest, RawMessage, SendMessagesEncoder,
@@ -185,11 +184,12 @@ async fn fresh_topic_partition_count<B: BinaryClient>(
     let details = TopicClient::get_topic(client, stream_id, topic_id)
         .await?
         .ok_or_else(|| IggyError::TopicIdNotFound(topic_id.clone(), stream_id.clone()))?;
+    client.observe_topic_partition_count(stream_id, topic_id, &details);
     Ok(details.partitions_count)
 }
 
 /// A chunk keeps its selected partition while an earlier lane blocker resolves.
-/// Only a definitive missing-partition result permits one fresh selection.
+/// A definitive refusal for a missing partition or replaced history permits one fresh selection.
 /// An idempotent producer rides along, so every send of the chunk carries it.
 #[doc(hidden)]
 pub struct BinarySendPartitioning<'a> {
@@ -251,18 +251,17 @@ impl<'a> BinarySendPartitioning<'a> {
         self.layer = self.layer.saturating_sub(1);
     }
 
-    /// The producer counts its sequence per partition, so `original` must
-    /// name the partition.
+    /// The producer counts its sequence per partition, so it must have selected or named the partition.
     #[must_use]
     pub const fn with_producer(mut self, producer: BatchProducer) -> Self {
-        debug_assert!(matches!(self.original.kind, PartitioningKind::PartitionId));
+        debug_assert!(
+            self.selected.is_some() || matches!(self.original.kind, PartitioningKind::PartitionId)
+        );
         self.producer = Some(producer);
         self
     }
 
-    /// Sends to a partition that the caller picked before the send. A missing
-    /// partition fails the send, because only the caller can order the messages
-    /// in the partition that replaces it.
+    /// Only the caller that picked this partition can order the messages in its replacement.
     #[must_use]
     pub fn with_selected(mut self, partition_id: u32) -> Self {
         if self.original.kind != PartitioningKind::PartitionId {
@@ -338,14 +337,10 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     messages,
                 )?;
                 match client
-                    .send_raw_with_context(
-                        SEND_MESSAGES_CODE,
-                        payload,
-                        crate::PartitionContext::default(),
-                    )
+                    .send_messages_with_response(payload, partitioning.original.kind)
                     .await
                 {
-                    Err(IggyError::PartitionNotFound(..))
+                    Err(IggyError::PartitionNotFound(..) | IggyError::HistoryUnavailable)
                         if !partitioning.refreshed
                             && partitioning.original.kind != PartitioningKind::PartitionId =>
                     {
@@ -468,11 +463,14 @@ pub async fn preferred_send_partitions<B: BinaryClient>(
 ///
 /// A fetch with `auto_commit` or a `next` target waits for the offset reads, stores and
 /// deletes of the client on its partitions. A store or delete with an unknown outcome blocks
-/// it with [`IggyError::PartitionLaneBlocked`], which names the partition. A committing fetch
-/// with an unknown outcome returns [`IggyError::FetchProgressUncertain`] and keeps all
-/// affected progress lanes blocked until explicit `Client::abandon_operation`. The local
-/// recovery identity survives reconnect and session replacement. Resolution never replays
-/// the fetch, and abandonment accepts uncertainty without stopping the server request.
+/// it with [`IggyError::PartitionLaneBlocked`], which names the partition.
+///
+/// A committing fetch with an unknown outcome returns [`IggyError::FetchProgressUncertain`].
+/// Progress on its partitions stays blocked across reconnects and session changes. A definitive
+/// late binary reply releases the block. A subsequent `abandon_operation` then returns
+/// [`IggyError::OperationNotRetained`]. Otherwise abandonment releases the block without stopping
+/// the server request. Resolution never replays the fetch.
+///
 /// GetOffset and stateless reads remain usable. A partial reply keeps healthy sections and
 /// attaches the recovery error to uncertain sections. Record decoding and decryption failures
 /// of known healthy sections retain their ordinary rewind behavior. A noncommitting `next`

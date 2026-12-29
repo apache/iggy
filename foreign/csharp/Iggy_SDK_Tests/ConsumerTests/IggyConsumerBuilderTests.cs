@@ -55,6 +55,17 @@ public class IggyConsumerBuilderTests
     }
 
     [Fact]
+    public void Build_WithNumericConsumerGroupIdWithoutName_ThrowsEvenWhenAutoCreateIsDisabled()
+    {
+        var builder = IggyConsumerBuilder.Create(new Mock<IIggyClient>().Object, StreamId, TopicId, Consumer.Group(1));
+        builder.Config.CreateConsumerGroupIfNotExists = false;
+
+        var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        Assert.Contains("ConsumerGroupName", error.Message);
+    }
+
+    [Fact]
     public void Build_WithDefaultSocketBufferSizes_CreatesTheClient()
     {
         var builder = IggyConsumerBuilder

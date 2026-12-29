@@ -38,7 +38,10 @@ public partial class IggyConsumer : IGeoLogConsumer
         var index = _nextMessageIndex++;
         var response = batch.Messages[index];
         var checkpoint = batch.CheckpointAt(index)!;
-        Hand(checkpoint, index == batch.Messages.Count - 1);
+        if (!Reader.TryDeliverMessage(checkpoint, index == batch.Messages.Count - 1))
+        {
+            return false;
+        }
         message = new GeoReceivedMessage
         {
             Origin = origin,

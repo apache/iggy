@@ -200,7 +200,7 @@ final class RackRouting {
             if (error != null || result.isDone()) {
                 payload.release();
                 if (error != null) {
-                    result.completeExceptionally(PollRouter.unwrap(error));
+                    result.completeExceptionally(PollPayloads.unwrap(error));
                 }
                 return;
             }
@@ -231,7 +231,7 @@ final class RackRouting {
         }
         reply.whenComplete((body, failed) -> {
             if (failed != null) {
-                result.completeExceptionally(PollRouter.unwrap(failed));
+                result.completeExceptionally(PollPayloads.unwrap(failed));
             } else if (!result.complete(body)) {
                 body.release();
             }
@@ -298,7 +298,7 @@ final class RackRouting {
      * nothing of the replica.
      */
     static boolean isSessionError(Throwable error) {
-        return PollRouter.unwrap(error) instanceof IggyServerException server
+        return PollPayloads.unwrap(error) instanceof IggyServerException server
                 && (server.getRawErrorCode() == IggyErrorCode.UNAUTHENTICATED.getCode()
                         || server.getRawErrorCode() == IggyErrorCode.STALE_CLIENT.getCode()
                         || server.getRawErrorCode() == IggyErrorCode.SESSION_MISMATCH.getCode());
@@ -309,7 +309,7 @@ final class RackRouting {
      * refuses_topic in core/sdk/src/driver.rs.
      */
     static boolean refusesTopic(Throwable error) {
-        if (!(PollRouter.unwrap(error) instanceof IggyServerException server)) {
+        if (!(PollPayloads.unwrap(error) instanceof IggyServerException server)) {
             return false;
         }
         int code = server.getRawErrorCode();
@@ -349,7 +349,7 @@ final class RackRouting {
             }
             second.whenComplete((value, failed) -> {
                 if (failed != null) {
-                    result.completeExceptionally(PollRouter.unwrap(failed));
+                    result.completeExceptionally(PollPayloads.unwrap(failed));
                 } else {
                     result.complete(value);
                 }
@@ -425,7 +425,7 @@ final class RackRouting {
             if (failure != null) {
                 log.debug(
                         "Failed to read the racks of the nodes: {}. Keeping the last racks",
-                        PollRouter.unwrap(failure).toString());
+                        PollPayloads.unwrap(failure).toString());
                 cache.retryNodes(System.nanoTime());
             } else {
                 cache.setNodes(nodes);
@@ -455,7 +455,7 @@ final class RackRouting {
                 cache.setTopic(key, inSync);
                 return null;
             }
-            Throwable failure = PollRouter.unwrap(error);
+            Throwable failure = PollPayloads.unwrap(error);
             // A missing permission is not transient, so it keeps the whole interval rather than a retry each second.
             if (failure instanceof IggyServerException server
                     && server.getRawErrorCode() == IggyErrorCode.UNAUTHORIZED.getCode()) {
@@ -492,7 +492,7 @@ final class RackRouting {
         } finally {
             page.release();
         }
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 coordinator.get().send(CommandCode.Partition.GET_ALL.getValue(), payload, deadline, state),
                 response -> {
                     try {

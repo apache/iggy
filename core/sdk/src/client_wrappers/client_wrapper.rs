@@ -27,9 +27,8 @@ use crate::websocket::websocket_client::WebSocketClient;
 use async_dropper::AsyncDrop;
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
-use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
-use iggy_binary_protocol::responses::messages::PollMessagesResponseHeader;
+use iggy_binary_protocol::responses::messages::PollMessagesResponse;
 use iggy_common::locking::IggyRwLockFn;
 use iggy_common::wire_conversions::{
     consumer_to_wire, identifier_to_wire, polling_strategy_to_wire,
@@ -114,6 +113,14 @@ pub(crate) enum TopicIdentity {
 
 /// A name of a topic, and what a lookup found under it.
 pub(crate) type NamedIdentity = (Destination, Result<Option<TopicIdentity>, IggyError>);
+
+/// Result of a non-committing context probe poll: the partition context and the offset of the
+/// first retained message at or after the probed strategy, if any.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollProbe {
+    pub(crate) context: PartitionContext,
+    pub(crate) first_offset: Option<u64>,
+}
 
 impl ClientWrapper {
     pub(crate) async fn operation_lineage(&self) -> Option<BinaryOperationLineage> {
@@ -264,6 +271,19 @@ impl ClientWrapper {
             Self::Tcp(client) => look_up_partition_count(client, stream, topic, idle).await,
             Self::Quic(client) => look_up_partition_count(client, stream, topic, idle).await,
             Self::WebSocket(client) => look_up_partition_count(client, stream, topic, idle).await,
+        }
+    }
+
+    /// Monotonic count of topic incarnation changes observed in the binary route cache.
+    pub(crate) async fn route_incarnation_changes(&self) -> u64 {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.route_incarnation_changes()).await
+            }
+            Self::Http(_) => 0,
+            Self::Tcp(client) => client.driver.incarnation_changes(),
+            Self::Quic(client) => client.driver.incarnation_changes(),
+            Self::WebSocket(client) => client.driver.incarnation_changes(),
         }
     }
 
@@ -500,9 +520,9 @@ impl ClientWrapper {
         }
     }
 
-    /// The context of the reply to a poll that commits nothing. The records of the reply stay
-    /// undecoded, so a message that does not decode cannot fail it. HTTP returns
-    /// `FeatureUnavailable`.
+    /// The context of the reply to a poll that commits nothing, along with the offset of the first
+    /// retained message when the reply carries one. Record payloads stay undecoded, so a message
+    /// that does not decode cannot fail it. HTTP returns `FeatureUnavailable`.
     pub(crate) async fn poll_context(
         &self,
         stream_id: &Identifier,
@@ -511,7 +531,7 @@ impl ClientWrapper {
         consumer: &Consumer,
         strategy: &PollingStrategy,
         options: PollOptions,
-    ) -> Result<PartitionContext, IggyError> {
+    ) -> Result<PollProbe, IggyError> {
         let request = PollMessagesRequest {
             consumer: consumer_to_wire(consumer)?,
             stream_id: identifier_to_wire(stream_id)?,
@@ -549,9 +569,17 @@ impl ClientWrapper {
                 .await;
             }
         }?;
-        let (header, _) = PollMessagesResponseHeader::decode(&reply)
-            .map_err(|_| IggyError::InvalidNumberEncoding)?;
-        Ok(header.context)
+        let mut response =
+            PollMessagesResponse::decode(&reply).map_err(|_| IggyError::InvalidNumberEncoding)?;
+        let first_offset = response
+            .messages
+            .next()
+            .and_then(Result::ok)
+            .map(|msg| msg.offset);
+        Ok(PollProbe {
+            context: response.header.context,
+            first_offset,
+        })
     }
 
     /// The partitions grouped by primary endpoint and split to fit one request

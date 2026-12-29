@@ -173,13 +173,13 @@ class PollRouterTest {
         var options = new DeferredPollOptions(Duration.ofMillis(1500), 3, 4096, Duration.ofSeconds(9));
         ByteBuf request = Unpooled.buffer().writeBytes(new byte[] {1, 2, 3});
         try {
-            PollRouter.writeDeferredOptions(request, options);
+            PollPayloads.writeDeferredOptions(request, options);
 
             assertThat(request.readableBytes()).isEqualTo(3 + PollRouter.DEFERRED_PARAMETERS_BYTES);
-            assertThat(PollRouter.deferredOptions(request)).isEqualTo(options);
-            assertThat(PollRouter.deferredMaxBytes(request)).isEqualTo(options.maxBytes());
-            assertThat(request.getLongLE(PollRouter.deferredWait(request))).isEqualTo(options.maxWaitMicros());
-            assertThat(request.getLongLE(PollRouter.deferredTimeout(request)))
+            assertThat(PollPayloads.deferredOptions(request)).isEqualTo(options);
+            assertThat(PollPayloads.deferredMaxBytes(request)).isEqualTo(options.maxBytes());
+            assertThat(request.getLongLE(PollPayloads.deferredWait(request))).isEqualTo(options.maxWaitMicros());
+            assertThat(request.getLongLE(PollPayloads.deferredTimeout(request)))
                     .isEqualTo(options.requestTimeoutMicros());
         } finally {
             request.release();
@@ -609,7 +609,7 @@ class PollRouterTest {
             primary.replies.add(fetched);
             ByteBuf payload =
                     tracked(Unpooled.wrappedBuffer(HexFormat.of().parseHex(FetchMessagesTest.GOLDEN_REQUEST)));
-            byte[] topic = PollRouter.takeBytes(Unpooled.wrappedBuffer(
+            byte[] topic = PollPayloads.takeBytes(Unpooled.wrappedBuffer(
                     BytesSerializer.toBytes(StreamId.of(1L)), BytesSerializer.toBytes(TopicId.of("orders"))));
             var fetch = router.fetchRequest(payload, topic, 1, router.operationDeadline(), router.startCall(), null);
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
@@ -827,9 +827,9 @@ class PollRouterTest {
                             ? Unpooled.wrappedBuffer(HexFormat.of().parseHex(FetchMessagesTest.GOLDEN_REQUEST))
                             : pollPayload());
             if (!fetch) {
-                PollRouter.writeDeferredOptions(payload, DeferredPollOptions.defaults());
+                PollPayloads.writeDeferredOptions(payload, DeferredPollOptions.defaults());
             }
-            byte[] topic = PollRouter.takeBytes(Unpooled.wrappedBuffer(
+            byte[] topic = PollPayloads.takeBytes(Unpooled.wrappedBuffer(
                     BytesSerializer.toBytes(StreamId.of(1L)), BytesSerializer.toBytes(TopicId.of("orders"))));
             long deadline = System.nanoTime() + DEFERRED_RETRY_BUDGET.toNanos();
             var result = fetch
@@ -1696,7 +1696,7 @@ class PollRouterTest {
         }
     }
 
-    private static ByteBuf pollPayload() {
+    static ByteBuf pollPayload() {
         // The router keys routes by the bytes before the poll parameters and reads nothing else.
         return Unpooled.buffer()
                 .writeByte(1)

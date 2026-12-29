@@ -112,10 +112,6 @@ private func echoedTargets(_ request: FakeVSRServer.Request) -> FakeVSRServer.Re
     return .ok(FakeVSRServer.fetchedBody(targets.map { FakeVSRServer.FetchedSection(partitionID: $0.partitionID, offsets: [$0.value]) }))
 }
 
-private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
-    await server.requests.filter { $0.code == code.rawValue }
-}
-
 /// The partition a send names: `[metadata_len:4][stream:6][topic:6][kind:1][length:1][partition:4]`
 /// with numeric ids.
 private func sentPartition(_ request: FakeVSRServer.Request) -> UInt32 {

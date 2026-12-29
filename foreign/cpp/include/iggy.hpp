@@ -7725,8 +7725,12 @@ class PollOptions final {
  *        to the partition history that delivered it.
  *
  * Only a polled batch makes one. A commit of it after the partition was deleted
- * and created again, or after its consumer group owner changed, is refused
- * instead of landing on the new partition.
+ * and created again is refused instead of landing on the new partition. If the
+ * consumer group owner changed while the partition stayed assigned, a reader or
+ * consumer commit checks the server's stored offset against its own progress and
+ * retries under the installed owner only when the offset is consistent;
+ * conflicting progress ends the assignment and fails with
+ * ConsumerGroupPartitionNotOwned (5009).
  */
 class Checkpoint final {
   public:
@@ -7862,14 +7866,23 @@ class ReadException : public IggyException {
      */
     [[nodiscard]] bool IsLastingRefusal() const noexcept { return lasting_refusal_; }
 
+    /** @return True if the assignment ended. Resume reading without abandoning or seeking. */
+    [[nodiscard]] bool Revoked() const noexcept { return revoked_; }
+
+    /** @return The first potentially missing offset, or `std::nullopt` if unknown. */
+    [[nodiscard]] std::optional<std::uint64_t> FirstMissing() const noexcept { return first_missing_; }
+
     /**
-     * @return For messages that a lost read committed and that the reader
-     *         could not read again, their first and last offset, with the
-     *         error `fetch_progress_uncertain`. Otherwise `std::nullopt`.
-     *         This error stops nothing and needs no Seek(). A batch that the
-     *         reader holds after the range comes next, and a Seek() before
-     *         the application takes it drops it. If the reader stopped the
-     *         partition, the error that stopped it comes after that batch.
+     * @return For a gap of offsets this reader skipped after a lost read and
+     *         could not deliver, the first and last skipped offset, with the
+     *         error `fetch_progress_uncertain`. That gap can include offsets
+     *         committed by the lost read that retention or a refusal prevented
+     *         reading again, as well as offsets another consumer group member
+     *         processed after an owner change. When Revoked() is also true, the lost poll committed the range before a
+     * rebalance moved the partition and no member delivers it automatically. Otherwise a read error without a gap
+     * returns `std::nullopt`. This error stops nothing and needs no Seek(). A batch that the reader holds after the
+     * range comes next, and a Seek() before the application takes it drops it. If the reader stopped the partition, the
+     * error that stopped it comes after that batch.
      */
     [[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> Lost() const noexcept { return lost_; }
 
@@ -7886,6 +7899,8 @@ class ReadException : public IggyException {
     // Shared, so that copying the exception cannot throw.
     std::shared_ptr<const ::iggy::Continuation> skip_;
     bool lasting_refusal_;
+    bool revoked_;
+    std::optional<std::uint64_t> first_missing_;
     std::optional<std::pair<std::uint64_t, std::uint64_t>> lost_;
 };
 
@@ -8029,8 +8044,12 @@ class PartitionReader final {
      * seek to a timestamp stores the offset before the first message at the
      * timestamp, if there is one. Every other seek stores nothing. The call
      * ends at a deadline 10 s after its start, as Commit() does.
-     * @throws IggyException for a partition this reader does not read, and for
-     *         a failed read, lookup, store or delete, after which nothing moved.
+     * @throws IggyException for a partition this reader does not read, for a
+     *         group partition that left the assignment or whose stored offset
+     *         another member advanced (`consumer_group_partition_not_owned`,
+     *         where client ID 0 means a local check), for a lost OnRead read
+     *         ambiguous with a trim (`fetch_progress_uncertain`), and for a
+     *         failed read, lookup, store or delete, after which nothing moved.
      */
     void Seek(std::uint32_t partition_id, const PollingStrategy &start);
 
@@ -8205,9 +8224,12 @@ class IggyConsumer final {
      * seek to a timestamp stores the offset before the first message at the
      * timestamp, if there is one. Every other seek stores nothing. The call
      * ends at a deadline 10 s after its start, as Commit() does.
-     * @throws IggyException for a partition this consumer does not read, and
-     *         for a failed read, lookup, store or delete, after which nothing
-     *         moved.
+     * @throws IggyException for a partition this consumer does not read, for a
+     *         group partition that left the assignment or whose stored offset
+     *         another member advanced (`consumer_group_partition_not_owned`,
+     *         where client ID 0 means a local check), for a lost OnRead read
+     *         ambiguous with a trim (`fetch_progress_uncertain`), and for a
+     *         failed read, lookup, store or delete, after which nothing moved.
      */
     void Seek(std::uint32_t partition_id, const PollingStrategy &start);
     void Seek(std::uint32_t partition_id, const Continuation &continuation);
@@ -8217,6 +8239,7 @@ class IggyConsumer final {
      *        counted positions, with CommitPolicy::OnRead it moves the offsets
      *        back to the last handed over messages, and a group consumer then
      *        leaves its group. A second call does nothing.
+     * @throws IggyException if storing the final counted offsets under CommitPolicy::Auto fails or times out.
      */
     void Close();
 
@@ -8624,9 +8647,9 @@ class IggyBlockingClient final {
      * is applied when reconnecting.
      * For binary transports, disconnect also drops all retained mutations
      * without settling their outcomes. They cannot be resolved after reconnecting.
-     * A poll with CommitPolicy::OnRead that waits fails with
-     * fetch_progress_uncertain, and its partition stays blocked across the
-     * reconnect until AbandonOperation().
+     * An interrupted binary CommitPolicy::OnRead poll fails with fetch_progress_uncertain. The closed link cannot
+     * deliver a late reply. The partition stays blocked across reconnects with partition_lane_blocked until
+     * AbandonOperation() releases it.
      *
      * @note The disconnect holds until the next Connect(): requests fail and
      *       nothing reconnects the client in the background, even with
@@ -9487,10 +9510,11 @@ class IggyBlockingClient final {
      * (5009) for a consumer group. The failed route is dropped and the next
      * call routes again.
      *
-     * With CommitPolicy::OnRead, a lost reply fails with
-     * FetchProgressUncertain (14010) and blocks the partition on this client:
-     * later polls of it fail with PartitionLaneBlocked (14009) until
-     * AbandonOperation() of the operation that the error names.
+     * With CommitPolicy::OnRead, a lost reply raises FetchProgressUncertain (14010).
+     *
+     * Progress calls fail with PartitionLaneBlocked (14009) until a definitive late binary reply or AbandonOperation().
+     *
+     * If the reply arrived first, AbandonOperation() raises OperationNotRetained (14008).
      *
      * @param consumer Consumer identity of the read.
      * @param stream Parent stream, addressed by numeric ID or name.
@@ -9804,6 +9828,8 @@ class IggyBlockingClient final {
 
     /**
      * @brief Releases a retained operation and its local lane.
+     *
+     * A definitive late binary reply can release a poll first. In that case this throws operation_not_retained.
      *
      * Abandonment does not undo or determine the server result. HTTP retains
      * only the poll operations of fetch_progress_uncertain, so it reports

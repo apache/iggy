@@ -137,6 +137,10 @@ pub struct FakeCluster {
     pub(crate) held_registers: Mutex<HashSet<String>>,
     held_replies: Mutex<HashMap<u32, Vec<HeldReply>>>,
     pub(crate) reject_credentials: Mutex<bool>,
+    /// When set, a second Register for another client id on a connection still
+    /// bound to a live session evicts the connection with `SessionError`, as
+    /// the real server does.
+    pub(crate) reject_rebind_on_connection: AtomicBool,
     pub(crate) session: Mutex<Option<u64>>,
     /// The username of each client id that registered with a password. As on
     /// a server, a Register for another user under that client id ends in an
@@ -353,6 +357,7 @@ impl FakeCluster {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (replies, responses) = flume::unbounded::<Vec<u8>>();
         let receive = async move {
+            let mut bound_client: Option<(u128, u64)> = None;
             let mut header = [0; HEADER_SIZE];
             while reader.read_exact(&mut header).await.is_ok() {
                 let request = read_request_header(&header);
@@ -361,7 +366,8 @@ impl FakeCluster {
                     return;
                 }
                 let code = request_code(&request);
-                let (username, answer) = self.receive_request(&endpoint, &request, code, body);
+                let (username, answer) =
+                    self.receive_request(&endpoint, &request, code, body, &mut bound_client);
                 let frame = match answer {
                     Answer::Body(body) => reply(request.request, &body),
                     Answer::GatedBody {
@@ -439,6 +445,7 @@ impl FakeCluster {
         request: &RequestHeader,
         code: u32,
         body: Vec<u8>,
+        bound_client: &mut Option<(u128, u64)>,
     ) -> (Option<String>, Answer) {
         let binding_session = (code == BIND_SESSION_CODE)
             .then(|| BindSessionRequest::decode_from(&body).ok())
@@ -475,6 +482,7 @@ impl FakeCluster {
                 code,
                 username.as_deref(),
                 binding_session,
+                bound_client,
             )
         };
         (username, answer)
@@ -487,6 +495,7 @@ impl FakeCluster {
         code: u32,
         username: Option<&str>,
         binding_session: Option<u64>,
+        bound_client: &mut Option<(u128, u64)>,
     ) -> Answer {
         let scripted = self
             .script
@@ -510,12 +519,21 @@ impl FakeCluster {
             LOGIN_REGISTER_CODE if *self.reject_credentials.lock().unwrap() => {
                 Answer::Refuse(IggyError::InvalidCredentials)
             }
+            LOGIN_REGISTER_CODE
+                if self.reject_rebind_on_connection.load(Ordering::Acquire)
+                    && bound_client.is_some_and(|(client, sid)| {
+                        client != request.client && *session == Some(sid)
+                    }) =>
+            {
+                Answer::Evict(EvictionReason::SessionError)
+            }
             LOGIN_REGISTER_CODE if self.registered_to_another_user(request.client, username) => {
                 Answer::Evict(EvictionReason::SessionError)
             }
             LOGIN_REGISTER_CODE => {
                 let registered = FIRST_SESSION + self.registered.fetch_add(1, Ordering::SeqCst);
                 *session = Some(registered);
+                *bound_client = Some((request.client, registered));
                 if let Some(username) = username {
                     self.registered_users
                         .lock()
@@ -527,11 +545,14 @@ impl FakeCluster {
                     self.protocol_version.load(Ordering::Acquire),
                 ))
             }
+            LOGOUT_USER_CODE => {
+                *bound_client = None;
+                Answer::Body(Vec::new())
+            }
             BIND_SESSION_CODE if binding_session.is_some() && *session == binding_session => {
-                Answer::Body(binding(
-                    binding_session.unwrap(),
-                    self.protocol_version.load(Ordering::Acquire),
-                ))
+                let sid = binding_session.unwrap();
+                *bound_client = Some((request.client, sid));
+                Answer::Body(binding(sid, self.protocol_version.load(Ordering::Acquire)))
             }
             BIND_SESSION_CODE => Answer::Refuse(IggyError::Unauthenticated),
             GET_CLUSTER_METADATA_CODE => Answer::Body(self.roster()),

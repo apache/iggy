@@ -653,8 +653,13 @@ class AsyncIggyTcpClientRackAwareTest {
     }
 
     private static byte[] rawFetch(Consumer consumer, Map<Long, PollingStrategy> targets) {
-        return PollRouter.takeBytes(FetchMessages.payload(
-                PollRouter.takeBytes(BytesSerializer.toBytes(consumer)), encodedTopic(), targets, COUNT, false, FETCH));
+        return PollPayloads.takeBytes(FetchMessages.payload(
+                PollPayloads.takeBytes(BytesSerializer.toBytes(consumer)),
+                encodedTopic(),
+                targets,
+                COUNT,
+                false,
+                FETCH));
     }
 
     /** The encoded stream and topic identifiers of every request of these tests. */
@@ -666,7 +671,7 @@ class AsyncIggyTcpClientRackAwareTest {
         } finally {
             topicId.release();
         }
-        return PollRouter.takeBytes(topic);
+        return PollPayloads.takeBytes(topic);
     }
 
     /** The rack cache of {@code client}, which a test fills as a rack lookup does. */

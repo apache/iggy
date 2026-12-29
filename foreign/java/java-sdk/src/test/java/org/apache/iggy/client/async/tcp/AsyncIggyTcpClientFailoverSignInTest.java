@@ -31,6 +31,7 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.UserId;
+import org.apache.iggy.serde.BytesSerializer;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,6 +47,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -337,16 +339,132 @@ class AsyncIggyTcpClientFailoverSignInTest {
         }
     }
 
+    @Test
+    void shouldNotSignInPreviousUserWhenDisconnectAndConnectRunDuringFailoverBind() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket sourceSocket = new ServerSocket(0, BACKLOG, loopback);
+                ServerSocket stalledSocket = new ServerSocket(0, BACKLOG, loopback);
+                ServerSocket otherSocket = new ServerSocket(0, BACKLOG, loopback)) {
+            Supplier<ByteBuf> roster = () -> threeNodeMetadata(
+                    sourceSocket.getLocalPort(),
+                    stalledSocket.getLocalPort(),
+                    otherSocket.getLocalPort(),
+                    sourceSocket.getLocalPort());
+            AtomicInteger registers = new AtomicInteger();
+            MockNode source = MockNode.serve(sourceSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    registers.incrementAndGet();
+                }
+                if (request.is(GET_STATS_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.error(OPERATION_NON_REPLICATED, TRANSIENT_NOT_ACCEPTED);
+                }
+                return answer(request, roster);
+            });
+            CompletableFuture<Void> dial = new CompletableFuture<>();
+            WalkingClient client = new WalkingClient(sourceSocket, dial);
+            try {
+                client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.users().login(SIGNED_IN_USER, FIRST_PASSWORD).get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                CompletableFuture<byte[]> failedOver = client.sendBinaryRequest(GET_STATS_CODE, new byte[0]);
+                client.walking.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.disconnect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                dial.completeExceptionally(new IggyNotConnectedException());
+
+                assertThatThrownBy(() -> failedOver.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IggyServerException.class);
+                assertThat(registers).hasValue(1);
+                AsyncIggyTcpClientSessionRulesTest.assertSignedOut(client);
+            } finally {
+                dial.completeExceptionally(new IggyNotConnectedException());
+                client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                source.close();
+            }
+        }
+    }
+
+    @Test
+    void shouldNotRegisterOldUserWhenNewUserLogsInWhileLogoutThenLoginPausesBeforeRegister() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket socket = new ServerSocket(0, BACKLOG, loopback)) {
+            int port = socket.getLocalPort();
+            CompletableFuture<Void> logoutArrived = new CompletableFuture<>();
+            CompletableFuture<Void> releaseLogout = new CompletableFuture<>();
+            List<String> registers = new CopyOnWriteArrayList<>();
+            AtomicInteger sessions = new AtomicInteger();
+            MockNode node = MockNode.serve(socket, request -> {
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED, AsyncIggyTcpClientTransientFailoverTest.singleNodeMetadata(port));
+                }
+                if (request.operation() == OPERATION_REGISTER) {
+                    registers.add(request.bodyAsText());
+                    return Response.success(OPERATION_REGISTER, registerBody(sessions.incrementAndGet()));
+                }
+                if (request.operation() == VsrOperation.LOGOUT) {
+                    logoutArrived.complete(null);
+                    releaseLogout.join();
+                    return Response.success(VsrOperation.LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                return Response.success(request.operation(), Unpooled.EMPTY_BUFFER);
+            });
+            AsyncIggyTcpClient client = client(socket, REQUEST_TIMEOUT);
+            try {
+                client.connect().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.users().login("alice", FIRST_PASSWORD).get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                // Start an explicit login as alice-old directly via logoutThenLogin on the underlying connection,
+                // pause its LOGOUT reply, then start a newer explicit login as bob (advancing lineage).
+                var connField = AsyncIggyTcpClient.class.getDeclaredField("connection");
+                connField.setAccessible(true);
+                AsyncTcpConnection conn = (AsyncTcpConnection) ((AtomicReference<?>) connField.get(client)).get();
+                ByteBuf oldPayload = BytesSerializer.toBytes("alice-stale", "u");
+                ByteBuf password = BytesSerializer.toBytes(FIRST_PASSWORD, "p");
+                try {
+                    oldPayload.writeBytes(password);
+                } finally {
+                    password.release();
+                }
+                CompletableFuture<ByteBuf> staleSignIn = conn.send(CommandCode.User.LOGIN.getValue(), oldPayload);
+                logoutArrived.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                // Advance lineage by starting a new sign-in as bob, then release the old logout reply.
+                conn.sessionOwner().beginSignIn();
+                releaseLogout.complete(null);
+
+                assertThatThrownBy(() -> staleSignIn.get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                        .cause()
+                        .isInstanceOfSatisfying(
+                                IggyServerException.class,
+                                err -> assertThat(err.getRawErrorCode())
+                                        .isEqualTo(IggyErrorCode.UNAUTHENTICATED.getCode()));
+                assertThat(registers)
+                        .as("stale logoutThenLogin must not send a Register after lineage ended")
+                        .noneMatch(body -> body.contains("alice-stale"));
+            } finally {
+                releaseLogout.complete(null);
+                client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                node.close();
+            }
+        }
+    }
+
     private enum PasswordChangeTiming {
         DURING_WALK,
         REGISTER_REFUSED,
         REGISTER_SUCCEEDS
     }
 
-    private static final class WalkingClient extends AsyncIggyTcpClient {
-        private final CompletableFuture<Void> walking = new CompletableFuture<>();
+    static final class WalkingClient extends AsyncIggyTcpClient {
+        final CompletableFuture<Void> walking = new CompletableFuture<>();
+        final AtomicInteger attempts = new AtomicInteger();
+        private final CompletableFuture<Void> dial;
 
         private WalkingClient(ServerSocket source) {
+            this(source, null);
+        }
+
+        WalkingClient(ServerSocket source, CompletableFuture<Void> dial) {
             super(
                     source.getInetAddress().getHostAddress(),
                     source.getLocalPort(),
@@ -363,11 +481,13 @@ class AsyncIggyTcpClientFailoverSignInTest {
                     Optional.empty(),
                     AsyncTcpConnection.DEFAULT_IO_THREADS,
                     EventLoopShutdown.resolve(null, null));
+            this.dial = dial;
         }
 
         @Override
         CompletableFuture<Void> retarget(ConnectionInfo target, long deadline, BooleanSupplier wanted) {
-            var result = super.retarget(target, deadline, wanted);
+            attempts.incrementAndGet();
+            var result = dial == null ? super.retarget(target, deadline, wanted) : dial;
             walking.complete(null);
             return result;
         }

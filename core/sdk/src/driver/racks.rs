@@ -19,7 +19,9 @@
 //! each node, the in-sync replicas of each partition it reads, and the nodes
 //! and partitions that read from their primary for a while.
 
-use super::{OperationDriver, RequestTarget, with_deadline};
+use super::{
+    Attempts, Call, CallReply, OperationDriver, RequestTarget, operation_deadline, with_deadline,
+};
 use bytes::Bytes;
 use iggy_binary_protocol::codes::{GET_NODE_RACKS_CODE, GET_PARTITIONS_CODE};
 use iggy_binary_protocol::primitives::page::{MAX_PAGE_LIMIT, WirePageQuery};
@@ -186,6 +188,113 @@ impl OperationDriver {
         reader.filter(|_| off_primary)
     }
 
+    /// Looks up the route of every target of a read in the rack of the
+    /// client before the read goes out, and gives each target without a fence
+    /// the incarnation of its route. A failed lookup tells nothing about the
+    /// replica, so the caller reads from the primary without pausing it. The
+    /// read on the primary after a failed read on the replica keeps these
+    /// fences, as every later attempt of a call keeps those of its first, so
+    /// it cannot read the same offsets of a topic recreated meanwhile.
+    pub(super) async fn fence_rack_read(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        request: &mut FetchMessagesRequest,
+    ) -> Result<(), IggyError> {
+        let partitions: Vec<u32> = request
+            .targets
+            .iter()
+            .map(|target| target.partition_id)
+            .collect();
+        let lineage = self.session.operation_lineage().lineage();
+        let routes = self
+            .routes_of(
+                stream_id,
+                topic_id,
+                &partitions,
+                lineage,
+                (operation_deadline(), true),
+            )
+            .await?;
+        for (target, route) in request.targets.iter_mut().zip(routes) {
+            if target.incarnation == 0 {
+                target.incarnation = route.incarnation;
+            }
+        }
+        Ok(())
+    }
+
+    /// The one attempt of `request` in the rack of the client on `replica`,
+    /// or `None` when the primary reads instead. Only a failure that the
+    /// replica can cause pauses it: a refused session, or a session that
+    /// changed meanwhile, tells nothing about it, and a read that began with
+    /// less than the reply margin left was never sent. The routes of the read
+    /// were looked up before, by [`Self::fence_rack_read`], so a failed
+    /// lookup never pauses the replica either. A replica refuses as
+    /// not accepted only until its metadata catches up, so that refusal does
+    /// not pause it either. A read that was sent and got no reply by its
+    /// deadline does pause the replica, so a silent replica stops taking rack
+    /// reads.
+    ///
+    /// A failure of the topic or the user, which the primary answers the same
+    /// way, pauses only the partitions of the request instead of the whole
+    /// node, so the node still serves other topics in the rack.
+    pub(super) async fn read_on_replica(
+        &self,
+        call: Call,
+        replica: u8,
+        (stream_id, topic_id): (&Identifier, &Identifier),
+        request: &FetchMessagesRequest,
+    ) -> Result<Option<CallReply>, IggyError> {
+        let session = self.session.epoch();
+        let last_attempt = call.attempt_deadline();
+        let started = Instant::now();
+        let failure = match self.drive_with_retries(call, Attempts::Once).await {
+            Ok(reply) => return Ok(Some(reply)),
+            Err(failure) => failure,
+        };
+        if let Some(stopped) = self.stopped() {
+            return Err(stopped);
+        }
+        let error = failure.error;
+        if ends_every_call(&error) {
+            return Err(error);
+        }
+        let epoch = self.session.epoch();
+        if refuses_session(&error)
+            || matches!(
+                failure.cause.as_deref(),
+                Some(IggyError::TransientNotAccepted)
+            )
+            || started >= last_attempt
+            || (epoch.fence, epoch.lineage) != (session.fence, session.lineage)
+        {
+            debug!(
+                "Replica {replica} did not serve a read in the rack of the client: {error}. The primary reads instead."
+            );
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if refuses_topic(&error) {
+            debug!(
+                "Replica {replica} refused a read of topic: {topic_id}, stream: {stream_id} in the rack of the client: {error}. Its partitions read from their primaries for a while."
+            );
+            let partitions: Vec<u32> = request
+                .targets
+                .iter()
+                .map(|target| target.partition_id)
+                .collect();
+            self.racks()
+                .pause_partitions(stream_id, topic_id, &partitions, now);
+        } else {
+            debug!(
+                "Replica {replica} failed a read in the rack of the client: {error}. It reads from the primaries for a while."
+            );
+            self.racks().pause_node(replica, now);
+        }
+        Ok(None)
+    }
+
     async fn refresh_node_racks(&self) {
         if !self.racks().claim_nodes(Instant::now()) {
             return;
@@ -264,6 +373,40 @@ pub(super) fn reads_on_primary(request: &FetchMessagesRequest) -> bool {
             .targets
             .iter()
             .any(|target| target.strategy.is_chained())
+}
+
+/// Whether `error` ends every call of the client, so a read that failed on
+/// a replica does not go on to the primary.
+const fn ends_every_call(error: &IggyError) -> bool {
+    matches!(error, IggyError::ClientShutdown | IggyError::NotConnected)
+}
+
+/// Whether `error` refuses the session of the client rather than the read.
+/// The primary recovers the session, so it says nothing about the replica
+/// that refused.
+const fn refuses_session(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::Unauthenticated
+            | IggyError::StaleClient
+            | IggyError::AlreadyAuthenticated
+            | IggyError::InvalidSession(_)
+            | IggyError::SessionMismatch(..)
+    )
+}
+
+/// Whether `error` refuses a read for its topic or its user, not for the
+/// health of the replica. The primary answers it the same way, so only the
+/// partitions of the request pause, not the whole node.
+const fn refuses_topic(error: &IggyError) -> bool {
+    matches!(
+        error,
+        IggyError::Unauthorized
+            | IggyError::StreamIdNotFound(..)
+            | IggyError::StreamNameNotFound(..)
+            | IggyError::TopicIdNotFound(..)
+            | IggyError::TopicNameNotFound(..)
+    )
 }
 
 /// Runs the rack lookups of `lookup` by [`RACKS_REFRESH_BUDGET`] from now,

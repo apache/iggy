@@ -121,6 +121,7 @@ public sealed class PartitionReader : IAsyncDisposable
     private readonly long _prefetchBytes;
     private readonly long _prefetchMessages;
     private readonly SortedDictionary<uint, PartitionState> _states = [];
+    private readonly List<(PartitionState State, ulong Generation)> _leavingStores = [];
     private readonly Dictionary<uint, ulong> _sought = [];
     private readonly SemaphoreSlim _storeSignal = new(0, 1);
     private readonly SemaphoreSlim _wake = new(0, 1);
@@ -226,7 +227,7 @@ public sealed class PartitionReader : IAsyncDisposable
     /// <summary>The pause after <see cref="_syncedAt" /> before the next sync of the assignment.</summary>
     private TimeSpan _syncPause = AssignmentSettlePause;
 
-    private (Checkpoint Checkpoint, uint Messages)? _uncounted;
+    private (CountedPosition Position, uint Messages, bool EndsBatch)? _uncounted;
 
     internal PartitionReader(IIggyClient client, IConsumerGroupAssignmentProvider? assignment,
         ReaderSettings settings, ILogger logger)
@@ -326,6 +327,16 @@ public sealed class PartitionReader : IAsyncDisposable
 
                     if (entry.Error is { } error)
                     {
+                        if (entry.PartitionId is { } errorPartition && error.StopsPartition
+                            && (!_states.TryGetValue(errorPartition, out var current)
+                                || current.Generation != entry.Generation))
+                        {
+                            throw new ReadException(error.PartitionId, error.InnerException!, error.Skip)
+                            {
+                                Lost = error.Lost
+                            };
+                        }
+
                         throw error;
                     }
 
@@ -396,6 +407,7 @@ public sealed class PartitionReader : IAsyncDisposable
     /// <exception cref="VsrRequestOutcomeUnknownException">
     ///     The store has an unknown outcome. The reader releases it in the client, so a retry of the commit can store.
     /// </exception>
+    /// <exception cref="ObjectDisposedException">The reader is closed.</exception>
     public async Task CommitAsync(Checkpoint checkpoint, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
@@ -405,32 +417,100 @@ public sealed class PartitionReader : IAsyncDisposable
         }
 
         ThrowIfForeign(checkpoint);
-        Checkpoint owned;
+        PartitionState? state;
+        var generation = checkpoint.Stamp!.Value.Generation;
         lock (_gate)
         {
-            if (!_states.TryGetValue(checkpoint.PartitionId, out var state)
-                || state.Generation != checkpoint.Stamp!.Value.Generation
-                || state.Stored is { } stored && stored.Offset >= checkpoint.Offset)
+            ObjectDisposedException.ThrowIf(_closed, this);
+            if (_states.TryGetValue(checkpoint.PartitionId, out var current))
+            {
+                if (current.Generation != generation
+                    || current.Stored is { } stored && stored.Offset >= checkpoint.Offset)
+                {
+                    return;
+                }
+
+                state = current;
+            }
+            else if (_sought.TryGetValue(checkpoint.PartitionId, out var soughtGen) && soughtGen > generation)
             {
                 return;
             }
-
-            owned = Owned(state, checkpoint);
+            else
+            {
+                // The partition already left the assignment. Send the store to the server so it either lands or
+                // returns the ownership fence (5009) rather than silently reporting success.
+                state = null;
+            }
         }
 
-        using var retry = LinkToCloseStart(token);
+        if (state is null)
+        {
+            using var departedRetry = LinkToCloseStart(token);
+            try
+            {
+                await StoreAsync(checkpoint, generation, token, departedRetry.Token);
+            }
+            catch (VsrRequestOutcomeUnknownException error)
+            {
+                await AbandonLostAsync(error);
+                throw;
+            }
+
+            return;
+        }
+
+        await state.StoreLock.WaitAsync(token);
+        var resignalAuto = false;
         try
         {
-            await StoreAsync(owned, token, retry.Token);
-        }
-        catch (VsrRequestOutcomeUnknownException error)
-        {
-            // The client holds the store until an abandon, which would refuse a retry of the commit.
-            await AbandonLostAsync(error);
-            throw;
-        }
+            Checkpoint owned;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_closed, this);
+                if (state.Generation != generation
+                    || state.Stored is { } stored && stored.Offset >= checkpoint.Offset)
+                {
+                    return;
+                }
 
-        RecordStored(checkpoint);
+                var stillAssigned = _states.TryGetValue(checkpoint.PartitionId, out var current)
+                                    && ReferenceEquals(current, state);
+                owned = stillAssigned ? Owned(state, checkpoint) : OwnedForLeaving(state, checkpoint);
+            }
+
+            using var retry = LinkToCloseStart(token);
+            try
+            {
+                await StoreAsync(owned, generation, token, retry.Token);
+            }
+            catch (VsrRequestOutcomeUnknownException error)
+            {
+                RecordUncertainStored(state, checkpoint);
+                // The client holds the store until an abandon, which would refuse a retry of the commit.
+                await AbandonLostAsync(error);
+                throw;
+            }
+
+            RecordStored(state, checkpoint);
+        }
+        finally
+        {
+            if (AutoSettings is not null)
+            {
+                lock (_gate)
+                {
+                    resignalAuto = state.Counted is { } counted
+                                   && counted.Stamp?.Generation == state.Generation
+                                   && !IsAtOrBelowStoredFloor(state, counted.Offset);
+                }
+            }
+            state.StoreLock.Release();
+            if (resignalAuto)
+            {
+                Signal(_storeSignal);
+            }
+        }
     }
 
     /// <summary>
@@ -576,12 +656,12 @@ public sealed class PartitionReader : IAsyncDisposable
                 {
                     stored = (start.Value - 1, history);
                     token.ThrowIfCancellationRequested();
-                    await StoreAsync(partitionId, start.Value - 1, history, _lifetime.Token);
+                    await StoreAsync(partitionId, start.Value - 1, generation, history, _lifetime.Token);
                 }
                 else if (before is not null)
                 {
                     token.ThrowIfCancellationRequested();
-                    await DeleteStoredAsync(partitionId, history, _lifetime.Token);
+                    await DeleteStoredAsync(partitionId, generation, history, _lifetime.Token);
                 }
             }
             catch (VsrRequestOutcomeUnknownException error)
@@ -624,6 +704,7 @@ public sealed class PartitionReader : IAsyncDisposable
         lock (_gate)
         {
             var state = State(partitionId);
+            _ = state.OwnerProbe?.CancelAsync();
             state.Generation = ++_generations;
             _sought[partitionId] = state.Generation;
             state.Position = start with { PartitionId = partitionId };
@@ -639,6 +720,7 @@ public sealed class PartitionReader : IAsyncDisposable
             state.Counted = null;
             state.CountedSinceStore = 0;
             state.Stored = null;
+            state.UncertainStored = null;
             state.Delivered = stored;
             state.Handed = stored;
             state.FirstHanded = null;
@@ -696,8 +778,10 @@ public sealed class PartitionReader : IAsyncDisposable
     ///     installed owner. That read goes again after each transient refusal until <paramref name="token" /> is
     ///     canceled or 10 seconds after the close started. Then the refusal stands, and each later store or delete of
     ///     the close goes once without that read. The same read for an automatic store, for a seek in the background
-    ///     or for a <see cref="CommitAsync" /> of the application ends when the close starts, and the close does not
-    ///     wait for that commit. A group reader then leaves its group, also after a cancel. A
+    ///     or for a <see cref="CommitAsync" /> of the application ends when the close starts. Under
+    ///     <see cref="CommitMode.Auto" />, offset stores of a partition share a per-partition lock, so the close waits
+    ///     for an in-flight <see cref="CommitAsync" /> of the same partition before storing the counted position. A
+    ///     group reader then leaves its group, also after a cancel. A
     ///     <see cref="NextAsync" /> that waits ends with <see cref="ObjectDisposedException" />.
     /// </summary>
     /// <remarks>
@@ -806,19 +890,142 @@ public sealed class PartitionReader : IAsyncDisposable
     }
 
     /// <summary>
+    ///     Fuses the per-message <see cref="Keeps(PolledMessages)" />, previous-message count flush, and
+    ///     <see cref="TryDeliverMessage(PolledMessages, ulong, bool, bool)" /> checks into one lock acquisition for
+    ///     <c>ReceiveAsync</c> without allocating a <see cref="Checkpoint" /> per message.
+    /// </summary>
+    internal bool TryAdvanceStreamedMessage(PolledMessages batch, ulong offset, bool endsBatch)
+    {
+        var due = false;
+        lock (_gate)
+        {
+            if (_closed || batch.Stamp is not { } stamp || stamp.Reader != _id
+                || !Keeps(batch.PartitionId, stamp.Generation))
+            {
+                return false;
+            }
+
+            if (_uncounted is { } pending)
+            {
+                _uncounted = null;
+                due = CountLocked(pending.Position, pending.Messages, pending.EndsBatch);
+            }
+
+            if (_states.TryGetValue(batch.PartitionId, out var state)
+                && state.Generation == stamp.Generation)
+            {
+                state.Delivered = (offset, state.Handed?.Context ?? default);
+                if (AutoSettings?.After == CommitAfter.Delivery)
+                {
+                    due |= CountLocked(new CountedPosition(batch.PartitionId, offset, batch.Context, stamp), 1,
+                        endsBatch);
+                }
+                else if (AutoSettings?.After == CommitAfter.Processing)
+                {
+                    _uncounted = (new CountedPosition(batch.PartitionId, offset, batch.Context, stamp), 1, endsBatch);
+                }
+            }
+        }
+
+        if (due)
+        {
+            Signal(_storeSignal);
+        }
+
+        return true;
+    }
+
+    private bool CountLocked(CountedPosition position, uint messages, bool endsBatch)
+    {
+        if (!_states.TryGetValue(position.PartitionId, out var state)
+            || state.Generation != position.Stamp?.Generation)
+        {
+            return false;
+        }
+
+        if (state.Counted is not { } existing || existing.Offset < position.Offset)
+        {
+            state.Counted = position;
+        }
+
+        state.CountedSinceStore += messages;
+        return AutoSettings?.Every is { } every && every.Kind switch
+        {
+            CommitEveryKind.Message => true,
+            CommitEveryKind.Messages => state.CountedSinceStore >= every.Count,
+            _ => endsBatch
+        };
+    }
+
+    /// <summary>
     ///     Records the last message that the owner of a reader built for a consumer handed over, so the close of an
     ///     on read policy moves the offset back to it.
     /// </summary>
-    internal void Delivered(Checkpoint checkpoint)
+    internal bool TryDeliverMessage(PolledMessages batch, ulong offset, bool endsBatch, bool streamed = true)
     {
+        var due = false;
         lock (_gate)
         {
+            if (_closed)
+            {
+                return false;
+            }
+
+            if (batch.Stamp is { } stamp && _states.TryGetValue(batch.PartitionId, out var state)
+                && state.Generation == stamp.Generation)
+            {
+                state.Delivered = (offset, state.Handed?.Context ?? default);
+                if (AutoSettings?.After == CommitAfter.Delivery)
+                {
+                    due = CountLocked(new CountedPosition(batch.PartitionId, offset, batch.Context, stamp), 1,
+                        endsBatch);
+                }
+                else if (streamed && AutoSettings?.After == CommitAfter.Processing)
+                {
+                    _uncounted = (new CountedPosition(batch.PartitionId, offset, batch.Context, stamp), 1, endsBatch);
+                }
+            }
+        }
+
+        if (due)
+        {
+            Signal(_storeSignal);
+        }
+
+        return true;
+    }
+
+    internal bool TryDeliverMessage(Checkpoint checkpoint, bool endsBatch, bool streamed = true)
+    {
+        var due = false;
+        lock (_gate)
+        {
+            if (_closed)
+            {
+                return false;
+            }
+
             if (_states.TryGetValue(checkpoint.PartitionId, out var state)
                 && state.Generation == checkpoint.Stamp?.Generation)
             {
                 state.Delivered = (checkpoint.Offset, state.Handed?.Context ?? default);
+                if (AutoSettings?.After == CommitAfter.Delivery)
+                {
+                    due = CountLocked(CountedPosition.From(checkpoint), 1, endsBatch);
+                }
+                else if (streamed && AutoSettings?.After == CommitAfter.Processing)
+                {
+                    _uncounted = (CountedPosition.From(checkpoint), 1, endsBatch);
+                }
             }
         }
+
+        if (due)
+        {
+            Signal(_storeSignal);
+        }
+
+        return true;
     }
 
     /// <summary>Whether a batch retained by a consumer still belongs to a generation the reader keeps.</summary>
@@ -830,19 +1037,19 @@ public sealed class PartitionReader : IAsyncDisposable
         }
     }
 
-    /// <summary>Counts <paramref name="messages" /> up to <paramref name="checkpoint" /> under an automatic policy.</summary>
-    internal void CountDelivered(Checkpoint checkpoint, uint messages, bool endsBatch)
+    /// <summary>Counts <paramref name="messages" /> up to <paramref name="offset" /> under an automatic policy.</summary>
+    internal void CountDelivered(PolledMessages batch, ulong offset, uint messages, bool endsBatch)
     {
-        Count(checkpoint, messages, endsBatch);
+        Count(new CountedPosition(batch.PartitionId, offset, batch.Context, batch.Stamp), messages, endsBatch);
     }
 
     private PolledMessages Deliver(PolledMessages batch)
     {
-        var checkpoint = batch.Checkpoint!;
-        if (_states.TryGetValue(batch.PartitionId, out var state) && state.Generation == checkpoint.Stamp?.Generation)
+        var lastOffset = batch.Messages[^1].Header.Offset;
+        if (_states.TryGetValue(batch.PartitionId, out var state) && state.Generation == batch.Stamp?.Generation)
         {
             state.FirstHanded ??= batch.Messages[0].Header.Offset;
-            state.Handed = (checkpoint.Offset, batch.Context);
+            state.Handed = (lastOffset, batch.Context);
             if (!_settings.CountsMessages)
             {
                 state.Delivered = state.Handed;
@@ -854,57 +1061,49 @@ public sealed class PartitionReader : IAsyncDisposable
             return batch;
         }
 
+        var position = new CountedPosition(batch.PartitionId, lastOffset, batch.Context, batch.Stamp);
         switch (AutoSettings?.After)
         {
             case CommitAfter.Delivery:
-                Count(checkpoint, (uint)batch.Messages.Count, true);
+                Count(position, (uint)batch.Messages.Count, true);
                 break;
             case CommitAfter.Processing:
-                _uncounted = (checkpoint, (uint)batch.Messages.Count);
+                _uncounted = (position, (uint)batch.Messages.Count, true);
                 break;
         }
 
         return batch;
     }
 
-    private void CountUncounted()
+    internal void CountUncounted()
     {
-        (Checkpoint Checkpoint, uint Messages)? uncounted;
+        var due = false;
         lock (_gate)
         {
-            uncounted = _uncounted;
-            _uncounted = null;
+            if (_uncounted is { } batch)
+            {
+                _uncounted = null;
+                due = CountLocked(batch.Position, batch.Messages, batch.EndsBatch);
+            }
         }
 
-        if (uncounted is { } batch)
+        if (due)
         {
-            Count(batch.Checkpoint, batch.Messages, true);
+            Signal(_storeSignal);
         }
     }
 
     private void Count(Checkpoint checkpoint, uint messages, bool endsBatch)
     {
+        Count(CountedPosition.From(checkpoint), messages, endsBatch);
+    }
+
+    private void Count(CountedPosition position, uint messages, bool endsBatch)
+    {
         var due = false;
         lock (_gate)
         {
-            if (!_states.TryGetValue(checkpoint.PartitionId, out var state)
-                || state.Generation != checkpoint.Stamp?.Generation)
-            {
-                return;
-            }
-
-            if (state.Counted is null || state.Counted.Offset < checkpoint.Offset)
-            {
-                state.Counted = checkpoint;
-            }
-
-            state.CountedSinceStore += messages;
-            due = AutoSettings?.Every is { } every && every.Kind switch
-            {
-                CommitEveryKind.Message => true,
-                CommitEveryKind.Messages => state.CountedSinceStore >= every.Count,
-                _ => endsBatch
-            };
+            due = CountLocked(position, messages, endsBatch);
         }
 
         if (due)
@@ -921,16 +1120,37 @@ public sealed class PartitionReader : IAsyncDisposable
         }
     }
 
-    private void RecordStored(Checkpoint checkpoint)
+    private static bool IsAtOrBelowStoredFloor(PartitionState state, ulong offset)
+    {
+        return (state.Stored is { } stored && stored.Offset >= offset)
+               || (state.UncertainStored is { } uncertain && uncertain >= offset);
+    }
+
+    private void RecordUncertainStored(PartitionState state, Checkpoint checkpoint)
     {
         lock (_gate)
         {
-            if (_states.TryGetValue(checkpoint.PartitionId, out var state)
-                && state.Generation == checkpoint.Stamp?.Generation
+            if (state.Generation == checkpoint.Stamp?.Generation
+                && (state.UncertainStored is null || state.UncertainStored.Value < checkpoint.Offset))
+            {
+                state.UncertainStored = checkpoint.Offset;
+            }
+        }
+    }
+
+    private void RecordStored(PartitionState state, Checkpoint checkpoint)
+    {
+        lock (_gate)
+        {
+            if (state.Generation == checkpoint.Stamp?.Generation
                 && (state.Stored is null || state.Stored.Offset < checkpoint.Offset))
             {
                 state.Stored = checkpoint;
-                if (state.Counted is null || state.Counted.Offset <= checkpoint.Offset)
+                if (state.UncertainStored is { } uncertain && uncertain <= checkpoint.Offset)
+                {
+                    state.UncertainStored = null;
+                }
+                if (state.Counted is not { } counted || counted.Offset <= checkpoint.Offset)
                 {
                     state.CountedSinceStore = 0;
                 }
@@ -952,7 +1172,7 @@ public sealed class PartitionReader : IAsyncDisposable
                 return;
             }
 
-            if (await FlushCountedAsync(token) is { } error)
+            if (await FlushCountedAsync(token, token, skipContended: true) is { } error)
             {
                 _logger.LogWarning(error, "The partition reader could not store a counted position.");
             }
@@ -963,33 +1183,105 @@ public sealed class PartitionReader : IAsyncDisposable
     ///     Stores the latest counted position of each partition ahead of its last store, one at a time. The reader
     ///     releases a store with an unknown outcome in the client, so the next store of its partition is not blocked.
     /// </summary>
-    private async Task<Exception?> FlushCountedAsync(CancellationToken retry)
+    private async Task<Exception?> FlushCountedAsync(CancellationToken retry, CancellationToken wait = default,
+        bool skipContended = false)
     {
-        List<(Checkpoint Counted, Checkpoint Owned)> due;
+        List<(uint Partition, PartitionState State, ulong Generation, bool Leaving)> due;
         lock (_gate)
         {
             due =
             [
-                .. _states.Values
-                    .Where(state => state.Counted is { } counted && counted.Stamp?.Generation == state.Generation
-                                                                && (state.Stored is null
-                                                                    || state.Stored.Offset < counted.Offset))
-                    .Select(state => (state.Counted!, Owned(state, state.Counted!)))
+                .. _states
+                    .Where(entry => entry.Value.Counted is { } counted
+                                    && counted.Stamp?.Generation == entry.Value.Generation
+                                    && !IsAtOrBelowStoredFloor(entry.Value, counted.Offset))
+                    .Select(entry => (entry.Key, entry.Value, entry.Value.Generation, false))
             ];
+            if (!skipContended && _leavingStores.Count > 0)
+            {
+                foreach (var (leavingState, leavingGeneration) in _leavingStores)
+                {
+                    if (leavingState.Counted is { } counted
+                        && counted.Stamp?.Generation == leavingGeneration
+                        && !IsAtOrBelowStoredFloor(leavingState, counted.Offset))
+                    {
+                        due.Add((counted.PartitionId, leavingState, leavingGeneration, true));
+                    }
+                }
+                _leavingStores.Clear();
+            }
         }
 
         Exception? failure = null;
-        foreach (var (checkpoint, owned) in due)
+        foreach (var (partition, state, generation, leaving) in due)
         {
+            if (skipContended)
+            {
+                if (!state.StoreLock.Wait(0))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                try
+                {
+                    await state.StoreLock.WaitAsync(wait);
+                }
+                catch (OperationCanceledException) when (wait.IsCancellationRequested)
+                {
+                    return failure;
+                }
+            }
+
             try
             {
-                await StoreAsync(owned, CancellationToken.None, retry);
-                RecordStored(checkpoint);
+                Checkpoint checkpoint;
+                Checkpoint owned;
+                lock (_gate)
+                {
+                    if (!leaving)
+                    {
+                        if (!_states.TryGetValue(partition, out var current)
+                            || !ReferenceEquals(current, state)
+                            || state.Generation != generation)
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (state.Generation != generation
+                        || state.Counted is not { } counted
+                        || counted.Stamp?.Generation != generation
+                        || IsAtOrBelowStoredFloor(state, counted.Offset))
+                    {
+                        continue;
+                    }
+
+                    checkpoint = counted.ToCheckpoint();
+                    owned = leaving ? OwnedForLeaving(state, checkpoint) : Owned(state, checkpoint);
+                }
+
+                try
+                {
+                    await StoreAsync(owned, generation, CancellationToken.None, retry);
+                }
+                catch (VsrRequestOutcomeUnknownException)
+                {
+                    RecordUncertainStored(state, checkpoint);
+                    throw;
+                }
+
+                RecordStored(state, checkpoint);
             }
             catch (Exception error)
             {
                 await AbandonLostAsync(error);
                 failure ??= error;
+            }
+            finally
+            {
+                state.StoreLock.Release();
             }
         }
 
@@ -1002,7 +1294,7 @@ public sealed class PartitionReader : IAsyncDisposable
     /// </summary>
     private async Task<Exception?> RewindAsync(CancellationToken retry)
     {
-        List<(uint Partition, ulong? Offset, PartitionContext Context, bool Exact)> rewinds = [];
+        List<(uint Partition, ulong Generation, ulong? Offset, PartitionContext Context, bool Exact)> rewinds = [];
         lock (_gate)
         {
             var undelivered = new Dictionary<uint, PolledMessages>();
@@ -1030,7 +1322,7 @@ public sealed class PartitionReader : IAsyncDisposable
 
                 if (state.Delivered is { } delivered)
                 {
-                    rewinds.Add((partition, delivered.Offset, Owned(state, delivered.Context), true));
+                    rewinds.Add((partition, state.Generation, delivered.Offset, Owned(state, delivered.Context), true));
                 }
                 else
                 {
@@ -1039,14 +1331,14 @@ public sealed class PartitionReader : IAsyncDisposable
                     var first = Math.Min(seen ?? ulong.MaxValue, state.PendingStart?.Value ?? ulong.MaxValue);
                     ulong? offset = first == 0 ? null : first - 1;
                     var history = state.Handed?.Context ?? queued?.Context ?? state.PendingStart!.Value.Context;
-                    rewinds.Add((partition, offset, Owned(state, history ?? default),
+                    rewinds.Add((partition, state.Generation, offset, Owned(state, history ?? default),
                         seen is not null || state.RestoresExactly));
                 }
             }
         }
 
         Exception? failure = null;
-        foreach (var (partition, offset, context, exact) in rewinds)
+        foreach (var (partition, generation, offset, context, exact) in rewinds)
         {
             try
             {
@@ -1055,11 +1347,11 @@ public sealed class PartitionReader : IAsyncDisposable
                 // the start may have stored nothing.
                 if (exact && offset is { } stored)
                 {
-                    await StoreAsync(partition, stored, context, retry);
+                    await StoreAsync(partition, stored, generation, context, retry);
                 }
                 else
                 {
-                    await MoveBackAsync(partition, offset, context, retry);
+                    await MoveBackAsync(partition, generation, offset, context, retry);
                 }
             }
             catch (Exception error)
@@ -1079,7 +1371,8 @@ public sealed class PartitionReader : IAsyncDisposable
     ///     offset, or one at or before the offset, stays, because no read stored past it. The server refuses the
     ///     delete of a missing offset and the store of an offset past the end.
     /// </summary>
-    private async Task MoveBackAsync(uint partition, ulong? offset, PartitionContext context, CancellationToken retry)
+    private async Task MoveBackAsync(uint partition, ulong generation, ulong? offset, PartitionContext context,
+        CancellationToken retry)
     {
         if (await _client.GetOffsetAsync(_settings.Consumer, _settings.StreamId, _settings.TopicId, partition)
                 is not { } found || offset >= found.StoredOffset)
@@ -1089,22 +1382,23 @@ public sealed class PartitionReader : IAsyncDisposable
 
         if (offset is { } point)
         {
-            await StoreAsync(partition, point, context, retry);
+            await StoreAsync(partition, point, generation, context, retry);
         }
         else
         {
-            await DeleteStoredAsync(partition, context, retry);
+            await DeleteStoredAsync(partition, generation, context, retry);
         }
     }
 
     /// <summary>Deletes the stored offset that a lookup found. A refusal of the delete as missing leaves no offset either.</summary>
-    private async Task DeleteStoredAsync(uint partition, PartitionContext context, CancellationToken retry)
+    private async Task DeleteStoredAsync(uint partition, ulong generation, PartitionContext context,
+        CancellationToken retry)
     {
         try
         {
             if (_fetcher is not null)
             {
-                await WriteAsync(partition, context, owned => _client.DeleteOffsetAsync(_settings.Consumer,
+                await WriteAsync(partition, generation, context, owned => _client.DeleteOffsetAsync(_settings.Consumer,
                     _settings.StreamId, _settings.TopicId, partition, owned), retry);
             }
             else
@@ -1210,23 +1504,24 @@ public sealed class PartitionReader : IAsyncDisposable
         }
     }
 
-    private async Task RejoinAsync(CancellationToken token)
+    private async Task<ulong?> RejoinAsync(CancellationToken token)
     {
         if (_settings.RejoinCheck is { } check)
         {
             await check(token);
         }
 
-        await JoinGroupAsync(_client, _logger, _settings.StreamId, _settings.TopicId, _settings.Consumer.ConsumerId,
-            token);
+        var joinedSession = await JoinGroupForSessionAsync(_client, _assignment, _logger, _settings.StreamId,
+            _settings.TopicId, _settings.Consumer.ConsumerId, token);
         if (_settings.RejoinCheck is not { } recheck)
         {
-            return;
+            return joinedSession;
         }
 
         try
         {
             await recheck(token);
+            return joinedSession;
         }
         catch
         {
@@ -1258,16 +1553,20 @@ public sealed class PartitionReader : IAsyncDisposable
             join = _memberLost || session != _joinedSession;
         }
 
+        var joinedSession = session;
         if (join)
         {
-            await RejoinAsync(token);
+            if (await RejoinAsync(token) is { } actual)
+            {
+                joinedSession = actual;
+            }
         }
 
         lock (_gate)
         {
             if (join)
             {
-                _joinedSession = session;
+                _joinedSession = joinedSession;
                 _memberLost = false;
                 _syncedAt = null;
             }
@@ -1294,7 +1593,7 @@ public sealed class PartitionReader : IAsyncDisposable
             throw;
         }
 
-        List<Checkpoint> leaving = [];
+        List<(PartitionState State, ulong Generation)> leaving = [];
         lock (_gate)
         {
             var owned = assigned.ToHashSet();
@@ -1311,13 +1610,22 @@ public sealed class PartitionReader : IAsyncDisposable
             foreach (var partition in left)
             {
                 var state = _states[partition];
-                if (state.Counted is { } counted && (state.Stored is null || state.Stored.Offset < counted.Offset))
+                if (state.Counted is { } counted && !IsAtOrBelowStoredFloor(state, counted.Offset))
                 {
-                    leaving.Add(Owned(state, counted));
+                    var entry = (state, state.Generation);
+                    leaving.Add(entry);
+                    _leavingStores.Add(entry);
                 }
 
                 GiveUpGap(partition, state, LossCause.Moved);
+                if (state.Lost && state.Stopped?.Lost is null)
+                {
+                    Enqueue(partition, state.Generation, LostFrom(partition, state.Position.Value));
+                    state.Lost = false;
+                }
+
                 _states.Remove(partition);
+                _ = state.OwnerProbe?.CancelAsync();
             }
 
             Ungroup(left);
@@ -1328,17 +1636,60 @@ public sealed class PartitionReader : IAsyncDisposable
             }
         }
 
-        foreach (var checkpoint in leaving)
+        foreach (var entry in leaving)
         {
+            var (state, generation) = entry;
+            await state.StoreLock.WaitAsync(token);
             try
             {
-                await StoreAsync(checkpoint, token, token);
+                Checkpoint counted;
+                Checkpoint owned;
+                lock (_gate)
+                {
+                    if (state.Counted is not { } current
+                        || IsAtOrBelowStoredFloor(state, current.Offset))
+                    {
+                        _leavingStores.Remove(entry);
+                        continue;
+                    }
+
+                    counted = current.ToCheckpoint();
+                    owned = OwnedForLeaving(state, counted);
+                }
+
+                try
+                {
+                    await StoreAsync(owned, generation, token, token);
+                    RecordStored(state, counted);
+                    lock (_gate)
+                    {
+                        _leavingStores.Remove(entry);
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    // Close cancelled the leave loop; leave the entry in _leavingStores so CloseOnceAsync flushes it.
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    if (error is VsrRequestOutcomeUnknownException)
+                    {
+                        RecordUncertainStored(state, counted);
+                    }
+                    await AbandonLostAsync(error);
+                    lock (_gate)
+                    {
+                        _leavingStores.Remove(entry);
+                    }
+                    _logger.LogWarning(error,
+                        "Partition {Partition} left the reader before its counted position was stored.",
+                        counted.PartitionId);
+                }
             }
-            catch (Exception error) when (error is not OperationCanceledException)
+            finally
             {
-                await AbandonLostAsync(error);
-                _logger.LogWarning(error, "Partition {Partition} left the reader before its counted position was stored.",
-                    checkpoint.PartitionId);
+                state.StoreLock.Release();
             }
         }
     }
@@ -1419,7 +1770,7 @@ public sealed class PartitionReader : IAsyncDisposable
             {
                 foreach (var (partition, state) in _states)
                 {
-                    if (state.InFlight || state.Stopped is not null || Seeking(partition))
+                    if (state.InFlight || state.Stopped is not null || Seeking(partition) || Committing(partition))
                     {
                         continue;
                     }
@@ -1744,9 +2095,9 @@ public sealed class PartitionReader : IAsyncDisposable
     /// </summary>
     private bool Fetches(PartitionState state)
     {
-        return state.Position.Kind is MessagePolling.Offset or MessagePolling.Next && state.CatchUpUntil is null
-                                                                                  && state.AloneUntil is null
-                                                                                  && !NeedsStart(state.Position);
+        return state.Position.Kind is MessagePolling.Offset or MessagePolling.Next
+               && !state.LaneBlocked && state.CatchUpUntil is null && state.AloneUntil is null
+               && !NeedsStart(state.Position);
     }
 
     /// <summary>
@@ -1819,7 +2170,7 @@ public sealed class PartitionReader : IAsyncDisposable
     private Target? Claim(uint partition)
     {
         if (!_states.TryGetValue(partition, out var state) || state.InFlight || state.Stopped is not null
-            || Seeking(partition))
+            || Seeking(partition) || Committing(partition))
         {
             return null;
         }
@@ -1846,6 +2197,12 @@ public sealed class PartitionReader : IAsyncDisposable
         }
 
         return false;
+    }
+
+    /// <summary>Whether a committing read of the partition is still in flight, under the lock.</summary>
+    private bool Committing(uint partition)
+    {
+        return _committing.ContainsKey(partition);
     }
 
     private void Track(Task read, List<uint> committing)
@@ -1887,6 +2244,11 @@ public sealed class PartitionReader : IAsyncDisposable
             {
                 _fetching--;
             }
+
+            if (!OnRead)
+            {
+                Wake();
+            }
         }
     }
 
@@ -1895,16 +2257,52 @@ public sealed class PartitionReader : IAsyncDisposable
         FetchedMessages reply;
         try
         {
+            var requestTargets = new (uint PartitionId, PollingStrategy Start)[targets.Count];
+            for (var i = 0; i < targets.Count; i++)
+            {
+                requestTargets[i] = (targets[i].Partition, targets[i].Wire);
+            }
+
             reply = await _fetcher!.FetchMessagesAsync(_settings.StreamId, _settings.TopicId,
-                targets.ConvertAll(target => (target.Partition, target.Wire)), _settings.Consumer,
+                requestTargets, _settings.Consumer,
                 _settings.Options.Count, OnRead, _settings.Options.Wire, _lifetime.Token);
         }
         catch (Exception error)
         {
             await AbandonLostAsync(error);
-            foreach (var target in targets)
+            var matchedBlocked = false;
+            if (error is VsrLaneBlockedException { PartitionId: { } blocked })
             {
-                Refuse(target, error, OnRead);
+                for (var i = 0; i < targets.Count; i++)
+                {
+                    if (targets[i].Partition == blocked)
+                    {
+                        matchedBlocked = true;
+                        break;
+                    }
+                }
+            }
+            if (matchedBlocked && error is VsrLaneBlockedException { PartitionId: { } blockedId })
+            {
+                for (var i = 0; i < targets.Count; i++)
+                {
+                    var target = targets[i];
+                    if (target.Partition == blockedId)
+                    {
+                        Refuse(target, error, OnRead);
+                    }
+                    else
+                    {
+                        Retry(target, 0);
+                    }
+                }
+
+                return;
+            }
+
+            for (var i = 0; i < targets.Count; i++)
+            {
+                Refuse(targets[i], error, OnRead);
             }
 
             return;
@@ -1912,21 +2310,34 @@ public sealed class PartitionReader : IAsyncDisposable
 
         using (reply)
         {
-            List<(Target Target, FetchedSection? Section, PolledMessages? Polled, Exception? Error)> outcomes =
-                new(targets.Count);
-            foreach (var target in targets)
+            var sections = reply.Sections;
+            var outcomes = new List<(Target Target, FetchedSection? Section, PolledMessages? Polled, Exception? Error)>(targets.Count);
+            var hasRefusals = false;
+            for (var i = 0; i < targets.Count; i++)
             {
-                var section = reply.Sections.FirstOrDefault(section => section.PartitionId == target.Partition);
+                var target = targets[i];
+                FetchedSection? section = null;
+                for (var j = 0; j < sections.Count; j++)
+                {
+                    if (sections[j].PartitionId == target.Partition)
+                    {
+                        section = sections[j];
+                        break;
+                    }
+                }
                 if (section is null || section.Status != 0)
                 {
+                    if (section is { Status: not 0 })
+                    {
+                        hasRefusals = true;
+                    }
                     outcomes.Add((target, section, null, section?.Refusal()));
                     continue;
                 }
 
                 try
                 {
-                    using var rental = section.DecodeRented();
-                    outcomes.Add((target, section, BinaryMapper.MaterializeMessages(rental), null));
+                    outcomes.Add((target, section, section.Decode(), null));
                 }
                 catch (Exception error) when (error is MessageDecryptionException or MalformedResponseException)
                 {
@@ -1934,9 +2345,16 @@ public sealed class PartitionReader : IAsyncDisposable
                 }
             }
 
-            foreach (var outcome in outcomes.Where(outcome => outcome.Section is { Status: not 0 }))
+            if (hasRefusals)
             {
-                await AbandonLostAsync(outcome.Error!);
+                for (var i = 0; i < outcomes.Count; i++)
+                {
+                    var outcome = outcomes[i];
+                    if (outcome.Section is { Status: not 0 })
+                    {
+                        await AbandonLostAsync(outcome.Error!);
+                    }
+                }
             }
 
             // Every target of the reply settles before a new read starts, so the next fetch keeps the turn order.
@@ -2028,6 +2446,11 @@ public sealed class PartitionReader : IAsyncDisposable
                 {
                     state.Lost = true;
                     state.RetryAt = Environment.TickCount64 + (long)_settings.RetryInterval.TotalMilliseconds;
+                }
+                else if (!_lifetime.IsCancellationRequested && Keeps(target.Partition, target.Generation))
+                {
+                    Enqueue(new Entry(target.Partition, target.Generation, null,
+                        LostFrom(target.Partition, target.Sent.Value), 0, 0));
                 }
             }
 
@@ -2150,12 +2573,23 @@ public sealed class PartitionReader : IAsyncDisposable
     ///     Joins the consumer group. A join with an unknown outcome is abandoned at once, and the next attempt joins
     ///     again, which the server takes as a no-op when the lost join landed.
     /// </summary>
-    internal static async Task JoinGroupAsync(IIggyClient client, ILogger logger, Identifier streamId,
-        Identifier topicId, Identifier groupId, CancellationToken token)
+    internal static Task JoinGroupAsync(IIggyClient client, ILogger logger, Identifier streamId,
+        Identifier topicId, Identifier groupId, CancellationToken token) =>
+        JoinGroupForSessionAsync(client, null, logger, streamId, topicId, groupId, token);
+
+    private static async Task<ulong?> JoinGroupForSessionAsync(IIggyClient client,
+        IConsumerGroupAssignmentProvider? assignment, ILogger logger, Identifier streamId, Identifier topicId,
+        Identifier groupId, CancellationToken token)
     {
         try
         {
+            if (assignment is not null)
+            {
+                return await assignment.JoinConsumerGroupForSessionAsync(client, streamId, topicId, groupId, token);
+            }
+
             await client.JoinConsumerGroupAsync(streamId, topicId, groupId, token);
+            return null;
         }
         catch (VsrRequestOutcomeUnknownException error)
         {
@@ -2254,7 +2688,6 @@ public sealed class PartitionReader : IAsyncDisposable
                 return;
             }
 
-            state.PendingStart = null;
             // This read stored its offset, which fences out the lost read.
             state.Lost &= target.Sent.Kind != MessagePolling.Next;
             var next = last + 1;
@@ -2269,6 +2702,12 @@ public sealed class PartitionReader : IAsyncDisposable
             {
                 state.CatchUpUntil = null;
                 state.CatchUpBatch = null;
+                state.Lost = false;
+            }
+
+            if (state.AloneUntil is null && state.CatchUpUntil is null)
+            {
+                state.PendingStart = null;
             }
 
             state.Position = PollingStrategy.Continuation(target.Partition,
@@ -2282,22 +2721,45 @@ public sealed class PartitionReader : IAsyncDisposable
     {
         polled.RequestStart = target.Sent;
         polled.Stamp = new ReaderStamp(_id, target.Generation);
-        Enqueue(new Entry(target.Partition, target.Generation, polled, null,
-            polled.Messages.Count, polled.Messages.Sum(message => (long)BatchWireFormat.FRAME_HEADER_SIZE +
-                message.Payload.Length + message.Header.UserHeadersLength)));
+        long bytes = 0;
+        var messages = polled.Messages;
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var message = messages[i];
+            bytes += BatchWireFormat.FRAME_HEADER_SIZE + message.Payload.Length + message.Header.UserHeadersLength;
+        }
+        Enqueue(new Entry(target.Partition, target.Generation, polled, null, messages.Count, bytes));
     }
 
-    /// <summary>A section stored nothing that can be read: its partition reads it again one message at a time.</summary>
+    /// <summary>The reader retries an undecodable section one message at a time and tracks any committed gap.</summary>
     private void ReadAlone(Target target, FetchedSection section, Exception error)
     {
+        var start = section.NextOffset - Math.Min(section.NextOffset, section.MessagesCount);
         lock (_gate)
         {
             if (Settle(target) is not { } state)
             {
+                if (OnRead && start < section.NextOffset && Keeps(target.Partition, target.Generation))
+                {
+                    Enqueue(target.Partition, target.Generation,
+                        LostRange(target.Partition, start, section.NextOffset - 1, LossCause.Moved));
+                }
                 return;
             }
 
-            var start = section.NextOffset - Math.Min(section.NextOffset, section.MessagesCount);
+            if (OnRead && state.Lost && target.Wire is { Kind: MessagePolling.Next, Context: { } sentContext }
+                && start > target.Sent.Value && SameHistory(sentContext, section.Context))
+            {
+                // A lost committing read moved the server past Sent before this Next fetch landed at start.
+                // Start recovery from Sent so offsets Sent..start-1 are either read back or reported as lost.
+                start = target.Sent.Value;
+            }
+
+            if (OnRead && start < section.NextOffset)
+            {
+                state.CatchUpUntil = section.NextOffset - 1;
+            }
+
             _logger.LogWarning(error,
                 "A batch of partition {Partition} from offset {Offset} does not decode. It is read one message at a time.",
                 target.Partition, start);
@@ -2365,13 +2827,26 @@ public sealed class PartitionReader : IAsyncDisposable
                 _regroupDue = true;
             }
 
-            if (Settle(target) is not { } state || _lifetime.IsCancellationRequested)
+            if (Settle(target) is not { } state)
+            {
+                if (!_lifetime.IsCancellationRequested && commits && Keeps(target.Partition, target.Generation)
+                    && MayHideCommit(error))
+                {
+                    Enqueue(new Entry(target.Partition, target.Generation, null,
+                        LostFrom(target.Partition, target.Sent.Value), 0, 0));
+                }
+
+                return;
+            }
+
+            if (_lifetime.IsCancellationRequested)
             {
                 return;
             }
 
             var now = Environment.TickCount64;
             var interval = (long)_settings.RetryInterval.TotalMilliseconds;
+            state.LaneBlocked = error is VsrLaneBlockedException;
             switch (error)
             {
                 case VsrRequestOutcomeUnknownException:
@@ -2431,9 +2906,9 @@ public sealed class PartitionReader : IAsyncDisposable
                     state.RetryAt = now + interval * (1L << (state.Lasting - 1));
                     return;
                 default:
-                    // The client can lose the connection or the session after the server stored a committing read, for
-                    // example when the reply comes after the session ended, so the next read finds what it stored.
-                    state.Lost |= commits && IsReaderWide(error);
+                    // Only errors that can hide a server-side commit mark the partition lost; pre-send failures such
+                    // as NotConnectedException or local explicit-sign-in refusals never committed.
+                    state.Lost |= commits && MayHideCommit(error);
                     if (IsTransient(error))
                     {
                         state.RetryAt = now + interval;
@@ -2456,6 +2931,17 @@ public sealed class PartitionReader : IAsyncDisposable
         }
     }
 
+    private static bool MayHideCommit(Exception error) =>
+        error is VsrFetchProgressUncertainException
+            or VsrRequestOutcomeUnknownException
+            or IggyInvalidStatusCodeException { Committed: true }
+            or IggyInvalidStatusCodeException
+        {
+            FromServer: true,
+            StatusCode: VsrError.TRANSIENT_NOT_COMMITTED or VsrError.UNAUTHENTICATED
+                    or VsrError.STALE_CLIENT or VsrError.UNAUTHORIZED
+        };
+
     /// <summary>
     ///     The stop of a partition. A committing read that lost its reply stays pending until the next read shows what
     ///     it stored, and a seek to Next after the stop would skip that range without a word, so the stop reports the
@@ -2469,7 +2955,12 @@ public sealed class PartitionReader : IAsyncDisposable
                 $"A lost read may have stored offsets of partition {partition} from {state.Position.Value}, and the " +
                 $"partition stopped on: {error.Message}")
             : error;
-        return new ReadException(partition, reported) { StopsPartition = true, IsResumable = resumable };
+        return new ReadException(partition, reported)
+        {
+            StopsPartition = true,
+            IsResumable = resumable,
+            Lost = state.Lost ? new OffsetRange(state.Position.Value, null) : null
+        };
     }
 
     /// <summary>
@@ -2524,6 +3015,17 @@ public sealed class PartitionReader : IAsyncDisposable
         };
     }
 
+    /// <summary>The report of offsets that a lost read may have stored when the partition moved before the end was known.</summary>
+    private static ReadException LostFrom(uint partition, ulong from)
+    {
+        return new ReadException(partition, VsrError.Exception(VsrError.FETCH_PROGRESS_UNCERTAIN,
+            $"A lost read may have stored offsets of partition {partition} from {from}, and the partition moved " +
+            "before they were read again."))
+        {
+            Lost = new OffsetRange(from, null)
+        };
+    }
+
     private void Retry(Target target, long delay)
     {
         lock (_gate)
@@ -2548,6 +3050,7 @@ public sealed class PartitionReader : IAsyncDisposable
 
         state.InFlight = false;
         state.Backlogged = false;
+        state.LaneBlocked = false;
         return state.Generation == target.Generation ? state : null;
     }
 
@@ -2595,17 +3098,47 @@ public sealed class PartitionReader : IAsyncDisposable
             checkpoint.Stamp);
     }
 
-    private Task StoreAsync(uint partition, ulong offset, PartitionContext context, CancellationToken retry)
+    /// <summary>
+    ///     Whether a leaving partition replaces the group owner of its context with 0, under the lock. Only a session
+    ///     change replaces it. A prior not-owned refusal keeps the old owner number so the server refuses a write
+    ///     after ownership moved on.
+    /// </summary>
+    private bool ReplacesForLeaving(PartitionState state, PartitionContext context)
     {
-        return WriteAsync(partition, context, owned => _client.StoreOffsetAsync(_settings.Consumer, _settings.StreamId,
-            _settings.TopicId, offset, partition, owned), retry);
+        if (state.Unowned || context.OwnerGeneration <= state.LostOwner)
+        {
+            return false;
+        }
+
+        return context.OwnerGeneration != 0
+               && (state.Owner is not { } owner || owner.Session != Session || context.OwnerGeneration < owner.Generation);
     }
 
-    private Task StoreAsync(Checkpoint checkpoint, CancellationToken token, CancellationToken retry)
+    /// <summary>The checkpoint that a leaving partition's write carries, under the lock.</summary>
+    private Checkpoint OwnedForLeaving(PartitionState state, Checkpoint checkpoint)
     {
-        return WriteAsync(checkpoint.PartitionId, checkpoint.Context, owned => _client.StoreConsumerPositionAsync(
-            _settings.Consumer, _settings.StreamId, _settings.TopicId,
-            new Checkpoint(checkpoint.PartitionId, checkpoint.Offset, owned, checkpoint.Stamp), token), retry);
+        var context = ReplacesForLeaving(state, checkpoint.Context)
+            ? checkpoint.Context with
+            {
+                OwnerGeneration = 0,
+                MetadataOp = Math.Max(checkpoint.Context.MetadataOp, Watermark)
+            }
+            : checkpoint.Context;
+        return new Checkpoint(checkpoint.PartitionId, checkpoint.Offset, context, checkpoint.Stamp);
+    }
+
+    private Task StoreAsync(uint partition, ulong offset, ulong generation, PartitionContext context,
+        CancellationToken retry)
+    {
+        return WriteAsync(partition, generation, context, owned => _client.StoreOffsetAsync(_settings.Consumer,
+            _settings.StreamId, _settings.TopicId, offset, partition, owned), retry);
+    }
+
+    private Task StoreAsync(Checkpoint checkpoint, ulong generation, CancellationToken token, CancellationToken retry)
+    {
+        return WriteAsync(checkpoint.PartitionId, generation, checkpoint.Context, owned =>
+            _client.StoreConsumerPositionAsync(_settings.Consumer, _settings.StreamId, _settings.TopicId,
+                new Checkpoint(checkpoint.PartitionId, checkpoint.Offset, owned, checkpoint.Stamp), token), retry);
     }
 
     /// <summary>
@@ -2623,18 +3156,20 @@ public sealed class PartitionReader : IAsyncDisposable
     }
 
     /// <summary>
-    ///     Sends an offset write of the partition. A not owned refusal alone is not a leave: the server can have
-    ///     installed the owner again, also at a metadata op that this client never saw. So while the partition stays
-    ///     in the assignment, the reader treats its owner as lost, asks for the assignment again and reads the
-    ///     partition once. When that read is served in the incarnation of the write, the write goes once more under the
-    ///     context of the reply. Otherwise the refusal stands, also for a partition that left the assignment.
+    ///     Sends an offset write of the partition for <paramref name="generation" />. A not owned refusal alone is not
+    ///     a leave: the server can have installed the owner again, also at a metadata op that this client never saw.
+    ///     So while the partition stays in the assignment with the same generation, the reader treats that owner as
+    ///     lost, asks for the assignment again and reads the partition once. When that read is served in the
+    ///     incarnation of the write and the partition still has <paramref name="generation" />, the write goes once
+    ///     more under the context of the reply. Otherwise the refusal stands, also for a partition that left or moved
+    ///     to a new generation.
     ///     <paramref name="retry" /> ends the retries of that read. For a commit of the application it is the token of
     ///     the caller or the start of the close, whichever comes first. For a write in the background it is the
     ///     lifetime of the reader, which the close ends. For a write of the close it is the deadline of the close. A
     ///     cancel of it after the reply of that read also keeps the refusal.
     /// </summary>
-    private async Task WriteAsync(uint partition, PartitionContext context, Func<PartitionContext, Task> write,
-        CancellationToken retry)
+    private async Task WriteAsync(uint partition, ulong generation, PartitionContext context,
+        Func<PartitionContext, Task> write, CancellationToken retry)
     {
         try
         {
@@ -2643,21 +3178,49 @@ public sealed class PartitionReader : IAsyncDisposable
         catch (IggyInvalidStatusCodeException error)
             when (error.StatusCode == VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED)
         {
+            using var probe = CancellationTokenSource.CreateLinkedTokenSource(retry);
+            PartitionState probing;
             lock (_gate)
             {
-                if (!_states.TryGetValue(partition, out var state))
+                if (!_states.TryGetValue(partition, out var state) || state.Generation != generation)
                 {
                     throw;
                 }
 
+                probing = state;
+                state.OwnerProbe = probe;
                 state.Unowned = true;
+                state.LostOwner = Math.Max(state.LostOwner, context.OwnerGeneration);
                 _resync = true;
             }
 
             Wake();
-            if (await ProbeOwnerAsync(partition, context, retry) is not { } served || retry.IsCancellationRequested)
+            PartitionContext? result;
+            try
+            {
+                result = await ProbeOwnerAsync(partition, context, probe.Token);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (ReferenceEquals(probing.OwnerProbe, probe))
+                    {
+                        probing.OwnerProbe = null;
+                    }
+                }
+            }
+
+            if (result is not { } served || probe.IsCancellationRequested)
             {
                 throw;
+            }
+            lock (_gate)
+            {
+                if (!_states.TryGetValue(partition, out var current) || current.Generation != generation)
+                {
+                    throw;
+                }
             }
 
             await write(served);
@@ -2783,7 +3346,22 @@ public sealed class PartitionReader : IAsyncDisposable
 
     private bool IsCurrent(Entry entry)
     {
-        return entry.PartitionId is not { } partition || Keeps(partition, entry.Generation);
+        if (entry.PartitionId is not { } partition)
+        {
+            return true;
+        }
+
+        if (entry.Error is { } error)
+        {
+            if (_states.TryGetValue(partition, out var state) && state.Generation == entry.Generation)
+            {
+                return true;
+            }
+
+            return error.Lost is not null && Keeps(partition, entry.Generation);
+        }
+
+        return Keeps(partition, entry.Generation);
     }
 
     /// <summary>
@@ -2916,9 +3494,22 @@ public sealed class PartitionReader : IAsyncDisposable
         Stopped
     }
 
+    private readonly record struct CountedPosition(
+        uint PartitionId,
+        ulong Offset,
+        PartitionContext Context,
+        ReaderStamp? Stamp)
+    {
+        internal static CountedPosition From(Checkpoint checkpoint) =>
+            new(checkpoint.PartitionId, checkpoint.Offset, checkpoint.Context, checkpoint.Stamp);
+
+        internal Checkpoint ToCheckpoint() => new(PartitionId, Offset, Context, Stamp);
+    }
+
     private sealed class PartitionState(PollingStrategy start, ulong generation)
     {
         internal ulong? AloneUntil;
+        internal bool LaneBlocked;
 
         /// <summary>The last fetch section of the position ended before the head of the partition.</summary>
         internal bool Backlogged;
@@ -2926,7 +3517,7 @@ public sealed class PartitionReader : IAsyncDisposable
         internal PolledMessages? CatchUpBatch;
         internal ulong Claim;
         internal PollingStrategy? PendingStart;
-        internal Checkpoint? Counted;
+        internal CountedPosition? Counted;
         internal uint CountedSinceStore;
         internal (ulong Offset, PartitionContext Context)? Delivered;
         internal ulong? FirstHanded;
@@ -2979,6 +3570,13 @@ public sealed class PartitionReader : IAsyncDisposable
 
         internal ReadException? Stopped;
         internal Checkpoint? Stored;
+
+        /// <summary>Highest offset whose store ended with an unknown outcome, preventing lower stores from moving it back.</summary>
+        internal ulong? UncertainStored;
+
+        /// <summary>Serializes offset stores for this partition assignment so a slower lower offset never overwrites a higher one.</summary>
+        internal readonly SemaphoreSlim StoreLock = new(1, 1);
+        internal CancellationTokenSource? OwnerProbe;
 
         /// <summary>
         ///     The partition took a start that applies only without a stored offset, and no lookup found one yet.

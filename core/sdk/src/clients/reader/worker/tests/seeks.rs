@@ -607,6 +607,7 @@ async fn given_a_lost_seek_write_when_an_empty_fetch_follows_should_keep_reading
             Err(IggyError::OperationUncertain(OPERATION))
         );
         worker.apply_seeks();
+        assert!(!worker.lost_operations.contains_key(&0));
         let target = (0, worker.position(0), worker.generation(0));
         let (mut header, records) = served(0, &[], STORED + 1);
         header.context = CONTEXT;
@@ -684,7 +685,15 @@ async fn given_a_lost_read_when_a_later_seek_write_has_an_unknown_outcome_should
     cluster.script(
         &endpoint(0),
         GET_CONSUMER_OFFSET_CODE,
-        [lookup_answer(0, Some(LOST_READ_END))],
+        [
+            lookup_answer(0, Some(LOST_READ_END)),
+            lookup_answer(0, Some(LOST_READ_END)),
+        ],
+    );
+    cluster.script(
+        &endpoint(0),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], CONTEXT)],
     );
     let progress = Arc::clone(&worker.shared.progress);
     let seek = tokio::spawn(async move {
@@ -800,7 +809,15 @@ async fn given_a_message_delivered_before_a_leave_when_a_seek_write_after_the_re
     cluster.script(
         &endpoint(0),
         GET_CONSUMER_OFFSET_CODE,
-        [lookup_answer(0, Some(STORED))],
+        [
+            lookup_answer(0, Some(STORED)),
+            lookup_answer(0, Some(STORED)),
+        ],
+    );
+    cluster.script(
+        &endpoint(0),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(0, &[], CONTEXT)],
     );
     let seek = tokio::spawn(async move {
         let mut hold = progress.hold(0).await?;

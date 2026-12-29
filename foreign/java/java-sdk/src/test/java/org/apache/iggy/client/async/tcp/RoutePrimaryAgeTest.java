@@ -95,6 +95,6 @@ class RoutePrimaryAgeTest {
         } finally {
             topicId.release();
         }
-        return PollRouter.takeBytes(topic);
+        return PollPayloads.takeBytes(topic);
     }
 }

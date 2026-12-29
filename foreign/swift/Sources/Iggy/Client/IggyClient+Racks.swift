@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import NIOCore
+
 // MARK: - Racks
 
 /// A client with a rack reads from the in-sync replicas in it and prefers
@@ -95,11 +97,11 @@ extension IggyClient {
     /// caller holds the deferred lease that `deferred` marks.
     func fetchFromReplica(
         _ replica: UInt8, streamID: Identifier, topicID: Identifier, partitions: [UInt32], deferred: PollRouter.Deferred, lineage: UInt64
-    ) async throws -> (body: [UInt8], sections: [FetchSection])? {
+    ) async throws -> (body: ByteBuffer, sections: [FetchSection])? {
         let read = try await core.pollRouter.readOnReplica(
             replica, body: .deferred(deferred), lineage: lineage, coordinator: core, deadline: deferred.deadline)
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
-        let body: [UInt8]
+        let body: ByteBuffer
         switch read {
         case .reply(let reply):
             body = reply
@@ -118,7 +120,7 @@ extension IggyClient {
         }
         let sections: [FetchSection]
         do {
-            sections = try Responses.fetchSections(body[...])
+            sections = try Responses.fetchSections(body)
             let returned = Set(sections.map(\.partitionID))
             guard returned.count == sections.count, returned.isSubset(of: partitions) else {
                 throw IggyError(.invalidCommand, context: "a fetch reply repeats or adds a partition")
@@ -161,11 +163,11 @@ extension IggyClient {
 
     /// With a rack set, learns the primary of `partitionID` for a balanced
     /// send from a route lookup, so the balanced sends that follow prefer the
-    /// partitions in the rack. A send goes over the coordinator and never
-    /// fills the router's routes, and a cached partition context skips the
-    /// lookup of the send, so the primary is learned here instead, by one
-    /// caller at a time, once per partition and ``RackCache/racksTTL``, and
-    /// again once the route of the partition in the router became unusable.
+    /// partitions in the rack. A cached partition context skips the lookup
+    /// of the send, so the primary is learned here instead, unless the router
+    /// holds a route looked up within ``RackCache/racksTTL``, by one caller
+    /// at a time, once per partition and ``RackCache/racksTTL``, and again
+    /// once the route of the partition in the router became unusable.
     /// Best effort: a lookup that fails, or that does not end by `budget`,
     /// leaves the primary for a send after ``RackCache/racksRetry``. No
     /// request of it outlives `deadline`, the deadline of the send.
@@ -195,7 +197,9 @@ extension IggyClient {
         guard now < budget, core.racks.claimPrimary(key, partitionID: partitionID, fence: fence, learnedAfter: invalidated, now: now) else {
             return
         }
-        switch await lookUp(by: budget, { try await router.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline).primary }) {
+        switch await lookUp(by: budget, {
+            try await router.sendContext(route, expectedPartitionsCount: nil, lineage: lineage, coordinator: core, deadline: deadline).primary
+        }) {
         case .found(let primary):
             core.racks.learnPrimary(key, partitionID: partitionID, primary: primary, fence: fence, now: .now)
         case .failed(let error):

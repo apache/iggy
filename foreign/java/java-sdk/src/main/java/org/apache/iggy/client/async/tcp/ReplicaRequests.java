@@ -49,7 +49,7 @@ final class ReplicaRequests {
         return result;
     }
 
-    @SuppressWarnings("checkstyle:ParameterNumber")
+    @SuppressWarnings({"checkstyle:ParameterNumber", "checkstyle:NPathComplexity"})
     private static void attempt(
             PollRouter router,
             Supplier<AsyncTcpConnection> coordinator,
@@ -58,6 +58,10 @@ final class ReplicaRequests {
             byte[] payload,
             long deadline,
             CompletableFuture<ByteBuf> result) {
+        if (router.isStopped()) {
+            result.completeExceptionally(router.stoppedError());
+            return;
+        }
         router.replicaLink(replicaId, deadline, true)
                 .thenCompose(link -> link.sendRouted(
                         code,
@@ -72,8 +76,12 @@ final class ReplicaRequests {
                         }
                         return;
                     }
-                    if (!PollRouter.connectionFailed(error) && !PollRouter.isNotAccepted(error)) {
-                        result.completeExceptionally(PollRouter.unwrap(error));
+                    if (router.isStopped()) {
+                        result.completeExceptionally(router.stoppedError());
+                        return;
+                    }
+                    if (!PollPayloads.connectionFailed(error) && !PollPayloads.isNotAccepted(error)) {
+                        result.completeExceptionally(PollPayloads.unwrap(error));
                         return;
                     }
                     long retry = TimeUnit.MILLISECONDS.toNanos(PollRouter.RETRY_INTERVAL_MILLIS);
