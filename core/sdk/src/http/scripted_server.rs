@@ -27,8 +27,13 @@ use reqwest::Url;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(target_os = "macos")]
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+#[cfg(not(target_os = "macos"))]
+use tokio::net::TcpListener;
+#[cfg(target_os = "macos")]
+use tokio::net::UnixListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -41,6 +46,8 @@ const STREAM_ID: u32 = 1;
 const TOPIC_ID: u32 = 1;
 /// Resolves the target of a request line, which holds only a path and a query.
 const REQUEST_ORIGIN: &str = "http://localhost";
+#[cfg(target_os = "macos")]
+const SOCKET_NAME: &str = "http.sock";
 
 /// One request the client sent.
 #[derive(Debug)]
@@ -92,7 +99,7 @@ impl Reply {
     }
 
     /// A body that is not the server's, as a proxy in front of it renders.
-    pub(super) fn text(status: u16, body: &str) -> Self {
+    pub(crate) fn text(status: u16, body: &str) -> Self {
         Self {
             body: body.to_owned(),
             ..Self::empty(status)
@@ -163,7 +170,7 @@ impl Reply {
     }
 
     /// This answer with its body held back after the head, so the client waits for it.
-    pub(super) fn stalled_body(self) -> Self {
+    pub(crate) fn stalled_body(self) -> Self {
         Self {
             cut: true,
             stall: true,
@@ -210,6 +217,8 @@ impl Reply {
 
 pub struct ScriptedServer {
     api_url: String,
+    #[cfg(target_os = "macos")]
+    directory: TempDir,
     requests: Arc<Mutex<Vec<Recorded>>>,
     arrived: Arc<Notify>,
     task: JoinHandle<()>,
@@ -217,8 +226,22 @@ pub struct ScriptedServer {
 
 impl ScriptedServer {
     pub async fn start(replies: Vec<Reply>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        // On macOS a loopback TCP connect can still be pending when Tokio advances the paused clock to the request deadline.
+        #[cfg(target_os = "macos")]
+        let (listener, api_url, directory) = {
+            let directory = tokio::task::spawn_blocking(tempfile::tempdir)
+                .await
+                .unwrap()
+                .unwrap();
+            let listener = UnixListener::bind(directory.path().join(SOCKET_NAME)).unwrap();
+            (listener, REQUEST_ORIGIN.to_owned(), directory)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (listener, api_url) = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api_url = format!("http://{}", listener.local_addr().unwrap());
+            (listener, api_url)
+        };
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         let arrived = Arc::new(Notify::new());
@@ -265,6 +288,8 @@ impl ScriptedServer {
         });
         Self {
             api_url,
+            #[cfg(target_os = "macos")]
+            directory,
             requests,
             arrived,
             task,
@@ -279,12 +304,17 @@ impl ScriptedServer {
 
     /// A client logged in with a token, so every path passes the authentication check.
     pub fn client(&self) -> HttpClient {
-        HttpClient::create(Arc::new(HttpClientConfig {
+        let client = HttpClient::create(Arc::new(HttpClientConfig {
             api_url: self.api_url.clone(),
             jwt: Some("token".to_owned()),
             ..Default::default()
         }))
-        .unwrap()
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        let client = client
+            .with_unix_socket(self.directory.path().join(SOCKET_NAME))
+            .unwrap();
+        client
     }
 
     /// Takes the requests recorded so far.
@@ -329,7 +359,7 @@ pub fn topic_details_json(contexts: &[(u32, PartitionContext)]) -> String {
 }
 
 /// Reads one request whose body, if any, has a `content-length`.
-async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> (String, Vec<u8>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {

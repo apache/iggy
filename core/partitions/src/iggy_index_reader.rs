@@ -15,13 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
-use bytes::{Buf, Bytes};
-use compio::fs::{File, OpenOptions};
-use compio::io::AsyncReadAtExt;
-use iggy_common::IggyError;
 use std::borrow::Cow;
+use std::path::Path;
+
+use bytes::{Buf, Bytes};
+use iggy_common::IggyError;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use tracing::trace;
+
+use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
+use crate::{WalFile, WalStorage};
 
 /// Reader for the sparse index file written by [`crate::IggyIndexWriter`].
 ///
@@ -38,7 +41,7 @@ pub struct IggyIndexReader {
 /// Where the reader finds the entries.
 #[derive(Debug)]
 enum Source {
-    File(File),
+    File(WalFile),
     /// Every byte of the index, in memory.
     Bytes(Bytes),
 }
@@ -50,9 +53,12 @@ impl IggyIndexReader {
     ///
     /// Returns an error if the file cannot be opened.
     pub async fn new(file_path: &str) -> Result<Self, IggyError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(file_path)
+        Self::open(&WalStorage::default(), file_path).await
+    }
+
+    pub(crate) async fn open(storage: &WalStorage, file_path: &str) -> Result<Self, IggyError> {
+        let file = storage
+            .open(Path::new(file_path), OpenMode::Read)
             .await
             .map_err(|_| IggyError::CannotReadFile)?;
         Ok(Self::from_file(file_path, file))
@@ -61,10 +67,10 @@ impl IggyIndexReader {
     /// Wraps a file that the caller opened for reading, so the caller sees the
     /// `io::Error` of a failed open.
     #[must_use]
-    pub fn from_file(file_path: &str, file: File) -> Self {
+    pub fn from_file(file_path: &str, file: impl Into<WalFile>) -> Self {
         Self {
             file_path: file_path.to_owned(),
-            source: Source::File(file),
+            source: Source::File(file.into()),
         }
     }
 
@@ -86,10 +92,9 @@ impl IggyIndexReader {
     pub async fn entry_count(&self) -> Result<u64, IggyError> {
         let size = match &self.source {
             Source::File(file) => file
-                .metadata()
+                .length()
                 .await
-                .map_err(|_| IggyError::CannotReadFileMetadata)?
-                .len(),
+                .map_err(|_| IggyError::CannotReadFileMetadata)?,
             Source::Bytes(bytes) => bytes.len() as u64,
         };
         Ok(size / IGGY_INDEX_SIZE as u64)
@@ -99,16 +104,11 @@ impl IggyIndexReader {
     /// buffer of their own from a file, and borrowed from memory.
     async fn read_exact_at(&self, position: u64, len: usize) -> Result<Cow<'_, [u8]>, IggyError> {
         match &self.source {
-            Source::File(file) => {
-                // `with_capacity` (len 0): `read_exact_at` fills the spare
-                // capacity in place and advances the length, so a
-                // `vec![0u8; N]` (no spare) would read nothing.
-                let buffer = Vec::with_capacity(len);
-                let (result, buffer): (std::io::Result<()>, Vec<u8>) =
-                    file.read_exact_at(buffer, position).await.into();
-                result.map_err(|_| IggyError::CannotReadFile)?;
-                Ok(Cow::Owned(buffer))
-            }
+            Source::File(file) => file
+                .read(position, len)
+                .await
+                .map(Cow::Owned)
+                .map_err(|_| IggyError::CannotReadFile),
             Source::Bytes(bytes) => usize::try_from(position)
                 .ok()
                 .and_then(|start| bytes.get(start..start.checked_add(len)?))

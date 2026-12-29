@@ -154,6 +154,8 @@ the sign-in of a `connect()` call is refused, that call returns the refusal.
 Recovery uses the caller's last explicit sign-in, or configured automatic
 credentials only if the caller never signed in. Logout disables automatic sign-in.
 
+On TCP, WebSocket and QUIC, a lost logout reply, cancellation after sending, or an `Unauthenticated` logout error clears remembered credentials and closes the old connections. Call `connect()` and sign in explicitly. A lost HTTP logout reply leaves the token in the client even though the server may have revoked it.
+
 HTTP 503 `relay_refused` uses the configured HTTP retry policy, regardless of
 its body code. Rust's HTTP retry schedule does not use the server's `Retry-After`
 header. This retry support does not provide retained-operation recovery.
@@ -168,10 +170,9 @@ secrets or `cluster.auth` on every node. Without that key material, these calls
 answer 503 with code 58. See
 [HTTP routing and backpressure](../server/README.md#http-routing-and-backpressure).
 
-A committed password change or rename of the signed-in user updates the
-credentials that the client signs in with again. This holds for a typed call, a
-raw request and a change that `resolve_operation` proves. A committed rejection,
-such as a wrong current password, leaves them unchanged.
+A committed password change or rename of the signed-in user updates the credentials for automatic sign-in. This applies to typed calls, raw requests and changes confirmed by `resolve_operation`. A rejection leaves the credentials unchanged.
+
+If automatic sign-in returns a different user ID from the one previously verified, the client logs both IDs as a warning and tries to log out the unexpected session before the deadline. It closes the link even if it cannot send the logout. Automatic sign-in fails with `Unauthenticated` until you log in explicitly.
 
 The client defaults to 256 active or retained mutations and 64 MiB of frozen
 request frames. Configure positive limits through `PendingOperationsConfig`
@@ -187,11 +188,7 @@ abandonment and session reset release operation capacity; bytes remain charged
 while a writer still holds the frame. Replaying a retained request reuses its
 reservation.
 
-Reads with `CommitPolicy::OnRead` use a second pool with the same limits.
-Each such read holds one slot for the whole call, also while the server waits
-for messages. After an unknown outcome, its block keeps the slot until
-`abandon_operation`. When the pool is full, the read returns
-`TransientNotAccepted` at its deadline.
+Reads with `CommitPolicy::OnRead` use a second pool with the same limits. Each read holds one slot while the server waits for messages. If the outcome stays unknown, a definitive late binary reply or `abandon_operation` releases the slot. When the pool is full, the read returns `TransientNotAccepted` at its deadline.
 
 If a `next` poll without `OnRead` loses its reply after the send, or gets error
 57, it ends at once with `TransientNotCommitted`. It is not sent again.
@@ -438,6 +435,9 @@ picks one of three policies:
   `consume_messages()` without counting its message. Stores only move forward, drop positions of an
   older generation, and also happen on close, on shutdown and before a rebalance takes a partition
   away. A store with an unknown outcome is abandoned on the client, so the next store goes out.
+  At shutdown, stores run within `offset_drain_timeout` (zero skips that wait), any store still
+  uncertain at a non-zero deadline is abandoned so the partition stays unblocked, and `shutdown()`
+  returns the failure.
   `AutoCommit::default()` stores every 10,000 messages or 5 s after processing. A one-shot
   `poll_messages` refuses `Auto` with `InvalidConfiguration`, because it has nothing to count.
 - `OnRead`: the server stores the offset of the last message of each read as part of the read, in
@@ -506,20 +506,13 @@ for an error of the whole reader), `error` and `skip`. The reader stays usable a
   before it. Its `skip` is the continuation after the message. The reader reads the message again
   until `seek(partition, skip)` moves past it.
 
-A group member whose store or delete gets `ConsumerGroupPartitionNotOwned` (5009) for a partition
-that it still has asks for a new assignment at once. It reads the partition once without a commit,
-for the owner that the server installed, and sends the write once more under that owner. It retries
-a transient refusal of that read until the caller of the write drops it. The start of `close()` or
-`shutdown()` ends that retry too, and so does the drop of the reader. This holds for a `commit`, for
-a `seek` that its caller dropped and for an `Auto` store. The write then does not go again, and the
-reader logs the first error of a write that has no caller. For its own writes, `close()` has one
-budget, 10 s from its start. At the end of the budget, the retry stops. Each write of the close that
-did not go yet still goes once under its own request timeout, and then the leave goes. So during an
-outage, a close can take about one request timeout for each partition with a pending store. A
-dropped `close()` sends neither these writes nor the leave, so the member stays in its group until
-its session ends. If the retry stops, or the read gets another refusal or shows another history of
-the partition, the write fails with its first error. So does a write for a partition that left, and
-for one that left during that read and came back.
+When a group member gets `ConsumerGroupPartitionNotOwned` (5009) or its owner becomes stale, the reader requests a refresh. It reads without committing to learn the installed owner and checks the stored offset. If the offset differs from the last known position and no unresolved read or write can explain it, the reader ends the old assignment and resumes from the stored offset. Otherwise it retries the write under the exact installed owner.
+
+The offset alone cannot tell which member stored a value inside an uncertain read's range. In that case the reader preserves its place so that a lost reply on a harmless rebalance does not skip messages.
+
+The reader retries a temporary refusal of the owner lookup until the caller drops the write, the reader stops or its deadline expires. This applies to commits, automatic stores and seeks whose caller has left. A permanent refusal, a change of history or a change of assignment ends the retry with the original error. The reader logs the first error for a write without a caller.
+
+For its own writes, `close()` allows 10 seconds for owner lookups. Each pending write can then take one request timeout before the member leaves the group. Dropping `close()` skips those remaining writes and the leave. The member can stay in its group until the session ends.
 
 A read without `OnRead` stores nothing, so a retry after a lost reply is safe. The binary transport
 sends such a poll again, with less wait and time left, unless it starts from `next`. A one-shot poll
@@ -536,39 +529,38 @@ or WebSocket sends a cancel (on QUIC on a stream of its own) and keeps the strea
 reply, and the server answers it once: `TransientNotAccepted` (58) when nothing was stored, or the
 normal reply when the store won. That answer proves the outcome and lifts the block.
 
-`client.abandon_operation(op)` frees the partition and accepts the unknown outcome. It does not stop
-the old server request or prove what it stored. `resolve_operation(op)` cannot prove the outcome of
-a read, and it returns `FetchProgressUncertain` without I/O. `PartitionLaneBlocked` can also name an
-offset store or delete with an unknown outcome, and `resolve_operation` can prove that one (see
-[mutation recovery](#mutation-recovery)).
+`client.abandon_operation(op)` frees the partition without stopping the request or proving what it stored. If a definitive late binary reply already released the block, the call returns `OperationNotRetained(op)`. While a read is retained, `resolve_operation(op)` returns `FetchProgressUncertain` without I/O. `PartitionLaneBlocked` can also name an offset store or delete with an unknown outcome. `resolve_operation` can prove that outcome (see [mutation recovery](#mutation-recovery)).
 
-`PartitionReader` and `IggyConsumer` recover by themselves. After a delivery they read each
-partition from its stored offset, so the server refuses the commit of an older read once the offset
-moved. For a lost reply they abandon the operation, and while they hold it, a next read that starts
-past the last delivered message makes them read the skipped messages again by offset without a
-commit and hand them over first. A later `Next` read that returns the expected offset ends that,
-because its store fences out the lost read. A read that starts past the last delivered message
-without a lost read goes on from there: the application or another session stored that offset. Under
-`OnRead`, `IggyConsumer::store_offset` also moves the reader to the message after the stored offset,
-and it holds the reads of the partition as a `seek` does. Once `shutdown()` started, such a store
-fails with `InvalidConfiguration`, unless its write already started: `shutdown()` waits for that
-write.
-If the reader cannot read again the messages that a lost read stored, those messages are lost.
-That has four causes. A rebalance moved the partition to another member before the catch-up. The
-partition no longer holds the messages, for example after retention deleted them. Lasting refusals
-stopped the partition during the catch-up. The server lost the history of the partition during the
-catch-up. The reader then returns one `FetchProgressUncertain` error for that partition, with the
-first and last offset of those messages in `lost`. This error stops nothing and has no `skip`, so
-it needs no `seek`. The batch that the reader holds after the range comes next, and a `seek` before
-the application takes that batch drops it. If the reader stopped the partition, the error that
-stopped it comes after that batch. Earlier versions gave this error a `skip` after the range. Code
-that handles `FetchProgressUncertain` with an abandon and a `seek` must now check `lost` first and
-do neither for this error.
+On TCP, QUIC and WebSocket, `PartitionReader` and `IggyConsumer` abandon their own lost `OnRead`
+read and use the next read to check its outcome. They read skipped messages again by offset without
+committing and hand them over first, unless a different owner now holds the partition and stored
+progress moved past the lost read's range. A later `Next` read at the expected offset ends recovery
+because its store fences out the lost read. Without a lost read, the reader accepts a jump in the
+stored offset. Over HTTP, a lost `OnRead` reply stops the partition with
+`FetchProgressUncertain(op)` (with `first_missing` when known), and the caller must call
+`abandon_operation(op)` before seeking.
+
+With `OnRead`, `IggyConsumer::store_offset` holds the partition like a seek and moves the reader to the message after the stored offset. Once `shutdown()` starts, new stores fail with `InvalidConfiguration`. Shutdown waits for a store that already started.
+
+If another owner advances beyond the range of the lost reads, or if retention or a refusal prevents recovery, the reader reports the missing range in `ReadError::lost` with `FetchProgressUncertain`. If `ReadError::revoked` is also true, the lost poll committed the range before a rebalance moved the partition. No member delivers those offsets automatically.
+
+Any retained batch follows the report. A seek before delivery drops that batch. If the partition stopped, the error that stopped it follows the batch. Earlier versions gave the range report a `skip` continuation.
+
+If a partition leaves or stops before the reader can determine the range,
+`ReadError::first_missing` gives the first potentially missing offset when known. A report from
+an assignment that ended has `ReadError::revoked` set even if the partition has since returned.
+Check `lost` and `revoked` first. Neither report needs an abandon or a seek. For a stopped
+partition with `first_missing`, after any needed `abandon_operation(op)`, call
+`seek(partition, PollingStrategy::offset(first_missing))` to read the range again or
+`seek(partition, PollingStrategy::next())` to skip it.
+
 `close()` and `shutdown()` cancel each `OnRead` read in flight on TCP, QUIC and
 WebSocket and take its one reply, which tells what the server stored, so a read that waits on the
 server ends at once. Over HTTP, which has no cancel, they wait until the deadline of the read. Then
 they move the offset of a partition with a lost reply back to its last delivered message. A
-partition that another call on the client blocked stops until `abandon_operation(op)` and a `seek`.
+partition that another call on the client blocked stops until a definitive late binary reply,
+`resolve_operation(op)` for an offset write, or `abandon_operation(op)` frees the slot, and a
+stopped reader still needs a `seek` after the block clears.
 
 ### Timeouts, admission and prefetch
 
@@ -712,7 +704,12 @@ async fn produce(
 ```
 
 `IggyProducer` has an idempotent mode, which `idempotent()` on its builder turns on. The producer then gets an id from `next_producer_id` for each stream and topic as you spell them, picks the partition of each chunk as a plain send does and numbers the chunks of each partition.
-A topic named by number and by name gets two ids, so the two never share a sequence. After an unknown outcome, it sends a chunk again with the same producer section. If that resend gets `ProducerUnknown`, the send fails with `OperationUncertain`. A send dropped before it returns, for example by a timeout, can still land. The producer then moves to the next epoch, so the next chunk never reuses its sequence. The mode is off by default, because released consumers cannot poll the batches that it writes.
+
+A topic named by number and by name gets two ids, so the two never share a sequence. After an unknown outcome, it sends a chunk again with the same producer section.
+
+If the producer abandons the original operation and the resend gets `ProducerUnknown`, the send fails with `TransientNotCommitted`. A lost final reply can leave `OperationUncertain(op)` to resolve. If another operation blocks the resend, `LaneBlocked(op)` identifies that blocker. Check `uncertain` for messages that may already have committed.
+
+A send dropped before it returns, for example by a timeout, can still land. The producer then moves to the next epoch, so the next chunk never reuses its sequence. The mode is off by default, because released consumers cannot poll the batches that it writes.
 
 A partition keeps 4096 producers. Past that limit, it drops the producer that was idle the longest. It also drops a producer after 24 hours without a batch. The producer state stays through restarts, checkpoints and state transfer between replicas. HTTP clients get `FeatureUnavailable` from `next_producer_id` and `send_producer_messages`. A client with an encryptor encrypts the messages of `send_producer_messages` in place, so pass the plaintext messages again to resend a batch.
 

@@ -1768,6 +1768,60 @@ class PartitionReaderStoredOffsetTest {
         }
     }
 
+    @Test
+    void shouldFailWith5009AndKeepOffsetWhenPartitionLeavesAndReturnsDuringOwnerPoll() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, MANUAL);
+        try {
+            assignment(transport, 1L);
+            CompletableFuture<PolledMessages> firstBatch = reader.next();
+            transport.nextRead().answer(section(1, 10, 11));
+            Checkpoint oldCheckpoint = firstBatch
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                    .checkpoint()
+                    .orElseThrow();
+
+            // First commit hits 5009 and starts polling for the installed owner.
+            transport.installOwner(BigInteger.TWO, BigInteger.TWO);
+            CompletableFuture<Void> staleCommit = reader.commit(oldCheckpoint);
+            Read ownerPoll = nextPoll(transport);
+
+            // While the owner poll is held, partition 1 leaves, another member advances offset to 30,
+            // and partition 1 returns to this reader under the new owner, which commits 32.
+            assignment(transport, 2L);
+            await(() -> reader.partitions().equals(List.of(2L)));
+            transport.offsets.put(1L, 30L);
+            assignment(transport, 1L);
+            await(() -> reader.partitions().equals(List.of(1L)));
+
+            PartitionContext newOwner =
+                    new PartitionContext(FakeTransport.CONTEXT.incarnation(), BigInteger.TWO, BigInteger.TWO);
+            CompletableFuture<PolledMessages> secondBatch = reader.next();
+            Read newRead = transport.nextRead();
+            while (!newRead.targets().containsKey(1L) || newRead.poll()) {
+                newRead = transport.nextRead();
+            }
+            newRead.answer(section(1, newOwner, 31, 32));
+            Checkpoint newCheckpoint = secondBatch
+                    .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                    .checkpoint()
+                    .orElseThrow();
+            reader.commit(newCheckpoint).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.offsets.get(1L)).isEqualTo(32L);
+
+            // Now release the stale owner poll naming the new owner: the old commit MUST NOT retry under it!
+            ownerPoll.answer(section(1, newOwner, 32));
+
+            assertThatThrownBy(() -> staleCommit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+                    .hasCauseInstanceOf(IggyServerException.class)
+                    .satisfies(error -> assertThat(((IggyServerException) error.getCause()).getRawErrorCode())
+                            .isEqualTo(IggyErrorCode.CONSUMER_GROUP_PARTITION_NOT_OWNED.getCode()));
+            assertThat(transport.offsets.get(1L)).isEqualTo(32L);
+        } finally {
+            closeGroupReader(reader, transport);
+        }
+    }
+
     private static void failSeekWithUnknownStore(FakeTransport transport, PartitionReader reader) {
         transport.storeFailures.add(new IggyOperationException(IggyErrorCode.OPERATION_UNCERTAIN, 42));
         assertThatThrownBy(() -> reader.seek(1L, PollingStrategy.offset(BigInteger.TEN))

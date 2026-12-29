@@ -44,16 +44,14 @@ macro_rules! impl_binary_client {
             }
 
             async fn disconnect(&self) -> Result<(), iggy_common::IggyError> {
-                self.driver.session().forget();
-                let result = self.driver.session().reset().map(|_| ());
+                let result = self.driver.session().forget_and_reset();
                 self.driver.links().disconnect();
                 result
             }
 
             async fn shutdown(&self) -> Result<(), iggy_common::IggyError> {
                 self.driver.links().shutdown().await;
-                self.driver.session().forget();
-                self.driver.session().reset().map(|_| ())
+                self.driver.session().forget_and_reset()
             }
 
             async fn subscribe_events(
@@ -115,6 +113,14 @@ macro_rules! impl_binary_client {
                 replica_id: u8,
             ) -> Result<bytes::Bytes, iggy_common::IggyError> {
                 self.driver.send_to_replica(code, payload, replica_id).await
+            }
+
+            async fn send_messages_with_response(
+                &self,
+                payload: bytes::Bytes,
+                partitioning: iggy_common::PartitioningKind,
+            ) -> Result<bytes::Bytes, iggy_common::IggyError> {
+                self.driver.send_messages(payload, partitioning, None).await
             }
 
             async fn send_offset_write_with_response(
@@ -191,6 +197,16 @@ macro_rules! impl_binary_client {
                     .await
             }
 
+            fn observe_topic_partition_count(
+                &self,
+                stream_id: &iggy_common::Identifier,
+                topic_id: &iggy_common::Identifier,
+                details: &iggy_common::TopicDetails,
+            ) {
+                self.driver
+                    .observe_partition_count(stream_id, topic_id, details);
+            }
+
             fn get_heartbeat_interval(&self) -> iggy_common::NonZeroIggyDuration {
                 self.config.heartbeat_interval
             }
@@ -252,6 +268,14 @@ macro_rules! impl_binary_client {
                             .publish(iggy_common::DiagnosticEvent::SignedOut);
                     },
                 )
+            }
+
+            fn has_owed_sign_in(&self) -> bool {
+                if self.driver.links().state() == iggy_common::ClientState::Shutdown {
+                    return false;
+                }
+                let epoch = self.driver.session().epoch();
+                !epoch.bound && epoch.sign_in_owed
             }
 
             async fn prepare_sign_in(&self) -> Result<(), iggy_common::IggyError> {

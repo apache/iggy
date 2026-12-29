@@ -280,18 +280,19 @@ impl IggyGeoConsumer {
     }
 
     /// Shuts the consumer down as `shutdown()` does, also when the block raised.
+    /// If both the block and shutdown fail, logs the shutdown error and propagates the block exception.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[builtins.bool]", imports=("collections.abc")))]
     fn __aexit__<'py>(
         &self,
         py: Python<'py>,
-        _exc_type: &Bound<'_, PyAny>,
+        exc_type: &Bound<'_, PyAny>,
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let body_failed = !exc_type.is_none();
         let shutting_down = self.shutting_down();
         future_into_py(py, async move {
-            shutting_down.await?;
-            Ok(false)
+            crate::consumer::finish_exit(shutting_down.await, body_failed, "Geo consumer shutdown")
         })
     }
 

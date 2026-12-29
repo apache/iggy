@@ -410,10 +410,11 @@ where
                 }
             }
             self.start_persistence();
+            let now = self.consensus().message_bus().monotonic_now();
             let drain = install
                 .drain
-                .get_or_insert_with(|| persistence.begin_drain());
-            match persistence.observe_drain(drain) {
+                .get_or_insert_with(|| persistence.begin_drain(now));
+            match persistence.observe_drain(drain, now) {
                 Ok(true) => {
                     install.phase = if install.backup_ready {
                         InstallPhase::Frontier
@@ -533,7 +534,8 @@ where
                 )),
             );
             self.start_persistence();
-            install.drain = Some(persistence.begin_drain());
+            install.drain =
+                Some(persistence.begin_drain(self.consensus().message_bus().monotonic_now()));
             install.phase = InstallPhase::ResetDraining;
         } else {
             install.phase = InstallPhase::WalCertify;
@@ -551,7 +553,7 @@ where
             self.persistence.as_ref().expect("install drain has a WAL"),
             install.drain.as_ref().expect("install drain exists"),
         );
-        match persistence.observe_drain(drain) {
+        match persistence.observe_drain(drain, self.consensus().message_bus().monotonic_now()) {
             Ok(true) => {
                 if matches!(install.phase, InstallPhase::ResetDraining) {
                     // The durable replacement owns the install reservation even
@@ -583,7 +585,8 @@ where
                 install.offsets_wire.prepare_checksum.unwrap_or(0),
             );
             self.start_persistence();
-            install.drain = Some(persistence.begin_drain());
+            install.drain =
+                Some(persistence.begin_drain(self.consensus().message_bus().monotonic_now()));
             install.phase = InstallPhase::CertifyDraining;
         } else {
             install.phase = InstallPhase::FinalFrontier;
@@ -815,6 +818,7 @@ where
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
                 log,
+                has_backup: self.persistence.is_some(),
             },
             InstallFilePhase::RemoveSegment,
         ))
@@ -887,15 +891,17 @@ where
                 self.prepare_empty_segment(config, install.offsets_wire.next_offset),
             )
         } else {
-            crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment {
-                directory: install.partition_dir.clone(),
-                meta: install.staged[cursor].clone(),
-                segment_size: self.effective_segment_size(),
-                persisted: self.durability().is_persisted(),
-                preallocate: self.effective_preallocate_segments(config),
-                bodies: self.uses_segment_bodies(),
-                active: cursor + 1 == install.staged.len(),
-            })
+            crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment(
+                crate::io::OpenSegmentJob {
+                    directory: install.partition_dir.clone(),
+                    meta: install.staged[cursor].clone(),
+                    segment_size: self.effective_segment_size(),
+                    durability: self.durability(),
+                    preallocate: self.effective_preallocate_segments(config),
+                    bodies: self.uses_segment_bodies(),
+                    active: cursor + 1 == install.staged.len(),
+                },
+            ))
         };
         (job, InstallFilePhase::OpenSegment(cursor))
     }
@@ -1211,7 +1217,7 @@ where
 
     fn accept_index_directory(
         install: &mut PendingInstall,
-        outcome: std::io::Result<compio::fs::File>,
+        outcome: std::io::Result<crate::WalFile>,
     ) -> Result<InstallPhase, PartitionInstallError> {
         outcome
             .map(|directory| {
@@ -1474,8 +1480,6 @@ where
                 operation: None,
             });
         }
-        // A transfer can carry a newer peer manifest than the log follows.
-        self.follow_committed_peer_manifest();
         self.restore_producers(std::mem::take(&mut install.offsets_wire.producers));
         self.required_metadata_frontier = self
             .required_metadata_frontier
@@ -1534,6 +1538,8 @@ where
         *self.segment_checksum_cache.borrow_mut() = memos;
         self.publish_installed_segments(install);
         self.stats.set_current_offset(end);
+        self.forget_peer_segments();
+        self.follow_committed_peer_manifest();
         self.forget_whole_end();
         self.clear_install_offset_count();
         install.phase = InstallPhase::RetryCheckpoint;
@@ -1658,6 +1664,7 @@ where
             while self.log.retire_front().is_some() {}
             self.clear_install_removals();
         }
+        self.forget_peer_segments();
         // Failed replacement restores the applied history. Keep acknowledged
         // prepares above that point for repair, even ones covered by the offer.
         if self
@@ -2238,9 +2245,26 @@ where
                     match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config)
                     {
                         Ok(job) => {
+                            let storage = self.storage();
+                            #[cfg(test)]
+                            let storage = self
+                                .io_active
+                                .install_disk_io
+                                .get()
+                                .map_or(storage, crate::WalStorage::new);
+                            let runtime = self
+                                .persistence
+                                .as_ref()
+                                .and_then(|wal| wal.group_commit_runtime())
+                                .cloned();
                             self.io_active.start_inline(
                                 crate::io::InlineIoKind::Install,
-                                Box::pin(job.execute()),
+                                Box::pin(async move {
+                                    let runtime = runtime
+                                        .as_deref()
+                                        .unwrap_or(&crate::read_runtime::CompioRuntime);
+                                    job.execute_with_storage(&storage, runtime).await
+                                }),
                             );
                             self.settle_inline_install_io().await;
                         }

@@ -322,7 +322,12 @@ async fn given_durable_trim_without_acceptance_when_retention_retries_should_ove
     let first_end = partition.log.segments()[0].end_offset;
     partition.io_notifier.borrow_mut().take();
     let job = partition.capture_segment_removal().unwrap();
-    job.trim.as_ref().unwrap().execute().await.unwrap();
+    job.trim
+        .as_ref()
+        .unwrap()
+        .execute(&partition.storage())
+        .await
+        .unwrap();
     drop(job);
     let before = chain_records(&directory).await;
     assert_eq!(before.last(), Some(&ChainRecord::TrimPoint(first_end)));
@@ -375,7 +380,8 @@ async fn given_retention_cancelled_after_unlink_when_history_writes_resume_shoul
         let log = directory.join(format!("{:020}.log", second.start_offset));
         {
             let job = partition.capture_segment_removal().unwrap();
-            let mut execution = Box::pin(job.execute());
+            let storage = partition.storage();
+            let mut execution = Box::pin(job.execute(&storage));
             compio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     // Even a completed job can be dropped without accepting its result.

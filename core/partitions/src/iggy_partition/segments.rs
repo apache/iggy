@@ -311,7 +311,11 @@ where
         {
             debug_assert!(
                 matches!(
-                    crate::segment_anchor::read_anchor(&partition_dir, start_offset).await,
+                    crate::segment_anchor::read_anchor_with_storage(
+                        &self.storage(),
+                        &partition_dir,
+                        start_offset,
+                    ).await,
                     Ok(Some(anchor)) if anchor.covers(
                         start_offset,
                         self.log.active_segment().start_offset,
@@ -322,7 +326,7 @@ where
             );
         }
         let (target, job) = self.prepare_rotation(config, start_offset, false);
-        let installed = job.execute().await?;
+        let installed = job.execute_with_storage(&self.storage()).await?;
         self.accept_rotation(&target, installed)
     }
 
@@ -1381,9 +1385,10 @@ where
     }
 
     fn start_inline_retention_io(&self, job: RetentionIoJob, kind: InlineRetentionKind) {
+        let storage = self.storage();
         self.io_active.start_inline(
             InlineIoKind::Retention(kind),
-            Box::pin(async move { PartitionIoResult::Retention(job.execute().await) }),
+            Box::pin(async move { PartitionIoResult::Retention(job.execute(&storage).await) }),
         );
     }
 
@@ -1772,7 +1777,10 @@ where
             let Some(job) = self.capture_segment_eviction() else {
                 break;
             };
-            if !matches!(self.accept_segment_eviction(job.execute().await), Ok(true)) {
+            let result = job
+                .execute_with_storage(&self.storage(), self.consensus().message_bus())
+                .await;
+            if !matches!(self.accept_segment_eviction(result), Ok(true)) {
                 break;
             }
             eviction.segments += 1;

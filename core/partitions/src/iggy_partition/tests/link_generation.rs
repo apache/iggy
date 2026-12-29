@@ -337,9 +337,15 @@ async fn given_a_damaged_link_generation_when_the_origin_boots_should_drop_the_o
         "{}/{LINK_GROUP}",
         config.get_external_group_offsets_path(1, 1, 0)
     );
-    crate::offset_storage::persist_offset_with_generation(&file, 39, PROMOTED, true)
-        .await
-        .unwrap();
+    crate::offset_storage::persist_offset_with_generation(
+        &DiskStorage::default(),
+        &file,
+        39,
+        PROMOTED,
+        true,
+    )
+    .await
+    .unwrap();
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[crate::offset_storage::OFFSET_RECORD_SIZE] ^= 1;
     std::fs::write(&file, bytes).unwrap();

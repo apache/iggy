@@ -28,6 +28,9 @@ repository = "https://github.com/apache/iggy"
 readme = "../../../README.md"
 publish = false
 
+[features]
+simulator = []
+
 [dependencies]
 bytemuck = { workspace = true }
 compio = { workspace = true }
