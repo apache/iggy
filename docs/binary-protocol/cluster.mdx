@@ -444,7 +444,7 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
 | 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, and 12 after activation. Readers accept 8 through 12 |
-| 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
+| 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point, the latest record of every segment, and the `Advanced` records that travel with them: one for each segment whose bytes the transfer carries and that an advance confirmed, one for each advance that waits for its segment to seal, one for each advance that contradicts a live segment, and each applied advance the chain did not record yet. The offer's `commit_op` is its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
 Revision 26 branches from revision 23. A `SegmentDelete` reply of kind 3 identifies a sealed segment ending at zero. A `Resolved` reply with offset zero still identifies an empty result.
