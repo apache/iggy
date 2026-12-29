@@ -1848,6 +1848,7 @@ fn given_an_offset_file_that_did_not_load_when_a_copy_serves_from_above_the_lowe
     let skipped = Some(SkippedOffsets {
         barrier: 1,
         resume: 6,
+        possible: false,
     });
     assert_eq!(ConsumerBarrier::At(1).skipped_before(6), skipped);
     assert_eq!(

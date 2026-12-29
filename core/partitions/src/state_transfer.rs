@@ -1394,6 +1394,13 @@ pub enum PartitionTransferUnavailable {
     },
     /// The machines' snapshot is past the size a receiver accepts.
     StateMachines(StateMachineError),
+    /// The offset file of a consumer or a consumer group of a tiered
+    /// partition did not load, so the offer would carry no offset for it.
+    /// A receiver installs the offsets of the offer in place of its own, and
+    /// as the primary it would then delete objects that a peer still reads
+    /// for that consumer. The refusal ends once a store or a delete of the
+    /// key applies.
+    ConsumerOffsetUnloaded,
 }
 
 impl PartitionTransferUnavailable {
@@ -1413,6 +1420,7 @@ impl PartitionTransferUnavailable {
             | Self::RepairTailExpired
             | Self::FlushPending
             | Self::StoreCheckPending
+            | Self::ConsumerOffsetUnloaded
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
             | Self::MissingPrepareChecksum { .. }
@@ -1485,6 +1493,11 @@ impl fmt::Display for PartitionTransferUnavailable {
             Self::StateMachines(source) => {
                 write!(f, "cannot offer the state machines: {source}")
             }
+            Self::ConsumerOffsetUnloaded => write!(
+                f,
+                "the offset file of a consumer or a consumer group did not load, so the \
+                 offer of the tiered partition would erase its offset"
+            ),
         }
     }
 }

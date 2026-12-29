@@ -179,6 +179,7 @@ async fn given_a_replicated_copy_that_evicted_nothing_when_its_consumer_needs_re
             skipped: Some(SkippedOffsets {
                 barrier: BARRIER,
                 resume: 4,
+                possible: false,
             }),
         }
     );
@@ -264,6 +265,7 @@ async fn given_a_sole_copy_whose_watermark_covers_every_sealed_segment_when_its_
             skipped: Some(SkippedOffsets {
                 barrier: BARRIER,
                 resume: 6,
+                possible: false,
             }),
         }
     );
@@ -294,6 +296,36 @@ async fn given_a_sole_copy_with_a_damaged_offset_file_when_its_chain_is_lost_sho
             skipped: Some(SkippedOffsets {
                 barrier: BARRIER,
                 resume: 6,
+                possible: false,
+            }),
+        }
+    );
+}
+
+/// The offset file says the consumer of the sole copy passed the
+/// watermark, and a store that the WAL holds past its checkpoint rewinds it
+/// to 1. A view change can discard that store, and a later one can move the
+/// consumer on, so the skip is only possible.
+#[compio::test]
+async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_a_possible_skip()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(evict_the_kept_segments(&config, 1, PASSED)).await;
+    store_offset_past_the_checkpoint(&config, CONSUMER, BARRIER).await;
+
+    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, 1, Some(5)))
+        .await
+        .unwrap();
+
+    assert!(partition.is_some());
+    assert_eq!(
+        chain,
+        ChainRecovery::Started {
+            skipped: Some(SkippedOffsets {
+                barrier: BARRIER,
+                resume: 6,
+                possible: true,
             }),
         }
     );
@@ -488,7 +520,7 @@ pub async fn evict_the_kept_segments(
 /// Leave under `config` the copy of a partition of `replicas` replicas whose
 /// segments 0, 2, 4 and 6 hold two offsets each on disk, with no chain file
 /// and no stored offset. Returns the options of the tiered topic.
-async fn write_the_segments(config: &ServerConfig, replicas: u8) -> TopicRuntimeOptions {
+pub async fn write_the_segments(config: &ServerConfig, replicas: u8) -> TopicRuntimeOptions {
     let namespace = namespace();
     let directory = config.get_partition_path(1, 1, 0);
     let prepares = segment_prepares(config);

@@ -20,15 +20,13 @@ use super::object_delete::{
     after, deleter as faulty_deleter, grace, pass, past_the_grace_period, store as faulty_store,
     upload_wider_segment,
 };
+use super::placed_batches::SharedStore;
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::{ExecutorDeleter, ObjectDeleteWork, ObjectDeleter, SegmentLocation, upload_segment};
 use iggy_common::PollingStrategy;
-use iggy_object_store::{
-    DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SegmentKey, SegmentObject,
-};
+use iggy_object_store::{InlineTierExecutor, MemoryStore, SegmentKey, SegmentObject};
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
 /// `(start offset, end offset)`. The active segment starts at offset 4.
@@ -43,48 +41,13 @@ fn polling_consumer() -> PollingConsumer {
 /// The client that stores the consumer's offsets.
 const CLIENT: u128 = 42;
 
-/// One bucket that several replicas of a partition delete from and read.
-struct Shared(Rc<MemoryStore>);
-
-impl ObjectStore for Shared {
-    async fn put(
-        &self,
-        key: &str,
-        body: PutBody,
-        options: &PutOptions,
-    ) -> Result<PutOutcome, ObjectStoreError> {
-        self.0.put(key, body, options).await
-    }
-
-    async fn get_range(
-        &self,
-        key: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<ObjectRange, ObjectStoreError> {
-        self.0.get_range(key, range).await
-    }
-
-    async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
-        self.0.head(key).await
-    }
-
-    async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
-        self.0.delete(keys).await
-    }
-
-    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
-        self.0.delete_if_match(key, etag).await
-    }
-
-    async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
-        self.0.list(request).await
-    }
-}
-
-type SharedDeleter = ExecutorDeleter<InlineTierExecutor<Shared>>;
+type SharedDeleter = ExecutorDeleter<InlineTierExecutor<SharedStore>>;
 
 fn deleter_of(store: &Rc<MemoryStore>) -> SharedDeleter {
-    ExecutorDeleter::new(InlineTierExecutor::new(Shared(Rc::clone(store))), layout())
+    ExecutorDeleter::new(
+        InlineTierExecutor::new(SharedStore(Rc::clone(store))),
+        layout(),
+    )
 }
 
 /// Both keys of the segment that starts at `start_offset`, as a store lists
@@ -126,7 +89,7 @@ async fn replicas() -> Replicas {
     confirm(&mut backup, &[SEALED[0].0]);
     Box::pin(evict(&mut backup, SEALED[0].1, KEEP_NOTHING)).await;
     assert_eq!(backup.log.segments()[0].location, SegmentLocation::Remote);
-    attach(&mut backup, Rc::new(Shared(Rc::clone(&store))));
+    attach(&mut backup, Rc::new(SharedStore(Rc::clone(&store))));
     backup.consensus.set_view(1);
     assert!(!backup.consensus.is_primary());
     Replicas {
@@ -140,6 +103,21 @@ async fn replicas() -> Replicas {
 /// Commit a store of `offset` for [`CONSUMER`] by [`CLIENT`], as every
 /// replica applies it.
 async fn commit_store(partition: &mut IggyPartition<IggyMessageBus>, offset: u64) {
+    let op = Box::pin(stage_store(partition, offset)).await;
+    partition.consensus().sequencer().set_sequence(op);
+    partition.consensus().advance_commit_max(op);
+    Box::pin(settle_partition_io(partition, &repair_config())).await;
+    assert_eq!(partition.consensus().commit_min(), op);
+    assert_eq!(
+        partition.get_consumer_offset(polling_consumer()),
+        Some(offset)
+    );
+}
+
+/// Journal a store of `offset` for [`CONSUMER`] by [`CLIENT`] as the op
+/// after the commit point, which stages it as a prepare does, and return
+/// that op.
+async fn stage_store(partition: &mut IggyPartition<IggyMessageBus>, offset: u64) -> u64 {
     let op = partition.consensus().commit_min() + 1;
     let mut body = StoreConsumerOffsetRequest {
         consumer: WireConsumer::consumer(WireIdentifier::Numeric(CONSUMER)),
@@ -172,14 +150,7 @@ async fn commit_store(partition: &mut IggyPartition<IggyMessageBus>, offset: u64
         .apply_replicated_operation(message)
         .await
         .expect("journal the store");
-    partition.consensus().sequencer().set_sequence(op);
-    partition.consensus().advance_commit_max(op);
-    Box::pin(settle_partition_io(partition, &repair_config())).await;
-    assert_eq!(partition.consensus().commit_min(), op);
-    assert_eq!(
-        partition.get_consumer_offset(polling_consumer()),
-        Some(offset)
-    );
+    op
 }
 
 /// Enforce a committed truncation through `up_to_offset`, as the pump does.
@@ -417,6 +388,75 @@ async fn given_a_delete_that_waits_to_run_when_a_consumer_rewinds_should_keep_th
     Box::pin(commit_store(&mut partition, watermark)).await;
     let _: Option<_> = pass(&mut partition, &deleter, due, watermark).await;
     assert_eq!(store.keys(), Vec::<String>::new());
+}
+
+/// A primary over both segments, uploaded and then trimmed through the
+/// watermark, whose listing queued their objects.
+async fn swept_primary() -> (
+    tempfile::TempDir,
+    IggyPartition<IggyMessageBus>,
+    Rc<MemoryStore>,
+    SharedDeleter,
+) {
+    let records = segment_records(RECEIVER_OPS);
+    let (directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let store = Rc::new(MemoryStore::new());
+    while let Some(next) = partition.next_segment_upload() {
+        upload_segment(&*store, &layout(), &next).await.unwrap();
+        partition.note_segment_uploaded(&next.record);
+    }
+    let watermark = SEALED[1].1;
+    Box::pin(enforce(&mut partition, watermark)).await;
+    lead(&mut partition);
+    let deleter = deleter_of(&store);
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), watermark).await;
+    assert_eq!(
+        partition.object_deletes.retired.start_offsets(),
+        SEALED.map(|(start_offset, _)| start_offset)
+    );
+    (directory, partition, store, deleter)
+}
+
+/// The store that rewinds the consumer reached a quorum, and a backup may
+/// apply it, while its offset file is not written on the primary yet.
+#[compio::test]
+async fn given_a_rewind_that_the_primary_staged_when_a_pass_runs_should_keep_the_objects_it_needs()
+{
+    let (_directory, mut partition, store, deleter) = Box::pin(swept_primary()).await;
+    let watermark = SEALED[1].1;
+
+    let _op = Box::pin(stage_store(&mut partition, 0)).await;
+    let ran = pass(&mut partition, &deleter, past_the_grace_period(), watermark).await;
+
+    assert_eq!(ran, None);
+    for (start_offset, _) in SEALED {
+        assert!(holds(&store, start_offset), "segment {start_offset}");
+    }
+}
+
+/// The primary stages the rewind after the pass started the delete and
+/// before the job sends its first request.
+#[compio::test]
+async fn given_a_delete_that_waits_to_run_when_the_primary_stages_a_rewind_should_cancel_it() {
+    let (_directory, mut partition, store, deleter) = Box::pin(swept_primary()).await;
+    let watermark = SEALED[1].1;
+    let due = past_the_grace_period();
+    let (job, scope) = partition
+        .begin_object_delete(due, Some(watermark))
+        .expect("the delete of both segments starts");
+
+    let _op = Box::pin(stage_store(&mut partition, 0)).await;
+    let id = job.id;
+    let outcome = deleter.run(job, scope).await;
+    partition.finish_object_delete(id, outcome, due);
+
+    for (start_offset, _) in SEALED {
+        assert!(holds(&store, start_offset), "segment {start_offset}");
+    }
+    assert_eq!(
+        partition.object_deletes.retired.start_offsets(),
+        SEALED.map(|(start_offset, _)| start_offset)
+    );
 }
 
 /// Another replica stored the `.log` of the first segment with an end that

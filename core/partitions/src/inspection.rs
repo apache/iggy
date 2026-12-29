@@ -56,7 +56,7 @@ pub struct OffsetsInspection {
     pub external_groups: usize,
     /// Consumers whose offset file did not load, so that boot does not know
     /// their positions.
-    pub unloaded_consumers: usize,
+    pub unloaded_consumers: Vec<u32>,
     /// Consumer groups whose offset file did not load, so that boot does not
     /// know their positions. Boot removes the files of the groups that the
     /// checkpoint retires, so they are not among them.
@@ -71,7 +71,7 @@ impl OffsetsInspection {
     #[must_use]
     pub fn consumer_barrier(&self) -> ConsumerBarrier {
         let lowest_loaded = self.positions.iter().map(|position| position.offset).min();
-        if self.unloaded_consumers > 0 || !self.unloaded_groups.is_empty() {
+        if !self.unloaded_consumers.is_empty() || !self.unloaded_groups.is_empty() {
             return ConsumerBarrier::Unknown { lowest_loaded };
         }
         lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
@@ -82,7 +82,7 @@ impl OffsetsInspection {
 /// `checkpoint_op` name.
 ///
 /// Boot replays them before it settles a lost chain and counts them in its
-/// consumer barrier, see `IggyPartition::recovered_offset_barrier`.
+/// consumer barrier, see `IggyPartition::staged_offset_barrier`.
 #[must_use]
 pub fn staged_offset_floor(prepares: &[Message<PrepareHeader>], checkpoint_op: u64) -> Option<u64> {
     prepares
@@ -353,7 +353,9 @@ pub async fn inspect_offsets(
     if present(storage, &consumers).await? {
         let recovered = load_consumer_offsets_with_storage(storage, &consumers).await?;
         has_stranded |= !recovered.stranded_ids.is_empty();
-        inspection.unloaded_consumers = recovered.stranded_ids.len();
+        inspection
+            .unloaded_consumers
+            .clone_from(&recovered.stranded_ids);
         inspection
             .positions
             .extend(recovered.entries.iter().map(|offset| StoredPosition {

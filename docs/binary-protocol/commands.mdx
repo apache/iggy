@@ -540,7 +540,9 @@ The response starts with a u32 section count, followed by a table of 56-byte sec
 [next_offset: u64][records_len: u32]
 ```
 
-All section headers precede the records. Records follow in table order. A failed section has no records. Inspect every section status before accepting progress. See [Deferred polling](/docs/sdk/deferred-polling) for SDK use.
+All section headers precede the records. Records follow in table order. A failed section has no records and a `next_offset` of 0. Inspect every section status before accepting progress.
+
+A successful section reports in `next_offset` the offset to fetch next. After records it is the offset after the last message. An `Offset` target without records reports `max(requested_offset, first_retained_offset)`, so a fetch below the first offset the partition retains continues from that offset. A `Next` target without records reports the offset its consumer resumes from, which the client sends as an `Offset` target from then on. See [Deferred polling](/docs/sdk/deferred-polling) for SDK use.
 
 ### Metadata changes
 

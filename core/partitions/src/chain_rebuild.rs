@@ -141,7 +141,11 @@ impl ConsumerBarrier {
             Self::At(barrier)
             | Self::Unknown {
                 lowest_loaded: Some(barrier),
-            } if barrier.saturating_add(1) < resume => Some(SkippedOffsets { barrier, resume }),
+            } if barrier.saturating_add(1) < resume => Some(SkippedOffsets {
+                barrier,
+                resume,
+                possible: false,
+            }),
             Self::None | Self::At(_) | Self::Unknown { .. } => None,
         }
     }
@@ -170,14 +174,39 @@ pub struct SkippedOffsets {
     pub barrier: u64,
     /// The first offset the partition serves.
     pub resume: u64,
+    /// Whether a consumer offset store that has not applied yet, one that
+    /// the partition WAL holds past its checkpoint, can replace `barrier`.
+    /// A view change can discard such a store, and a later one can move the
+    /// consumer past `barrier`, so the consumer may skip fewer offsets or
+    /// none.
+    pub possible: bool,
+}
+
+impl SkippedOffsets {
+    /// The same offsets, possibly skipped when `possible`.
+    #[must_use]
+    pub const fn possibly(self, possible: bool) -> Self {
+        Self {
+            possible: self.possible || possible,
+            ..self
+        }
+    }
 }
 
 impl fmt::Display for SkippedOffsets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (stored, skips) = if self.possible {
+            (
+                " or a later store in the partition WAL replaces it",
+                "may skip",
+            )
+        } else {
+            ("", "skips")
+        };
         write!(
             f,
-            "a consumer stored offset {}, so it skips the offsets {} to {} when the partition \
-             serves from {} on",
+            "a consumer stored offset {}{stored}, so it {skips} the offsets {} to {} when the \
+             partition serves from {} on",
             self.barrier,
             self.barrier + 1,
             self.resume - 1,

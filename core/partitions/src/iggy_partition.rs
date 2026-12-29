@@ -1853,8 +1853,13 @@ impl ObjectDeletes {
 
 /// What the object-delete job in flight was started with.
 enum RunningObjectDelete {
-    /// A sweep, with the truncation watermark its pass came with.
-    Sweep { committed_up_to: Option<u64> },
+    /// A sweep, with the truncation watermark its pass came with, and the
+    /// lowest segment the full queue had left out, which the sweep reads
+    /// again and hands back when it does not finish.
+    Sweep {
+        committed_up_to: Option<u64>,
+        left_out: Option<u64>,
+    },
     /// A delete of these segments, as they were queued when it started.
     Delete {
         sent: Box<[(u64, RetiredSegment)]>,

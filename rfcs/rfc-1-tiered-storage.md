@@ -537,14 +537,23 @@ boot accepts and nothing afterwards can tell from expiry.
 
 The primary deletes objects only of segments its own barrier-clamped removal accepted, never
 straight from the watermark, because `DeleteSegments` resolves its offset unclamped and the
-watermark can sit above segments every replica still keeps. A replica that becomes primary lists
-the prefix once and deletes every object whose segment ends at or below `deleted_up_to_offset`, its
-own verified trim point and every consumer offset it committed, which covers a primary move
+watermark can sit above segments every replica still keeps. A replica that becomes primary lists the
+prefix once and deletes every object whose segment ends at or below `deleted_up_to_offset`, its own
+verified trim point and every consumer offset it committed or staged, which covers a primary move
 mid-deletion and an upload that landed after its segment was deleted. It deletes nothing while the
-offset of a consumer did not load, since a peer may keep a segment for it. It keeps a bounded number of
-those between that bound and its trim point, and deletes each once the bound passes it. It never
-deletes merely below its own front, since a replica that expired further before tiering has a front
-above segments its peers still hold as markers.
+offset of a consumer did not load, since a peer may keep a segment for it, and serves no state
+transfer of the partition then, since the receiver would replace its own offsets with a table that
+lacks that offset. It keeps a bounded number of those that its listing reads above that bound, and
+deletes each once the bound passes the end its log records. The same primary lists the prefix again
+and reads on from the first segment it did not read, after a read above the bound failed, after its
+kept set was full, and after its queue of segments to delete was full. It never deletes merely below
+its own front, since a replica that expired further before tiering has a front above segments its
+peers still hold as markers.
+
+A store that rewinds a consumer cancels a delete from the moment the primary stages it. The
+cancellation stops only the requests the primary has not sent yet, so a backup that applies the
+rewind, online or offline through the delete, can keep the marker of a segment whose objects a sent
+request removes.
 
 Deletion is two-phase: an object becomes deletable only a grace period after the removal that
 retired it was accepted, and no housekeeping job deletes an object younger than the grace period,
@@ -751,7 +760,7 @@ admission records explicitly set critical keys as well.
 | Undecodable chain record, or chain front above its trim point | Boot refuses the partition and it is rebuilt from its peers, so a lost front never reaches the front truncation. |
 | Chain file missing on a tiered partition | The replica rebuilds its markers from the store before serving the partition, or refuses it when a front stays unaccounted for or a segment that the consumer barrier kept below the committed truncation is not on local disk. The rebuilt trim point drives no truncation or deletion until verified. A single replica is rebuilt anyway, and its consumers below the offset it serves from skip to it. |
 | Single-replica re-anchor gap | The `.anchor` stays beside the segment, and the segment's advance carries `start = floor + 1`, so the floor and eviction keep moving. |
-| Log object missing on GET | Deletes stop at every committed consumer offset, so a segment a replica still lists keeps its objects. A backup offline through the delete is the exception. It keeps the marker when it then applies a later rewind, and it lists the segment until it applies the truncation, so if it leads first, a poll from `first` or an older explicit offset reads objects that are gone. A missing log object is reported as `TieredReadFailed` and a metric. |
+| Log object missing on GET | Deletes stop at every committed or staged consumer offset, so a segment a replica still lists keeps its objects. A backup can still list one that it keeps for a rewind whose delete was already sent, as described under deletion, or one it holds until it applies the truncation. If it leads first, a poll from `first` or an older explicit offset reads objects that are gone, reported as `TieredReadFailed` and a metric. |
 | Replica behind in the partition's op sequence | It evicts less until it applies the latest floor. Reads are unaffected. |
 | Replica restarts or is rebuilt by state transfer | Markers rebuild segment metadata, fetched indexes stay on disk and the read cache starts empty. The floor comes back from the machines' snapshot at the checkpoint and the commands above it, or with the install's snapshot. |
 | State-machine log or checkpoint unreadable | Boot refuses the partition and it is rebuilt from its peers, as for the data log. |

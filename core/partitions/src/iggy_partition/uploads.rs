@@ -439,16 +439,19 @@ where
 
     /// The last offset a segment may hold for its objects to be deleted: the
     /// lowest of the committed truncation watermark, this replica's own trim
-    /// point and the committed consumer barrier. `None` while the watermark
-    /// or the trim point is missing, or the barrier is not known.
+    /// point and the consumer barrier with the stores this primary staged.
+    /// `None` while the watermark or the trim point is missing, or the
+    /// barrier is not known.
     ///
     /// Each replica enforces the watermark against its own barrier, at a
     /// moment no partition commit orders, so a peer can keep a segment that
     /// this replica removed. The peer then reads that segment from these
-    /// objects for as long as a committed offset needs it.
+    /// objects for as long as a committed offset needs it. A store that
+    /// rewinds a consumer can commit, and a peer apply it, before its offset
+    /// file is written here, so a staged store counts from its prepare on.
     pub(super) fn object_delete_bound(&self, committed_up_to: Option<u64>) -> Option<u64> {
         let bound = committed_up_to?.min(self.chain_trim_point()?);
-        match self.committed_offset_barrier() {
+        match self.staged_offset_barrier() {
             ConsumerBarrier::None => Some(bound),
             ConsumerBarrier::At(barrier) => Some(bound.min(barrier)),
             ConsumerBarrier::Unknown { .. } => None,
@@ -477,10 +480,11 @@ where
     /// segment the listing kept is queued once that bound passes it, to wait
     /// its grace period from `now`. When nothing is due and a listing
     /// stopped reading above the bound, the job lists again and reads on
-    /// from there, once nothing is kept or the bound reached that point.
-    /// After a delete that failed on a segment, and after
-    /// `DELETES_PER_SWEEP_TURN` deletes in a row,
-    /// that sweep goes first.
+    /// from there, once nothing is kept or the bound reached that point. It
+    /// also reads on from the lowest segment the full queue left out, once
+    /// the queue is at most half full. After a delete that failed on a
+    /// segment, and after `DELETES_PER_SWEEP_TURN` deletes in a row, that
+    /// sweep goes first.
     ///
     /// A replica that is not the primary drops what it queued and cancels
     /// the job it started, so a pass over a demoted replica is what stops
@@ -512,7 +516,12 @@ where
         let deletes = &mut self.object_deletes;
         let sweep_from = if deletes.swept() {
             deletes.kept.release(bound, now, &mut deletes.retired);
-            deletes.kept.resume_from(bound)
+            deletes
+                .kept
+                .resume_from(bound)
+                .into_iter()
+                .chain(deletes.retired.resweep_from())
+                .min()
         } else {
             Some(0)
         };
@@ -529,6 +538,7 @@ where
             let from = sweep_from?;
             self.object_deletes.sweep_before_retry = false;
             self.object_deletes.deletes_since_sweep = 0;
+            let left_out = self.object_deletes.retired.take_left_out(from);
             (
                 crate::ObjectDeleteWork::Sweep {
                     segment_starts: self.segment_start_offsets(),
@@ -536,7 +546,10 @@ where
                     keep_up_to,
                     from,
                 },
-                RunningObjectDelete::Sweep { committed_up_to },
+                RunningObjectDelete::Sweep {
+                    committed_up_to,
+                    left_out,
+                },
             )
         } else {
             let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
@@ -585,14 +598,15 @@ where
     ///
     /// A sweep queues the segments that [`crate::SweptObjects::ended_by`]
     /// proves gone, each with the end its object records, to wait their
-    /// grace period from `now`. It keeps the lowest of those it proves gone
-    /// only by this replica's trim point until the bound passes them. A
-    /// sweep that failed is repeated by a later
-    /// pass. A delete forgets the segments it removed, and the ones it
-    /// did not stay queued.
+    /// grace period from `now`. It keeps the lowest of the others that it
+    /// read up to this replica's trim point until the bound passes their
+    /// recorded ends. A sweep that failed is repeated by a later pass. A
+    /// delete forgets the segments it removed, and the ones it did not stay
+    /// queued.
     ///
-    /// A full successful turn with more segments due requests another pass
-    /// at the same bound, behind the other partitions on the shard.
+    /// A successful sweep, and a full successful turn of deletes, with more
+    /// segments due request another pass at the same bound, behind the
+    /// other partitions on the shard.
     pub fn finish_object_delete(
         &mut self,
         id: u64,
@@ -633,50 +647,18 @@ where
         let namespace_raw = self.namespace().inner();
         match (running, outcome) {
             (
-                RunningObjectDelete::Sweep { committed_up_to },
+                RunningObjectDelete::Sweep {
+                    committed_up_to, ..
+                },
                 Ok(crate::ObjectDeleteDone::Swept(Ok(swept))),
+            ) => return self.settle_sweep(committed_up_to, &swept, now),
+            (
+                RunningObjectDelete::Sweep { left_out, .. },
+                Ok(crate::ObjectDeleteDone::Swept(Err(error))),
             ) => {
-                // The watermark the pass came with only trails the one
-                // metadata holds now, so it never proves more than is true.
-                let segment_starts = self.segment_start_offsets();
-                let bound = self.object_delete_bound(committed_up_to);
-                let found = bound.map_or_default(|bound| swept.ended_by(&segment_starts, bound));
-                let trim_point = self.chain_trim_point();
-                // At the trim point the second listing finds what the first
-                // one queued, so nothing is left to keep.
-                let kept: Vec<(u64, u64)> = match trim_point {
-                    Some(trim_point) if bound != Some(trim_point) => {
-                        let queued: BTreeSet<u64> = found.iter().map(|(start, _)| *start).collect();
-                        swept
-                            .ended_by(&segment_starts, trim_point)
-                            .into_iter()
-                            .filter(|(start, _)| !queued.contains(start))
-                            .collect()
-                    }
-                    Some(_) | None => Vec::new(),
-                };
-                let deletes = &mut self.object_deletes;
-                for (start_offset, end_offset) in &found {
-                    deletes
-                        .retired
-                        .observe_range(*start_offset, *end_offset, now);
+                if let Some(left_out) = left_out {
+                    self.object_deletes.retired.leave_out(left_out);
                 }
-                let kept_count = kept.len();
-                deletes.kept.keep(kept, swept.unread_from);
-                if let Some(tenure) = &mut deletes.tenure {
-                    tenure.swept = true;
-                }
-                debug!(
-                    target: "partitions::iggy_partition",
-                    namespace_raw,
-                    listed = swept.listed.len(),
-                    queued = found.len(),
-                    kept = kept_count,
-                    unread_from = ?swept.unread_from,
-                    "listed the objects of the partition for the segments that are gone"
-                );
-            }
-            (RunningObjectDelete::Sweep { .. }, Ok(crate::ObjectDeleteDone::Swept(Err(error)))) => {
                 warn!(
                     target: "partitions::iggy_partition",
                     namespace_raw,
@@ -718,23 +700,79 @@ where
             // A cancelled job, or a result of the other kind of work, settles
             // nothing: the queue is as the job found it, and a sweep that did
             // not finish runs again.
-            (RunningObjectDelete::Sweep { .. } | RunningObjectDelete::Delete { .. }, _) => {}
+            (RunningObjectDelete::Sweep { left_out, .. }, _) => {
+                if let Some(left_out) = left_out {
+                    self.object_deletes.retired.leave_out(left_out);
+                }
+            }
+            (RunningObjectDelete::Delete { .. }, _) => {}
         }
         None
     }
 
-    /// Cancel the delete in flight when a consumer offset committed at
-    /// `committed_offset` lies below the bound the job deletes up to. Its
-    /// segments stay queued, and a later pass takes up those the bound
-    /// passes then.
+    /// Queue what a sweep that came with `committed_up_to` proved gone and
+    /// keep what it read above the bound. Returns the bound when more
+    /// segments are due, for the next pass to go on with.
+    fn settle_sweep(
+        &mut self,
+        committed_up_to: Option<u64>,
+        swept: &crate::SweptObjects,
+        now: IggyTimestamp,
+    ) -> Option<u64> {
+        // The watermark the pass came with only trails the one metadata
+        // holds now, so it never proves more than is true.
+        let segment_starts = self.segment_start_offsets();
+        let bound = self.object_delete_bound(committed_up_to);
+        let found = bound.map_or_default(|bound| swept.ended_by(&segment_starts, bound));
+        // A log that another replica sealed later can end past the trim
+        // point, over segments this replica still holds. It is kept until
+        // the bound passes its end, as the rest above the bound is.
+        let kept: Vec<(u64, u64)> = self.chain_trim_point().map_or_else(Vec::new, |trim_point| {
+            let queued: BTreeSet<u64> = found.iter().map(|(start, _)| *start).collect();
+            swept
+                .read_by(&segment_starts, trim_point)
+                .into_iter()
+                .filter(|(start, _)| !queued.contains(start))
+                .collect()
+        });
+        let deletes = &mut self.object_deletes;
+        let kept_count = kept.len();
+        deletes.kept.keep(kept, swept.unread_from);
+        for (start_offset, end_offset) in &found {
+            deletes
+                .retired
+                .observe_range(*start_offset, *end_offset, now);
+        }
+        if let Some(tenure) = &mut deletes.tenure {
+            tenure.swept = true;
+        }
+        debug!(
+            target: "partitions::iggy_partition",
+            namespace_raw = self.namespace().inner(),
+            listed = swept.listed.len(),
+            queued = found.len(),
+            kept = kept_count,
+            unread_from = ?swept.unread_from,
+            "listed the objects of the partition for the segments that are gone"
+        );
+        // A sweep that took a turn in a run of deletes hands the run back,
+        // as a full turn of deletes does.
+        bound.filter(|bound| self.due_retired_segments(now, *bound).next().is_some())
+    }
+
+    /// Cancel the delete in flight when the consumer offset that `offset`
+    /// reads, one that applied or that the primary staged, lies below the
+    /// bound the job deletes up to. Its segments stay queued, and a later
+    /// pass takes up those the bound passes then. `offset` is read only
+    /// while a delete runs.
     ///
     /// The bound and not the queued ends decide: the job deletes a `.log`
     /// object whose recorded end reaches up to the bound, and a log stored
     /// by another replica can end past the local segment it was queued as.
-    pub(super) fn stop_object_deletes_needed_after(&self, committed_offset: u64) {
+    pub(super) fn stop_object_deletes_needed_after(&self, offset: impl FnOnce() -> Option<u64>) {
         if let Some(running) = &self.object_deletes.running
             && let RunningObjectDelete::Delete { bound, .. } = &running.1
-            && *bound > committed_offset
+            && offset().is_some_and(|offset| *bound > offset)
         {
             // The job sends no request after this, but one it already sent
             // still lands.
