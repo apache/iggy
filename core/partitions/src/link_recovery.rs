@@ -1114,7 +1114,7 @@ where
                 config,
                 0,
                 staged,
-                &offsets.encode(),
+                &offsets.encode_with_anchors(&[]),
                 chain.as_deref(),
             )
             .await
