@@ -2280,8 +2280,9 @@ one that the rebuilt cluster lists otherwise. The first manifest of the rebuilt 
 peer reads drops the rest from the end of the shadow's log, and the shadow then follows the
 rebuilt cluster's manifests. The peer logs a warning that names the partition and how many
 segments it dropped. A consumer of the shadow that read the dropped messages does not see them
-again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset.
-Every replica keeps the end that the shadow's log had before the rewind, until the rebuilt
+again, and one whose offset passed them skips the rebuilt cluster's messages up to that offset,
+unless the lost cluster's nodes stored its position past the cutover: the shadow then takes the
+position that the recovery moved back, as above. Every replica keeps the end that the shadow's log had before the rewind, until the rebuilt
 cluster's manifests pass it, and keeps the offsets that its consumers committed below that end. A
 replica of the shadow partition that missed the rewind takes the shorter log, and those offsets,
 from a state transfer. A replica that restarts keeps those offsets as well, and one that stopped
