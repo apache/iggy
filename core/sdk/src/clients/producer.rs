@@ -2005,7 +2005,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::Instant;
+    use tokio::time::{Instant, sleep};
 
     async fn connected_producer() -> (Arc<FakeCluster>, IggyProducer) {
         let cluster = FakeCluster::new(1);
@@ -3134,24 +3134,21 @@ mod tests {
      {
         const RESOLVED_AFTER: Duration = Duration::from_secs(20);
         let (cluster, producer) = connected_producer().await;
-        let Answer::CommitBody(commit, body) = confirmation(0) else {
-            panic!("a confirmation carries a body");
-        };
         cluster.script(
             &endpoint(0),
             SEND_MESSAGES_CODE,
-            [
-                Answer::Silence,
-                Answer::LateCommitBody(RESOLVED_AFTER, commit, body),
-                Answer::Silence,
-            ],
+            [Answer::Silence, confirmation(0), Answer::Silence],
         );
         assert!(producer.send(vec![message(b"old")]).await.is_err());
+        cluster.hold(SEND_MESSAGES_CODE);
         let started = Instant::now();
 
-        let Err(IggyError::ProducerSendFailed { cause, .. }) =
-            producer.send(vec![message(b"new")]).await
-        else {
+        let (sent, ()) = tokio::join!(producer.send(vec![message(b"new")]), async {
+            sleep(RESOLVED_AFTER).await;
+            cluster.release(SEND_MESSAGES_CODE);
+        });
+
+        let Err(IggyError::ProducerSendFailed { cause, .. }) = sent else {
             panic!("the unanswered resend must fail");
         };
         let sends = cluster.received(SEND_MESSAGES_CODE);

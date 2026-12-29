@@ -123,37 +123,21 @@ pub(crate) struct PollProbe {
 
 impl ClientWrapper {
     pub(crate) fn operation_lineage(&self) -> Option<BinaryOperationLineage> {
-        match self {
-            Self::Iggy(client) => client.client.operation_lineage(),
-            Self::Http(_) => None,
-            Self::Tcp(client) => client.operation_lineage(),
-            Self::Quic(client) => client.operation_lineage(),
-            Self::WebSocket(client) => client.operation_lineage(),
-        }
+        self.driver()
+            .map(|driver| driver.session().operation_lineage())
     }
 
     /// The session state that every link of the client shares, with the lineage of its
     /// sign-in, which rises at each login and logout. HTTP keeps no session.
     pub(crate) fn session_lineage(&self) -> Option<(Arc<SessionOwner>, u64)> {
-        let session = match self {
-            Self::Iggy(client) => return client.client.session_lineage(),
-            Self::Http(_) => return None,
-            Self::Tcp(client) => client.driver.session(),
-            Self::Quic(client) => client.driver.session(),
-            Self::WebSocket(client) => client.driver.session(),
-        };
+        let session = self.driver()?.session();
         Some((Arc::clone(session), session.epoch().lineage))
     }
 
     /// The highest metadata op that a reply of the session showed. HTTP keeps no session.
     pub(crate) fn metadata_watermark(&self) -> u64 {
-        match self {
-            Self::Iggy(client) => client.client.metadata_watermark(),
-            Self::Http(_) => 0,
-            Self::Tcp(client) => client.driver.session().metadata_watermark(),
-            Self::Quic(client) => client.driver.session().metadata_watermark(),
-            Self::WebSocket(client) => client.driver.session().metadata_watermark(),
-        }
+        self.driver()
+            .map_or(0, |driver| driver.session().metadata_watermark())
     }
 
     /// Whether the requests of the client go over HTTP.
@@ -265,13 +249,8 @@ impl ClientWrapper {
 
     /// Monotonic count of topic incarnation changes observed in the binary route cache.
     pub(crate) fn route_incarnation_changes(&self) -> u64 {
-        match self {
-            Self::Iggy(client) => client.client.route_incarnation_changes(),
-            Self::Http(_) => 0,
-            Self::Tcp(client) => client.driver.incarnation_changes(),
-            Self::Quic(client) => client.driver.incarnation_changes(),
-            Self::WebSocket(client) => client.driver.incarnation_changes(),
-        }
+        self.driver()
+            .map_or(0, OperationDriver::incarnation_changes)
     }
 
     /// What the cached routes of the topic tell a send with `partitioning` about the partition
@@ -283,17 +262,9 @@ impl ClientWrapper {
         topic: &Identifier,
         partitioning: &Partitioning,
     ) -> Result<RoutedCount, IggyError> {
-        match self {
-            Self::Iggy(client) => client
-                .client
-                .routed_partition_count(stream, topic, partitioning),
-            Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Tcp(client) => Ok(client.routed_partition_count(stream, topic, partitioning)),
-            Self::Quic(client) => Ok(client.routed_partition_count(stream, topic, partitioning)),
-            Self::WebSocket(client) => {
-                Ok(client.routed_partition_count(stream, topic, partitioning))
-            }
-        }
+        self.driver()
+            .map(|driver| driver.routed_count(stream, topic, partitioning))
+            .ok_or(IggyError::FeatureUnavailable)
     }
 
     /// The identity of the topic of each name, `None` when there is no such topic.
@@ -399,13 +370,9 @@ impl ClientWrapper {
     pub(crate) fn deferred_group_state(
         &self,
     ) -> Result<std::sync::Arc<iggy_common::ConsumerGroupClientState>, IggyError> {
-        match self {
-            Self::Tcp(client) => Ok(client.consumer_group_state()),
-            Self::Quic(client) => Ok(client.consumer_group_state()),
-            Self::WebSocket(client) => Ok(client.consumer_group_state()),
-            Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Iggy(client) => client.client.deferred_group_state(),
-        }
+        self.driver()
+            .map(|driver| driver.session().consumer_group_state())
+            .ok_or(IggyError::FeatureUnavailable)
     }
 
     /// One `FetchMessages` (109) request for the `targets` of one readiness group, with the
@@ -545,30 +512,10 @@ impl ClientWrapper {
         topic: &Identifier,
         partitions: &[u32],
     ) -> Result<Vec<Vec<u32>>, IggyError> {
-        match self {
-            Self::Tcp(client) => {
-                client
-                    .driver
-                    .readiness_groups(stream, topic, partitions)
-                    .await
-            }
-            Self::Quic(client) => {
-                client
-                    .driver
-                    .readiness_groups(stream, topic, partitions)
-                    .await
-            }
-            Self::WebSocket(client) => {
-                client
-                    .driver
-                    .readiness_groups(stream, topic, partitions)
-                    .await
-            }
-            Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Iggy(client) => {
-                Box::pin(client.client.readiness_groups(stream, topic, partitions)).await
-            }
-        }
+        self.driver()
+            .ok_or(IggyError::FeatureUnavailable)?
+            .readiness_groups(stream, topic, partitions)
+            .await
     }
 
     pub(crate) async fn deferred_poll_partitions(
@@ -585,6 +532,17 @@ impl ClientWrapper {
             Self::Iggy(client) => {
                 Box::pin(client.client.deferred_poll_partitions(stream, topic, group)).await
             }
+        }
+    }
+
+    /// The driver of the binary transport, also below nested clients. HTTP has none.
+    fn driver(&self) -> Option<&OperationDriver> {
+        match self {
+            Self::Iggy(client) => client.client.driver(),
+            Self::Http(_) => None,
+            Self::Tcp(client) => Some(&client.driver),
+            Self::Quic(client) => Some(&client.driver),
+            Self::WebSocket(client) => Some(&client.driver),
         }
     }
 }

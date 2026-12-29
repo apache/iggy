@@ -503,13 +503,7 @@ impl IggyClient {
     /// [`TcpClient`]: crate::prelude::TcpClient
     /// [`ClientWrapper`]: enum@crate::prelude::ClientWrapper
     pub fn new(client: ClientWrapper) -> Self {
-        let client = Arc::new(client);
-        Self {
-            client,
-            partitioner: None,
-            encryptor: None,
-            heartbeat: Mutex::default(),
-        }
+        Self::create(client, None, None)
     }
 
     /// Creates a new `IggyClient` directly from a connection string.
@@ -615,9 +609,8 @@ impl IggyClient {
             info!("Client-side encryption is enabled.");
         }
 
-        let client = Arc::new(client);
         Self {
-            client,
+            client: Arc::new(client),
             partitioner,
             encryptor,
             heartbeat: Mutex::default(),

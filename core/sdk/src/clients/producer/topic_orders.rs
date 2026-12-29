@@ -240,13 +240,11 @@ impl ProducerCore {
         stream: &Arc<Identifier>,
         topic: &Arc<Identifier>,
     ) -> Result<Destination, IggyError> {
-        let numbers = [number_in_name(stream), number_in_name(topic)];
-        let [stream_number, topic_number] =
-            if numbers.iter().any(Option::is_some) && self.client.is_http() {
-                numbers
-            } else {
-                [None, None]
-            };
+        let (stream_number, topic_number) = if self.client.is_http() {
+            (number_in_name(stream), number_in_name(topic))
+        } else {
+            (None, None)
+        };
         Ok(Destination::new(
             numbered(stream, stream_number)?,
             numbered(topic, topic_number)?,

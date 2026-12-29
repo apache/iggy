@@ -99,8 +99,6 @@ pub enum Answer {
     /// The reply of a committed metadata request at this commit.
     Commit(u64),
     CommitBody(u64, Vec<u8>),
-    /// As `CommitBody`, sent this long after the request arrives.
-    LateCommitBody(Duration, u64, Vec<u8>),
     CommitRejected(u64, IggyError),
     /// A refusal with `StaleClient` from a replica that replaced its client
     /// table. The session stays.
@@ -395,14 +393,6 @@ impl FakeCluster {
                     Answer::Detached => refusal(request.request, &IggyError::StaleClient),
                     Answer::Commit(commit) => committed(&request, commit, None, &[]),
                     Answer::CommitBody(commit, body) => committed(&request, commit, None, &body),
-                    Answer::LateCommitBody(delay, commit, body) => {
-                        let replies = replies.clone();
-                        tokio::spawn(async move {
-                            sleep(delay).await;
-                            let _ = replies.send(committed(&request, commit, None, &body));
-                        });
-                        continue;
-                    }
                     Answer::CommitRejected(commit, error) => {
                         committed(&request, commit, Some(&error), &[])
                     }

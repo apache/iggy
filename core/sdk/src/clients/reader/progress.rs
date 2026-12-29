@@ -1427,11 +1427,7 @@ impl Progress {
     /// Lifts each block whose operation the client no longer retains, as after
     /// `abandon_operation`, which wakes no reader.
     pub(crate) fn unblock_abandoned(&self) {
-        let blocks = self.blocks();
-        if blocks.is_empty() {
-            return;
-        }
-        for (partition, operation) in blocks {
+        for (partition, operation) in self.blocks() {
             if !self.client.retains_operation(operation) {
                 self.unblock(partition, operation);
             }
