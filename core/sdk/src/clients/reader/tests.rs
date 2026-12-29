@@ -410,7 +410,12 @@ async fn given_a_store_in_flight_when_the_close_or_the_flush_is_dropped_should_e
         let dropped = if close {
             timeout(CANCEL_AFTER, fed.reader.close()).await.is_err()
         } else {
-            timeout(CANCEL_AFTER, fed.reader.flush()).await.is_err()
+            timeout(
+                CANCEL_AFTER,
+                fed.reader.flush_until(Instant::now() + CLOSE_BUDGET),
+            )
+            .await
+            .is_err()
         };
         sleep(CANCEL_AFTER).await;
 
@@ -444,7 +449,7 @@ async fn given_a_due_store_when_the_store_task_stops_should_start_no_flush() {
             1,
             true,
         );
-        committer.stop().await;
+        committer.stop().await.unwrap();
     }
 
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
@@ -892,15 +897,14 @@ async fn given_undelivered_batches_of_two_histories_when_closing_should_rewind_e
 const JOIN_OP: u64 = 5;
 
 /// A session change installs the owner again under a higher generation, so a seek before the
-/// first delivery of the new session names owner 0. The server binds owner 0 only under a
-/// metadata op at or after the installation.
+/// first delivery of the new session probes the installed owner and stores under it.
 #[tokio::test]
-async fn given_a_session_change_when_seeking_before_the_first_new_delivery_should_store_under_owner_0_at_the_session_watermark()
+async fn given_a_session_change_when_seeking_before_the_first_new_delivery_should_store_under_the_installed_owner_at_the_session_watermark()
  {
     let (sought, stores) = seek_after_a_session_change(CONTEXT.incarnation).await;
 
     sought.unwrap();
-    assert_eq!(stores, [(CONTEXT.incarnation, 0, JOIN_OP)]);
+    assert_eq!(stores, [(CONTEXT.incarnation, 2, JOIN_OP)]);
 }
 
 /// The history of the route must not take the place of the history of the delivered message,
@@ -944,11 +948,17 @@ async fn seek_after_a_session_change(
         )
         .await
         .unwrap();
-    cluster.install_owner(PartitionContext {
+    let installed = PartitionContext {
         incarnation: history,
         owner_generation: INSTALLED_OWNER,
         metadata_op: JOIN_OP,
-    });
+    };
+    cluster.install_owner(installed);
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], installed)],
+    );
     // A route read after the join carries at least its op.
     if let Some(route) = cluster.route.lock().unwrap().as_mut() {
         (route.incarnation, route.metadata_op) = (history, JOIN_OP);
@@ -1025,10 +1035,7 @@ async fn given_a_partition_that_a_rebalance_by_another_member_gave_when_seeking_
         assert_eq!(sought, Ok(()), "{start:?}");
         assert_eq!(
             histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-            [
-                (CONTEXT.incarnation, 0),
-                (CONTEXT.incarnation, INSTALLED_OWNER.owner_generation)
-            ],
+            [history(INSTALLED_OWNER)],
             "{start:?}"
         );
     }
@@ -1051,6 +1058,11 @@ async fn given_a_message_delivered_before_a_leave_when_seeking_after_the_return_
     fed.assign(&[PARTITION]);
     cluster.script(
         &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
         GET_CONSUMER_OFFSET_CODE,
         [lookup_answer(PARTITION, None)],
     );
@@ -1066,7 +1078,7 @@ async fn given_a_message_delivered_before_a_leave_when_seeking_after_the_return_
         .collect();
     assert_eq!(
         owners,
-        [0],
+        [CURRENT_OWNER.owner_generation],
         "another member can own the partition since the leave"
     );
 }
@@ -1140,6 +1152,11 @@ async fn given_a_skip_without_a_history_when_seeking_to_it_should_write_in_the_h
         fed.assign(&[PARTITION]);
         cluster.script(
             &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+        );
+        cluster.script(
+            &endpoint(PRIMARY),
             GET_CONSUMER_OFFSET_CODE,
             [lookup_answer(PARTITION, stored)],
         );
@@ -1155,7 +1172,7 @@ async fn given_a_skip_without_a_history_when_seeking_to_it_should_write_in_the_h
         assert_eq!(sought, Ok(()), "offset {offset}");
         assert_eq!(
             histories(&cluster, write),
-            [(CONTEXT.incarnation, 0)],
+            [history(CURRENT_OWNER)],
             "offset {offset}"
         );
     }
@@ -1229,11 +1246,18 @@ async fn given_a_session_change_when_closing_with_an_undecoded_start_without_a_h
     fed.assign(&[PARTITION]);
     fed.progress().see_owner(PARTITION, REPLACED_OWNER);
     fed.progress().lose_owners();
+    fed.progress()
+        .record_uncertain_read(PARTITION, SEEK_OFFSET..=SEEK_OFFSET + 1, 0);
     fed.progress().remember_undecoded(Checkpoint::new(
         PARTITION,
         SEEK_OFFSET,
         PartitionContext::default(),
     ));
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], INSTALLED_OWNER)],
+    );
     cluster.script(
         &endpoint(PRIMARY),
         GET_CONSUMER_OFFSET_CODE,
@@ -1250,7 +1274,10 @@ async fn given_a_session_change_when_closing_with_an_undecoded_start_without_a_h
             stores[0].header.owner_generation,
             stores[0].header.minimum_metadata_op
         ),
-        (0, INSTALLED_OWNER.metadata_op)
+        (
+            INSTALLED_OWNER.owner_generation,
+            INSTALLED_OWNER.metadata_op
+        )
     );
 }
 
@@ -1298,6 +1325,11 @@ async fn given_a_seek_store_on_the_wire_when_its_partition_leaves_before_the_ref
     let shared = Arc::clone(&fed.reader.shared);
     cluster.script(
         &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
+    );
+    cluster.script(
+        &endpoint(PRIMARY),
         GET_CONSUMER_OFFSET_CODE,
         [lookup_answer(PARTITION, None)],
     );
@@ -1329,7 +1361,7 @@ async fn given_a_seek_store_on_the_wire_when_its_partition_leaves_before_the_ref
         matches!(sought, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
         "{sought:?}"
     );
-    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 0);
+    assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
 }
 
 /// A partition that left during the read for the owner of its refused store starts a new
@@ -1410,10 +1442,7 @@ async fn given_a_refused_seek_store_when_its_read_for_the_owner_is_refused_for_n
         assert!(started.elapsed() > OPERATION_TIMEOUT, "{refusal}");
         assert_eq!(
             histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-            [
-                (CONTEXT.incarnation, 0),
-                (CONTEXT.incarnation, CURRENT_OWNER.owner_generation)
-            ],
+            [history(CURRENT_OWNER)],
             "{refusal}"
         );
     }
@@ -1454,16 +1483,13 @@ async fn given_a_caller_deadline_when_the_read_for_the_owner_of_a_refused_seek_s
     )
     .await;
 
-    assert!(
-        matches!(sought, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotAccepted));
     assert!(
         (CALLER_BUDGET..OPERATION_TIMEOUT).contains(&started.elapsed()),
         "the seek took {:?}",
         started.elapsed()
     );
-    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }
 
 /// A seek that finishes in the background writes outside the close, so the close start ends
@@ -1508,7 +1534,7 @@ async fn given_a_dropped_seek_whose_read_for_the_owner_is_refused_for_now_when_c
         "the close waited {:?} for the read",
         started.elapsed()
     );
-    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
 }
 
 /// The read for the owner takes only the context of its reply, so a message there that does
@@ -1544,10 +1570,10 @@ async fn given_a_refused_seek_store_when_its_read_for_the_owner_holds_a_message_
     assert_eq!(sought, Ok(()));
     assert_eq!(
         histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-        [(CONTEXT.incarnation, 0), history(CURRENT_OWNER)]
+        [history(CURRENT_OWNER)]
     );
     assert_eq!(
-        cluster.received(STORE_CONSUMER_OFFSET_CODE)[1]
+        cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
             .header
             .minimum_metadata_op,
         CURRENT_OWNER.metadata_op
@@ -1670,7 +1696,7 @@ async fn given_auto_commit_when_a_store_of_the_last_flush_is_refused_as_not_owne
         [polled_answer_in(PARTITION, &[], CURRENT_OWNER)],
     );
 
-    let flushed = fed.reader.flush().await;
+    let flushed = fed.reader.flush_until(Instant::now() + CLOSE_BUDGET).await;
 
     assert_eq!(flushed, Ok(()));
     assert_eq!(
@@ -1950,6 +1976,8 @@ async fn given_a_message_that_does_not_decode_when_reading_should_return_its_pre
             error: IggyError::CannotDecryptData,
             skip: Some(skip),
             offset: None,
+            first_missing: None,
+            revoked: false,
             record: None,
             lost: None,
         },
@@ -2009,6 +2037,21 @@ fn given_a_lost_range_when_displaying_a_read_error_should_print_its_first_and_la
             BATCH.start(),
             BATCH.end()
         )
+    );
+}
+
+#[test]
+fn given_a_revoked_read_error_with_first_missing_when_displaying_should_include_both() {
+    let mut error = ReadError::new(Some(PARTITION), IggyError::FetchProgressUncertain(0));
+    error.revoked = true;
+    error.first_missing = Some(42);
+
+    let rendered = error.to_string();
+    assert!(rendered.contains("revoked assignment"), "{rendered}");
+    assert!(rendered.contains("first missing offset: 42"), "{rendered}");
+    assert!(
+        !rendered.contains("may have advanced the stored offset"),
+        "{rendered}"
     );
 }
 
@@ -2352,3 +2395,5 @@ fn histories(cluster: &FakeCluster, code: u32) -> Vec<(u64, u64)> {
 fn history(context: PartitionContext) -> (u64, u64) {
     (context.incarnation, context.owner_generation)
 }
+
+mod ownership;

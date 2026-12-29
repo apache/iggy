@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::super::retention::seed_consumer_offset;
 use super::*;
 use iggy_common::PollingStrategy;
 use std::collections::BTreeSet;
@@ -222,16 +223,17 @@ async fn given_segments_of_both_shapes_when_walking_them_for_a_transfer_should_t
 
     let mut walked = Vec::new();
     for (bytes, (start_offset, ..)) in files.iter().zip(MIXED_SEGMENTS) {
-        let (stats, _) = crate::state_transfer::walk_segment_payload(start_offset, bytes, true)
-            .await
-            .unwrap();
+        let (stats, _, _) =
+            crate::state_transfer::walk_segment_payload(start_offset, bytes, true, false)
+                .await
+                .unwrap();
         walked.push((start_offset, stats.end_offset, stats.holds_placed));
     }
 
     assert_eq!(walked, MIXED_SEGMENTS);
     // A partition that keeps no long-term log holds no placed segment.
     assert!(
-        crate::state_transfer::walk_segment_payload(0, &files[0], false)
+        crate::state_transfer::walk_segment_payload(0, &files[0], false, false)
             .await
             .is_err()
     );
@@ -707,10 +709,7 @@ async fn long_term_primary_with_a_stalled_consumer() -> (
             .unwrap();
         Box::pin(commit_long_term_request(&mut partition, command, false)).await;
     }
-    partition.consumer_offsets.borrow_mut().insert(
-        1,
-        ConsumerOffset::new(ConsumerKind::Consumer, 1, 0, String::new()),
-    );
+    seed_consumer_offset(&partition, 1, 0);
     (directory, partition, whole)
 }
 

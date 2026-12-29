@@ -335,11 +335,14 @@ final class FakeVSRServer: @unchecked Sendable {
         return writer.bytes
     }
 
-    /// A topic with three partitions, 0 to 2, under `contexts`.
+    /// A topic with `contexts.count` partitions, 0 to `contexts.count - 1`, under `contexts`.
     static func topicBody(contexts: [PartitionContext]) -> [UInt8] {
-        precondition(contexts.count == 3, "the golden topic header names three partitions")
+        var header = GoldenFixture.shared.bytes("response.topic_header")
+        header.withUnsafeMutableBytes { buffer in
+            buffer.storeBytes(of: UInt32(contexts.count).littleEndian, toByteOffset: 12, as: UInt32.self)
+        }
         var writer = ByteWriter()
-        writer.write(GoldenFixture.shared.bytes("response.topic_header"))
+        writer.write(header)
         for (id, context) in contexts.enumerated() {
             writer.write(UInt32(id))
             writer.write(UInt64(0))

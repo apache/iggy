@@ -19,6 +19,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Iggy.Contracts.Auth;
 using Apache.Iggy.Encryption;
@@ -489,6 +490,33 @@ internal static class TcpContracts
         BinaryPrimitives.WriteUInt64LittleEndian(bytes[1..PollingStrategySize], pollingStrategy.Value);
     }
 
+    [ThreadStatic]
+    private static XxHash3? s_batchHasher;
+
+    [ThreadStatic]
+    private static byte[]? s_idBlock;
+
+    [ThreadStatic]
+    private static int s_idBlockOffset;
+
+    private const int IdBlockBytes = 256 * 16;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static UInt128 NextMessageId()
+    {
+        var block = s_idBlock;
+        var offset = s_idBlockOffset;
+        if (block is null || offset >= block.Length)
+        {
+            block ??= s_idBlock = new byte[IdBlockBytes];
+            Random.Shared.NextBytes(block);
+            offset = 0;
+        }
+        var id = BinaryPrimitives.ReadUInt128LittleEndian(block.AsSpan(offset, 16));
+        s_idBlockOffset = offset + 16;
+        return id == 0 ? UInt128.One : id;
+    }
+
     /// <summary>
     ///     Encodes a SendMessages body: routing metadata followed by one canonical batch record
     ///     (a 256-byte batch header plus per-message frames). The server stamps
@@ -513,15 +541,18 @@ internal static class TcpContracts
 
         // The producer owns message ids: a zero id is minted before the frame checksum covers it.
         var originTimestamp = ulong.MaxValue;
-        Span<byte> idBytes = stackalloc byte[16];
-        foreach (var message in messages)
+        for (var i = 0; i < messages.Length; i++)
         {
-            if (message.Header.Id == 0)
+            var message = messages[i];
+            var hdr = message.Header;
+            if (hdr.Id == 0)
             {
-                Random.Shared.NextBytes(idBytes);
-                message.Header = message.Header with { Id = BinaryPrimitives.ReadUInt128LittleEndian(idBytes) };
+                message.Header = hdr with { Id = NextMessageId() };
             }
-            originTimestamp = Math.Min(originTimestamp, message.Header.OriginTimestamp);
+            if (hdr.OriginTimestamp < originTimestamp)
+            {
+                originTimestamp = hdr.OriginTimestamp;
+            }
         }
 
         var batchStart = position;
@@ -533,10 +564,15 @@ internal static class TcpContracts
         // One scratch buffer reused across the batch (grown on demand). Holds plaintext headers, so it is
         // returned cleared on every path, including a mid-batch throw from the encryptor or header serialization.
         byte[]? headerScratch = null;
+        ulong[]? rentedChecksums = messages.Length > 128 ? ArrayPool<ulong>.Shared.Rent(messages.Length) : null;
+        Span<ulong> frameChecksums = rentedChecksums is not null
+            ? rentedChecksums.AsSpan(0, messages.Length)
+            : stackalloc ulong[messages.Length];
         try
         {
-            foreach (var message in messages)
+            for (var i = 0; i < messages.Length; i++)
             {
+                var message = messages[i];
                 var header = message.Header;
                 var timestampDelta = header.OriginTimestamp - originTimestamp;
                 if (timestampDelta > uint.MaxValue)
@@ -552,8 +588,9 @@ internal static class TcpContracts
                 int payloadLength;
                 if (encryptor is null)
                 {
-                    payloadLength = message.Payload.Length;
-                    message.Payload.Span.CopyTo(bytes[payloadStart..(payloadStart + payloadLength)]);
+                    var payloadSpan = message.Payload.Span;
+                    payloadLength = payloadSpan.Length;
+                    payloadSpan.CopyTo(bytes.Slice(payloadStart, payloadLength));
                 }
                 else
                 {
@@ -574,7 +611,7 @@ internal static class TcpContracts
                     if (encryptor is null)
                     {
                         headersLength = plainHeadersLength;
-                        Span<byte> headersDestination = bytes[headersStart..(headersStart + headersLength)];
+                        Span<byte> headersDestination = bytes.Slice(headersStart, headersLength);
                         if (rawHeaders.IsEmpty)
                         {
                             WriteHeadersTo(headersDestination, message.UserHeaders!);
@@ -611,35 +648,39 @@ internal static class TcpContracts
                     }
                 }
 
-                BinaryPrimitives.WriteUInt128LittleEndian(bytes[(frameStart + 8)..(frameStart + 24)], header.Id);
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes[(frameStart + 24)..(frameStart + 28)], offsetDelta);
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes[(frameStart + 28)..(frameStart + 32)],
-                    (uint)timestampDelta);
-                BinaryPrimitives.WriteInt32LittleEndian(bytes[(frameStart + 32)..(frameStart + 36)], headersLength);
-                BinaryPrimitives.WriteInt32LittleEndian(bytes[(frameStart + 36)..(frameStart + 40)], payloadLength);
+                BinaryPrimitives.WriteUInt128LittleEndian(bytes.Slice(frameStart + 8, 16), header.Id);
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.Slice(frameStart + 24, 4), offsetDelta);
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.Slice(frameStart + 28, 4), (uint)timestampDelta);
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.Slice(frameStart + 32, 4), headersLength);
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.Slice(frameStart + 36, 4), payloadLength);
                 // Reserved must be zero on the wire. The server rejects non-zero values.
-                BinaryPrimitives.WriteUInt64LittleEndian(bytes[(frameStart + 40)..(frameStart + 48)], 0);
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(frameStart + 40, 8), 0);
 
                 position = headersStart + headersLength;
-                var frameChecksum = XxHash3.HashToUInt64(bytes[(frameStart + 8)..position]);
-                BinaryPrimitives.WriteUInt64LittleEndian(bytes[frameStart..(frameStart + 8)], frameChecksum);
+                var frameChecksum = XxHash3.HashToUInt64(bytes.Slice(frameStart + 8, position - (frameStart + 8)));
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(frameStart, 8), frameChecksum);
+                frameChecksums[i] = frameChecksum;
                 offsetDelta++;
             }
+
+            var batchLength = (ulong)(BatchWireFormat.BATCH_HEADER_SIZE + (position - blobStart));
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(batchStart + 24, 8), originTimestamp);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(batchStart + 32, 8), batchLength);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.Slice(batchStart + 48, 4), (uint)messages.Length);
+            var batchChecksum = CalculateBatchChecksum(bytes, batchStart, frameChecksums);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.Slice(batchStart + 40, 8), batchChecksum);
         }
         finally
         {
+            if (rentedChecksums is not null)
+            {
+                ArrayPool<ulong>.Shared.Return(rentedChecksums);
+            }
             if (headerScratch is not null)
             {
                 ArrayPool<byte>.Shared.Return(headerScratch, true);
             }
         }
-
-        var batchLength = (ulong)(BatchWireFormat.BATCH_HEADER_SIZE + (position - blobStart));
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes[(batchStart + 24)..(batchStart + 32)], originTimestamp);
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes[(batchStart + 32)..(batchStart + 40)], batchLength);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes[(batchStart + 48)..(batchStart + 52)], (uint)messages.Length);
-        var batchChecksum = CalculateBatchChecksum(bytes, batchStart, blobStart, position);
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes[(batchStart + 40)..(batchStart + 48)], batchChecksum);
 
         return position;
     }
@@ -649,18 +690,25 @@ internal static class TcpContracts
     ///     8-byte checksum field in message order. Bodies are bound transitively through the
     ///     per-frame checksums. The header fields must already be backpatched into <paramref name="bytes" />.
     /// </summary>
-    private static ulong CalculateBatchChecksum(ReadOnlySpan<byte> bytes, int batchStart, int blobStart, int blobEnd)
+    private static ulong CalculateBatchChecksum(ReadOnlySpan<byte> bytes, int batchStart,
+        ReadOnlySpan<ulong> frameChecksums)
     {
-        var hasher = new XxHash3();
+        var hasher = s_batchHasher ??= new XxHash3();
+        hasher.Reset();
         hasher.Append(bytes.Slice(batchStart, 40));
         hasher.Append(bytes.Slice(batchStart + 48, 4));
-        var cursor = blobStart;
-        while (cursor < blobEnd)
+        if (BitConverter.IsLittleEndian)
         {
-            hasher.Append(bytes.Slice(cursor, 8));
-            var headersLength = BinaryPrimitives.ReadInt32LittleEndian(bytes[(cursor + 32)..(cursor + 36)]);
-            var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(bytes[(cursor + 36)..(cursor + 40)]);
-            cursor += BatchWireFormat.FRAME_HEADER_SIZE + payloadLength + headersLength;
+            hasher.Append(MemoryMarshal.AsBytes(frameChecksums));
+        }
+        else
+        {
+            Span<byte> le = stackalloc byte[8];
+            for (var i = 0; i < frameChecksums.Length; i++)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(le, frameChecksums[i]);
+                hasher.Append(le);
+            }
         }
 
         return hasher.GetCurrentHashAsUInt64();

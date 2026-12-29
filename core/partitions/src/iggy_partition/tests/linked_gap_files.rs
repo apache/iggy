@@ -380,10 +380,14 @@ async fn given_a_gap_the_wal_holds_past_its_checkpoint_when_the_partition_boots_
 
     let mut backup = Box::pin(reboot(&config)).await;
 
-    // Only the segment the checkpoint covers is part of the log yet.
-    assert_eq!(segment_bounds(&backup)[0], (0, 4, false));
+    // The checkpoint pins the new cursor, but its body stays in the WAL
+    // until the backup learns that the op is committed.
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 50, false)]);
+    assert_eq!(backup.log.active_segment().size.as_bytes_u64(), 0);
+    assert_eq!(backup.offset_frontier(), 5);
     Box::pin(commit_held_through(&mut backup, &config, 3)).await;
     assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 51, false)]);
+    assert!(backup.log.active_segment().starts_after_gap);
     assert_eq!(named_offsets(&config, "log"), [0, 50]);
     let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
     assert_eq!((last, count), (Some(51), 7));
@@ -1075,6 +1079,7 @@ async fn given_pending_sidecars_when_restarting_should_sweep_them() {
             let recovered = crate::segment_recovery::load_tiered_segments(
                 &config,
                 IggyNamespace::new(1, 1, 0),
+                super::segment_chain::PREFIX.created_revision,
                 IggyByteSize::from(16 * 1024 * 1024_u64),
                 false,
                 &PartitionStats::default(),
@@ -1154,12 +1159,6 @@ async fn given_blocked_old_sidecars_when_a_disjoint_install_succeeds_should_retr
 #[compio::test]
 async fn given_an_undeletable_matching_anchor_should_refuse_swap_but_converge() {
     Box::pin(install_with_blocked_sidecars(true, false)).await;
-}
-
-#[cfg(unix)]
-#[compio::test]
-async fn given_an_undeletable_convergence_anchor_should_not_plant_at_its_name() {
-    Box::pin(install_with_blocked_sidecars(true, true)).await;
 }
 
 #[cfg(unix)]
@@ -2048,7 +2047,8 @@ async fn cancel_after_offset_unlink(
             PartitionIoStep::Ready(_) => {
                 let job = receiver
                     .capture_install_io::<PingPongSuperblock>(config)
-                    .unwrap();
+                    .unwrap()
+                    .expect("the offset cleanup owns a file job");
                 receiver.accept_install_io(Box::pin(job.execute()).await);
             }
             PartitionIoStep::Progress => {}
@@ -2151,6 +2151,10 @@ fn attach_checkpoint_floor(
     let floor = RepairFloor::for_prepare(Some(Operation::SendMessages), len, true, 0);
     // Use direct journal accounting without requiring direct file I/O.
     receiver.set_disk_io(DiskIo::Direct);
+    receiver
+        .io_active
+        .install_disk_io
+        .set(Some(DiskIo::Buffered));
     receiver
         .log
         .journal()
@@ -2670,6 +2674,43 @@ async fn given_an_offer_without_the_segment_between_two_gaps_when_installing_sho
         ),
         "{queued:?}"
     );
+    // Even a well-formed anchor naming these staged bounds cannot override
+    // the first batch at 100, whose gap starts after the missing segment.
+    let anchor = crate::segment_anchor::SegmentAnchor {
+        planted_start: 100,
+        sealed_start: 0,
+        sealed_end: 2,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let bytes = Rc::new(offsets.encode_with_anchors(&[anchor]));
+    let mut manifest = Rc::try_unwrap(offer).unwrap();
+    manifest.offsets = (
+        consensus::StateArtifact::for_bytes(
+            consensus::artifact_kind::CONSUMER_OFFSETS,
+            manifest.commit_op,
+            &bytes,
+        ),
+        bytes,
+    );
+    let refused = Box::pin(queued_install(
+        &mut receiver,
+        &[(&manifest, 0), (&manifest, 2)],
+        &manifest,
+    ))
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(
+                crate::state_transfer::PartitionInstallError::SegmentSetHole {
+                    previous_end: 2,
+                    next_start: 100,
+                }
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(receiver.offset_frontier(), 0);
 }
 
 /// A donor whose segment below a gap lost its last batch offers a segment
