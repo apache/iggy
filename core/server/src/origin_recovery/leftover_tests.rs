@@ -610,3 +610,48 @@ async fn given_a_tombstoned_pinned_topic_with_an_object_of_its_plan_gone_when_re
         "{refused:?}"
     );
 }
+
+/// The attempt that won the record ran a build that stages no report, and
+/// its report names no moved positions. The retry still returns that report.
+#[compio::test]
+async fn given_a_won_report_that_names_no_moved_positions_when_retrying_should_return_it() {
+    let store = retired_store(topic(TopicGeoMode::Geo).key.partition_prefix(0), false).await;
+    let (_, partition) = recover(&store, TopicGeoMode::Geo).await;
+    let recovery = OriginRecovery {
+        retired_cluster_uid: RETIRED,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        origin: "dc-a".to_owned(),
+    };
+    let mut published = serde_json::to_value(RecoveryReport {
+        retired_cluster_uid: format!("{RETIRED:032x}"),
+        successor_cluster_uid: format!("{SUCCESSOR:032x}"),
+        recovered_at: NOW,
+        adopt_unproven: true,
+        accept_link_loss: false,
+        skipped_objects: Vec::new(),
+        partitions: vec![partition],
+        linked_partitions: Vec::new(),
+    })
+    .unwrap();
+    let _: Option<serde_json::Value> = published["partitions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("positions_moved_back");
+    put(
+        &store,
+        &layout().recovery_report_key(RETIRED),
+        serde_json::to_vec(&published).unwrap(),
+        UserMetadata::default(),
+    )
+    .await;
+
+    let report = recovery
+        .publish_won_report(&store, &layout(), SUCCESSOR)
+        .await
+        .unwrap()
+        .expect("the retry returns the report of the attempt that won");
+
+    assert_eq!(report.partitions.len(), 1);
+    assert_eq!(report.partitions[0].positions_moved_back, 0);
+}

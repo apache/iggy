@@ -434,9 +434,9 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds include revisions 22, 23 and 26. Server 0.10.1-edge.17 uses revision 27. Server 0.10.1-edge.19 uses revision 29. Check the build identity before selecting a restart path.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds include revisions 22, 23 and 26. Server 0.10.1-edge.17 builds include revisions 27 and 28. Server 0.10.1-edge.19 uses revision 30. Check the build identity before selecting a restart path.
 
-No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22, 23, 26, 27 and 29 use the storage formats below.
+No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13. Revisions 22, 23, 26, 27, 28 and 30 use the storage formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
@@ -447,7 +447,7 @@ No build uses revision 11. It was reserved for the `geo_link` change, which land
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the latest record of every segment, with the offer's `commit_op` as its frontier |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
-Revision 29 keeps the artifact formats of revision 27. The command that moves a shadow partition to a newer peer manifest can name the cluster that wrote it and can drop segments from the end of the shadow's log, when an origin recovery replaced them. Revision 27 refuses such a command. After such a drop, the state of the shadow's peer manifests in kind 3 leads the committed manifest with the magic `IGGYPMR1` and the end of the log before the drop, a little-endian u64, until a later manifest reaches that end. Revision 27 cannot restore that state. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-29).
+Revision 30 branches from revision 28 and keeps its artifact formats. The command that moves a shadow partition to a newer peer manifest can name the cluster that wrote it and can drop segments from the end of the shadow's log, when an origin recovery replaced them. Revision 28 refuses such a command. After such a drop, the state of the shadow's peer manifests in kind 3 leads the committed manifest with the magic `IGGYPMR1` and the end of the log before the drop, a little-endian u64, until a later manifest reaches that end. Revision 28 cannot restore that state. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-28-to-30).
 
 Revision 26 branches from revision 23. A `SegmentDelete` reply of kind 3 identifies a sealed segment ending at zero. A `Resolved` reply with offset zero still identifies an empty result.
 
@@ -461,6 +461,8 @@ A replicated `TruncatePartition` body has four valid suffix encodings after its 
 | 9 | History guard followed by byte `1` | Requires offset zero and the matching partition history |
 
 Unmarked client truncates at zero replay as no-ops. A guarded retention truncate at zero still covers the first offset. Other suffix lengths or marker values fail decoding. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-26).
+
+Revision 28 sets bit 15 of the row count in `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS`. Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is full. A `Forget` note removes a confirmed ended position. Partition transfer uses `GeoPositions` snapshot version 3 when it carries forgotten records. New replica prepares for `StoreConsumerOffset` and `DeleteConsumerOffset` prefix the request with `0xff` before appending the owner generation. At commit a store clears a stale base when the requested offset matches it, and a delete resets the adopted position. Unmarked operations keep their original replay rules. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-28).
 
 Revision 27 adds the batch seal to the prepare identity. The transfer formats stay the same. Earlier builds cannot replay sealed message prepares. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27).
 

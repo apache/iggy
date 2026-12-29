@@ -25,14 +25,14 @@
 //! it is the caught-up metadata primary, and then:
 //!
 //! 1. Reads the retired cluster's live geo topic objects, its manifests, the
-//!    long-term segments it stored after them and the indexes of its
-//!    self-describing fresh objects, and plans each partition, see
-//!    [`partitions::plan_partition`]. For a `geo_link` partition it walks
-//!    the store's segments and asks every linked peer, and every peer that
-//!    the store records as a puller of the topic, where its shadow ends.
-//!    Nothing is written before every partition is planned and every such
-//!    peer answered, and a topic object under the root that does not decode
-//!    stops the recovery.
+//!    long-term segments it stored after them, the indexes of its
+//!    self-describing fresh objects and the positions its consumers stored,
+//!    and plans each partition, see [`partitions::plan_partition`]. For a
+//!    `geo_link` partition it walks the store's segments and asks every
+//!    linked peer, and every peer that the store records as a puller of the
+//!    topic, where its shadow ends. Nothing is written before every
+//!    partition is planned and every such peer answered, and a topic object
+//!    under the root that does not decode stops the recovery.
 //! 2. Pulls the tail of each `geo_link` partition and stores it in pages
 //!    with its plan, one partition after the other, so it holds one page of
 //!    one tail at a time, and asks the peers again meanwhile so that their
@@ -86,7 +86,7 @@ use iggy_common::{
     IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
 };
 use iggy_object_store::{
-    KeyLayout, LongTermKey, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore,
+    GeoLog, KeyLayout, LongTermKey, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore,
     ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, PutOutcome,
     RecoveredCutover, RecoveryRead, RecoveryRecord, SegmentKey, SegmentObject, StoreIdentity,
     TopicCompression, TopicGeoMode, TopicKey, TopicObject, TopicObjectError, TopicRead, TopicState,
@@ -100,7 +100,8 @@ use metadata::stm::stream::StreamsInner;
 use partitions::{
     DropReason, FreshScan, LeftReason, LinkRecoveryPlan, PartitionRecovery, RecoveryPlanError,
     SkipReason, StopReason, StoreWalk, StoredRecoveryPlan, TailPageWriter, list_topic_keys,
-    plan_partition, read_claim, scan_fresh_objects, take_leftover_segments, walk_stored_segments,
+    plan_partition, read_claim, read_own_positions, scan_fresh_objects, take_leftover_segments,
+    walk_stored_segments,
 };
 use serde::{Deserialize, Serialize};
 use shard::peer_links::PeerLinks;
@@ -361,6 +362,11 @@ pub struct PartitionReport {
     /// The long-term segments above the manifest's floor that did not, whose
     /// objects are still in the store.
     pub segments_left: Vec<SegmentLeftReport>,
+    /// How many consumers had stored an offset past the cutover, and go on
+    /// from the cutover. A build from before consumer positions came back
+    /// wrote no such field.
+    #[serde(default)]
+    pub positions_moved_back: usize,
     /// `geo` or `geo_tiered`, as the topic object last named it.
     pub geo_mode: String,
     /// The retired cluster may have committed messages past the cutover
@@ -539,21 +545,11 @@ impl OriginRecovery {
         let claimed_at = self.claimed_at(store, layout).await?;
         let scan = scan_fresh_objects(store, layout, self.retired_cluster_uid).await?;
         let pullers = self.peers_to_ask((store, layout), links, topics).await?;
-        let mut recoveries = Vec::new();
         // Plan all placed (non-geo_link) partitions first while nothing is
         // written and no peer catch-up fence clock has started.
-        for topic in topics {
-            if pullers.contains_key(&topic.key) {
-                continue;
-            }
-            for partition_id in 0..u64::from(topic.partition_count) {
-                let prefix = topic.key.partition_prefix(partition_id);
-                recoveries.push(
-                    self.plan_placed((store, layout), claimed_at, &scan, prefix)
-                        .await?,
-                );
-            }
-        }
+        let recoveries = self
+            .plan_all_placed((store, layout), claimed_at, &scan, topics, &pullers)
+            .await?;
         let mut renewal = FenceRenewal::empty();
         let probed = self
             .probe_all_linked(
@@ -614,6 +610,48 @@ impl OriginRecovery {
         .await?;
         renewal.mark_all_asked(asked_again_at);
         Ok((Some(report), renewal))
+    }
+
+    /// Plans every partition of `topics` that `pullers` does not name, and
+    /// gives each plan the positions that the retired cluster's consumers
+    /// stored in it.
+    async fn plan_all_placed<S: ObjectStore>(
+        &self,
+        (store, layout): (&S, &KeyLayout),
+        claimed_at: SystemTime,
+        scan: &FreshScan,
+        topics: &[RetiredTopic],
+        pullers: &BTreeMap<TopicKey, Vec<String>>,
+    ) -> Result<Vec<PartitionRecovery>, OriginRecoveryError> {
+        let mut positions = read_own_positions(store, layout, &self.origin).await?;
+        let mut recoveries = Vec::new();
+        for topic in topics {
+            if pullers.contains_key(&topic.key) {
+                continue;
+            }
+            let mut stored = positions
+                .remove(&GeoLog {
+                    origin: self.origin.clone(),
+                    stream_id: topic.key.stream_id,
+                    topic_id: topic.key.topic_id,
+                    created_revision: topic.key.created_revision,
+                })
+                .unwrap_or_default();
+            for partition_id in 0..u64::from(topic.partition_count) {
+                let prefix = topic.key.partition_prefix(partition_id);
+                let mut recovery = self
+                    .plan_placed((store, layout), claimed_at, scan, prefix)
+                    .await?;
+                if let Some(holders) = u32::try_from(partition_id)
+                    .ok()
+                    .and_then(|partition_id| stored.remove(&partition_id))
+                {
+                    recovery.take_positions(holders);
+                }
+                recoveries.push(recovery);
+            }
+        }
+        Ok(recoveries)
     }
 
     async fn probe_all_linked<S: ObjectStore>(
@@ -1754,6 +1792,7 @@ impl PartitionReport {
                     reason: left_reason(&left.reason),
                 })
                 .collect(),
+            positions_moved_back: recovery.positions_moved_back,
             geo_mode: match geo_mode {
                 TopicGeoMode::Geo => "geo",
                 TopicGeoMode::GeoTiered => "geo_tiered",

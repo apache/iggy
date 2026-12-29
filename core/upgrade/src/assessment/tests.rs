@@ -1247,8 +1247,8 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
         &[4, 11, 12, 13, 14, 15][..],
     );
     let candidate = (
-        ReleaseKey::parse("0.10.1-edge.19", 29).unwrap(),
-        "edge_19_wire_29",
+        ReleaseKey::parse("0.10.1-edge.19", 30).unwrap(),
+        "edge_19_wire_30",
         crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
         &[4, 11, 12, 13, 14, 15, 16][..],
     );
@@ -1344,10 +1344,10 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
 }
 
 #[test]
-fn given_wire_27_when_upgrading_should_only_offer_a_restart_from_published_edge_16() {
+fn given_wire_28_when_upgrading_should_only_offer_a_restart_from_published_edge_16() {
     let matrix = compiled_matrix().unwrap();
     let source = ReleaseKey::parse("0.10.1-edge.16", 22).unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.17", 28).unwrap();
     let mut upgrades = matrix
         .steps()
         .iter()
@@ -1362,13 +1362,15 @@ fn given_wire_27_when_upgrading_should_only_offer_a_restart_from_published_edge_
     assert_eq!(
         evidence,
         &[
-            "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks"
+            "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks"
         ]
     );
     assert!(upgrades.next().is_none());
     let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
     assert_eq!(matrix.routes(&source, &target, &profile).feasible.len(), 1);
     assert_eq!(matrix.routes(&target, &source, &profile).feasible, []);
+    let wire_27 = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
+    assert_eq!(matrix.routes(&wire_27, &target, &profile).feasible, []);
     profile.activation_level = ActivationLevel(2);
     assert_eq!(matrix.routes(&source, &target, &profile).feasible, []);
 }

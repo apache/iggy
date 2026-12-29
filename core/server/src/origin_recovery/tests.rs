@@ -337,11 +337,13 @@ fn given_more_empty_plans_than_one_request_names_when_storing_the_plans_should_d
             manifest: None,
             proven_end: 0,
             batches: Vec::new(),
+            positions: BTreeMap::new(),
         },
         dropped: Vec::new(),
         conflict_at: None,
         taken_back: 0,
         left: Vec::new(),
+        positions_moved_back: 0,
     };
     let partitions = u64::try_from(MAX_KEYS_PER_REQUEST).unwrap() + 1;
     let recoveries: Vec<_> = (0..partitions).map(empty).collect();

@@ -129,7 +129,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             crate::peer_manifests::REWOUND_SNAPSHOT_MAGIC,
         ),
         (
-            29,
+            30,
             *b"ICO1",
             8,
             9,

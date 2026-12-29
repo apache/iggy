@@ -60,6 +60,8 @@ export class DeserializeError extends Error {
    * reply, the partition history and owner that served them.
    */
   context?: PartitionContext;
+  /** @internal Message count declared in the poll response header before record decode failed. */
+  count?: number;
 
   constructor(message: string, options?: DeserializeErrorOptions) {
     super(message, options?.cause === undefined ? undefined : { cause: options.cause });

@@ -94,9 +94,9 @@ pub use manifest::{ManifestError, ManifestSegment, ManifestWriter, PartitionMani
 pub use memory::{MemoryStore, Objects, checked_crc32c, read_body};
 pub use mock_s3::{MockS3Latency, MockS3Store};
 pub use positions::{
-    GeoLog, GeoPosition, MAX_GROUP_NAME_LEN, MAX_POSITIONS_OBJECT_LEN, POSITIONS_PER_KIND_MAX,
-    POSITIONS_PER_PARTITION_MAX, PositionHolder, PositionValue, PositionsKey, PositionsObject,
-    PositionsObjectError,
+    FORGOTTEN_PER_KIND_MAX, FORGOTTEN_PER_PARTITION_MAX, GeoLog, GeoPosition, MAX_GROUP_NAME_LEN,
+    MAX_POSITIONS_OBJECT_LEN, POSITIONS_PER_KIND_MAX, POSITIONS_PER_PARTITION_MAX, PositionHolder,
+    PositionValue, PositionsKey, PositionsObject, PositionsObjectError,
 };
 pub use pullers::{list_every_puller, list_pullers, record_puller};
 pub use read_only::ReadOnlyStore;
