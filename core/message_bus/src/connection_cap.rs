@@ -21,9 +21,8 @@
 //! socket therefore carries a [`ConnectionPermit`] to its owning shard, and
 //! the permit frees its slot on drop.
 //!
-//! One slot stands for one file descriptor. A shared memory link has no
-//! client socket and holds many descriptors, so its permit takes one slot
-//! for each of them.
+//! One slot stands for one file descriptor. A shared memory link takes
+//! one slot for its wake socket.
 //!
 //! One node runs per process. Its cap uses a single static counter. After
 //! delegation the permit also holds the gauge of the shard serving the socket.
