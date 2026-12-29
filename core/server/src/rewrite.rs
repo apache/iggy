@@ -623,7 +623,14 @@ where
 {
     let manage = ManageClusterRequest::decode_from(request_body(request))
         .map_err(|_| IggyError::InvalidCommand)?;
-    if manage.request_id == 0 {
+    // The metadata primary rewrites a new `BeginMigration` to this kind, so a
+    // client never sends it.
+    if manage.request_id == 0
+        || matches!(
+            manage.action,
+            WireClusterAction::BeginUntrimmedMigration { .. }
+        )
+    {
         return Err(IggyError::InvalidCommand);
     }
     let authorize = || {
@@ -652,9 +659,7 @@ where
         // Screen new proposals here, and keep the durable receipt check for a racing commit.
         if matches!(
             manage.action,
-            WireClusterAction::BeginMigration { .. }
-                | WireClusterAction::BeginUntrimmedMigration { .. }
-                | WireClusterAction::SealMigration { .. }
+            WireClusterAction::BeginMigration { .. } | WireClusterAction::SealMigration { .. }
         ) && shard.plane.metadata().mux_stm.streams().read(|state| {
             state
                 .cluster
@@ -662,7 +667,7 @@ where
                 .operation_of_request(manage.request_id)
                 .is_none()
                 && state.stats_registry.has_producers()
-                && (matches!(manage.action,WireClusterAction::BeginMigration{verifier:None,..}|WireClusterAction::BeginUntrimmedMigration{verifier:None,..})
+                && (matches!(manage.action,WireClusterAction::BeginMigration{verifier:None,..})
                  ||matches!(manage.action,WireClusterAction::SealMigration{deadline_us,..} if deadline_us.is_none() || !state.cluster.migration.transfers_producers()))
         }) {
             return Err(IggyError::ClusterMigrationProducerState);
@@ -1143,6 +1148,43 @@ mod tests {
                 "{setup}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_client_begin_of_an_untrimmed_migration_when_bounding_should_refuse_the_kind_only_the_primary_commits()
+     {
+        let cluster = joining_cluster(true);
+        let begin = |untrimmed: bool| {
+            let (verifier, migration_id, generation, target_cluster) = (Some([7; 32]), 9, 1, 11);
+            ManageClusterRequest {
+                request_id: 7,
+                expected_revision: 0,
+                action: if untrimmed {
+                    WireClusterAction::BeginUntrimmedMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                } else {
+                    WireClusterAction::BeginMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                },
+            }
+        };
+
+        assert_eq!(
+            bound(DEFAULT_ROOT_USER_ID, &cluster, &begin(false)),
+            Ok(begin(false))
+        );
+        assert_eq!(
+            bound(DEFAULT_ROOT_USER_ID, &cluster, &begin(true)),
+            Err(IggyError::InvalidCommand)
+        );
     }
 
     #[test]
