@@ -96,6 +96,8 @@ Instead of (or in addition to) global grants, permissions can be scoped per stre
 - **Stream scope**: `manage_stream`, `read_stream`, `manage_topics`, `read_topics`, `poll_messages`, `send_messages`, plus an optional per-topic map. `read_stream` includes `read_topics` and `poll_messages` within that stream.
 - **Topic scope**: `manage_topic`, `read_topic`, `poll_messages`, `send_messages`. `read_topic` includes `poll_messages` on that topic.
 
+The stream and topic IDs in a permission request must be from 0 to 4294967295, inclusive. For an ID above that range, the HTTP API answers 400 with the code `invalid_identifier`.
+
 ### How permissions cascade
 
 Permissions are checked from top to bottom: global, then stream, then topic. A permission granted at a higher level covers everything below it:

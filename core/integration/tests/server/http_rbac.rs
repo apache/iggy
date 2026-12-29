@@ -874,7 +874,16 @@ async fn given_permission_ids_above_u32_when_granted_should_refuse_over_http_and
     let root = HttpClient::login_root(harness).await;
     assert_eq!(root.create_stream("first").await, 0);
     root.create_topic("first", "first", 1).await;
-    let sdk = harness.tcp_root_client().await.expect("TCP root client");
+    let sdk_clients = [
+        (
+            "TCP",
+            harness.tcp_root_client().await.expect("TCP root client"),
+        ),
+        (
+            "HTTP",
+            harness.http_root_client().await.expect("HTTP root client"),
+        ),
+    ];
 
     let wide_stream = Permissions {
         global: GlobalPermissions::default(),
@@ -922,24 +931,28 @@ async fn given_permission_ids_above_u32_when_granted_should_refuse_over_http_and
             .await;
         }
 
-        let created = sdk
-            .create_user(
-                "carol",
-                "carol-pass",
-                UserStatus::Active,
-                Some(permissions.clone()),
-                &UserCreateOptions::default(),
-            )
-            .await;
-        assert!(
-            matches!(created, Err(IggyError::InvalidIdentifier)),
-            "{ctx}: SDK create_user"
-        );
-        let updated = sdk.update_permissions(&bob, Some(permissions)).await;
-        assert!(
-            matches!(updated, Err(IggyError::InvalidIdentifier)),
-            "{ctx}: SDK update_permissions"
-        );
+        for (transport, sdk) in &sdk_clients {
+            let created = sdk
+                .create_user(
+                    "carol",
+                    "carol-pass",
+                    UserStatus::Active,
+                    Some(permissions.clone()),
+                    &UserCreateOptions::default(),
+                )
+                .await;
+            assert!(
+                matches!(created, Err(IggyError::InvalidIdentifier)),
+                "{ctx}: {transport} SDK create_user returned {created:?}"
+            );
+            let updated = sdk
+                .update_permissions(&bob, Some(permissions.clone()))
+                .await;
+            assert!(
+                matches!(updated, Err(IggyError::InvalidIdentifier)),
+                "{ctx}: {transport} SDK update_permissions returned {updated:?}"
+            );
+        }
     }
 
     let bob = root.login("bob", "bob-pass").await;
