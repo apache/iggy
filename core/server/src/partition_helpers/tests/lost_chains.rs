@@ -256,6 +256,7 @@ async fn load_tiered_copy(
         partition_stats: Arc::new(PartitionStats::default()),
         partition_metadata: &metadata,
         topic_runtime: runtime.into(),
+        peer_prefix: None,
         cluster_id: CLUSTER,
         self_replica_id: replica_id,
     };

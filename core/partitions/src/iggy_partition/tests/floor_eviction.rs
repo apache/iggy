@@ -18,10 +18,10 @@
 use super::checkpoint_policy::reboot_into;
 use super::eviction::{
     KEEP_NOTHING, chain_records, checkpoint_wal, evict, reboot, replicate_offsets,
-    tiered_partition_on_disk, tiered_partition_on_disk_with, tiered_partition_with_wal,
-    wal_segment_size,
+    settle_eviction_io, store_for_eviction, tiered_partition_on_disk,
+    tiered_partition_on_disk_with, tiered_partition_with_wal, wal_segment_size,
 };
-use super::remote_poll::layout;
+use super::remote_poll::{attach, layout, upload_sealed_objects};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::segment_chain::SegmentRecord;
@@ -73,7 +73,7 @@ pub(super) async fn apply<B: MessageBus>(
 ) {
     apply_to_floor(partition, op, advance);
     partition.note_tiered_advance(advance);
-    Box::pin(settle_partition_io(partition, &repair_config())).await;
+    Box::pin(settle_eviction_io(partition, &repair_config())).await;
 }
 
 /// Apply `advance` to the floor machine alone, as a restart that restores the
@@ -115,6 +115,11 @@ async fn given_an_envelope_that_keeps_nothing_when_advances_apply_should_evict_e
  {
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    Box::pin(store_for_eviction(
+        &mut partition,
+        &SEALED.map(|(start, _)| start),
+    ))
+    .await;
     partition.set_local_envelope(Some(KEEP_NOTHING));
     let first = Box::pin(advance_over(directory.path(), SEALED[0])).await;
     let second = Box::pin(advance_over(directory.path(), SEALED[1])).await;
@@ -139,6 +144,7 @@ async fn given_an_envelope_that_keeps_nothing_when_advances_apply_should_evict_e
 async fn given_no_envelope_when_an_advance_applies_should_confirm_and_wait_for_the_cleaner() {
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    Box::pin(store_for_eviction(&mut partition, &[SEALED[0].0])).await;
     let first = Box::pin(advance_over(directory.path(), SEALED[0])).await;
 
     Box::pin(apply(&mut partition, 100, first)).await;
@@ -147,7 +153,7 @@ async fn given_no_envelope_when_an_advance_applies_should_confirm_and_wait_for_t
     // The cleaner's pass brings the envelope and evicts what is confirmed.
     partition.set_local_envelope(Some(KEEP_NOTHING));
     partition.stage_eviction(IggyTimestamp::now());
-    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    Box::pin(settle_eviction_io(&mut partition, &repair_config())).await;
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
 }
 
@@ -156,6 +162,11 @@ async fn given_queued_evictions_when_the_local_envelope_widens_should_keep_the_n
 {
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    Box::pin(store_for_eviction(
+        &mut partition,
+        &SEALED.map(|(start, _)| start),
+    ))
+    .await;
     let first = Box::pin(advance_over(directory.path(), SEALED[0])).await;
     let second = Box::pin(advance_over(directory.path(), SEALED[1])).await;
     Box::pin(apply(&mut partition, 100, first)).await;
@@ -164,16 +175,18 @@ async fn given_queued_evictions_when_the_local_envelope_widens_should_keep_the_n
     let second_size = partition.log.segments()[1].size.as_bytes_u64();
     let now = IggyTimestamp::now();
     for (size, first_location) in [(None, LOCAL), (Some(second_size), REMOTE)] {
-        partition.set_local_envelope(Some(KEEP_NOTHING));
-        partition.stage_eviction(now);
-        assert_eq!(partition.maintenance.eviction, Some(second.up_to));
-
-        partition.set_local_envelope(Some(LocalEnvelope {
+        let wider = LocalEnvelope {
             size,
             ..KEEP_NOTHING
-        }));
+        };
+        partition.set_local_envelope(Some(wider));
+        // Queue a pass with a tighter envelope before the cleaner stages the current one.
+        Box::pin(partition.evict_segments(now, second.up_to, KEEP_NOTHING)).await;
+        assert_eq!(partition.maintenance.eviction, Some(second.up_to));
+
         partition.stage_eviction(now);
-        Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+        assert_eq!(partition.maintenance.eviction, size.map(|_| first.up_to));
+        Box::pin(settle_eviction_io(&mut partition, &repair_config())).await;
 
         assert_eq!(locations(&partition), [first_location, LOCAL, LOCAL]);
         for (start, expected) in [(first.start, first_location), (second.start, LOCAL)] {
@@ -188,6 +201,11 @@ async fn given_an_advance_that_contradicts_the_local_segment_when_it_applies_sho
  {
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    Box::pin(store_for_eviction(
+        &mut partition,
+        &SEALED.map(|(start, _)| start),
+    ))
+    .await;
     partition.set_local_envelope(Some(KEEP_NOTHING));
     let other_bytes = AdvanceTieredFloor {
         hash: [9; 32],
@@ -233,13 +251,17 @@ async fn given_advances_before_the_chain_exists_when_tiering_is_enabled_should_r
     .await;
     partition.set_local_envelope(Some(KEEP_NOTHING));
     let first = Box::pin(advance_over(directory.path(), SEALED[0])).await;
+    // There is no sealed chain record to construct an upload from yet.
+    let store = Rc::new(MemoryStore::new());
+    upload_sealed_objects(&store, directory.path(), &[first.start]).await;
+    attach(&mut partition, store);
 
     Box::pin(apply(&mut partition, 100, first)).await;
     assert!(!partition.is_tiered());
     assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
 
     partition.enable_tiering(PREFIX);
-    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    Box::pin(settle_eviction_io(&mut partition, &config)).await;
 
     // The advance is recorded before the segment's hash from disk settles it.
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
@@ -256,6 +278,11 @@ async fn given_a_recorded_advance_when_the_replica_restarts_should_still_confirm
     drop(partition);
 
     let mut rebooted = Box::pin(reboot(&config)).await;
+    Box::pin(store_for_eviction(
+        &mut rebooted,
+        &SEALED.map(|(start, _)| start),
+    ))
+    .await;
 
     // The floor comes back with the machine's snapshot, which this bare
     // reboot does not restore, and nothing leaves above the floor.
@@ -511,7 +538,7 @@ async fn cleaner_run<B: MessageBus>(partition: &mut IggyPartition<B>, verifier: 
         let outcome = verifier.verify(job, scope).await;
         let _ = partition.finish_floor_repair(id, &outcome);
     }
-    Box::pin(settle_partition_io(partition, &repair_config())).await;
+    Box::pin(settle_eviction_io(partition, &repair_config())).await;
 }
 
 /// How a replica whose chain file failed an append ends before it boots
@@ -609,6 +636,11 @@ async fn evict_after_the_next_advance(
     backup: &mut IggyPartition<RecordingBus>,
 ) -> Vec<SegmentLocation> {
     let verifier = Box::pin(verifier_holding(&*backup, directory, &WAL_SEALED)).await;
+    Box::pin(store_for_eviction(
+        backup,
+        &WAL_SEALED.map(|(start, _)| start),
+    ))
+    .await;
     let second = backup.sealed_segment_record(WAL_SEALED[1].0).unwrap();
     Box::pin(apply(
         backup,
@@ -691,6 +723,11 @@ async fn given_a_new_chain_under_an_existing_floor_when_the_store_holds_the_segm
         "the new chain records every sealed segment"
     );
 
+    Box::pin(store_for_eviction(
+        &mut rebooted,
+        &SEALED.map(|(start, _)| start),
+    ))
+    .await;
     Box::pin(cleaner_run(&mut rebooted, &verifier)).await;
     Box::pin(evict(&mut rebooted, floor, KEEP_NOTHING)).await;
 
@@ -708,6 +745,11 @@ async fn partition_with_an_unrecorded_floor(
     let first = Box::pin(advance_over(&directory, SEALED[0])).await;
     apply_to_floor(&mut partition, 100, first);
     partition.set_local_envelope(Some(KEEP_NOTHING));
+    Box::pin(store_for_eviction(
+        &mut partition,
+        &SEALED.map(|(start, _)| start),
+    ))
+    .await;
     (directory, partition)
 }
 
@@ -718,6 +760,7 @@ fn stored_heads(record: SegmentRecord, metadata: &SegmentMetadata) -> SegmentHea
         size,
         etag: String::new(),
         last_modified: SystemTime::UNIX_EPOCH,
+        filesystem_revision: None,
         metadata,
         crc32c: Some(crc32c),
     };
@@ -824,7 +867,7 @@ async fn given_a_store_that_lacked_a_segment_when_it_holds_it_again_should_ask_a
         unanswered: None,
     };
     assert_eq!(partition.finish_floor_repair(id, &Ok(stored)), Some(1));
-    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    Box::pin(settle_eviction_io(&mut partition, &repair_config())).await;
     assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL]);
 }
 
@@ -1034,7 +1077,7 @@ async fn given_a_store_that_does_not_answer_when_the_floor_repair_runs_should_as
         unanswered: None,
     };
     assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(1));
-    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    Box::pin(settle_eviction_io(&mut partition, &repair_config())).await;
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
 }
 
@@ -1155,7 +1198,7 @@ async fn given_a_stored_object_with_a_smaller_largest_timestamp_when_the_floor_r
     };
 
     assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(1));
-    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    Box::pin(settle_eviction_io(&mut partition, &repair_config())).await;
 
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
     let records = chain_records(&directory).await;
@@ -1181,6 +1224,7 @@ async fn given_a_stored_object_with_a_larger_largest_timestamp_when_the_floor_re
     let first = Box::pin(advance_over(&directory, SEALED[0])).await;
     apply_to_floor(&mut partition, 100, first);
     partition.set_local_envelope(Some(KEEP_NOTHING));
+    Box::pin(store_for_eviction(&mut partition, &[SEALED[0].0])).await;
     let (id, asked) = floor_repair_job(&mut partition);
     let stored = SegmentMetadata {
         max_timestamp: asked[0].max_timestamp + 1,
@@ -1195,7 +1239,7 @@ async fn given_a_stored_object_with_a_larger_largest_timestamp_when_the_floor_re
         partition.finish_floor_repair(id, &Ok(report(asked[0]))),
         Some(0)
     );
-    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    Box::pin(settle_eviction_io(&mut partition, &config)).await;
     assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
     let raised = SegmentRecord {
         max_timestamp: stored.max_timestamp,
@@ -1213,7 +1257,7 @@ async fn given_a_stored_object_with_a_larger_largest_timestamp_when_the_floor_re
         partition.finish_floor_repair(id, &Ok(report(raised))),
         Some(1)
     );
-    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    Box::pin(settle_eviction_io(&mut partition, &config)).await;
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
     drop(partition);
 

@@ -17,26 +17,34 @@
 
 use super::file_scanner::FileScanner;
 use super::front::planned_front;
+use super::wal::{WalRecoveryEvidence, plan_active_tail};
 use super::{
-    PartitionIdentity, PartitionRecoveryError, PlannedSegment, ScanScratch, SegmentFiles,
+    INDEX_EXTENSION, LOG_EXTENSION, PartitionIdentity, PartitionRecoveryError,
+    PartitionRecoveryRefusal, PlannedSegment, STAGING_SUFFIX, ScanScratch, SegmentFiles,
     SegmentLoad, SegmentPlan, WalkedBatches, batch_verifies, file_len, header_at,
     open_messages_file, plan_segments,
 };
 use crate::segment::SegmentLocation;
-use crate::segment_chain::{SegmentRecord, chain_path};
-use crate::{PartitionsConfig, WalStorage};
+use crate::segment_anchor::ANCHOR_EXTENSION;
+use crate::segment_chain::{SegmentChain, SegmentRecord, chain_path};
+use crate::{PartitionPersistence, PartitionsConfig, WalStorage};
+use iggy_binary_protocol::PrepareHeader;
+use iggy_common::{IggyError, TopicRuntimeOptions};
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::partition_journal::SegmentPosition;
 use journal::read_only_storage::ReadOnlyStorage;
+use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
-use server_common::yield_to_reactor;
+use server_common::{Message, yield_to_reactor};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// What boot's segment recovery would serve and change for one partition,
 /// found without changing a byte.
 #[derive(Debug, Default)]
 pub struct SegmentInspection {
-    /// Segments whose `.log` is on this disk.
+    /// Local segments in the recovered layout.
     pub local_segments: u64,
     /// The local logs and byte ranges verified before any planned changes.
     pub verified_prefixes: Vec<(PathBuf, u64, u64)>,
@@ -76,6 +84,25 @@ pub enum SegmentRepair {
     Sweep {
         /// The file.
         path: PathBuf,
+    },
+    /// Reclaim a local log and its sidecars below a durable trim point.
+    TrimResidue {
+        /// The segment's starting offset.
+        start_offset: u64,
+    },
+    /// Replace the sole empty segment at a reserved append position.
+    ReanchorEmpty {
+        /// The empty segment boot unlinks.
+        from: u64,
+        /// The reserved append position.
+        to: u64,
+    },
+    /// Move a legacy WAL cursor off a sealed segment.
+    MoveWalTail {
+        /// The sealed segment.
+        from: u64,
+        /// The next append segment, including any gap reserved by replay.
+        to: u64,
     },
     /// Cut bytes past the last whole batch off a segment log.
     CutLog {
@@ -122,6 +149,14 @@ pub enum SegmentInspectionError {
     /// Boot's own recovery refuses the partition, or cannot read it.
     #[error(transparent)]
     Recovery(#[from] PartitionRecoveryError),
+    /// A name boot must unlink or create when moving an empty front is unusable.
+    #[error("cannot re-anchor the empty segment at {}: {source}", path.display())]
+    ReanchorPath {
+        /// The segment file or sidecar.
+        path: PathBuf,
+        /// Why the name cannot be used.
+        source: io::Error,
+    },
     /// A batch boot would serve does not verify.
     #[error(
         "segment {start_offset} in {path} holds bytes at {position} that are not a verified batch, inside the {served_bytes} bytes boot serves"
@@ -200,48 +235,259 @@ pub async fn inspect_segments(
     files: SegmentFiles,
     storage: &ReadOnlyStorage,
 ) -> Result<SegmentInspection, SegmentInspectionError> {
-    let identity = PartitionIdentity {
-        storage: &WalStorage::new(config.disk_io),
-        partition_path,
-        stream_id: namespace.stream_id(),
-        topic_id: namespace.topic_id(),
-        partition_id: namespace.partition_id(),
-    };
     let directory = config.get_partition_path(
         namespace.stream_id(),
         namespace.topic_id(),
         namespace.partition_id(),
     );
+    let backing = WalStorage::new(config.disk_io);
     let load = SegmentLoad {
-        identity,
+        identity: inspection_identity(&backing, namespace, partition_path),
         checkpoint,
         either_shape: files == SegmentFiles::EitherShape,
         durable_segments,
         max_size: config.segment_size,
         overlay: Some((storage, Path::new(&directory))),
     };
+    let evidence = WalRecoveryEvidence::read_for(load.identity, None, 0).await?;
+    let plan =
+        plan_segments::<ReadOnlyStorage>(config, namespace, files, &load, &evidence, None, None)
+            .await?;
+    inspect_plan(&load, files, &evidence, plan).await
+}
+
+/// Inspect the segment plan against the same prepare WAL and chain evidence
+/// boot uses. Any WAL repair is applied only to the supplied overlay.
+///
+/// `empty_reanchor` supplies the projected mint position and applied tiered
+/// floor when boot may move an empty front after WAL replay.
+///
+/// # Errors
+/// As [`inspect_segments`], or when boot cannot move a sealed WAL cursor or
+/// re-anchor its sole empty front.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit recovery and overlay inputs"
+)]
+pub async fn inspect_wal_segments(
+    config: &PartitionsConfig,
+    namespace: IggyNamespace,
+    partition_path: &str,
+    runtime: TopicRuntimeOptions,
+    storage: &ReadOnlyStorage,
+    wal: &mut PartitionPersistence<ReadOnlyStorage>,
+    evidence: WalRecoveryEvidence,
+    replicated_prepares: Option<&[Message<PrepareHeader>]>,
+    empty_reanchor: Option<(u64, Option<u64>)>,
+) -> Result<SegmentInspection, SegmentInspectionError> {
+    let files = SegmentFiles::for_topic(runtime);
+    let directory = config.get_partition_path(
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    let checkpoint = wal.segment_checkpoint();
+    let backing = WalStorage::new(config.disk_io);
+    let load = SegmentLoad {
+        identity: inspection_identity(&backing, namespace, partition_path),
+        checkpoint,
+        either_shape: files == SegmentFiles::EitherShape,
+        durable_segments: runtime.durability.is_persisted(),
+        max_size: runtime.effective_segment_size(),
+        overlay: Some((storage, Path::new(&directory))),
+    };
+    let mut plan = plan_segments(
+        config,
+        namespace,
+        files,
+        &load,
+        &evidence,
+        Some(wal),
+        replicated_prepares,
+    )
+    .await?;
+    let roll = plan_active_tail(
+        &load,
+        &evidence.live,
+        &mut plan.planned,
+        Some(wal),
+        evidence.committed_frontier,
+        replicated_prepares,
+        plan.scratch.sealed_checkpoint_hashes,
+    )?;
+    let reanchor = if let (None, Some((mint_frontier, tiered_floor))) = (&roll, empty_reanchor) {
+        inspect_empty_reanchor(
+            &load,
+            &plan.planned,
+            &evidence,
+            storage,
+            Path::new(&directory),
+            (mint_frontier, tiered_floor),
+            wal,
+        )?
+    } else {
+        None
+    };
+    let checkpoint_index = roll.as_ref().and_then(|_| {
+        plan.planned
+            .last_mut()
+            .and_then(|tail| tail.checkpoint_index.take())
+    });
+    let mut inspection = inspect_plan(&load, files, &evidence, plan).await?;
+    inspection.repairs.extend(reanchor);
+    if let (Some(roll), Some(prior)) = (roll, checkpoint) {
+        let directory = Path::new(&directory);
+        if let Some(index) = checkpoint_index {
+            let name = format!("{:020}.index", prior.start_offset);
+            replace_projected_file(storage, directory, &name, &index)
+                .await
+                .map_err(|error| {
+                    tracing::error!(path = %directory.join(&name).display(), %error, "cannot replace a projected checkpoint index");
+                    PartitionRecoveryError::from(IggyError::CannotWriteToFile)
+                })?;
+        }
+        let next = roll.publish(&load, wal).await?;
+        let index = directory.join(format!("{:020}.index", next.start_offset));
+        let _: journal::read_only_storage::ReadOnlyFile = storage
+            .open(&index, OpenMode::Create)
+            .await
+            .map_err(|error| {
+                tracing::error!(path = %index.display(), %error, "cannot create a projected successor index");
+                PartitionRecoveryError::from(IggyError::CannotWriteToFile)
+            })?;
+        inspection.local_segments += 1;
+        inspection.repairs.push(SegmentRepair::MoveWalTail {
+            from: prior.start_offset,
+            to: next.start_offset,
+        });
+    }
+    Ok(inspection)
+}
+
+fn inspect_empty_reanchor(
+    load: &SegmentLoad<'_>,
+    planned: &[PlannedSegment],
+    evidence: &WalRecoveryEvidence,
+    storage: &ReadOnlyStorage,
+    directory: &Path,
+    (to, tiered_floor): (u64, Option<u64>),
+    wal: &PartitionPersistence<ReadOnlyStorage>,
+) -> Result<Option<SegmentRepair>, SegmentInspectionError> {
+    let old_start = match planned {
+        [front] if front.segment.size.as_bytes_u64() == 0 => Some(front.segment.start_offset),
+        // Boot plants at the checkpoint cursor if recovery swept every log.
+        [] => load.checkpoint.map(|cursor| cursor.next_offset),
+        _ => None,
+    };
+    let Some(from) = old_start.filter(|&start| start < to) else {
+        return Ok(None);
+    };
+    if let Some(chain) = &evidence.chain {
+        SegmentChain::inspect_empty_front_trim(
+            load.identity.partition_path,
+            chain,
+            from,
+            to,
+            tiered_floor,
+        )
+        .map_err(|source| {
+            load.identity
+                .refusal(PartitionRecoveryRefusal::EmptyReanchorConflict {
+                    old_start: from,
+                    new_start: to,
+                    source,
+                })
+        })?;
+    }
+    // The WAL can restore the old public log only in the overlay. An orphan
+    // sidecar directory also survives the best-effort scratch sweep.
+    let paths = [
+        (from, LOG_EXTENSION),
+        (from, INDEX_EXTENSION),
+        (from, ANCHOR_EXTENSION),
+        (to, LOG_EXTENSION),
+        (to, INDEX_EXTENSION),
+    ]
+    .into_iter()
+    .map(|(offset, extension)| directory.join(format!("{offset:020}.{extension}")))
+    .chain(wal.recovered_reanchor_path(to));
+    for path in paths {
+        storage
+            .check_file_or_absent(&path)
+            .map_err(|source| SegmentInspectionError::ReanchorPath { path, source })?;
+    }
+    Ok(Some(SegmentRepair::ReanchorEmpty { from, to }))
+}
+
+pub(super) async fn replace_projected_file(
+    storage: &ReadOnlyStorage,
+    directory: &Path,
+    name: &str,
+    contents: &[u8],
+) -> io::Result<()> {
+    let staging = directory.join(format!("{name}{STAGING_SUFFIX}"));
+    match storage.remove_file(&staging).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = storage.open(&staging, OpenMode::CreateWriteOnly).await?;
+    file.write_aligned(0, Owned::copy_from_slice(contents))
+        .await?;
+    file.sync().await?;
+    storage.rename(&staging, &directory.join(name)).await?;
+    storage.sync_directory(directory).await
+}
+
+const fn inspection_identity<'a>(
+    storage: &'a WalStorage,
+    namespace: IggyNamespace,
+    partition_path: &'a str,
+) -> PartitionIdentity<'a> {
+    PartitionIdentity {
+        storage,
+        partition_path,
+        stream_id: namespace.stream_id(),
+        topic_id: namespace.topic_id(),
+        partition_id: namespace.partition_id(),
+    }
+}
+
+async fn inspect_plan(
+    load: &SegmentLoad<'_>,
+    files: SegmentFiles,
+    evidence: &WalRecoveryEvidence,
+    recovery_plan: SegmentPlan,
+) -> Result<SegmentInspection, SegmentInspectionError> {
     let SegmentPlan {
-        chain,
         planned,
+        first_start,
         stems_without_log,
         swept,
+        trimmed,
         tiered,
         mut scratch,
-    } = plan_segments(config, namespace, files, &load).await?;
+    } = recovery_plan;
     let mut inspection = SegmentInspection {
         remote_segments: tiered,
-        missing_chain: files == SegmentFiles::TieredLogs && chain.is_none(),
+        missing_chain: files == SegmentFiles::TieredLogs && evidence.chain.is_none(),
         untrimmed_chain: files == SegmentFiles::TieredLogs
-            && chain
+            && evidence
+                .chain
                 .as_ref()
                 .is_some_and(|chain| chain.trim_point().is_none()),
-        first_start: planned.first().map(|plan| plan.segment.start_offset),
-        front: planned_front(&planned, checkpoint),
+        first_start,
+        front: planned_front(&planned, load.checkpoint),
         first_gap_start: planned.first().and_then(|plan| plan.gap_start),
         stems_without_log,
         repairs: swept
             .into_iter()
             .map(|path| SegmentRepair::Sweep { path })
+            .chain(
+                trimmed
+                    .into_iter()
+                    .map(|start_offset| SegmentRepair::TrimResidue { start_offset }),
+            )
             .collect(),
         ..SegmentInspection::default()
     };
@@ -255,15 +501,26 @@ pub async fn inspect_segments(
             .rev()
             .collect();
     }
-    if let Some(chain) = chain.as_ref().filter(|chain| chain.torn_tail) {
-        let from = file_len(identity.storage, &chain_path(partition_path)).await?;
+    if let Some(chain) = evidence.chain.as_ref().filter(|chain| chain.torn_tail) {
+        let from = file_len(
+            load.identity.storage,
+            &chain_path(load.identity.partition_path),
+        )
+        .await?;
         inspection.repairs.push(SegmentRepair::CutChain {
             from,
             to: chain.valid_len,
         });
     }
     for plan in &planned {
-        inspect_planned_segment(identity, checkpoint, plan, &mut inspection, &mut scratch).await?;
+        inspect_planned_segment(
+            load.identity,
+            load.checkpoint,
+            plan,
+            &mut inspection,
+            &mut scratch,
+        )
+        .await?;
     }
     Ok(inspection)
 }
@@ -288,7 +545,7 @@ async fn inspect_planned_segment(
     // and rebuilds its index on every start, so neither is a repair.
     let checkpoint_segment =
         checkpoint.is_some_and(|checkpoint| checkpoint.start_offset == start_offset);
-    let on_disk = file_len(identity.storage, &plan.messages_path).await?;
+    let on_disk = plan.raw_messages_size;
     if plan.recovered_empty && on_disk > 0 {
         inspection.repairs.push(SegmentRepair::FenceUnreadable {
             start_offset,
@@ -414,6 +671,16 @@ impl fmt::Display for SegmentRepair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sweep { path } => write!(f, "remove the scratch file {}", path.display()),
+            Self::TrimResidue { start_offset } => write!(
+                f,
+                "remove retired local segment {start_offset} and its sidecars"
+            ),
+            Self::ReanchorEmpty { from, to } => {
+                write!(f, "move empty segment {from} to reserved offset {to}")
+            }
+            Self::MoveWalTail { from, to } => {
+                write!(f, "move WAL tail off sealed segment {from} to {to}")
+            }
             Self::CutLog {
                 start_offset,
                 from,

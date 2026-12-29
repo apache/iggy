@@ -131,6 +131,8 @@ pub enum Divergence {
     /// segment than the record: rebuilding a lost chain from the store reads
     /// it, whatever the CRC32C says.
     Metadata,
+    /// The bytes of the object hash to another digest than the chain records.
+    Hash,
     /// The `.index` is not a whole number of entries, or it is empty.
     IndexEntries {
         /// The bytes the store holds.
@@ -151,6 +153,9 @@ impl fmt::Display for Divergence {
             ),
             Self::Metadata => {
                 f.write_str("the object's metadata does not describe the segment the chain records")
+            }
+            Self::Hash => {
+                f.write_str("the object's bytes hash to another digest than the chain records")
             }
             Self::IndexEntries { stored } => write!(
                 f,

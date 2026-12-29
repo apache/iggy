@@ -40,6 +40,7 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod cancelled_retention;
+mod front_gap;
 #[cfg(unix)]
 mod install_retry_frontier;
 #[cfg(unix)]
@@ -380,10 +381,14 @@ async fn given_a_gap_the_wal_holds_past_its_checkpoint_when_the_partition_boots_
 
     let mut backup = Box::pin(reboot(&config)).await;
 
-    // Only the segment the checkpoint covers is part of the log yet.
-    assert_eq!(segment_bounds(&backup)[0], (0, 4, false));
+    // The checkpoint pins the new cursor, but its body stays in the WAL
+    // until the backup learns that the op is committed.
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 50, false)]);
+    assert_eq!(backup.log.active_segment().size.as_bytes_u64(), 0);
+    assert_eq!(backup.offset_frontier(), 5);
     Box::pin(commit_held_through(&mut backup, &config, 3)).await;
     assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 51, false)]);
+    assert!(backup.log.active_segment().starts_after_gap);
     assert_eq!(named_offsets(&config, "log"), [0, 50]);
     let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
     assert_eq!((last, count), (Some(51), 7));
@@ -612,54 +617,6 @@ fn is_hole(
             ..
         }) if *previous_end == previous && *next_start == next
     )
-}
-
-/// Boot hands the server where the gap before the first segment starts, so
-/// a chain that records no trim point can still account for a front that
-/// starts after a gap, see [`crate::untrimmed_front`].
-#[compio::test]
-async fn given_a_first_segment_above_a_gap_when_the_partition_boots_should_return_where_the_gap_starts()
- {
-    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
-
-    let whole = Box::pin(boot_after(&batches, |_| {})).await.unwrap();
-    let lost_first = Box::pin(boot_after(&batches, |config| {
-        let (stream, topic, partition) = NAMESPACE;
-        std::fs::remove_file(config.get_messages_path(stream, topic, partition, 0)).unwrap();
-        std::fs::remove_file(config.get_index_path(stream, topic, partition, 0)).unwrap();
-    }))
-    .await
-    .unwrap();
-
-    assert_eq!((whole.front, whole.front_gap_start), (Some(0), None));
-    assert_eq!(
-        (lost_first.front, lost_first.front_gap_start),
-        (Some(40), Some(3))
-    );
-}
-
-/// A linked log that starts above a gap has no chain until its topic tiers
-/// and the tiering lane writes one, so a replica that restarts in between
-/// finds a front above zero and no chain. Where boot says the gap starts
-/// tells that front from one that lost segments, so the copy is not refused
-/// for a state transfer that no other replica could serve either.
-#[compio::test]
-async fn given_a_first_segment_above_a_gap_and_no_chain_when_its_loss_is_decided_should_open_a_fresh_chain()
- {
-    let batches = [origin_batch(40, 2), origin_batch(42, 1)];
-
-    let booted = Box::pin(boot_after(&batches, |_| {})).await.unwrap();
-
-    assert_eq!(booted.front, Some(40));
-    let local = crate::LocalFront {
-        front: booted.front,
-        watermark: None,
-        floor: None,
-        stems_without_log: &booted.stems_without_log,
-        replica_count: 3,
-        front_gap_start: booted.front_gap_start,
-    };
-    assert_eq!(crate::chain_loss(&local), crate::ChainLoss::Fresh);
 }
 
 /// The mark above a gap names where the gap starts, so a boot that lost the
@@ -1123,6 +1080,7 @@ async fn given_pending_sidecars_when_restarting_should_sweep_them() {
             let recovered = crate::segment_recovery::load_tiered_segments(
                 &config,
                 IggyNamespace::new(1, 1, 0),
+                super::segment_chain::PREFIX.created_revision,
                 IggyByteSize::from(16 * 1024 * 1024_u64),
                 false,
                 &PartitionStats::default(),
@@ -1202,12 +1160,6 @@ async fn given_blocked_old_sidecars_when_a_disjoint_install_succeeds_should_retr
 #[compio::test]
 async fn given_an_undeletable_matching_anchor_should_refuse_swap_but_converge() {
     Box::pin(install_with_blocked_sidecars(true, false)).await;
-}
-
-#[cfg(unix)]
-#[compio::test]
-async fn given_an_undeletable_convergence_anchor_should_not_plant_at_its_name() {
-    Box::pin(install_with_blocked_sidecars(true, true)).await;
 }
 
 #[cfg(unix)]
@@ -2096,7 +2048,8 @@ async fn cancel_after_offset_unlink(
             PartitionIoStep::Ready(_) => {
                 let job = receiver
                     .capture_install_io::<PingPongSuperblock>(config)
-                    .unwrap();
+                    .unwrap()
+                    .expect("the offset cleanup owns a file job");
                 receiver.accept_install_io(Box::pin(job.execute()).await);
             }
             PartitionIoStep::Progress => {}
@@ -2722,6 +2675,43 @@ async fn given_an_offer_without_the_segment_between_two_gaps_when_installing_sho
         ),
         "{queued:?}"
     );
+    // Even a well-formed anchor naming these staged bounds cannot override
+    // the first batch at 100, whose gap starts after the missing segment.
+    let anchor = crate::segment_anchor::SegmentAnchor {
+        planted_start: 100,
+        sealed_start: 0,
+        sealed_end: 2,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    let bytes = Rc::new(offsets.encode_with_anchors(&[anchor]));
+    let mut manifest = Rc::try_unwrap(offer).unwrap();
+    manifest.offsets = (
+        consensus::StateArtifact::for_bytes(
+            consensus::artifact_kind::CONSUMER_OFFSETS,
+            manifest.commit_op,
+            &bytes,
+        ),
+        bytes,
+    );
+    let refused = Box::pin(queued_install(
+        &mut receiver,
+        &[(&manifest, 0), (&manifest, 2)],
+        &manifest,
+    ))
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(
+                crate::state_transfer::PartitionInstallError::SegmentSetHole {
+                    previous_end: 2,
+                    next_start: 100,
+                }
+            )
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(receiver.offset_frontier(), 0);
 }
 
 /// A donor whose segment below a gap lost its last batch offers a segment
