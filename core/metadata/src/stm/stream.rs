@@ -203,7 +203,7 @@ pub struct Partition {
     pub epoch_view: u32,
     /// The move of this partition in progress, by operation id.
     pub transition: Option<u64>,
-    /// Retention trimmed offset 0 and nothing above it, which
+    /// A truncate removed offset 0 and nothing above it, which
     /// `deleted_up_to_offset` cannot say.
     pub first_offset_deleted: bool,
 }
@@ -251,9 +251,9 @@ impl Partition {
     /// Earliest offset allowed across a migration even when a consumer delays local trimming.
     #[must_use]
     pub const fn migration_start_offset(&self) -> u64 {
-        match self.deleted_up_to_offset {
-            0 => 0,
-            last => last.saturating_add(1),
+        match self.delete_watermark() {
+            None => 0,
+            Some(last) => last.saturating_add(1),
         }
     }
 
@@ -330,15 +330,17 @@ pub struct PartitionReplication {
     pub below_write_quorum: usize,
 }
 
-/// When each committed partition, by namespace and incarnation, was first
-/// found without a report, kept by the metadata primary from one
-/// [`Streams::partition_replication`] pass to the next.
+/// When each committed partition, by namespace, incarnation and configuration
+/// epoch, was first found without a report, kept by the metadata primary from
+/// one [`Streams::partition_replication`] pass to the next. The epoch keeps a
+/// partition that moved from inheriting the timestamp of its prior epoch, which
+/// would raise a false alarm before its new primary reports.
 #[derive(Debug, Default)]
 struct UnreportedPartitions {
-    since: AHashMap<(u64, u64), Instant>,
+    since: AHashMap<(u64, u64, u64), Instant>,
     /// The last pass's entries this pass has not found without a report yet.
     /// The end of the pass drops the rest, of partitions deleted or reported.
-    previous: AHashMap<(u64, u64), Instant>,
+    previous: AHashMap<(u64, u64, u64), Instant>,
 }
 
 /// A [`Streams::partition_replication`] pass, kept by the metadata primary
@@ -538,7 +540,7 @@ impl CatalogCounts {
         counts
     }
 
-    fn remove_topic(&mut self, topic: &Topic) {
+    const fn remove_topic(&mut self, topic: &Topic) {
         self.topics = self.topics.saturating_sub(1);
         self.consumer_groups = self
             .consumer_groups
@@ -1504,6 +1506,17 @@ define_state! {
 }
 
 impl StreamsInner {
+    /// Highest metadata op applied to this state machine directly or via a
+    /// restored snapshot.
+    #[must_use]
+    pub const fn last_applied_op(&self) -> u64 {
+        if self.apply_context.metadata_op >= self.installed_snapshot_op {
+            self.apply_context.metadata_op
+        } else {
+            self.installed_snapshot_op
+        }
+    }
+
     /// The streams after `after` in creation order, newest first when
     /// `descending`. The key of a stream is `(created_at micros, stream id)`.
     pub fn streams_by_created(
@@ -1643,8 +1656,12 @@ pub struct TruncatePartitionRequest {
     pub topic_id: WireIdentifier,
     /// Partition to truncate.
     pub partition_id: u32,
-    /// The new delete watermark.
+    /// The resolved inclusive offset. Unmarked client requests use zero for an empty result.
     pub up_to_offset: u64,
+    /// The owner resolved a client delete to a sealed segment ending at zero.
+    /// Apply requires a history guard and offset zero when set. Older
+    /// journal entries omit this marker and retain their original meaning.
+    pub delete_first_offset: bool,
     /// `created_revision` captured with the offset on its owner. Absent in
     /// unresolved-target rejections and owner-missing no-ops.
     pub expected_history: Option<u64>,
@@ -1657,6 +1674,7 @@ impl WireEncode for TruncatePartitionRequest {
             + 4
             + 8
             + self.expected_history.map_or(0, |_| size_of::<u64>())
+            + usize::from(self.delete_first_offset)
     }
 
     fn encode(&self, buf: &mut BytesMut) {
@@ -1666,6 +1684,9 @@ impl WireEncode for TruncatePartitionRequest {
         buf.put_u64_le(self.up_to_offset);
         if let Some(created_revision) = self.expected_history {
             buf.put_u64_le(created_revision);
+        }
+        if self.delete_first_offset {
+            buf.put_u8(1);
         }
     }
 }
@@ -1679,12 +1700,20 @@ impl WireDecode for TruncatePartitionRequest {
         pos += 4;
         let up_to_offset = read_u64_le(buf, pos)?;
         pos += 8;
-        let expected_history = if pos == buf.len() {
-            None
-        } else {
-            let history = read_u64_le(buf, pos)?;
-            pos += size_of::<u64>();
-            Some(history)
+        // Both suffixes are optional. A one-byte marker alone decodes so
+        // apply can reject an unguarded first-offset request consistently.
+        let (expected_history, delete_first_offset) = match &buf[pos..] {
+            [] => (None, false),
+            [1] => (None, true),
+            history if history.len() == size_of::<u64>() => (Some(read_u64_le(history, 0)?), false),
+            [history @ .., 1] if history.len() == size_of::<u64>() => {
+                (Some(read_u64_le(history, 0)?), true)
+            }
+            _ => {
+                return Err(iggy_binary_protocol::WireError::Validation(
+                    "invalid truncate suffix".into(),
+                ));
+            }
         };
         Ok((
             Self {
@@ -1692,9 +1721,10 @@ impl WireDecode for TruncatePartitionRequest {
                 topic_id,
                 partition_id,
                 up_to_offset,
+                delete_first_offset,
                 expected_history,
             },
-            pos,
+            buf.len(),
         ))
     }
 }
@@ -1737,6 +1767,11 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };
             let committed_partition = &committed_topic.partitions[index];
+            if self.delete_first_offset
+                && (self.up_to_offset != 0 || self.expected_history.is_none())
+            {
+                return ApplyReply::err(iggy_common::IggyError::InvalidCommand.as_code());
+            }
             if self.expected_history.is_some_and(|created_revision| {
                 created_revision != committed_partition.created_revision
             }) {
@@ -1747,11 +1782,10 @@ impl StateHandler for TruncatePartitionRequest {
                 committed_partition.created_revision,
                 skips_object_deletes,
             );
-            // Monotonic within the resolved history. A client's delete that
-            // found nothing to remove names offset 0 as well, so only
-            // retention trims it.
+            // A legacy client zero remains a no-op when replayed.
             if (self.up_to_offset > committed_partition.deleted_up_to_offset
-                || (from_retention && committed_partition.delete_watermark().is_none()))
+                || ((from_retention || self.delete_first_offset)
+                    && committed_partition.delete_watermark().is_none()))
                 && let Some(partition) = state
                     .items
                     .make_mut(stream_id, state.apply_context.metadata_op)
@@ -1759,7 +1793,7 @@ impl StateHandler for TruncatePartitionRequest {
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
                 partition.deleted_up_to_offset = self.up_to_offset;
-                partition.first_offset_deleted = from_retention && self.up_to_offset == 0;
+                partition.first_offset_deleted = self.up_to_offset == 0;
             }
             truncated
         };
@@ -3364,7 +3398,9 @@ impl FillSnapshot<MetadataCapture> for Streams {
                 inner.items.len(),
             )
         });
-        if !root.cluster.migration.is_empty() {
+        if !root.cluster.released_disks.is_empty() {
+            capture.version = super::snapshot::RELEASED_DISKS_SNAPSHOT_FORMAT_VERSION;
+        } else if !root.cluster.migration.is_empty() {
             capture.version = super::snapshot::MIGRATION_SNAPSHOT_FORMAT_VERSION;
         } else if root.cluster.activation.requires_activated_snapshot() {
             capture.version = super::snapshot::ACTIVATED_SNAPSHOT_FORMAT_VERSION;

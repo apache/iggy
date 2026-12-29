@@ -52,7 +52,7 @@ use upgrade::restart::{
     AssessmentInputs, BackupSettings, COORDINATED_JOURNAL, Canary, CoordinatedKind,
     CoordinatedPlan, CoordinatedRestart, IdentityProof, LocalRestartExecutor, PinnedBuild,
     RECOVERY_SUFFIX, RecoveryRecord, RestartError, RestartSettings, RunOutcome,
-    recovery_record_path,
+    recovery_record_path, start_gate_refusal,
 };
 use upgrade::rolling::{
     RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
@@ -762,16 +762,8 @@ fn select(deployment: &Deployment, arguments: &SelectArguments) -> Result<ExitCo
         } else {
             None
         };
-        if let Some(plan) = state.as_ref().and_then(|state| state.open_plan())
-            && plan.plan.kind == CoordinatedKind::Restore
-            && state
-                .as_ref()
-                .and_then(|state| state.selection.as_ref())
-                .is_none_or(|selection| selection.plan != plan.generation)
-        {
-            print(
-                "Restore in progress. All slots stay stopped until the complete restored set is selected.",
-            )?;
+        if let Some(refusal) = state.as_ref().and_then(start_gate_refusal) {
+            print(&refusal.to_string())?;
             return Ok(ExitCode::from(REFUSED));
         }
         let selection = state.as_ref().and_then(|state| state.selection.as_ref());

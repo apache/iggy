@@ -162,12 +162,12 @@ fn given_a_peer_position_when_the_group_is_idle_should_read_from_it_until_the_gr
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(holder(), offset(0, 250))]);
 
-    let adoptions = partition.geo_adoptions(&groups, &peer, false);
+    let adoptions = partition.geo_adoptions(&groups, &peer, false).rows;
     assert_eq!(adoptions, [(holder(), offset(0, 250))]);
     apply_adoptions(&mut partition, 2, &adoptions);
     assert_eq!(group_offset(&partition), Some(250));
     assert_eq!(
-        partition.geo_adoptions(&groups, &peer, false),
+        partition.geo_adoptions(&groups, &peer, false).rows,
         [],
         "nothing left to take"
     );
@@ -200,9 +200,9 @@ fn given_a_group_consuming_here_when_a_peer_holds_a_higher_offset_should_take_it
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(holder(), offset(0, 250))]);
 
-    assert_eq!(partition.geo_adoptions(&consuming, &peer, false), []);
+    assert_eq!(partition.geo_adoptions(&consuming, &peer, false).rows, []);
     assert_eq!(
-        partition.geo_adoptions(&consuming, &peer, true),
+        partition.geo_adoptions(&consuming, &peer, true).rows,
         [(holder(), offset(0, 250))]
     );
 }
@@ -217,7 +217,60 @@ fn given_a_commit_not_folded_yet_when_a_peer_holds_a_higher_offset_should_wait_f
     commit(&partition, 130);
     let peer = BTreeMap::from([(holder(), offset(0, 250))]);
 
-    assert_eq!(partition.geo_adoptions(&groups, &peer, false), []);
+    assert_eq!(partition.geo_adoptions(&groups, &peer, false).rows, []);
+}
+
+#[test]
+fn given_a_stored_offset_without_an_entry_when_a_peer_moved_back_should_fold_it_before_the_move() {
+    let mut partition = partition();
+    commit(&partition, 80);
+    let groups = [billing(false)];
+    let peer = BTreeMap::from([(holder(), offset(1, 5))]);
+
+    assert_eq!(partition.geo_adoptions(&groups, &peer, true).rows, []);
+    let notes = partition.geo_notes(&groups);
+    apply_notes(&mut partition, 1, &notes);
+    let adoptions = partition.geo_adoptions(&groups, &peer, true).rows;
+    apply_adoptions(&mut partition, 2, &adoptions);
+
+    assert_eq!(group_offset(&partition), Some(5));
+    assert_eq!(partition.geo_notes(&groups), [], "the move stays");
+}
+
+#[test]
+fn given_a_move_back_of_a_peer_when_a_group_with_a_higher_offset_binds_should_keep_the_move() {
+    let mut partition = partition();
+    apply_adoptions(&mut partition, 1, &[(holder(), offset(1, 5))]);
+    commit(&partition, 80);
+
+    let notes = partition.geo_notes(&[billing(false)]);
+    apply_notes(&mut partition, 2, &notes);
+
+    assert_eq!(group_offset(&partition), Some(5));
+}
+
+#[test]
+fn given_a_tombstone_of_a_peer_when_a_group_with_an_offset_binds_should_take_its_offset() {
+    let mut partition = partition();
+    let tombstone = GeoPosition {
+        reset: 1,
+        value: PositionValue::Deleted,
+    };
+    apply_adoptions(&mut partition, 1, &[(holder(), tombstone)]);
+    commit(&partition, 80);
+
+    let notes = partition.geo_notes(&[billing(false)]);
+    apply_notes(&mut partition, 2, &notes);
+
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder())
+            .unwrap()
+            .position,
+        offset(1, 80)
+    );
 }
 
 #[test]
@@ -226,7 +279,7 @@ fn given_a_name_without_a_local_group_when_a_peer_publishes_it_should_keep_it_fo
     let mut partition = partition();
     let peer = BTreeMap::from([(holder(), offset(2, 77))]);
 
-    let adoptions = partition.geo_adoptions(&[], &peer, false);
+    let adoptions = partition.geo_adoptions(&[], &peer, false).rows;
     apply_adoptions(&mut partition, 1, &adoptions);
     assert_eq!(group_offset(&partition), None, "no group is bound yet");
 
@@ -247,7 +300,7 @@ fn given_a_position_ahead_of_the_data_when_reading_should_keep_it() {
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(holder(), offset(0, 1_000_000))]);
 
-    let adoptions = partition.geo_adoptions(&groups, &peer, false);
+    let adoptions = partition.geo_adoptions(&groups, &peer, false).rows;
     apply_adoptions(&mut partition, 2, &adoptions);
 
     assert_eq!(partition.offsets().commit_offset, 0, "an empty partition");
@@ -310,7 +363,7 @@ fn given_external_offsets_of_a_consuming_group_when_a_peer_holds_a_higher_one_sh
     assert!(partition.geo_folded(ConsumerKind::ExternalGroup, GROUP));
     let peer = BTreeMap::from([(external.clone(), offset(0, 90)), (holder(), offset(0, 90))]);
 
-    let adoptions = partition.geo_adoptions(&consuming, &peer, false);
+    let adoptions = partition.geo_adoptions(&consuming, &peer, false).rows;
 
     assert_eq!(
         adoptions,
@@ -331,7 +384,7 @@ fn given_external_offsets_of_a_group_missing_here_when_a_peer_publishes_them_sho
     let external = PositionHolder::ExternalGroup("kafka.cg.billing".to_owned());
     let peer = BTreeMap::from([(external.clone(), offset(0, 300))]);
 
-    let adoptions = partition.geo_adoptions(&[], &peer, false);
+    let adoptions = partition.geo_adoptions(&[], &peer, false).rows;
     apply_adoptions(&mut partition, 1, &adoptions);
 
     assert_eq!(partition.geo_position_offset(&external), Some(300));
@@ -359,7 +412,7 @@ fn given_a_plain_consumer_when_a_peer_holds_a_higher_offset_should_resume_there(
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(PositionHolder::Consumer(7), offset(0, 80))]);
 
-    let adoptions = partition.geo_adoptions(&[], &peer, false);
+    let adoptions = partition.geo_adoptions(&[], &peer, false).rows;
     apply_adoptions(&mut partition, 2, &adoptions);
 
     assert_eq!(consumer_offset(&partition, 7), Some(80));
@@ -385,7 +438,7 @@ fn given_a_plain_consumer_that_never_stored_here_when_a_peer_publishes_it_should
 {
     let mut partition = partition();
     let peer = BTreeMap::from([(PositionHolder::Consumer(7), offset(0, 55))]);
-    let adoptions = partition.geo_adoptions(&[], &peer, false);
+    let adoptions = partition.geo_adoptions(&[], &peer, false).rows;
     apply_adoptions(&mut partition, 1, &adoptions);
     assert_eq!(consumer_offset(&partition, 7), None, "not bound yet");
 

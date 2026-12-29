@@ -177,7 +177,7 @@ impl PollWindow {
         }
     }
 
-    pub(super) fn has_poll_ring(&self) -> bool {
+    pub(super) const fn has_poll_ring(&self) -> bool {
         !self.poll_ring.is_empty()
     }
 
@@ -190,7 +190,7 @@ impl PollWindow {
         before - self.poll_ring.len()
     }
 
-    pub(super) fn charged_bytes(&self) -> usize {
+    pub(super) const fn charged_bytes(&self) -> usize {
         self.poll_bytes.allocated + self.offsets.len() * INDEX_BYTES
     }
 

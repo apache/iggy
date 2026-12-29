@@ -104,12 +104,17 @@ answers `REQUEST_TIMED_OUT`. A full `record_wait` pool makes no request wait. Th
 wait see the records of other writers at a probe round, which probes the topics one after
 another. For a Fetch of at most 100 topics, that is within about 200 ms plus the time of two
 rounds: the rest of the round that missed the write, and the next one. Each further 100 topics add
-about 100 ms and the time of one more round. See the Fetch limits in the
-[README](../README.md).
+about 100 ms and the time of one more round. In a cluster, a probe can miss a new record for about a
+second. The Fetch then returns it at the end of its wait, if its byte and time limits leave room for
+the partition. See the Fetch limits in the [README](../README.md).
 
-A send is in doubt in two cases. Its answer did not come back by the deadline, or the connection
-broke during the send. The client gets `REQUEST_TIMED_OUT` (7) and retries. The
-records can still land, so a client that is not idempotent can write them twice.
+A send is in doubt when it went out and its answer did not come back by the deadline, also when the
+connection broke meanwhile. The client gets `REQUEST_TIMED_OUT` (7) and retries. The records can
+still land, so a client that is not idempotent can write them twice. A send that never went out does
+not count. That is a send without a connection to Iggy, which answers `NOT_LEADER_OR_FOLLOWER` (6),
+or one behind an earlier send in doubt, which answers 7. The gateway counts a send in doubt when the
+send ends, at most 45 s after its start. So the count can follow the answer, and a send that Iggy
+refuses late does not count.
 
 The pools, the Produce metrics and the in-doubt count appear only with the bridge.
 
@@ -148,7 +153,7 @@ the peer, the listener, the cause and a detail, such as the error or the request
 | `client_closed` | debug | The client closed or reset the connection |
 | `idle_timeout` | debug | No request within `IGGY_KAFKA_IDLE_TIMEOUT_SECS`, or within `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS` before authentication |
 | `shutdown` | debug | The gateway shut down |
-| `user_revoked` | info | The Iggy user of the connection was deleted, deactivated or renamed |
+| `user_revoked` | info | The Iggy user of the connection was deleted, deactivated or renamed, or its password changed. If the gateway reads all users again and does not find this user, it also closes the connection |
 | `reauthentication_required` | info | The SASL credential cache admitted the connection, and then the gateway did not follow Iggy's metadata change log. For 2 s no read reached the end of the log, or the gateway found a gap in it or stopped reading it. A password change can go unseen meanwhile, so the client signs in again |
 | `read_timeout` | warn | A request did not arrive in full within `IGGY_KAFKA_READ_TIMEOUT_SECS` |
 | `write_timeout` | warn | The client did not take a response within `IGGY_KAFKA_WRITE_TIMEOUT_SECS` |
@@ -160,7 +165,7 @@ the peer, the listener, the cause and a detail, such as the error or the request
 | `illegal_sasl_state` | warn | A request came before SASL authentication. The client is not configured for SASL on this listener |
 | `unsupported_sasl_mechanism` | warn | The client asked for a SASL mechanism other than `PLAIN` |
 | `authentication_failed` | warn | Iggy rejected the credentials, or the token was malformed |
-| `authentication_dropped` | warn | The credentials, or the user a client certificate names, were not checked. `detail` says why: the peer was throttled after a rejected login, no check slot came free, the check timed out, or Iggy was unreachable. A check cut short by a shutdown counts as `shutdown` |
+| `authentication_dropped` | warn | The credentials, or the user a client certificate names, were not checked. `detail` says why: the peer was throttled after a rejected login, no check slot came free, the check timed out, no second node confirmed a rejection, or Iggy was unreachable. A check cut short by a shutdown counts as `shutdown` |
 | `tls_handshake_failed` | warn | The TLS handshake failed or did not finish in time. A plaintext client on a TLS listener looks the same |
 | `certificate_rejected` | warn | The client certificate names no active Iggy user, or no mapping rule matches its subject |
 | `connection_limit` | warn | The listener held `IGGY_KAFKA_MAX_CONNECTIONS`. Counted in `connections_refused_total` |

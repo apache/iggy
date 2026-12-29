@@ -1916,7 +1916,10 @@ impl TopicCreateOptions {
 
     /// Whether the topic's mode makes it tier its sealed segments whatever
     /// `tiered_storage` these options name. No mode does.
-    #[deprecated(note = "no mode fixes tiered_storage, use GeoMode::may_tier")]
+    #[deprecated(
+        since = "0.12.1-edge.9",
+        note = "no mode fixes tiered_storage, use GeoMode::may_tier"
+    )]
     #[must_use]
     pub const fn fixes_tiered_storage(&self) -> bool {
         false

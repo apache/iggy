@@ -10,6 +10,11 @@ PRs without one may be closed at maintainer's discretion.
     - Maintainer may request for more details or a different approach
 3. Then code
 
+The [`needs-assignment` label](https://github.com/apache/iggy/issues?q=is%3Aissue+is%3Aopen+label%3Aneeds-assignment)
+lists open issues with no assignee, no `postponed` label and no open PR in the
+issue's **Development** section. `Relates to #123` alone does not create that link.
+The triage bot keeps it up to date. Comment on the issue and wait for assignment before starting.
+
 Connector issues and PRs go to [apache/iggy-connectors](https://github.com/apache/iggy-connectors).
 
 ### Good First Issues
@@ -95,7 +100,7 @@ Do not open a public issue or PR for it.
 3. Wait until a maintainer agrees on the approach and assigns the issue to you.
 4. Open one PR with the test and the fix, and link the issue with "Closes #123".
 5. If the fix is hard, the PR can hold only the test, marked `#[ignore]`. Put any suggested
-   fix in a TODO in the test, and link the issue with "Relates to #123".
+   fix in a TODO in the test, and mention the issue with "Relates to #123".
 
 ### Green CI
 
@@ -313,6 +318,9 @@ catch up on a schedule instead of straight away. On a PR opened by a
 first-time contributor, GitHub holds the workflows until a maintainer
 approves them. Until then these labels catch up on the same schedule, and a
 review, from anyone, moves no label and does not clear `S-stale`.
+
+If a maintainer manually changes either waiting label after a review is
+submitted, a delayed run of that review keeps the maintainer's choice.
 
 When a PR is opened, including a draft, `PR Triage Apply` checks its author once.
 It adds `Prolific Author` if a human author opened PRs in more than 20 visible

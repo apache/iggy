@@ -23,13 +23,13 @@
 //! formatter, and the `Debug` impls that keep cluster secrets unprinted.
 
 use super::cluster::{ClusterAuthConfig, ClusterJoinConfig};
-use super::external_auth::ExternalAuthConfig;
+use super::external_auth::{ExternalAuthConfig, ExternalAuthCredentialType};
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
 use super::partition::PartitionConfig;
 use super::quic::{QuicCertificateConfig, QuicConfig};
 use super::server::ServerConfig;
-use super::tcp::{TcpConfig, TcpTlsConfig};
+use super::tcp::{TcpConfig, TcpTlsClientAuthConfig, TcpTlsConfig};
 use std::fmt::{Debug, Display, Formatter};
 
 impl Display for ServerConfig {
@@ -153,9 +153,15 @@ impl Display for TcpTlsConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ enabled: {}, self_signed: {}, cert_file: {}, key_file: {} }}",
-            self.enabled, self.self_signed, self.cert_file, self.key_file
+            "{{ enabled: {}, self_signed: {}, cert_file: {}, key_file: {}, client_auth: {} }}",
+            self.enabled, self.self_signed, self.cert_file, self.key_file, self.client_auth
         )
+    }
+}
+
+impl Display for TcpTlsClientAuthConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{{ mode: {}, ca_file: {} }}", self.mode, self.ca_file)
     }
 }
 
@@ -188,13 +194,30 @@ impl Display for QuicCertificateConfig {
     }
 }
 
+impl Display for ExternalAuthCredentialType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::UsernamePassword => "username_password",
+            Self::PersonalAccessToken => "personal_access_token",
+        };
+        f.write_str(name)
+    }
+}
+
 impl Display for ExternalAuthConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ enabled: {}, url: [redacted], timeout: {}, max_concurrent_callouts: {} }}",
+            "{{ enabled: {}, url: [redacted], timeout: {}, max_concurrent_callouts: {}, credential_types: [",
             self.enabled, self.timeout, self.max_concurrent_callouts,
-        )
+        )?;
+        for (index, credential_type) in self.credential_types.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{credential_type}")?;
+        }
+        f.write_str("] }")
     }
 }
 

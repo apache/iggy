@@ -336,7 +336,7 @@ mod ffi {
         OnRead = 1,
         /// The reader stores the latest counted position, as the `auto_`
         /// fields of `PollOptions` say. A one-shot poll refuses it with
-        /// InvalidConfiguration (12), as it has nothing to count.
+        /// `InvalidConfiguration` (12), as it has nothing to count.
         Auto = 2,
     }
 
@@ -458,9 +458,9 @@ mod ffi {
         /// A group consumer joins only a group that exists, also when it joins
         /// again after a session loss, and creates none. A group that the
         /// lookup before the join does not find fails with
-        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
-        /// between that lookup and the join fails with ConsumerGroupIdNotFound
-        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// `ConsumerGroupNameNotFound` (5003), and a group that is deleted
+        /// between that lookup and the join fails with `ConsumerGroupIdNotFound`
+        /// (5000). Over HTTP a group consumer fails with `FeatureUnavailable` (5)
         /// either way. A standalone consumer ignores it.
         do_not_create_group: bool,
     }
@@ -522,12 +522,19 @@ mod ffi {
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
         skip: Vec<Box<Continuation>>,
-        /// True for messages that a lost read committed and that the reader
-        /// could not read again. The error is then `fetch_progress_uncertain`.
+        /// True for a gap of offsets this reader skipped after a lost read and
+        /// could not deliver (which can include offsets committed by the lost
+        /// read or processed by another group member after an owner change).
+        /// The error is then `fetch_progress_uncertain`.
         has_lost: bool,
         /// The first and last offset of those messages.
         lost_first: u64,
         lost_last: u64,
+        /// True for an unresolved read from an assignment that ended.
+        revoked: bool,
+        /// The first potentially missing offset, when known.
+        has_first_missing: bool,
+        first_missing: u64,
         /// True when the reader stopped the partition after refusals in a row
         /// that a retry does not change. Only a `seek` reads it again.
         lasting_refusal: bool,
@@ -1515,7 +1522,7 @@ mod ffi {
     }
 
     /// One list page query. The cursor travels as bytes, so the bridge refuses
-    /// text that is not UTF-8 with InvalidCommand. The flag keeps an absent
+    /// text that is not UTF-8 with `InvalidCommand`. The flag keeps an absent
     /// cursor apart from an empty one, which is refused.
     struct PageQuery {
         order: PageOrder,
@@ -1819,10 +1826,12 @@ mod ffi {
         /// ConsumerGroupPartitionNotOwned (5009) for a consumer group. The
         /// failed route is dropped and the next call routes again.
         ///
-        /// With `CommitPolicy::OnRead`, a lost reply fails with
-        /// FetchProgressUncertain (14010) and blocks the partition on this
-        /// client: later polls of it fail with PartitionLaneBlocked (14009)
-        /// until `abandon_operation` of the operation that the error names.
+        /// With `CommitPolicy::OnRead`, a lost reply returns
+        /// `FetchProgressUncertain` (14010). Progress calls on that partition
+        /// return `PartitionLaneBlocked` (14009) until a definitive late binary
+        /// reply or `abandon_operation` releases the block. If the reply
+        /// arrived first, `abandon_operation` returns `OperationNotRetained`
+        /// (14008).
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -2303,8 +2312,8 @@ mod ffi {
             continuation: &Continuation,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        /// Stops the consumer and stores as its commit policy says, as a
-        /// reader does. A second call does nothing.
+        /// Stops the consumer. With Auto, returns an error if storing the final
+        /// counted offsets fails or times out. A second call does nothing.
         fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
 
         /// Builds and initializes a member of the consumer group `name` that

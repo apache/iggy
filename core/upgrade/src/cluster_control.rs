@@ -311,6 +311,26 @@ pub enum ControlError {
     Evidence(#[source] ControlFailure),
 }
 
+impl ControlError {
+    pub(crate) fn is_permanent_refusal(&self) -> bool {
+        match self {
+            Self::NoPrimary(ControlFailure::Candidate(error)) => error.is_permanent_refusal(),
+            Self::Refused(_)
+            | Self::RequestMismatch
+            | Self::NoPrimary(ControlFailure::NoEndpoint)
+            | Self::Evidence(
+                ControlFailure::EndpointCluster(..) | ControlFailure::WrongCluster(..),
+            ) => true,
+            Self::NoPrimary(_)
+            | Self::Uncertain(_)
+            | Self::RevisionChanged
+            | Self::OperationActive
+            | Self::OperationNotFound
+            | Self::Evidence(_) => false,
+        }
+    }
+}
+
 /// The server operations the rolling controller needs.
 #[async_trait]
 pub trait ClusterControl: Send + Sync {

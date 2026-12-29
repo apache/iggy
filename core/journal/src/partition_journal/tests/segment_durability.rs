@@ -20,6 +20,65 @@ use super::*;
 #[cfg(target_os = "linux")]
 pub(super) const FILE_BLOCK_BYTES: u64 = 512;
 
+#[compio::test]
+async fn given_an_interrupted_sealed_checkpoint_roll_when_reopening_should_retry_from_the_old_boundary()
+ {
+    const BODY_BYTES: usize = 4096;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let prepare = segment_prepare(1, 0, 0, BODY_BYTES);
+    let checksum = prepare.header().checksum;
+    journal.append(prepare.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    let checkpoint = journal.segment_checkpoint().unwrap();
+    let sealed = partition.path().join("00000000000000000000.log");
+    let next = partition.path().join("00000000000000000001.log");
+    let bytes = std::fs::read(&sealed).unwrap();
+    storage.fail_next_directory_sync(partition.path());
+
+    assert_eq!(
+        journal
+            .roll_sealed_checkpoint(checkpoint)
+            .await
+            .unwrap_err()
+            .kind(),
+        INJECTED_FAULT,
+    );
+    assert!(next.exists());
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_checkpoint(), Some(checkpoint));
+    assert!(!next.exists(), "the old frontier does not own the new name");
+    let empty = journal.roll_sealed_checkpoint(checkpoint).await.unwrap();
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.segment_checkpoint(), Some(empty));
+    assert_eq!(journal.head(), 1);
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert!(!journal.segment_checkpoint_is_reserved());
+    journal
+        .append(segment_prepare(2, checksum, 1, BODY_BYTES).into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(sealed).unwrap(), bytes);
+    assert_eq!(std::fs::metadata(next).unwrap().len(), BODY_BYTES as u64);
+}
+
 /// Read as missing, a frontier that fails to open would make the open
 /// treat the WAL as new.
 #[compio::test]
@@ -220,12 +279,14 @@ async fn given_started_write_backs_when_a_view_change_drops_the_tail_should_move
 {
     let partition = tempdir().unwrap();
     let mut journal = write_back_journal(partition.path()).await;
-    let mut parent = 0;
-    for first_op in [1, WRITE_BACK_BATCH + 1] {
-        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
-    }
+    let parent = append_batch(&mut journal, 1, 0).await;
+    append_batch(&mut journal, WRITE_BACK_BATCH + 1, parent).await;
+    // A competing journal can release the write-back slot between the two files.
+    start_write_back_until(&mut journal, |journal| {
+        journal.write_back.started_through() > 0 && journal.segment_write_back() > 0
+    })
+    .await;
     let started = journal.segment_write_back();
-    assert!(journal.write_back.started_through() > 0);
 
     journal.truncate_from(WRITE_BACK_BATCH + 1).await.unwrap();
     assert_eq!(journal.write_back.started_through(), 0);

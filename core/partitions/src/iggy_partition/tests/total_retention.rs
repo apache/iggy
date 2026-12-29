@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict};
+use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict, store_for_eviction};
+use super::retention::{CONSUMER_ID, seed_consumer_offset};
 use super::segment_chain::tiered_partition;
 use super::*;
 use crate::iggy_partition::retention_end;
@@ -50,6 +51,7 @@ async fn partition_with_remote_segments() -> (tempfile::TempDir, IggyPartition<I
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     confirm(&mut partition, &SEALED_STARTS);
+    Box::pin(store_for_eviction(&mut partition, &SEALED_STARTS)).await;
     Box::pin(evict(&mut partition, u64::MAX, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL]);
     (directory, partition)
@@ -75,13 +77,6 @@ fn starts(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
 
 fn sealed_size(partition: &IggyPartition<IggyMessageBus>, slot: usize) -> u64 {
     partition.log.segments()[slot].size.as_bytes_u64()
-}
-
-fn commit_consumer_offset(partition: &IggyPartition<IggyMessageBus>, offset: u64) {
-    partition.consumer_offsets.borrow_mut().insert(
-        7,
-        ConsumerOffset::new(ConsumerKind::Consumer, 7, offset, String::new()),
-    );
 }
 
 fn file(directory: &Path, start_offset: u64, extension: &str) -> PathBuf {
@@ -184,6 +179,7 @@ async fn given_a_remote_and_a_local_segment_when_the_primary_decides_by_size_sho
     let (_directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     confirm(&mut partition, &SEALED_STARTS);
+    Box::pin(store_for_eviction(&mut partition, &SEALED_STARTS)).await;
     Box::pin(evict(&mut partition, SEALED[0].1, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
     let now = IggyTimestamp::now();
@@ -202,10 +198,16 @@ async fn given_a_committed_consumer_offset_when_the_primary_decides_should_stop_
     let (_directory, partition) = Box::pin(partition_with_remote_segments()).await;
     let decide = || partition.total_retention_end(an_hour_from_now(), one_second(), Some(0));
 
-    commit_consumer_offset(&partition, SEALED[1].1 - 1);
+    seed_consumer_offset(&partition, CONSUMER_ID, SEALED[1].1 - 1);
     assert_eq!(decide(), Some(SEALED[0].1));
 
-    commit_consumer_offset(&partition, SEALED[0].1 - 1);
+    let group = ConsumerKind::ConsumerGroup;
+    partition.seed_recovered_consumer_offset(group, CONSUMER_ID, 0, 0);
+    partition.apply_local_poll_offset(group, CONSUMER_ID, SEALED[1].1);
+    assert_eq!(decide(), None);
+    partition.forget_recovered_consumer_offset(group, CONSUMER_ID);
+
+    seed_consumer_offset(&partition, CONSUMER_ID, SEALED[0].1 - 1);
     assert_eq!(decide(), None);
 }
 
@@ -390,9 +392,9 @@ async fn given_a_link_position_when_the_primary_decides_should_hold_retention_un
     // The lowest of two holders holds, and a consumer below both holds more.
     partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1, 1, 1);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[0].1));
-    commit_consumer_offset(&partition, 0);
+    seed_consumer_offset(&partition, CONSUMER_ID, 0);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), None);
-    partition.consumer_offsets.borrow_mut().clear();
+    partition.forget_recovered_consumer_offset(ConsumerKind::Consumer, CONSUMER_ID);
 
     // Deleting the group of a holder deletes its offset, which releases it.
     partition.forget_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1);

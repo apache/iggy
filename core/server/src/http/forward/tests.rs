@@ -664,6 +664,11 @@ fn read_request_head(socket: &mut std::net::TcpStream) -> String {
 
 /// A state whose metadata primary, replica 0, serves HTTP at `address`.
 fn state_with_metadata_primary_at(address: SocketAddr, hostname: Option<&str>) -> HttpState {
+    state_with_node_at(0, address, hostname)
+}
+
+/// A state of replica 0 whose roster names node `replica_id` at `address`.
+fn state_with_node_at(replica_id: u8, address: SocketAddr, hostname: Option<&str>) -> HttpState {
     let mut state = read_state_on(None, Some(KEY_MATERIAL));
     let roster = Rc::get_mut(&mut Rc::get_mut(&mut state).expect("one state owner").roster)
         .expect("one roster owner");
@@ -671,12 +676,12 @@ fn state_with_metadata_primary_at(address: SocketAddr, hostname: Option<&str>) -
     roster.nodes.push(
         ResolvedClusterNode::try_from(ClusterNodeConfig {
             rack: None,
-            name: "primary".to_owned(),
+            name: format!("node-{replica_id}"),
             ip: hostname.is_none().then(|| address.ip().to_string()),
             hostname: hostname.map(str::to_owned),
             advertised_address: None,
             advertised_addresses: Vec::new(),
-            replica_id: 0,
+            replica_id,
             ports: TransportPorts {
                 http: Some(address.port()),
                 ..TransportPorts::default()
@@ -1060,7 +1065,7 @@ async fn given_a_dropped_floor_read_when_waiters_remain_should_send_the_next_rea
 async fn given_a_full_forward_budget_when_reading_the_metadata_floor_should_still_wait_for_it() {
     let state = read_state_on(None, Some(KEY_MATERIAL));
     state.forward.in_flight.set(MAX_IN_FLIGHT_FORWARDS);
-    let mut waiting = Box::pin(metadata_floor(
+    let mut waiting = pin!(metadata_floor(
         &state,
         Instant::now() + PARTITION_REQUEST_DEADLINE,
     ));
@@ -1409,6 +1414,161 @@ async fn given_an_outcome_that_is_not_a_gate_refusal_when_routing_should_answer_
     );
 }
 
+/// A relay reaching a sealed source past its cut must not hold the slot until
+/// the deadline. The owner refuses the primary lookup as transient, and the
+/// route epoch check answers `NotPrimary` at once so the relay bounces back.
+#[compio::test]
+async fn given_a_sealed_source_relay_target_when_routing_by_epoch_should_refuse_not_primary_at_once()
+ {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(
+        PartitionHop::Target(PartitionRoute {
+            partition_id: 0,
+            context: NO_CONTEXT,
+            configuration_epoch: 1,
+            budget: BUDGET,
+        }),
+        BUDGET,
+    );
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Local,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("the route epoch check looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted,
+        ))
+        .unwrap();
+    let response = answer.await.expect("the sealed source answers");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !response.headers().contains_key(PARTITION_PRIMARY_HEADER),
+        "a refusing copy names no primary"
+    );
+    assert_eq!(attempts.get(), 0, "the relay never ran locally");
+}
+
+/// A relay reaching a copy whose history a delete fence removed answers the
+/// owner's own `HistoryUnavailable` at once rather than polling to the deadline.
+#[compio::test]
+async fn given_a_deleted_history_relay_target_when_routing_by_epoch_should_answer_history_unavailable()
+ {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(
+        PartitionHop::Target(PartitionRoute {
+            partition_id: 0,
+            context: NO_CONTEXT,
+            configuration_epoch: 1,
+            budget: BUDGET,
+        }),
+        BUDGET,
+    );
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Local,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("the route epoch check looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    let response = answer.await.expect("the deleted history answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(attempts.get(), 0, "the relay never ran locally");
+}
+
+/// A lookup-first contact whose owner reports the history as deleted answers at
+/// once: the lookup will never name a primary here, so it must not poll out the
+/// deadline into a 503.
+#[compio::test]
+async fn given_a_deleted_history_when_looking_up_the_primary_should_answer_at_once() {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let request = partition_request(PartitionHop::Contacted, BUDGET);
+    let attempts = Cell::new(0);
+    let mut answer = pin!(serve_partition(
+        &state,
+        &request,
+        IggyNamespace::new(1, 1, 0),
+        NO_CONTEXT,
+        PartitionEffect::Write,
+        FirstAttempt::Lookup,
+        async || -> Result<Response, PartitionWriteError> {
+            attempts.set(attempts.get() + 1);
+            Ok(StatusCode::CREATED.into_response())
+        },
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("a lookup-first contact looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    let response = answer.await.expect("the deleted history answers");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        attempts.get(),
+        0,
+        "no local attempt and no poll to the deadline"
+    );
+}
+
+/// A `?ack=none` write whose owner reports the history as deleted surfaces the
+/// deny, so the caller is answered instead of polling for a primary.
+#[compio::test]
+async fn given_a_deleted_history_when_requiring_the_local_primary_should_surface_it() {
+    let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+    let state = read_state_on(Some(sender), None);
+    let mut answer = pin!(require_local_primary(
+        &state,
+        IggyNamespace::new(1, 1, 0),
+        Instant::now() + BUDGET,
+    ));
+    assert!(poll!(answer.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead { reply, .. })) =
+        owner_inbox.try_recv()
+    else {
+        panic!("require_local_primary looks the owner up");
+    };
+    reply
+        .try_send(PartitionReadReply::Rejected(IggyError::HistoryUnavailable))
+        .unwrap();
+    assert_eq!(answer.await, Err(IggyError::HistoryUnavailable));
+}
+
 #[compio::test]
 async fn given_an_idle_relay_connection_when_dns_fails_should_reuse_the_socket() {
     const HOST: &str = "pooled.invalid";
@@ -1714,4 +1874,143 @@ async fn given_a_write_that_would_register_a_session_here_when_routing_should_lo
         );
         assert_eq!((attempts, probes), (1, 0), "{hop:?} serves first");
     }
+}
+
+const PEER: u8 = 1;
+
+fn text_reply(status: StatusCode, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+async fn error_code_of(response: Response) -> String {
+    let body = to_bytes(response.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .expect("error body");
+    let error: serde_json::Value = serde_json::from_slice(&body).expect("JSON error");
+    error["code"].as_str().expect("error code").to_owned()
+}
+
+#[compio::test]
+async fn given_metrics_of_a_named_node_when_relaying_should_answer_with_its_exposition() {
+    const EXPOSITION: &str = "# TYPE streams gauge\nstreams 4\n# EOF\n";
+    let (address, server) = answer_with(vec![text_reply(StatusCode::OK, EXPOSITION)]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(CONTENT_TYPE),
+        Some(&HeaderValue::from_static("text/plain; charset=utf-8"))
+    );
+    let body = to_bytes(response.into_body(), RESPONSE_BODY_LIMIT)
+        .await
+        .expect("body");
+    assert_eq!(body, EXPOSITION);
+    assert_eq!(state.forward.in_flight.get(), 0);
+}
+
+#[compio::test]
+async fn given_a_node_that_refuses_the_bearer_when_relaying_metrics_should_not_answer_401() {
+    let (address, server) = answer_with(vec![text_reply(StatusCode::UNAUTHORIZED, "")]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_refused_credential");
+}
+
+#[compio::test]
+async fn given_a_node_that_is_down_when_relaying_metrics_should_answer_unreachable() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let address = listener.local_addr().expect("address");
+    drop(listener);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_unreachable");
+    assert_eq!(state.forward.in_flight.get(), 0);
+}
+
+#[compio::test]
+async fn given_a_relayed_scrape_when_it_names_another_node_should_not_relay_it_on() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let state = state_with_node_at(PEER, address, None);
+    let mut headers = HeaderMap::new();
+    headers.insert(FORWARDED_HEADER, FORWARDED_VALUE);
+
+    let response = relay_node_metrics(&state, &headers, PEER).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "node_mismatch");
+}
+
+/// A target with a stalled shard answers once its client count gave up on it.
+#[compio::test]
+async fn given_a_node_with_a_stalled_shard_when_relaying_metrics_should_wait_for_its_answer() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("client connection");
+        drop(read_request_head(&mut socket));
+        std::thread::sleep(LIST_CLIENTS_GATHER_TIMEOUT + Duration::from_millis(200));
+        socket
+            .write_all(text_reply(StatusCode::OK, "# EOF\n").as_bytes())
+            .expect("reply");
+    });
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[compio::test]
+async fn given_metrics_over_the_body_limit_when_relaying_should_name_the_limit() {
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        RESPONSE_BODY_LIMIT + 1
+    );
+    let (address, server) = answer_with(vec![reply]);
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    server.join().expect("the node answered");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code_of(response).await, "metrics_too_large");
+}
+
+#[compio::test]
+async fn given_no_shared_key_material_when_relaying_metrics_should_say_why() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let mut state = state_with_node_at(PEER, address, None);
+    Rc::get_mut(&mut state)
+        .expect("one state owner")
+        .forward
+        .relay_key = None;
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error_code_of(response).await, "relay_unavailable");
+}
+
+#[compio::test]
+async fn given_a_node_outside_the_roster_when_relaying_metrics_should_answer_not_found() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let state = state_with_node_at(PEER, address, None);
+
+    let response = relay_node_metrics(&state, &HeaderMap::new(), PEER + 1).await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

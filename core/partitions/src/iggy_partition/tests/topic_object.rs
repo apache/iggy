@@ -34,8 +34,8 @@ fn geo_partition() -> IggyPartition<RecordingBus> {
     partition
 }
 
-fn at(micros: u64) -> IggyTimestamp {
-    IggyTimestamp::from(micros)
+const fn at(micros: u64) -> u64 {
+    micros
 }
 
 fn retry() -> u64 {
@@ -140,6 +140,24 @@ fn given_a_geo_topic_partition_that_places_batches_when_its_primary_has_not_read
     let (id, key, _scope) = partition.begin_topic_object_check(at(START)).unwrap();
     partition.finish_topic_object_check(id, &Ok(Ok(TopicRead::Found(object(key)))), at(START));
 
+    assert!(partition.takes_placed_sends());
+}
+
+#[test]
+fn given_a_placing_partition_that_drains_for_a_handover_should_take_no_placed_send_until_it_ends() {
+    let mut partition = geo_partition();
+    partition.set_places_batches(true);
+    let (id, key, _scope) = partition.begin_topic_object_check(at(START)).unwrap();
+    partition.finish_topic_object_check(id, &Ok(Ok(TopicRead::Found(object(key)))), at(START));
+    assert!(partition.takes_placed_sends());
+
+    partition.begin_handover_drain(std::time::Instant::now() + std::time::Duration::from_secs(60));
+
+    assert!(
+        !partition.takes_placed_sends(),
+        "a send staged while draining would claim offsets under a view the cut moved past"
+    );
+    partition.end_handover_drain();
     assert!(partition.takes_placed_sends());
 }
 
@@ -275,7 +293,7 @@ async fn given_topic_objects_of_two_roots_when_listing_one_should_skip_the_keys_
     };
     let scope = TierScope::new();
     objects
-        .put(object(ours), scope.token())
+        .put(object(ours), 0, scope.token())
         .await
         .unwrap()
         .unwrap();

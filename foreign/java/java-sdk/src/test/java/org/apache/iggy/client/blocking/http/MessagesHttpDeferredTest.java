@@ -22,6 +22,7 @@ package org.apache.iggy.client.blocking.http;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.hc.core5.http.ConnectionRequestTimeoutException;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyException;
@@ -308,11 +309,19 @@ class MessagesHttpDeferredTest {
                         .withMaxWait(Duration.ZERO)
                         .withRequestTimeout(Duration.ofSeconds(1));
 
+                long startNanos = System.nanoTime();
                 assertThatThrownBy(() -> poll(client, Consumer.of(2L), shortPoll))
-                        .isInstanceOf(IggyServerException.class)
-                        .hasCauseInstanceOf(CancellationException.class)
-                        .extracting(error -> ((IggyServerException) error).getErrorCode())
-                        .isEqualTo(IggyErrorCode.TRANSIENT_NOT_ACCEPTED);
+                        .isInstanceOfSatisfying(IggyServerException.class, error -> {
+                            assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.TRANSIENT_NOT_ACCEPTED);
+                            // The SDK cancellation and the HTTP pool's lease timeout share the same deadline.
+                            assertThat(error.getCause())
+                                    .isInstanceOfAny(
+                                            CancellationException.class, ConnectionRequestTimeoutException.class);
+                        });
+                assertThat(Duration.ofNanos(System.nanoTime() - startNanos))
+                        .isBetween(
+                                shortPoll.requestTimeout().minus(DEADLINE_SLACK),
+                                shortPoll.requestTimeout().plus(Duration.ofSeconds(10)));
 
                 assertThat(peer.queries).hasSize(DEFERRED_CONNECTION_LIMIT);
                 release.countDown();

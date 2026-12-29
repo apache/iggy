@@ -216,7 +216,7 @@ func main() {
 
 The consumer reads partition `0` independently and keeps its offset only in memory. Restarting reads from offset `0` again, or the earliest retained message if older messages were removed.
 
-Uncompressed payloads and user headers alias the reply buffer, so retaining their slices pins the whole reply. Copy those bytes to retain only the message you need. S2 decompression allocates a separate payload buffer.
+Payloads and user headers alias the reply buffer, so retaining their slices pins the whole reply. Copy those bytes to retain only the message you need.
 
 ## TLS
 
@@ -254,7 +254,19 @@ if err != nil {
 }
 ```
 
-The output is the 12-byte nonce, then the ciphertext with its 16-byte tag, the format of the Rust SDK's `Aes256GcmEncryptor`. With the same key and without S2 compression, both SDKs read each other's messages. With S2, the Go client compresses the encrypted payload, and the Rust SDK cannot decrypt it. A message that does not decrypt fails the poll with `ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `ErrInvalidConfiguration`, because the server would store the offset before the client decrypts. `reader.NewPartitionReader` and `reader.NewIggyConsumer` refuse such a client with `ErrFeatureUnavailable`.
+The output is the 12-byte nonce, then the ciphertext with its 16-byte tag, the format of the Rust SDK's `Aes256GcmEncryptor`. With the same key, both SDKs read each other's messages. A message that does not decrypt fails the poll with `ErrCannotDecryptData`. With an encryptor, `PollMessages` refuses `iggcon.OnReadCommit()` with `ErrInvalidConfiguration`, because the server would store the offset before the client decrypts. `reader.NewPartitionReader` and `reader.NewIggyConsumer` refuse such a client with `ErrFeatureUnavailable`.
+
+## Messages sent with S2 compression
+
+`IggyTcpClient.MessageCompression` let the Go client compress payloads with S2. Nothing on the wire marked a payload as compressed, so a reader with a different setting, or any other SDK, got the compressed bytes. The option is removed, and the client sends and returns payloads as they are.
+
+Messages that were sent with S2 stay compressed, and a poll returns their payloads as stored. To read them, decode payloads with `s2.Decode(nil, payload)` from `github.com/klauspost/compress/s2`. How a payload was stored depends on the client that sent it:
+
+- Clients built before [#5346](https://github.com/apache/iggy/pull/5346), which include every release up to `v0.10.1-edge.6`, sent empty payloads and payloads shorter than 32 bytes uncompressed. A stored payload of 32 bytes or more is compressed. A shorter one can be either: raw bytes can be valid S2 data that decodes without an error to different content.
+- Those clients also compressed the payloads in the caller's slice. If the caller retried `SendMessages` with the same slice, each retry added another S2 layer, so one decode can still leave compressed bytes.
+- Clients built with #5346 compressed every nonempty payload once. With `client.WithEncryptor`, they compressed the encrypted payload, so poll without the encryptor, decode the payload, and then decrypt it with the encryptor. User headers were never compressed, so decrypt them as they are.
+
+The bytes of a payload do not tell whether a short payload is compressed, or how many layers a payload has. To decide, you need independent knowledge of the producer or the payload, for example the format or the length of its messages.
 
 ## Username and password limits
 
@@ -272,9 +284,21 @@ Crash durability follows the topic's `durability` policy: `replicated` confirms 
 
 The client exposes `CreateConsumerGroup`, `JoinConsumerGroup`, `LeaveConsumerGroup`, `GetConsumerGroups` and `SyncConsumerGroup`. A one-shot `PollMessages` reads an explicit partition. Use `reader.NewPartitionReader` or `reader.NewIggyConsumer` with `iggcon.NewGroupConsumer` to read the full assignment.
 
+> Unreleased: both group constructors require a comparable client after `Unwrap()`. If your custom client contains a map, slice or func field (or an interface field holding one), pass a pointer to it. Passing a non-comparable value returns `ierror.ErrInvalidCommand`.
+>
+> In the Go SDK, the same client can open only one reader or consumer for a given stream, topic and group (this guard is Go-only). Both constructors return `ierror.ErrInvalidCommand` for a duplicate. A failed join or completed close releases the reservation. Use the same identifiers each time because the client treats names and numeric IDs as distinct.
+
 The reader joins, refreshes assignments and leaves on `Close`. Its default wait is five seconds. `Commit` stores a delivered checkpoint after processing. `iggcon.AutoCommitPolicy(iggcon.DefaultAutoCommit())` selects automatic commits after processing. See [Deferred polling](/docs/sdk/deferred-polling).
 
 > Unreleased: if the group does not exist, the reader fails with `ierror.ErrConsumerGroupNameNotFound` (5003), which wraps the `ierror.ErrConsumerGroupIdNotFound` (5000) of the server. If the group disappears later, `Next` returns that error in a `reader.ReadError`. `v0.10.0` returns the 5000 alone, so `errors.Is(err, ierror.ErrConsumerGroupIdNotFound)` matches in both versions.
+
+> Unreleased: after sign-out, the reader reports `ierror.ErrUnauthenticated` once for all partitions. It keeps retrying and resumes after sign-in. In `v0.10.0`, six consecutive authentication refusals can stop a partition until you call `Seek`.
+
+> Unreleased: under every commit policy, `Shutdown` waits for an active `Consume` handler to return or the shutdown context to end. In `v0.10.0`, `Shutdown` closes the reader without waiting for the handler.
+>
+> Inside a handler, pass the handler's context or one derived from it to `Shutdown`. The call returns immediately. Once the handler returns, `Consume` closes the reader and reports any close error. With an unrelated context, the handler waits for itself until that context ends. Using `context.Background()` deadlocks.
+
+Under `CommitAfterProcessing`, `Consume` counts the message only when the handler succeeds, so closing early can cause redelivery. For `Next` and `Messages`, the last message counts when you request the next one or call `Shutdown`.
 
 ## Geo topics and their shadow topics
 

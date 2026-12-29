@@ -101,16 +101,36 @@ where
             >= commit_max
     }
 
+    /// Learners confirm only the applied history they can recover after a crash.
+    #[must_use]
+    pub fn durable_applied_op(&self) -> Option<u64> {
+        if self.requires_state_transfer()
+            || !self.can_report_progress()
+            || !self.wal_keeps_log_view()
+        {
+            return None;
+        }
+        let applied = self.consensus.commit_min();
+        let Some(wal) = &self.persistence else {
+            return Some(applied);
+        };
+        let durable = applied.min(wal.durable_op());
+        ((applied == 0 || durable > 0) && wal.is_durable_through(durable)).then_some(durable)
+    }
+
+    fn can_report_progress(&self) -> bool {
+        self.consensus.is_normal()
+            && !self.consensus.is_transferring()
+            && !self.consensus.has_untrusted_log()
+            && !self.view_fenced()
+            && !self.read_history_is_changing()
+    }
+
     /// The held prefix finds replication gaps. The received prefix inside it
     /// follows the same per-operation durability contract as prepare acks.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
-        if !self.consensus.is_normal()
-            || self.consensus.is_transferring()
-            || self.consensus.has_untrusted_log()
-            || self.view_fenced()
-            || self.read_history_is_changing()
-        {
+        if self.consensus.needs_superblock_persist() || !self.can_report_progress() {
             return None;
         }
         let held_through = self.held_through();
@@ -209,6 +229,14 @@ where
         self.view_fence
             .as_ref()
             .is_some_and(|fence| fence.through > self.consensus.commit_min())
+    }
+
+    /// Whether `op` lies in the fenced window, which nothing commits or
+    /// acknowledges until the view's log proves it.
+    pub(super) fn view_fence_covers(&self, op: u64) -> bool {
+        self.view_fence
+            .as_ref()
+            .is_some_and(|fence| op > self.fence_floor() && op <= fence.through)
     }
 
     /// Whether the fence is still waiting for its anchor.
@@ -351,7 +379,7 @@ where
         Some(verdict)
     }
 
-    async fn drop_unproven_from(&mut self, op: u64) {
+    pub(super) async fn drop_unproven_from(&mut self, op: u64) {
         // The evicted ring holds only the applied prefix, so a broken entry above
         // `commit_min` is always resident.
         debug_assert!(self.log.journal().inner.holds_op(op));
@@ -545,7 +573,7 @@ where
                 self.recovered_durable_offset
                     .map_or(0, |offset| offset.saturating_add(1)),
             )
-            .max(self.installed_frontier.unwrap_or(0));
+            .max(self.installed_frontier.map_or(0, u64::from));
         let restored_position = active_size
             .checked_add(retained_info.size.as_bytes_u64())
             .ok_or(IggyError::CannotAppendMessage)?;

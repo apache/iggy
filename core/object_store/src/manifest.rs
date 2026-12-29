@@ -98,11 +98,12 @@ pub struct ManifestSegment {
 /// or stored, with a conditional put. A put that fails its condition reads
 /// the writer of the manifest that the store holds: a later view of the same
 /// cluster lifetime deposed this primary, which stops. A writer of an earlier
-/// view, or of another cluster lifetime, which only the cluster that took
-/// the store over in an origin recovery meets, is replaced. Views restart
-/// with a cluster lifetime, so they compare only within one. A manifest of a
-/// build that wrote no writer reads as the default, view 0, which deposes no
-/// writer.
+/// view is replaced. Views restart with a cluster lifetime, so they compare
+/// only within one: a writer of another cluster lifetime is replaced only
+/// while the store identity object names the cluster of this primary, as it
+/// does once that cluster took the store over in an origin recovery. A
+/// manifest of a build that wrote no writer reads as the default, view 0,
+/// which deposes no writer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ManifestWriter {
     /// The `cluster_uid` of the cluster lifetime, as the store identity

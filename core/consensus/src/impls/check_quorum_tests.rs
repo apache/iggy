@@ -25,6 +25,7 @@ use super::*;
 use crate::ViewChangeReason;
 use crate::test_bus::{NoopBus, advance_and_tick};
 use crate::vsr_timeout::TimeoutKind;
+use futures::FutureExt as _;
 use iggy_binary_protocol::CommitReplyEntry;
 use server_common::sharding::METADATA_GROUP;
 use server_common::tracing_capture::{LoggedEvent, logged_events};
@@ -48,6 +49,13 @@ fn primary(replicas: u8) -> VsrConsensus<NoopBus> {
 
 fn reply(replica: u8, counter: u64) -> CommitReplyEntry {
     test_bus::make_commit_reply(0, replica, counter)
+}
+
+#[test]
+fn given_one_voter_when_checking_the_initial_lease_should_need_no_backup() {
+    let consensus = primary(1);
+    assert!(consensus.has_quorum_lease());
+    assert!(!consensus.awaiting_initial_quorum_lease());
 }
 
 #[test]
@@ -403,6 +411,36 @@ fn given_a_quorum_member_that_stops_answering_when_the_primary_steps_down_should
     );
 }
 
+/// A primary that gives up leadership through the view probe wakes the
+/// clients waiting on its pipeline.
+#[test]
+fn given_a_primary_with_a_waiting_client_when_it_loses_its_heartbeat_quorum_should_cancel_the_wait()
+{
+    let leader = primary(3);
+    let message = Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            *header = PrepareHeader {
+                command: Command::Prepare,
+                size: u32::try_from(size_of::<PrepareHeader>()).unwrap(),
+                op: 1,
+                ..PrepareHeader::default()
+            };
+        },
+    );
+    let receiver = leader.pipeline_message_with_subscriber(PlaneKind::Metadata, &message);
+
+    let mut ticks = 0;
+    while leader.status() != Status::Recovering && ticks < 1_000 {
+        advance_and_tick(&leader, PlaneKind::Metadata);
+        ticks += 1;
+    }
+    assert_eq!(leader.status(), Status::Recovering);
+    assert!(
+        matches!(receiver.now_or_never(), Some(Err(crate::oneshot::Canceled))),
+        "the primary stepped down after {ticks} ticks and its client still waits"
+    );
+}
+
 /// Answer every heartbeat for three windows from each member but `silent`,
 /// flagging those in `fenced`, and return the primary's status.
 fn leading_after_answers(
@@ -571,4 +609,187 @@ fn given_backup_acks_when_checking_a_commit_point_should_confirm_only_members_ho
         consensus.confirmed_nodes_holding(COMMIT + 1, crate::MEMBER_LAG_MAX),
         Some(0b001)
     );
+}
+
+#[test]
+fn given_a_fenced_commit_reply_when_an_older_unfenced_reply_arrives_should_step_down_on_time() {
+    let in_order = primary(3);
+    let reordered = primary(3);
+
+    let mut first_ts = None;
+    let mut second_ts = None;
+    for tick in 1..=2 {
+        for action in advance_and_tick(&in_order, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                if tick == 1 {
+                    first_ts = Some(timestamp_monotonic);
+                } else {
+                    second_ts = Some(timestamp_monotonic);
+                }
+            }
+        }
+        let _ = advance_and_tick(&reordered, PlaneKind::Metadata);
+    }
+    let first_ts = first_ts.expect("first heartbeat sent");
+    let second_ts = second_ts.expect("second heartbeat sent");
+    let older_unfenced = reply(1, first_ts);
+    let newer_fenced = CommitReplyEntry {
+        flags: CommitReplyEntry::ACKS_FENCED,
+        ..reply(1, second_ts)
+    };
+
+    in_order.handle_commit_reply(&older_unfenced);
+    in_order.handle_commit_reply(&newer_fenced);
+
+    reordered.handle_commit_reply(&newer_fenced);
+    reordered.handle_commit_reply(&older_unfenced);
+
+    let step_down_tick = |consensus: &VsrConsensus<NoopBus>| {
+        (3..=2 * WINDOW_TICKS)
+            .find(|_| {
+                advance_and_tick(consensus, PlaneKind::Metadata);
+                !consensus.is_acting_primary()
+            })
+            .expect("primary must step down without an acknowledging quorum")
+    };
+    let in_order_tick = step_down_tick(&in_order);
+    let reordered_tick = step_down_tick(&reordered);
+    assert_eq!(in_order_tick, WINDOW_TICKS);
+    assert_eq!(
+        reordered_tick, in_order_tick,
+        "an older unfenced CommitReply must not revive quorum evidence after a newer fenced reply"
+    );
+}
+
+#[derive(Clone)]
+struct ManualClockBus {
+    monotonic_micros: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "test bus delivers nothing and advances a manual monotonic clock"
+)]
+impl message_bus::MessageBus for ManualClockBus {
+    fn monotonic_micros(&self) -> u64 {
+        self.monotonic_micros.get()
+    }
+
+    fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
+
+    async fn send_to_client(
+        &self,
+        _client_id: u128,
+        _data: impl Into<message_bus::BusMessage>,
+    ) -> Result<(), message_bus::SendError> {
+        Ok(())
+    }
+
+    async fn send_to_replica(
+        &self,
+        _replica: u8,
+        _data: server_common::iobuf::Frozen<{ server_common::MESSAGE_ALIGN }>,
+    ) -> Result<(), message_bus::SendError> {
+        Ok(())
+    }
+
+    fn set_connection_lost_fn(&self, _f: message_bus::ConnectionLostFn) {}
+    fn set_replica_forward_fn(&self, _f: message_bus::ReplicaForwardFn) {}
+}
+
+#[test]
+fn given_slow_tick_primary_when_monotonic_quorum_window_expires_should_lose_lease_and_step_down() {
+    let clock = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+    let bus = ManualClockBus {
+        monotonic_micros: std::rc::Rc::clone(&clock),
+    };
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, bus, LocalPipeline::new());
+    consensus.set_normal_heartbeat_ticks(WINDOW_TICKS);
+    consensus.set_commit_message_ticks(1);
+    consensus.init();
+    let window_micros = WINDOW_TICKS * crate::vsr_timeout::TICK_INTERVAL_MICROS;
+    // Before any backup answers, primary reads must not rely on the initial
+    // election grace period, while CheckQuorum still grants one window.
+    assert!(!consensus.has_quorum_lease());
+    assert!(consensus.has_check_quorum_monotonic_lease());
+    assert_eq!(consensus.quorum_lease_deadline(), Some(window_micros));
+
+    clock.set(crate::vsr_timeout::TICK_INTERVAL_MICROS);
+    let mut answered = false;
+    for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+        if let VsrAction::SendCommit {
+            timestamp_monotonic,
+            ..
+        } = action
+        {
+            consensus.handle_commit_reply(&reply(1, timestamp_monotonic));
+            answered = true;
+        }
+    }
+    assert!(answered);
+    assert_eq!(
+        consensus.quorum_lease_deadline(),
+        Some(crate::vsr_timeout::TICK_INTERVAL_MICROS + window_micros)
+    );
+
+    // At `window_micros`, the initial grace period has already expired, so the
+    // lease holds only because backup 1's reply renewed it.
+    clock.set(window_micros);
+    assert!(
+        consensus.has_quorum_lease(),
+        "backup reply must extend the monotonic quorum lease past the initial grace period"
+    );
+
+    // Advance wall clock to the renewed deadline without advancing ticks.
+    clock.set(crate::vsr_timeout::TICK_INTERVAL_MICROS + window_micros);
+    assert!(
+        !consensus.has_quorum_lease(),
+        "monotonic lease must expire immediately in wall time even when ticks stall"
+    );
+
+    // Next tick steps down immediately rather than waiting for the slowed tick window.
+    advance_and_tick(&consensus, PlaneKind::Metadata);
+    assert_eq!(consensus.status(), Status::Recovering);
+}
+
+#[test]
+fn given_new_multi_voter_primary_when_initial_lease_arrives_or_fences_should_stop_awaiting() {
+    let clock = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+    let bus = ManualClockBus {
+        monotonic_micros: std::rc::Rc::clone(&clock),
+    };
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, bus, LocalPipeline::new());
+    consensus.set_normal_heartbeat_ticks(WINDOW_TICKS);
+    consensus.set_commit_message_ticks(1);
+    consensus.init();
+    assert!(consensus.awaiting_initial_quorum_lease());
+
+    let mut last_seq = 0;
+    for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+        if let VsrAction::SendCommit {
+            timestamp_monotonic,
+            ..
+        } = action
+        {
+            last_seq = timestamp_monotonic;
+        }
+    }
+    assert_ne!(last_seq, 0);
+    consensus.handle_commit_reply(&reply(1, last_seq));
+    assert!(consensus.has_quorum_lease());
+    assert!(!consensus.awaiting_initial_quorum_lease());
+
+    // Once the lease was established, losing quorum via a fenced reply must
+    // refuse immediately instead of holding as a starting primary.
+    let fenced = CommitReplyEntry {
+        flags: CommitReplyEntry::ACKS_FENCED,
+        ..reply(1, last_seq)
+    };
+    consensus.handle_commit_reply(&fenced);
+    assert!(!consensus.has_quorum_lease());
+    assert!(!consensus.awaiting_initial_quorum_lease());
 }

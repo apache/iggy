@@ -24,6 +24,7 @@ using Apache.Iggy.Contracts;
 using Apache.Iggy.Contracts.Tcp;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
+using Apache.Iggy.IggyClient;
 using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Tests.Utils;
@@ -183,6 +184,57 @@ public sealed partial class NativeRecoveryTests
     }
 
     [Fact]
+    public async Task given_a_refused_replay_when_disconnected_before_the_retry_should_report_not_retained()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        var id = await RetainWriteAsync(cluster, client);
+        cluster.OnWrite = request => Reply(request.Operation, [], VsrError.TRANSIENT_NOT_ACCEPTED);
+        var refused = Signal();
+        var resume = Signal();
+        client.RefusalPauseHook = pause =>
+        {
+            refused.TrySetResult();
+            resume.Task.Wait(TimeSpan.FromSeconds(5), cluster.Token);
+            return pause;
+        };
+        var replay = client.ResolveOperationAsync(id, TimeSpan.FromSeconds(10), cluster.Token);
+        try
+        {
+            await refused.Task.WaitAsync(TimeSpan.FromSeconds(3), cluster.Token);
+            await client.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3), cluster.Token);
+        }
+        finally
+        {
+            resume.TrySetResult();
+        }
+
+        await Assert.ThrowsAsync<VsrOperationNotRetainedException>(() => replay);
+    }
+
+    [Fact]
+    public async Task given_an_in_flight_resolve_when_disconnected_should_throw_operation_not_retained()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        var operationId = await RetainWriteAsync(cluster, client);
+
+        var replayHeld = Signal();
+        var releaseReplay = Signal();
+        cluster.HoldReply = request => request.Operation == (byte)VsrOperation.StoreConsumerOffset
+            ? Hold(replayHeld, releaseReplay) : Task.CompletedTask;
+
+        var resolveTask = client.ResolveOperationAsync(operationId, TimeSpan.FromSeconds(5), cluster.Token);
+        await replayHeld.Task.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token);
+
+        await client.DisconnectAsync();
+        releaseReplay.TrySetResult();
+
+        await Assert.ThrowsAsync<VsrOperationNotRetainedException>(() =>
+            resolveTask.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token));
+    }
+
+    [Fact]
     public async Task given_a_signed_in_client_when_it_connects_after_a_disconnect_should_sign_in_by_itself()
     {
         using var cluster = new RecoveryCluster();
@@ -208,6 +260,114 @@ public sealed partial class NativeRecoveryTests
         Assert.Equal(registrations + 1, connected);
         Assert.Equal(connected + 1, cluster.Coordinator.Registrations);
         Assert.Equal(1, Volatile.Read(ref logouts));
+    }
+
+    [Fact]
+    public async Task given_a_running_connect_against_an_unreachable_port_when_disconnected_should_end_and_allow_next_connect()
+    {
+        var token = TestContext.Current.CancellationToken;
+        ushort port;
+        using (var probe = new MockNode())
+        {
+            port = probe.Port;
+        }
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{port}",
+            Protocol = Protocol.Tcp,
+            ReconnectionSettings = new ReconnectionSettings
+            {
+                Enabled = true,
+                MaxRetries = 0,
+                InitialDelay = TimeSpan.FromSeconds(5),
+                MaxDelay = TimeSpan.FromSeconds(5)
+            }
+        }, NullLoggerFactory.Instance);
+
+        var connecting = Signal();
+        client.SubscribeConnectionEvents(change =>
+        {
+            if (change.CurrentState == ConnectionState.Connecting)
+            {
+                connecting.TrySetResult();
+            }
+            return Task.CompletedTask;
+        });
+        var firstConnect = client.ConnectAsync(token);
+        await connecting.Task.WaitAsync(TimeSpan.FromSeconds(2), token);
+
+        await client.DisconnectAsync();
+        await Assert.ThrowsAsync<NotConnectedException>(() =>
+            firstConnect.WaitAsync(TimeSpan.FromSeconds(2), token));
+
+        using var node = new MockNode(port);
+        node.Serve(Answer);
+        await client.ConnectAsync(token).WaitAsync(TimeSpan.FromSeconds(2), token);
+        Assert.Equal(ConnectionState.Connected, client.State);
+    }
+
+    [Fact]
+    public async Task given_a_connect_waiting_for_cluster_metadata_when_disconnected_should_end_and_allow_next_connect()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var holdRoster = 1;
+        var rosterHeld = Signal();
+        node.Serve(request =>
+        {
+            if (request.Code == GET_CLUSTER_METADATA_CODE && Interlocked.Exchange(ref holdRoster, 0) == 1)
+            {
+                rosterHeld.TrySetResult();
+                return null;
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE
+                ? StandaloneRoster(node.Port)
+                : Answer(request);
+        });
+
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{node.Port}",
+            Protocol = Protocol.Tcp,
+            AutoLoginSettings = AutoLoginSettings.For("user", "secret"),
+            ReconnectionSettings = new ReconnectionSettings
+            {
+                Enabled = true,
+                MaxRetries = 0,
+                InitialDelay = TimeSpan.FromMilliseconds(10),
+                WaitAfterReconnect = TimeSpan.Zero
+            }
+        }, NullLoggerFactory.Instance);
+
+        var firstConnect = client.ConnectAsync(token);
+        await rosterHeld.Task.WaitAsync(TimeSpan.FromSeconds(2), token);
+
+        await client.DisconnectAsync();
+        await Assert.ThrowsAsync<NotConnectedException>(() =>
+            firstConnect.WaitAsync(TimeSpan.FromSeconds(2), token));
+
+        await client.ConnectAsync(token).WaitAsync(TimeSpan.FromSeconds(2), token);
+        await client.PingAsync(token);
+    }
+
+    [Fact]
+    public async Task given_a_metadata_watermark_when_disconnecting_should_forget_the_previous_cluster_commit()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        cluster.BeforeReply = (request, reply) =>
+        {
+            if (request.Operation == (byte)VsrOperation.DeleteStream)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_OP_OFFSET), 47);
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), 47);
+            }
+        };
+        await client.DeleteStreamAsync(Stream, cluster.Token);
+        var provider = (IConsumerGroupAssignmentProvider)client;
+        Assert.Equal(47UL, provider.MetadataWatermark);
+        await client.DisconnectAsync();
+        Assert.Equal(0UL, provider.MetadataWatermark);
     }
 
     [Fact]
@@ -470,7 +630,16 @@ public sealed partial class NativeRecoveryTests
         using var cluster = new RecoveryCluster();
         using var client = await cluster.ConnectAsync(heartbeat: TimeSpan.FromMilliseconds(20));
         await cluster.UntilAsync(() => cluster.Primary.Pings > 0 && cluster.Coordinator.Pings > 0);
+        var states = new ConcurrentQueue<ConnectionState>();
+        client.SubscribeConnectionEvents(change =>
+        {
+            states.Enqueue(change.CurrentState);
+            return Task.CompletedTask;
+        });
         await client.LogoutUserAsync(cluster.Token);
+        await client.DrainConnectionEventsAsync(cluster.Token);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+        Assert.DoesNotContain(ConnectionState.Connected, states);
         var primaryPings = cluster.Primary.Pings;
         var coordinatorPings = cluster.Coordinator.Pings;
         await Task.Delay(100, cluster.Token);
@@ -485,6 +654,87 @@ public sealed partial class NativeRecoveryTests
         await cluster.UntilAsync(() => cluster.Primary.Pings > primaryPings && cluster.Coordinator.Pings > coordinatorPings);
         Assert.Equal(2, cluster.Coordinator.Registrations);
         Assert.Equal(0, cluster.Primary.Registrations);
+    }
+
+    [Fact]
+    public async Task given_a_never_connected_client_when_logging_in_twice_should_fail_both_with_not_connected_and_emit_no_events()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        node.Serve(Answer);
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{node.Port}",
+            Protocol = Protocol.Tcp
+        }, NullLoggerFactory.Instance);
+        var events = new ConcurrentQueue<ConnectionStateChangedEventArgs>();
+        client.SubscribeConnectionEvents(change =>
+        {
+            events.Enqueue(change);
+            return Task.CompletedTask;
+        });
+
+        await Assert.ThrowsAsync<NotConnectedException>(() => client.LoginUserAsync("user", "secret", token));
+        await Assert.ThrowsAsync<NotConnectedException>(() => client.LoginUserAsync("user", "secret", token));
+        await Assert.ThrowsAsync<NotConnectedException>(() => client.LoginWithPersonalAccessTokenAsync("pat-token", token));
+        await client.DrainConnectionEventsAsync(token);
+
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+        Assert.Empty(events);
+        Assert.Equal(0, node.Connections);
+    }
+
+    [Fact]
+    public async Task given_a_recovery_whose_new_session_is_immediately_evicted_when_recovery_still_runs_should_recover_again()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync(heartbeat: TimeSpan.FromMilliseconds(25));
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
+
+        var registrations = new ConcurrentQueue<MockRequest>();
+        cluster.OnRegister = request =>
+        {
+            registrations.Enqueue(request);
+            return Answer(request);
+        };
+
+        var recoveryFinishing = Signal();
+        var releaseRecovery = Signal();
+        var heldOnce = 0;
+        var secondSessionRejected = Signal();
+        client.BeforeRecoveryExitHook = async () =>
+        {
+            if (Interlocked.Exchange(ref heldOnce, 1) == 0)
+            {
+                recoveryFinishing.TrySetResult();
+                await releaseRecovery.Task.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token);
+            }
+        };
+
+        cluster.OnBind = request =>
+        {
+            if (registrations.Count == 1 && request.ClientId == registrations.First().ClientId)
+            {
+                secondSessionRejected.TrySetResult();
+                return Reply(request.Operation, [], VsrError.UNAUTHENTICATED);
+            }
+            return Answer(request);
+        };
+
+        cluster.PingEviction = EvictionReason.SessionError;
+        await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync(cluster.Token));
+        cluster.PingEviction = null;
+
+        await recoveryFinishing.Task.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token);
+        await secondSessionRejected.Task.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token);
+        var pending = typeof(TcpMessageStream).GetField("_pendingRecoveryGeneration",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        await cluster.UntilAsync(() => pending.GetValue(client) is not null);
+        releaseRecovery.TrySetResult();
+
+        await cluster.UntilAsync(() => registrations.Count >= 2);
+        await StoreAsync(client, cluster.Token);
+        Assert.True(registrations.Count >= 2);
     }
 
     [Fact]
@@ -1431,6 +1681,105 @@ public sealed partial class NativeRecoveryTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task given_a_keyed_send_when_topic_recreated_with_different_partition_count_should_route_both_sends_to_new_partition(
+        bool cachedRoute)
+    {
+        using var cluster = new RecoveryCluster { PrimaryLeads = true };
+        cluster.PartitionCount = 4;
+        var incarnation = 17ul;
+        var sentPartitions = new ConcurrentQueue<uint>();
+        cluster.OnPrimary = request =>
+        {
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                return RouteReply(request, new PartitionContext(Volatile.Read(ref incarnation), 0,
+                    Volatile.Read(ref incarnation)), 1, cluster.PartitionCount);
+            }
+            return null;
+        };
+        cluster.OnSend = request =>
+        {
+            if (request.Context.Incarnation != Volatile.Read(ref incarnation))
+            {
+                return Reply(request.Operation, [], VsrError.HISTORY_UNAVAILABLE);
+            }
+            // Payload layout: [4B metadataLength][streamId][topicId][partitioning kind(1B), len(1B), value(4B)].
+            var body = request.Body;
+            var offset = 4 + 2 + body[5];
+            offset += 2 + body[offset + 1];
+            var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(body.AsSpan(offset + 2, 4));
+            sentPartitions.Enqueue(partitionId);
+            return Reply(request.Operation, new byte[4]);
+        };
+
+        using var client = await cluster.ConnectAsync();
+        // Pick a key whose xxHash32 % 4 != xxHash32 % 3.
+        var key = Partitioning.EntityIdString("key-0");
+        uint expectedOld = 0, expectedNew = 0;
+        for (var i = 0; i < 100; i++)
+        {
+            var candidate = Partitioning.EntityIdString($"key-{i}");
+            expectedOld = System.IO.Hashing.XxHash32.HashToUInt32(candidate.Value) % 4u;
+            expectedNew = System.IO.Hashing.XxHash32.HashToUInt32(candidate.Value) % 3u;
+            if (expectedOld != expectedNew && expectedOld is 1 or 2)
+            {
+                key = candidate;
+                break;
+            }
+        }
+        Assert.NotEqual(expectedOld, expectedNew);
+
+        var first = cachedRoute ? key : Partitioning.PartitionId(0);
+        await client.SendMessagesAsync(Stream, Topic, first, new Message(Guid.NewGuid(), "a"u8.ToArray()), cluster.Token);
+        Assert.Equal([cachedRoute ? expectedOld : 0u], sentPartitions.ToArray());
+
+        // Recreate topic with 3 partitions and new incarnation.
+        Volatile.Write(ref incarnation, 25ul);
+        cluster.PartitionCount = 3;
+
+        await client.SendMessagesAsync(Stream, Topic, key, new Message(Guid.NewGuid(), "b"u8.ToArray()), cluster.Token);
+        await client.SendMessagesAsync(Stream, Topic, key, new Message(Guid.NewGuid(), "c"u8.ToArray()), cluster.Token);
+
+        Assert.Equal([cachedRoute ? expectedOld : 0u, expectedNew, expectedNew], sentPartitions.ToArray());
+    }
+
+    [Fact]
+    public async Task given_a_keyed_send_when_client_disposed_should_fail_immediately_with_object_disposed()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var routeParked = Signal();
+        node.Serve(request =>
+        {
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                routeParked.TrySetResult();
+                return null;
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request);
+        });
+
+        var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{node.Port}",
+            Protocol = Protocol.Tcp,
+            ReconnectionSettings = new ReconnectionSettings { Enabled = true, MaxRetries = 0 }
+        }, NullLoggerFactory.Instance);
+        await client.ConnectAsync(token);
+        await client.LoginUserAsync("user", "secret", token);
+
+        var sendTask = client.SendMessagesAsync(Stream, Topic, Partitioning.EntityIdString("k"),
+            new Message(Guid.NewGuid(), "payload"u8.ToArray()), token);
+        await routeParked.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        client.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            sendTask.WaitAsync(TimeSpan.FromSeconds(2), token));
+    }
+
     [Fact]
     public async Task given_an_explicit_partition_when_not_found_should_return_the_original_error_without_reselection()
     {
@@ -1504,6 +1853,70 @@ public sealed partial class NativeRecoveryTests
         var attempts = cluster.Sends.ToArray();
         Assert.Equal(3, attempts.Length);
         Assert.All(attempts, attempt => Assert.Equal(attempts[0].RequestId, attempt.RequestId));
+    }
+
+    [Fact]
+    public async Task given_an_uncertain_send_when_the_primary_is_below_its_free_space_reserve_should_resend_until_it_settles()
+    {
+        using var cluster = new RecoveryCluster();
+        cluster.OnSend = request => cluster.Sends.Count switch
+        {
+            1 => Reply(request.Operation, [], VsrError.TRANSIENT_NOT_COMMITTED),
+            2 => Reply(request.Operation, [], VsrError.FREE_SPACE_RESERVE_REACHED),
+            _ => Reply(request.Operation, new byte[4])
+        };
+        using var client = await cluster.ConnectAsync();
+
+        await client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(0),
+            new Message(Guid.NewGuid(), "payload"u8.ToArray()), cluster.Token);
+
+        var attempts = cluster.Sends.ToArray();
+        Assert.Equal(3, attempts.Length);
+        Assert.All(attempts, attempt => Assert.Equal(attempts[0].RequestId, attempt.RequestId));
+    }
+
+    [Fact]
+    public async Task given_a_primary_below_its_free_space_reserve_when_sending_should_resend_the_request_on_the_same_route()
+    {
+        using var cluster = new RecoveryCluster();
+        cluster.OnSend = request => cluster.Sends.Count <= 2
+            ? Reply(request.Operation, [], VsrError.FREE_SPACE_RESERVE_REACHED) : Reply(request.Operation, new byte[4]);
+        using var client = await cluster.ConnectAsync();
+
+        await client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(0),
+            new Message(Guid.NewGuid(), "payload"u8.ToArray()), cluster.Token);
+
+        var attempts = cluster.Sends.ToArray();
+        Assert.Equal(3, attempts.Length);
+        Assert.All(attempts, attempt => Assert.Equal(attempts[0].RequestId, attempt.RequestId));
+        Assert.Equal(1, cluster.RouteLookups);
+    }
+
+    [Fact]
+    public async Task given_a_primary_below_its_free_space_reserve_until_the_deadline_when_sending_should_report_the_refusal()
+    {
+        const int DeadlineMs = 1_000;
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        // A public send gives the body that the call with the earlier deadline sends.
+        await client.SendMessagesAsync(Stream, Topic, Partitioning.PartitionId(0),
+            new Message(Guid.NewGuid(), "payload"u8.ToArray()), cluster.Token);
+        var send = Assert.Single(cluster.Sends).Body;
+        var lookups = cluster.RouteLookups;
+        cluster.OnSend = request => Reply(request.Operation, [], VsrError.FREE_SPACE_RESERVE_REACHED);
+        // The pause after the second refusal ends past the deadline, so the call ends between two attempts and never
+        // while a send waits for its answer.
+        var pauses = 0;
+        client.RefusalPauseHook = _ => ++pauses == 1 ? TimeSpan.Zero : TimeSpan.FromHours(1);
+
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendWithinAsync(client,
+            CommandCodes.SEND_MESSAGES_CODE, send, TimeSpan.FromMilliseconds(DeadlineMs), cluster.Token));
+
+        Assert.Equal(VsrError.FREE_SPACE_RESERVE_REACHED, error.StatusCode);
+        Assert.True(error.FromServer);
+        // The public send and the two attempts of the call.
+        Assert.Equal(3, cluster.Sends.Count);
+        Assert.Equal(lookups, cluster.RouteLookups);
     }
 
     [Theory]

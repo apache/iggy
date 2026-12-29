@@ -40,9 +40,9 @@
 //!
 //! `flags` bit 0 says that the successor adopted the batches that no proof
 //! names; the other bits are zero. Each end is one past the last offset it
-//! covers, so zero means none: `published_end` is where the manifest of the
-//! retired cluster ends, `proven_end` where the batches its proofs name
-//! end, and `cutover` where the batches the successor took end.
+//! covers, so zero means none: `published_end` is where the long-term
+//! segments of the retired cluster end, `proven_end` where the batches its
+//! proofs name end, and `cutover` where the batches the successor took end.
 
 use crate::error::ObjectStoreError;
 use crate::layout::{KeyLayout, ObjectPrefix};
@@ -62,7 +62,8 @@ pub const RECOVERY_PARTITIONS_MAX: usize = 1 << 20;
 pub struct RecoveredCutover {
     /// The partition incarnation that the successor took.
     pub prefix: ObjectPrefix,
-    /// One past the last offset of the retired cluster's manifest.
+    /// One past the last offset of the retired cluster's long-term segments,
+    /// those its manifest lists and those the successor added to them.
     pub published_end: u64,
     /// One past the last offset that proofs of the retired cluster name.
     pub proven_end: u64,

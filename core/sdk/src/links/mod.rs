@@ -30,6 +30,7 @@ use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEAD
 #[cfg(test)]
 use iggy_common::DiagnosticEvent;
 use iggy_common::IggyError;
+use iggy_common::transient_retries_off;
 use mux::MuxLink;
 use quic::QuicLink;
 use rustls::crypto::CryptoProvider;
@@ -214,6 +215,14 @@ impl Link {
         }
     }
 
+    /// Drops any late-reply state held for an abandoned committing request.
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        match self {
+            Self::Mux(link) => link.forget_cancelled(request),
+            Self::Quic(link) => link.forget_cancelled(request),
+        }
+    }
+
     /// Fails every request that waits on the link.
     pub(crate) fn close(&self) {
         match self {
@@ -279,11 +288,11 @@ pub fn backoff(attempt: u32, base: Duration, cap: Duration, draw: f64) -> Durati
 }
 
 /// Sleeps the [`backoff`] pause before retry `retry` of a request. Returns
-/// false instead if the retry cannot start before `deadline`. `draw` is the
-/// random fraction of the pause.
+/// false instead if the retry cannot start before `deadline`, or if the caller
+/// turned such retries off. `draw` is the random fraction of the pause.
 pub async fn pause_before_retry(retry: u32, deadline: Instant, draw: f64) -> bool {
     let pause = backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, draw);
-    if Instant::now() + pause >= deadline {
+    if transient_retries_off() || Instant::now() + pause >= deadline {
         return false;
     }
     sleep(pause).await;
