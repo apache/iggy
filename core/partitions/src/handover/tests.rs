@@ -24,12 +24,15 @@
 
 use super::{
     ABANDON_MOVE, AppliedAbandon, AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupAbandon, GroupConfirm,
-    GroupCut, HANDOVER_MACHINE, Handover,
+    GroupCut, HANDOVER_DRAIN_DEADLINE, HANDOVER_MACHINE, Handover, HandoverCutError,
+    HandoverStoreProbe, HandoverVersions,
 };
 use crate::iggy_partition::tests::{
-    checksummed_segment_prepare, repair_config, test_partition_on_shared_bus,
+    build_segment_record, checksummed_segment_prepare, repair_config, test_partition_on_shared_bus,
     test_partition_with_replicas,
 };
+use crate::read_runtime::ReadRuntime;
+use crate::segment_chain::{HashSource, SegmentRecord};
 use crate::state_machine::tests::{commit_all, head, partition_path, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
 use crate::state_transfer::{
@@ -39,18 +42,30 @@ use crate::state_transfer::{
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     IggyPartition, ManifestBase, ManifestPublishOutcome, ManifestPublished, PartitionIoStep,
+    RemoteObjects, RemoteSegments,
 };
 use consensus::{
     ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, VsrAction, target_view_after,
 };
+use futures::FutureExt;
+use futures::channel::oneshot;
+use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, StartViewChangeHeader};
 use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
-use iggy_object_store::ManifestWriter;
+use iggy_object_store::{
+    KeyLayout, ManifestWriter, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
+    ObjectStoreError, PutBody, PutOptions, SegmentKey, SegmentObject,
+};
 use journal::Journal;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
+use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const AUTHORIZED_OP: u64 = 41;
@@ -58,6 +73,244 @@ const AUTHORIZED_OP: u64 = 41;
 const OUTGOING_MEMBER: u8 = 2;
 /// Magic, group, incarnation and op ahead of the offsets artifact in a receipt checkpoint.
 const RETRY_CHECKPOINT_IDENTITY_LEN: usize = 4 + 3 * size_of::<u64>();
+
+#[test]
+fn given_a_large_evicted_prefix_when_cutting_should_budget_for_a_single_metadata_slot() {
+    // The verification lane may have only one slot available at 40 ms per pair.
+    let records: Vec<_> = (0..2_000)
+        .map(|start_offset| record_for_cut(start_offset, &[]))
+        .collect();
+    let elapsed = Duration::from_millis(40) * 2_000;
+    assert!(HandoverVersions::default().recheck_budget(&records) > elapsed);
+}
+
+struct CutClock {
+    now: Cell<Instant>,
+    timers: RefCell<Vec<(Instant, oneshot::Sender<()>)>>,
+}
+
+impl CutClock {
+    fn advance(&self, elapsed: Duration) {
+        let now = self.now() + elapsed;
+        self.now.set(now);
+        for (_, wake) in self
+            .timers
+            .borrow_mut()
+            .extract_if(.., |(at, _)| *at <= now)
+        {
+            let _expired = wake.send(());
+        }
+    }
+}
+
+impl ReadRuntime for CutClock {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        let (wake, timer) = oneshot::channel();
+        self.timers.borrow_mut().push((self.now() + duration, wake));
+        timer.map(drop).boxed_local()
+    }
+
+    fn spawn(&self, _future: LocalBoxFuture<'static, ()>) {
+        panic!("cut verification does not spawn work on the read runtime");
+    }
+}
+
+struct SlowCutStore {
+    objects: MemoryStore,
+    clock: Rc<CutClock>,
+    head_delay: Cell<Duration>,
+}
+
+impl RemoteObjects for SlowCutStore {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        RemoteObjects::get_range(&self.objects, key, range)
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            let delay = self.head_delay.get();
+            if !delay.is_zero() {
+                self.clock.sleep(delay).await;
+            }
+            ObjectStore::head(&self.objects, key).await
+        }
+        .boxed_local()
+    }
+}
+
+async fn store_for_version_pass(
+    count: u64,
+    indexed: u64,
+) -> (
+    Rc<RemoteSegments>,
+    Rc<SlowCutStore>,
+    ObjectPrefix,
+    Vec<SegmentRecord>,
+) {
+    let clock = Rc::new(CutClock {
+        now: Cell::new(Instant::now()),
+        timers: RefCell::default(),
+    });
+    let store = Rc::new(SlowCutStore {
+        objects: MemoryStore::new(),
+        clock: Rc::clone(&clock),
+        head_delay: Cell::default(),
+    });
+    let layout = KeyLayout::new("handover").unwrap();
+    let prefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 2,
+        partition_id: 3,
+        created_revision: 1,
+    };
+    let namespace = IggyNamespace::new(1, 2, 3);
+    let mut records = Vec::new();
+    for start_offset in 0..count {
+        let log = build_segment_record(namespace, start_offset);
+        records.push(record_for_cut(start_offset, &log));
+        let key = |object| {
+            layout.segment_key(&SegmentKey {
+                prefix,
+                start_offset,
+                object,
+            })
+        };
+        store
+            .objects
+            .put(
+                &key(SegmentObject::Log),
+                PutBody::from_bytes(log),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        if start_offset < indexed {
+            let index: Vec<u8> = [start_offset, 0, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            store
+                .objects
+                .put(
+                    &key(SegmentObject::Index),
+                    PutBody::from_bytes(index),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let remote = Rc::new(RemoteSegments::new(store.clone(), layout).with_runtime(clock));
+    (remote, store, prefix, records)
+}
+
+#[compio::test]
+async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_to_finish() {
+    let (remote, store, prefix, records) = store_for_version_pass(5, 4).await;
+    let clock = &store.clock;
+    let probe = HandoverStoreProbe {
+        remote: Some(Rc::clone(&remote)),
+        prefix: Some(prefix),
+        records: Ok(records),
+    };
+    let mut versions = HandoverVersions::default();
+    assert!(
+        remote
+            .check_handover(prefix, probe.records.as_ref().unwrap(), &mut versions, true)
+            .await
+            .is_none()
+    );
+
+    let head_delay = Duration::from_secs(4);
+    store.head_delay.set(head_delay);
+    {
+        let mut cut = pin!(probe.check_for_cut(&mut versions, || clock.now()));
+        for _ in 0..3 {
+            assert_eq!(futures::poll!(cut.as_mut()), Poll::Pending);
+            clock.advance(head_delay);
+        }
+        assert_eq!(
+            futures::poll!(cut.as_mut()),
+            Poll::Ready(Ok(clock.now() + HANDOVER_DRAIN_DEADLINE))
+        );
+    }
+
+    {
+        let mut check = pin!(remote.recheck_handover(
+            prefix,
+            probe.records.as_ref().unwrap(),
+            &mut versions,
+            3 * head_delay,
+        ));
+        for _ in 0..3 {
+            assert_eq!(futures::poll!(check.as_mut()), Poll::Pending);
+            clock.advance(head_delay);
+        }
+        assert_eq!(
+            futures::poll!(check.as_mut()),
+            Poll::Ready(Err(HandoverCutError::Retry))
+        );
+    }
+
+    store.head_delay.set(Duration::from_secs(6));
+    let mut cut = pin!(probe.check_for_cut(&mut versions, || clock.now()));
+    assert_eq!(futures::poll!(cut.as_mut()), Poll::Pending);
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        futures::poll!(cut.as_mut()),
+        Poll::Ready(Err(HandoverCutError::Retry))
+    );
+}
+
+#[compio::test]
+async fn given_twenty_indexless_segments_when_rechecking_replacements_should_allow_all_heads() {
+    let (remote, store, prefix, records) = store_for_version_pass(20, 0).await;
+    let versions = remote
+        .validate_replacements(prefix, records.iter())
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 20);
+    let delay = Duration::from_secs(4);
+    store.head_delay.set(delay);
+    let clock = &store.clock;
+    let started = clock.now();
+    let mut recheck = pin!(remote.recheck_replacements(prefix, 0, versions));
+    for _ in 0..10 {
+        assert_eq!(futures::poll!(recheck.as_mut()), Poll::Pending);
+        clock.advance(delay);
+    }
+    assert_eq!(
+        futures::poll!(recheck.as_mut()),
+        Poll::Ready(Ok(started + Duration::from_secs(40)))
+    );
+}
+
+fn record_for_cut(start_offset: u64, log: &[u8]) -> SegmentRecord {
+    SegmentRecord {
+        start_offset,
+        end_offset: start_offset,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        size: log.len() as u64,
+        incarnation: 1,
+        hash: *blake3::hash(log).as_bytes(),
+        crc32c: crc32c::crc32c(log),
+        source: HashSource::CommitPath,
+        starts_after_gap: false,
+    }
+}
 
 #[test]
 fn given_a_cut_and_its_confirmation_when_encoded_and_decoded_should_round_trip() {
@@ -352,6 +605,9 @@ async fn given_a_committed_abandonment_when_checkpointed_should_write_version_11
     );
     assert_eq!(CONSUMER_OFFSETS_HANDOVER_VERSION, 11);
     let decoded = ConsumerOffsetsWire::decode(wire).expect("version 11 decodes");
+    let prepare_checksum = source.consensus().last_prepare_checksum();
+    assert_eq!(decoded.next_offset, 0);
+    assert_eq!(decoded.prepare_checksum, Some(prepare_checksum));
     assert_eq!(
         decoded.encode(),
         wire,

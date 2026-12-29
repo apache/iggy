@@ -316,6 +316,7 @@ impl CopyFallback {
         match error {
             ObjectStoreError::Unsupported(_) => Some(Self::Unsupported),
             ObjectStoreError::Auth(_) => Some(Self::Denied),
+            ObjectStoreError::IndexMismatch { .. } => Some(Self::Refused),
             error if error.class() == ErrorClass::Permanent => Some(Self::Refused),
             ObjectStoreError::NotFound { .. }
             | ObjectStoreError::PreconditionFailed { .. }

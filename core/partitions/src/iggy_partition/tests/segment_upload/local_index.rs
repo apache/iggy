@@ -141,6 +141,8 @@ async fn given_an_index_starting_at_the_second_batch_when_uploading_should_allow
         let valid = IggyIndexCache::serialize(&entry).repeat(copies);
         std::fs::write(&next.index_path, &valid).unwrap();
         upload(&store, &next).await.unwrap();
+        // A retry verifies the existing pair, including repeated historical hints.
+        upload(&store, &next).await.unwrap();
         let key = key(next.record.start_offset, SegmentObject::Index);
         assert_eq!(object(&store, &key).await, valid);
         assert_eq!(

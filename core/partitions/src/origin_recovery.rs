@@ -1415,7 +1415,7 @@ where
             );
         }
         let _: PartitionInstallOutcome = self
-            .install_state_transfer(config, 0, staged, &offsets.encode())
+            .install_state_transfer(config, 0, staged, &offsets.encode_with_anchors(&[]))
             .await
             .map_err(RecoveryInstallError::Install)?;
         Ok(())

@@ -35,7 +35,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
+use http::header::{CONTENT_LENGTH, DATE, ETAG, LAST_MODIFIED};
 use http::{HeaderMap, Method, StatusCode};
 use url::Url;
 
@@ -46,7 +46,9 @@ pub use sigv4::Credentials;
 
 use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
-use crate::http::{streamed, transport, within};
+use crate::http::{
+    MAX_RANGE_OFFSET, range_error_body, ranged_response, streamed, transport, within,
+};
 use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
@@ -72,9 +74,6 @@ const MAX_PARTS: u32 = 10_000;
 /// The most uploads that one page of a sweep lists and aborts, so that a page
 /// takes about as long as any other call.
 const SWEEP_PAGE_LEN: usize = 100;
-/// The largest offset that a `Range` header carries: S3 reads offsets as
-/// signed 64-bit numbers. No object is that large.
-const MAX_RANGE_OFFSET: u64 = i64::MAX.unsigned_abs();
 /// A clock correction smaller than this is the rounding of the store's
 /// `Date` header, not a skew that a new signature fixes.
 const MIN_CLOCK_CORRECTION: TimeDelta = TimeDelta::seconds(2);
@@ -468,16 +467,15 @@ impl ObjectStore for S3Store {
     ) -> Result<ObjectRange, ObjectStoreError> {
         validate_key(key)?;
         validate_range(&range)?;
-        let invalid_range = || ObjectStoreError::InvalidRange {
-            key: key.to_owned(),
-            start: range.start,
-            end: range.end,
-        };
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
             let _: ObjectMeta = self.head(key).await?;
-            return Err(invalid_range());
+            return Err(ObjectStoreError::InvalidRange {
+                key: key.to_owned(),
+                start: range.start,
+                end: range.end,
+            });
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
         let request = S3Request {
@@ -490,45 +488,17 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::empty()).await?;
         let status = response.status();
         if !status.is_success() {
-            let (failure_status, date, error) = read_failure(response).await;
-            let subject = Subject::Range {
-                key,
-                range: range.clone(),
-            };
-            return Err(self.failure(failure_status, date, &error, &subject));
+            let date = response_date(response.headers());
+            let body = range_error_body(response).await;
+            return Err(self.failure(
+                status,
+                date,
+                &xml::parse_error(&body),
+                &Subject::Range { key, range },
+            ));
         }
         let etag = etag(response.headers())?;
-        let size = match status {
-            StatusCode::PARTIAL_CONTENT => content_range_size(response.headers())?,
-            // A store that ignores the range sends the whole object.
-            StatusCode::OK => header_number(response.headers(), &CONTENT_LENGTH)?,
-            status => {
-                return Err(ObjectStoreError::Malformed(format!(
-                    "a ranged GET answered {status}"
-                )));
-            }
-        };
-        if range.start >= size {
-            return Err(invalid_range());
-        }
-        let expected = range.end.min(size) - range.start;
-        let bytes = response.bytes().await.map_err(transport)?;
-        let bytes = if status == StatusCode::OK {
-            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-            let end = usize::try_from(range.end.min(size)).unwrap_or(usize::MAX);
-            bytes.slice(start.min(bytes.len())..end.min(bytes.len()))
-        } else {
-            bytes
-        };
-        if bytes.len() as u64 != expected {
-            return Err(ObjectStoreError::Malformed(format!(
-                "a ranged GET of {}..{} answered {} bytes of a {size}-byte object",
-                range.start,
-                range.end,
-                bytes.len()
-            )));
-        }
-        Ok(ObjectRange { bytes, etag, size })
+        ranged_response(response, key, range, etag).await
     }
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
@@ -550,6 +520,7 @@ impl ObjectStore for S3Store {
             size: header_number(headers, &CONTENT_LENGTH)?,
             etag: etag(headers)?,
             last_modified: header_time(headers)?,
+            filesystem_revision: None,
             metadata: user_metadata(headers),
             crc32c: header_crc32c(headers)?,
         })
@@ -931,14 +902,17 @@ async fn read_failure(
     response: cyper::Response,
 ) -> (StatusCode, Option<DateTime<Utc>>, xml::ErrorBody) {
     let status = response.status();
-    let date = response
-        .headers()
+    let date = response_date(response.headers());
+    let body = response.bytes().await.unwrap_or_default();
+    (status, date, xml::parse_error(&body))
+}
+
+fn response_date(headers: &HeaderMap) -> Option<DateTime<Utc>> {
+    headers
         .get(DATE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| DateTime::parse_from_rfc2822(value).ok())
-        .map(|date| date.with_timezone(&Utc));
-    let body = response.bytes().await.unwrap_or_default();
-    (status, date, xml::parse_error(&body))
+        .map(|date| date.with_timezone(&Utc))
 }
 
 /// The error that `status` and the error body mean for a call about
@@ -1128,14 +1102,6 @@ fn header_number(headers: &HeaderMap, name: &http::HeaderName) -> Result<u64, Ob
     let text = header_text(headers, name)?;
     text.parse()
         .map_err(|_| ObjectStoreError::Malformed(format!("{name} {text:?} is not a number")))
-}
-
-/// The size of the whole object from `Content-Range: bytes a-b/size`.
-fn content_range_size(headers: &HeaderMap) -> Result<u64, ObjectStoreError> {
-    let text = header_text(headers, &CONTENT_RANGE)?;
-    text.rsplit_once('/')
-        .and_then(|(_, size)| size.parse().ok())
-        .ok_or_else(|| ObjectStoreError::Malformed(format!("Content-Range {text:?}")))
 }
 
 fn header_time(headers: &HeaderMap) -> Result<SystemTime, ObjectStoreError> {
@@ -1328,7 +1294,7 @@ mod tests {
     #[test]
     fn given_answer_headers_when_reading_should_parse_sizes_times_and_checksums() {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 250-255/256"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("256"));
         headers.insert(ETAG, HeaderValue::from_static("\"abc\""));
         headers.insert(
             LAST_MODIFIED,
@@ -1341,7 +1307,7 @@ mod tests {
         headers.insert("x-amz-meta-start-offset", HeaderValue::from_static("0"));
         headers.insert("x-amz-request-id", HeaderValue::from_static("id"));
 
-        assert_eq!(content_range_size(&headers).unwrap(), 256);
+        assert_eq!(header_number(&headers, &CONTENT_LENGTH).unwrap(), 256);
         assert_eq!(etag(&headers).unwrap(), "abc");
         assert_eq!(
             header_time(&headers).unwrap(),
@@ -1353,10 +1319,6 @@ mod tests {
             UserMetadata::from([("start-offset".to_owned(), "0".to_owned())])
         );
         assert_eq!(header_crc32c(&HeaderMap::new()).unwrap(), None);
-        assert!(matches!(
-            content_range_size(&HeaderMap::new()),
-            Err(ObjectStoreError::Malformed(_))
-        ));
     }
 
     /// A store whose refresher has fetched nothing yet fails each call as
@@ -1512,6 +1474,17 @@ mod tests {
 
         assert_eq!(stored.unwrap(), PutOutcome::with_etag("abc"));
         assert_eq!(without_etag.unwrap(), PutOutcome { etag: None });
+    }
+
+    #[test]
+    fn given_an_oversized_error_when_reading_a_range_should_keep_the_status_error() {
+        let endpoint = crate::http::test_endpoints::replying(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 1048576\r\n\r\n".to_owned(),
+        );
+        let store = static_store(&endpoint);
+        assert!(
+            matches!(run(store.get_range("a/b", 2..5)), Err(ObjectStoreError::InvalidRange { key, start: 2, end: 5 }) if key == "a/b")
+        );
     }
 
     #[test]

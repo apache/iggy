@@ -204,7 +204,7 @@ async fn given_eviction_behind_a_retention_unlink_when_quiet_should_wake_at_the_
     let retry_at = clock.now() + 1;
     assert!(partition.quiet_until().unwrap() >= retry_at);
     partition.maintenance.removing = Some(PendingSegmentRemoval {
-        segment: Segment::new(0, IggyByteSize::default()),
+        segment: RemovingSegment::Retired(Segment::new(0, IggyByteSize::default())),
         paths: Arc::new([None, None, None]),
         trim: None,
         retry_at,

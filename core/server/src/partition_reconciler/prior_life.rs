@@ -301,6 +301,7 @@ pub(super) struct PriorLife<'a> {
     pub(super) partition_metadata: &'a Partition,
     pub(super) placement: &'a GroupPlacement,
     pub(super) topic_runtime: PartitionRuntimeOptions,
+    pub(super) peer_prefix: Option<iggy_object_store::ObjectPrefix>,
     pub(super) partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
 }
 
@@ -315,6 +316,7 @@ impl PriorLife<'_> {
                 partition_stats: Arc::clone(self.partition_stats),
                 partition_metadata: self.partition_metadata,
                 topic_runtime: self.topic_runtime,
+                peer_prefix: self.peer_prefix,
                 cluster_id: ctx.cluster_id,
                 self_replica_id: ctx.self_replica_id,
             },

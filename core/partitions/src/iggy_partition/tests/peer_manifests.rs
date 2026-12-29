@@ -30,8 +30,8 @@ use crate::peer_manifests::{
     DELTA_SEGMENTS_MAX, FOLLOW_PEER_MANIFEST, PEER_MANIFEST_MACHINE, PeerManifestCommitError,
     PeerManifestDelta, PeerManifests, deltas,
 };
-use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
-use crate::state_transfer::ConsumerOffsetsWire;
+use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine, StateMachineSnapshot};
+use crate::state_transfer::{ConsumerOffsetsWire, PartitionInstallError};
 use crate::{PeerLogError, PeerManifestRefusal, SegmentLocation};
 use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, PollingStrategy};
@@ -269,7 +269,7 @@ fn given_a_committed_manifest_when_snapshotted_should_restore_the_same_manifest(
     machine.snapshot_into(&mut snapshot);
     assert_eq!(
         (iggy_binary_protocol::REPLICA_WIRE_REVISION, &snapshot[..8]),
-        (30, b"IGGYMAN2".as_slice())
+        (34, b"IGGYMAN2".as_slice())
     );
 
     let mut restored = PeerManifests::default();
@@ -451,6 +451,64 @@ async fn commit_offsets_before_peer_sync(
 }
 
 #[compio::test]
+async fn given_an_unpublished_peer_floor_when_receiving_a_manifest_should_protect_the_committed_prefix()
+ {
+    let store = Rc::new(RecordingSuperblock::default());
+    let mut shadow = shadow_with_store(solo_recording_partition(), &store, None);
+    shadow.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    let committed = run_of(None, 0, 2);
+    commit(&mut shadow, 1, &deltas(None, &committed).unwrap()[0]);
+    store.fail_writes.set(true);
+    settle_partition_io(&mut shadow, &repair_config()).await;
+    assert!(store.attempts.get() > 0);
+    assert!(shadow.peer_log().unwrap().applied().is_none());
+    let check_transfer = |manifest: &PartitionManifest| {
+        let wire = ConsumerOffsetsWire {
+            next_offset: manifest.floor.unwrap() + 1,
+            machines: Some(StateMachineSnapshot::from_parts(
+                2,
+                &[(PEER_MANIFEST_MACHINE, &manifest.encode())],
+            )),
+            ..ConsumerOffsetsWire::default()
+        };
+        shadow.check_transferred_peer_log(&wire, false, false)
+    };
+
+    let stale = run_of(None, 0, 1);
+    assert!(matches!(
+        check_transfer(&stale),
+        Err(PartitionInstallError::PeerManifest(
+            PeerManifestRefusal::GoesBack { .. }
+        ))
+    ));
+    let mut diverged = committed.clone();
+    diverged.segments[1].size += 1;
+    assert!(matches!(
+        check_transfer(&diverged),
+        Err(PartitionInstallError::PeerManifest(
+            PeerManifestRefusal::Diverged {
+                start_offset: 10,
+                ..
+            }
+        ))
+    ));
+    assert!(matches!(
+        shadow.peer_manifest_requests(&diverged, 2),
+        Err(PeerManifestCommitError::Refused(
+            PeerManifestRefusal::Diverged {
+                start_offset: 10,
+                ..
+            }
+        ))
+    ));
+    check_transfer(&committed).unwrap();
+    check_transfer(&run_of(None, 0, 3)).unwrap();
+    check_transfer(&run_of(Some(9), 10, 1)).unwrap();
+    assert_eq!(shadow.committed_peer_manifest(), Some(&committed));
+    assert!(shadow.peer_log().unwrap().applied().is_none());
+}
+
+#[compio::test]
 async fn given_an_unpublished_peer_floor_when_transferring_should_keep_committed_offsets() {
     let root = tempfile::tempdir().unwrap();
     let config = offsets_config(&root);
@@ -594,6 +652,25 @@ async fn given_a_crash_after_the_peer_floor_write_when_replaying_should_withhold
     drop(captured.job.execute().await);
     drop(before);
     let recovered = consensus::VsrState::try_from(store.writes.borrow()[0].as_slice()).unwrap();
+    // Boot from a receipt preceding the first peer manifest. Its local append
+    // cursor stays empty even though the superblock already records a peer floor.
+    let mut unseeded = shadow_with_store(solo_recording_partition(), &store, None);
+    unseeded.set_superblock(Rc::clone(&store), Some(&recovered));
+    unseeded
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    assert_eq!(unseeded.mint_frontier(), 0);
+    let reported = crate::Partition::offsets(&*unseeded);
+    assert_eq!(reported.commit_offset, frontier - 1);
+    assert_eq!(reported.write_offset, frontier - 1);
+    let args = PollingArgs::new(PollingStrategy::first(), 1, false);
+    let pending = unseeded.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, false);
+    assert!(matches!(
+        unseeded.complete_poll(pending.execute_resident()),
+        Err(IggyError::TransientNotAccepted)
+    ));
+    drop(unseeded);
+
     let mut shadow = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
     assert_eq!(shadow.offset_frontier(), frontier);
     assert_eq!(
@@ -1590,7 +1667,7 @@ fn given_a_committed_rewind_when_snapshotted_should_keep_the_end_before_it() {
             &snapshot[16..24],
         ),
         (
-            30,
+            34,
             b"IGGYPMR1".as_slice(),
             30_u64.to_le_bytes().as_slice(),
             b"IGGYMAN2".as_slice()
@@ -1672,9 +1749,9 @@ async fn install<SB: SuperblockStore>(
         .await
 }
 
-/// A state transfer install retires every segment of the log, so a replica
-/// that installs a manifest past the one its log follows lists every
-/// segment of it again, not only the ones its log lacked.
+/// A state transfer install keeps the segments of the log and follows the
+/// installed manifest from them, so a replica that installs a manifest past
+/// the one its log follows lists every segment of it.
 #[compio::test]
 async fn given_an_installed_manifest_past_the_followed_one_when_installed_should_list_every_segment()
  {
@@ -1695,8 +1772,8 @@ async fn given_an_installed_manifest_past_the_followed_one_when_installed_should
 }
 
 /// A state transfer can carry the successor's manifest past a rewind that a
-/// replica never applied. The install retired the segments that the replica
-/// shares with the successor too, so the replica lists them again.
+/// replica never applied. The kept log contradicts it, so the follow after
+/// the swap rebases the log onto it and lists every segment it holds.
 #[compio::test]
 async fn given_a_transferred_manifest_past_a_rewind_when_installed_should_list_every_segment() {
     let (directory, mut lagging) = committed_follower(&retired_past_the_cutover());
@@ -1963,11 +2040,11 @@ async fn given_offsets_past_a_rewound_frontier_when_a_restart_clamps_the_offsets
     }
 }
 
-/// An install that fails after it retired the log converges on an empty
-/// one. A shadow's log is its peer log's, so the converge lists the
-/// committed manifest again.
+/// A shadow's log is its peer log's, so an install that carries a local
+/// segment is refused before it touches the log, and the shadow keeps the
+/// committed manifest and the segments it lists.
 #[compio::test]
-async fn given_a_failed_install_when_it_converges_should_list_the_committed_manifest_again() {
+async fn given_a_local_segment_when_installing_on_a_shadow_should_keep_the_committed_manifest() {
     let committed = manifest_of(None, &[(0, 9), (10, 19)]);
     let (directory, mut partition) = committed_follower(&committed);
     let before = (log_shape(&partition), counts(&partition));
@@ -1982,6 +2059,7 @@ async fn given_a_failed_install_when_it_converges_should_list_the_committed_mani
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -2007,7 +2085,7 @@ async fn given_a_failed_install_when_it_converges_should_list_the_committed_mani
     assert!(
         matches!(
             failed,
-            Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
+            Err(crate::state_transfer::PartitionInstallError::LocalSegmentsOnShadow)
         ),
         "{failed:?}"
     );

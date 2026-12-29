@@ -258,13 +258,13 @@ impl SimStorage {
             .collect()
     }
 
-    /// An independent machine image at this failure boundary.
-    #[cfg(test)]
+    /// An independent image of the current files and durable state.
     pub(crate) fn fork(&self) -> Self {
         let mut state = self.state.borrow().clone();
         state.id = NEXT_FILESYSTEM.fetch_add(1, Ordering::Relaxed);
         state.writers = OnceCell::new();
         state.reopen();
+        #[cfg(test)]
         state.trace.clear();
         Self {
             state: Rc::new(RefCell::new(state)),
@@ -562,6 +562,10 @@ impl SimStorage {
 impl DurableStorage for SimStorage {
     type File = SimFile;
 
+    fn inspection_copy(&self) -> Option<Self> {
+        Some(self.fork())
+    }
+
     fn buffered_recovery(&self) -> Option<Self> {
         (self.disk_io == DiskIo::Direct).then(|| Self {
             disk_io: DiskIo::Buffered,
@@ -767,6 +771,21 @@ impl DurableStorage for SimStorage {
         .await
     }
 
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        self.perform(StorageOperation::Exists, |state, _| {
+            match (state.lookup(left), state.lookup(right)) {
+                (Ok(left), Ok(right)) => {
+                    Ok(left == right && matches!(state.inodes[&left], Inode::File(_)))
+                }
+                (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(false)
+                }
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            }
+        })
+        .await
+    }
+
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
         self.perform(StorageOperation::List, |state, _| {
             let inode = state.lookup(path)?;
@@ -828,6 +847,12 @@ impl Drop for SimFile {
 }
 
 impl DurableFile for SimFile {
+    fn non_reusable_identity(&self) -> Option<(u64, u64)> {
+        let state = self.storage.state.borrow();
+        state.file(self.inode, self.epoch).ok()?;
+        Some((state.id, self.inode as u64))
+    }
+
     fn cached_pages(&self) -> io::Result<u64> {
         let state = self.storage.state.borrow();
         Ok(state.file(self.inode, self.epoch)?.unwritten.len() as u64)
