@@ -42,7 +42,7 @@ const (
 func BenchmarkSendMessage(b *testing.B) {
 	rand.New(rand.NewSource(42)) // Seed the random number generator for consistent results
 	clients := make([]iggcon.Client, producerCount)
-	streamIds := make([]uint32, producerCount)
+	streamIdents := make([]iggcon.Identifier, producerCount)
 	benchmarkId := uuid.New()
 
 	for i := 0; i < producerCount; i++ {
@@ -66,7 +66,7 @@ func BenchmarkSendMessage(b *testing.B) {
 
 	for index, value := range clients {
 		streamName := fmt.Sprintf("benchmark-%v-%d", benchmarkId, index)
-		stream, err := value.CreateStream(context.Background(), streamName, nil)
+		_, err := value.CreateStream(context.Background(), streamName, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func BenchmarkSendMessage(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		streamIds[index] = stream.Id
+		streamIdents[index] = streamIdent
 	}
 
 	resultChannel := make(chan struct {
@@ -95,9 +95,9 @@ func BenchmarkSendMessage(b *testing.B) {
 	wg := sync.WaitGroup{}
 	ctx, cancel := context.WithCancelCause(b.Context())
 	defer cancel(nil)
-	for i, id := range streamIds {
+	for i, id := range streamIdents {
 		wg.Add(1)
-		go func(i int, id uint32) {
+		go func(i int, id iggcon.Identifier) {
 			defer wg.Done()
 			avgLatency, avgThroughput, err := SendMessage(ctx, clients[i], id, i, messagesCount, messagesBatch, messageSize)
 			if err != nil {
@@ -164,12 +164,11 @@ func CreateMessages(messagesCount, messageSize int) []iggcon.IggyMessage {
 }
 
 // SendMessage performs the message sending operation.
-func SendMessage(ctx context.Context, cli iggcon.Client, streamId uint32, producerNumber, messagesCount, messagesBatch, messageSize int) (avgLatency float64, avgThroughput float64, err error) {
+func SendMessage(ctx context.Context, cli iggcon.Client, streamIdent iggcon.Identifier, producerNumber, messagesCount, messagesBatch, messageSize int) (avgLatency float64, avgThroughput float64, err error) {
 	totalMessages := messagesBatch * messagesCount
 	totalMessagesBytes := int64(totalMessages * messageSize)
 	fmt.Printf("Executing Send Messages command for producer %d, messages count %d, with size %d bytes\n", producerNumber, totalMessages, totalMessagesBytes)
 
-	streamIdent, _ := iggcon.NewIdentifier(streamId)
 	messages := CreateMessages(messagesCount, messageSize)
 	latencies := make([]time.Duration, 0)
 
