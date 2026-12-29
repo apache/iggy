@@ -17,12 +17,18 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { u128ToBuf } from "../number.utils.js";
+import { u128LEBufToBigint, u128ToBuf } from "../number.utils.js";
+import { HeaderKeyFactory, HeaderValue } from "./header.utils.js";
+import { Partitioning } from "./partitioning.utils.js";
+import { deserializeBatchMessages, deserializeMessages } from "./poll.utils.js";
 import {
   isValidMessageId,
   serializeMessageId,
   resolveMessageId,
   mintMessageId,
+  encodeMessagesBatch,
+  serializeSendMessages,
+  serializeSendMessagesWithHeadroom,
 } from "./message.utils.js";
 
 const MESSAGE_ID_SIZE = 16;
@@ -125,5 +131,68 @@ describe("mintMessageId", () => {
     for (let i = 0; i < 10_000; i++) mintMessageId();
     assert.equal(held.toString("hex"), snapshot);
     assert.notEqual(snapshot, first);
+  });
+});
+
+describe("single-pass batch encoding and decoding wire compatibility", () => {
+  it("produces identical wire bytes between serializeSendMessages and headroom encoding across edge cases", () => {
+    const payload = Buffer.from("mutable-payload");
+    const messages = [
+      { id: 1n, payload, originTimestamp: 1_700_000_001_500n },
+      {
+        id: (1n << 80n) + 42n,
+        payload: "utf8-string-payload",
+        headers: [{ key: HeaderKeyFactory.String("k"), value: HeaderValue.String("v") }],
+        originTimestamp: 1_700_000_000_250n,
+      },
+      {
+        id: "01234567-89ab-cdef-0123-456789abcdef",
+        payload: Buffer.alloc(0),
+        originTimestamp: 1_700_000_000_250n,
+      },
+    ];
+    const plain = serializeSendMessages(1, 2, messages, Partitioning.PartitionId(3));
+    const withHeadroom = serializeSendMessagesWithHeadroom(1, 2, messages, Partitioning.PartitionId(3));
+    assert.deepEqual(withHeadroom, plain);
+
+    // Mutating caller payload after encoding must not affect the encoded frame.
+    const snapshot = Buffer.from(withHeadroom);
+    payload.fill(0xff);
+    assert.deepEqual(withHeadroom, snapshot);
+  });
+
+  it("decodes single-pass messages identically to deserializeBatchMessages", () => {
+    const encoded = encodeMessagesBatch([
+      {
+        id: u128ToBuf(7n),
+        payload: Buffer.from("alpha"),
+        userHeaders: Buffer.alloc(0),
+        originTimestamp: 1_700_000_000_123n,
+      },
+      {
+        id: u128ToBuf((1n << 96n) | 0xdeadbeefn),
+        payload: Buffer.from("beta"),
+        userHeaders: Buffer.alloc(0),
+        originTimestamp: 1_700_000_005_999n,
+      },
+    ]);
+    const raw = deserializeBatchMessages(encoded);
+    const decoded = deserializeMessages(encoded, 0, 2);
+    assert.equal(decoded.length, raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      assert.equal(decoded[i].headers.checksum, raw[i].checksum);
+      assert.equal(decoded[i].headers.id, raw[i].id);
+      assert.equal(decoded[i].headers.offset, raw[i].offset);
+      assert.equal(decoded[i].headers.timestamp.getTime(), Number(raw[i].timestamp / 1000n));
+      assert.equal(decoded[i].headers.originTimestamp.getTime(), Number(raw[i].originTimestamp / 1000n));
+      assert.deepEqual(decoded[i].payload, raw[i].payload);
+      assert.deepEqual(decoded[i].userHeaders, []);
+    }
+    // Check fast 16-byte u128LEBufToBigint preserves input and handles high-bit values.
+    const high = (1n << 127n) + 99n;
+    const highBuf = u128ToBuf(high);
+    const copy = Buffer.from(highBuf);
+    assert.equal(u128LEBufToBigint(highBuf), high);
+    assert.deepEqual(highBuf, copy);
   });
 });

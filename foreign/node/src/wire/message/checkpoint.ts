@@ -76,6 +76,8 @@ export const withoutEmptyContext = (strategy: PollingStrategy): PollingStrategy 
 
 /** A batch of one partition with its checkpoints and its continuation. */
 export type PolledBatch = PollMessagesResponse & {
+  /** @internal Reader identity and partition generation that produced this batch. */
+  readonly stamp?: ReaderStamp,
   /** The position after the last message, to commit the whole batch. Undefined for an empty batch. */
   checkpoint(): Checkpoint | undefined,
   /** The position after `messages[index]`, to commit a processed part of the batch. */
@@ -89,25 +91,33 @@ export type PolledBatch = PollMessagesResponse & {
 };
 
 /** `polled` with the checkpoints and the continuation of a read that started at `start`. */
-export const polledBatch = (polled: PollMessagesResponse, start: PollingStrategy, stamp?: ReaderStamp): PolledBatch => ({
-  ...polled,
-  checkpointAt(index: number) {
-    const message = polled.messages[index];
-    return message === undefined ? undefined
-      : new Checkpoint(polled.partitionId, message.headers.offset, polled.context, stamp);
-  },
-  checkpoint() {
-    return this.checkpointAt(polled.messages.length - 1);
-  },
-  continuation() {
-    const last = polled.messages.at(-1);
-    if (last !== undefined)
-      return continuation(polled.partitionId, PollingStrategyKind.Offset, last.headers.offset + 1n, polled.context);
-    // A reply without a history names no partition, so it continues as its read started.
-    if (sameContext(polled.context, EMPTY_PARTITION_CONTEXT))
-      return start as Continuation;
-    return start.kind === PollingStrategyKind.First
-      ? continuation(polled.partitionId, PollingStrategyKind.Offset, 0n, polled.context)
-      : continuation(polled.partitionId, start.kind, start.value, polled.context);
-  }
-});
+export const polledBatch = (polled: PollMessagesResponse, start: PollingStrategy, stamp?: ReaderStamp): PolledBatch => {
+  let lastCheckpoint: Checkpoint | undefined;
+  return {
+    ...polled,
+    stamp,
+    checkpointAt(index: number) {
+      const message = polled.messages[index];
+      return message === undefined ? undefined
+        : new Checkpoint(polled.partitionId, message.headers.offset, polled.context, stamp);
+    },
+    checkpoint() {
+      if (lastCheckpoint === undefined && polled.messages.length > 0) {
+        const last = polled.messages[polled.messages.length - 1];
+        lastCheckpoint = new Checkpoint(polled.partitionId, last.headers.offset, polled.context, stamp);
+      }
+      return lastCheckpoint;
+    },
+    continuation() {
+      const last = polled.messages.at(-1);
+      if (last !== undefined)
+        return continuation(polled.partitionId, PollingStrategyKind.Offset, last.headers.offset + 1n, polled.context);
+      // A reply without a history names no partition, so it continues as its read started.
+      if (sameContext(polled.context, EMPTY_PARTITION_CONTEXT))
+        return start as Continuation;
+      return start.kind === PollingStrategyKind.First
+        ? continuation(polled.partitionId, PollingStrategyKind.Offset, 0n, polled.context)
+        : continuation(polled.partitionId, start.kind, start.value, polled.context);
+    }
+  };
+};

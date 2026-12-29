@@ -44,6 +44,7 @@ internal sealed class ConsensusSession
     private ulong _continuedSince;
     private ulong _unauthenticatedSince;
     private Exception? _endCause;
+    private Exception? _stopCause;
     private bool _registerPending;
     private ulong _requestCounter;
     private ulong? _session;
@@ -163,6 +164,17 @@ internal sealed class ConsensusSession
         }
     }
 
+    internal Exception? StopCause
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stopCause;
+            }
+        }
+    }
+
     /// <summary>
     ///     The error a request made under <paramref name="generation" /> ends with once no session can take it. It is
     ///     <see cref="VsrError.UNAUTHENTICATED" /> when the caller signed in or out since or the server refused a
@@ -180,7 +192,7 @@ internal sealed class ConsensusSession
             }
             return generation < _unauthenticatedSince
                 ? VsrError.Exception(VsrError.UNAUTHENTICATED, "The session the request was made under ended.", _endCause)
-                : new NotConnectedException();
+                : _stopCause ?? new NotConnectedException();
         }
     }
 
@@ -204,6 +216,38 @@ internal sealed class ConsensusSession
             _generation++;
             EndLineageLocked(null);
             return _generation;
+        }
+    }
+
+    internal ulong BeginDisconnect()
+    {
+        lock (_gate)
+        {
+            _generation++;
+            _continuedSince = _generation;
+            _stopCause = null;
+            return _generation;
+        }
+    }
+
+    internal bool MatchesSession(UInt128 clientId, ulong session)
+    {
+        lock (_gate)
+        {
+            return _clientId == clientId && _session == session;
+        }
+    }
+
+    internal BindCredentials? BindSnapshot()
+    {
+        lock (_gate)
+        {
+            if (_session is not { } session)
+            {
+                return null;
+            }
+
+            return new BindCredentials(_clientId, session, (byte[])_bindSecret.Clone());
         }
     }
 
@@ -305,14 +349,16 @@ internal sealed class ConsensusSession
 
     /// <summary>
     ///     Forget the binding and client id when the client stops without signing in again. The requests of the
-    ///     replaced session end as not connected, unless the caller signs in or out later.
+    ///     replaced session end as <paramref name="cause" /> when provided, or as not connected otherwise, unless
+    ///     the caller signs in or out later.
     /// </summary>
-    internal void Stop()
+    internal void Stop(Exception? cause = null)
     {
         lock (_gate)
         {
             ReArmLocked();
             _continuedSince = _generation;
+            _stopCause = cause;
         }
     }
 
@@ -388,6 +434,7 @@ internal sealed class ConsensusSession
         _continuedSince = _generation;
         _unauthenticatedSince = _generation;
         _endCause = cause;
+        _stopCause = null;
     }
 
     private static UInt128 GenerateClientId()
@@ -406,3 +453,6 @@ internal sealed class ConsensusSession
 /// <summary>The session identity one request header is encoded from, resolved as a single atomic snapshot.</summary>
 internal readonly record struct SessionFrame(UInt128 ClientId, ulong RequestId, ulong SessionId,
     UInt128 RequestChecksum = default);
+
+/// <summary>The bound session identity and secret read atomically for BindSession.</summary>
+internal readonly record struct BindCredentials(UInt128 ClientId, ulong Session, byte[] BindSecret);

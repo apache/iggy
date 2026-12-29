@@ -24,9 +24,9 @@ use crate::codec::{
 use bytes::{BufMut, BytesMut};
 use twox_hash::XxHash3_64;
 
-/// The most holders one partition of an answer names: groups, the external
-/// offsets of groups and plain consumers, 4,096 of each.
-pub const GEO_POSITIONS_PER_PARTITION_MAX: usize = 3 * 4_096;
+/// The most holders one partition of an answer names: up to 4,096 active and
+/// 512 recently forgotten holders for each of the three kinds.
+pub const GEO_POSITIONS_PER_PARTITION_MAX: usize = 3 * (4_096 + 512);
 
 /// The most bytes of partitions one answer holds. An answer holds at least
 /// one partition, and the rest of the log follows in further pages.
@@ -46,6 +46,8 @@ const HOLDER_CONSUMER: u8 = 2;
 const KIND_DELETED: u8 = 0;
 const KIND_UNSET: u8 = 1;
 const KIND_OFFSET: u8 = 2;
+const KIND_FORGOTTEN_DELETED: u8 = 3;
+const KIND_FORGOTTEN_UNSET: u8 = 4;
 /// The smallest entry: a holder byte, a plain consumer's id, the reset, the
 /// kind and the offset.
 const MIN_ENTRY_SIZE: usize = 1 + 4 + 8 + 1 + 8;
@@ -67,8 +69,9 @@ const PARTITION_HEADER_SIZE: usize = 4 + 4;
 ///
 /// The holder byte is 0 for a consumer group, 1 for the external offsets of
 /// a consumer group and 2 for a plain consumer. The kind is 0 for a deleted
-/// group, 1 for a deleted offset and 2 for an offset, and the offset is zero
-/// unless the kind is 2. A marker is never zero, see [`positions_marker`].
+/// group, 1 for a deleted offset, 2 for an offset, 3 for a forgotten deleted
+/// group and 4 for a forgotten deleted offset, and the offset is zero unless
+/// the kind is 2. A marker is never zero, see [`positions_marker`].
 ///
 /// State 2 carries one page: the partitions from the request's
 /// `from_partition_id`, at most [`GEO_POSITIONS_PAGE_BYTES`] of them past the
@@ -138,6 +141,12 @@ pub enum GeoPositionValue {
     Unset,
     /// The last offset the holder consumed.
     Offset(u64),
+    /// The deleted group was forgotten from a crowded table and is published
+    /// only to confirm removal at peers.
+    ForgottenDeleted,
+    /// The deleted offset was forgotten from a crowded table and is published
+    /// only to confirm removal at peers.
+    ForgottenUnset,
 }
 
 /// The marker of `partitions`: the XXH3 of their encoding, never zero, so a
@@ -179,6 +188,8 @@ impl GeoPositionValue {
             Self::Deleted => (KIND_DELETED, 0),
             Self::Unset => (KIND_UNSET, 0),
             Self::Offset(offset) => (KIND_OFFSET, offset),
+            Self::ForgottenDeleted => (KIND_FORGOTTEN_DELETED, 0),
+            Self::ForgottenUnset => (KIND_FORGOTTEN_UNSET, 0),
         }
     }
 
@@ -187,6 +198,8 @@ impl GeoPositionValue {
             (KIND_DELETED, 0) => Some(Self::Deleted),
             (KIND_UNSET, 0) => Some(Self::Unset),
             (KIND_OFFSET, offset) => Some(Self::Offset(offset)),
+            (KIND_FORGOTTEN_DELETED, 0) => Some(Self::ForgottenDeleted),
+            (KIND_FORGOTTEN_UNSET, 0) => Some(Self::ForgottenUnset),
             _ => None,
         }
     }
@@ -424,11 +437,17 @@ mod tests {
                         GeoPositionValue::Deleted,
                     ),
                     entry(
+                        GeoHolder::Group("old".to_owned()),
+                        2,
+                        GeoPositionValue::ForgottenDeleted,
+                    ),
+                    entry(
                         GeoHolder::ExternalGroup("kafka.cg.billing".to_owned()),
                         0,
                         GeoPositionValue::Unset,
                     ),
                     entry(GeoHolder::Consumer(7), 0, GeoPositionValue::Offset(3)),
+                    entry(GeoHolder::Consumer(8), 1, GeoPositionValue::ForgottenUnset),
                 ],
             },
             GeoPartitionPositions {

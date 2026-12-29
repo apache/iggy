@@ -113,10 +113,15 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     /// * `IggyError::ClientShutdown`: The client has been shut down.
     /// * `IggyError::LaneBlocked`: A retained operation that the consumer does not resolve blocks
     ///   its polls and requires caller recovery.
-    /// * `IggyError::PartitionLaneBlocked`: With `CommitPolicy::OnRead`, another call on the
-    ///   client left a committing read of the partition with an unknown outcome, and the
-    ///   partition stays stopped until the caller abandons the operation and seeks. A lost reply
-    ///   of the consumer itself ends nothing: the reader reads on and hands over what it stored.
+    /// * `IggyError::PartitionLaneBlocked`: Another call on this client left a committing read or
+    ///   an offset store or delete of the partition with an unknown outcome. For an offset store
+    ///   or delete, call `resolve_operation` to prove whether the write committed instead of
+    ///   abandoning it first. For a committing read, wait for a definitive late binary reply or
+    ///   call `abandon_operation` to release the block; with `CommitPolicy::OnRead`, seek
+    ///   afterward. On binary transports, the reader retries its own lost `OnRead` read and
+    ///   recovers the messages it stored. Over HTTP, a lost `OnRead` reply stops the partition
+    ///   with `FetchProgressUncertain`, and the caller must call `abandon_operation` before
+    ///   seeking.
     /// * `IggyError::HistoryUnavailable`: The partition has a new history, and it stays stopped
     ///   until the caller seeks.
     /// * `IggyError::Unauthorized`, `IggyError::PartitionNotFound` and the other refusals that a
@@ -124,11 +129,14 @@ impl<'a> IggyConsumerMessageExt<'a> for IggyConsumer {
     ///   wait each time, and it stays stopped until the caller seeks.
     /// * Any error with a [`ReadError::skip`]: A message of the partition does not decode, and
     ///   the reader reads it again until the caller seeks to the skip.
-    /// * `IggyError::FetchProgressUncertain` with a [`ReadError::lost`] range: the reader cannot
-    ///   read again the messages that a read with a lost reply stored. The error stops nothing,
-    ///   and a seek after it drops the batch that follows the range. A new call goes on with
-    ///   that batch. If the reader also stopped the partition, that call then ends with the
-    ///   error that stopped it.
+    /// * `IggyError::FetchProgressUncertain` with [`ReadError::lost`] reports the full skipped range. It can include offsets another member processed or offsets lost to retention or a refusal. When [`ReadError::revoked`] is also true, the lost poll committed the range before the partition moved and no member delivers it automatically. Call again without seeking to receive any retained batch and then any error that stopped the partition.
+    /// * `IggyError::FetchProgressUncertain` without a range also ends the run.
+    ///   [`ReadError::first_missing`] gives the first potentially missing offset when known. If
+    ///   [`ReadError::revoked`] is true, the assignment ended. Call `consume_messages` again
+    ///   without abandoning or seeking, even if the partition has returned. For a blocked
+    ///   partition, seek after a definitive late binary reply or `abandon_operation` releases the
+    ///   block. If abandonment returns `OperationNotRetained`, the block is already gone and the
+    ///   seek is still needed.
     /// * `IggyError::InvalidNumberEncoding`, `IggyError::CannotReadMessagePayload` or
     ///   `IggyError::InvalidMessagesCount` without a skip: A reply of the partition does not
     ///   decode, and the reader cannot name the message to skip. With
