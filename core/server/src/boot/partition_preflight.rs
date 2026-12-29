@@ -29,6 +29,7 @@ use crate::tiered_storage;
 use configs::server::ServerConfig;
 use configs::tiered_storage::TieredStorageBackend;
 use consensus::VsrState;
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_common::{IggyByteSize, TopicRuntimeOptions};
 use iggy_object_store::{FsStore, KeyLayout};
 use journal::durable_storage::DurableStorage;
@@ -39,7 +40,7 @@ use metadata::ReplicaIdentity;
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
-    OffsetsInspection, builtin_state_machines, inspect_offsets, inspect_retry_checkpoint,
+    OffsetsInspection, builtin_state_machines, inspect_offsets, inspect_retired_consumer_groups,
     install_backup_path, prepared_data_end, recovered_import_end, recovered_tiered_floor,
     unowned_commands, verify_remote_segments,
 };
@@ -141,6 +142,9 @@ struct WalFacts {
     peer_end: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
+    /// The consumer group retirement catalog that boot restores from the
+    /// receipt checkpoint.
+    owner_retirement: Option<RetireConsumerGroupOwnersRequest>,
 }
 
 struct OwnedCopy {
@@ -507,7 +511,7 @@ impl Preflight<'_> {
             });
         }
         let checkpoint_op = persistence.checkpoint_op();
-        let _: bool = inspect_retry_checkpoint(
+        let owner_retirement = inspect_retired_consumer_groups(
             &located.storage,
             wal_directory,
             namespace.inner(),
@@ -570,6 +574,7 @@ impl Preflight<'_> {
             peer_end: machines.peer_manifest_end(),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
+            owner_retirement,
         })
     }
 
@@ -601,7 +606,12 @@ impl Preflight<'_> {
         .await
         .map_err(RefusalReason::Segments)?;
         located.check_verified_logs(&segments).await?;
-        let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace)
+        let retired = |group_id| {
+            wal.owner_retirement
+                .as_ref()
+                .is_some_and(|catalog| catalog.retires(group_id))
+        };
+        let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace, retired)
             .await
             .map_err(RefusalReason::Offsets)?;
         let frontier = [

@@ -87,7 +87,7 @@ use std::rc::Rc;
 
 mod retry_checkpoints;
 
-pub use retry_checkpoints::inspect_retry_checkpoint;
+pub use retry_checkpoints::{inspect_retired_consumer_groups, inspect_retry_checkpoint};
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;

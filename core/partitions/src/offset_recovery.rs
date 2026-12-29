@@ -122,6 +122,55 @@ pub async fn load_group_offsets_with_storage<S: DurableStorage>(
     .await
 }
 
+/// Remove the files in the group offset directory `path` of the stranded
+/// groups in `recovered` that `retired` retires, and release their ids once
+/// a sync of the directory made the removal durable.
+///
+/// A retired group's id is never used again, so no store or delete of its
+/// offset follows to replace the file, and the file would keep its capacity
+/// slot across every restart. Its offset bounds nothing either. A failed
+/// removal or sync keeps the id stranded until the next load tries again.
+pub async fn reclaim_retired_group_files<S: DurableStorage, T>(
+    storage: &S,
+    path: &str,
+    recovered: &mut RecoveredOffsets<T>,
+    retired: impl Fn(u64) -> bool,
+) {
+    let mut removed = Vec::new();
+    for &group_id in &recovered.stranded_ids {
+        if !retired(u64::from(group_id)) {
+            continue;
+        }
+        let file = Path::new(path).join(group_id.to_string());
+        match storage.remove_file(&file).await {
+            Ok(()) => removed.push(group_id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed.push(group_id),
+            Err(error) => warn!(
+                group_id,
+                path = %file.display(),
+                %error,
+                "cannot remove the offset file of a retired consumer group, which keeps its \
+                 capacity slot"
+            ),
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    if let Err(error) = storage.sync_directory(Path::new(path)).await {
+        warn!(
+            path,
+            %error,
+            "cannot sync the removal of offset files of retired consumer groups, which keep \
+             their capacity slots"
+        );
+        return;
+    }
+    recovered
+        .stranded_ids
+        .retain(|group_id| !removed.contains(group_id));
+}
+
 /// Read the op that the emptied-table marker at `path` names, `0` when there is
 /// none. A marker that cannot be read is removed: dropping it only withdraws a
 /// claim, while one left behind could outlive a later store, which retires only

@@ -24,6 +24,7 @@ use crate::release_activation::{PartitionReleaseFloor, release_part};
 use crate::state_machine::StateMachines;
 use crate::{IggyPartition, WalStorage};
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -268,6 +269,56 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
     expected: Option<PartitionReleaseFloor>,
     machines: &mut StateMachines,
 ) -> std::io::Result<bool> {
+    inspect_retry_checkpoint_wire(
+        storage,
+        wal_directory,
+        group,
+        created_revision,
+        through_op,
+        expected,
+        machines,
+    )
+    .await
+    .map(|wire| wire.is_some())
+}
+
+/// Check a receipt checkpoint as [`inspect_retry_checkpoint`] does, and return
+/// the consumer group retirement catalog that a restart restores from it,
+/// `None` without a checkpoint or a catalog.
+///
+/// # Errors
+/// The errors of [`inspect_retry_checkpoint`].
+pub async fn inspect_retired_consumer_groups<S: DurableStorage>(
+    storage: &S,
+    wal_directory: &Path,
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+    expected: Option<PartitionReleaseFloor>,
+    machines: &mut StateMachines,
+) -> std::io::Result<Option<RetireConsumerGroupOwnersRequest>> {
+    inspect_retry_checkpoint_wire(
+        storage,
+        wal_directory,
+        group,
+        created_revision,
+        through_op,
+        expected,
+        machines,
+    )
+    .await
+    .map(|wire| wire.and_then(|wire| wire.owner_retirement))
+}
+
+async fn inspect_retry_checkpoint_wire<S: DurableStorage>(
+    storage: &S,
+    wal_directory: &Path,
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+    expected: Option<PartitionReleaseFloor>,
+    machines: &mut StateMachines,
+) -> std::io::Result<Option<ConsumerOffsetsWire>> {
     let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let path = wal_directory.join(format!(
         "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
@@ -276,7 +327,7 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
         && !matches!(expected, Some(PartitionReleaseFloor::Crossed(_)))
         && !storage.exists(&path).await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let bytes = read_retry_checkpoint(storage, &path).await?;
     let wire = decode_retry_checkpoint(&bytes, group, created_revision, through_op)?;
@@ -307,7 +358,7 @@ pub async fn inspect_retry_checkpoint<S: DurableStorage>(
             .restore(snapshot)
             .map_err(|error| invalid(error.to_string()))?;
     }
-    Ok(true)
+    Ok(Some(wire))
 }
 
 fn decode_retry_checkpoint(

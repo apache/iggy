@@ -23,7 +23,7 @@
 
 use crate::offset_recovery::{
     RecoveredOffsets, load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
-    load_group_offsets_with_storage,
+    load_group_offsets_with_storage, reclaim_retired_group_files,
 };
 use crate::offset_storage::{
     delete_persisted_offset_with_storage, persist_emptied_marker_with_storage,
@@ -294,7 +294,9 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
 ///
 /// Missing directories are recreated with empty maps. Valid records seed the visible
 /// offsets and their persistence state. Unreadable, torn and corrupt records
-/// stay on disk and retain their admission capacity slots.
+/// stay on disk and retain their admission capacity slots, except those of the
+/// consumer groups that the retirement catalog of the restored checkpoint
+/// retires, which are removed.
 /// Offsets beyond the space reserved by the partition are clamped as
 /// [`clamp_consumer_offsets`] does during server boot. External group offsets
 /// are never clamped.
@@ -367,7 +369,7 @@ pub async fn recover_consumer_offsets_with_storage<
             consumer_offsets.insert(offset.consumer_id as usize, offset);
     }
 
-    let recovered_groups = load_partition_offsets(
+    let mut recovered_groups = load_partition_offsets(
         storage,
         namespace,
         &consumer_group_offsets_path,
@@ -379,6 +381,14 @@ pub async fn recover_consumer_offsets_with_storage<
         ),
     )
     .await?;
+    // The catalog of the restored checkpoint, which is durable.
+    reclaim_retired_group_files(
+        storage,
+        &consumer_group_offsets_path,
+        &mut recovered_groups,
+        |group_id| partition.consumer_group_retired(group_id),
+    )
+    .await;
     let mut consumer_group_offsets = ConsumerGroupOffsets::new();
     for (group_id, offset) in recovered_groups.entries {
         seed_recovered_offset(partition, ConsumerKind::ConsumerGroup, &offset);
