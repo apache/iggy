@@ -492,12 +492,12 @@ mod tests {
             linked: 0,
         };
         let linked = CheckpointFormats {
-            linked: 13,
+            linked: 18,
             ..previous
         };
 
-        assert!(linked.reads(13));
-        assert!(!previous.reads(13));
+        assert!(linked.reads(18));
+        assert!(!previous.reads(18));
     }
 
     #[test]

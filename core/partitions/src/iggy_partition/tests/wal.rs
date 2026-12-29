@@ -343,6 +343,7 @@ fn missing_install_segment(
         log_staging: directory.join("00000000000000000000.log.staging"),
         index_staging: directory.join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -436,6 +437,98 @@ async fn given_a_commit_during_failed_install_cleanup_when_converging_should_kee
             expected
         );
         assert!(receiver.consensus().is_storage_recovering());
+    }
+}
+
+#[compio::test]
+async fn given_a_commit_after_live_unlink_when_retiring_the_journal_should_keep_its_prepare() {
+    for with_segment in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, mut receiver) = Box::pin(super::linked_gap_files::linked_primary_on_disk(
+            directory.path(),
+        ))
+        .await;
+        receiver.io_notifier.borrow_mut().take();
+        let held = checksummed_segment_prepare(2, 0, 1, b"held");
+        let expected = held.as_slice().to_vec();
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(held.into_frozen())
+            .await
+            .unwrap();
+        let mut staged = Vec::new();
+        if with_segment {
+            let (mut body, first_len) = held_and_pulled_batches(b"snapshot");
+            body.truncate(first_len);
+            let artifact = consensus::StateArtifact::for_bytes(
+                consensus::state_manifest::artifact_kind::SEGMENT_LOG,
+                0,
+                &body,
+            );
+            let spill = receiver.begin_transfer_segment_spill(&artifact, body, None);
+            let _ended = receiver.staging_work_ended.take().unwrap().await;
+            staged.push(
+                receiver.accept_transfer_segment_spill(
+                    spill.result.borrow_mut().take().unwrap().unwrap(),
+                ),
+            );
+        }
+        let offsets = crate::state_transfer::ConsumerOffsetsWire {
+            dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+            next_offset: 1,
+            ..Default::default()
+        };
+        receiver
+            .queue_state_transfer_install(1, staged, &offsets.encode(), 0)
+            .unwrap();
+        let mut removed = false;
+        for _ in 0..64 {
+            let step = Box::pin(receiver.resume_io(&config)).await;
+            if matches!(step, crate::PartitionIoStep::Progress) {
+                continue;
+            }
+            let crate::PartitionIoStep::Ready(plan) = step else {
+                panic!("install stopped before unlink");
+            };
+            let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+            let result = Box::pin(captured.job.execute()).await;
+            removed = matches!(result, crate::PartitionIoResult::SegmentRemoved(Ok(())));
+            receiver.accept_io(captured.identity, result).unwrap();
+            if let Some(gate) = captured.gate {
+                gate.release();
+            }
+            if removed {
+                break;
+            }
+        }
+        assert!(removed);
+        receiver.consensus().advance_commit_max(2);
+        let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(
+                    crate::state_transfer::PartitionInstallError::OfferErasesHeldOps {
+                        commit_op: 1,
+                        held_max: 2
+                    }
+                )
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            receiver
+                .log
+                .journal()
+                .inner
+                .repair_entry(2)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+        assert!(receiver.fatal().is_some());
     }
 }
 
@@ -583,6 +676,7 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
         artifact,
         prefix_len as u64,
         false,
+        false,
         &Cell::new(false),
         partition.disk_io(),
     )
@@ -590,15 +684,16 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
     .unwrap();
     bytes.extend_from_slice(&body[prefix_len..]);
 
-    let seeded = partition
-        .spill_transfer_segment(&artifact, bytes, Some(prefix))
-        .await
-        .unwrap();
+    let spill = partition.begin_transfer_segment_spill(&artifact, bytes, Some(prefix));
+    let _ = partition.staging_work_ended.take().unwrap().await;
+    let seeded =
+        partition.accept_transfer_segment_spill(spill.result.borrow_mut().take().unwrap().unwrap());
+    assert_eq!(seeded.hashes, None);
     let seeded_index = std::fs::read(&seeded.index_staging).unwrap();
-    let pulled = partition
-        .spill_transfer_segment(&artifact, body, None)
-        .await
-        .unwrap();
+    let spill = partition.begin_transfer_segment_spill(&artifact, body, None);
+    let _ = partition.staging_work_ended.take().unwrap().await;
+    let pulled =
+        partition.accept_transfer_segment_spill(spill.result.borrow_mut().take().unwrap().unwrap());
     assert_eq!(
         seeded, pulled,
         "the seeded spill must stage the same segment"
@@ -630,6 +725,7 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
         artifact,
         prefix_len as u64,
         false,
+        true,
         &Cell::new(false),
         partition.disk_io(),
     )
@@ -673,6 +769,7 @@ fn receiver_reading_prefix(
             },
         )],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: None,
@@ -768,6 +865,7 @@ fn fetching_with_a_landed_prefix_read() -> IggyPartition<RecordingBus> {
             },
         )],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: None,
@@ -854,6 +952,7 @@ async fn transfer_establishes_wal_body_ownership_without_losing_the_active_index
                 prepare_checksum: Some(prepare.header().checksum),
                 checkpoint_prepare: prepare.as_slice().to_vec(),
                 next_offset: 1,
+                reserved_append_offset: None,
                 emptied_at: 0,
                 consumers: Vec::new(),
                 groups: Vec::new(),
@@ -983,8 +1082,10 @@ async fn pending_wal_prefix_keeps_pipeline_replies_and_does_not_partially_flush(
         partition.runtime_options.consumer_offset_durability = iggy_common::Durability::Persisted;
         let first = checksummed_segment_prepare(1, 0, 0, b"first");
         let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"second");
+        // Keep the fitting prefix independent of rotation: sealing waits
+        // for the writer, which this test deliberately leaves unpolled.
         let segment_size =
-            IggyByteSize::from((first.as_slice().len() - size_of::<PrepareHeader>()) as u64);
+            IggyByteSize::from(2 * (first.as_slice().len() - size_of::<PrepareHeader>()) as u64);
         partition.runtime_options.segment_size = Some(segment_size);
         partition.log.active_segment_mut().max_size = segment_size;
         partition.open_persistence().await.unwrap();
@@ -1383,7 +1484,8 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
         writer.await;
         writer = hold_wal_writer(&persistence);
         commit_on_heartbeat(&mut partition, &config, op).await;
-        settle_partition_io(&mut partition, &config).await;
+        futures::join!(writer, settle_partition_io(&mut partition, &config));
+        writer = hold_wal_writer(&persistence);
     }
     assert_eq!(layout(&partition), vec![(0, 1, true), (2, 2, false)]);
 
@@ -1519,7 +1621,8 @@ async fn check_released_bodies(disk_io: DiskIo) {
         writer.await;
         writer = hold_wal_writer(&persistence);
         commit_on_heartbeat(&mut partition, &config, op).await;
-        settle_partition_io(&mut partition, &config).await;
+        futures::join!(writer, settle_partition_io(&mut partition, &config));
+        writer = hold_wal_writer(&persistence);
     }
     assert_eq!(
         partition.log.journal().inner.repair_retained_from(),

@@ -95,6 +95,7 @@ where
             expected_release_floor: None,
             segment_chain: None,
             remote_segments: None,
+            eviction_check: None,
             read_policy: crate::remote_segments::ReadPolicy::default(),
             peer_copy: None,
             peer_log: None,
@@ -229,6 +230,7 @@ where
             transfer_failures: 0,
             transfer_refusals: 0,
             transfer_waits_for_store: false,
+            append_restage: false,
             transfer_rearm: None,
             segment_checksum_cache: RefCell::new(std::collections::HashMap::new()),
             reuse_scan_memo: RefCell::new(None),
@@ -269,6 +271,7 @@ where
     pub fn set_created_revision(&mut self, created_revision: u64) {
         if created_revision != self.created_revision() {
             self.retirement_debt.set(0);
+            self.append_restage = false;
         }
         self.consensus.set_partition_incarnation(created_revision);
     }

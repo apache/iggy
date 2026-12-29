@@ -19,22 +19,24 @@ use super::{
     CONSUMER_OFFSETS_ENTRIES_MAX, ConsumerOffsetsWire, OFFER_HASH_BUDGET_PER_ROUND_BYTES,
     PartitionInstallError, PartitionStateTransferOffer, PartitionTransferUnavailable,
     PlannedOffsetWrite, PlannedSegment, SegmentArtifactSource, SegmentChecksumMemo,
-    ServedRepairTail, StoredFrontCheck, TransferPlan, TransferPlanSlot, hash_segment_range,
-    validate_consumer_offset_transfer_count,
+    ServedRepairTail, StoredFront, StoredFrontCheck, TransferPlan, TransferPlanSlot,
+    hash_segment_range, validate_consumer_offset_transfer_count,
 };
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
+use crate::read_runtime::yield_between_chunks;
 use crate::segment::{Segment, SegmentLocation};
-use crate::segment_chain::SegmentRecord;
-use crate::state_transfer::TransferPeer;
+use crate::segment_anchor::SegmentAnchor;
+use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
+use crate::state_transfer::{LocalExpiry, TransferPeer};
 use crate::types::PartitionsConfig;
-use crate::{IggyPartition, LinkGeneration};
+use crate::{IggyPartition, LinkGeneration, RemoteSegments, WalStorage};
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -193,14 +195,14 @@ where
     pub(super) fn plan_transfer_offset_writes(
         &self,
         offsets_wire: &ConsumerOffsetsWire,
-        next_offset: u64,
     ) -> Result<Vec<PlannedOffsetWrite>, PartitionInstallError> {
         let fence = offsets_wire
             .machines
             .as_ref()
             .and_then(ImportFence::from_snapshot)
             .and_then(ImportFence::next_offset);
-        let frontier = next_offset.max(fence.unwrap_or(0));
+        let committed_end = offsets_wire.next_offset.max(fence.unwrap_or(0));
+        let offset_space_end = offsets_wire.append_start().max(committed_end);
         let imports_open = self.migration_import && fence.is_none();
         let sections = offsets_wire.offset_sections();
         let mut planned =
@@ -212,8 +214,10 @@ where
             // An external group's value belongs to the external system, so it is never clamped.
             let clamp = !imports_open && kind != ConsumerKind::ExternalGroup;
             planned.extend(offsets.iter().filter_map(|&(id, offset)| {
-                let value = if clamp {
-                    offset.min(frontier.checked_sub(1)?)
+                // Boot preserves positions inside the lease, but a position
+                // outside it can only fall back to the last committed offset.
+                let value = if clamp && offset >= offset_space_end {
+                    committed_end.checked_sub(1)?
                 } else {
                     offset
                 };
@@ -259,7 +263,7 @@ where
             .is_err_and(PartitionTransferUnavailable::resumable)
         {
             self.drop_transfer_plan();
-            let _: Option<StoredFrontCheck> = self.stored_front_check.borrow_mut().take();
+            drop(self.stored_front_check.borrow_mut().take());
         }
         offer
     }
@@ -271,6 +275,9 @@ where
     /// equal.
     #[must_use]
     pub fn serves_state_transfer(&self) -> bool {
+        if self.fatal().is_some() || self.read_history_is_changing() {
+            return false;
+        }
         if self.has_io_dispatcher() {
             consensus::is_settled_primary(self.consensus())
         } else {
@@ -300,9 +307,7 @@ where
             // re-enumerates -- which is the cheaper side of the trade.
             return Ok(Rc::clone(cached));
         }
-        if !self.check_stored_front() {
-            return Err(PartitionTransferUnavailable::StoreCheckPending);
-        }
+        self.check_stored_front()?;
         let Some(plan) = self.request_transfer_plan(config).await? else {
             return Err(PartitionTransferUnavailable::FlushPending);
         };
@@ -323,6 +328,7 @@ where
             });
         }
 
+        self.verify_transfer_anchors(&plan).await?;
         let segments = self.hash_planned_segments(planned).await?;
 
         self.check_planned_segments_live(planned).await?;
@@ -345,17 +351,14 @@ where
             return Err(PartitionTransferUnavailable::FlushPending);
         }
 
+        self.recheck_stored_front()?;
+
         // An empty chain at frontier 0 is real state: `complete_repair` lets a
         // replica with no committed message jump its commit floor only past
         // ops proven to hold none, so this primary holds every message the
         // group committed. A receiver that holds data refuses an offer that
         // would erase it.
-        let offsets_bytes = Rc::new(plan.offsets.encode());
-        let offsets_entry = consensus::StateArtifact::for_bytes(
-            artifact_kind::CONSUMER_OFFSETS,
-            plan.commit_op,
-            &offsets_bytes,
-        );
+        let offsets = self.offered_offsets(&plan).await?;
         let chain = plan.chain.as_ref().map(|chain| {
             let bytes = Rc::new(chain.encode());
             let entry = consensus::StateArtifact::for_bytes(
@@ -369,10 +372,164 @@ where
             commit_op: plan.commit_op,
             segments,
             chain,
-            offsets: (offsets_entry, offsets_bytes),
+            offsets,
         });
-        *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&offer));
+        // A new build can send a local log if its remote pair changed, or
+        // omit it if a previously unreadable pair has since been repaired.
+        let probed_store = self
+            .stored_front_check
+            .borrow()
+            .as_ref()
+            .is_some_and(|check| check.source.is_some());
+        // A reservation or its expiry evidence can change at the same op.
+        // Recheck the disk even when the previous empty offer had no evidence.
+        *self.transfer_offer_cache.borrow_mut() = (!probed_store
+            && plan.expected_expiry.is_none()
+            && plan.offsets.reserved_append_offset.is_none()
+            && plan.gaps.is_empty())
+        .then(|| Rc::clone(&offer));
         Ok(offer)
+    }
+
+    /// The frontier and identity an expiry record must match for an empty offer.
+    pub(crate) fn expiry_frontier(&self, next_offset: u64) -> Option<LocalExpiry> {
+        let through = next_offset.checked_sub(1)?;
+        self.uses_local_expiry().then_some(LocalExpiry {
+            group: self.namespace().inner(),
+            incarnation: self.created_revision(),
+            start: 0,
+            through,
+        })
+    }
+
+    fn planned_local_expiry(&self, offsets: &ConsumerOffsetsWire) -> Option<LocalExpiry> {
+        match self.log.segments().as_slice() {
+            [tail]
+                if tail.location == SegmentLocation::Local
+                    && tail.size.as_bytes_u64() == 0
+                    && tail.start_offset == offsets.append_start() =>
+            {
+                self.expiry_frontier(offsets.next_offset)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn offered_offsets(
+        &self,
+        plan: &TransferPlan,
+    ) -> Result<(consensus::StateArtifact, Rc<Vec<u8>>), PartitionTransferUnavailable> {
+        let bytes = Rc::new(self.offered_local_expiry(plan).await?.map_or_else(
+            || plan.offsets.encode_with_anchors(&plan.gaps),
+            |expiry| plan.offsets.encode_with_expiry(expiry),
+        ));
+        let entry = consensus::StateArtifact::for_bytes(
+            artifact_kind::CONSUMER_OFFSETS,
+            plan.commit_op,
+            &bytes,
+        );
+        Ok((entry, bytes))
+    }
+
+    async fn offered_local_expiry(
+        &self,
+        plan: &TransferPlan,
+    ) -> Result<Option<LocalExpiry>, PartitionTransferUnavailable> {
+        let Some(expected) = plan.expected_expiry else {
+            return Ok(None);
+        };
+        let directory = self
+            .partition_dir
+            .as_deref()
+            .ok_or(PartitionTransferUnavailable::NoPartitionDir)?;
+        // The mounted shard must keep ticking during a slow disk read. Only
+        // the pinned plan that requested the proof can consume the result.
+        let storage = self.storage();
+        let read = if self.has_io_dispatcher() {
+            let mut pending = plan.expiry_read.borrow_mut();
+            if let Some(receiver) = pending.as_mut() {
+                receiver
+                    .try_recv()
+                    .map_err(|_| PartitionTransferUnavailable::SegmentSetChanged)?
+                    .ok_or(PartitionTransferUnavailable::AnchorCheckPending)?
+            } else {
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                *pending = Some(receiver);
+                let directory = directory.to_owned();
+                self.consensus().message_bus().spawn(async move {
+                    drop(sender.send(LocalExpiry::read_with_storage(&storage, &directory).await));
+                });
+                return Err(PartitionTransferUnavailable::AnchorCheckPending);
+            }
+        } else {
+            LocalExpiry::read_with_storage(&storage, directory).await
+        };
+        let proof = read.map_err(PartitionTransferUnavailable::LocalExpiryUnreadable)?;
+        if let Some(proof) = proof.filter(|proof| proof.same_frontier(expected)) {
+            return Ok(Some(proof));
+        }
+        // An older disk can offer its ordinary empty tail. Only a receiver
+        // holding no messages may take it without proof of the missing prefix.
+        if let Some(reserved) = plan.offsets.reserved_append_offset {
+            return Err(PartitionTransferUnavailable::UnprovenAppendReservation {
+                offset: reserved.offset,
+            });
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn verify_transfer_anchors(
+        &self,
+        plan: &TransferPlan,
+    ) -> Result<(), PartitionTransferUnavailable> {
+        // A mounted replica keeps this pin between requests. Bound the file
+        // reads per turn so a long history of gaps cannot stall shard ticks.
+        const ANCHORS_PER_ROUND: usize = 8;
+        let directory = self
+            .partition_dir
+            .as_deref()
+            .ok_or(PartitionTransferUnavailable::NoPartitionDir)?;
+        let tail = plan
+            .offsets
+            .reserved_append_offset
+            .and_then(|reserved| reserved.anchor(plan.offsets.next_offset));
+        let checked = plan.checked_anchors.get();
+        let total = plan.gaps.len() + usize::from(tail.is_some());
+        let end = if self.has_io_dispatcher() {
+            total.min(checked + ANCHORS_PER_ROUND)
+        } else {
+            total
+        };
+        let storage = self.storage();
+        for anchor in plan
+            .gaps
+            .iter()
+            .copied()
+            .chain(tail)
+            .skip(checked)
+            .take(end - checked)
+        {
+            if crate::segment_anchor::read_anchor_with_storage(
+                &storage,
+                directory,
+                anchor.planted_start,
+            )
+            .await
+            .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
+                start_offset: anchor.planted_start,
+                source,
+            })? != Some(anchor)
+            {
+                return Err(PartitionTransferUnavailable::UnprovenAppendReservation {
+                    offset: anchor.planted_start,
+                });
+            }
+        }
+        plan.checked_anchors.set(end);
+        if end < total {
+            return Err(PartitionTransferUnavailable::AnchorCheckPending);
+        }
+        Ok(())
     }
 
     fn check_serves_offer(&self) -> Result<(), PartitionTransferUnavailable> {
@@ -419,18 +576,33 @@ where
         // A larger group is in the same place when the members that held a
         // history record at this boot's recovery fall short of a replication
         // quorum: the others wait for this transfer and acknowledge nothing.
+        let replicas = self.consensus().replica_count();
         let empty_group_without_committers = || {
-            (self.consensus().replica_count() == 2 || self.consensus().commits_need_a_transfer())
+            // A restarted singleton can also establish an empty genesis at
+            // its marked WAL cursor. An unused superblock lease cannot.
+            let reserved_genesis = replicas == 1
+                && self.handover_append_reservation().is_some()
+                && self.log.segments().len() == 1
+                && self.durable_applied_op() == Some(0)
+                && self.consensus().sequencer().current_sequence() == 0
+                && self.persistence.as_ref().is_some_and(|wal| wal.head() == 0);
+            (reserved_genesis
+                || replicas == 2
+                || (replicas > 2 && self.consensus().commits_need_a_transfer()))
                 && !self.materialization_missing
                 && self.held_offset_frontier() == 0
                 && ConsumerKind::ALL
                     .into_iter()
                     .all(|kind| self.durable_consumer_offsets.count(kind) == 0)
         };
-        if self.consensus().commit_max() == 0
-            && self.installed_frontier.is_none()
-            && !empty_group_without_committers()
-        {
+        // A mounted donor pins the applied prefix, which can lag the known
+        // commit point. A singleton offering op zero must prove that prefix.
+        let needs_genesis_proof = if replicas == 1 {
+            self.consensus().commit_min() == 0
+        } else {
+            self.consensus().commit_max() == 0 && self.installed_frontier.is_none()
+        };
+        if needs_genesis_proof && !empty_group_without_committers() {
             return Err(PartitionTransferUnavailable::NothingCommitted);
         }
         Ok(())
@@ -506,6 +678,9 @@ where
         &self,
         planned: &[PlannedSegment],
     ) -> Result<(), PartitionTransferUnavailable> {
+        if planned.is_empty() {
+            return Ok(());
+        }
         let write_lock = self.write_lock.clone();
         let _guard = write_lock.lock().await;
         let live: std::collections::HashMap<u64, u64> = self
@@ -533,6 +708,21 @@ where
     pub(crate) fn capture_transfer_plan(
         &self,
     ) -> Result<TransferPlan, PartitionTransferUnavailable> {
+        let mut offsets = self.offsets_wire_snapshot()?;
+        if self.peer_log().is_some() {
+            // The committed machine snapshot recreates these remote segments.
+            // The read-side tail and its store can already reflect a later manifest.
+            return Ok(TransferPlan {
+                commit_op: self.consensus().commit_min(),
+                segments: Vec::new(),
+                gaps: Vec::new(),
+                checked_anchors: Cell::new(0),
+                expected_expiry: None,
+                expiry_read: RefCell::default(),
+                chain: None,
+                offsets,
+            });
+        }
         let memos = self.segment_checksum_cache.borrow();
         let check = self.stored_front_check.borrow();
         let mut segments = Vec::with_capacity(self.log.segments().len());
@@ -547,7 +737,7 @@ where
             // confirmed it for this build, since the receiver reads it there.
             in_stored_front = in_stored_front
                 && (segment.location == SegmentLocation::Remote
-                    || self.store_confirmed(segment, check.as_ref()));
+                    || self.store_confirmed(segment, check.as_deref()));
             if in_stored_front {
                 without_log.push(segment.start_offset);
                 continue;
@@ -573,55 +763,205 @@ where
                 ),
             });
         }
+        offsets.reserved_append_offset = if let Some(offset) = self.checkpoint_append_reservation()
+        {
+            if self.consensus().replica_count() != 1 {
+                return Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset });
+            }
+            Some(
+                self.reserved_tail_at(offset)
+                    .ok_or(PartitionTransferUnavailable::UnprovenAppendReservation { offset })?,
+            )
+        } else {
+            if self.consensus().replica_count() == 1
+                && let Some(tail) = self.log.segments().last()
+                && tail.size.as_bytes_u64() == 0
+                && tail.start_offset > offsets.next_offset
+            {
+                return Err(PartitionTransferUnavailable::UnprovenAppendReservation {
+                    offset: tail.start_offset,
+                });
+            }
+            None
+        };
+        let mut chain = self.segment_chain_snapshot(&without_log, offsets.next_offset);
+        if offsets
+            .reserved_append_offset
+            .is_some_and(|reserved| reserved.sealed_start.is_none())
+            && let Some(chain) = &mut chain
+        {
+            chain.records.retain_mut(|record| {
+                let ChainRecord::TrimPoint(trim) = record else {
+                    return true;
+                };
+                let Some(last_committed) = offsets.next_offset.checked_sub(1) else {
+                    return false;
+                };
+                *trim = (*trim).min(last_committed);
+                true
+            });
+        }
         Ok(TransferPlan {
+            gaps: self.transfer_segment_gaps()?,
+            checked_anchors: Cell::new(0),
+            expected_expiry: self.planned_local_expiry(&offsets),
+            expiry_read: RefCell::default(),
             commit_op: self.consensus().commit_min(),
             segments,
             // The same pass decides which segments send bytes and which the
             // chain marks remote, so the two never name one segment twice.
-            chain: self.segment_chain_snapshot(&without_log),
-            offsets: self.offsets_wire_snapshot()?,
+            chain,
+            offsets,
         })
     }
 
-    /// Start this build's check of the stored segments still on this disk,
-    /// and say whether the store answered it. Without a store to ask, the
-    /// answer is that it holds none of them.
-    fn check_stored_front(&self) -> bool {
+    fn transfer_segment_gaps(&self) -> Result<Vec<SegmentAnchor>, PartitionTransferUnavailable> {
+        // Linked batches and remote seals carry their own gap mark. An ordinary
+        // append into a planted segment needs its predecessor's exact bounds.
+        let gaps: Vec<_> = self
+            .log
+            .segments()
+            .array_windows()
+            .filter_map(|[previous, next]| {
+                (next.size.as_bytes_u64() > 0
+                    && !next.starts_after_gap
+                    && previous.end_offset.checked_add(1)? < next.start_offset)
+                    .then_some(SegmentAnchor {
+                        planted_start: next.start_offset,
+                        sealed_start: previous.start_offset,
+                        sealed_end: previous.end_offset,
+                    })
+            })
+            .collect();
+        if gaps.len() > CONSUMER_OFFSETS_ENTRIES_MAX as usize {
+            return Err(PartitionTransferUnavailable::TooManySegmentAnchors { count: gaps.len() });
+        }
+        Ok(gaps)
+    }
+
+    /// Park before walking the plan while either store pass is in flight.
+    fn check_stored_front(&self) -> Result<(), PartitionTransferUnavailable> {
         if let Some(check) = self.stored_front_check.borrow().as_ref() {
-            return check.answered();
+            let answer = check.front.borrow();
+            let front = answer
+                .as_ref()
+                .ok_or(PartitionTransferUnavailable::StoreCheckPending)?;
+            // Taking the versions starts the final pass. Poll that same pass
+            // before cloning paths or walking the live segments again.
+            if !front.records.is_empty() && front.versions.is_none() {
+                drop(answer);
+                return self.recheck_stored_front();
+            }
+            return Ok(());
+        }
+        // A peer log travels entirely in its committed manifest.
+        if self.peer_log().is_some() {
+            return Ok(());
         }
         let on_disk = self.stored_front_on_disk();
-        let check = match (self.remote_segments(), self.object_prefix()) {
-            (Some(remote), Some(prefix)) if !on_disk.is_empty() => {
-                let check = StoredFrontCheck::default();
-                let held = Rc::clone(&check.held);
-                let remote = Rc::clone(remote);
-                // Off the frame body: the store's answer takes a network round
-                // trip, and the build's next round reads it.
-                self.consensus().message_bus().spawn(async move {
-                    let front = remote.stored_front(prefix, on_disk).await;
-                    *held.borrow_mut() = Some(front);
-                });
-                check
-            }
-            _ => StoredFrontCheck::answered_empty(),
-        };
+        let source = self
+            .remote_segments()
+            .cloned()
+            .zip(self.object_prefix())
+            .filter(|_| !on_disk.is_empty());
+        let check = StoredFrontCheck::new(source);
+        if let Some((remote, prefix)) = check.source.clone() {
+            let front = Rc::clone(&check.front);
+            let scope = check.scope.token();
+            let storage = self.storage();
+            self.consensus().message_bus().spawn(async move {
+                if let Ok(checked) = scope
+                    .run_until_cancelled(remote.check_offer_front(prefix, &on_disk, &storage))
+                    .await
+                {
+                    *front.borrow_mut() = Some(checked);
+                }
+            });
+        }
         let answered = check.answered();
-        *self.stored_front_check.borrow_mut() = Some(check);
+        *self.stored_front_check.borrow_mut() = Some(Box::new(check));
         answered
+            .then_some(())
+            .ok_or(PartitionTransferUnavailable::StoreCheckPending)
+    }
+
+    /// Flush and hashing may outlive the initial scan. Recheck both names
+    /// off the shard before omitting the local files from the offer.
+    fn recheck_stored_front(&self) -> Result<(), PartitionTransferUnavailable> {
+        let check = self.stored_front_check.borrow();
+        let Some(check) = check.as_ref() else {
+            return Ok(());
+        };
+        let Some((remote, prefix)) = &check.source else {
+            return Ok(());
+        };
+        let mut answer = check.front.borrow_mut();
+        let Some(front) = answer.as_mut() else {
+            return Err(PartitionTransferUnavailable::StoreCheckPending);
+        };
+        let Some(first) = front.records.first() else {
+            return Ok(());
+        };
+        if self
+            .remote_segments()
+            .is_some_and(|current| Rc::ptr_eq(remote, current))
+            && self.object_prefix() == Some(*prefix)
+        {
+            if let Some(versions) = front.versions.take() {
+                let result = Rc::clone(&check.front);
+                let scope = check.scope.token();
+                let remote = Rc::clone(remote);
+                let start = first.start_offset;
+                let prefix = *prefix;
+                self.consensus().message_bus().spawn(async move {
+                    if let Ok(done) = scope
+                        .run_until_cancelled(remote.recheck_replacements(prefix, start, versions))
+                        .await
+                        && let Some(checked) = result.borrow_mut().as_mut()
+                    {
+                        checked.rechecked = Some(done);
+                    }
+                });
+            }
+            let Some(done) = front.rechecked else {
+                return Err(PartitionTransferUnavailable::StoreCheckPending);
+            };
+            if done.is_ok_and(|at| {
+                remote.runtime().now().saturating_duration_since(at)
+                    < std::time::Duration::from_secs(5)
+            }) {
+                return Ok(());
+            }
+        }
+        // Changing versions, a timeout, or a new store: re-pin once with all
+        // remaining local bytes. A new offer can try a repaired store again.
+        front.records.clear();
+        self.drop_transfer_plan();
+        *self.transfer_plan.borrow_mut() = Some(TransferPlanSlot::Wanted);
+        self.notify_io();
+        Err(PartitionTransferUnavailable::FlushPending)
     }
 
     /// The records of the segments of the stored front whose `.log` is still
     /// on this disk, in offset order.
-    fn stored_front_on_disk(&self) -> Vec<SegmentRecord> {
+    fn stored_front_on_disk(&self) -> Vec<(SegmentRecord, Option<String>)> {
         self.log
             .segments()
             .iter()
-            .take_while(|segment| {
+            .zip(self.log.storages())
+            .take_while(|(segment, _)| {
                 segment.location == SegmentLocation::Remote || self.stores_segment(segment)
             })
-            .filter(|segment| segment.location != SegmentLocation::Remote)
-            .filter_map(|segment| self.sealed_segment_record(segment.start_offset))
+            .filter(|(segment, _)| segment.location != SegmentLocation::Remote)
+            .filter_map(|(segment, files)| {
+                self.sealed_segment_record(segment.start_offset)
+                    .map(|record| {
+                        (
+                            record,
+                            files.messages_reader.as_ref().map(|reader| reader.path()),
+                        )
+                    })
+            })
             .collect()
     }
 
@@ -811,7 +1151,7 @@ where
         let _: Option<Rc<PartitionStateTransferOffer>> =
             self.transfer_offer_cache.borrow_mut().take();
         self.drop_transfer_plan();
-        let _: Option<StoredFrontCheck> = self.stored_front_check.borrow_mut().take();
+        drop(self.stored_front_check.borrow_mut().take());
     }
 
     fn validate_consumer_offset_transfer_counts(&self) -> Result<(), PartitionTransferUnavailable> {
@@ -854,28 +1194,10 @@ where
         })?;
         // Durable state is the only store of external offsets, so no live map can disagree.
         let external_groups = self.snapshot_offset_kind(ConsumerKind::ExternalGroup, |_| true)?;
-        // Retention can remove every sealed segment without resetting the frontier.
-        let next_offset = self.offset_frontier_with_peer_manifest();
+        let next_offset = self.snapshot_message_frontier();
         let dedup = self.dedup().watermarks_sorted();
         let commit_op = self.consensus().commit_min();
-        let prepare_checksum = if commit_op == 0 {
-            Some(0)
-        } else {
-            self.log
-                .journal()
-                .inner
-                .repair_header(commit_op)
-                .map(|header| header.checksum)
-                .or_else(|| {
-                    self.persistence
-                        .as_ref()
-                        .and_then(|persistence| persistence.checksum(commit_op))
-                })
-                .or_else(|| {
-                    (self.consensus().sequencer().current_sequence() == commit_op)
-                        .then(|| self.consensus().last_prepare_checksum())
-                })
-        };
+        let prepare_checksum = self.committed_prepare_checksum(commit_op);
         let checkpoint_prepare = self
             .log
             .journal()
@@ -900,6 +1222,7 @@ where
             checkpoint_prepare,
             prepare_checksum,
             next_offset,
+            reserved_append_offset: None,
             emptied_at: self.durable_consumer_offsets.emptied_at(),
             consumers,
             groups,
@@ -915,6 +1238,27 @@ where
                 .machines_snapshot_at(commit_op)
                 .map_err(PartitionTransferUnavailable::StateMachines)?,
         })
+    }
+
+    pub(super) fn committed_prepare_checksum(&self, commit_op: u64) -> Option<u128> {
+        if commit_op == 0 {
+            Some(0)
+        } else {
+            self.log
+                .journal()
+                .inner
+                .repair_header(commit_op)
+                .map(|header| header.checksum)
+                .or_else(|| {
+                    self.persistence
+                        .as_ref()
+                        .and_then(|persistence| persistence.checksum(commit_op))
+                })
+                .or_else(|| {
+                    (self.consensus().sequencer().current_sequence() == commit_op)
+                        .then(|| self.consensus().last_prepare_checksum())
+                })
+        }
     }
 
     fn snapshot_offset_kind(
@@ -945,5 +1289,38 @@ where
         &self,
     ) -> Result<Vec<(u32, u64)>, PartitionTransferUnavailable> {
         self.offsets_wire_snapshot().map(|wire| wire.consumers)
+    }
+}
+
+impl RemoteSegments {
+    async fn check_offer_front(
+        &self,
+        prefix: ObjectPrefix,
+        segments: &[(SegmentRecord, Option<String>)],
+        storage: &WalStorage,
+    ) -> StoredFront {
+        // Yield between batches so a long stored front cannot stall the shard.
+        const BATCH: usize = 64;
+        let mut versions = Vec::new();
+        for batch in segments.chunks(BATCH) {
+            let checked = self.stored_front(prefix, batch, storage).await;
+            let complete = checked.len() == batch.len();
+            versions.extend(checked);
+            if !complete {
+                break;
+            }
+            if versions.len() < segments.len() {
+                yield_between_chunks().await;
+            }
+        }
+        let records = segments[..versions.len()]
+            .iter()
+            .map(|(record, _)| *record)
+            .collect();
+        StoredFront {
+            records,
+            versions: Some(versions),
+            rechecked: None,
+        }
     }
 }

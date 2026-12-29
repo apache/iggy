@@ -570,9 +570,19 @@ Check reachability on the metadata primary and verify that a test write and read
 
 [Revision 28](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-28) requires a coordinated restart. Verify that the 0.10.1-edge.17 image reports revision 28. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup. Earlier images cannot replay versioned geo notes, adoptions or marked offset prepares and cannot read `IGGYPOS3` or `IGGYRPL2`.
 
-## Upgrade a cluster to replica wire revision 29
+<a id="upgrade-a-cluster-to-replica-wire-revision-30" />
 
-[Revision 29](/docs/server/upgrading#upgrade-from-replica-wire-revision-28-to-29) refuses replica links from revisions 17 through 28. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 29 image.
+<a id="upgrade-a-cluster-to-replica-wire-revision-31" />
+
+## Upgrade a cluster to replica wire revision 32
+
+Verify that the target image reports server `0.10.1-edge.17` and replica wire revision `32` with `iggy-server --build-identity`. Earlier builds of the same release report revisions 27, 28, 30 or 31. Finish active moves and stop all voters and learners using the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) procedure.
+
+Follow the [revision 32 backup and storage preflight procedure](/docs/server/upgrading#upgrade-to-replica-wire-revision-32) before starting any Pod with the target image. To roll back, restore every stopped replica and object-store root from the coordinated backup before starting the original image.
+
+## Upgrade a cluster to replica wire revision 33
+
+[Revision 33](/docs/server/upgrading#upgrade-from-replica-wire-revision-32-to-33) refuses replica links from revisions 17 through 32. Verify that the target image reports server `0.10.1-edge.18` and replica wire revision `33` with `iggy-server --build-identity`. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 33 image.
 
 ## Kafka gateway
 

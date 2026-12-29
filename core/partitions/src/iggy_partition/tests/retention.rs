@@ -15,14 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod expiry_retry;
+
 use super::eviction::{chain_records, reboot, tiered_partition_on_disk};
 use super::linked_append::origin_batch;
 use super::linked_gap_files::{commit_linked, linked_primary_on_disk};
 use super::{BATCHES_PER_SEGMENT, RECEIVER_OPS, journal_send_record, segment_records};
+use super::{repair_config, settle_partition_io};
+use crate::io::{ExpiryCleanup, RetentionIoResult};
 use crate::migration_seal::{MIGRATION_SEAL, MigrationSealTarget};
+use crate::segment_anchor::{SegmentAnchor, write_anchor};
 use crate::segment_chain::ChainRecord;
+use crate::state_transfer::{
+    ExpiryReservation, LOCAL_EXPIRY_FILE, LocalExpiry, STAGING_SUFFIX, fsync_dir,
+};
 use crate::{
-    IggyPartition, LinkHold, LinkHoldCap, Partition, PollingConsumer, Segment, SegmentRemoval,
+    CapturedPartitionIo, IggyPartition, LinkHold, LinkHoldCap, Partition, PartitionIoContinuation,
+    PartitionIoJob, PartitionIoResult, PartitionIoStep, PollingConsumer, Segment, SegmentRemoval,
     iggy_partition::{
         SEGMENT_REMOVAL_BUDGET_PER_PASS, leading_expired_end, leading_oversized_end,
         nth_oldest_sealed_end,
@@ -31,11 +40,12 @@ use crate::{
 use iggy_common::{
     ConsumerKind, ConsumerOffset, IggyByteSize, IggyDuration, IggyError, IggyExpiry, IggyTimestamp,
 };
+use journal::superblock::PingPongSuperblock;
 use message_bus::IggyMessageBus;
 use server_common::SegmentStorage;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::{fs, io, rc::Rc, time::Duration};
 
 pub(super) const CONSUMER_ID: u32 = 7;
 
@@ -766,7 +776,7 @@ async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
         configuration_epoch: partition.consensus().configuration_epoch(),
     };
     let through = MESSAGES_PER_SEGMENT - 1;
-    partition.maintenance.retention = Some(through);
+    partition.maintenance.retention.committed = Some(through);
     assert_eq!(
         partition.ready_retention_continuation(),
         Some(crate::PartitionIoContinuation::Retention)
@@ -779,7 +789,7 @@ async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
     partition.commit_journal(&super::repair_config()).await;
     assert!(partition.migration_seal().is_some());
     assert_eq!(partition.ready_retention_continuation(), None);
-    assert_eq!(partition.maintenance.retention, None);
+    assert_eq!(partition.maintenance.retention.through(), None);
     assert_eq!(partition.log.segments().len(), 3);
 }
 
@@ -814,4 +824,537 @@ async fn given_two_matching_replicas_when_only_one_trims_should_refuse_the_missi
         assert_eq!(copy.migration_end_offset(), 20);
         assert_eq!(copy.migration_coverage(21), None);
     }
+}
+
+/// A singleton whose WAL starts at the empty tail, after two sealed segments.
+async fn expiry_partition() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path();
+    let mut partition = partition_with_sealed_run(2);
+    partition.set_partition_dir(directory.to_str().unwrap().to_owned());
+    partition.runtime_options.preallocate_segments = Some(false);
+    for slot in 0..2 {
+        let segment = &partition.log.segments()[slot];
+        let start = segment.start_offset;
+        let log = directory.join(format!("{start:020}.log"));
+        let index = directory.join(format!("{start:020}.index"));
+        fs::write(
+            &log,
+            vec![0x55; usize::try_from(BYTES_PER_SEGMENT).unwrap()],
+        )
+        .unwrap();
+        fs::write(&index, []).unwrap();
+        let mut storage = SegmentStorage::new(
+            log.to_str().unwrap(),
+            index.to_str().unwrap(),
+            BYTES_PER_SEGMENT,
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+        storage.seal();
+        partition.log.storages_mut()[slot] = storage;
+    }
+    partition.log.active_segment_mut().max_size = partition.effective_segment_size();
+    partition.set_superblock(
+        Rc::new(PingPongSuperblock::open(directory).await.unwrap()),
+        None,
+    );
+    Box::pin(partition.open_persistence()).await.unwrap();
+    partition
+        .offset
+        .store(19, std::sync::atomic::Ordering::Release);
+    partition
+        .dirty_offset
+        .store(19, std::sync::atomic::Ordering::Relaxed);
+    partition.set_offset_space_used(true);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    (root, partition)
+}
+
+async fn capture_expiry(
+    partition: &mut IggyPartition<IggyMessageBus>,
+) -> CapturedPartitionIo<PingPongSuperblock> {
+    let config = repair_config();
+    let _queued = partition.remove_sealed_segments_up_to(19).await;
+    let PartitionIoStep::Ready(plan) = partition.resume_io(&config).await else {
+        panic!("retention should be ready");
+    };
+    assert_eq!(plan.continuation, PartitionIoContinuation::Retention);
+    partition.capture_io(plan, &config).unwrap().unwrap()
+}
+
+fn prefix(partition: &IggyPartition<IggyMessageBus>, through: u64) -> LocalExpiry {
+    LocalExpiry {
+        group: partition.namespace().inner(),
+        incarnation: partition.created_revision(),
+        start: 0,
+        through,
+    }
+}
+
+#[compio::test]
+async fn given_a_damaged_uncovered_log_when_expiring_should_fence_and_preserve_the_front() {
+    enum Damage {
+        Missing,
+        Short,
+        Directory,
+    }
+    for damage in [Damage::Missing, Damage::Short, Damage::Directory] {
+        let (root, mut partition) = Box::pin(expiry_partition()).await;
+        let directory = root.path().to_str().unwrap();
+        let log = root.path().join(format!("{:020}.log", 0));
+        let previous = match damage {
+            Damage::Missing => None,
+            Damage::Short => Some(prefix(&partition, 8)),
+            // Even full coverage from another incarnation cannot authorize the missing bytes.
+            Damage::Directory => Some(LocalExpiry {
+                incarnation: partition.created_revision() + 1,
+                ..prefix(&partition, 9)
+            }),
+        };
+        if let Some(previous) = previous {
+            previous.replace(directory).await.unwrap();
+        }
+        let captured = Box::pin(capture_expiry(&mut partition)).await;
+        match damage {
+            Damage::Missing => fs::remove_file(&log).unwrap(),
+            Damage::Short => fs::File::options()
+                .write(true)
+                .open(&log)
+                .unwrap()
+                .set_len(BYTES_PER_SEGMENT - 1)
+                .unwrap(),
+            Damage::Directory => {
+                fs::remove_file(&log).unwrap();
+                fs::create_dir(&log).unwrap();
+            }
+        }
+        let result = captured.job.execute().await;
+        assert!(matches!(
+            result,
+            PartitionIoResult::Retention(RetentionIoResult::ExpiryRemovalFailed(
+                IggyError::CannotReadFile
+            ))
+        ));
+        assert!(partition.accept_io(captured.identity, result).is_err());
+        assert!(partition.fatal().is_some());
+        assert!(!partition.serves_state_transfer());
+        assert_eq!(partition.log.segments()[0].start_offset, 0);
+        assert_eq!(partition.stats.messages_count_inconsistent(), 20);
+        assert_eq!(LocalExpiry::read(directory).await.unwrap(), previous);
+        assert!(log.with_extension("index").is_file());
+        match damage {
+            Damage::Missing => assert!(!log.exists()),
+            Damage::Short => assert_eq!(fs::metadata(&log).unwrap().len(), BYTES_PER_SEGMENT - 1),
+            Damage::Directory => assert!(log.is_dir()),
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_durable_expiry_with_a_missing_log_when_retried_should_finish_removal() {
+    let (root, mut partition) = Box::pin(expiry_partition()).await;
+    let directory = root.path().to_str().unwrap();
+    let log = root.path().join(format!("{:020}.log", 0));
+    let expected = prefix(&partition, 9);
+    expected.replace(directory).await.unwrap();
+    fsync_dir(directory).await.unwrap();
+    fs::remove_file(&log).unwrap();
+    let captured = Box::pin(capture_expiry(&mut partition)).await;
+    partition
+        .accept_io(captured.identity, captured.job.execute().await)
+        .unwrap();
+    assert!(partition.fatal().is_none());
+    assert!(!log.with_extension("index").exists());
+    assert_eq!(partition.log.segments()[0].start_offset, 10);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 10);
+    assert_eq!(LocalExpiry::read(directory).await.unwrap(), Some(expected));
+}
+
+#[compio::test]
+async fn given_a_failed_marker_write_when_the_cleaner_retries_should_remove_the_same_front() {
+    let (root, mut partition) = Box::pin(expiry_partition()).await;
+    let directory = root.path();
+    let log = directory.join(format!("{:020}.log", 0));
+    let index = log.with_extension("index");
+    let body = fs::read(&log).unwrap();
+    let blocked = directory.join(format!("{LOCAL_EXPIRY_FILE}{STAGING_SUFFIX}"));
+    fs::create_dir(&blocked).unwrap();
+    let captured = Box::pin(capture_expiry(&mut partition)).await;
+    assert_eq!(partition.log.segments()[0].start_offset, 0);
+    let result = captured.job.execute().await;
+    assert!(matches!(
+        result,
+        PartitionIoResult::Retention(RetentionIoResult::ExpiryFailed(_))
+    ));
+    assert!(partition.accept_io(captured.identity, result).is_err());
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.maintenance.retention.through(), None);
+    assert_eq!(partition.log.segments()[0].start_offset, 0);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 20);
+    assert_eq!(fs::read(&log).unwrap(), body);
+    assert!(index.exists());
+    assert!(!directory.join(LOCAL_EXPIRY_FILE).exists());
+
+    fs::remove_dir(&blocked).unwrap();
+    let retry = Box::pin(capture_expiry(&mut partition)).await;
+    partition
+        .accept_io(retry.identity, retry.job.execute().await)
+        .unwrap();
+    let dir = directory.to_str().unwrap();
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(prefix(&partition, 9))
+    );
+    assert_eq!(partition.stats.messages_count_inconsistent(), 10);
+    assert!(!log.exists() && !index.exists());
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(prefix(&partition, 19))
+    );
+    assert_eq!(partition.stats.messages_count_inconsistent(), 0);
+    assert_eq!(partition.log.segments()[0].start_offset, 20);
+}
+
+#[compio::test]
+async fn given_a_directory_sync_failure_when_expiring_should_retry_only_the_unfinished_work() {
+    for fail_at in [1, 2] {
+        let (root, mut partition) = Box::pin(expiry_partition()).await;
+        let dir = root.path().to_str().unwrap();
+        let log = root.path().join(format!("{:020}.log", 0));
+        let index = log.with_extension("index");
+        let captured = Box::pin(capture_expiry(&mut partition)).await;
+        let PartitionIoJob::Retention(job) = captured.job else {
+            panic!("expected singleton local expiry");
+        };
+        let expiry = job.expiry.expect("expected the retained expiry decision");
+        let expected = prefix(&partition, 9);
+        let mut calls = 0;
+        let result = expiry
+            .remove(&partition.storage(), &job.paths, async |directory: &str| {
+                calls += 1;
+                assert_eq!(LocalExpiry::read(directory).await?, Some(expected));
+                assert_eq!((log.exists(), index.exists()), (calls == 1, calls == 1));
+                if calls == fail_at {
+                    return Err(io::Error::other("injected directory sync failure"));
+                }
+                fsync_dir(directory).await
+            })
+            .await;
+        assert_eq!(calls, fail_at);
+        let outcome = partition.accept_io(captured.identity, PartitionIoResult::Retention(result));
+        outcome.unwrap();
+        advance_cleanup_clock(&partition);
+        assert_eq!(partition.stats.messages_count_inconsistent(), 20);
+        assert_eq!(partition.migration_start_offset(), 0);
+        assert_eq!(partition.offset_frontier(), 20);
+        assert!(partition.fatal().is_none());
+        if fail_at == 2 {
+            assert!(!partition.serves_state_transfer());
+            // Only fsync is owed: a new file at a settled name must survive.
+            fs::write(&index, b"replacement").unwrap();
+        }
+        let retry = Box::pin(capture_expiry(&mut partition)).await;
+        let PartitionIoJob::Retention(job) = retry.job else {
+            panic!("expected the same local expiry");
+        };
+        let expiry = job.expiry.expect("expected the retained expiry decision");
+        let mut observations = Vec::new();
+        let result = expiry
+            .remove(&partition.storage(), &job.paths, async |directory: &str| {
+                observations.push((log.exists(), index.exists()));
+                fsync_dir(directory).await
+            })
+            .await;
+        partition
+            .accept_io(retry.identity, PartitionIoResult::Retention(result))
+            .unwrap();
+        if fail_at == 1 {
+            assert_eq!(observations, [(true, true), (false, false)]);
+        } else {
+            assert_eq!(observations, [(false, true)]);
+            assert_eq!(fs::read(&index).unwrap(), b"replacement");
+        }
+        assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(expected));
+        assert_eq!(partition.log.segments()[0].start_offset, 10);
+    }
+}
+
+fn advance_cleanup_clock(partition: &IggyPartition<IggyMessageBus>) {
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let clock = partition.consensus.tick_clock();
+    assert!(clock.now() < deadline);
+    while clock.now() < deadline {
+        clock.advance();
+    }
+}
+
+#[compio::test]
+async fn given_a_blocked_expiry_index_when_retrying_should_require_the_same_proof_and_absent_log() {
+    enum Change {
+        None,
+        MissingProof,
+        ForeignProof,
+        WiderProof,
+        ReplacementLog,
+    }
+    for change in [
+        Change::None,
+        Change::MissingProof,
+        Change::ForeignProof,
+        Change::WiderProof,
+        Change::ReplacementLog,
+    ] {
+        let (root, mut partition) = Box::pin(expiry_partition()).await;
+        let dir = root.path().to_str().unwrap();
+        let log = root.path().join(format!("{:020}.log", 0));
+        let index = log.with_extension("index");
+        let expected = prefix(&partition, 9);
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        let captured = Box::pin(capture_expiry(&mut partition)).await;
+        let result = captured.job.execute().await;
+        assert!(matches!(
+            result,
+            PartitionIoResult::Retention(RetentionIoResult::ExpiryCleanupPending(
+                _,
+                ExpiryCleanup::Index
+            ))
+        ));
+        assert!(!result.retention_trim_settled());
+        partition.accept_io(captured.identity, result).unwrap();
+        assert!(partition.fatal().is_none());
+        assert!(!partition.serves_state_transfer());
+        assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(expected));
+        assert!(!log.exists());
+        assert!(index.is_dir());
+        assert_eq!(partition.stats.messages_count_inconsistent(), 20);
+        assert_eq!(partition.migration_start_offset(), 0);
+        assert_eq!(partition.ready_retention_continuation(), None);
+        fs::remove_dir(&index).unwrap();
+        match change {
+            Change::None => {}
+            Change::MissingProof => fs::remove_file(root.path().join(LOCAL_EXPIRY_FILE)).unwrap(),
+            Change::ForeignProof => LocalExpiry {
+                incarnation: expected.incarnation + 1,
+                ..expected
+            }
+            .replace(dir)
+            .await
+            .unwrap(),
+            Change::WiderProof => LocalExpiry {
+                through: 19,
+                ..expected
+            }
+            .replace(dir)
+            .await
+            .unwrap(),
+            Change::ReplacementLog => fs::write(&log, b"replacement log").unwrap(),
+        }
+        if !matches!(change, Change::None) {
+            fs::write(&index, b"replacement index").unwrap();
+        }
+        advance_cleanup_clock(&partition);
+        let retry = Box::pin(capture_expiry(&mut partition)).await;
+        let outcome = partition.accept_io(retry.identity, retry.job.execute().await);
+        if matches!(change, Change::None) {
+            outcome.unwrap();
+            assert_eq!(partition.migration_start_offset(), 10);
+            assert_eq!(partition.stats.messages_count_inconsistent(), 10);
+            assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(expected));
+            assert!(!index.exists());
+        } else {
+            assert_eq!(outcome, Err(IggyError::CannotReadFile));
+            assert!(partition.fatal().is_some());
+            assert!(!partition.serves_state_transfer());
+            assert_eq!(partition.migration_start_offset(), 0);
+            assert_eq!(fs::read(&index).unwrap(), b"replacement index");
+            if matches!(change, Change::ReplacementLog) {
+                assert_eq!(fs::read(&log).unwrap(), b"replacement log");
+            }
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_missing_prefix_when_expiring_the_last_segment_should_record_only_its_own_range() {
+    let (root, mut partition) = Box::pin(expiry_partition()).await;
+    let dir = root.path().to_str().unwrap();
+    let first = Box::pin(capture_expiry(&mut partition)).await;
+    partition
+        .accept_io(first.identity, first.job.execute().await)
+        .unwrap();
+    fs::remove_file(root.path().join(LOCAL_EXPIRY_FILE)).unwrap();
+    // A legacy trim, or a lost prefix, leaves 10..19 as the only populated segment.
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(partition.log.segments()[0].start_offset, 20);
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(LocalExpiry {
+            start: 10,
+            ..prefix(&partition, 19)
+        })
+    );
+}
+
+#[compio::test]
+async fn given_an_unproven_gap_when_expiry_cleanup_fails_should_keep_the_fence() {
+    let (root, mut partition) = Box::pin(expiry_partition()).await;
+    let first = Box::pin(capture_expiry(&mut partition)).await;
+    partition
+        .accept_io(first.identity, first.job.execute().await)
+        .unwrap();
+    // An existing range that overlaps the next segment cannot be extended.
+    let prior = LocalExpiry {
+        start: 9,
+        ..prefix(&partition, 10)
+    };
+    prior.replace(root.path().to_str().unwrap()).await.unwrap();
+    let log = root.path().join("00000000000000000010.log");
+    let index = log.with_extension("index");
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    let second = Box::pin(capture_expiry(&mut partition)).await;
+    assert_eq!(
+        partition.accept_io(second.identity, second.job.execute().await),
+        Err(IggyError::CannotDeleteFile)
+    );
+    assert!(partition.fatal().is_some());
+    assert!(!partition.serves_state_transfer());
+    assert_eq!(partition.retention_retry_deadline(), None);
+    assert_eq!(partition.migration_start_offset(), 10);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 10);
+    assert!(!log.exists());
+    assert!(index.is_dir());
+    assert_eq!(
+        LocalExpiry::read(root.path().to_str().unwrap())
+            .await
+            .unwrap(),
+        Some(prior)
+    );
+}
+
+#[compio::test]
+async fn given_a_segment_anchor_when_extending_expiry_should_require_a_matching_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    let earlier = LocalExpiry {
+        group: 4,
+        incarnation: 5,
+        start: 0,
+        through: 9,
+    };
+    let next = LocalExpiry {
+        start: 100,
+        through: 100,
+        ..earlier
+    };
+    let anchor = SegmentAnchor {
+        planted_start: 100,
+        sealed_start: 5,
+        sealed_end: 9,
+    };
+    earlier.replace(dir).await.unwrap();
+    assert!(!next.advance(dir, true).await.unwrap());
+    for wrong in [
+        SegmentAnchor {
+            sealed_end: 8,
+            ..anchor
+        },
+        SegmentAnchor {
+            sealed_start: 10,
+            ..anchor
+        },
+    ] {
+        write_anchor(dir, wrong).await.unwrap();
+        assert!(!next.advance(dir, true).await.unwrap());
+    }
+    write_anchor(dir, anchor).await.unwrap();
+    for wrong in [
+        LocalExpiry { group: 8, ..next },
+        LocalExpiry {
+            incarnation: 8,
+            ..next
+        },
+    ] {
+        assert!(!wrong.advance(dir, true).await.unwrap());
+    }
+    assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(earlier));
+    assert!(next.advance(dir, true).await.unwrap());
+    assert!(next.advance(dir, false).await.unwrap());
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(LocalExpiry {
+            start: earlier.start,
+            ..next
+        })
+    );
+}
+
+#[compio::test]
+async fn given_an_installed_reservation_when_expiring_should_bridge_only_its_exact_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    let earlier = LocalExpiry {
+        group: 4,
+        incarnation: 5,
+        start: 0,
+        through: 9,
+    };
+    let next = LocalExpiry {
+        start: 100,
+        through: 100,
+        ..earlier
+    };
+    let reservation = ExpiryReservation {
+        prefix: earlier,
+        start: 100,
+    };
+    reservation.replace(dir).await.unwrap();
+    assert!(next.advance(dir, true).await.unwrap());
+    assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(next));
+    for mismatched in [
+        LocalExpiry {
+            group: 8,
+            ..earlier
+        },
+        LocalExpiry {
+            incarnation: 8,
+            ..earlier
+        },
+        LocalExpiry {
+            through: 8,
+            ..earlier
+        },
+    ] {
+        mismatched.replace(dir).await.unwrap();
+        assert!(!next.advance(dir, true).await.unwrap());
+        assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(mismatched));
+    }
+    earlier.replace(dir).await.unwrap();
+    ExpiryReservation {
+        prefix: earlier,
+        start: 99,
+    }
+    .replace(dir)
+    .await
+    .unwrap();
+    assert!(!next.advance(dir, true).await.unwrap());
+    assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(earlier));
+    reservation.replace(dir).await.unwrap();
+    assert!(next.advance(dir, true).await.unwrap());
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(LocalExpiry {
+            start: earlier.start,
+            ..next
+        })
+    );
 }

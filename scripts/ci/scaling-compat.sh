@@ -46,7 +46,7 @@ esac
 if [[ "$partition" != storage ]]; then
   # The edge.16 release tag is wire 22; pin a known wire 23 build separately.
   revision_23=1b88e7db8b912c089a05e2ee7632ab8eccb13738
-  # Edge.17 has no release tag yet; pin the build that moved it to wire 28.
+  # PR 5514 qualifies the restart from published edge.16/22 to edge.17/28.
   revision_28=8b65ad304f91b8b042f989be73288abc284fdd7e
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
@@ -456,7 +456,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 21 "$revision_edge_15" edge15
   build_historical 22 "$revision_edge_16" edge16
   build_historical 23 "$revision_23"
-  build_historical 28 "$revision_28" edge17
+  build_historical 28 "$revision_28"
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -650,14 +650,14 @@ for edge in 4 11 12 13 14 15 16; do
   fi
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_CANDIDATE_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 29 edge.18 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 33 edge.18 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
 use_pair edge10 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 select_build OLD edge16 22
-select_build NEW edge17 28
+select_build NEW 28
 candidate_case 'Edge.16 wire 22 to edge.17 wire 28 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
 # The regular Rust CI runs SAME_BUILD_RESTART_EVIDENCE through the upgrade supervisor.
 use_pair candidate candidate-copy

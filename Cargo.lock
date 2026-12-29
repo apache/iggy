@@ -8314,6 +8314,7 @@ dependencies = [
  "journal",
  "message_bus",
  "nix",
+ "same-file",
  "server_common",
  "smallvec",
  "tempfile",

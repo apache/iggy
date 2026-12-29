@@ -23,7 +23,7 @@ use iggy_binary_protocol::{
     Operation, StateTransferTargetHeader, WireEncode, WireIdentifier, WireName,
 };
 use iggy_common::{MIN_TOPIC_SEGMENT_SIZE, TopicCreateOptions};
-use iggy_object_store::{SegmentKey, SegmentObject, StoreCall};
+use iggy_object_store::{ObjectStore, SegmentKey, SegmentObject, StoreCall};
 use partitions::SegmentLocation;
 
 use super::*;
@@ -31,6 +31,7 @@ use crate::bucket::{BucketFaults, ClusterId, SimBucket};
 use crate::geo::SimGeo;
 use crate::workload::state_checker::assert_applied_data_agrees;
 
+const OWNER: ClusterId = ClusterId(0);
 const SEED: u64 = 0x5EED_0238;
 const TAIL_OFFSET: u64 = 2;
 
@@ -39,32 +40,11 @@ fn given_a_tiered_partition_when_a_backup_loses_its_files_should_fetch_the_store
  {
     for disk_io in DISK_MODES {
         let (mut sim, client, namespace, bucket) = tiered_cluster(disk_io);
-        let half = usize::try_from(MIN_TOPIC_SEGMENT_SIZE / 2).unwrap();
-        let sent = [
-            Bytes::from(vec![b'a'; half]),
-            Bytes::from(vec![b'b'; half]),
-            Bytes::from_static(b"active-tail"),
-        ]
-        .map(|payload| send_one(&mut sim, &client, namespace, payload, None));
-        let primary = sim.primary_index(namespace).unwrap();
-        assert_ne!(primary, LAGGING);
-        assert!(
-            step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
-                let donor = partition_copy(sim, primary, namespace);
-                donor.tiered_floor() == Some(TAIL_OFFSET - 1)
-                    && donor.log.segments()[0].location == SegmentLocation::Uploaded
-            }),
-            "the primary did not finish its upload to {:?}",
-            bucket.keys()
-        );
-        let donor = partition_copy(&sim, primary, namespace);
-        let key = sim.geo().unwrap().layout().segment_key(&SegmentKey {
-            prefix: donor.object_prefix().unwrap(),
-            start_offset: 0,
-            object: SegmentObject::Log,
-        });
+        let (sent, primary, key) = upload_front(&mut sim, &client, namespace, &bucket);
         let stored = bucket.object(&key).expect("uploaded segment");
-        hook_link(&mut sim, primary, LAGGING, check_manifest);
+        hook_link(&mut sim, primary, LAGGING, |packet| {
+            check_logs(packet, &[TAIL_OFFSET])
+        });
         sim.replica_crash(LAGGING);
         sim.replica_restart_losing_partitions(LAGGING, &[namespace]);
         let installed = wait_for_install(&mut sim, namespace);
@@ -93,8 +73,76 @@ fn given_a_tiered_partition_when_a_backup_loses_its_files_should_fetch_the_store
     }
 }
 
+#[test]
+fn given_a_missing_stored_log_when_a_backup_loses_its_files_should_transfer_the_whole_local_suffix()
+{
+    for disk_io in DISK_MODES {
+        let (mut sim, client, namespace, bucket) = tiered_cluster(disk_io);
+        let (sent, primary, key) = upload_front(&mut sim, &client, namespace, &bucket);
+        let handle = bucket.handle(OWNER, sim.executor.timer());
+        let removed = block_on(handle.delete(std::slice::from_ref(&key))).unwrap();
+        assert!(removed.is_complete());
+        assert!(bucket.object(&key).is_none());
+        hook_link(&mut sim, primary, LAGGING, |packet| {
+            check_logs(packet, &[0, TAIL_OFFSET])
+        });
+
+        sim.replica_crash(LAGGING);
+        sim.replica_restart_losing_partitions(LAGGING, &[namespace]);
+        let installed = wait_for_install(&mut sim, namespace);
+        assert_eq!(installed.donor, primary);
+        assert_eq!(installed.spills, 2);
+        assert!(has_log(&sim, LAGGING, namespace, 0));
+        assert_receiver_messages(&mut sim, namespace, &sent);
+
+        sim.replica_crash(LAGGING);
+        sim.replica_restart(LAGGING);
+        assert!(step_until_committed(
+            &mut sim,
+            LAGGING,
+            namespace,
+            installed.applied_op.unwrap(),
+            SETUP_TOTAL_STEPS
+        ));
+        assert!(has_log(&sim, LAGGING, namespace, 0));
+        assert_receiver_messages(&mut sim, namespace, &sent);
+    }
+}
+
+fn upload_front(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    bucket: &SimBucket,
+) -> ([Acknowledged; 3], u8, String) {
+    let half = usize::try_from(MIN_TOPIC_SEGMENT_SIZE / 2).unwrap();
+    let sent = [
+        Bytes::from(vec![b'a'; half]),
+        Bytes::from(vec![b'b'; half]),
+        Bytes::from_static(b"active-tail"),
+    ]
+    .map(|payload| send_one(sim, client, namespace, payload, None));
+    let primary = sim.primary_index(namespace).unwrap();
+    assert_ne!(primary, LAGGING);
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            let donor = partition_copy(sim, primary, namespace);
+            donor.tiered_floor() == Some(TAIL_OFFSET - 1)
+                && donor.log.segments()[0].location == SegmentLocation::Uploaded
+        }),
+        "the primary did not finish its upload to {:?}",
+        bucket.keys()
+    );
+    let donor = partition_copy(sim, primary, namespace);
+    let key = sim.geo().unwrap().layout().segment_key(&SegmentKey {
+        prefix: donor.object_prefix().unwrap(),
+        start_offset: 0,
+        object: SegmentObject::Log,
+    });
+    (sent, primary, key)
+}
+
 fn tiered_cluster(disk_io: DiskIo) -> (Simulator, SimClient, IggyNamespace, SimBucket) {
-    const OWNER: ClusterId = ClusterId(0);
     const STREAM: &str = "tiered";
     const TOPIC: &str = "stored";
     let mut config = FileBackedConfig::default();
@@ -156,7 +204,7 @@ fn tiered_cluster(disk_io: DiskIo) -> (Simulator, SimClient, IggyNamespace, SimB
     (sim, client, namespace, bucket)
 }
 
-fn check_manifest(packet: &Packet) -> bool {
+fn check_logs(packet: &Packet, expected: &[u64]) -> bool {
     if packet.message.header().command != Command::StateTransferTarget {
         return false;
     }
@@ -178,7 +226,7 @@ fn check_manifest(packet: &Packet) -> bool {
             .filter(|entry| entry.kind == artifact_kind::SEGMENT_LOG)
             .map(|entry| entry.frontier)
             .collect();
-        assert_eq!(logs, [TAIL_OFFSET]);
+        assert_eq!(logs, expected);
     }
     false
 }

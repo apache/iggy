@@ -2288,6 +2288,7 @@ impl CheckedBuildInputs {
             partition_metadata: &self.metadata,
             placement: &self.placement,
             topic_runtime: self.runtime,
+            peer_prefix: self.peer_log.as_ref().map(|(_, prefix)| *prefix),
             partitions: ctx.shard.plane.partitions(),
         }))
         .await

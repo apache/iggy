@@ -1075,57 +1075,57 @@ async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 17 edge.4 and wire 29 edge.18 server builds"]
-async fn given_edge_4_wire_17_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((4, 29))).await;
+#[ignore = "requires wire 17 edge.4 and wire 33 edge.18 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 18 edge.11 and wire 29 edge.18 server builds"]
-async fn given_edge_11_wire_18_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((11, 29))).await;
+#[ignore = "requires wire 18 edge.11 and wire 33 edge.18 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 18 edge.12 and wire 29 edge.18 server builds"]
-async fn given_edge_12_wire_18_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((12, 29))).await;
+#[ignore = "requires wire 18 edge.12 and wire 33 edge.18 server builds"]
+async fn given_edge_12_wire_18_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((12, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 19 edge.13 and wire 29 edge.18 server builds"]
-async fn given_edge_13_wire_19_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((13, 29))).await;
+#[ignore = "requires wire 19 edge.13 and wire 33 edge.18 server builds"]
+async fn given_edge_13_wire_19_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((13, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 20 edge.14 and wire 29 edge.18 server builds"]
-async fn given_edge_14_wire_20_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((14, 29))).await;
+#[ignore = "requires wire 20 edge.14 and wire 33 edge.18 server builds"]
+async fn given_edge_14_wire_20_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((14, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 21 edge.15 and wire 29 edge.18 server builds"]
-async fn given_edge_15_wire_21_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((15, 29))).await;
+#[ignore = "requires wire 21 edge.15 and wire 33 edge.18 server builds"]
+async fn given_edge_15_wire_21_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((15, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 22 edge.16 and wire 29 edge.18 server builds"]
-async fn given_edge_16_wire_22_when_restarting_on_edge_18_wire_29_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((16, 29))).await;
+#[ignore = "requires wire 22 edge.16 and wire 33 edge.18 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_18_wire_33_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 33))).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1230,7 +1230,7 @@ fn pin_restart_builds(
         18 => 12,
         23 => 16,
         28 => 17,
-        29 => 18,
+        33 => 18,
         _ => panic!("unexpected destination wire revision {wire}"),
     };
     (
