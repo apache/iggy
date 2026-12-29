@@ -1493,7 +1493,7 @@ where
     /// possibly a WAL certificate of a source view, both of which can lie
     /// above the first view of the target. So the adopted view comes back
     /// only from a record of the epoch that consensus runs, and
-    /// [`WalViewBound`] keeps a source view of the WAL out of the target. A
+    /// `WalViewBound` keeps a source view of the WAL out of the target. A
     /// source view kept in the target would reach its first record, which
     /// then does not decode, or rank the source log above the target's in a
     /// view change.
