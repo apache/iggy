@@ -463,8 +463,8 @@ impl LinkOrigin {
 
     /// Commit a roll of the active segment through the primary, as the
     /// segment cleaner asks for once the newest message of a partition
-    /// expires.
-    fn roll_segment(&self) {
+    /// expires, and wait until every member committed it.
+    fn roll_segment(&mut self) {
         let shard = self.sim.replicas[usize::from(self.primary)].partition_shard(self.namespace);
         let metadata_op = shard.plane.metadata().applied_frontier().get();
         let incarnation = shard
@@ -492,6 +492,25 @@ impl LinkOrigin {
         let _ticket = shard
             .partition_submit(self.namespace, request)
             .expect("the primary accepts a roll");
+        let (members, namespace) = (self.members(), self.namespace);
+        let rolled = step_until_true(&mut self.sim, SETTLE_STEPS, |sim| {
+            members.iter().all(|&member| {
+                sim.replicas[usize::from(member)]
+                    .partition_shard(namespace)
+                    .plane
+                    .partitions()
+                    .with_partition(&namespace, |partition| {
+                        partition
+                            .applied_header(partition.consensus().commit_min())
+                            .is_some_and(|header| {
+                                header.operation == Operation::RollSegment
+                                    && header.request == metadata_op
+                            })
+                    })
+                    == Some(true)
+            })
+        });
+        assert!(rolled, "every member commits the roll");
     }
 
     /// Cut the primary off from both backups, and leave its links to every
