@@ -1342,7 +1342,8 @@ impl RemoteSegments {
         Ok(completed)
     }
 
-    async fn check_indexed_segment(
+    /// Verify the pair with the provider's body scan and progress deadline.
+    pub(crate) async fn check_indexed_segment(
         &self,
         log: &str,
         index: &str,
@@ -1433,7 +1434,7 @@ impl RemoteSegments {
         ))
     }
 
-    fn segment_keys(&self, prefix: ObjectPrefix, start_offset: u64) -> (String, String) {
+    pub(crate) fn segment_keys(&self, prefix: ObjectPrefix, start_offset: u64) -> (String, String) {
         let key = |object| {
             self.layout.segment_key(&SegmentKey {
                 prefix,

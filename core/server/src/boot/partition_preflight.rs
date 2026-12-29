@@ -30,7 +30,7 @@ use configs::server::ServerConfig;
 use configs::tiered_storage::TieredStorageBackend;
 use consensus::VsrState;
 use iggy_common::{IggyByteSize, TopicRuntimeOptions};
-use iggy_object_store::{FsStore, KeyLayout};
+use iggy_object_store::{FsStore, KeyLayout, ReadOnlyStore};
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
 use journal::superblock::PingPongSuperblock;
@@ -170,7 +170,7 @@ struct Preflight<'a> {
     config: &'a ServerConfig,
     topology: &'a TcpTopology,
     dates: StorageDates,
-    store: Option<(Rc<FsStore>, KeyLayout)>,
+    store: Option<(Rc<ReadOnlyStore>, KeyLayout)>,
 }
 
 /// Inspect every partition copy metadata assigns to the local replica, as boot
@@ -190,7 +190,9 @@ pub(super) async fn inspect_partition_copies(
     refuse_unreadable_topics(streams)?;
     let store = match config.tiered_storage.backend {
         TieredStorageBackend::Fs => Some((
-            Rc::new(FsStore::foreign(PathBuf::from(&config.tiered_storage.path))),
+            Rc::new(ReadOnlyStore::new(FsStore::foreign(PathBuf::from(
+                &config.tiered_storage.path,
+            )))),
             tiered_storage::layout(&config.tiered_storage)?,
         )),
         TieredStorageBackend::None
@@ -790,8 +792,8 @@ impl Preflight<'_> {
         )))
     }
 
-    /// How many remote segments the filesystem store holds as their records
-    /// name them. Any other store is counted unverified by the caller.
+    /// How many remote segments verify against their records in the filesystem
+    /// store. Any other store is counted unverified by the caller.
     async fn verify_remote(
         &self,
         namespace: IggyNamespace,

@@ -265,7 +265,9 @@ A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk kno
 
 A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags`, `incarnation` and `retired_nodes` are zero in kinds 0 and 1. In a recovery frame `retired_nodes` is a bitmask of node ids: in a metadata probe the nodes it asks the receiver to retire as lost, in a reply the nodes its sender retired.
 
-On wire revision 30, kinds 4 and 5 check a singleton partition learner before cut. Server 0.10.1-edge.16 also used these kinds on revisions 24, 25 and 27 through 29. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. All of these builds except edge.16 revision 24 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`. Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
+On wire revisions 30 and 31, kinds 4 and 5 check a singleton partition learner before cut.
+Server 0.10.1-edge.16 also used these kinds on revisions 24, 25 and 27 through 29. The primary puts the durable operation in `commit_op`, the reserved append offset in `observed_op`, and a fresh challenge in `nonce`. The learner echoes those values with `replica = 255` and `ready = 1` only after that position is durable. All of these builds except edge.16 revision 24 also put the committed next offset in `held_op` and the preceding sealed segment's start plus one in `received_op`.
+Zero in `received_op` means no retained predecessor. The learner checks its applied op, committed frontier, marked WAL cursor, reservation ceiling and adjacent segment bounds before replying. A mismatched learner at the same op requests a fresh snapshot. The reply proves these fields on the bound learner disk. These frames do not count as voter acknowledgements.
 
 ### StartViewChangeHeader
 
@@ -436,7 +438,7 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revision 27 for sealed batches and revision 30 for the combined protocol. Check both the server release and the wire revision.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revision 27 for sealed batches and revisions 30 and 31 for the combined protocol. Check both the server release and the wire revision.
 
 No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13.
 
@@ -485,6 +487,10 @@ The record starts with the eight bytes `IGGYEXPR`. The next four fields are the 
 The raw group and `created_revision` must match the partition. The body must have a nonzero `next_offset` with `expired_through == next_offset - 1`. The receiver rejects v16 alongside staged segment logs or a segment chain.
 
 The receiver installs the record as `local.expiry` even when the first idle move has no reservation. If a later restart consumes a lease at the same committed frontier, the next move can still prove why the old messages are gone. When v16 also carries a reservation, the receiver records the verified pair of committed frontier and planted start in `local.expiry-reservation`. Later retention can cross that exact unused range after expiring the first batch written at the planted start. The record names no sealed predecessor. Receipt checkpoints keep their existing layout.
+
+Revision 31 uses offsets artifact version 17 when the expiry range starts above zero. It uses the same inner layouts.
+The 48-byte record starts with `IGGYEXRG`. It places a little-endian u64 first expired offset between `created_revision` and `expired_through`. It requires `0 < first_expired <= expired_through`. The receiver checks both ends against its local messages.
+Any matching log or batch that starts before the range or ends after it prevents replacement. The on-disk record uses the same format. Receipt checkpoints keep their existing layout.
 
 A donor with no matching record and no reservation may still send its legacy offsets body. An empty receiver may install it and keep its own matching record. The receiver checks its segments, resident messages and unreplayed WAL batches belonging to the snapshot. It refuses to erase those messages without expiry evidence. A reserved non-genesis tail with no retained predecessor or tiered trim requires the matching record.
 

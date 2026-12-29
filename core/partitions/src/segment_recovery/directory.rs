@@ -21,7 +21,7 @@ use super::{INDEX_EXTENSION, LOG_EXTENSION, PartitionRecoveryError, fsync_dir};
 use crate::WalStorage;
 use crate::segment_anchor::ANCHOR_EXTENSION;
 use crate::segment_chain::ChainRecord;
-use crate::state_transfer::{STAGING_SUFFIX, segment_dir_entries};
+use crate::state_transfer::{LocalExpiry, STAGING_SUFFIX, segment_dir_entries};
 use iggy_common::IggyError;
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
@@ -63,7 +63,7 @@ pub(super) async fn sweep_scratch_files_and_collect_offsets(
     partition_path: &str,
     live: &BTreeMap<u64, ChainRecord>,
     keep_front_stems: bool,
-    expiry: Option<u64>,
+    expiry: Option<LocalExpiry>,
     overlay: Option<(&ReadOnlyStorage, &Path)>,
 ) -> Result<SweptDirectory, PartitionRecoveryError> {
     // The recovery opens are read-only, but a failed one fails the partition
@@ -152,17 +152,17 @@ async fn sweep_orphaned_files(
     storage: &WalStorage,
     partition_path: &str,
     swept: &[PathBuf],
-    expiry: Option<u64>,
+    expiry: Option<LocalExpiry>,
     first_log: Option<u64>,
     overlay: Option<(&ReadOnlyStorage, &Path)>,
 ) -> Result<(), PartitionRecoveryError> {
     for path in swept {
         // An interrupted expiry still owes its sidecars and directory sync.
         // Only tighten the error policy for names already selected as orphans.
-        let expired = expiry.is_some_and(|through| {
+        let expired = expiry.is_some_and(|proof| {
             crate::state_transfer::is_segment_sidecar(path)
                 && crate::state_transfer::canonical_segment_stem(path)
-                    .is_some_and(|start| start <= through)
+                    .is_some_and(|start| proof.covers(start, start))
         });
         let result = match overlay {
             Some((view, directory)) if expired => {
@@ -182,9 +182,9 @@ async fn sweep_orphaned_files(
         }
     }
     // Both unlinks may already be visible after a failed final fsync.
-    if let Some(through) = expiry
+    if let Some(proof) = expiry
         && overlay.is_none()
-        && first_log.is_none_or(|first| first > through)
+        && first_log.is_none_or(|first| first > proof.through)
     {
         fsync_dir(storage, partition_path).await?;
     }

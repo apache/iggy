@@ -27,6 +27,7 @@ use crate::segment_chain::{
     Chain, ChainError, ChainRecord, ObjectPrefix, SegmentHashes, SegmentRecord, object_prefix,
     read_chain_with_storage,
 };
+use crate::state_transfer::LocalExpiry;
 use crate::{PartitionPersistence, PartitionsConfig, WalStorage};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyError, PartitionStats, TopicRuntimeOptions};
@@ -277,10 +278,10 @@ impl WalRecoveryEvidence {
         Ok(())
     }
 
-    pub(super) async fn local_expiry_through(
+    pub(super) async fn local_expiry(
         &self,
         identity: PartitionIdentity<'_>,
-    ) -> Result<Option<u64>, PartitionRecoveryError> {
+    ) -> Result<Option<LocalExpiry>, PartitionRecoveryError> {
         let Some(revision) = self.created_revision else {
             return Ok(None);
         };
@@ -335,15 +336,15 @@ impl WalRecoveryEvidence {
                     "the injected filesystem has no private recovery view",
                 )
             })?;
-            let Some(through) =
+            let Some(expiry) =
                 matching_local_expiry(&private, directory, namespace, created_revision).await?
             else {
                 return Ok(false);
             };
-            return Self::verify_expired_tail(private, root, namespace, created_revision, through)
+            return Self::verify_expired_tail(private, root, namespace, created_revision, expiry)
                 .await;
         }
-        let Some(through) =
+        let Some(expiry) =
             matching_local_expiry(storage, directory, namespace, created_revision).await?
         else {
             return Ok(false);
@@ -353,7 +354,7 @@ impl WalRecoveryEvidence {
             root,
             namespace,
             created_revision,
-            through,
+            expiry,
         )
         .await
     }
@@ -363,7 +364,7 @@ impl WalRecoveryEvidence {
         root: &Path,
         namespace: IggyNamespace,
         created_revision: u64,
-        through: u64,
+        expiry: LocalExpiry,
     ) -> io::Result<bool> {
         let (wal, _) = Box::pin(PartitionPersistence::open_with_storage(
             &root.join(format!("prepares-{created_revision}")),
@@ -374,7 +375,8 @@ impl WalRecoveryEvidence {
         .await?;
         Ok(wal.segment_checkpoint_is_full()
             && wal.segment_checkpoint().is_some_and(|cursor| {
-                cursor.next_offset.checked_sub(1) == Some(through)
+                cursor.start_offset >= expiry.start
+                    && cursor.next_offset.checked_sub(1) == Some(expiry.through)
                     && wal.recovered_segment_tail() == Some(cursor)
             }))
     }
@@ -405,15 +407,12 @@ async fn matching_local_expiry(
     directory: &str,
     namespace: IggyNamespace,
     created_revision: u64,
-) -> io::Result<Option<u64>> {
-    Ok(
-        crate::state_transfer::LocalExpiry::read_with_storage(storage, directory)
-            .await?
-            .filter(|expiry| {
-                expiry.group == namespace.inner() && expiry.incarnation == created_revision
-            })
-            .map(|expiry| expiry.through),
-    )
+) -> io::Result<Option<LocalExpiry>> {
+    Ok(LocalExpiry::read_with_storage(storage, directory)
+        .await?
+        .filter(|expiry| {
+            expiry.group == namespace.inner() && expiry.incarnation == created_revision
+        }))
 }
 
 pub(super) struct SealedTailRepair {

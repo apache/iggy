@@ -77,7 +77,6 @@ use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use server_common::DISK_USAGE;
 use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
-use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::decode_batch_slice;
 use std::cell::{Cell, RefCell};
@@ -103,6 +102,13 @@ pub use local_expiry::LocalExpiry;
 pub(crate) use local_expiry::{EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE};
 mod offers;
 mod offsets_wire;
+mod segment_files;
+pub use segment_files::InstallSidecarSweep;
+#[cfg(test)]
+use segment_files::is_injected;
+pub(crate) use segment_files::{
+    canonical_segment_stem, is_segment_sidecar, remove_public_segment_files, segment_dir_entries,
+};
 mod spills;
 
 /// Current state-transfer offsets format, including the prepare-chain anchor.
@@ -126,6 +132,8 @@ pub const CONSUMER_OFFSETS_ANCHORED_VERSION: u8 = 14;
 pub const CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION: u8 = 15;
 /// Transfer of a durable local retention decision for an empty partition.
 pub const CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION: u8 = 16;
+/// Transfer of an empty partition with a nonzero lower bound on expired data.
+pub const CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION: u8 = 17;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -881,7 +889,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -2049,190 +2057,6 @@ fn staging_paths(partition_dir: &str, start_offset: u64) -> (PathBuf, PathBuf) {
             "{partition_dir}/{start_offset:0>20}.index{STAGING_SUFFIX}"
         )),
     )
-}
-
-const fn is_injected(storage: &WalStorage) -> bool {
-    #[cfg(feature = "simulator")]
-    {
-        matches!(storage, WalStorage::Injected(_))
-    }
-    #[cfg(not(feature = "simulator"))]
-    {
-        let _ = storage;
-        false
-    }
-}
-
-/// Every entry of one partition directory, as paths.
-///
-/// Boot recovery must refuse an incomplete listing before changing segments.
-pub(crate) async fn segment_dir_entries(
-    storage: &WalStorage,
-    partition_dir: &str,
-) -> std::io::Result<Vec<PathBuf>> {
-    if !is_injected(storage) {
-        let partition_dir = partition_dir.to_owned();
-        return run_blocking("iggy-segment-scan", move || {
-            std::fs::read_dir(partition_dir)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect()
-        })
-        .await;
-    }
-    let directory = Path::new(partition_dir);
-    storage
-        .entries_with_links(directory)
-        .await?
-        .map_ok(|entry| directory.join(entry.name))
-        .try_collect()
-        .await
-}
-
-const SEGMENT_SWEEP_ENTRIES_PER_BATCH: usize = 64;
-
-/// Tracks failures only for sidecars already owned by the bounded retention
-/// queues. Other orphan files do not consume retry slots during a sweep.
-#[derive(Default)]
-pub struct InstallSidecarSweep(Vec<(u64, bool)>);
-
-impl InstallSidecarSweep {
-    pub(crate) fn new(starts: impl Iterator<Item = u64>) -> Self {
-        Self(starts.map(|start| (start, false)).collect())
-    }
-
-    pub(crate) fn note_failure(&mut self, start: Option<u64>) {
-        if let Some(start) = start
-            && let Some((_, failed)) = self.0.iter_mut().find(|(known, _)| *known == start)
-        {
-            *failed = true;
-        }
-    }
-
-    fn unlink_failed(
-        &mut self,
-        path: &Path,
-        targets: &[u64],
-        error: std::io::Error,
-    ) -> std::io::Result<()> {
-        let start = canonical_segment_stem(path);
-        if !is_segment_sidecar(path)
-            || start.is_some_and(|start| targets.binary_search(&start).is_ok())
-        {
-            return Err(error);
-        }
-        self.note_failure(start);
-        tracing::warn!(path = %path.display(), %error, "cannot sweep an orphan segment sidecar");
-        Ok(())
-    }
-
-    pub(crate) fn needs_retry(&self, start: u64) -> bool {
-        self.0
-            .iter()
-            .any(|&(known, failed)| known == start && failed)
-    }
-}
-
-/// Best-effort cleanup of retired sidecars, except at the exact names the
-/// install will reuse. A stale anchor at one of those names can vouch for
-/// the wrong history at boot.
-pub(crate) async fn remove_public_segment_files(
-    storage: &WalStorage,
-    partition_dir: &str,
-    untracked_logs: bool,
-    sidecar_targets: Vec<u64>,
-    mut sidecars: InstallSidecarSweep,
-) -> std::io::Result<InstallSidecarSweep> {
-    if is_injected(storage) {
-        let directory = Path::new(partition_dir);
-        let mut entries = storage.entries_with_links(directory).await?;
-        loop {
-            for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
-                let Some(entry) = entries.try_next().await? else {
-                    return Ok(sidecars);
-                };
-                let name = directory.join(entry.name);
-                if sweep_candidate(&name, untracked_logs, || Ok(entry.directory))?
-                    && let Err(error) = remove_if_present(storage, &name).await
-                {
-                    sidecars.unlink_failed(&name, &sidecar_targets, error)?;
-                }
-            }
-            yield_between_chunks().await;
-        }
-    }
-    let mut entries = None;
-    let mut targets = sidecar_targets;
-    loop {
-        let directory = PathBuf::from(partition_dir);
-        (entries, targets, sidecars) = run_blocking("iggy-segment-sweep", move || {
-            let entries = entries.map_or_else(|| std::fs::read_dir(directory), Ok)?;
-            let next =
-                sweep_public_segment_batch(entries, untracked_logs, &targets, &mut sidecars)?;
-            Ok((next, targets, sidecars))
-        })
-        .await?;
-        if entries.is_none() {
-            return Ok(sidecars);
-        }
-        // Keep the cursor, but let other shard work take the filesystem permit
-        // before we submit another batch.
-        yield_between_chunks().await;
-    }
-}
-
-fn sweep_public_segment_batch(
-    mut entries: std::fs::ReadDir,
-    untracked_logs: bool,
-    sidecar_targets: &[u64],
-    sidecars: &mut InstallSidecarSweep,
-) -> std::io::Result<Option<std::fs::ReadDir>> {
-    for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
-        let Some(entry) = entries.next().transpose()? else {
-            return Ok(None);
-        };
-        let name = entry.path();
-        if sweep_candidate(&name, untracked_logs, || Ok(entry.file_type()?.is_dir()))?
-            && let Err(error) = std::fs::remove_file(&name)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            sidecars.unlink_failed(&name, sidecar_targets, error)?;
-        }
-    }
-    Ok(Some(entries))
-}
-
-fn sweep_candidate(
-    path: &Path,
-    untracked_logs: bool,
-    is_directory: impl FnOnce() -> std::io::Result<bool>,
-) -> std::io::Result<bool> {
-    let candidate = is_segment_sidecar(path)
-        || (untracked_logs
-            && path.extension().is_some_and(|extension| extension == "log")
-            && !is_directory()?);
-    Ok(candidate
-        && path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| stem.parse::<u64>().is_ok()))
-}
-
-pub(crate) fn is_segment_sidecar(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        // Mixed-case spellings can name the same file on a case-insensitive disk.
-        extension.eq_ignore_ascii_case("index")
-            || extension.eq_ignore_ascii_case(crate::segment_anchor::ANCHOR_EXTENSION)
-    })
-}
-
-/// An install publishes only zero-padded segment filenames.
-pub(crate) fn canonical_segment_stem(path: &Path) -> Option<u64> {
-    let stem = path.file_stem()?.to_str()?;
-    if stem.len() == 20 && !stem.starts_with('+') {
-        stem.parse().ok()
-    } else {
-        None
-    }
 }
 
 const MATERIALIZATION_MISSING: &str = "materialization.missing";

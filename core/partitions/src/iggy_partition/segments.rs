@@ -1128,11 +1128,11 @@ where
             Some(crate::io::ExpiringSegment {
                 directory: self.partition_dir()?,
                 cleanup: None,
-                start_offset: segment.start_offset,
                 size: segment.size.as_bytes_u64(),
-                prefix: LocalExpiry {
+                range: LocalExpiry {
                     group: self.namespace().inner(),
                     incarnation: self.created_revision(),
+                    start: segment.start_offset,
                     through: segment.end_offset,
                 },
             })
@@ -1175,13 +1175,13 @@ where
     // incarnation and sealed front even if the topic's settings have changed.
     fn owns_expiring_front(&self, expiry: &crate::io::ExpiringSegment) -> bool {
         self.partition_dir.as_deref() == Some(expiry.directory.as_str())
-            && expiry.prefix.group == self.namespace().inner()
-            && expiry.prefix.incarnation == self.created_revision()
-            && expiry.prefix.through < self.offset_frontier()
+            && expiry.range.group == self.namespace().inner()
+            && expiry.range.incarnation == self.created_revision()
+            && expiry.range.through < self.offset_frontier()
             && self.log.segments().first().is_some_and(|front| {
                 front.sealed
-                    && front.start_offset == expiry.start_offset
-                    && front.end_offset == expiry.prefix.through
+                    && front.start_offset == expiry.range.start
+                    && front.end_offset == expiry.range.through
                     && front.size.as_bytes_u64() == expiry.size
             })
     }
@@ -1322,7 +1322,7 @@ where
                 self.fence_flush_failure();
                 return Err(error);
             }
-            RetentionIoResult::ExpiryCleanupPending(_)
+            RetentionIoResult::ExpiryCleanupPending(..)
             | RetentionIoResult::LogPending
             | RetentionIoResult::SidecarsPending
             | RetentionIoResult::Cleaned => {}
@@ -1361,12 +1361,12 @@ where
                 IggyTimestamp::now(),
             );
         }
-        if let RetentionIoResult::ExpiryCleanupPending(cleanup) = result {
+        if let RetentionIoResult::ExpiryCleanupPending(proof, cleanup) = result {
             let RemovingSegment::LocalExpiry(expiry) = &mut removal.segment else {
                 self.fence_flush_failure();
                 return Err(IggyError::CannotDeleteFile);
             };
-            expiry.cleanup = Some(cleanup);
+            expiry.cleanup = Some((proof, cleanup));
         } else if !matches!(result, RetentionIoResult::LogPending) {
             return self.finish_segment_removal(removal, &result, retry_at);
         }
@@ -1456,7 +1456,7 @@ where
             RetentionIoResult::LogPending
             | RetentionIoResult::TrimFailed
             | RetentionIoResult::ExpiryFailed(_)
-            | RetentionIoResult::ExpiryCleanupPending(_)
+            | RetentionIoResult::ExpiryCleanupPending(..)
             | RetentionIoResult::ExpiryRemovalFailed(_) => {
                 return Err(IggyError::CannotDeleteFile);
             }
@@ -1500,16 +1500,18 @@ where
                 }
                 // The install takes the log with its other live segments. Keep
                 // outstanding sidecars in its sweep until it accepts the unlinks.
-                RemovingSegment::LocalExpiry(expiry) => match expiry.cleanup {
-                    Some(
-                        ExpiryCleanup::Marker(_) | ExpiryCleanup::Log(_) | ExpiryCleanup::Index,
-                    ) => true,
-                    Some(ExpiryCleanup::Anchor) => {
-                        Arc::make_mut(&mut paths)[1] = None;
-                        true
+                RemovingSegment::LocalExpiry(expiry) => {
+                    match expiry.cleanup.map(|(_, phase)| phase) {
+                        Some(
+                            ExpiryCleanup::Marker(_) | ExpiryCleanup::Log(_) | ExpiryCleanup::Index,
+                        ) => true,
+                        Some(ExpiryCleanup::Anchor) => {
+                            Arc::make_mut(&mut paths)[1] = None;
+                            true
+                        }
+                        Some(ExpiryCleanup::Directory) | None => false,
                     }
-                    Some(ExpiryCleanup::Directory) | None => false,
-                },
+                }
             };
             if keep_sidecars && paths[1..].iter().any(Option::is_some) {
                 Arc::make_mut(&mut paths)[0] = None;

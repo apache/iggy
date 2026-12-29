@@ -63,12 +63,20 @@ async fn given_a_wal_only_learner_when_expiry_is_offered_should_require_the_last
     let expiry = LocalExpiry {
         group: learner.namespace().inner(),
         incarnation: learner.created_revision(),
+        start: 0,
         through: 0,
     };
     let wire = empty_offsets_at(&batch, 1);
     let short = wire.encode_with_expiry(expiry);
     assert_eq!(ConsumerOffsetsWire::decode(&short).unwrap(), wire);
     assert_empty_offer_keeps_wal(&mut learner, &batch, &short);
+
+    let starts_inside_batch = empty_offsets_at(&batch, 2).encode_with_expiry(LocalExpiry {
+        start: 1,
+        through: 1,
+        ..expiry
+    });
+    assert_empty_offer_keeps_wal(&mut learner, &batch, &starts_inside_batch);
 
     let covered = empty_offsets_at(&batch, 2).encode_with_expiry(LocalExpiry {
         through: 1,
@@ -163,6 +171,7 @@ async fn given_cancelled_singleton_expiry_when_cleanup_recovers_should_transfer_
     let proof = LocalExpiry {
         group: donor.namespace().inner(),
         incarnation: donor.created_revision(),
+        start: 0,
         through: 0,
     };
 
@@ -248,6 +257,7 @@ async fn given_expiry_cleanup_pending_at_restart_should_finish_the_old_sidecars_
     let proof = LocalExpiry {
         group: namespace.inner(),
         incarnation: revision,
+        start: 0,
         through: frontier - 1,
     };
     assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(proof));

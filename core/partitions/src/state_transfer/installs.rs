@@ -510,7 +510,7 @@ where
         // Recheck after selected materialization, including on an inherited drain.
         if install.staged.is_empty()
             && install.chain.is_none()
-            && self.transfer_expiry_at(install.next_offset).is_some()
+            && self.expiry_frontier(install.next_offset).is_some()
             && let Err(error) = self.check_empty_transfer_messages(
                 &install.offsets_wire,
                 install.commit_op,
@@ -1783,15 +1783,12 @@ where
         expiry: Option<LocalExpiry>,
     ) -> Result<(), PartitionInstallError> {
         if self.offset_frontier() > offsets.next_offset
-            || self
-                .log
-                .segments()
-                .iter()
-                .rev()
-                .find(|segment| segment.size.as_bytes_u64() > 0)
-                .is_some_and(|segment| {
-                    expiry.is_none_or(|record| segment.end_offset > record.through)
-                })
+            || self.log.segments().iter().any(|segment| {
+                segment.size.as_bytes_u64() > 0
+                    && expiry.is_none_or(|record| {
+                        !record.covers(segment.start_offset, segment.end_offset)
+                    })
+            })
         {
             return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
         }
@@ -1811,10 +1808,10 @@ where
         let history = self.offer_history(offsets, floor);
         let belongs =
             |op, checksum| batch_belongs_to_offer(op, checksum, commit_op, floor, &history);
-        let unproven = |end| expiry.is_none_or(|expiry| end > expiry.through);
+        let unproven = |start, end| expiry.is_none_or(|expiry| !expiry.covers(start, end));
         if let Some((wal, batches)) = pending
             && batches.iter().any(|batch| {
-                unproven(batch.end)
+                unproven(batch.start, batch.end)
                     && belongs(batch.op, batch.checksum)
                     && wal.checksum(batch.op) == Some(batch.checksum)
             })
@@ -1830,7 +1827,10 @@ where
             if belongs(header.op, header.checksum)
                 && let Some(batch) = materialization_batch_meta(&entry, None)
                     .map_err(|_| ConsumerOffsetsWireError::InvalidAppendReservation)?
-                && unproven(batch.base_offset + (u64::from(batch.message_count) - 1))
+                && unproven(
+                    batch.base_offset,
+                    batch.base_offset + (u64::from(batch.message_count) - 1),
+                )
             {
                 return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
             }
@@ -1849,7 +1849,9 @@ where
         if let Some(expiry) = local_expiry {
             // Decode checked the exact exclusive frontier. A locally held tail
             // past it or a chain describing retained data contradicts the proof.
-            return if self.transfer_expiry_at(offsets.next_offset) == Some(expiry)
+            return if self
+                .expiry_frontier(offsets.next_offset)
+                .is_some_and(|expected| expiry.same_frontier(expected))
                 && staged.is_empty()
                 && chain.is_none()
             {
@@ -1863,7 +1865,7 @@ where
             // Its frontier alone cannot retire a learner's local or resident messages.
             if staged.is_empty()
                 && chain.is_none()
-                && self.transfer_expiry_at(offsets.next_offset).is_some()
+                && self.expiry_frontier(offsets.next_offset).is_some()
             {
                 return self.check_empty_transfer_messages(offsets, commit_op, None);
             }

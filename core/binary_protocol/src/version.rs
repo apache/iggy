@@ -322,7 +322,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 ///
 /// Revision 30 combines edge.17's sealed prepares with edge.16 revision 29's
 /// truncate and partition transfer formats.
-pub const REPLICA_WIRE_REVISION: u32 = 30;
+///
+/// Revision 31 adds partition offsets artifact version 17 for recorded local
+/// expiry with a nonzero first offset.
+pub const REPLICA_WIRE_REVISION: u32 = 31;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

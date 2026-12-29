@@ -945,7 +945,7 @@ impl RemovingSegment {
     const fn start_offset(&self) -> u64 {
         match self {
             Self::Retired(segment) => segment.start_offset,
-            Self::LocalExpiry(expiry) => expiry.start_offset,
+            Self::LocalExpiry(expiry) => expiry.range.start,
         }
     }
 }

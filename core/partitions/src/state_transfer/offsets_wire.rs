@@ -21,12 +21,13 @@
 
 use super::{
     AppendReservation, CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ANCHORED_VERSION,
-    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_HANDOVER_VERSION,
-    CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, CONSUMER_OFFSETS_MAGIC,
-    CONSUMER_OFFSETS_RESERVATION_VERSION, CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
-    CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire,
-    ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, LocalExpiry, OWNERSHIP_ENTRY_LEN,
-    PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN, TransferProofs,
+    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
+    CONSUMER_OFFSETS_HANDOVER_VERSION, CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
+    CONSUMER_OFFSETS_MAGIC, CONSUMER_OFFSETS_RESERVATION_VERSION,
+    CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION, CONSUMER_OFFSETS_VERSION,
+    CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire, ConsumerOffsetsWireError, DEDUP_ENTRY_LEN,
+    LocalExpiry, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN,
+    PRODUCER_ENTRY_PREFIX_LEN, TransferProofs,
 };
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::producer_state::{
@@ -103,12 +104,17 @@ impl ConsumerOffsetsWire {
         let reserved = self.encoded_size(reservation)
             + usize::from(!anchors.is_empty()) * (size_of::<u8>() + size_of::<u32>())
             + anchors.len() * ANCHOR_ENCODED_LEN
-            + usize::from(expiry.is_some()) * (size_of::<u8>() + LocalExpiry::ENCODED_LEN);
+            + expiry.map_or(0, |proof| size_of::<u8>() + proof.encoded_len());
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
         let layout = self.release_version(reservation);
         if let Some(expiry) = expiry {
-            out.extend_from_slice(&[CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, layout]);
+            let version = if expiry.start == 0 {
+                CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION
+            } else {
+                CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION
+            };
+            out.extend_from_slice(&[version, layout]);
             out.extend_from_slice(&expiry.encode());
         } else if anchors.is_empty() {
             out.push(layout);
@@ -352,7 +358,7 @@ impl ConsumerOffsetsWire {
         }
         let mut proofs = TransferProofs::default();
         let layout = match version {
-            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION => {
+            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION | CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION => {
                 let layout = cursor.u8()?;
                 if !matches!(
                     layout,
@@ -363,8 +369,13 @@ impl ConsumerOffsetsWire {
                 ) {
                     return Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout });
                 }
+                let len = if version == CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION {
+                    LocalExpiry::PREFIX_LEN
+                } else {
+                    LocalExpiry::RANGE_LEN
+                };
                 proofs.local_expiry = Some(
-                    LocalExpiry::decode(cursor.take(LocalExpiry::ENCODED_LEN)?)
+                    LocalExpiry::decode(cursor.take(len)?)
                         .ok_or(ConsumerOffsetsWireError::InvalidAppendReservation)?,
                 );
                 layout

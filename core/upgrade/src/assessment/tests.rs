@@ -1305,10 +1305,10 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
 }
 
 #[test]
-fn given_wire_30_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
+fn given_wire_31_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
     let target = crate::catalog::candidate_identity().unwrap().key;
-    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.17", 30).unwrap());
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.17", 31).unwrap());
     let request = request(
         target.clone(),
         &[
@@ -1328,6 +1328,7 @@ fn given_wire_30_when_assessing_cross_revision_upgrades_should_require_a_manual_
         ("0.10.1-edge.16", 28),
         ("0.10.1-edge.16", 29),
         ("0.10.1-edge.17", 27),
+        ("0.10.1-edge.17", 30),
     ] {
         let source = ReleaseKey::parse(release, wire).unwrap();
         assert_eq!(matrix.identity(&source).is_some(), wire != 28, "{source}");

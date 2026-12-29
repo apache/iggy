@@ -213,7 +213,7 @@ where
                                 .staged
                                 .first()
                                 .map_or(install.next_offset, |segment| segment.start_offset);
-                            self.transfer_expiry_at(first)
+                            self.expiry_frontier(first)
                                 .map_or(InstallLocalExpiry::Clear, InstallLocalExpiry::KeepMatching)
                         }
                         None => InstallLocalExpiry::Clear,

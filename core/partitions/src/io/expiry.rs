@@ -38,10 +38,9 @@ use journal::durable_storage::OpenMode;
 #[derive(Clone)]
 pub struct ExpiringSegment {
     pub(crate) directory: String,
-    pub(crate) start_offset: u64,
     pub(crate) size: u64,
-    pub(crate) prefix: LocalExpiry,
-    pub(crate) cleanup: Option<ExpiryCleanup>,
+    pub(crate) range: LocalExpiry,
+    pub(crate) cleanup: Option<(LocalExpiry, ExpiryCleanup)>,
 }
 
 /// First operation still owed under the durable expiry decision.
@@ -77,19 +76,18 @@ impl ExpiringSegment {
         let Some(log) = paths[0].as_deref() else {
             return RetentionIoResult::ExpiryRemovalFailed(IggyError::CannotReadFile);
         };
-        let (mut stage, covered) = if let Some(stage) = self.cleanup.take() {
-            match self.authorizes(storage, log, &stage).await {
-                Ok(true) => {}
+        let (mut stage, proof) = if let Some((proof, stage)) = self.cleanup.take() {
+            match self.authorizes(storage, log, proof, &stage).await {
+                Ok(true) => (stage, Some(proof)),
                 Ok(false) => {
                     warn!(%log, "local expiry cleanup lost its proof or the log name changed");
                     return RetentionIoResult::ExpiryRemovalFailed(IggyError::CannotReadFile);
                 }
                 Err(error) => {
                     warn!(%log, %error, "cannot recheck local expiry cleanup yet");
-                    return RetentionIoResult::ExpiryCleanupPending(stage);
+                    return RetentionIoResult::ExpiryCleanupPending(proof, stage);
                 }
             }
-            (stage, true)
         } else {
             match self.prepare(storage, log).await {
                 Ok(prepared) => prepared,
@@ -100,10 +98,19 @@ impl ExpiringSegment {
         loop {
             let (operation, next) = match stage {
                 ExpiryCleanup::Marker(ref file) => {
+                    let Some(proof) = proof else {
+                        unreachable!("only a recorded expiry syncs its marker");
+                    };
                     if let Err(error) = sync_directory(&self.directory).await {
                         warn!(directory = self.directory, %error, "cannot sync local expiry before segment removal");
                         return self
-                            .cleanup_failure(storage, log, true, stage, IggyError::CannotSyncFile)
+                            .cleanup_failure(
+                                storage,
+                                log,
+                                Some(proof),
+                                stage,
+                                IggyError::CannotSyncFile,
+                            )
                             .await;
                     }
                     match self.log_matches(storage, log, &stage).await {
@@ -113,7 +120,7 @@ impl ExpiringSegment {
                                 IggyError::CannotReadFile,
                             );
                         }
-                        Err(_) => return RetentionIoResult::ExpiryCleanupPending(stage),
+                        Err(_) => return RetentionIoResult::ExpiryCleanupPending(proof, stage),
                     }
                     stage = file
                         .clone()
@@ -131,7 +138,7 @@ impl ExpiringSegment {
                             self.cleanup_failure(
                                 storage,
                                 log,
-                                covered,
+                                proof,
                                 stage,
                                 IggyError::CannotSyncFile,
                             )
@@ -141,7 +148,7 @@ impl ExpiringSegment {
                 }
             };
             if let Some(path) = operation {
-                let outcome = if !covered && matches!(stage, ExpiryCleanup::Log(_)) {
+                let outcome = if proof.is_none() && matches!(stage, ExpiryCleanup::Log(_)) {
                     storage.remove_file(Path::new(path)).await
                 } else {
                     remove_if_present(storage, Path::new(path)).await
@@ -149,7 +156,7 @@ impl ExpiringSegment {
                 if let Err(error) = outcome {
                     warn!(%path, %error, "cannot unlink expired segment file");
                     return self
-                        .cleanup_failure(storage, log, covered, stage, IggyError::CannotDeleteFile)
+                        .cleanup_failure(storage, log, proof, stage, IggyError::CannotDeleteFile)
                         .await;
                 }
             }
@@ -161,7 +168,7 @@ impl ExpiringSegment {
         &self,
         storage: &WalStorage,
         log: &str,
-    ) -> Result<(ExpiryCleanup, bool), RetentionIoResult> {
+    ) -> Result<(ExpiryCleanup, Option<LocalExpiry>), RetentionIoResult> {
         // Capture the readable body before publishing the decision. Disk holds the
         // descriptor because its inode number could otherwise be recycled.
         let file = match open_log(storage, log, self.size).await {
@@ -177,12 +184,12 @@ impl ExpiringSegment {
                 return Err(RetentionIoResult::ExpiryFailed(IggyError::CannotReadFile));
             }
         };
-        let covered = match self
-            .prefix
-            .advance_with_storage(storage, &self.directory, self.start_offset, file.is_some())
+        let proof = match self
+            .range
+            .advance_with_storage(storage, &self.directory, file.is_some())
             .await
         {
-            Ok(covered) => covered,
+            Ok(proof) => proof,
             Err(error) if error.is_data_loss() => {
                 warn!(%log, %error, "sealed segment is damaged before local expiry");
                 return Err(RetentionIoResult::ExpiryRemovalFailed(
@@ -196,12 +203,12 @@ impl ExpiringSegment {
                 ));
             }
         };
-        if covered {
-            return Ok((ExpiryCleanup::Marker(file), true));
+        if proof.is_some() {
+            return Ok((ExpiryCleanup::Marker(file), proof));
         }
         let stage = file.map_or(ExpiryCleanup::Index, ExpiryCleanup::Log);
         match self.log_matches(storage, log, &stage).await {
-            Ok(true) => Ok((stage, false)),
+            Ok(true) => Ok((stage, None)),
             Ok(false) => Err(RetentionIoResult::ExpiryRemovalFailed(
                 IggyError::CannotReadFile,
             )),
@@ -213,14 +220,19 @@ impl ExpiringSegment {
         &self,
         storage: &WalStorage,
         log: &str,
-        covered: bool,
+        proof: Option<LocalExpiry>,
         stage: ExpiryCleanup,
         error: IggyError,
     ) -> RetentionIoResult {
-        if covered && !matches!(self.authorizes(storage, log, &stage).await, Ok(false)) {
+        if let Some(proof) = proof
+            && !matches!(
+                self.authorizes(storage, log, proof, &stage).await,
+                Ok(false)
+            )
+        {
             // A read error leaves the decision unknown. Retry revalidates it
             // before submitting any unlink.
-            RetentionIoResult::ExpiryCleanupPending(stage)
+            RetentionIoResult::ExpiryCleanupPending(proof, stage)
         } else {
             RetentionIoResult::ExpiryRemovalFailed(error)
         }
@@ -230,9 +242,10 @@ impl ExpiringSegment {
         &self,
         storage: &WalStorage,
         log: &str,
+        proof: LocalExpiry,
         stage: &ExpiryCleanup,
     ) -> io::Result<bool> {
-        if LocalExpiry::read_with_storage(storage, &self.directory).await? != Some(self.prefix) {
+        if LocalExpiry::read_with_storage(storage, &self.directory).await? != Some(proof) {
             return Ok(false);
         }
         self.log_matches(storage, log, stage).await

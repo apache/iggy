@@ -385,13 +385,13 @@ where
         Ok(offer)
     }
 
-    /// The only local retention record that could justify this empty singleton
-    /// frontier. The donor or the install sweep must still verify it on disk.
-    pub(super) fn transfer_expiry_at(&self, next_offset: u64) -> Option<LocalExpiry> {
+    /// The frontier and identity an expiry record must match for an empty offer.
+    pub(super) fn expiry_frontier(&self, next_offset: u64) -> Option<LocalExpiry> {
         let through = next_offset.checked_sub(1)?;
         self.uses_local_expiry().then_some(LocalExpiry {
             group: self.namespace().inner(),
             incarnation: self.created_revision(),
+            start: 0,
             through,
         })
     }
@@ -403,7 +403,7 @@ where
                     && tail.size.as_bytes_u64() == 0
                     && tail.start_offset == offsets.append_start() =>
             {
-                self.transfer_expiry_at(offsets.next_offset)
+                self.expiry_frontier(offsets.next_offset)
             }
             _ => None,
         }
@@ -459,8 +459,8 @@ where
             LocalExpiry::read_with_storage(&storage, directory).await
         };
         let proof = read.map_err(PartitionTransferUnavailable::LocalExpiryUnreadable)?;
-        if proof == Some(expected) {
-            return Ok(proof);
+        if let Some(proof) = proof.filter(|proof| proof.same_frontier(expected)) {
+            return Ok(Some(proof));
         }
         // An older disk can offer its ordinary empty tail. Only a receiver
         // holding no messages may take it without proof of the missing prefix.

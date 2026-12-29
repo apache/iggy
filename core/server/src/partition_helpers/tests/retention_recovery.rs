@@ -1097,6 +1097,89 @@ async fn move_and_append_at_reservation(has_history: bool) {
 }
 
 #[compio::test]
+async fn given_a_singleton_restarted_before_first_send_when_its_first_segment_expires_should_transfer_the_range()
+ {
+    let runtime = local_expiry_runtime();
+    let source_root = tempfile::tempdir().unwrap();
+    let source_config = solo_config(&source_root);
+    drop(Box::pin(fresh_source(&source_config, runtime)).await);
+    let source_dates = StorageDates::read(&source_config.get_system_path())
+        .await
+        .unwrap();
+    let mut source = Box::new(
+        Box::pin(reopen_copy(
+            &source_config,
+            source_dates,
+            &ReplicaSet::all(1).into(),
+            0,
+            runtime,
+        ))
+        .await,
+    );
+    assert_eq!(source.offset_frontier(), 0);
+    let start = source.mint_frontier();
+    assert!(start > 0);
+
+    let target_root = tempfile::tempdir().unwrap();
+    let target_config = solo_config(&target_root);
+    let (dates, placement) = learner_placement();
+    let mut target =
+        Box::new(Box::pin(fresh_copy(&target_config, dates, &placement, 1, runtime)).await);
+    Box::pin(stage_active_copy(
+        &mut source,
+        &source_config,
+        &mut target,
+        &target_config,
+        1,
+        start,
+    ))
+    .await;
+    let (offer, proof) = Box::pin(roll_and_expire(&mut source, &source_config, start)).await;
+    assert_eq!(&proof[..8], b"IGGYEXRG");
+    assert_eq!(&proof[24..32], &start.to_le_bytes());
+    drop(offer);
+    drop(source);
+
+    let mut source = Box::new(
+        Box::pin(reopen_copy(
+            &source_config,
+            source_dates,
+            &ReplicaSet::all(1).into(),
+            0,
+            runtime,
+        ))
+        .await,
+    );
+    let reserved = source.handover_append_reservation().unwrap();
+    assert!(reserved > start + 1);
+    let offer = Box::pin(source.state_transfer_offer(&solo_partitions_config(&source_config)))
+        .await
+        .unwrap();
+    assert_expiry_offer(
+        &offer,
+        source.consensus().commit_min(),
+        start + 1,
+        Some(reserved),
+        &proof,
+    );
+
+    adopt_source_view(&target, &source);
+    target.consensus().begin_state_transfer_await();
+    Box::pin(install_learner_offer(&target_config, &mut target, &offer)).await;
+    assert_eq!(target.offset_frontier(), start + 1);
+    assert_eq!(target.handover_append_reservation(), Some(reserved));
+    assert_eq!(std::fs::read(expiry_marker(&target_config)).unwrap(), proof);
+    let old = solo_partitions_config(&target_config).get_messages_path(1, 1, 0, start);
+    assert!(!Path::new(&old).exists());
+
+    drop(target);
+    let target = Box::pin(reopen_copy(&target_config, dates, &placement, 1, runtime)).await;
+    assert_eq!(target.offset_frontier(), start + 1);
+    assert_eq!(target.handover_append_reservation(), Some(reserved));
+    assert_eq!(std::fs::read(expiry_marker(&target_config)).unwrap(), proof);
+}
+
+#[compio::test]
 async fn moving_a_singleton_after_local_expiry_replaces_the_learners_active_copy() {
     let runtime = local_expiry_runtime();
     let source_root = tempfile::tempdir().unwrap();
@@ -1628,14 +1711,18 @@ async fn expire_last_segment(
     .await
     .expect("retention deletes the sealed segment after its checkpoint");
     let proof = std::fs::read(expiry_marker(config)).unwrap();
-    assert_eq!(proof.len(), 40);
-    assert_eq!(&proof[..8], b"IGGYEXPR");
+    let end = match &proof[..8] {
+        b"IGGYEXPR" => 24,
+        b"IGGYEXRG" => 32,
+        _ => panic!("unexpected expiry record"),
+    };
+    assert_eq!(proof.len(), end + 16);
     assert_eq!(&proof[8..16], &source.consensus().group().to_le_bytes());
     assert_eq!(&proof[16..24], &source.created_revision().to_le_bytes());
-    assert_eq!(&proof[24..32], &through.to_le_bytes());
+    assert_eq!(&proof[end..end + 8], &through.to_le_bytes());
     assert_eq!(
-        &proof[32..],
-        &state_artifact_checksum(&proof[..32]).to_le_bytes()
+        &proof[end + 8..],
+        &state_artifact_checksum(&proof[..end + 8]).to_le_bytes()
     );
     proof
 }
@@ -1650,10 +1737,15 @@ fn assert_expiry_offer(
     assert_eq!(offer.commit_op, op);
     assert!(offer.segments.is_empty());
     assert!(offer.chain.is_none());
+    let version = if proof.starts_with(b"IGGYEXPR") {
+        16
+    } else {
+        17
+    };
     let (layout, record) = offer
         .offsets
         .1
-        .strip_prefix(b"ICO1\x10")
+        .strip_prefix(&[b'I', b'C', b'O', b'1', version][..])
         .unwrap()
         .split_first()
         .unwrap();

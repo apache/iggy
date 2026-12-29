@@ -253,6 +253,7 @@ async fn given_an_expired_underfilled_checkpoint_when_enabling_tiering_should_re
     let mut expiry = LocalExpiry {
         group: namespace.inner(),
         incarnation: PREFIX.created_revision,
+        start: 0,
         through: 1,
     };
     expiry.replace(&fixture.directory).await.unwrap();
@@ -562,6 +563,7 @@ async fn given_no_public_logs_when_expiry_matches_only_the_checkpoint_should_req
         LocalExpiry {
             group: namespace.inner(),
             incarnation: PREFIX.created_revision,
+            start: 0,
             through: 2,
         }
         .replace(&fixture.directory)
@@ -594,6 +596,7 @@ async fn given_exact_expiry_and_a_swept_empty_tail_when_the_chain_is_missing_sho
     LocalExpiry {
         group: namespace.inner(),
         incarnation: PREFIX.created_revision,
+        start: 0,
         through: 2,
     }
     .replace(&fixture.directory)
@@ -669,6 +672,7 @@ async fn given_a_full_checkpoint_without_a_successor_when_enabling_tiering_shoul
     let expiry = LocalExpiry {
         group: namespace.inner(),
         incarnation: PREFIX.created_revision,
+        start: 0,
         through: 2,
     };
     for proof in [

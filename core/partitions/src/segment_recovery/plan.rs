@@ -173,7 +173,7 @@ async fn collect_segment_files(
 ) -> Result<SweptDirectory, PartitionRecoveryError> {
     let keep_front_stems = files == SegmentFiles::TieredLogs && evidence.chain.is_none();
     let expiry = if files == SegmentFiles::Logs && local_wal && evidence.chain.is_none() {
-        evidence.local_expiry_through(load.identity).await?
+        evidence.local_expiry(load.identity).await?
     } else {
         None
     };
@@ -293,18 +293,18 @@ async fn verify_tiered_checkpoint<S: DurableStorage>(
             .is_some_and(|tail| tail.next_offset >= evidence.committed_frontier)
     {
         let full = wal.segment_checkpoint_is_full();
-        let expiry = evidence.local_expiry_through(load.identity).await?;
-        let expired = cursor
-            .next_offset
-            .checked_sub(1)
-            .is_some_and(|end| expiry == Some(end));
+        let expiry = evidence.local_expiry(load.identity).await?;
+        let expired = cursor.next_offset.checked_sub(1).is_some_and(|end| {
+            expiry
+                .is_some_and(|proof| proof.covers(cursor.start_offset, end) && proof.through == end)
+        });
         if full && expired {
             return Ok(Some(cursor.next_offset));
         }
         // A singleton can roll before filling the log. Require both the
         // exact expiry and a committed successor before replaying that roll.
         if (full || expired)
-            && expiry.is_none_or(|through| through < cursor.next_offset)
+            && expiry.is_none_or(|proof| proof.through < cursor.next_offset)
             && first_replay_start == Some(cursor.next_offset)
         {
             let commit = replicated_prepares

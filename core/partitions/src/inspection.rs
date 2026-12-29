@@ -25,8 +25,7 @@ use crate::offset_recovery::{
 use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_storage};
 use crate::poll_plan::DiskFault;
 use crate::segment_chain::SegmentRecord;
-use crate::segment_verify::{Finding, SEGMENT_VERIFY_BATCH_MAX, SegmentVerifyJob, finding};
-use crate::segment_verify_job::head_segments;
+use crate::segment_verify::{Finding, log_divergence};
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, PartitionStateMachine, RegistrationError, StateMachines,
 };
@@ -34,7 +33,9 @@ use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, TIERED_FLOOR_MACHINE, TieredFloo
 use crate::{PartitionsConfig, RemoteSegments};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
-use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentObject};
+use iggy_object_store::{
+    KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentObject, TierScope,
+};
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
 use server_common::Message;
@@ -99,12 +100,12 @@ pub enum RemoteMismatch {
         /// Why the log could not be verified.
         fault: DiskFault,
     },
-    /// The store could not answer the inspection.
-    #[error("remote segment {start_offset} could not be verified")]
-    Unavailable {
+    /// The indexed pair could not be validated against its record.
+    #[error("remote segment {start_offset} failed log and index verification")]
+    IndexedVerification {
         /// First offset of the segment.
         start_offset: u64,
-        /// The store error.
+        /// The verification error.
         #[source]
         source: ObjectStoreError,
     },
@@ -263,8 +264,11 @@ pub fn prepared_data_end(
     Ok(end)
 }
 
-/// Check each remote segment against its record. When the index is absent,
-/// verify that the stable log can rebuild it without writing to the store.
+/// Verify the remote segment bodies against their records.
+///
+/// The store must support indexed body verification. If the index is absent,
+/// verify that it can be rebuilt from the stable log without writing to the store.
+///
 /// # Errors
 /// The first segment whose objects cannot be verified.
 pub async fn verify_remote_segments<S: ObjectStore + 'static>(
@@ -273,41 +277,47 @@ pub async fn verify_remote_segments<S: ObjectStore + 'static>(
     prefix: ObjectPrefix,
     segments: &[SegmentRecord],
 ) -> Result<usize, RemoteMismatch> {
-    let mut remote = None;
-    for batch in segments.chunks(SEGMENT_VERIFY_BATCH_MAX) {
-        let job = SegmentVerifyJob {
-            prefix,
-            segments: batch.to_vec(),
+    let remote = RemoteSegments::new(store.clone(), layout.clone());
+    for record in segments {
+        let start_offset = record.start_offset;
+        let (log_key, index_key) = remote.segment_keys(prefix, start_offset);
+        let scope = TierScope::new();
+        let different = |finding| RemoteMismatch::Different {
+            start_offset,
+            finding,
         };
-        let report = head_segments(&**store, layout, &job).await;
-        for heads in &report.answered {
-            let start_offset = heads.record.start_offset;
-            match finding(heads) {
-                None => {}
-                Some(Finding::Missing(SegmentObject::Index)) => {
-                    let remote = remote
-                        .get_or_insert_with(|| RemoteSegments::new(store.clone(), layout.clone()));
-                    remote
-                        .verify_indexless_segment(prefix, &heads.record)
-                        .await
-                        .map_err(|fault| RemoteMismatch::IndexRebuild {
-                            start_offset,
-                            fault,
-                        })?;
-                }
-                Some(finding) => {
-                    return Err(RemoteMismatch::Different {
-                        start_offset,
-                        finding,
-                    });
+        match remote
+            .check_indexed_segment(&log_key, &index_key, record, &scope)
+            .await
+        {
+            Ok((log, _)) => {
+                if let Some(divergence) = log_divergence(&log, record) {
+                    return Err(different(Finding::Diverged(SegmentObject::Log, divergence)));
                 }
             }
-        }
-        if let Some(unanswered) = report.unanswered {
-            return Err(RemoteMismatch::Unavailable {
-                start_offset: unanswered.start_offset,
-                source: unanswered.error,
-            });
+            Err(ObjectStoreError::NotFound { key }) if key == index_key => {
+                remote
+                    .verify_indexless_segment(prefix, record)
+                    .await
+                    .map_err(|fault| {
+                        if fault == DiskFault::TieredMissing {
+                            return different(Finding::Missing(SegmentObject::Log));
+                        }
+                        RemoteMismatch::IndexRebuild {
+                            start_offset,
+                            fault,
+                        }
+                    })?;
+            }
+            Err(ObjectStoreError::NotFound { key }) if key == log_key => {
+                return Err(different(Finding::Missing(SegmentObject::Log)));
+            }
+            Err(source) => {
+                return Err(RemoteMismatch::IndexedVerification {
+                    start_offset,
+                    source,
+                });
+            }
         }
     }
     Ok(segments.len())

@@ -23,15 +23,15 @@ use super::segment_chain::PREFIX;
 use super::*;
 use crate::inspection::{RemoteMismatch, verify_remote_segments};
 use crate::segment_chain::SegmentRecord;
-use crate::segment_verify::SEGMENT_VERIFY_BATCH_MAX;
+use crate::segment_verify::Finding;
 use crate::{
     ExecutorSegmentVerifier, ObjectHead, SegmentHeads, SegmentVerifier, SegmentVerifyJob,
     SegmentVerifyReport, Unanswered, VerifyBegin, VerifyTally, head_segments, upload_segment,
 };
 use iggy_object_store::{
-    DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta, ObjectRange,
-    ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, RecordingStore, SegmentKey,
-    SegmentMetadata, SegmentObject, StoreCall, UserMetadata,
+    DeleteOutcome, FsStore, InlineTierExecutor, ListPage, ListRequest, MemoryStore, ObjectMeta,
+    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, RecordingStore,
+    SegmentKey, SegmentMetadata, SegmentObject, StoreCall, UserMetadata,
 };
 use std::time::SystemTime;
 
@@ -423,23 +423,39 @@ async fn given_a_job_started_under_a_revoked_grant_when_the_verifier_comes_back_
 }
 
 #[compio::test]
-async fn given_a_missing_remote_log_when_inspecting_should_stop_before_the_next_batch() {
+async fn given_a_missing_remote_log_when_inspecting_should_stop_at_the_first_segment() {
     let (_directory, partition) = Box::pin(partition_with_stored(2)).await;
     let record = partition.sealed_segment_record(SEALED[0].0).unwrap();
-    let records: Vec<_> = (0..=SEGMENT_VERIFY_BATCH_MAX)
-        .map(|index| SegmentRecord {
-            start_offset: index as u64,
-            ..record
-        })
-        .collect();
-    let store = Rc::new(RecordingStore::new(MemoryStore::new()));
+    let records = [
+        record,
+        partition.sealed_segment_record(SEALED[1].0).unwrap(),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let fs = FsStore::new(root.path());
+    let index_key = key(record.start_offset, SegmentObject::Index);
+    fs.put(
+        &index_key,
+        PutBody::from_bytes(vec![0; crate::iggy_index::IGGY_INDEX_SIZE]),
+        &PutOptions::default(),
+    )
+    .await
+    .unwrap();
+    let store = Rc::new(RecordingStore::new(fs));
     let result = verify_remote_segments(&store, &layout(), PREFIX, &records).await;
     assert!(matches!(
         result,
         Err(RemoteMismatch::Different {
-            start_offset: 0,
-            ..
-        })
+            start_offset,
+            finding: Finding::Missing(SegmentObject::Log),
+        }) if start_offset == record.start_offset
     ));
-    assert_eq!(store.calls().all().len(), SEGMENT_VERIFY_BATCH_MAX);
+    assert_eq!(
+        store.calls().all(),
+        [
+            StoreCall::Head {
+                key: key(record.start_offset, SegmentObject::Log),
+            },
+            StoreCall::Head { key: index_key },
+        ]
+    );
 }

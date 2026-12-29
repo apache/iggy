@@ -134,11 +134,12 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_ANCHORED_VERSION,
             CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
             CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
+            CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
         (
-            30,
+            31,
             *b"ICO1",
             8,
             9,
@@ -147,6 +148,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             14,
             15,
             16,
+            17,
             b"IGGYSMS1".as_slice(),
             2
         )
@@ -790,10 +792,11 @@ fn given_local_expiry_when_decoding_a_reserved_tail_should_require_its_record_an
     let expiry = LocalExpiry {
         group: 42,
         incarnation: 7,
+        start: 0,
         through: 9,
     };
     let v16 = wire.encode_with_expiry(expiry);
-    let record_end = 6 + LocalExpiry::ENCODED_LEN;
+    let record_end = 6 + LocalExpiry::PREFIX_LEN;
     assert_eq!(&v16[4..6], &[16, 13]);
     assert_eq!(&v16[6..14], b"IGGYEXPR");
     assert_eq!(&v16[14..22], &42_u64.to_le_bytes());
@@ -850,6 +853,38 @@ fn given_local_expiry_when_decoding_a_reserved_tail_should_require_its_record_an
     );
 }
 
+#[test]
+fn given_a_nonzero_expiry_start_when_encoding_should_preserve_the_exact_range() {
+    let wire = ConsumerOffsetsWire {
+        next_offset: 10,
+        ..table()
+    };
+    let proof = LocalExpiry {
+        group: 42,
+        incarnation: 7,
+        start: 8,
+        through: 9,
+    };
+    let bytes = wire.encode_with_expiry(proof);
+    assert_eq!(bytes[4], CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION);
+    assert_eq!(&bytes[6..14], b"IGGYEXRG");
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&bytes),
+        Ok((
+            wire.clone(),
+            TransferProofs {
+                local_expiry: Some(proof),
+                ..TransferProofs::default()
+            }
+        ))
+    );
+    let invalid = LocalExpiry { start: 10, ..proof };
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&wire.encode_with_expiry(invalid)),
+        Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+    );
+}
+
 #[compio::test]
 async fn given_an_expiry_offer_when_retrying_chunks_after_a_new_snapshot_should_keep_the_accepted_proof_and_reservation()
  {
@@ -860,6 +895,7 @@ async fn given_an_expiry_offer_when_retrying_chunks_after_a_new_snapshot_should_
     let expiry = LocalExpiry {
         group: donor.namespace().inner(),
         incarnation: donor.created_revision(),
+        start: 0,
         through: 9,
     };
     expiry.replace(directory_name).await.unwrap();
@@ -1091,6 +1127,7 @@ fn given_segment_anchors_when_encoded_should_prefix_the_selected_offsets_layout(
             let expiry = LocalExpiry {
                 group: 42,
                 incarnation: 7,
+                start: 0,
                 through: wire.next_offset - 1,
             };
             let bytes = wire.encode_with_expiry(expiry);
@@ -1099,7 +1136,7 @@ fn given_segment_anchors_when_encoded_should_prefix_the_selected_offsets_layout(
                 &[CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, layout]
             );
             assert_eq!(
-                &bytes[6 + LocalExpiry::ENCODED_LEN..bytes.len() - size_of::<u64>()],
+                &bytes[6 + LocalExpiry::PREFIX_LEN..bytes.len() - size_of::<u64>()],
                 body
             );
             assert_eq!(
@@ -1217,7 +1254,7 @@ fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION + 1,
+        CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;

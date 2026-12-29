@@ -179,7 +179,7 @@ pub enum RetentionIoResult {
     /// Preparing or syncing the local expiry failed before unlinking the log.
     ExpiryFailed(IggyError),
     /// The verified expiry owns the next unlink or directory barrier.
-    ExpiryCleanupPending(ExpiryCleanup),
+    ExpiryCleanupPending(LocalExpiry, ExpiryCleanup),
     /// Cleanup cannot prove that it is safe to continue.
     ExpiryRemovalFailed(IggyError),
     /// The trim could not be made durable. No unlink was attempted.
@@ -885,7 +885,7 @@ pub struct InstalledSegment {
 pub enum InstallLocalExpiry {
     /// Publish the donor's verified evidence.
     Replace(LocalExpiry, Option<u64>),
-    /// Keep an existing local prefix that ends exactly before the installed history.
+    /// Keep existing expiry evidence ending exactly before the installed history.
     KeepMatching(LocalExpiry),
     /// The new materialization supersedes the local record.
     Clear,
@@ -909,7 +909,9 @@ impl InstallLocalExpiry {
                 }
             }
             Self::KeepMatching(expected)
-                if LocalExpiry::read_with_storage(storage, directory).await? == Some(expected) => {}
+                if LocalExpiry::read_with_storage(storage, directory)
+                    .await?
+                    .is_some_and(|proof| proof.same_frontier(expected)) => {}
             Self::KeepMatching(_) | Self::Clear => {
                 remove_if_present(storage, &Path::new(directory).join(LOCAL_EXPIRY_FILE)).await?;
             }
@@ -1842,10 +1844,14 @@ impl TransferFileJob {
         )
         .await;
         let outcome = async {
+            let reject_untracked_data = matches!(
+                proofs.local_expiry, InstallLocalExpiry::Replace(proof, _) if proof.start != 0
+            );
             let sidecars = crate::state_transfer::remove_public_segment_files(
                 storage,
                 &directory,
                 untracked_logs,
+                reject_untracked_data,
                 sidecar_targets,
                 sidecars,
             )
@@ -2474,6 +2480,7 @@ mod tests {
         let mut sweep = std::pin::pin!(crate::state_transfer::remove_public_segment_files(
             &storage,
             path,
+            false,
             false,
             Vec::new(),
             crate::state_transfer::InstallSidecarSweep::default(),

@@ -51,7 +51,7 @@ where
             || proofs.local_expiry.is_some()
             || (chain.is_none()
                 && staged.is_empty()
-                && self.transfer_expiry_at(next_offset).is_some())
+                && self.expiry_frontier(next_offset).is_some())
             || offsets_wire.reserved_append_offset.is_some()
             || chain.as_ref().is_some_and(|chain| !chain.remote.is_empty()))
             && self

@@ -23,7 +23,7 @@ use std::io;
 /// The append position installed with a verified local expiry record.
 pub const EXPIRY_RESERVATION_FILE: &str = "local.expiry-reservation";
 
-/// A v16 install can plant a WAL-backed empty tail without any sealed
+/// An expiry install can plant a WAL-backed empty tail without any sealed
 /// predecessor. Remember its two bounds so that retention can later cross
 /// this exact unused lease when the planted segment itself expires.
 pub struct ExpiryReservation {
@@ -33,12 +33,21 @@ pub struct ExpiryReservation {
 
 impl ExpiryReservation {
     const ENCODED_LEN: usize = 48;
+    const RANGE_ENCODED_LEN: usize = 56;
 
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Self::ENCODED_LEN);
-        bytes.extend_from_slice(b"IGGYEXRS");
+        let (magic, length) = if self.prefix.start == 0 {
+            (b"IGGYEXRS", Self::ENCODED_LEN)
+        } else {
+            (b"IGGYEXRR", Self::RANGE_ENCODED_LEN)
+        };
+        let mut bytes = Vec::with_capacity(length);
+        bytes.extend_from_slice(magic);
         bytes.extend_from_slice(&self.prefix.group.to_le_bytes());
         bytes.extend_from_slice(&self.prefix.incarnation.to_le_bytes());
+        if self.prefix.start != 0 {
+            bytes.extend_from_slice(&self.prefix.start.to_le_bytes());
+        }
         bytes.extend_from_slice(&self.prefix.through.to_le_bytes());
         bytes.extend_from_slice(&self.start.to_le_bytes());
         bytes.extend_from_slice(&state_artifact_checksum(&bytes).to_le_bytes());
@@ -72,7 +81,7 @@ impl ExpiryReservation {
             storage,
             directory,
             EXPIRY_RESERVATION_FILE,
-            Self::ENCODED_LEN,
+            &[Self::ENCODED_LEN, Self::RANGE_ENCODED_LEN],
         )
         .await?
         .is_some_and(|bytes| bytes.as_slice() == expected.encode()))
@@ -105,6 +114,7 @@ mod tests {
         let prefix = LocalExpiry {
             group: 11,
             incarnation: 2,
+            start: 0,
             through: 0,
         };
         let record = ExpiryReservation { prefix, start: 100 };

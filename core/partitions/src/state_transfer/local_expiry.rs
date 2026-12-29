@@ -29,15 +29,17 @@ use server_common::disk_io::DiskIo;
 use server_common::fatal::NoteDescriptorExhaustion;
 use std::{io, path::Path};
 
-/// Name of the durable local retention prefix in the partition directory.
+/// Name of the durable local retention range in the partition directory.
 pub const LOCAL_EXPIRY_FILE: &str = "local.expiry";
-const MAGIC: &[u8; 8] = b"IGGYEXPR";
+const PREFIX_MAGIC: &[u8; 8] = b"IGGYEXPR";
+const RANGE_MAGIC: &[u8; 8] = b"IGGYEXRG";
 
-/// The inclusive prefix retention authorized this partition incarnation to discard.
+/// The inclusive range retention authorized this partition incarnation to discard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalExpiry {
     pub(crate) group: u64,
     pub(crate) incarnation: u64,
+    pub(crate) start: u64,
     pub(crate) through: u64,
 }
 
@@ -57,13 +59,42 @@ impl ExpiryAdvanceError {
 }
 
 impl LocalExpiry {
-    pub(crate) const ENCODED_LEN: usize = 40;
+    pub(crate) const PREFIX_LEN: usize = 40;
+    pub(crate) const RANGE_LEN: usize = 48;
+
+    pub(crate) const fn encoded_len(self) -> usize {
+        if self.start == 0 {
+            Self::PREFIX_LEN
+        } else {
+            Self::RANGE_LEN
+        }
+    }
+
+    pub(crate) const fn covers(self, start: u64, through: u64) -> bool {
+        self.start <= start && start <= through && through <= self.through
+    }
+
+    pub(crate) const fn same_partition(self, other: Self) -> bool {
+        self.group == other.group && self.incarnation == other.incarnation
+    }
+
+    pub(crate) const fn same_frontier(self, other: Self) -> bool {
+        self.same_partition(other) && self.through == other.through
+    }
 
     pub(crate) fn encode(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Self::ENCODED_LEN);
-        bytes.extend_from_slice(MAGIC);
+        let mut bytes = Vec::with_capacity(self.encoded_len());
+        let magic = if self.start == 0 {
+            PREFIX_MAGIC
+        } else {
+            RANGE_MAGIC
+        };
+        bytes.extend_from_slice(magic);
         bytes.extend_from_slice(&self.group.to_le_bytes());
         bytes.extend_from_slice(&self.incarnation.to_le_bytes());
+        if self.start != 0 {
+            bytes.extend_from_slice(&self.start.to_le_bytes());
+        }
         bytes.extend_from_slice(&self.through.to_le_bytes());
         bytes.extend_from_slice(&state_artifact_checksum(&bytes).to_le_bytes());
         bytes
@@ -71,13 +102,28 @@ impl LocalExpiry {
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let body = split_verified_trailer(bytes).ok()?;
-        let mut cursor = LeCursor::new(body.strip_prefix(MAGIC)?);
+        let mut cursor = LeCursor::new(body);
+        let magic = cursor.take(PREFIX_MAGIC.len()).ok()?;
+        let group = cursor.u64().ok()?;
+        let incarnation = cursor.u64().ok()?;
+        let start = match magic {
+            magic if magic == PREFIX_MAGIC => 0,
+            magic if magic == RANGE_MAGIC => {
+                let start = cursor.u64().ok()?;
+                if start == 0 {
+                    return None;
+                }
+                start
+            }
+            _ => return None,
+        };
         let expiry = Self {
-            group: cursor.u64().ok()?,
-            incarnation: cursor.u64().ok()?,
+            group,
+            incarnation,
+            start,
             through: cursor.u64().ok()?,
         };
-        cursor.remaining().is_empty().then_some(expiry)
+        (cursor.remaining().is_empty() && expiry.start <= expiry.through).then_some(expiry)
     }
 
     #[cfg(test)]
@@ -89,7 +135,13 @@ impl LocalExpiry {
         storage: &WalStorage,
         directory: &str,
     ) -> io::Result<Option<Self>> {
-        let bytes = read_record(storage, directory, LOCAL_EXPIRY_FILE, Self::ENCODED_LEN).await?;
+        let bytes = read_record(
+            storage,
+            directory,
+            LOCAL_EXPIRY_FILE,
+            &[Self::PREFIX_LEN, Self::RANGE_LEN],
+        )
+        .await?;
         Ok(bytes.and_then(|bytes| Self::decode(&bytes)))
     }
 
@@ -97,67 +149,71 @@ impl LocalExpiry {
     pub(crate) async fn advance(
         self,
         directory: &str,
-        start_offset: u64,
         log_present: bool,
     ) -> Result<bool, ExpiryAdvanceError> {
-        self.advance_with_storage(&WalStorage::default(), directory, start_offset, log_present)
+        self.advance_with_storage(&WalStorage::default(), directory, log_present)
             .await
+            .map(|proof| proof.is_some())
     }
 
-    /// Returns whether a prefix covers this removal. A missing older prefix leaves
-    /// retention free to remove the segment, but cannot authorize a later transfer.
-    /// The caller pins and validates any present log before extending the prefix.
+    /// Record the current sealed segment before removing it. Extend an existing
+    /// decision only across adjacent offsets or a proven reservation gap.
     pub(crate) async fn advance_with_storage(
-        self,
+        mut self,
         storage: &WalStorage,
         directory: &str,
-        start_offset: u64,
         log_present: bool,
-    ) -> Result<bool, ExpiryAdvanceError> {
-        let previous = Self::read_with_storage(storage, directory)
-            .await?
-            .filter(|previous| {
-                previous.group == self.group && previous.incarnation == self.incarnation
-            });
-        if previous.is_some_and(|previous| previous.through >= self.through) {
+    ) -> Result<Option<Self>, ExpiryAdvanceError> {
+        let previous = Self::read_with_storage(storage, directory).await?;
+        if let Some(previous) = previous.filter(|previous| {
+            self.same_partition(*previous) && previous.covers(self.start, self.through)
+        }) {
             // A crash can leave both this decision and the segment on disk.
-            return Ok(true);
+            return Ok(Some(previous));
         }
         // A missing body with no prior decision is data loss, even if the
         // in-memory range still looks like the next segment to expire.
         if !log_present {
             return Err(ExpiryAdvanceError::MissingLog);
         }
-        if start_offset != 0 {
-            let Some(previous) = previous else {
-                return Ok(false);
-            };
-            if previous.through >= start_offset {
-                return Ok(false);
-            }
-            if previous.through.checked_add(1) != Some(start_offset) {
-                let anchored = read_anchor_with_storage(storage, directory, start_offset)
-                    .await?
-                    .is_some_and(|anchor| {
-                        anchor.planted_start == start_offset
-                            && anchor.sealed_end == previous.through
-                            && anchor.sealed_start <= anchor.sealed_end
-                    });
-                if !anchored
-                    && !ExpiryReservation::matches_with_storage(
-                        storage,
-                        directory,
-                        previous,
-                        start_offset,
-                    )
-                    .await?
-                {
-                    return Ok(false);
+        if let Some(previous) = previous {
+            if !self.same_partition(previous) {
+                // An unrelated record cannot establish the start of a range.
+                if self.start != 0 {
+                    return Ok(None);
                 }
+            } else if previous.through >= self.start
+                || !self.follows(previous, storage, directory).await?
+            {
+                return Ok(None);
+            } else {
+                self.start = previous.start;
             }
         }
         self.replace_with_storage(storage, directory).await?;
-        Ok(true)
+        Ok(Some(self))
+    }
+
+    async fn follows(
+        self,
+        previous: Self,
+        storage: &WalStorage,
+        directory: &str,
+    ) -> io::Result<bool> {
+        if previous.through.checked_add(1) == Some(self.start) {
+            return Ok(true);
+        }
+        let anchored = read_anchor_with_storage(storage, directory, self.start)
+            .await?
+            .is_some_and(|anchor| {
+                anchor.planted_start == self.start
+                    && anchor.sealed_end == previous.through
+                    && anchor.sealed_start <= anchor.sealed_end
+            });
+        if anchored {
+            return Ok(true);
+        }
+        ExpiryReservation::matches_with_storage(storage, directory, previous, self.start).await
     }
 
     #[cfg(test)]
@@ -180,7 +236,7 @@ async fn read_record(
     storage: &WalStorage,
     directory: &str,
     name: &str,
-    length: usize,
+    lengths: &[usize],
 ) -> io::Result<Option<Vec<u8>>> {
     let path = Path::new(directory).join(name);
     let file = match storage
@@ -192,7 +248,10 @@ async fn read_record(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if file.length().await? != length as u64 {
+    let Ok(length) = usize::try_from(file.length().await?) else {
+        return Ok(None);
+    };
+    if !lengths.contains(&length) {
         return Ok(None);
     }
     file.read(0, length).await.map(Some)

@@ -862,6 +862,7 @@ fn prefix(partition: &IggyPartition<IggyMessageBus>, through: u64) -> LocalExpir
     LocalExpiry {
         group: partition.namespace().inner(),
         incarnation: partition.created_revision(),
+        start: 0,
         through,
     }
 }
@@ -1092,6 +1093,7 @@ async fn given_a_blocked_expiry_index_when_retrying_should_require_the_same_proo
         assert!(matches!(
             result,
             PartitionIoResult::Retention(RetentionIoResult::ExpiryCleanupPending(
+                _,
                 ExpiryCleanup::Index
             ))
         ));
@@ -1151,7 +1153,7 @@ async fn given_a_blocked_expiry_index_when_retrying_should_require_the_same_proo
 }
 
 #[compio::test]
-async fn given_a_missing_prefix_when_expiring_the_last_segment_should_remove_it_without_a_proof() {
+async fn given_a_missing_prefix_when_expiring_the_last_segment_should_record_only_its_own_range() {
     let (root, mut partition) = Box::pin(expiry_partition()).await;
     let dir = root.path().to_str().unwrap();
     let first = Box::pin(capture_expiry(&mut partition)).await;
@@ -1162,7 +1164,13 @@ async fn given_a_missing_prefix_when_expiring_the_last_segment_should_remove_it_
     // A legacy trim, or a lost prefix, leaves 10..19 as the only populated segment.
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
     assert_eq!(partition.log.segments()[0].start_offset, 20);
-    assert_eq!(LocalExpiry::read(dir).await.unwrap(), None);
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(LocalExpiry {
+            start: 10,
+            ..prefix(&partition, 19)
+        })
+    );
 }
 
 #[compio::test]
@@ -1172,7 +1180,12 @@ async fn given_an_unproven_gap_when_expiry_cleanup_fails_should_keep_the_fence()
     partition
         .accept_io(first.identity, first.job.execute().await)
         .unwrap();
-    fs::remove_file(root.path().join(LOCAL_EXPIRY_FILE)).unwrap();
+    // An existing range that overlaps the next segment cannot be extended.
+    let prior = LocalExpiry {
+        start: 9,
+        ..prefix(&partition, 10)
+    };
+    prior.replace(root.path().to_str().unwrap()).await.unwrap();
     let log = root.path().join("00000000000000000010.log");
     let index = log.with_extension("index");
     fs::remove_file(&index).unwrap();
@@ -1189,7 +1202,12 @@ async fn given_an_unproven_gap_when_expiry_cleanup_fails_should_keep_the_fence()
     assert_eq!(partition.stats.messages_count_inconsistent(), 10);
     assert!(!log.exists());
     assert!(index.is_dir());
-    assert!(!root.path().join(LOCAL_EXPIRY_FILE).exists());
+    assert_eq!(
+        LocalExpiry::read(root.path().to_str().unwrap())
+            .await
+            .unwrap(),
+        Some(prior)
+    );
 }
 
 #[compio::test]
@@ -1199,9 +1217,11 @@ async fn given_a_segment_anchor_when_extending_expiry_should_require_a_matching_
     let earlier = LocalExpiry {
         group: 4,
         incarnation: 5,
+        start: 0,
         through: 9,
     };
     let next = LocalExpiry {
+        start: 100,
         through: 100,
         ..earlier
     };
@@ -1211,7 +1231,7 @@ async fn given_a_segment_anchor_when_extending_expiry_should_require_a_matching_
         sealed_end: 9,
     };
     earlier.replace(dir).await.unwrap();
-    assert!(!next.advance(dir, 100, true).await.unwrap());
+    assert!(!next.advance(dir, true).await.unwrap());
     for wrong in [
         SegmentAnchor {
             sealed_end: 8,
@@ -1223,7 +1243,7 @@ async fn given_a_segment_anchor_when_extending_expiry_should_require_a_matching_
         },
     ] {
         write_anchor(dir, wrong).await.unwrap();
-        assert!(!next.advance(dir, 100, true).await.unwrap());
+        assert!(!next.advance(dir, true).await.unwrap());
     }
     write_anchor(dir, anchor).await.unwrap();
     for wrong in [
@@ -1233,12 +1253,18 @@ async fn given_a_segment_anchor_when_extending_expiry_should_require_a_matching_
             ..next
         },
     ] {
-        assert!(!wrong.advance(dir, 100, true).await.unwrap());
+        assert!(!wrong.advance(dir, true).await.unwrap());
     }
     assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(earlier));
-    assert!(next.advance(dir, 100, true).await.unwrap());
-    assert!(next.advance(dir, 100, false).await.unwrap());
-    assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(next));
+    assert!(next.advance(dir, true).await.unwrap());
+    assert!(next.advance(dir, false).await.unwrap());
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(LocalExpiry {
+            start: earlier.start,
+            ..next
+        })
+    );
 }
 
 #[compio::test]
@@ -1248,9 +1274,11 @@ async fn given_an_installed_reservation_when_expiring_should_bridge_only_its_exa
     let earlier = LocalExpiry {
         group: 4,
         incarnation: 5,
+        start: 0,
         through: 9,
     };
     let next = LocalExpiry {
+        start: 100,
         through: 100,
         ..earlier
     };
@@ -1259,7 +1287,8 @@ async fn given_an_installed_reservation_when_expiring_should_bridge_only_its_exa
         start: 100,
     };
     reservation.replace(dir).await.unwrap();
-    assert!(!next.advance(dir, 100, true).await.unwrap());
+    assert!(next.advance(dir, true).await.unwrap());
+    assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(next));
     for mismatched in [
         LocalExpiry {
             group: 8,
@@ -1275,7 +1304,7 @@ async fn given_an_installed_reservation_when_expiring_should_bridge_only_its_exa
         },
     ] {
         mismatched.replace(dir).await.unwrap();
-        assert!(!next.advance(dir, 100, true).await.unwrap());
+        assert!(!next.advance(dir, true).await.unwrap());
         assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(mismatched));
     }
     earlier.replace(dir).await.unwrap();
@@ -1286,9 +1315,15 @@ async fn given_an_installed_reservation_when_expiring_should_bridge_only_its_exa
     .replace(dir)
     .await
     .unwrap();
-    assert!(!next.advance(dir, 100, true).await.unwrap());
+    assert!(!next.advance(dir, true).await.unwrap());
     assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(earlier));
     reservation.replace(dir).await.unwrap();
-    assert!(next.advance(dir, 100, true).await.unwrap());
-    assert_eq!(LocalExpiry::read(dir).await.unwrap(), Some(next));
+    assert!(next.advance(dir, true).await.unwrap());
+    assert_eq!(
+        LocalExpiry::read(dir).await.unwrap(),
+        Some(LocalExpiry {
+            start: earlier.start,
+            ..next
+        })
+    );
 }
