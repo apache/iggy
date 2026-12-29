@@ -1247,8 +1247,8 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
         &[4, 11, 12, 13, 14, 15][..],
     );
     let candidate = (
-        ReleaseKey::parse("0.10.1-edge.19", 29).unwrap(),
-        "edge_19_wire_29",
+        ReleaseKey::parse("0.10.1-edge.19", 30).unwrap(),
+        "edge_19_wire_30",
         crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
         &[4, 11, 12, 13, 14, 15, 16][..],
     );

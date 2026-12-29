@@ -570,9 +570,9 @@ Check reachability on the metadata primary and verify that a test write and read
 
 [Revision 28](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-28) requires a coordinated restart. Verify that the 0.10.1-edge.17 image reports revision 28. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup. Earlier images cannot replay versioned geo notes, adoptions or marked offset prepares and cannot read `IGGYPOS3` or `IGGYRPL2`.
 
-## Upgrade a cluster to replica wire revision 29
+## Upgrade a cluster to replica wire revision 30
 
-[Revision 29](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-29) refuses replica links from revisions 17 through 27. With the revision 29 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
+[Revision 30](/docs/server/upgrading#upgrade-from-replica-wire-revision-28-to-30) refuses replica links from revisions 17 through 28. With the revision 30 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
 
 ## Kafka gateway
 

@@ -584,7 +584,7 @@ How the copy works:
   the copy drops them from its manifest once the rewind commits, so it copies the rebuilt
   cluster's segments at those offsets. Their objects wait until the rebuilt cluster's manifests
   pass them. A copy manifest records the writer of the segments it lists, and one that names no
-  writer, as one that a build before replica wire revision 29 stored or one of a peer whose
+  writer, as one that a build before replica wire revision 30 stored or one of a peer whose
   manifests name none, cannot tell the lost cluster's segments from the rebuilt cluster's. Such
   a copy keeps a segment of the lost cluster until the committed floor or trim point reaches its
   end, and copies the rebuilt cluster's shorter segments at those offsets only then.

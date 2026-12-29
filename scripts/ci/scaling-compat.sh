@@ -662,7 +662,7 @@ for edge in 4 11 12 13 14 15 16; do
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_CANDIDATE_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 29 edge.19 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 30 edge.19 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -687,4 +687,4 @@ if [[ $evidence_cases != 29 ]]; then
   echo "Incomplete upgrade evidence: $evidence_cases of 29 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, nine on the wire 29 candidate, published edge.16 on wire 28 and separate release chains to wire 23 and the candidate).'
+report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, nine on the wire 30 candidate, published edge.16 on wire 28 and separate release chains to wire 23 and the candidate).'

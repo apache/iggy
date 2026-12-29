@@ -131,7 +131,7 @@ Revision 27 includes the message batch in the identity of each `SendMessages` pr
 
 Revision 28 adds `GeoNote::Forget`, versioned geo notes and adoptions, replica markers for stores that clear stale bases and deletes that reset adopted positions, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and forgotten positions on geo links. Earlier builds cannot apply the new journal entries. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
 
-Revision 29 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 27 refuses both commands and cannot read the checkpoint of a shadow partition that dropped segments. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
+Revision 30 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 28 refuses both commands and cannot read the checkpoint of a shadow partition that dropped segments. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-30).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1717,7 +1717,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 29 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from revision 23, 26 or 27, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 30 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from revision 23, 26, 27 or 28, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-30).
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1729,7 +1729,7 @@ Registration, password changes and client-table receipts use the new replicated 
 
 A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
 
-Those clusters and revision 23, 26 and 27 clusters can also reuse them in a coordinated restart to revision 29. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26, 27 or 29.
+Those clusters and revision 23, 26, 27 and 28 clusters can also reuse them in a coordinated restart to revision 30. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26, 27, 28 or 30.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 
