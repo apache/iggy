@@ -2430,9 +2430,9 @@ The first shard of each node sweeps the fresh objects that this replica wrote.
 
 | Metric                            | Kind    | Meaning                                                                                                                                                                             |
 | --------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                                                                                                           |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep that settled listed. A held sweep leaves it unchanged.                                                                            |
 | `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                                                                        |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                                                                                                             |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one when that sweep settled. It grows when publication stops, but not while sweeps are held.                                                                      |
 | `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                                                                      |
 | `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                                                                               |
 | `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept for proofs, until a stored manifest lists their batches and those of their proof rows, for remote coverage, grace after a move or a failed read. |
@@ -2444,9 +2444,10 @@ The first shard of each node sweeps the fresh objects that this replica wrote.
 A sweep deletes nothing while a placing partition of this node is rebuilt, waits for a state
 transfer, recovers its storage after a restart, has yet to prove the log of a view it took, or is
 a learner copy during a move, since the copy still reads those objects or may still lack batches
-that name them. `fresh_sweeps_held` is then 1, and `fresh_objects` and
-`fresh_object_oldest_age_seconds` grow until the partition is back. A hold that lasts longer than
-the 10 minutes of grace is also logged as a warning.
+that name them. `fresh_sweeps_held` is then 1. Only a sweep that settles sets `fresh_objects`,
+`fresh_object_bytes` and `fresh_object_oldest_age_seconds`, so during a hold they keep the values
+of the last sweep that settled and stay flat while the bucket fills. Watch `fresh_sweeps_held` to
+see a hold. A hold that lasts longer than the 10 minutes of grace is also logged as a warning.
 
 A sweep keeps an object past its 10 minutes until the stored manifest of each partition of this
 node with batches or proof rows in it lists every batch the object holds or proves, because a
@@ -2553,6 +2554,8 @@ Alert on these first:
 - `fresh_upload_failures` or `fresh_sends_denied` that keep growing: producers are refused.
 - `partition_long_term_rewrite_lag_messages` or `fresh_object_oldest_age_seconds` that keep
   growing: publication stopped, and the window a destroyed cluster would lose grows with them.
+- `fresh_sweeps_held` at 1 for longer than 10 minutes: the sweeps delete no fresh object, and the
+  object gauges no longer move.
 - `partition_long_term_delayed_sends` that keeps growing: the rewrites fall behind and the
   producers of those partitions are slowed.
 - `partition_long_term_segments` near 65,536: the log stops taking segments when it is full.

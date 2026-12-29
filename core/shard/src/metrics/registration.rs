@@ -332,18 +332,20 @@ impl ShardMetrics {
     fn register_fresh_objects(&self, registry: &mut Registry) {
         registry.register(
             "fresh_objects",
-            "fresh objects of this replica that its last sweep listed; fewer than the store \
-             holds while fresh_listings_truncated is not zero",
+            "fresh objects of this replica that its last settled sweep listed, unchanged while \
+             fresh_sweeps_held is 1; fewer than the store holds while fresh_listings_truncated \
+             is not zero",
             self.fresh_objects.clone(),
         );
         registry.register(
             "fresh_object_bytes",
-            "bytes of the fresh objects of this replica in the object store",
+            "bytes of the fresh objects of this replica that its last settled sweep listed",
             self.fresh_object_bytes.clone(),
         );
         registry.register(
             "fresh_object_oldest_age_seconds",
-            "age of the oldest fresh object of this replica in the object store",
+            "age of the oldest fresh object of this replica when its last sweep settled, \
+             unchanged while fresh_sweeps_held is 1",
             self.fresh_object_oldest_age_seconds.clone(),
         );
         registry.register(
