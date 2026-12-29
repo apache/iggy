@@ -215,6 +215,14 @@ impl Link {
         }
     }
 
+    /// Drops any late-reply state held for an abandoned committing request.
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        match self {
+            Self::Mux(link) => link.forget_cancelled(request),
+            Self::Quic(link) => link.forget_cancelled(request),
+        }
+    }
+
     /// Fails every request that waits on the link.
     pub(crate) fn close(&self) {
         match self {

@@ -127,6 +127,8 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
+Revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revisions 13 through 23 and revision 26 reject partition write-ahead logs (WALs) that contain these sealed batches. To roll back, [restore the coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -318,8 +320,11 @@ it as 57, and C# throws
 its outcome is unknown, and the write can still commit. The body `id` 57
 (`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
 the cause. Read the state before writing again, because a resend is a new
-request that can apply twice. The Rust, C# and Java SDKs never resend such a
-write, and the Rust SDK reports it as 57.
+request that can apply twice. The Rust, C# and Java SDKs never resend such a write. The Rust SDK reports it
+as 57. For message sends, offset stores and offset deletes, the C# SDK throws
+`VsrRequestOutcomeUnknownException`. A C# metadata write can throw
+`IggyInvalidStatusCodeException` with status 57 (or -1 for a non-JSON 502 or
+504 proxy response).
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with
@@ -453,8 +458,9 @@ receipt still replays its original result, but a lost receipt cannot prevent
 another execution. NoAck and internal auto-commit polls retain their weaker
 completion contracts.
 
-Auto-commit polls are at-most-once: the owner can advance an offset before the
-gateway's final authorization check. If the session ends or permissions are
+An auto-commit poll can return messages before the offset replicates.
+After failover, the next primary can return those messages again.
+The owner can also advance an offset before the gateway's final authorization check. If the session ends or permissions are
 revoked during that return hop, the response is denied and the batch can be lost.
 
 Topics have an immutable `partition_resize_policy` creation option. The default,
@@ -1483,8 +1489,8 @@ streams and topics of a retired peer. See
 The primary of each partition of a geo topic publishes a manifest of the
 partition's segments in its cluster's store, under
 `<prefix>/meta/<stream_id>/<topic_id>/<partition_id>/<created_revision>/manifest.bin`.
-A shadow partition serves the segments that the last manifest it committed
-lists, at the peer's offsets.
+A shadow partition serves the segments in its last applied manifest at
+the peer's offsets.
 
 Every `[geo] manifest_poll_interval` (5 seconds by default), shard 0 of each
 node lists `<prefix>/meta/<stream_id>/` of each peer stream that a shadow
@@ -1494,14 +1500,17 @@ manifest differs from the one that the shadow partition committed, the shard
 that owns the partition reads the manifest. The partition's primary checks the manifest
 against what the partition holds and commits it through the partition's
 consensus. A command lists only the segments that changed, and a large
-catch-up takes several commands. Every replica applies the same commands, so
-every replica serves the same range, and a restart does not go back.
+catch-up takes several commands. A replica records an advancing manifest
+floor in its partition superblock before exposing the new range. Pending
+advances can share a write. After a restart, the replica can refuse polls
+with `TransientNotAccepted` until replay restores the manifest covering
+the recorded offset.
 
 The manifests are all that a node reads of a peer's partitions, apart from
 the segments that polls read: it reads none of the peer's fresh objects. A
-message reaches a shadow topic once the peer's rewrite put it in a long-term
-segment and stored the manifest, and this cluster listed and committed that
-manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
+message reaches a shadow topic after the peer publishes its segment and
+this cluster commits the manifest and records the new offset. See the
+[delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
@@ -1755,7 +1764,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 26 when connecting to peers. To move from revision 23, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-23-to-26) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 27 when connecting to peers. Follow the [coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1763,7 +1772,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 26.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 27.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 
@@ -1931,10 +1940,10 @@ cargo test -p integration -- cluster::partition_state_transfer::disk_io
 
 Deterministic simulator evidence applies to its recorded head, seed, plane,
 fault settings and enabled oracles. A run that never exercises an acceptance
-condition does not prove that condition. In-memory simulator partitions do not
-serve file-based partition state transfer; that path requires separate storage
-and integration coverage. Simulator convergence alone does not establish
-production disk, network or performance behavior.
+condition does not prove that condition. A partition transfer run needs an
+observed nonempty install and verification of the recovered data. Simulator
+convergence alone does not establish production disk, network or performance
+behavior.
 
 ## Systemd integration
 

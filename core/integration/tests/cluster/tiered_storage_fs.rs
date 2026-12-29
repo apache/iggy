@@ -426,14 +426,18 @@ async fn wait_for_eviction_on_every_node(
 
 /// Waits until `object_store_identity_verified` of each node is what
 /// `verified` gives for it.
-async fn wait_for_identity_checks(harness: &TestHarness, verified: [bool; NODES]) {
-    let mut sessions = Vec::with_capacity(NODES);
-    for node in 0..NODES {
+pub(super) async fn wait_for_identity_checks<const NODE_COUNT: usize>(
+    harness: &TestHarness,
+    verified: [bool; NODE_COUNT],
+) {
+    assert_eq!(harness.cluster_size(), NODE_COUNT);
+    let mut sessions = Vec::with_capacity(NODE_COUNT);
+    for node in 0..NODE_COUNT {
         sessions.push(HttpClient::login_root_no_redirect(node_url(harness, node)).await);
     }
     let deadline = Instant::now() + IDENTITY_DEADLINE;
     loop {
-        let mut observed = [false; NODES];
+        let mut observed = [false; NODE_COUNT];
         for (node, session) in sessions.iter().enumerate() {
             observed[node] = identity_verified(session).await;
         }

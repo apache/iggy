@@ -2176,6 +2176,10 @@ fn attach_checkpoint_floor(
     // Use direct journal accounting without requiring direct file I/O.
     receiver.set_disk_io(DiskIo::Direct);
     receiver
+        .io_active
+        .install_disk_io
+        .set(Some(DiskIo::Buffered));
+    receiver
         .log
         .journal()
         .inner

@@ -18,8 +18,10 @@
 //! The front of a recovered log: where it starts once boot serves it, and
 //! whether the chain file accounts for it.
 
+use std::collections::BTreeMap;
+
 use super::{PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment};
-use crate::segment_chain::{Chain, ChainRecord};
+use crate::segment_chain::{Chain, ChainRecord, SegmentRecord};
 use journal::partition_journal::SegmentPosition;
 
 /// Where the log starts once boot serves it: at the first planned segment,
@@ -71,4 +73,52 @@ pub(super) fn check_front(
         );
     }
     Ok(())
+}
+
+/// The segments whose latest live record is remote, by start offset.
+pub(super) fn remote_segments(chain: &Chain) -> BTreeMap<u64, SegmentRecord> {
+    chain
+        .remote_segments()
+        .into_iter()
+        .map(|segment| (segment.start_offset, segment))
+        .collect()
+}
+
+/// The remote segments whose `.log` is gone, which must be the front of the
+/// chain and end below the WAL checkpoint-cursor segment. A remote segment
+/// whose `.log` is still here is local: a crash cut its eviction short.
+pub(super) fn tiered_prefix(
+    identity: PartitionIdentity<'_>,
+    remote: &BTreeMap<u64, SegmentRecord>,
+    local_starts: &[u64],
+    checkpoint: Option<SegmentPosition>,
+) -> Result<Vec<SegmentRecord>, PartitionRecoveryError> {
+    let tiered: Vec<SegmentRecord> = remote
+        .values()
+        .filter(|segment| local_starts.binary_search(&segment.start_offset).is_err())
+        .copied()
+        .collect();
+    let Some(last) = tiered.last() else {
+        return Ok(tiered);
+    };
+    let local_start = local_starts.first().copied();
+    if local_start.is_none_or(|local_start| local_start < last.start_offset) {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::TieredOutsidePrefix {
+                tiered_start: last.start_offset,
+                local_start,
+            }),
+        );
+    }
+    if let Some(checkpoint) = checkpoint
+        && last.end_offset >= checkpoint.start_offset
+    {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::TieredAtCheckpoint {
+                tiered_start: last.start_offset,
+                checkpoint_start: checkpoint.start_offset,
+            }),
+        );
+    }
+    Ok(tiered)
 }

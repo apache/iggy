@@ -29,6 +29,7 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 
 use bytes::{Buf, Bytes};
@@ -42,7 +43,10 @@ use iggy_object_store::{
     PutMode, PutOptions, PutParts, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
     TierJobCancelled, TierJobClass, TierJobRequest, TierScopeToken, UserMetadata,
 };
-use server_common::disk_io::{DataFile, DiskIo};
+#[cfg(feature = "simulator")]
+use journal::durable_storage::DurableFile;
+use journal::durable_storage::{DurableStorage, OpenMode};
+use server_common::disk_io::DiskIo;
 use server_common::send_messages::decode_batch_slice;
 use tracing::warn;
 
@@ -51,6 +55,7 @@ use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
 use crate::segment_verify::{Divergence, log_divergence};
 use crate::state_transfer::ChunkHasher;
+use crate::{WalFile, WalStorage};
 
 /// Bytes of a file that one piece of a put body holds.
 const UPLOAD_PIECE_LEN: usize = 1 << 20;
@@ -148,6 +153,7 @@ pub trait SegmentUploader {
         &self,
         upload: SegmentUpload,
         scope: TierScopeToken,
+        storage: WalStorage,
     ) -> LocalBoxFuture<'static, UploadOutcome>;
 }
 
@@ -197,6 +203,7 @@ impl<E: TierExecutor> SegmentUploader for ExecutorUploader<E> {
         &self,
         upload: SegmentUpload,
         scope: TierScopeToken,
+        storage: WalStorage,
     ) -> LocalBoxFuture<'static, UploadOutcome> {
         let layout = self.layout.clone();
         let pace = self.pace.clone();
@@ -204,7 +211,7 @@ impl<E: TierExecutor> SegmentUploader for ExecutorUploader<E> {
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(upload.record.size);
         self.executor
             .submit(request, move |store| async move {
-                upload_segment_at(&*store, &layout, &upload, pace).await
+                upload_segment_at(&*store, &storage, &layout, &upload, pace).await
             })
             .boxed_local()
     }
@@ -221,11 +228,19 @@ pub async fn upload_segment<S: ObjectStore>(
     layout: &KeyLayout,
     upload: &SegmentUpload,
 ) -> Result<(), UploadError> {
-    upload_segment_at(store, layout, upload, None).await
+    upload_segment_at(
+        store,
+        &WalStorage::new(upload.disk_io),
+        layout,
+        upload,
+        None,
+    )
+    .await
 }
 
 async fn upload_segment_at<S: ObjectStore>(
     store: &S,
+    storage: &WalStorage,
     layout: &KeyLayout,
     upload: &SegmentUpload,
     pace: Option<Rc<dyn UploadPace>>,
@@ -239,6 +254,7 @@ async fn upload_segment_at<S: ObjectStore>(
     };
     upload_segment_under(
         store,
+        storage,
         upload,
         key(SegmentObject::Log),
         &key(SegmentObject::Index),
@@ -263,16 +279,21 @@ async fn upload_segment_at<S: ObjectStore>(
 /// under a key, and the store's own error otherwise.
 pub async fn upload_segment_under<S: ObjectStore>(
     store: &S,
+    storage: &WalStorage,
     upload: &SegmentUpload,
     log_key: String,
     index_key: &str,
     pace: Option<Rc<dyn UploadPace>>,
 ) -> Result<(), UploadError> {
     let record = &upload.record;
-    let index = DataFile::open(&upload.index_path, DiskIo::Buffered).await?;
+    let index = storage
+        .open(Path::new(&upload.index_path), OpenMode::Read)
+        .await?;
     let index_len = index.length().await?;
     let cursor = IndexCursor::open(index.clone(), index_len, record).await?;
-    let log = DataFile::open(&upload.log_path, upload.disk_io).await?;
+    let log = storage
+        .open_data(Path::new(&upload.log_path), OpenMode::Read)
+        .await?;
     let verdict = Rc::new(RefCell::new(None));
     let scan = checked_log_pieces(log, *record, cursor, pace, Rc::clone(&verdict));
     let scan = Rc::new(RefCell::new(Box::pin(scan.fuse())));
@@ -499,7 +520,7 @@ pub const fn is_whole_index(held: &ObjectMeta) -> bool {
 type IndexVerdict = Rc<RefCell<Option<Result<u32, UploadError>>>>;
 
 fn checked_log_pieces(
-    file: DataFile,
+    file: WalFile,
     record: SegmentRecord,
     index: IndexCursor,
     pace: Option<Rc<dyn UploadPace>>,
@@ -539,7 +560,7 @@ pub fn memory_body(bytes: &Bytes) -> PutBody {
 }
 
 /// The first `len` bytes of `file`, a piece at a time.
-fn pieces(file: DataFile, len: u64) -> impl Stream<Item = io::Result<Bytes>> + 'static {
+fn pieces(file: WalFile, len: u64) -> impl Stream<Item = io::Result<Bytes>> + 'static {
     futures::stream::try_unfold((file, 0_u64), move |(file, position)| async move {
         if position >= len {
             return Ok(None);
@@ -555,7 +576,7 @@ fn piece_len(left: u64) -> usize {
     usize::try_from(left).map_or(UPLOAD_PIECE_LEN, |left| left.min(UPLOAD_PIECE_LEN))
 }
 
-async fn read_piece(file: &DataFile, position: u64, len: usize) -> io::Result<Bytes> {
+async fn read_piece(file: &WalFile, position: u64, len: usize) -> io::Result<Bytes> {
     Ok(Bytes::from_owner(file.read_range(position, len).await?))
 }
 
@@ -572,7 +593,7 @@ struct LogCheck {
 impl LogCheck {
     async fn next_piece(
         &mut self,
-        file: &DataFile,
+        file: &WalFile,
         pace: Option<&dyn UploadPace>,
     ) -> Result<Option<Bytes>, UploadError> {
         let read = self.position + self.partial.len() as u64;
@@ -635,7 +656,7 @@ impl LogCheck {
 
 /// Read ahead a bounded number of sparse entries, regardless of the writer's stride.
 struct IndexCursor {
-    file: DataFile,
+    file: WalFile,
     len: u64,
     read: u64,
     window: Bytes,
@@ -644,7 +665,7 @@ struct IndexCursor {
 }
 
 impl IndexCursor {
-    async fn open(file: DataFile, len: u64, record: &SegmentRecord) -> Result<Self, UploadError> {
+    async fn open(file: WalFile, len: u64, record: &SegmentRecord) -> Result<Self, UploadError> {
         let fault = UploadError::MediaFault {
             start_offset: record.start_offset,
             reason: "its index does not describe it",

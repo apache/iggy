@@ -202,11 +202,9 @@ impl IggyClient {
         runtime().block_on(async move { inner.connect().await.map_err(to_php_exception) })
     }
 
-    /// Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
-    /// again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
-    /// fail, and nothing connects the client in the background. A poll with
-    /// `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
-    /// stays blocked across the reconnect until `abandonOperation()`.
+    /// Closes binary connections and clears the session. Call `connect()` to reconnect. Configured credentials can sign the client in again. Without them, call `loginUser()` explicitly. HTTP keeps its token. Repeated calls are safe.
+    ///
+    /// A binary `CommitPolicy::onRead()` poll interrupted by disconnect throws `FetchProgressUncertain` (14010). The closed link cannot deliver a late reply. The partition stays blocked across reconnects with `PartitionLaneBlocked` (14009) until `abandonOperation()` releases it.
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
@@ -505,10 +503,13 @@ impl IggyClient {
         cluster_mutation(self.inner.activate_release(&request))
     }
 
-    /// Replays an exact retained operation. A committed rejection raises its original error
-    /// and releases its lane; uncertainty keeps it retained. HTTP is unsupported.
-    /// A fetch progress block raises code 14010 without replay. Only explicit
-    /// abandonOperation releases it, accepting the unknown server outcome.
+    /// Replays a retained operation. A committed rejection raises its original error and releases
+    /// its lane. An uncertain operation stays retained. HTTP does not support replay.
+    ///
+    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+    /// the block. Otherwise `abandonOperation()` releases it without stopping the server request.
+    /// If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
+    ///
     /// Operation IDs use decimal strings to preserve the full unsigned 64-bit range.
     pub fn resolve_operation(
         &self,
@@ -533,7 +534,8 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    /// Releases a retained operation without claiming whether it committed.
+    /// Releases a retained operation without claiming whether it committed. If a definitive late
+    /// binary reply already released a fetch block, this throws `OperationNotRetained` (14008).
     pub fn abandon_operation(&self, operation_id: &str) -> PhpResult {
         let operation_id = operation_id_from_decimal(operation_id)?;
         runtime()
@@ -1323,9 +1325,11 @@ impl IggyClient {
     /// `consumer` polls as a standalone consumer, or as a member of the consumer group of that
     /// id when `group` is true, which reads only the partitions assigned to it.
     ///
-    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
-    /// because the server can still store the offset. The partition stays blocked, and the
-    /// next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
+    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010)
+    /// because the server may have stored the offset. Progress calls on that partition throw
+    /// `PartitionLaneBlocked` (14009) until a definitive late binary reply or
+    /// `abandonOperation()` releases the block. If the reply arrived first, abandonment throws
+    /// `OperationNotRetained` (14008).
     #[expect(
         clippy::too_many_arguments,
         reason = "the PHP method exposes these arguments separately"
@@ -2614,62 +2618,11 @@ mod tests {
         }
     }
 
+    // Only the loaded extension can construct IggyException. RawCommandTest checks both topic methods and the invalid geo mode there.
     #[test]
-    fn given_negative_duration_when_building_options_should_refuse_before_sending() {
-        let negative = long(-1);
-
-        let created = topic_create_options(
-            1,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("geo"),
-            None,
-            None,
-            None,
-            None,
-            Some(&negative),
-            None,
-            None,
-            None,
-            None,
-        );
-        let updated = topic_update_options(
-            None,
-            None,
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&negative),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        assert!(created.is_err());
-        assert!(updated.is_err());
+    fn given_a_negative_php_integer_when_reading_an_unsigned_duration_should_reject_it() {
+        assert_eq!(integer_or_decimal::<u64>(&long(-1)), None);
+        assert_eq!(integer_or_decimal::<u64>(&long(0)), Some(0));
     }
 
     #[test]
@@ -2698,7 +2651,7 @@ mod tests {
             .to_patch()
             .expect_err("a mode cannot be reset");
         assert_eq!(reset, IggyError::OptionNotResettable("geo_mode".to_owned()));
-        assert!(update(Vec::new(), Some("tiered")).is_err());
+        assert!(GeoMode::from_str("tiered").is_err());
     }
 
     fn vectors(section: &str) -> Vec<Value> {

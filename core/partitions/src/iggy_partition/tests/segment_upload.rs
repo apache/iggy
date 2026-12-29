@@ -76,6 +76,24 @@ fn flip_last_byte(path: &str) {
     std::fs::write(path, bytes).unwrap();
 }
 
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_an_injected_read_fault_when_uploading_a_healthy_segment_should_leave_the_store_empty()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (upload, scope, _) = partition.begin_segment_upload().unwrap();
+    let uploader = uploader(MemoryStore::new());
+    for path in [&upload.index_path, &upload.log_path] {
+        let storage = crate::WalStorage::Injected(Rc::new(FailingPathStorage(path.into())));
+        let result = uploader
+            .upload(upload.clone(), scope.clone(), storage)
+            .await;
+        assert!(matches!(result, Ok(Err(UploadError::Io(_)))), "{result:?}");
+        assert!(uploader.executor().store().is_empty());
+    }
+}
+
 #[compio::test]
 async fn given_direct_io_when_uploading_a_padded_sealed_segment_should_send_only_the_recorded_bytes()
  {
@@ -662,7 +680,9 @@ async fn given_a_primary_when_uploads_run_should_keep_one_in_flight_and_yield_ea
         partition.begin_segment_upload().is_none(),
         "one upload at a time"
     );
-    let outcome = uploader.upload(first.clone(), scope).await;
+    let outcome = uploader
+        .upload(first.clone(), scope, partition.storage())
+        .await;
     assert!(matches!(outcome, Ok(Ok(()))));
 
     let advance = partition
@@ -692,7 +712,9 @@ async fn given_an_upload_that_fails_when_it_finishes_should_offer_the_segment_ag
     let uploader = uploader(Refusing::default());
 
     let (first, scope, attempt) = partition.begin_segment_upload().unwrap();
-    let outcome = uploader.upload(first.clone(), scope).await;
+    let outcome = uploader
+        .upload(first.clone(), scope, partition.storage())
+        .await;
     assert!(matches!(&outcome, Ok(Err(failure)) if failure.is_transient()));
 
     assert_eq!(
@@ -720,7 +742,9 @@ async fn given_a_cancelled_upload_when_its_result_arrives_should_not_advance() {
     assert_eq!(local_starts(&partition), [0, 2]);
 
     // A job submitted under the cancelled scope does not end as an upload.
-    let outcome = uploader(MemoryStore::new()).upload(first, scope).await;
+    let outcome = uploader(MemoryStore::new())
+        .upload(first, scope, partition.storage())
+        .await;
     assert!(outcome.is_err());
 }
 
@@ -1193,7 +1217,7 @@ async fn given_an_upload_when_submitted_should_name_the_upload_class_and_the_seg
         layout(),
     );
 
-    let outcome = uploader.upload(first, scope).await;
+    let outcome = uploader.upload(first, scope, partition.storage()).await;
 
     assert!(matches!(outcome, Ok(Ok(()))));
     assert_eq!(
@@ -1240,7 +1264,9 @@ async fn given_a_pace_when_uploading_should_ask_it_for_each_byte_of_the_log_once
     let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
         .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
 
-    let outcome = uploader.upload(next.clone(), scope).await;
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
 
     assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
     let asked = pace.asked.take();
@@ -1269,7 +1295,9 @@ async fn given_direct_io_and_a_pace_when_uploading_should_pace_each_read_and_cac
     let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
         .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
 
-    let outcome = uploader.upload(next.clone(), scope).await;
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
 
     assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
     let asked = pace.asked.take();
@@ -1673,7 +1701,9 @@ async fn upload_every_segment(
     let mut advances = Vec::new();
     let mut op = 100;
     while let Some((next, scope, attempt)) = partition.begin_segment_upload() {
-        let outcome = uploader.upload(next.clone(), scope).await;
+        let outcome = uploader
+            .upload(next.clone(), scope, partition.storage())
+            .await;
         assert!(
             matches!(outcome, Ok(Ok(()))),
             "the upload of segment {} failed: {outcome:?}",

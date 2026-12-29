@@ -135,3 +135,57 @@ fn given_a_primary_that_probes_its_view_when_probed_should_not_answer() {
             .is_empty()
     );
 }
+
+/// A voter whose view is above the primary's refuses every `StartView` below
+/// it, so its probe moves the group. A prober that is the primary of its own
+/// view is probing, so it cannot lead that view, and the group goes one view
+/// further.
+#[test]
+fn given_a_probe_from_the_primary_of_a_newer_view_should_move_the_group_past_that_view() {
+    const PROBED_VIEW: u32 = 4;
+    let consensus = primary_with_suffix(7, 5);
+    assert_eq!(consensus.primary_index(PROBED_VIEW), PROBER);
+
+    let _: Vec<VsrAction> =
+        consensus.handle_request_start_view(PlaneKind::Metadata, &probe(PROBED_VIEW));
+
+    assert_eq!(
+        (consensus.status(), consensus.view()),
+        (Status::ViewChange, PROBED_VIEW + 1),
+        "replica {PROBER} probes view {PROBED_VIEW}, which it would lead"
+    );
+}
+
+/// A probe of another configuration names a member index of another roster,
+/// so it cannot move the group, whatever view it carries.
+#[test]
+fn given_a_probe_of_another_configuration_from_a_newer_view_should_answer_without_moving_the_group()
+{
+    let consensus = primary_with_suffix(7, 5);
+    consensus.configuration_epoch.set(2);
+    let mut older = probe(2);
+    older.configuration_epoch = 1;
+
+    let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &older);
+
+    assert!(
+        matches!(&actions[..], [VsrAction::SendStartView { view: 0, .. }]),
+        "{actions:?}"
+    );
+    assert_eq!((consensus.status(), consensus.view()), (Status::Normal, 0));
+}
+
+/// A learner pull, which a voter of an older configuration also sends, gets
+/// the `StartView` of the current view and never moves the group.
+#[test]
+fn given_a_learner_pull_from_a_newer_view_should_answer_without_moving_the_group() {
+    let consensus = primary_with_suffix(7, 5);
+
+    let answer = consensus.learner_start_view(&probe(2));
+
+    assert!(
+        matches!(answer, Some(VsrAction::SendStartView { view: 0, .. })),
+        "{answer:?}"
+    );
+    assert_eq!((consensus.status(), consensus.view()), (Status::Normal, 0));
+}
