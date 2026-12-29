@@ -160,7 +160,7 @@ public class UsersTcpClient implements UsersClient {
 
         log.debug("Logging in user: {}", username);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.User.LOGIN.getValue(), payload, deadline), response -> {
                     try {
                         var userId = response.readUnsignedIntLE();
@@ -178,7 +178,7 @@ public class UsersTcpClient implements UsersClient {
 
         log.debug("Logging out");
 
-        return AsyncTcpConnection.mapResponse(connection().send(CommandCode.User.LOGOUT, payload), response -> {
+        return TcpConnectionSupport.mapResponse(connection().send(CommandCode.User.LOGOUT, payload), response -> {
             response.release();
             forgetLogin.run();
             log.debug("Logged out successfully");

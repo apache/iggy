@@ -117,6 +117,96 @@ async fn given_a_tiered_partition_when_segments_seal_should_record_the_hash_of_e
     assert!(!chain.torn_tail);
 }
 
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_failed_directory_sync_when_retention_continues_should_keep_both_trim_records() {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let first = partition.log.segments()[0].end_offset;
+    let second = partition.log.segments()[1].end_offset;
+    let mut expected = super::eviction::chain_records(directory.path()).await;
+    expected.extend([
+        ChainRecord::TrimPoint(first),
+        ChainRecord::TrimPoint(second),
+    ]);
+    let first_log = directory.path().join(format!("{:020}.log", 0));
+    assert!(first_log.is_file());
+    let config = repair_config();
+    Box::pin(partition.remove_sealed_segments_up_to(second)).await;
+    let crate::PartitionIoStep::Ready(plan) = Box::pin(partition.resume_io(&config)).await else {
+        panic!("retention must schedule the first segment removal");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    let storage = crate::WalStorage::Injected(Rc::new(FailingPathStorage(directory.path().into())));
+    let result = Box::pin(
+        captured
+            .job
+            .execute_with_storage(&storage, partition.consensus().message_bus()),
+    )
+    .await;
+    assert!(!first_log.exists());
+    assert!(matches!(
+        result,
+        crate::PartitionIoResult::Retention(crate::io::RetentionIoResult::LogPending)
+    ));
+    partition.accept_io(captured.identity, result).unwrap();
+    if let Some(gate) = captured.gate {
+        gate.release();
+    }
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.chain_trim_point(), Some(first));
+
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let clock = partition.consensus.tick_clock();
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.chain_trim_point(), Some(second));
+    assert_eq!(
+        super::eviction::chain_records(directory.path()).await,
+        expected
+    );
+}
+
+#[compio::test]
+async fn given_failed_trim_append_when_retaining_should_leave_the_segment_on_disk() {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let job = partition.capture_segment_removal().unwrap();
+    std::fs::remove_file(chain_path(&directory.path().to_string_lossy())).unwrap();
+    let result = Box::pin(job.execute(&partition.storage())).await;
+    assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
+    assert_eq!(
+        partition.accept_segment_removal(result),
+        Err(IggyError::CannotWriteToFile)
+    );
+    assert!(directory.path().join(format!("{:020}.log", 0)).is_file());
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_failed_directory_sync_when_removing_a_segment_should_fail_only_unbacked_installs() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = crate::WalStorage::Injected(Rc::new(FailingPathStorage(directory.path().into())));
+    let log = directory.path().join(format!("{:020}.log", 0));
+    for (has_backup, expected) in [(true, Ok(())), (false, Err(IggyError::CannotSyncFile))] {
+        std::fs::write(&log, b"segment").unwrap();
+        let job: crate::PartitionIoJob = crate::PartitionIoJob::RemoveSegment {
+            namespace: IggyNamespace::new(1, 1, 0),
+            log: Some(log.to_str().unwrap().into()),
+            has_backup,
+        };
+        let crate::PartitionIoResult::SegmentRemoved(result) =
+            Box::pin(job.execute_with_storage(&storage, &crate::read_runtime::CompioRuntime)).await
+        else {
+            panic!("expected a segment removal result");
+        };
+        assert_eq!(result, expected);
+        assert!(!log.exists());
+    }
+}
+
 /// The production path: the WAL writes the bodies at prepare time, and the
 /// materialization only hashes them.
 #[compio::test]

@@ -222,7 +222,8 @@ impl IggyConsumerBuilder {
     }
 
     /// Sets how long `shutdown()` waits for the stores of `CommitPolicy::Auto` before the reader
-    /// closes. 5 seconds by default.
+    /// closes. 5 seconds by default. Zero skips that wait, and a non-zero timeout returns the
+    /// drain failure from `shutdown()` after abandoning any uncertain store.
     #[must_use]
     pub fn offset_drain_timeout(self, timeout: IggyDuration) -> Self {
         Self {
