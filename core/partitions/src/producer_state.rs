@@ -24,6 +24,7 @@
 //! Every replica records a committed batch in op order, so the tables agree.
 
 use iggy_binary_protocol::batch::{BatchHeader, BatchProducer};
+use iggy_common::IggyError;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Batches each producer keeps.
@@ -97,6 +98,10 @@ pub(crate) struct StampedBatch {
     pub base_offset: u64,
     pub timestamp: u64,
 }
+
+/// The batches of idempotent producers in the uncommitted prepares of a
+/// partition, by producer, each in op order.
+pub(crate) type UncommittedBatches = BTreeMap<u64, Vec<StampedBatch>>;
 
 /// The committed state of one producer with its uncommitted batches folded
 /// in as the primary reads them, in op order, so the check of a batch needs
@@ -357,9 +362,13 @@ impl InFlightProducer {
 #[derive(Debug, Clone)]
 pub struct SendForecast {
     next_offset: u64,
-    /// The producers of the sends folded in so far, each `None` while this
-    /// replica cannot read its uncommitted batches, which refuses its sends.
-    producers: BTreeMap<u64, Option<InFlightProducer>>,
+    /// The producers of the sends folded in so far.
+    producers: BTreeMap<u64, InFlightProducer>,
+    /// The uncommitted batches of the partition, read for the first send of
+    /// an idempotent producer and kept for the others. An error while this
+    /// replica cannot read one of the uncommitted prepares, which refuses
+    /// every such send.
+    uncommitted: Option<Result<UncommittedBatches, IggyError>>,
 }
 
 impl SendForecast {
@@ -368,6 +377,7 @@ impl SendForecast {
         Self {
             next_offset,
             producers: BTreeMap::new(),
+            uncommitted: None,
         }
     }
 
@@ -379,21 +389,27 @@ impl SendForecast {
     }
 
     /// Fold in `batch`, the send that the partition prepares next.
-    /// `in_flight` reads the state of a producer that no send folded in so
-    /// far had.
+    /// `committed` holds the committed state of the producers, and
+    /// `uncommitted` reads the batches of the uncommitted prepares, which the
+    /// forecast does at most once.
     pub(crate) fn take(
         &mut self,
         batch: &BatchHeader,
-        in_flight: impl FnOnce(u64) -> Option<InFlightProducer>,
+        committed: &ProducerTable,
+        uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
     ) {
         if let Some(producer) = batch.producer {
-            let Some(state) = self
-                .producers
-                .entry(producer.producer_id())
-                .or_insert_with(|| in_flight(producer.producer_id()))
-            else {
+            let producer_id = producer.producer_id();
+            let Ok(by_producer) = self.uncommitted.get_or_insert_with(uncommitted) else {
                 return;
             };
+            let state = self.producers.entry(producer_id).or_insert_with(|| {
+                let mut state = committed.in_flight(producer_id);
+                for batch in by_producer.get(&producer_id).into_iter().flatten() {
+                    state.record(batch);
+                }
+                state
+            });
             if state.admit(producer, batch.message_count) != ProducerAdmission::Append {
                 return;
             }
@@ -699,28 +715,85 @@ mod tests {
         );
     }
 
+    fn forecast_batch(producer: Option<BatchProducer>, message_count: u32) -> BatchHeader {
+        BatchHeader {
+            producer,
+            ..BatchHeader::new(1, 0, 0, message_count)
+        }
+    }
+
     #[test]
     fn given_queued_sends_when_one_skips_its_producers_next_batch_should_leave_its_offsets_to_the_next()
      {
         let table = table(&[stamped(0, 0, 2, 100)]);
-        let batch = |producer: Option<BatchProducer>, message_count| BatchHeader {
-            producer,
-            ..BatchHeader::new(1, 0, 0, message_count)
-        };
         let mut forecast = SendForecast::starting_at(102);
-        let mut take = |producer, message_count, unread: bool| {
-            forecast.take(&batch(producer, message_count), |id| {
-                (!unread).then(|| table.in_flight(id))
+        let mut take = |producer, message_count| {
+            forecast.take(&forecast_batch(producer, message_count), &table, || {
+                Ok(UncommittedBatches::new())
             });
             forecast.next_offset()
         };
 
-        assert_eq!(take(Some(producer(0, 2)), 3, false), 105, "the next one");
-        assert_eq!(take(Some(producer(0, 9)), 4, false), 105, "a gap");
-        assert_eq!(take(Some(producer(0, 2)), 3, false), 105, "a copy");
-        assert_eq!(take(None, 5, false), 110, "no producer");
-        assert_eq!(take(Some(producer(0, 5)), 1, false), 111, "the one after");
-        let unread = Some(BatchProducer::new(7, 0, 0).unwrap());
-        assert_eq!(take(unread, 1, true), 111, "unread uncommitted batches");
+        assert_eq!(take(Some(producer(0, 2)), 3), 105, "the next one");
+        assert_eq!(take(Some(producer(0, 9)), 4), 105, "a gap");
+        assert_eq!(take(Some(producer(0, 2)), 3), 105, "a copy");
+        assert_eq!(take(None, 5), 110, "no producer");
+        assert_eq!(take(Some(producer(0, 5)), 1), 111, "the one after");
+    }
+
+    #[test]
+    fn given_an_unreadable_uncommitted_prepare_when_forecasting_should_give_no_producer_batch_offsets()
+     {
+        let table = ProducerTable::default();
+        let mut forecast = SendForecast::starting_at(7);
+        let unread = || Err(IggyError::TransientNotAccepted);
+
+        forecast.take(&forecast_batch(Some(producer(0, 0)), 1), &table, unread);
+        assert_eq!(forecast.next_offset(), 7);
+        forecast.take(&forecast_batch(None, 2), &table, unread);
+        assert_eq!(forecast.next_offset(), 9, "a batch of no producer");
+    }
+
+    #[test]
+    fn given_sends_of_many_producers_when_forecasting_should_read_the_uncommitted_batches_once() {
+        let other = |base_sequence| BatchProducer::new(PRODUCER_ID + 1, 0, base_sequence).unwrap();
+        let table = ProducerTable::default();
+        let reads = std::cell::Cell::new(0);
+        let uncommitted = || {
+            reads.set(reads.get() + 1);
+            Ok(UncommittedBatches::from([
+                (PRODUCER_ID, vec![stamped(0, 0, 2, 10)]),
+                (
+                    PRODUCER_ID + 1,
+                    vec![StampedBatch {
+                        producer: other(0),
+                        message_count: 1,
+                        base_offset: 12,
+                        timestamp: 12,
+                    }],
+                ),
+            ]))
+        };
+        let mut forecast = SendForecast::starting_at(13);
+
+        for (producer, message_count) in [
+            (producer(0, 2), 3),
+            (other(1), 1),
+            (producer(0, 5), 1),
+            (other(0), 1),
+        ] {
+            forecast.take(
+                &forecast_batch(Some(producer), message_count),
+                &table,
+                uncommitted,
+            );
+        }
+
+        assert_eq!(reads.get(), 1);
+        assert_eq!(
+            forecast.next_offset(),
+            18,
+            "each producer folds in its own uncommitted batches, and the copy takes none"
+        );
     }
 }

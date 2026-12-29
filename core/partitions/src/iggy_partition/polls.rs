@@ -23,7 +23,9 @@ use crate::PollingConsumer;
 use crate::consumer_offset_capacity::ConsumerOffsetCapacityError;
 use crate::journal::HeldSend;
 use crate::poll_plan::PollReadResult;
-use crate::producer_state::{InFlightProducer, ProducerAdmission, SendForecast, StampedBatch};
+use crate::producer_state::{
+    InFlightProducer, ProducerAdmission, SendForecast, StampedBatch, UncommittedBatches,
+};
 use consensus::client_table::CachedReply;
 use consensus::{
     AutoCommitRequestContext, Consensus, LocalRequestOrder, PlaneKind, Project, Sequencer,
@@ -668,47 +670,58 @@ where
     /// Fold `batch`, the header of a send that reaches the partition after
     /// the sends of `forecast`, into it.
     pub fn forecast_send(&self, forecast: &mut SendForecast, batch: &BatchHeader) {
-        forecast.take(batch, |producer_id| {
-            self.in_flight_producer(producer_id).ok()
-        });
+        forecast.take(batch, &self.producers, || self.uncommitted_batches());
     }
 
     /// The committed state of `producer_id` with its uncommitted batches
     /// folded in, in op order.
     fn in_flight_producer(&self, producer_id: u64) -> Result<InFlightProducer, IggyError> {
         let mut in_flight = self.producers.in_flight(producer_id);
-        for op in self.consensus.commit_min().saturating_add(1)
-            ..=self.consensus.sequencer().current_sequence()
-        {
-            if let Some(uncommitted) = self.uncommitted_batch_of(producer_id, op)? {
-                in_flight.record(&uncommitted);
+        for batch in self.uncommitted_producer_batches() {
+            let batch = batch?;
+            if batch.producer.producer_id() == producer_id {
+                in_flight.record(&batch);
             }
         }
         Ok(in_flight)
     }
 
-    /// The batch of `producer_id` in the uncommitted prepare `op`, read where
-    /// the journal holds it. A prepare this replica cannot read leaves the
-    /// answer unknown, so the sender is told to retry.
-    fn uncommitted_batch_of(
+    /// The batches of idempotent producers in the uncommitted prepares, read
+    /// once and grouped by producer, so a forecast over many producers
+    /// decodes each prepare once.
+    fn uncommitted_batches(&self) -> Result<UncommittedBatches, IggyError> {
+        let mut by_producer = UncommittedBatches::new();
+        for batch in self.uncommitted_producer_batches() {
+            let batch = batch?;
+            by_producer
+                .entry(batch.producer.producer_id())
+                .or_default()
+                .push(batch);
+        }
+        Ok(by_producer)
+    }
+
+    /// The batches of idempotent producers in the uncommitted prepares, in op
+    /// order, each read where the journal holds it. A prepare this replica
+    /// cannot read leaves the answer unknown, so the sender is told to retry.
+    fn uncommitted_producer_batches(
         &self,
-        producer_id: u64,
-        op: u64,
-    ) -> Result<Option<StampedBatch>, IggyError> {
-        let batch = match self.log.journal().inner.held_send(op) {
-            Some(HeldSend::Batch(batch)) => batch,
-            Some(HeldSend::Other) => return Ok(None),
-            Some(HeldSend::Unreadable) | None => return Err(IggyError::TransientNotAccepted),
-        };
-        Ok(batch
-            .producer
-            .filter(|producer| producer.producer_id() == producer_id)
-            .map(|producer| StampedBatch {
-                producer,
-                message_count: batch.message_count,
-                base_offset: batch.base_offset,
-                timestamp: batch.base_timestamp,
-            }))
+    ) -> impl Iterator<Item = Result<StampedBatch, IggyError>> + '_ {
+        let journal = &self.log.journal().inner;
+        (self.consensus.commit_min().saturating_add(1)
+            ..=self.consensus.sequencer().current_sequence())
+            .filter_map(move |op| match journal.held_send(op) {
+                Some(HeldSend::Batch(batch)) => batch.producer.map(|producer| {
+                    Ok(StampedBatch {
+                        producer,
+                        message_count: batch.message_count,
+                        base_offset: batch.base_offset,
+                        timestamp: batch.base_timestamp,
+                    })
+                }),
+                Some(HeldSend::Other) => None,
+                Some(HeldSend::Unreadable) | None => Some(Err(IggyError::TransientNotAccepted)),
+            })
     }
 
     pub(crate) fn local_request_must_queue(&self) -> bool {
