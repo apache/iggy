@@ -743,18 +743,21 @@ files aside and rejoins by state transfer. Each shard exports
 
 A node that finds the chain file refuses the partition the same way when the
 front starts more than one offset above the chain's trim point, or above a
-segment that the chain records as sealed. The front is the first `.log`, or,
-with no `.log` left, the offset after the WAL checkpoint, where boot starts
-the active segment. Retention raises the trim point, and an eviction records
-the segment as remote, before either unlinks a `.log`, so such a front left
-the disk some other way. A new chain file holds the trim point of the front
-from its first write, so a replicated partition with such history whose
-chain file records no trim point is refused too when its front starts above
-the first offset that the committed truncation kept. The one exception is a first `.log` whose
-first batch marks a gap that starts at or below that offset: a linked log can
-start after a gap, and a chain file that an older release created records no
-trim point for it. A partition with one replica serves such a front, as it
-does when its chain file is lost.
+segment that the chain records as sealed. The front is the first segment boot
+recovers, and a segment that an eviction left in the store counts, so a
+remote segment from offset 0 makes 0 the front even when the first `.log`
+starts at 3. With no segment at all, the front is the offset after the WAL
+checkpoint, where boot starts the active segment. Retention raises the trim
+point, and an eviction records the segment as remote, before either unlinks a
+`.log`, so a front above them left the disk some other way. A new chain file
+holds the trim point of the front from its first write, so a replicated
+partition with such history whose chain file records no trim point is refused
+too when its front starts above the first offset that the committed
+truncation kept. The one exception is a first `.log` whose first batch marks
+a gap that starts at or below that offset: a linked log can start after a
+gap, and a chain file that an older release created records no trim point for
+it. A partition with one replica serves such a front, as it does when its
+chain file is lost.
 
 Nothing compares a replica's front with the other replicas when its topic
 turns tiering on. A replica that lost its first segments before then starts
