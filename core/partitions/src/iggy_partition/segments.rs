@@ -554,6 +554,16 @@ where
         )
     }
 
+    /// Whether a staged consumer offset store counts in
+    /// [`Self::staged_offset_barrier`]. It may not apply, since a view change
+    /// can discard it, and a later store can move its consumer on.
+    #[must_use]
+    pub fn stages_consumer_offset_stores(&self) -> bool {
+        self.pending_consumer_offset_commits
+            .values()
+            .any(|pending| pending.barrier_offset().is_some())
+    }
+
     /// Time-expiry plus size-retention in one pass, for a partition that is not
     /// tiered and holds whole batches: remove the leading sealed
     /// segments that have expired or that push the partition's SEALED bytes

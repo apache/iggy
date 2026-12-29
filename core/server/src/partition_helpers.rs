@@ -1610,7 +1610,8 @@ fn report_skipped_offsets(
     };
     *skipped = partition
         .staged_offset_barrier()
-        .skipped_before(partition.first_retained_offset());
+        .skipped_before(partition.first_retained_offset())
+        .map(|offsets| offsets.possibly(partition.stages_consumer_offset_stores()));
     if let Some(skipped) = skipped {
         error!(
             stream_id = namespace.stream_id(),
@@ -1618,6 +1619,7 @@ fn report_skipped_offsets(
             partition_id = namespace.partition_id(),
             barrier = skipped.barrier,
             resume = skipped.resume,
+            possible = skipped.possible,
             "the partition lost its segment chain: {skipped}"
         );
     }

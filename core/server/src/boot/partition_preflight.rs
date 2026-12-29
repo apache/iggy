@@ -693,6 +693,7 @@ impl Preflight<'_> {
             .chain(segments.repairs.iter().map(ToString::to_string))
             .chain(chain)
             .chain(clamps)
+            .chain(unloaded_offsets_hold(*runtime, &offsets))
             .collect();
         Ok(if changes.is_empty() {
             Verdict::Intact(figures)
@@ -756,6 +757,13 @@ impl Preflight<'_> {
         let barrier = offsets
             .consumer_barrier()
             .lowered_by(wal.staged_offset_floor);
+        // A store past the checkpoint can be discarded by a view change, or
+        // followed by one that moves the consumer on, so it may not apply.
+        let skipped_before = |resume| {
+            barrier
+                .skipped_before(resume)
+                .map(|skipped| skipped.possibly(wal.staged_offset_floor.is_some()))
+        };
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
@@ -768,13 +776,13 @@ impl Preflight<'_> {
             ChainLoss::Fresh => {
                 return Ok(local
                     .front
-                    .and_then(|front| barrier.skipped_before(front))
+                    .and_then(skipped_before)
                     .map(|skipped| format!("start a new remote.chain: {skipped}")));
             }
             ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
-        let least_skipped = barrier.skipped_before(local.first_kept());
+        let least_skipped = skipped_before(local.first_kept());
         let Some((store, layout)) = &self.store else {
             return Err(RefusalReason::StoreUnverified {
                 skipped: least_skipped,
@@ -840,7 +848,7 @@ impl Preflight<'_> {
         let resume = rebuilt
             .trim_point
             .map_or(0, |trim_point| trim_point.saturating_add(1));
-        Ok(Some(match barrier.skipped_before(resume) {
+        Ok(Some(match skipped_before(resume) {
             Some(skipped) => format!("{summary}: {skipped}"),
             None => summary,
         }))
@@ -895,6 +903,36 @@ impl Preflight<'_> {
             },
         }
     }
+}
+
+/// What boot keeps of a tiered copy that holds every delete of its stored
+/// segment objects: the offset files of consumers and consumer groups that
+/// do not load. `None` while every file loads, or the topic keeps no chain.
+/// The hold lasts whatever the chain is, so a copy with a valid one is not
+/// counted intact either.
+fn unloaded_offsets_hold(
+    runtime: TopicRuntimeOptions,
+    offsets: &OffsetsInspection,
+) -> Option<String> {
+    if !keeps_chain(runtime) {
+        return None;
+    }
+    let holders: Vec<String> = [
+        ("consumers", &offsets.unloaded_consumers),
+        ("consumer groups", &offsets.unloaded_groups),
+    ]
+    .into_iter()
+    .filter(|(_, ids)| !ids.is_empty())
+    .map(|(kind, ids)| format!("{kind} {ids:?}"))
+    .collect();
+    (!holders.is_empty()).then(|| {
+        format!(
+            "keep the offset files of {}, which do not load: the primary deletes no stored \
+             segment object of the partition and serves no state transfer of it until each of \
+             them stores or deletes its offset",
+            holders.join(" and ")
+        )
+    })
 }
 
 impl PartitionsReport {
@@ -1096,7 +1134,7 @@ mod tests {
     use crate::partition_helpers::partition_initialization_path;
     use crate::partition_helpers::tests::barrier_chains::{
         BARRIER, CONSUMER, PASSED, consumer_offset_path, evict_the_kept_segments,
-        store_offset_past_the_checkpoint,
+        store_offset_past_the_checkpoint, write_the_segments,
     };
     use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
@@ -1109,7 +1147,8 @@ mod tests {
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
     use metadata::stm::stream::Partition;
-    use partitions::{CREATED_REVISION_FILE, write_revision_record};
+    use partitions::segment_chain::create_chain;
+    use partitions::{CREATED_REVISION_FILE, object_prefix, write_revision_record};
     use server_common::Message;
     use server_common::sharding::IggyNamespace;
     use std::fs;
@@ -1598,8 +1637,10 @@ mod tests {
 
     /// As above, with the offset file of the consumer at 5 and a store past
     /// the checkpoint of the WAL that rewinds it to 1, which boot replays.
+    /// A view change can discard that store, and a later one can move the
+    /// consumer on, so the skip is only possible.
     #[compio::test]
-    async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_the_skipped_offsets()
+    async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_a_possible_skip()
      {
         let root = tempfile::tempdir().unwrap();
         let config = solo_config(&root);
@@ -1615,7 +1656,39 @@ mod tests {
         assert!(
             changes
                 .iter()
-                .any(|change| change.contains("skips the offsets 2 to 5")),
+                .any(|change| change.contains("may skip the offsets 2 to 5")),
+            "{changes:?}"
+        );
+    }
+
+    /// The chain of the sole copy is intact, and the offset file of a
+    /// consumer does not load. Boot keeps the file, and while it is there
+    /// the primary deletes no stored object of the partition.
+    #[compio::test]
+    async fn given_a_tiered_copy_with_its_chain_when_an_offset_file_does_not_load_should_report_the_hold()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(write_the_segments(&config, 1)).await;
+        create_chain(
+            &config.get_partition_path(1, 1, 0),
+            &object_prefix(IggyNamespace::new(1, 1, 0), 0),
+        )
+        .await
+        .unwrap();
+        let mut record = partitions::offset_storage::encode_offset_record(1);
+        record[0] ^= 1;
+        fs::write(consumer_offset_path(&config, 9), record).unwrap();
+
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 0)).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes.iter().any(|change| change
+                .contains("keep the offset files of consumers [9], which do not load")),
             "{changes:?}"
         );
     }
