@@ -451,7 +451,8 @@ async fn given_a_staged_send_when_its_partition_opens_a_cut_before_the_window_cl
 }
 
 /// The sends of a partition that stops taking requests are answered while
-/// their object still uploads, not when the store answers at last.
+/// their object still uploads, not when the store answers at last. The
+/// object holds their messages until then, so their bytes count until then.
 #[compio::test]
 async fn given_a_partition_that_stops_taking_requests_when_its_sends_wait_for_an_upload_should_answer_them()
  {
@@ -464,6 +465,7 @@ async fn given_a_partition_that_stops_taking_requests_when_its_sends_wait_for_an
         let answer = submit_send(&owner, 1, 100);
         until(&owner, |_| uploader.started() == 1).await;
         assert!(answer.is_empty());
+        let held = owner.fresh_pending_bytes(namespace());
 
         owner
             .plane
@@ -476,7 +478,12 @@ async fn given_a_partition_that_stops_taking_requests_when_its_sends_wait_for_an
         assert!(answer.try_recv().unwrap().is_some());
         let (_, denied, in_flight, staged) = owner.metrics().fresh_load_value();
         assert_eq!((denied, in_flight, staged), (1, 1, 0));
-        assert_eq!(owner.fresh_pending_bytes(namespace()), (0, 0));
+        assert_eq!(owner.fresh_pending_bytes(namespace()), held);
+        uploader.settle(0, true);
+        until(&owner, |owner| {
+            owner.fresh_pending_bytes(namespace()) == (0, 0)
+        })
+        .await;
     })
     .await;
 

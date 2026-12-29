@@ -492,6 +492,72 @@ async fn given_a_send_staged_in_an_earlier_view_when_a_send_of_the_new_view_arri
     assert_eq!(prepared(&owner, stuck), 1);
 }
 
+/// A send waits for its upload while its partition leads view 0, and the
+/// partition leads view 2. A send of that view comes while the upload still
+/// runs, and the send of view 0 is answered as not accepted. The object that
+/// holds its messages stays in memory until its upload ends, so its bytes
+/// count against the cap of the shard and the share of the partition until
+/// then.
+#[compio::test]
+async fn given_a_send_of_an_earlier_view_refused_while_its_object_uploads_when_sends_come_should_count_its_bytes_until_the_upload_ends()
+ {
+    const RETURN_VIEW: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 2);
+    let stuck = place_stuck_partition(&owner);
+    switch_partition(&owner, stuck, true);
+
+    pumped(&owner, async {
+        until(&owner, |owner| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&stuck)
+                .unwrap()
+                .takes_placed_sends()
+        })
+        .await;
+        let earlier = submit_send_to(&owner, stuck, 1, 100);
+        until(&owner, |_| uploader.started() == 1).await;
+        let one_send = owner.fresh_pending_bytes(stuck);
+        assert!(one_send.0 > 0);
+
+        lead_again(&owner, stuck, RETURN_VIEW).await;
+        let request = sized_send_request(stuck, 2, 100);
+        assert_eq!(owner.route_send(request.header()), SendRoute::Place);
+        assert!(not_accepted(&earlier));
+        assert_eq!(
+            owner.fresh_pending_bytes(stuck),
+            one_send,
+            "the object of the refused send still uploads"
+        );
+        let (reply, later) = channel(1);
+        assert!(!owner.offer_routed_fresh_send(request, reply, None));
+        until(&owner, |_| uploader.started() == 2).await;
+        assert_eq!(
+            owner.fresh_pending_bytes(stuck),
+            (2 * one_send.0, 2 * one_send.1)
+        );
+
+        uploader.settle(0, true);
+        until(&owner, |owner| owner.fresh_pending_bytes(stuck) == one_send).await;
+        uploader.settle(1, true);
+        until(&owner, |owner| {
+            prepared(owner, stuck) == 1 && owner.fresh_pending_bytes(stuck) == (0, 0)
+        })
+        .await;
+        assert!(
+            later.is_empty(),
+            "the send of view {RETURN_VIEW} waits to commit"
+        );
+    })
+    .await;
+}
+
 /// A send waits in the open window while its partition leads view 0, and
 /// the partition leads view 2 before the window is sealed. The send never
 /// goes to its partition, so the object must not hold it: sealed under view
@@ -1208,8 +1274,10 @@ async fn assert_staged_refusals(first_error: IggyError) {
             Some(attachment)
         ));
         until(&owner, |_| uploader.started() == 1).await;
+        let first_bytes = owner.fresh_pending_bytes_total();
         let second = submit_send(&owner, 2, 100);
         until(&owner, |_| uploader.started() == 2).await;
+        let second_bytes = owner.fresh_pending_bytes_total() - first_bytes;
         if first_error == IggyError::StaleClient {
             assert!(metadata.client_table.borrow_mut().end_session(1, 0, 1, 2));
         } else {
@@ -1223,10 +1291,15 @@ async fn assert_staged_refusals(first_error: IggyError) {
             "the second claim must be refused before its upload finishes"
         );
         assert!(not_accepted(&second));
-        assert_eq!(owner.fresh_pending_bytes_total(), 0);
+        assert_eq!(
+            owner.fresh_pending_bytes_total(),
+            second_bytes,
+            "the object of the second send still uploads"
+        );
         assert!(owner.fresh_writes.unanswered_sends().borrow().is_empty());
         uploader.settle(1, true);
         until(&owner, |owner| owner.metrics().fresh_load_value().2 == 0).await;
+        assert_eq!(owner.fresh_pending_bytes_total(), 0);
         assert_eq!(committed_end(&owner), 0);
         assert_eq!(owner.metrics().fresh_load_value().1, 2);
     })

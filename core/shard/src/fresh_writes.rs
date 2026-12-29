@@ -355,6 +355,11 @@ struct ClosedObject {
     running: Option<TierScope>,
     /// When the next attempt starts, after one that failed.
     retry_at: Option<u64>,
+    /// Bytes of the messages of the sends of each partition that were
+    /// answered while the object holds them. They count against the cap of
+    /// the shard and the share of the partition until the object is taken
+    /// out.
+    answered_bytes: BTreeMap<IggyNamespace, u64>,
 }
 
 /// Where the sealing of one partition stands, in one view of one of its
@@ -699,6 +704,14 @@ impl FreshWrites {
             .borrow_mut()
             .entry(namespace)
             .or_default() += bytes;
+    }
+
+    /// Take `bytes` of a send of `namespace` out of the cap of the shard and
+    /// the share of its partition.
+    fn release_bytes(&self, namespace: IggyNamespace, bytes: u64) {
+        self.pending_bytes
+            .set(self.pending_bytes.get().saturating_sub(bytes));
+        self.release_from_share(namespace, bytes);
     }
 
     /// Take `bytes` of a send of `namespace` that left out of the share of
@@ -1345,6 +1358,7 @@ where
                 first_started_at: 0,
                 running: None,
                 retry_at: None,
+                answered_bytes: BTreeMap::new(),
             },
         );
         true
@@ -2239,10 +2253,14 @@ where
     }
 
     /// Take the closed object `sequence` out, give its upload slot back and
-    /// count its upload.
+    /// count its upload. The bytes of its sends answered while it uploaded
+    /// stop counting.
     fn take_settled_fresh_object(&self, sequence: u64, stored: bool) -> Option<ClosedObject> {
         let fresh = &self.fresh_writes;
         let object = fresh.closed.borrow_mut().remove(&sequence)?;
+        for (namespace, bytes) in &object.answered_bytes {
+            fresh.release_bytes(*namespace, *bytes);
+        }
         if object.attempts > 0 {
             fresh
                 .uploads_in_flight
@@ -2433,13 +2451,30 @@ where
     /// A waiting send of `namespace` left: its bytes no longer count.
     fn release_staged_send(&self, namespace: IggyNamespace, bytes: u64) {
         let fresh = &self.fresh_writes;
-        fresh
-            .pending_bytes
-            .set(fresh.pending_bytes.get().saturating_sub(bytes));
-        fresh.release_from_share(namespace, bytes);
+        fresh.release_bytes(namespace, bytes);
         fresh
             .staged_sends
             .set(fresh.staged_sends.get().saturating_sub(1));
+    }
+
+    /// A waiting send of `namespace` in the object `sequence` was answered.
+    /// Its bytes count until the object is taken out, while a closed object
+    /// still holds them in memory, and no longer than that.
+    fn release_answered_send(&self, namespace: IggyNamespace, sequence: u64, bytes: u64) {
+        let fresh = &self.fresh_writes;
+        let held = fresh
+            .closed
+            .borrow_mut()
+            .get_mut(&sequence)
+            .map(|object| *object.answered_bytes.entry(namespace).or_default() += bytes)
+            .is_some();
+        if held {
+            fresh
+                .staged_sends
+                .set(fresh.staged_sends.get().saturating_sub(1));
+        } else {
+            self.release_staged_send(namespace, bytes);
+        }
     }
 
     /// Answer every send of `namespace` that waits for its upload, or for
@@ -2457,7 +2492,7 @@ where
     /// partition that waits behind it for a switch of the mode, for the
     /// backlog or for unpublished whole batches.
     fn deny_staged_send(&self, namespace: IggyNamespace, send: StagedSend) {
-        self.release_staged_send(namespace, send.bytes);
+        self.release_answered_send(namespace, send.object, send.bytes);
         self.answer_refused_staged_send(
             namespace,
             send.object_id,
