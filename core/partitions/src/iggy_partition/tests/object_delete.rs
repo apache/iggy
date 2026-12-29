@@ -921,6 +921,7 @@ async fn assert_cold_segment(
     expected: &[u8],
 ) {
     let (start, end) = (upload.record.start_offset, upload.record.end_offset);
+    attach(partition, store.inner.clone());
     confirm(partition, &[start]);
     Box::pin(evict(partition, end, KEEP_NOTHING)).await;
     assert_eq!(
@@ -935,7 +936,6 @@ async fn assert_cold_segment(
         .journal()
         .inner
         .release_ring_bodies(usize::MAX, None);
-    attach(partition, store.inner.clone());
     let count = u32::try_from(end - start + 1).unwrap();
     let args = PollingArgs::new(PollingStrategy::offset(start), count, false);
     let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, true);
@@ -1783,6 +1783,7 @@ async fn given_segments_still_in_the_list_when_passes_run_should_never_delete_th
     }
     // The `.log` of the first two leaves the disk, and the third stays.
     confirm(&mut partition, &[0, 2]);
+    attach(&mut partition, Rc::clone(&store(&deleter).inner) as _);
     Box::pin(evict(&mut partition, 3, KEEP_NOTHING)).await;
     truncate(&mut partition, 1).await;
     assert_eq!(

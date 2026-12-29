@@ -152,7 +152,7 @@ where
     fn storage_is_idle(&self) -> bool {
         self.io_active.is_idle()
             && !self.has_lane_work()
-            && self.maintenance.is_idle_except_retention_and_eviction()
+            && self.maintenance.is_idle_except_segment_maintenance()
             && self.superblock_running.get().is_none()
             && self.superblock_write_failures.get() == 0
             && self.persistence.as_ref().is_none_or(|persistence| {

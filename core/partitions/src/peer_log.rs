@@ -61,9 +61,12 @@ use crate::iggy_partition::settle_cleaned_segment;
 #[cfg(any(test, feature = "simulator"))]
 use crate::index_files::IndexFiles;
 use crate::long_term::concatenated;
+use crate::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use crate::poll_plan::PeerSegmentRun;
 use crate::remote_segments::index_file_name;
 use crate::segment::{Segment, SegmentLocation};
+use crate::state_machine::{PartitionStateMachine, StateMachineError};
+use crate::state_transfer::{ConsumerOffsetsWire, PartitionInstallError};
 use crate::{IggyPartition, PollReadResult};
 
 /// The partition incarnation of another cluster that a partition follows,
@@ -149,6 +152,9 @@ impl PeerManifestApplied {
 /// nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerManifestRefusal {
+    /// A state transfer owns the log until it publishes or rolls back.
+    #[error("a state transfer is installing the peer log")]
+    InstallInProgress,
     /// The partition follows no other cluster's log.
     #[error("the partition follows no other cluster's log")]
     NotFollowing,
@@ -690,6 +696,55 @@ where
         Ok(())
     }
 
+    /// The transferred machine supplies the whole peer log. Check its bytes,
+    /// incarnation and progression while the receiver still owns its old log.
+    pub(crate) fn check_transferred_peer_log(
+        &self,
+        offsets: &ConsumerOffsetsWire,
+        has_local_segments: bool,
+    ) -> Result<(), PartitionInstallError> {
+        let part = offsets.machines.as_ref().and_then(|snapshot| {
+            snapshot
+                .machines()
+                .find(|(id, _)| *id == PEER_MANIFEST_MACHINE)
+        });
+        let Some(peer) = self.peer_log() else {
+            return if part.is_some() {
+                Err(PartitionInstallError::PeerManifest(
+                    PeerManifestRefusal::NotFollowing,
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        if has_local_segments {
+            return Err(PartitionInstallError::LocalSegmentsOnShadow);
+        }
+        let mut machine = PeerManifests::default();
+        if let Some((id, bytes)) = part {
+            machine.restore(bytes).map_err(|source| {
+                PartitionInstallError::StateMachines(StateMachineError::Restore { id, source })
+            })?;
+        }
+        let manifest = machine.applied();
+        let next_offset = manifest
+            .and_then(|m| m.floor)
+            .map_or(0, |floor| floor.saturating_add(1));
+        if offsets.next_offset != next_offset {
+            return Err(PartitionInstallError::PeerFrontierMismatch {
+                offer_next_offset: offsets.next_offset,
+                manifest_next_offset: next_offset,
+            });
+        }
+        if let Some(manifest) = manifest {
+            self.check_peer_manifest_progress(manifest)
+                .map_err(PartitionInstallError::PeerManifest)?;
+        } else if peer.applied().is_some() || self.committed_peer_manifest().is_some() {
+            return Err(PartitionInstallError::MissingPeerManifest);
+        }
+        Ok(())
+    }
+
     /// Take the `.index` files that the polls of segments the committed peer
     /// manifests took out of the log may have fetched. Nothing reads them
     /// again, so the owner removes them when it can.
@@ -720,9 +775,8 @@ where
     /// has to be replayed. A poll must wait for the corresponding segments.
     pub(crate) fn peer_log_awaiting_replay(&self) -> bool {
         self.peer_log().is_some_and(|peer| {
-            self.offset_space.committed_seeded
-                && peer.applied().and_then(|applied| applied.floor)
-                    < Some(self.offset.load(Ordering::Acquire))
+            peer.applied().and_then(|applied| applied.floor)
+                < self.peer_replay_frontier().checked_sub(1)
         })
     }
 
@@ -787,11 +841,15 @@ where
     /// it contradicts the segments of the log
     /// ([`PeerManifestRefusal::Diverged`]), when it names another
     /// incarnation or keys its segments unlike the ones the log holds, and
-    /// when its own segments are no run of offsets.
+    /// when its own segments are no run of offsets. An install that has drained
+    /// the partition owns the log until publication.
     pub fn apply_peer_manifest(
         &mut self,
         manifest: &PartitionManifest,
     ) -> Result<PeerManifestApplied, PeerManifestRefusal> {
+        if self.install_owns_peer_log() {
+            return Err(PeerManifestRefusal::InstallInProgress);
+        }
         // A partition without files names this directory after the peer log
         // it follows, so it is read before the log leaves the partition.
         let index_dir = self.fetched_index_dir();
