@@ -248,6 +248,19 @@ where
             && self.keeps_its_history()
     }
 
+    /// Whether the partition answers a copy of a send from its receipt
+    /// though it takes no send of the node's upload path: it drains for a
+    /// handover or holds an open cut, and admission looks for copies before
+    /// it refuses a request for either.
+    #[must_use]
+    pub fn answers_copies_while_coordinating(&self) -> bool {
+        (self.handover_drain.is_some() || self.has_open_cut())
+            && self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && self.keeps_its_history()
+    }
+
     /// The refusal that admission gives `header`, a send that the node's
     /// upload path takes, for the metadata it needs or the history it names.
     /// The upload path asks before it stores the messages, so no object
@@ -329,11 +342,11 @@ where
     /// The answer to a send that this partition holds already, committed or
     /// not, so that the node's upload path stores its messages only once.
     /// Also the refusal of a send whose client has another request in flight
-    /// here, which the partition refuses before it looks for a copy: staged,
-    /// it would count in the offsets that the objects sealed until then
-    /// claim. `message` is in the admitted form, with its messages, and
-    /// `batch` the header of its batch, which the upload path decoded
-    /// already.
+    /// here, or whose request number names a receipt of another operation,
+    /// which the partition refuses before it looks for a copy: staged, it
+    /// would count in the offsets that the objects sealed until then claim.
+    /// `message` is in the admitted form, with its messages, and `batch` the
+    /// header of its batch, which the upload path decoded already.
     ///
     /// `None` for a send that is new here, and while the partition would
     /// refuse the request before it looks for an earlier copy.
@@ -363,8 +376,13 @@ where
             RequestStatus::AlreadyApplied { .. } => {
                 Some(self.denial_of(header, &IggyError::RequestTooOld))
             }
-            RequestStatus::OperationMismatch { .. }
-            | RequestStatus::NoSession
+            // The receipt under this request number is of another operation,
+            // which admission refuses before the producer check could answer
+            // the batch as a committed copy.
+            RequestStatus::OperationMismatch { .. } => {
+                Some(self.denial_of(header, &IggyError::InvalidCommand))
+            }
+            RequestStatus::NoSession
             | RequestStatus::Fenced { .. }
             | RequestStatus::EpochAhead { .. } => None,
         }?;

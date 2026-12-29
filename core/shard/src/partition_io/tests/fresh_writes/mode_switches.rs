@@ -1224,6 +1224,39 @@ async fn given_a_held_send_when_freshness_expires_should_count_each_refusal_once
     assert_eq!(owner.metrics().fresh_load_value().1, 2);
 }
 
+/// A client sends again while its first send waits for its upload, and the
+/// second send waits on the shard ahead of a send of another client. The
+/// partition takes one request of a client at a time, so the release refuses
+/// the second send as not accepted, and the send behind it with it, which
+/// would otherwise commit ahead of the one its producer sends again. Each
+/// refusal counts once.
+#[compio::test]
+async fn given_a_held_send_of_a_client_with_an_unanswered_send_when_released_should_refuse_it_and_the_sends_behind_it()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = GatedUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    let (reply, _first) = channel(1);
+    assert!(!owner.offer_fresh_send(send_request(namespace(), 1), reply, None));
+    let second_of_its_client =
+        send_request(namespace(), 1).transmute_header(|old, header: &mut RoutedRequestHeader| {
+            *header = old;
+            header.request += 1;
+        });
+    let answers = [second_of_its_client, send_request(namespace(), 2)].map(|request| {
+        let (reply, answer) = channel(1);
+        owner.hold_send(request, reply, None);
+        answer
+    });
+
+    owner.release_held_sends().await;
+
+    assert!(answers.iter().all(not_accepted));
+    assert!(!owner.holds_routed_sends());
+    assert_eq!(owner.metrics().fresh_load_value().1, 2);
+}
+
 #[compio::test]
 async fn given_two_staged_sends_when_the_first_session_ends_should_refuse_both() {
     assert_staged_refusals(IggyError::StaleClient).await;

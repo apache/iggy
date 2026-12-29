@@ -339,6 +339,38 @@ async fn given_a_committed_send_sent_again_when_the_partition_answers_it_from_it
     );
 }
 
+/// The partition drains for a handover when the producer sends a committed
+/// send again. The partition answers the copy from its receipt as it does
+/// outside a drain, so the shard asks it before refusing the copy, and no
+/// object takes the copy.
+#[compio::test]
+async fn given_a_draining_partition_when_a_committed_send_is_sent_again_should_answer_it_from_its_receipt_without_an_upload()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    let copy = pumped(&owner, async {
+        let _first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .begin_handover_drain(std::time::Instant::now() + Duration::from_secs(60));
+        let copy = submit_send(&owner, 1, 100);
+        until(&owner, |_| !copy.is_empty()).await;
+        copy
+    })
+    .await;
+
+    assert_eq!(base_offset(&copy), 0, "the answer of the first send");
+    assert_eq!(owner.metrics().fresh_uploads_value().0, 1);
+    assert_eq!(stored_placed_batches(directory.path()).len(), 1);
+}
+
 /// A primary that commits nothing takes more sends than its prepares hold,
 /// so the last of them wait in its request queue, and another send of the
 /// client of one of those comes. The partition refuses it while the first

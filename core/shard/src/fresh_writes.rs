@@ -101,7 +101,7 @@ use crate::send_routes::SendRoutes;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, Sender, ShardFrame};
 use bytes::Bytes;
-use consensus::{Consensus, PartitionsHandle};
+use consensus::{Consensus, PartitionsHandle, build_deny_reply_from_request_header};
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{self, Placement};
 use iggy_binary_protocol::{GenericHeader, PrepareHeader, ReplyHeader, RoutedRequestHeader};
@@ -249,13 +249,17 @@ impl SendIdentity {
             session: header.session,
             request: header.request,
         });
-        let batch = batch.producer.map(|producer| Self::Batch {
+        request.into_iter().chain(Self::of_batch(batch))
+    }
+
+    /// The identity of `batch`, `None` for a batch of no idempotent producer.
+    fn of_batch(batch: &BatchHeader) -> Option<Self> {
+        batch.producer.map(|producer| Self::Batch {
             producer_id: producer.producer_id(),
             epoch: producer.epoch(),
             base_sequence: producer.base_sequence(),
             message_count: batch.message_count,
-        });
-        request.into_iter().chain(batch)
+        })
     }
 }
 
@@ -641,8 +645,8 @@ impl FreshWrites {
                 });
             }
         }
-        SendIdentity::all_of(header, batch)
-            .any(|identity| unanswered.contains(&(namespace, identity)))
+        SendIdentity::of_batch(batch)
+            .is_some_and(|identity| unanswered.contains(&(namespace, identity)))
             .then_some(IggyError::TransientNotCommitted)
     }
 
@@ -1117,7 +1121,7 @@ where
                 );
                 return false;
             }
-            return deny(&IggyError::TransientNotAccepted);
+            return self.answer_untaken_send(namespace, request, &reply);
         }
         // Held before the share of its partition and the cap of the shard are
         // checked, so its messages count in neither while it waits. Never
@@ -1138,14 +1142,12 @@ where
         }
         // Checked here as the seal places it, so that no send in a window
         // keeps it from being sealed.
-        let admission = convert_request_message(namespace, request, ChecksumMode::Skip)
-            .and_then(|admitted| Ok((admitted_batch(&admitted)?, admitted)));
-        let (batch, admitted) = match admission {
+        let (batch, admitted) = match admitted_send(namespace, request) {
             Ok(admission) => admission,
             Err(error) => return deny(&error),
         };
-        if self.answer_copied_send(namespace, &admitted, &batch, &reply) {
-            return false;
+        if let Some(refused) = self.answer_copied_send(namespace, &admitted, &batch, &reply) {
+            return refused;
         }
         let (blob_checksum, bytes) = match admitted_blob(&admitted) {
             Ok(blob) => (placement::blob_checksum(blob), blob.len() as u64),
@@ -1194,12 +1196,55 @@ where
         false
     }
 
+    /// Answer `request`, a send of `namespace` whose partition takes no send
+    /// of this path now, and return whether it refused it. A partition that
+    /// drains for a handover or holds an open cut answers a copy from its
+    /// receipt before it refuses the request, so the producer of a send whose
+    /// reply was lost learns that it committed. Any other send is refused as
+    /// not accepted.
+    fn answer_untaken_send(
+        &self,
+        namespace: IggyNamespace,
+        request: Message<RoutedRequestHeader>,
+        reply: &SubmitReply,
+    ) -> bool {
+        let header = *request.header();
+        let answers_copies = self
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .is_some_and(IggyPartition::answers_copies_while_coordinating);
+        let error = if answers_copies {
+            match admitted_send(namespace, request) {
+                Ok((batch, admitted)) => {
+                    if let Some(refused) =
+                        self.answer_copied_send(namespace, &admitted, &batch, reply)
+                    {
+                        return refused;
+                    }
+                    IggyError::TransientNotAccepted
+                }
+                Err(error) => error,
+            }
+        } else {
+            IggyError::TransientNotAccepted
+        };
+        self.metrics.record_fresh_send_denied();
+        let _: bool = Self::answer_partition_submit_deny(&header, Some(reply.clone()), &error);
+        true
+    }
+
     /// Answer `admitted`, the send of `batch` to `namespace` in its admitted
     /// form, when it is a copy of an earlier one: as the partition that
     /// holds that one answers it, or as not known to have committed while it
     /// waits here or its answer is on the way. Also refuse it, as the
     /// partition does, while an earlier request of its client is not
-    /// answered, there or here. Returns whether it did.
+    /// answered, there or here.
+    ///
+    /// `None` when it did not answer the send, otherwise whether it answered
+    /// it as not accepted. Its producer then sends it again, so the caller
+    /// refuses the later sends of the partition it keeps, as for any other
+    /// refusal.
     ///
     /// Neither takes an offset. In an object, each would shift the offsets
     /// that every later batch sealed before its refusal claims.
@@ -1209,25 +1254,25 @@ where
         admitted: &Message<RoutedRequestHeader>,
         batch: &BatchHeader,
         reply: &SubmitReply,
-    ) -> bool {
+    ) -> Option<bool> {
         let header = admitted.header();
-        let held = self
+        let answer = self
             .plane
             .partitions()
             .get_by_ns(&namespace)
-            .and_then(|partition| partition.answer_to_copy(admitted, batch));
-        if let Some(answer) = held {
-            // A producer that stopped waiting has no use for the answer.
-            let _: Option<()> = reply.try_send(Some(answer.into_generic())).ok();
-            return true;
+            .and_then(|partition| partition.answer_to_copy(admitted, batch))
+            .or_else(|| {
+                self.fresh_writes
+                    .refusal_behind_unanswered(namespace, header, batch)
+                    .map(|error| build_deny_reply_from_request_header(header, error.as_code()))
+            })?;
+        let not_accepted = answer.header().status == IggyError::TransientNotAccepted.as_code();
+        if not_accepted {
+            self.metrics.record_fresh_send_denied();
         }
-        let refusal = self
-            .fresh_writes
-            .refusal_behind_unanswered(namespace, header, batch);
-        if let Some(error) = &refusal {
-            let _: bool = Self::answer_partition_submit_deny(header, Some(reply.clone()), error);
-        }
-        refusal.is_some()
+        // A producer that stopped waiting has no use for the answer.
+        let _: Option<()> = reply.try_send(Some(answer.into_generic())).ok();
+        Some(not_accepted)
     }
 
     /// A window numbered next, for a first send whose upload interval is
@@ -2566,6 +2611,16 @@ where
             fresh.pending_bytes.get(),
         )
     }
+}
+
+/// `request`, a send to `namespace`, in its admitted form, with the header
+/// of its batch.
+fn admitted_send(
+    namespace: IggyNamespace,
+    request: Message<RoutedRequestHeader>,
+) -> Result<(BatchHeader, Message<RoutedRequestHeader>), IggyError> {
+    convert_request_message(namespace, request, ChecksumMode::Skip)
+        .and_then(|admitted| Ok((admitted_batch(&admitted)?, admitted)))
 }
 
 /// The sends of `namespace` in the object `sequence`, the last ones of its
