@@ -131,3 +131,38 @@ fn given_an_older_view_primary_when_a_newer_one_is_observed_should_name_the_newe
     consensus.observe_primary(21, 1);
     assert_eq!(consensus.primary_hint(), Some(1));
 }
+
+#[test]
+fn given_stepped_down_or_stale_primary_when_advertising_should_return_none() {
+    let consensus = VsrConsensus::new(1, 0, 3, 7, NoopBus, LocalPipeline::new());
+    consensus.init();
+    assert_eq!(consensus.advertised_primary_node(), Some(0));
+
+    consensus.begin_view_probe();
+    assert_eq!(consensus.status(), Status::Recovering);
+    assert_eq!(
+        consensus.advertised_primary_node(),
+        None,
+        "a stepped-down primary in Recovering must not advertise itself"
+    );
+
+    let stale = VsrConsensus::new(1, 0, 3, 7, NoopBus, LocalPipeline::new());
+    stale.init();
+    let newer_commit = iggy_binary_protocol::CommitEntry::new(
+        7,
+        0,
+        1,
+        5,
+        1,
+        iggy_binary_protocol::HeartbeatState::Busy,
+        1,
+        0,
+    );
+    let _: CommitOutcome = stale.handle_commit(&newer_commit);
+    assert!(stale.has_observed_newer_view());
+    assert_eq!(
+        stale.advertised_primary_node(),
+        None,
+        "a primary that already observed a newer view must not advertise itself"
+    );
+}

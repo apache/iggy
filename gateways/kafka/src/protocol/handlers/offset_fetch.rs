@@ -20,7 +20,7 @@
 //! Reads committed offsets from Iggy (`docs/OFFSET_STORAGE.md`). A failure goes at group level
 //! from v2: the Java consumer treats most partition errors as fatal, even retriable ones.
 //!
-//! With the coordinator log, only the coordinator of a group answers for it. The log answers each
+//! Only the coordinator of a group answers for it. With the coordinator log, the log answers each
 //! partition it holds an offset or a deletion for, with the commit metadata. Iggy answers the
 //! others, which hold offsets from before the log.
 //!
@@ -32,6 +32,7 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use futures::future::join_all;
+use iggy::prelude::IggyError;
 use kafka_protocol::messages::offset_fetch_response::{
     OffsetFetchResponseGroup, OffsetFetchResponsePartition, OffsetFetchResponsePartitions,
     OffsetFetchResponseTopic, OffsetFetchResponseTopics,
@@ -211,10 +212,16 @@ pub async fn handle(
         }
     };
 
+    let arrived = Instant::now();
     let queries = GroupQuery::all(api_version, &request);
     let calls = OffsetCalls::new(offset_deadline(state, connection).await);
     // The groups read at once, so a slow group cannot spend the time of the others.
-    let answers = join_all(queries.iter().map(|query| answer(state, query, &calls))).await;
+    let answers = join_all(
+        queries
+            .iter()
+            .map(|query| answer(state, query, &calls, arrived)),
+    )
+    .await;
     respond_or_close(
         encode_response(api_version, &queries, answers),
         "OffsetFetch",
@@ -223,9 +230,17 @@ pub async fn handle(
 
 /// One failed read fails the whole group, so a client never reads a lost answer as "nothing
 /// committed" and resets its position.
-async fn answer(state: &GatewayState, query: &GroupQuery, calls: &OffsetCalls) -> GroupAnswer {
+async fn answer(
+    state: &GatewayState,
+    query: &GroupQuery,
+    calls: &OffsetCalls,
+    arrived: Instant,
+) -> GroupAnswer {
     if !is_valid_group_id(&query.group_id) {
         return GroupAnswer::error(ERROR_INVALID_GROUP_ID);
+    }
+    if let Err(code) = state.groups.serves(&query.group_id) {
+        return GroupAnswer::error(code);
     }
     let Some(bridge) = state.bridge.as_deref() else {
         return GroupAnswer::error(ERROR_COORDINATOR_LOAD_IN_PROGRESS);
@@ -239,7 +254,12 @@ async fn answer(state: &GatewayState, query: &GroupQuery, calls: &OffsetCalls) -
                     .collect()
             });
             match coordination
-                .offsets(&query.group_id, requested.as_deref())
+                .offsets(
+                    &query.group_id,
+                    requested.as_deref(),
+                    arrived,
+                    calls.deadline(),
+                )
                 .await
             {
                 Ok(logged) => logged,
@@ -539,11 +559,14 @@ async fn read_topics(
     topics: &[(TopicName, Vec<i32>)],
     calls: &OffsetCalls,
 ) -> core::result::Result<Vec<TopicAnswer>, BridgeError> {
-    // A name that cannot map to Iggy names no topic, so nothing is committed under it.
+    // Without a partition to read, a name decides nothing. The log can answer them all.
     let targets: Vec<Option<TopicTarget>> = topics
         .iter()
-        .map(|(name, _)| bridge.topic_target(name.0.as_str()).ok())
-        .collect();
+        .map(|(name, indexes)| match indexes.as_slice() {
+            [] => Ok(None),
+            _ => target_of(bridge, name.0.as_str()),
+        })
+        .collect::<core::result::Result<_, _>>()?;
     let mut answers: Vec<TopicAnswer> = topics
         .iter()
         .map(|(name, indexes)| TopicAnswer {
@@ -573,6 +596,22 @@ async fn read_topics(
         answers[topic_at].partitions[partition_at].offset = committed(read)?;
     }
     Ok(answers)
+}
+
+/// The Iggy topic of `name`. `None` for a name that no topic can have, so nothing is committed
+/// under it. After any other error an offset can be committed there, so the read fails.
+fn target_of(
+    bridge: &IggyBridge,
+    name: &str,
+) -> core::result::Result<Option<TopicTarget>, BridgeError> {
+    match bridge.topic_target(name) {
+        Ok(target) => Ok(Some(target)),
+        Err(
+            BridgeError::InvalidKafkaTopicName { .. }
+            | BridgeError::Iggy(IggyError::InvalidIdentifier),
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A null topic list, as the Java `Admin.listConsumerGroupOffsets` sends for a whole group: only

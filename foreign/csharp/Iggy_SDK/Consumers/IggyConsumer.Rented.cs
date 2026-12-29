@@ -49,7 +49,10 @@ public partial class IggyConsumer
                 var index = _nextMessageIndex++;
                 var message = BinaryMapper.ToRentedMessage(batch.Messages[index]);
                 var checkpoint = batch.CheckpointAt(index)!;
-                Hand(checkpoint, index == batch.Messages.Count - 1);
+                if (!Reader.TryDeliverMessage(checkpoint, index == batch.Messages.Count - 1))
+                {
+                    yield break;
+                }
                 handle.Acquire();
                 yield return new ReceivedRentedMessage
                 {

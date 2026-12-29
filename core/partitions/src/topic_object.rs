@@ -35,11 +35,10 @@ use bytes::Bytes;
 use consensus::Consensus;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ListRequest, MAX_TOPIC_OBJECT_LEN, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PositionsKey, PositionsObject, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest,
-    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
+    KeyLayout, ListRequest, MAX_POSITIONS_OBJECT_LEN, MAX_TOPIC_OBJECT_LEN, ObjectPrefix,
+    ObjectStore, ObjectStoreError, PositionsKey, PositionsObject, TierExecutor, TierJobCancelled,
+    TierJobClass, TierJobRequest, TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -48,6 +47,7 @@ use tracing::{debug, warn};
 use crate::IggyPartition;
 use crate::link_recovery::{StoredRecoveryPlan, TailPage};
 use crate::object_delete::{delete_incarnation, delete_objects};
+use crate::positions_publish::{PositionsPut, StoredPositions};
 
 /// How long the primary of a geo topic's partition waits after a read that
 /// did not find the object of a live topic before it reads again.
@@ -73,6 +73,7 @@ pub trait TopicObjects {
     fn put(
         &self,
         object: TopicObject,
+        metadata_revision: u64,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
 
@@ -114,14 +115,13 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>>;
 
-    /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
-    /// `key`, over any object there.
+    /// Store a node's object of positions over the one it stored last, see
+    /// [`PositionsPut::store`].
     fn put_positions(
         &self,
-        key: PositionsKey,
-        body: Vec<u8>,
+        put: PositionsPut,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>>;
 
     /// Delete the positions object under `key`.
     fn delete_positions(
@@ -129,6 +129,32 @@ pub trait TopicObjects {
         key: PositionsKey,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// Delete the positions object under `key` only while its `ETag` still
+    /// matches `etag`.
+    fn delete_positions_if_match(
+        &self,
+        key: PositionsKey,
+        etag: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// List every positions object in this cluster's own store, returning
+    /// `(object_key, etag, parsed_key)` for each entry under the positions
+    /// prefix.
+    fn list_positions(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(String, String, PositionsKey)>>>;
+
+    /// Read and decode one positions object from this cluster's own store,
+    /// returning `(etag, object)`.
+    fn read_positions(
+        &self,
+        key: String,
+        expected: PositionsKey,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<(String, PositionsObject)>>;
 }
 
 /// The jobs on topic objects, through a tier executor.
@@ -177,6 +203,7 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
     fn put(
         &self,
         object: TopicObject,
+        metadata_revision: u64,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
         let layout = self.layout.clone();
@@ -184,7 +211,10 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .with_bytes(MAX_TOPIC_OBJECT_LEN as u64);
         self.executor
             .submit(request, move |store| async move {
-                object.put_keeping_count(&*store, &layout).await.map(|_| ())
+                object
+                    .put_keeping_count(&*store, &layout, metadata_revision)
+                    .await
+                    .map(|_| ())
             })
             .boxed_local()
     }
@@ -255,16 +285,15 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
     /// housekeeping class does, nor behind a segment upload.
     fn put_positions(
         &self,
-        key: PositionsKey,
-        body: Vec<u8>,
+        put: PositionsPut,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>> {
         let layout = self.layout.clone();
         let request =
-            TierJobRequest::new(TierJobClass::FreshUpload, scope).with_bytes(body.len() as u64);
+            TierJobRequest::new(TierJobClass::FreshUpload, scope).with_bytes(put.body_len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                PositionsObject::put_encoded(&*store, &layout, &key, body).await
+                put.store(&*store, &layout).await
             })
             .boxed_local()
     }
@@ -284,6 +313,78 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
                     None => Ok(()),
                     Some(failure) => Err(failure.error),
                 }
+            })
+            .boxed_local()
+    }
+
+    fn delete_positions_if_match(
+        &self,
+        key: PositionsKey,
+        etag: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Delete, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let key = layout.positions_key(&key);
+                store.delete_if_match(&key, &etag).await
+            })
+            .boxed_local()
+    }
+
+    fn list_positions(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(String, String, PositionsKey)>>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let prefix = layout.positions_prefix();
+                let mut keys = Vec::new();
+                let mut continuation: Option<String> = None;
+                loop {
+                    let list_request = ListRequest::new(&prefix);
+                    let list_request = continuation
+                        .as_deref()
+                        .map_or(list_request, |continuation| {
+                            list_request.after(continuation)
+                        });
+                    let page = store.list(&list_request).await?;
+                    keys.extend(page.objects.into_iter().filter_map(|listed| {
+                        let expected = layout.parse_positions_key(&listed.key)?;
+                        Some((listed.key, listed.etag, expected))
+                    }));
+                    continuation = page.next;
+                    if continuation.is_none() {
+                        return Ok(keys);
+                    }
+                }
+            })
+            .boxed_local()
+    }
+
+    fn read_positions(
+        &self,
+        key: String,
+        expected: PositionsKey,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<(String, PositionsObject)>> {
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let max_len = MAX_POSITIONS_OBJECT_LEN as u64;
+                let range = store.get_range(&key, 0..max_len + 1).await?;
+                if range.size > max_len {
+                    return Err(ObjectStoreError::Malformed(format!(
+                        "the positions object is {} bytes, more than {MAX_POSITIONS_OBJECT_LEN}",
+                        range.size
+                    )));
+                }
+                let object = PositionsObject::decode_under(&expected, &range.bytes)
+                    .map_err(|error| ObjectStoreError::Malformed(error.to_string()))?;
+                Ok((range.etag, object))
             })
             .boxed_local()
     }
@@ -355,7 +456,7 @@ pub struct TopicObjectCheck {
     /// of view, so a late result of an earlier view never passes for the
     /// result of a read of this one.
     jobs: u64,
-    /// When the next read may start, in microseconds since the Unix epoch.
+    /// When the next read may start, in monotonic microseconds.
     retry_at: u64,
     /// Reads of this view that did not find the object of a live topic. Only
     /// the first one warns, so an outage of the store does not log once a
@@ -394,15 +495,15 @@ where
     /// Start the read of the topic's object, when the partition is of a geo
     /// topic that waits for it, this replica is its primary in normal status, this view has
     /// not read the object of a live topic, no read is in flight, and the
-    /// last read that failed is [`TOPIC_OBJECT_RETRY`] old by `now`. The
-    /// caller runs it under the returned scope and hands the result to
+    /// last read that failed is [`TOPIC_OBJECT_RETRY`] old by `monotonic_now`.
+    /// The caller runs it under the returned scope and hands the result to
     /// [`Self::finish_topic_object_check`] with the returned number.
     ///
     /// A replica that is not the primary cancels the read it started, so a
     /// pass over a demoted replica is what stops its read.
     pub fn begin_topic_object_check(
         &mut self,
-        now: IggyTimestamp,
+        monotonic_now: u64,
     ) -> Option<(u64, TopicKey, TierScopeToken)> {
         if !self.runtime_options.awaits_topic_object() {
             return None;
@@ -413,7 +514,7 @@ where
         }
         let key = self.topic_key();
         let check = self.topic_object_check_of_this_view();
-        if check.found || check.running.is_some() || now.as_micros() < check.retry_at {
+        if check.found || check.running.is_some() || monotonic_now < check.retry_at {
             return None;
         }
         let scope = TierScope::new();
@@ -427,12 +528,12 @@ where
     /// Take the result of the read numbered `id`. A result of a read this
     /// partition does not wait for, or one that arrives after primacy moved,
     /// changes nothing. A read that did not find the object of a live topic
-    /// lets the next one start [`TOPIC_OBJECT_RETRY`] after `now`.
+    /// lets the next one start [`TOPIC_OBJECT_RETRY`] after `monotonic_now`.
     pub fn finish_topic_object_check(
         &mut self,
         id: u64,
         outcome: &TopicObjectOutcome<TopicRead>,
-        now: IggyTimestamp,
+        monotonic_now: u64,
     ) {
         let awaited = self
             .topic_object_check
@@ -480,7 +581,7 @@ where
         };
         check.misses = check.misses.saturating_add(1);
         let wait = u64::try_from(TOPIC_OBJECT_RETRY.as_micros()).unwrap_or(u64::MAX);
-        check.retry_at = now.as_micros().saturating_add(wait);
+        check.retry_at = monotonic_now.saturating_add(wait);
         if check.misses == 1 {
             warn!(
                 namespace_raw,
@@ -518,7 +619,7 @@ where
     }
 
     /// Drop the check state for one of `view`, keeping the read numbers.
-    fn reset_topic_object_check(&mut self, view: Option<u32>) {
+    pub(crate) fn reset_topic_object_check(&mut self, view: Option<u32>) {
         *self.topic_object_check = TopicObjectCheck {
             view,
             jobs: self.topic_object_check.jobs,

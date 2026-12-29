@@ -19,19 +19,19 @@
 //! share on the primary, apply at commit on every replica, and the snapshot
 //! that checkpoints and state transfer carry.
 
+use std::collections::BTreeSet;
+
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
     RegistrationError, StateMachineError, StateMachineSnapshot, state_machine_pipeline_slots,
 };
 use crate::IggyPartition;
-use crate::geo_positions::GeoPositions;
+use crate::geo_positions::{ADOPT_GEO_POSITIONS, GeoPositions, NOTE_GEO_POSITIONS};
 use crate::handover::Handover;
 use crate::long_term::LongTermLog;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
-use crate::migration_seal::{
-    MIGRATION_SEAL, MIGRATION_SEAL_MACHINE, MIGRATION_UNSEAL, MigrationSeal,
-};
+use crate::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL, MigrationSeal};
 use crate::peer_manifests::{FOLLOW_PEER_MANIFEST, PeerManifests};
 use crate::release_activation::{
     RELEASE_ACTIVATION, RELEASE_ACTIVATION_MACHINE, ReleaseActivation, ReleaseActivationBarrier,
@@ -74,7 +74,11 @@ where
     ///
     /// # Errors
     /// Returns an error when the machine's id or one of its command kinds is
-    /// taken, or after the partition restored or applied an op.
+    /// taken, the machine lists a kind twice, the partition already restored
+    /// or applied an op, or initial state exceeds [`super::SNAPSHOT_BYTES_MAX`]
+    /// after reserving 79 bytes for the migration seal entry (plus 42 bytes
+    /// for an inherited release floor when release activation is also
+    /// registered) ([`RegistrationError::SnapshotTooLarge`]).
     pub fn register_state_machine(
         &mut self,
         machine: Box<dyn PartitionStateMachine>,
@@ -169,16 +173,15 @@ where
     /// Why the primary refuses a command request, if it does.
     pub(crate) fn command_refusal(
         &self,
-        header: &RoutedRequestHeader,
-        body: &[u8],
+        request: &mut Message<RoutedRequestHeader>,
     ) -> Option<(IggyError, &'static str)> {
-        if !is_auto_commit_client(header.client) {
+        if !is_auto_commit_client(request.header().client) {
             return Some((
                 IggyError::InvalidCommand,
                 "state-machine commands are server-originated",
             ));
         }
-        let Ok(command) = MachineCommand::decode(body) else {
+        let Ok(command) = MachineCommand::decode(request.body()) else {
             return Some((IggyError::InvalidCommand, "malformed state-machine command"));
         };
         if !self.state_machines.owns(command.kind) {
@@ -224,6 +227,19 @@ where
             if let Some(refusal) = self.import_fence_command_refusal(command) {
                 return Some((IggyError::InvalidCommand, refusal));
             }
+        }
+        if matches!(command.kind, NOTE_GEO_POSITIONS | ADOPT_GEO_POSITIONS)
+            && (self.consensus().pipeline_is_full()
+                || if command.kind == NOTE_GEO_POSITIONS {
+                    !self.retain_geo_notes(request)
+                } else {
+                    !self.retain_geo_adoptions(request, |_| None, &BTreeSet::new())
+                })
+        {
+            return Some((
+                IggyError::TransientNotAccepted,
+                "no geo positions can be prepared now",
+            ));
         }
         if !self.state_machines_current() {
             return Some((
@@ -325,18 +341,8 @@ where
             self.state_machines.advance_applied(header.op);
             return true;
         }
-        let unseal_without_space = command.kind == MIGRATION_UNSEAL
-            && self.migration_seal().is_none()
-            && !self.migration_seal_checkpoint_fits();
         match self.state_machines.apply_prepared(header, command) {
             Ok(Applied::Changed) => {
-                if unseal_without_space
-                    && let Some(machine) = self
-                        .state_machines
-                        .machine_mut::<MigrationSeal>(MIGRATION_SEAL_MACHINE)
-                {
-                    machine.note_unseal_without_space();
-                }
                 if let Some(advance) = advance {
                     self.note_tiered_advance(advance);
                 }

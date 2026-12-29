@@ -47,6 +47,45 @@ private func makeClient(
     return IggyClient(configuration: configuration, connector: connector, logger: testLogger)
 }
 
+private struct CancellingConnector: IggyConnector {
+    enum Phase { case beforeWrite, afterReply }
+    let cancel = Locked<Phase?>(nil)
+
+    func connect(to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool) async throws -> any IggyConnection {
+        let connection = try await NIOConnector().connect(to: endpoint, tls: tls, timeout: timeout, noDelay: noDelay)
+        return Connection(base: connection, cancel: cancel)
+    }
+
+    private final class Connection: IggyConnection {
+        let base: any IggyConnection
+        let cancel: Locked<Phase?>
+
+        init(base: any IggyConnection, cancel: Locked<Phase?>) {
+            self.base = base
+            self.cancel = cancel
+        }
+
+        var localAddress: String? { base.localAddress }
+        var remoteAddress: String? { base.remoteAddress }
+        var isOpen: Bool { base.isOpen }
+
+        func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame {
+            try await base.exchange(frame, timeout: timeout, cancellation: cancellation)
+        }
+
+        func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame {
+            let phase = cancel.exchange(nil)
+            if phase == .beforeWrite { withUnsafeCurrentTask { $0?.cancel() } }
+            let reply = try await base.exchange(frame, timeout: timeout, cancellation: cancellation, beforeWrite: beforeWrite)
+            if phase == .afterReply { withUnsafeCurrentTask { $0?.cancel() } }
+            return reply
+        }
+
+        func endDeferredRequests(committing: Bool) { base.endDeferredRequests(committing: committing) }
+        func close() async { await base.close() }
+    }
+}
+
 /// A dialer that holds every dial until it is released, to stop a client in
 /// the middle of one.
 private struct GatedConnector: IggyConnector {
@@ -903,6 +942,115 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
+    /// A primary below its free-space reserve committed nothing and is still the
+    /// primary, so the send goes out again on the same connection, with a new
+    /// request id and the same body, until the primary has room again.
+    @Test func aSendBelowTheFreeSpaceReserveIsSentAgainUntilThereIsRoom() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let counter = Locked(0)
+        await server.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue {
+                let seen = counter.withLock {
+                    $0 += 1; return $0
+                }
+                if seen <= 2 {
+                    return .status(IggyErrorCode.freeSpaceReserveReached.rawValue)
+                }
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server)
+        try await client.connect()
+
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
+
+        let sends = await server.requests.filter { $0.code == CommandCode.sendMessages.rawValue }
+        #expect(sends.count == 3)
+        let first = try #require(sends.first)
+        #expect(sends.allSatisfy { $0.payload == first.payload })
+        let ids = sends.map(\.requestID)
+        #expect(ids == ids.sorted() && Set(ids).count == ids.count)
+        #expect(await server.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// The deadline of a send that the primary kept refusing for lack of disk
+    /// space ends it with that refusal.
+    @Test func aSendBelowTheFreeSpaceReserveEndsWithTheRefusalAtTheDeadline() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            request.code == CommandCode.sendMessages.rawValue
+                ? .status(IggyErrorCode.freeSpaceReserveReached.rawValue) : FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server, requestTimeout: shortTimeout)
+        try await client.connect()
+
+        await expectCode(.freeSpaceReserveReached) {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
+        }
+
+        let sends = await server.requests.filter { $0.code == CommandCode.sendMessages.rawValue }
+        #expect(sends.count > 1)
+        await client.shutdown()
+    }
+
+    /// A send that waits for the exchange lock until its deadline after a
+    /// free-space refusal sent nothing more, so it ends with that refusal.
+    @Test func aSendBelowTheFreeSpaceReserveThatWaitsForTheConnectionPastItsDeadlineEndsWithTheRefusal() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            switch request.code {
+            case CommandCode.sendMessages.rawValue: .status(IggyErrorCode.freeSpaceReserveReached.rawValue)
+            case CommandCode.ping.rawValue: .stall
+            default: FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = makeClient(server, requestTimeout: .seconds(1))
+        try await client.connect()
+        let send = Task {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
+        }
+        #expect(await eventually { await server.requests.contains { $0.code == CommandCode.sendMessages.rawValue } })
+        // The ping starts well after the send, so it holds the exchange lock
+        // past the deadline of the send and times out only after it.
+        try await Task.sleep(for: .milliseconds(300))
+        let ping = Task { try await client.ping() }
+
+        await expectCode(.freeSpaceReserveReached) {
+            _ = try await send.value
+        }
+
+        _ = await ping.result
+        await client.shutdown()
+    }
+
+    /// The pause after a free-space refusal runs outside the exchange lock,
+    /// so another call of the same client goes out meanwhile.
+    @Test func aSendBelowTheFreeSpaceReserveLetsOtherCallsOfTheClientThrough() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            request.code == CommandCode.sendMessages.rawValue
+                ? .status(IggyErrorCode.freeSpaceReserveReached.rawValue) : FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server, requestTimeout: .seconds(3))
+        try await client.connect()
+        let send = Task {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
+        }
+        #expect(await eventually { await server.requests.contains { $0.code == CommandCode.sendMessages.rawValue } })
+
+        let elapsed = try await ContinuousClock().measure { try await client.ping() }
+
+        #expect(elapsed < .seconds(1))
+        send.cancel()
+        _ = await send.result
+        await client.shutdown()
+    }
+
     /// The replay after the failover check is stamped afresh. The refused
     /// request frees the exchange lock for that check, a write of another lane
     /// queued behind it spends the next request id, and the server refuses an
@@ -1596,7 +1744,8 @@ struct ClientTransportTests {
     /// same request id gets the same answer. The session is still bound, so
     /// the client keeps the send for a resolution.
     @Test(arguments: [
-        (IggyErrorCode.transientNotAccepted, true), (.notPrimary, true), (.requestTooOld, false), (.lifecycleBusy, false),
+        (IggyErrorCode.transientNotAccepted, true), (.notPrimary, true), (.freeSpaceReserveReached, true), (.requestTooOld, false),
+        (.lifecycleBusy, false),
         (.historyUnavailable, false), (.consumerGroupPartitionNotOwned, false), (.invalidCredentials, false),
     ])
     func anUncommittedSendReplaysOnlyWhileItsReplayIsAnsweredTransiently(_ refusal: IggyErrorCode, _ keepsReplaying: Bool) async throws {
@@ -2127,7 +2276,7 @@ struct ClientTransportTests {
         let reservation = try await client.core.retainedWrites.reserve(bytes: frame.bytes.count, deadline: .now + .seconds(1))
         _ = client.core.retainedWrites.retain(
             RetainedWrites.Write(
-                request: frame, code: CommandCode.deleteStream.rawValue, payload: payload, context: .empty, lane: .metadata, reservation: reservation),
+                request: frame, code: CommandCode.deleteStream.rawValue, context: .empty, lane: .metadata, reservation: reservation),
             cause: IggyError(.disconnected))
 
         await expectCode(.operationNotRetained) { try await client.resolveOperation(UInt128Value(frame.requestID), timeout: .seconds(2)) }
@@ -2210,6 +2359,68 @@ struct ClientTransportTests {
         let deletes = await server.requests.filter { $0.operation == .deleteStream }.map(\.requestID)
         #expect(deletes.count == 3 && deletes[0] == sent && deletes[1] == sent && deletes[2] != sent)
         await client.shutdown()
+    }
+
+    /// A write cancelled while waiting before its frame is written, or while
+    /// sleeping before retrying a `transientNotAccepted` refusal, must not
+    /// retain an unsent frame or block subsequent writes on its lane.
+    @Test func aWriteCancelledBeforeItIsSentDoesNotBlockItsLane() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let refusedOnce = Locked(false)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            if request.operation == .deleteStream, !refusedOnce.exchange(true) {
+                return .status(IggyErrorCode.transientNotAccepted.rawValue)
+            }
+            return .ok([])
+        }
+        let connector = CancellingConnector()
+        let client = makeClient(server, requestTimeout: .seconds(5), connector: connector)
+        try await client.connect()
+        defer { Task { await client.shutdown() } }
+
+        connector.cancel.withLock { $0 = .afterReply }
+        let refused = Task { try await client.deleteStream(1) }
+        await #expect(throws: CancellationError.self) { try await refused.value }
+        try await client.deleteStream(2)
+
+        connector.cancel.withLock { $0 = .beforeWrite }
+        let unsent = Task { try await client.deleteStream(3) }
+        await #expect(throws: CancellationError.self) { try await unsent.value }
+        try await client.deleteStream(4)
+        #expect(await server.requests.filter { $0.operation == .deleteStream }.count == 3)
+    }
+
+    @Test func cancelledClusterSendBeforeWriteReleasesItsPartition() async throws {
+        let server = try await FakeVSRServer.started()
+        let backup = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await server.stop()
+                await backup.stop()
+            }
+        }
+        let roster = FakeVSRServer.rosterBody([server.address, backup.address], leaderIndex: 0)
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata: return .ok(roster)
+            case .getPartitionRoute: return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
+            default: return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let connector = CancellingConnector()
+        let client = makeClient(server, heartbeat: .zero, connector: connector)
+        try await client.connect()
+        defer { Task { await client.shutdown() } }
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["warm"])
+        #expect(client.core.pollRouter.hasSeenCluster)
+        connector.cancel.withLock { $0 = .beforeWrite }
+        let unsent = Task { try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["unsent"]) }
+        await #expect(throws: CancellationError.self) { _ = try await unsent.value }
+        #expect(await requests(server, .sendMessages).count == 1)
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["after"])
+        #expect(await requests(server, .sendMessages).count == 2)
     }
 
     /// A resolution runs until its own deadline, as in the Rust SDK, also
@@ -2319,15 +2530,15 @@ struct ClientTransportTests {
         stalls.withLock { $0 = true }
         let uncertain = try await reportedError { try await client.deleteStream(1) }
         #expect(uncertain.code == .operationUncertain)
-        await expectCode(.transientNotAccepted) { try await send("a") }
+        await expectCode(.transientNotAccepted) { _ = try await send("a") }
         #expect(await sends() == 0)
         try client.abandonOperation(try #require(uncertain.operationID))
-        try await send("b")
+        _ = try await send("b")
         stalls.withLock { $0 = true }
         #expect(try await reportedError { try await client.deleteStream(2) }.code == .operationUncertain)
         await client.disconnect()
         try await client.connect()
-        try await send("c")
+        _ = try await send("c")
 
         #expect(await sends() == 2)
         await client.shutdown()
@@ -2371,7 +2582,7 @@ struct ClientTransportTests {
         let kept = try VSRFrame.encodeRequest(session: &replaced, code: CommandCode.sendMessages.rawValue, payload: payload)
         _ = writes.retain(
             RetainedWrites.Write(
-                request: kept, code: CommandCode.sendMessages.rawValue, payload: payload, context: FakeVSRServer.routeContext, lane: lane,
+                request: kept, code: CommandCode.sendMessages.rawValue, context: FakeVSRServer.routeContext, lane: lane,
                 reservation: try await writes.reserve(bytes: kept.bytes.count, deadline: .now + .seconds(1))),
             cause: IggyError(.disconnected))
         await expectCode(.laneBlocked) { _ = try await send() }
@@ -3010,7 +3221,8 @@ struct ClientTransportTests {
     /// primary leaves the client there, dialed by the name. A send that the
     /// primary misses is still final, as on a client dialed at the address
     /// the roster lists for the primary.
-    @Test func aSendMissedByTheMetadataPrimaryReachedByNameIsFinal() async throws {
+    @Test(arguments: [CommandCode.getPartitionRoute, .sendMessages])
+    func aSendMissedByTheMetadataPrimaryReachedByNameIsFinal(miss: CommandCode) async throws {
         let primary = try await FakeVSRServer.started()
         let backup = try await FakeVSRServer.started()
         defer {
@@ -3020,12 +3232,12 @@ struct ClientTransportTests {
             }
         }
         let roster = FakeVSRServer.rosterBody([primary.address, backup.address], leaderIndex: 0)
-        let route = FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1)
         await primary.respond { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .getClusterMetadata: return .ok(roster)
-            case .getPartitionRoute: return .ok(route)
-            case .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
+            case .getPartitionRoute where miss == .sendMessages:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
+            case .getPartitionRoute, .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
             default: return FakeVSRServer.defaultReply(request, address: primary.address)
             }
         }
@@ -3043,7 +3255,8 @@ struct ClientTransportTests {
             try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["a"])
         }
 
-        #expect(await primary.requests.filter { $0.code == CommandCode.sendMessages.rawValue }.count == 1)
+        #expect(await primary.requests.filter { $0.code == CommandCode.getPartitionRoute.rawValue }.count == 1)
+        #expect(await requests(primary, .sendMessages).count == (miss == .sendMessages ? 1 : 0))
         // The route came over the client's own connection, not over a second
         // one to the same node.
         #expect(await primary.connectionCount == 1)
@@ -3052,8 +3265,9 @@ struct ClientTransportTests {
 
     /// A roster can list the metadata primary by a host name, which no
     /// reached address spells. A client dialed at that name stands at the
-    /// primary, so a send the primary misses is final.
-    @Test func aSendMissedByTheMetadataPrimaryListedByNameIsFinal() async throws {
+    /// primary, so a route miss the primary answers is final.
+    @Test(arguments: [CommandCode.getPartitionRoute, .sendMessages])
+    func aSendMissedByTheMetadataPrimaryListedByNameIsFinal(miss: CommandCode) async throws {
         let primary = try await FakeVSRServer.started()
         let backup = try await FakeVSRServer.started()
         defer {
@@ -3066,12 +3280,12 @@ struct ClientTransportTests {
         // spelling, yet the system resolver maps it to 127.0.0.1.
         let named = "127.1:\(primary.port)"
         let roster = FakeVSRServer.rosterBody([named, backup.address], leaderIndex: 0)
-        let route = FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 1)
         await primary.respond { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .getClusterMetadata: return .ok(roster)
-            case .getPartitionRoute: return .ok(route)
-            case .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
+            case .getPartitionRoute where miss == .sendMessages:
+                return .ok(FakeVSRServer.partitionRouteBody(FakeVSRServer.routeContext, primaryReplica: 0))
+            case .getPartitionRoute, .sendMessages: return .status(IggyErrorCode.topicIdNotFound.rawValue)
             default: return FakeVSRServer.defaultReply(request, address: primary.address)
             }
         }
@@ -3087,7 +3301,8 @@ struct ClientTransportTests {
             try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(0), messages: ["a"])
         }
 
-        #expect(await primary.requests.filter { $0.code == CommandCode.sendMessages.rawValue }.count == 1)
+        #expect(await primary.requests.filter { $0.code == CommandCode.getPartitionRoute.rawValue }.count == 1)
+        #expect(await requests(primary, .sendMessages).count == (miss == .sendMessages ? 1 : 0))
         #expect(await primary.connectionCount == 1)
         await client.shutdown()
     }

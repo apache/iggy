@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod evicted_abort;
+
 use super::journal_store::{CrashableDisk, StoreFault};
 use super::{
     COPIES, Cluster, NODES, Patience, SETTLE_STEPS, STREAM, TOPIC, Topology, Violation, isolate,
@@ -53,9 +55,10 @@ use metadata::stm::migration::{
 use partitions::migration_import::{
     ImportFenceTarget, ImportedMessage, StoredOffsets, imported_messages,
 };
-use partitions::{PollingArgs, PollingConsumer};
+use partitions::{IggyPartition, PollingArgs, PollingConsumer};
 use server_common::sharding::IggyNamespace;
 use shard::migration_import::{MigrationImportReply, MigrationImportStep};
+use shard::transfer_history::TransferCounts;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -97,6 +100,37 @@ fn given_independent_clusters_when_grant_wins_should_open_once_after_two_attesta
     world.prepare();
     world.decide(Winner::Grant);
     world.open();
+}
+
+#[test]
+fn given_a_sealed_export_when_retrying_a_committed_send_should_return_the_original_receipt() {
+    for topology in [Topology::Checkpointing, Topology::ClusterShell] {
+        replay_after_seal(topology);
+    }
+}
+
+fn replay_after_seal(topology: Topology) {
+    let mut world = Transfer::with_source(0x5EED_0961, topology);
+    world.copy();
+    let namespace = world.namespace;
+    let (request, body) = world.source.ledger.last_request[&namespace].clone();
+    let op = world.source.ledger.sends[&namespace]
+        .last()
+        .expect("send")
+        .op;
+    world.seal();
+    let reply = world
+        .source
+        .submit(Some(namespace), &request, "retry after seal")
+        .expect("reply");
+    assert_eq!(reply.header().status, 0);
+    assert!(reply.header().has_committed_result());
+    assert_eq!(reply.header().op, op);
+    assert_eq!(reply.body(), body);
+    assert!(
+        matches!(world.source.send(namespace), Err(Violation::Refused { code, .. }) if code == IggyError::ClusterOperationActive.as_code())
+    );
+    assert_eq!(world.source.read_messages(), world.target.read_messages());
 }
 
 #[test]
@@ -226,8 +260,12 @@ fn message_step(messages: &[ImportedMessage]) -> MigrationImportStep {
 
 impl Transfer {
     fn new(seed: u64) -> Self {
-        let mut source = Cluster::activated(seed, 0);
-        let mut target = Cluster::activated(seed + 1, 51);
+        Self::with_source(seed, Topology::Checkpointing)
+    }
+
+    fn with_source(seed: u64, topology: Topology) -> Self {
+        let mut source = Cluster::activated(seed, 0, topology);
+        let mut target = Cluster::activated(seed + 1, 51, Topology::Checkpointing);
         let namespace = source.create_topic(STREAM, TOPIC, 1, Durability::Persisted);
         assert_eq!(namespace, IggyNamespace::new(0, 0, 0));
         source.send(namespace).expect("first send");
@@ -1261,11 +1299,11 @@ impl Transfer {
             "expected the restarted source to refuse a sealed partition write, got {result:?}"
         );
         self.source.sim.replica_crash(0);
-        self.source.sim.replica_restart_losing_unsynced_messages(0);
+        self.source.sim.replica_restart(0);
         self.source
             .await_rejoined(0)
             .expect("source restarted after power loss");
-        super::assert_no_persisted_shortfalls(&self.source);
+        self.source.assert_all_committed_disks();
         self.assert_authority(false, true);
         assert!(
             self.target
@@ -2150,8 +2188,8 @@ impl Cluster {
 }
 
 impl Cluster {
-    fn start_activation(seed: u64, start_ticks: usize) -> Self {
-        let mut cluster = Self::empty(seed, Patience::Settle, Topology::Checkpointing, start_ticks);
+    fn start_activation(seed: u64, start_ticks: usize, topology: Topology) -> Self {
+        let mut cluster = Self::empty(seed, Patience::Settle, topology, start_ticks);
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
                 .replicas
@@ -2179,8 +2217,8 @@ impl Cluster {
         cluster
     }
 
-    fn activated(seed: u64, start_ticks: usize) -> Self {
-        let mut cluster = Self::start_activation(seed, start_ticks);
+    fn activated(seed: u64, start_ticks: usize, topology: Topology) -> Self {
+        let mut cluster = Self::start_activation(seed, start_ticks, topology);
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
                 .replicas
@@ -2205,7 +2243,7 @@ impl Cluster {
 
 #[test]
 fn given_a_delayed_activation_frame_when_its_sender_restarts_should_ignore_the_old_link() {
-    let mut cluster = Cluster::start_activation(0x5EED_0963, 0);
+    let mut cluster = Cluster::start_activation(0x5EED_0963, 0, Topology::Checkpointing);
     let sim = &mut cluster.sim;
     let sender = metadata_primary(sim).expect("metadata primary");
     let receiver = (sender + 1) % NODES;
@@ -2273,7 +2311,7 @@ fn given_a_delayed_activation_frame_when_its_sender_restarts_should_ignore_the_o
 
 #[test]
 fn given_a_replaced_voter_disk_when_restarting_during_readiness_should_withhold_activation() {
-    let mut cluster = Cluster::start_activation(0x5EED_0963, 0);
+    let mut cluster = Cluster::start_activation(0x5EED_0963, 0, Topology::Checkpointing);
     let sim = &mut cluster.sim;
     let primary = metadata_primary(sim).expect("activation coordinator");
     let voter = (primary + 1) % NODES;
@@ -2421,21 +2459,46 @@ fn stopped_empty_import() -> (Transfer, StoredOffsets) {
 fn given_a_fenced_import_when_the_disks_are_empty_should_detect_every_missing_wal() {
     let (mut world, _) = stopped_empty_import();
     for node in 0..NODES {
-        world.target.sim.replicas[usize::from(node)].partition_storage =
-            crate::storage::SimStorage::default();
         world
             .target
             .sim
-            .replica_restart_losing_unsynced_messages(node);
+            .replica_restart_losing_partitions(node, &[world.namespace]);
     }
+    let namespace = world.namespace;
     assert!(
         step_until(&mut world.target.sim, SETTLE_STEPS, |sim| {
-            sim.replicas
-                .iter()
-                .all(|replica| replica.persisted_wal_shortfalls.get() == 1)
+            sim.replicas.iter().all(|replica| {
+                replica
+                    .partition_shard(namespace)
+                    .plane
+                    .partitions()
+                    .peek_by_ns(&namespace)
+                    .is_some_and(IggyPartition::requires_state_transfer)
+            })
         }),
-        "every voter lost the WAL covering its import"
+        "every voter must fence the missing import"
     );
+    for _ in 0..super::REPLY_STEPS {
+        world.target.sim.step();
+    }
+    for node in 0..NODES {
+        let shard = world.target.sim.replicas[usize::from(node)].partition_shard(namespace);
+        let partition = shard
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .expect("fenced copy");
+        assert!(partition.requires_state_transfer());
+        assert_eq!(
+            world
+                .target
+                .sim
+                .transfer_history
+                .partition_counts(namespace, node),
+            TransferCounts::default()
+        );
+    }
+    world.assert_authority(false, false);
 }
 
 #[test]
@@ -2443,17 +2506,13 @@ fn given_an_empty_import_with_a_nonzero_end_when_power_is_lost_should_preserve_e
  {
     let (mut world, offsets) = stopped_empty_import();
     for node in 0..NODES {
-        world
-            .target
-            .sim
-            .replica_restart_losing_unsynced_messages(node);
+        world.target.sim.replica_restart(node);
         world.check_exclusive_authority();
     }
     world
         .target
         .await_caught_up(&[], SETTLE_STEPS)
         .expect("target recovers");
-    super::assert_no_persisted_shortfalls(&world.target);
     world.assert_authority(false, false);
     world.assert_fences(41, 41);
     for node in 0..NODES {

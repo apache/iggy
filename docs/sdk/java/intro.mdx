@@ -56,8 +56,7 @@ import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.topic.TopicOptions;
-import java.math.BigInteger;
-import java.util.List;
+import java.util.ArrayList;
 
 public class Producer {
 
@@ -86,19 +85,18 @@ public class Producer {
             }
 
             Partitioning partitioning = Partitioning.partitionId(0L);
+            var messages = new ArrayList<Message>(10);
             for (int i = 0; i < 10; i++) {
-                String payload = "message-" + i;
-                client.messages().sendMessages(
-                        STREAM_ID,
-                        TOPIC_ID,
-                        partitioning,
-                        List.of(Message.of(payload)));
-                System.out.println("Sent: " + payload);
+                messages.add(Message.of("message-" + i));
             }
+            client.messages().sendMessages(STREAM_ID, TOPIC_ID, partitioning, messages);
+            System.out.println("Sent " + messages.size() + " messages");
         }
     }
 }
 ```
+
+The blocking and async TCP clients send the list as one batch to one partition. With `Partitioning.balanced()`, the client chooses a partition for each batch. Separate calls to `sendMessages` stay separate. If messages arrive continuously, limit the accumulated bytes and the time the oldest message waits before you send the batch.
 
 Creation uses `StreamOptions` and `TopicOptions`. Updates use `StreamUpdate`, `TopicUpdate` and `UserUpdate`. Their builders send only named fields and explicit reset keys. Compression and other creation-only options cannot change later.
 
@@ -193,6 +191,8 @@ var httpClient = Iggy.httpClientBuilder()
 
 Close clients when finished: `client.close()`, `asyncClient.close().join()`, and `httpClient.close()`. The HTTP close method declares `IOException`.
 
+> Unreleased: When TCP `close()` starts, it refuses new polls and fetches that would store offsets with `TRANSIENT_NOT_ACCEPTED` (58). It waits for earlier ones, including cancelled reads, to settle within their request timeouts. `disconnect()` drops the connections without that wait.
+
 The TCP builder also accepts TLS and resilience options. Start the [TLS development server](/docs/sdk/java/examples#running-the-examples) and run this fragment with `examples/java` as the working directory:
 
 ```java
@@ -225,10 +225,16 @@ Beyond streams, topics, and messages, the client exposes consumer groups, partit
 > Unreleased: `client.system().getClient(id)` returns an empty `Optional` for a client that does not exist, as the Rust SDK returns `None`. In `0.10.0` it returns the details without an `Optional`, and a missing client fails the call with an `IndexOutOfBoundsException`.
 >
 > Unreleased: the `userId` of a client info is 0 for a client signed in as root, and empty only for a client that has not signed in. `0.10.0` gives an empty `userId` for root.
+>
+> Unreleased: A TCP client signed in with a personal access token keeps the token for automatic sign-in. A committed password change or rename updates the credentials used by `login()` if the target matches the builder username or a user ID confirmed by a previous password login. For a password change by an unknown ID, the client checks the name with `getUser` in the background without delaying the reply. An unverified ID or a rename alone by an unknown ID leaves the builder credentials unchanged.
 
 ## Deferred reads and recovery
 
 `PollOptions.waitFor(Duration.ofSeconds(5))` enables deferred polling. `CommitPolicy.manual()` is the default. A reader or consumer also accepts `CommitPolicy.auto(...)`. One-shot polls reject automatic policies. The async client exposes a partition reader through `client.reader(...)`. A blocking wrapper is available as `org.apache.iggy.client.blocking.reader.PartitionReader`.
+
+> Unreleased: A reader retries `UNAUTHENTICATED` (40) at the configured interval and reports the error after six consecutive refusals. It resumes after login without a seek, and `IggyConsumer.consume()` keeps running across sign-in errors. If `IggyConsumer.next()` times out before delivery, the next call can still receive the message or read error.
+>
+> Manual commits and automatic stores run one at a time per partition. Within one generation, a commit at or below the highest offset stored successfully in that generation succeeds without another write, so a later commit does not move the stored offset below a store that succeeded. A seek starts a new generation.
 
 TCP retains uncertain mutation identities. Keep the client and use `resolveOperation` or `abandonOperation` when an exception reports a retained operation. An uncertain committing poll blocks progress for its partition until abandonment. HTTP supports standalone consumers and deferred reads, but not consumer group membership.
 
@@ -278,7 +284,7 @@ The futures of `next()` and `build()` complete on the thread of the consumer, wh
 ## External groups and your own assignment
 
 An application that assigns the partitions itself, such as a stream processor, keeps its positions in the external offsets of a consumer group. `Consumer.externalGroup(ConsumerId.of("billing"))` names them in the offset calls: `storeConsumerOffset`, `getConsumerOffset` and `deleteConsumerOffset`. The group must exist on the topic to store one.
-The server checks no membership, so any client may store the offset of any partition, and the offsets hold no messages back from retention. Deleting the group deletes them. An external group cannot poll: the client refuses the poll before it sends it, so poll each partition as a plain consumer with `Consumer.of(...)` and store the positions under the external group. Over HTTP each offset request names the kind of its consumer.
+The server checks no membership, so any client may store the offset of any partition, and the offsets hold no messages back from retention. Deleting the group deletes them. Until the deletion is done, the server refuses to store or delete one with `TransientNotAccepted` (58), and the client tries again. An external group cannot poll: the client refuses the poll before it sends it, so poll each partition as a plain consumer with `Consumer.of(...)` and store the positions under the external group. Over HTTP each offset request names the kind of its consumer.
 
 ```java
 Consumer positions = Consumer.externalGroup(ConsumerId.of("billing"));

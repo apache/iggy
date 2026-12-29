@@ -101,7 +101,7 @@ public class ConsumerOffsetsTcpClient implements ConsumerOffsetsClient {
                 partitionId,
                 consumer);
 
-        return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
+        return pollRouter.onClientLoop(TcpConnectionSupport.mapResponse(
                 pollRouter.partitionRequest(CommandCode.ConsumerOffset.GET.getValue(), payload, Optional.empty()),
                 response -> {
                     try {
@@ -141,7 +141,7 @@ public class ConsumerOffsetsTcpClient implements ConsumerOffsetsClient {
             Optional<PartitionContext> context) {
         var payload = offsetTarget(consumer, streamId, topicId, partitionId);
         payload.writeByte(ACK_QUORUM);
-        return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(
+        return pollRouter.onClientLoop(TcpConnectionSupport.mapResponse(
                 write(CommandCode.ConsumerOffset.DELETE.getValue(), payload, context), response -> {
                     response.release();
                     return null;
@@ -158,7 +158,7 @@ public class ConsumerOffsetsTcpClient implements ConsumerOffsetsClient {
         var payload = offsetTarget(consumer, streamId, topicId, partitionId);
         payload.writeBytes(BytesSerializer.toBytesAsU64(offset));
         payload.writeByte(ACK_QUORUM);
-        return pollRouter.onClientLoop(AsyncTcpConnection.mapResponse(write(STORE, payload, context), response -> {
+        return pollRouter.onClientLoop(TcpConnectionSupport.mapResponse(write(STORE, payload, context), response -> {
             response.release();
             return null;
         }));

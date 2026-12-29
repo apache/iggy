@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use consensus::ConfigurationEpoch;
+use iggy_common::IggyError;
+use partitions::handover::GroupCut;
 
 /// One cap holds the bytes of every send that has not reached its
 /// partition, whether its object is open, waits for an upload or uploads.
@@ -165,40 +168,40 @@ async fn given_a_lowered_shard_cap_when_sends_to_two_partitions_pass_it_should_a
 #[compio::test]
 async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_deny_them_and_commit_the_sends_of_another()
  {
-    const PIPELINE: u64 =
-        (consensus::PIPELINE_PREPARE_QUEUE_MAX + consensus::PIPELINE_REQUEST_QUEUE_MAX) as u64;
     let send_bytes = usize::try_from(FRESH_PARTITION_PENDING_BYTES_MAX / 2).unwrap() - 64 * 1024;
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(placing_owner(directory.path())).await;
     let other = place_other_partition(&owner);
     let stuck = place_stuck_partition(&owner);
-    let uploader = TestUploader::new();
-    owner.set_fresh_uploader(Some(uploader.clone()));
-    let has_room = |owner: &IoTestShard| {
-        owner
-            .plane
-            .partitions()
-            .get_by_ns(&stuck)
-            .unwrap()
-            .has_request_room()
-    };
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let partition = || owner.plane.partitions().get_by_ns(&stuck).unwrap();
 
     let waiting = pumped(&owner, async {
         let mut handed = Vec::new();
-        for request in 1..=PIPELINE {
-            handed.push(submit_send_to_when_room(&owner, stuck, request, 100).await);
+        while partition().has_request_room() {
+            let room = partition().consensus().with_pipeline(|pipeline| {
+                pipeline.request_queue_capacity() - pipeline.request_queue_len()
+            });
+            for _ in 0..room {
+                let request = handed.len() as u64 + 1;
+                handed.push(submit_send_to_when_room(&owner, stuck, request, 100).await);
+            }
+            until(&owner, |owner| {
+                let consensus = partition().consensus();
+                consensus.pipeline_len() + consensus.request_queue_len() == handed.len()
+                    && owner.metrics().fresh_load_value().3 == 0
+            })
+            .await;
         }
-        until(&owner, |owner| {
-            !has_room(owner) && owner.metrics().fresh_load_value().3 == 0
-        })
-        .await;
         assert!(handed.iter().all(|answer| answer.is_empty()));
         assert_eq!(owner.fresh_pending_bytes(stuck), (0, 0));
 
+        let filled = handed.len() as u64;
         let stored = owner.metrics().fresh_uploads_value().0;
         let waiting = [
-            submit_send_to_when_room(&owner, stuck, PIPELINE + 1, send_bytes).await,
-            submit_send_to_when_room(&owner, stuck, PIPELINE + 2, send_bytes).await,
+            submit_send_to_when_room(&owner, stuck, filled + 1, send_bytes).await,
+            submit_send_to_when_room(&owner, stuck, filled + 2, send_bytes).await,
         ];
         until(&owner, |owner| {
             owner.metrics().fresh_uploads_value().0 == stored + 2
@@ -206,18 +209,20 @@ async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_de
         .await;
         let (held, pending) = owner.fresh_pending_bytes(stuck);
         assert_eq!(held, pending);
+        assert_eq!(owner.metrics().fresh_load_value().3, 2);
         assert!(held <= FRESH_PARTITION_PENDING_BYTES_MAX);
 
-        let refused = submit_send_to(&owner, stuck, PIPELINE + 3, send_bytes);
+        let refused = submit_send_to(&owner, stuck, filled + 3, send_bytes);
         until(&owner, |_| !refused.is_empty()).await;
-        assert!(refused.try_recv().unwrap().is_some());
+        assert_eq!(status(&refused), IggyError::TransientNotAccepted.as_code());
         assert_eq!(owner.fresh_pending_bytes(stuck), (held, pending));
         assert_eq!(owner.metrics().fresh_cap_denials_value(), (1, 0));
 
-        let accepted = submit_send_to(&owner, other, PIPELINE + 4, send_bytes);
+        let accepted = submit_send_to(&owner, other, filled + 4, send_bytes);
         until(&owner, |owner| committed(owner, other) == 1).await;
         until(&owner, |_| !accepted.is_empty()).await;
-        assert!(accepted.try_recv().unwrap().is_some());
+        assert_eq!(status(&accepted), 0);
+        assert_eq!(committed(&owner, stuck), 0);
         assert_eq!(owner.fresh_pending_bytes(other), (0, pending));
         assert!(waiting.iter().all(|answer| answer.is_empty()));
 
@@ -233,11 +238,9 @@ async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_de
     })
     .await;
 
-    assert!(
-        waiting
-            .iter()
-            .all(|answer| answer.try_recv().unwrap().is_some())
-    );
+    for answer in &waiting {
+        assert_eq!(status(answer), IggyError::TransientNotAccepted.as_code());
+    }
     let (_, denied, _, staged) = owner.metrics().fresh_load_value();
     assert_eq!((denied, staged), (3, 0));
     assert_eq!(owner.metrics().fresh_cap_denials_value(), (1, 0));
@@ -268,6 +271,138 @@ async fn given_a_primary_that_takes_no_requests_when_a_send_arrives_should_answe
         assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
     })
     .await;
+}
+
+/// Commit the cut of a move of the partition [`namespace`], as its drained
+/// primary does. It leads the source, which the cut seals.
+async fn seal_source(owner: &IoTestShard) {
+    const NEXT_EPOCH: u64 = 1;
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(NEXT_EPOCH),
+        ReplicaSet::new(&[0, 1, 2]).unwrap(),
+        &[100, 101, 102].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    let cut = GroupCut {
+        authorized_op: 1,
+        source_epoch: ConfigurationEpoch::STATIC,
+        target,
+        designated: 0,
+    };
+    let partitions = owner.plane.partitions();
+    let request = {
+        let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
+        partition.begin_handover_drain(std::time::Instant::now() + Duration::from_secs(60));
+        partition.cut_request(&cut, 1).unwrap()
+    };
+    owner.senders[0]
+        .try_send(ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
+            request,
+            reply: channel(1).0,
+            attachment: None,
+        }))
+        .unwrap();
+    until(owner, |owner| {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        partition.sealed_source()
+    })
+    .await;
+    partitions
+        .get_mut_by_ns(&namespace())
+        .unwrap()
+        .end_handover_drain();
+}
+
+/// The sealed source still has a primary in normal status, which refuses
+/// every send. One stored first would leave its claim on offsets that the
+/// target of the move gives to other messages.
+#[compio::test]
+async fn given_a_source_that_its_move_sealed_when_a_send_arrives_should_answer_it_and_upload_nothing()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+
+    let answer = pumped(&owner, async {
+        seal_source(&owner).await;
+        let answer = submit_send(&owner, 1, 100);
+        until(&owner, |_| !answer.is_empty()).await;
+        answer
+    })
+    .await;
+
+    let answer = answer.try_recv().unwrap().unwrap();
+    let answer = answer.try_into_typed::<ReplyHeader>().unwrap();
+    assert_eq!(
+        answer.header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(uploader.store().keys(), Vec::<String>::new());
+    assert_eq!(owner.metrics().fresh_load_value(), (0, 1, 0, 0));
+}
+
+/// A send staged while the partition still took placed sends is not sealed
+/// once it opens a cut: the object would claim its offsets under a view the
+/// cut moved past. Another partition's send shares the window and closes it,
+/// and the object holds that one alone, while the staged send's producer is
+/// answered as not accepted.
+#[compio::test]
+async fn given_a_staged_send_when_its_partition_opens_a_cut_before_the_window_closes_should_deny_it_and_seal_it_into_no_object()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    let other = place_other_partition(&owner);
+    let uploader = TestUploader::new();
+    owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_upload_pace(LONG_INTERVAL, 1);
+
+    let staged = pumped(&owner, async {
+        // Stored at once, so the send after it waits in the next window.
+        let _alone = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
+        let staged = submit_send(&owner, 2, 100);
+        // The cut opens while the staged send waits in the window.
+        seal_source(&owner).await;
+        // Another partition's send shares the window and closes it.
+        let _other = submit_send_to(&owner, other, 3, 100);
+        until(&owner, |owner| committed(owner, other) == 1).await;
+        staged
+    })
+    .await;
+
+    let answer = staged.try_recv().unwrap().unwrap();
+    let answer = answer.try_into_typed::<ReplyHeader>().unwrap();
+    assert_eq!(
+        answer.header().status,
+        IggyError::TransientNotAccepted.as_code()
+    );
+    assert_eq!(
+        committed_sends(&owner),
+        1,
+        "the send staged before the cut never committed"
+    );
+    let mut namespace_batches = 0;
+    for key in uploader.store().keys() {
+        let Some(id) = layout().parse_fresh_key(&key) else {
+            continue;
+        };
+        let size = uploader.store().head(&key).await.unwrap().size;
+        let bytes = uploader
+            .store()
+            .get_range(&key, 0..size)
+            .await
+            .unwrap()
+            .bytes;
+        let index = FreshIndex::decode(&bytes, FreshObjectId::from_raw(id)).unwrap();
+        namespace_batches += index
+            .partition(namespace().inner())
+            .map_or(0, |row| row.batch_count);
+    }
+    assert_eq!(
+        namespace_batches, 1,
+        "only the send before the cut is in an object; the staged one was denied, not sealed"
+    );
 }
 
 /// The sends of a partition that stops taking requests are answered while

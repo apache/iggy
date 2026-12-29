@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use server_common::sharding::METADATA_GROUP;
+use std::cell::Cell;
 
 #[compio::test]
 async fn logout_waits_for_inherited_committed_history_before_checking_the_session() {
@@ -46,6 +48,119 @@ async fn logout_waits_for_inherited_committed_history_before_checking_the_sessio
         Some(SESSION)
     );
     assert!(consensus.pipeline_is_empty());
+}
+
+/// Replica 0 of three whose quorum window ended, so it still counts itself
+/// primary while a newer view can already hold other sessions.
+#[compio::test]
+async fn given_a_primary_past_its_quorum_window_when_a_session_starts_or_ends_should_refuse_both() {
+    const CLIENT: u128 = 1;
+    const SESSION: u64 = 1;
+    const USER: u32 = 7;
+    let metadata = clocked_primary_plane();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(CLIENT, USER, [0x5a; 32], register_reply(CLIENT, SESSION))
+        .unwrap();
+    // A stale session resolves without a prepare once the gate is passed.
+    assert_eq!(
+        metadata
+            .submit_logout_in_process(CLIENT, SESSION + 1, 2)
+            .await,
+        Ok(0)
+    );
+
+    consensus.message_bus().now_micros.set(u64::MAX / 2);
+    assert!(consensus.is_primary() && consensus.is_normal());
+    assert_eq!(
+        metadata
+            .submit_logout_in_process(CLIENT, SESSION + 1, 2)
+            .await,
+        Err(MetadataSubmitError::NotCaughtUp)
+    );
+    let registration = RegisterRequest {
+        credential: CredentialProof::account(1, 1),
+        bind_verifier: [0x5a; 32],
+    };
+    assert_eq!(
+        metadata
+            .submit_register_in_process(CLIENT + 1, USER, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    assert_eq!(consensus.request_queue_len(), 0);
+    assert!(consensus.pipeline_is_empty());
+}
+
+#[compio::test]
+async fn given_an_unleased_primary_when_registration_would_be_refused_should_wait_for_quorum() {
+    let metadata = clocked_primary_plane();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let registration = RegisterRequest {
+        credential: CredentialProof::account(1, 1),
+        bind_verifier: [0x5a; 32],
+    };
+    metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(1, 7, [0x5a; 32], register_reply(1, 1))
+        .unwrap();
+    assert!(consensus::is_caught_up_primary(consensus));
+    assert!(!consensus.has_quorum_lease());
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 0, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 7, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    grant_metadata_quorum_lease(consensus);
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 0, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::ClientIdOwnedByAnotherUser))
+    );
+    assert_eq!(
+        metadata
+            .submit_register_in_process(1, 7, registration)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::Unauthenticated))
+    );
+}
+
+/// A login waits in the queue when the quorum window ends. The preflight would
+/// drop it there, so it stays queued for a primary that a quorum answers again.
+#[compio::test]
+async fn given_a_queued_login_when_the_quorum_window_ends_should_keep_it_queued() {
+    const CLIENT: u128 = 1;
+    const USER: u32 = 7;
+    let metadata = clocked_primary_plane();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let registration = RegisterRequest {
+        credential: CredentialProof::account(1, 1),
+        bind_verifier: [0x5a; 32],
+    };
+    let request = build_register_request_message(consensus, CLIENT, USER, registration);
+    let (entry, _login) = consensus::RequestEntry::with_subscriber(request);
+    consensus
+        .with_pipeline_mut(|pipeline| pipeline.push_request(entry))
+        .unwrap();
+
+    consensus.message_bus().now_micros.set(u64::MAX / 2);
+    metadata.resume_stranded_commits().await;
+    metadata.drain_request_queue_into_prepares().await;
+
+    assert_eq!(consensus.request_queue_len(), 1);
+    assert_eq!(consensus.pipeline_len(), 0);
 }
 
 /// The exact window behind the historical "logout/unregister failed
@@ -830,6 +945,7 @@ async fn given_user_revocation_when_committed_should_release_group_memberships()
                     table,
                     frontier,
                     frontier,
+                    0,
                 )
                 .await
                 .unwrap();
@@ -1033,6 +1149,7 @@ async fn given_request_pipelined_behind_user_revocation_when_checkpointed_should
                 transferred,
                 pipelined_op,
                 pipelined_op,
+                0,
             )
             .await
             .expect("the transferred checkpoint must install");
@@ -1342,4 +1459,50 @@ async fn join_group_member(
             .len(),
         1
     );
+}
+
+/// Replica 0 of three in view 0, on a clock that the test moves.
+fn clocked_primary_plane() -> IggyMetadata<VsrConsensus<ClockedBus>, PrepareJournal, (), TestMux> {
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        ClockedBus::default(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None)
+}
+
+#[derive(Debug, Default)]
+struct ClockedBus {
+    now_micros: Cell<u64>,
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the stub accepts every send at once and never waits"
+)]
+impl MessageBus for ClockedBus {
+    fn track_background(&self, _handle: JoinHandle<()>) {}
+    async fn send_to_client(
+        &self,
+        _client_id: u128,
+        _data: impl Into<BusMessage>,
+    ) -> Result<(), SendError> {
+        Ok(())
+    }
+    async fn send_to_replica(
+        &self,
+        _replica: u8,
+        _data: Frozen<MESSAGE_ALIGN>,
+    ) -> Result<(), SendError> {
+        Ok(())
+    }
+    fn monotonic_micros(&self) -> u64 {
+        self.now_micros.get()
+    }
+    fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
+    fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
 }

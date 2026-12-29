@@ -20,8 +20,8 @@ use crate::metrics::{frame_drop_reason, frame_drop_variant};
 use crate::poll::PollCompleted;
 use crate::shards_table::ShardsTable;
 use crate::{
-    FrameOrigin, IggyShard, LifecycleFrame, MetadataSubmit, PARTITION_WALKS_PER_TICK_MAX, Receiver,
-    RedispatchedFrame, RestorableMetadataStm, ShardFrame,
+    FrameOrigin, IggyShard, LifecycleFrame, ListedPeerManifests, MetadataSubmit,
+    PARTITION_WALKS_PER_TICK_MAX, Receiver, RedispatchedFrame, RestorableMetadataStm, ShardFrame,
 };
 use consensus::{MetadataHandle, PartitionsHandle, configuration_installs};
 use crossfire::TrySendError;
@@ -729,16 +729,13 @@ where
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
         self.tick_primary_shedding();
-        for request in self.handover_submissions() {
-            let (reply, _unread) = crate::channel(1);
-            self.dispatch_partition_submit(request, reply, None, None)
-                .await;
-        }
+        self.drive_handovers().await;
         if let Some(fault) = self.tick_partitions(namespace_scratch).await {
             return Some(fault);
         }
         self.tick_fresh_writes().await;
         self.tick_fresh_sweeps();
+        self.prune_missing_shadow_objects(started);
         self.tick_geo_positions();
         self.tick_long_term_rewrites().await;
         self.tick_long_term_merges().await;
@@ -1479,6 +1476,13 @@ where
                     committed_up_to,
                 );
             }
+            LifecycleFrame::ContinueObjectDelete {
+                namespace,
+                created_revision,
+                bound,
+            } => {
+                self.on_continue_object_delete(namespace, created_revision, bound);
+            }
             LifecycleFrame::ObjectDeleteFinished(finished) => {
                 self.on_object_delete_finished(*finished);
             }
@@ -1507,8 +1511,8 @@ where
             LifecycleFrame::SegmentRewriteFinished(finished) => {
                 self.on_segment_rewrite_finished(*finished).await;
             }
-            LifecycleFrame::SweepFreshObjects { now } => {
-                self.on_sweep_fresh_objects(now);
+            LifecycleFrame::SweepFreshObjects { now, monotonic_now } => {
+                self.on_sweep_fresh_objects(now, monotonic_now);
             }
             LifecycleFrame::FreshObjectsListed(finished) => {
                 self.on_fresh_objects_listed(*finished);
@@ -1522,18 +1526,22 @@ where
             LifecycleFrame::FreshObjectsDeleted(finished) => {
                 self.on_fresh_objects_deleted(*finished);
             }
-            LifecycleFrame::CheckTopicObjects { now } => {
-                self.on_check_topic_objects(now);
+            LifecycleFrame::CheckTopicObjects { monotonic_now } => {
+                self.on_check_topic_objects(monotonic_now);
             }
             LifecycleFrame::TopicObjectCheckFinished(finished) => {
                 self.on_topic_object_check_finished(&finished);
             }
-            LifecycleFrame::PeerManifestsListed {
-                origin,
-                now,
-                manifests,
-            } => {
-                self.on_peer_manifests_listed(&origin, now, manifests).await;
+            LifecycleFrame::PeerManifestsListed(listed) => {
+                let ListedPeerManifests {
+                    origin,
+                    now,
+                    listed_at,
+                    coverage,
+                    manifests,
+                } = *listed;
+                self.on_peer_manifests_listed(&origin, now, listed_at, &coverage, manifests)
+                    .await;
             }
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;
@@ -1544,6 +1552,12 @@ where
             LifecycleFrame::MigrationImport(frame) => {
                 self.on_migration_import(frame.namespace, frame.step, frame.reply)
                     .await;
+            }
+            LifecycleFrame::MigrationReceipt(frame) => {
+                let result = self
+                    .on_migration_receipt(frame.request, frame.attachment)
+                    .await;
+                let _: Option<()> = frame.reply.try_send(result).ok();
             }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
@@ -1570,14 +1584,22 @@ where
                 )
                 .await;
             }
-            LifecycleFrame::ReportGeoPositions { round, scope } => {
-                self.on_report_geo_positions(round, scope).await;
+            LifecycleFrame::ReportGeoPositions(request) => {
+                self.on_report_geo_positions(request.round, request.scope, request.followed_epoch)
+                    .await;
             }
-            LifecycleFrame::ReportGeoPositionsFolded { round, scope } => {
-                self.on_report_geo_positions_folded(round, scope.as_deref());
+            LifecycleFrame::ReportGeoPositionsFolded(request) => {
+                self.on_report_geo_positions_folded(
+                    request.round,
+                    request.scope.as_deref(),
+                    request.followed_epoch,
+                );
             }
             LifecycleFrame::GeoPositionsReported(report) => {
                 self.on_geo_positions_reported(*report);
+            }
+            LifecycleFrame::GeoFollowedAccepted(entries) => {
+                self.on_geo_followed_accepted(entries);
             }
             LifecycleFrame::GeoPositionsStored(finished) => {
                 self.on_positions_stored(*finished);
@@ -1619,8 +1641,12 @@ where
             }
             LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
-            } => self.on_truncate_partition(namespace, up_to_offset).await,
+            } => {
+                self.on_truncate_partition(namespace, created_revision, up_to_offset)
+                    .await;
+            }
         }
     }
 
@@ -1894,15 +1920,10 @@ where
             let removal = partition
                 .clean_expired_segments(now, message_expiry, max_bytes)
                 .await;
-            if removal.segments > 0 {
-                // Any unlink invalidates what this shard is SERVING:
-                // the offer names files that are gone and the payload
-                // cache can answer from RAM without touching disk, so a
-                // puller would install deleted messages. Neither cache
-                // can notice on its own -- one is keyed on the
-                // partition's commit_op, which retention does not move,
-                // the other on a checksum over the deleted bytes.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
@@ -1955,8 +1976,12 @@ where
         self.on_verify_segments(namespace, created_revision, now);
     }
 
-    async fn on_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64)
-    where
+    async fn on_truncate_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        up_to_offset: u64,
+    ) where
         B: MessageBus + 'static,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -1966,14 +1991,14 @@ where
         // Pump-side enforcement of a committed delete watermark. The
         // committed offset is identical on every replica, so the local
         // deletion converges; idempotent if already trimmed past it.
-        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
+            && partition.created_revision() == created_revision
+        {
             let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
-            if removal.segments > 0 {
-                // See `on_clean_partition`: a truncate commits on the
-                // METADATA plane, so this partition's commit_op never
-                // moves and the cached offer stays a hit over unlinked
-                // files.
+            if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
+            }
+            if removal.segments > 0 {
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace.inner(),
@@ -2539,15 +2564,14 @@ mod tests {
                 streams_root: root.to_string_lossy().into_owned(),
             },
         };
+        let users = Users::default();
+        users.ensure_root_user("iggy", "password-hash");
         let metadata = IggyMetadata::new(
             None,
             None,
             None,
             None,
-            MuxStateMachine::<variadic!(Users, Streams)>::new((
-                Users::default(),
-                (streams.into(), ()),
-            )),
+            MuxStateMachine::<variadic!(Users, Streams)>::new((users, (streams.into(), ()))),
             None,
         );
         let (sender, inbox, replies) = shard_channel(0, SHARD_INBOX_CAPACITY, SHARD_INBOX_CAPACITY);

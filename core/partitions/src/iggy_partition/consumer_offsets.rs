@@ -108,6 +108,13 @@ where
         self.durable_consumer_offsets.count(kind)
     }
 
+    /// The consumer or group ids of `kind` currently in the durable offset table.
+    #[must_use]
+    pub fn durable_consumer_offset_ids(&self, kind: ConsumerKind) -> Vec<u32> {
+        self.durable_consumer_offsets
+            .with_entries(kind, |entries| entries.keys().copied().collect())
+    }
+
     /// The number of `kind` keys that count against its capacity: the durable
     /// keys plus every pending, provisional or stranded key they do not hold.
     #[must_use]
@@ -227,7 +234,7 @@ where
             false,
             OffsetOpenHint::OpenFirst,
         );
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_write(result).map(|_| ())
     }
 
@@ -245,7 +252,7 @@ where
             true,
             OffsetOpenHint::OpenFirst,
         );
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_write(result)
             .map(|value| (value.offset, value.written))
     }
@@ -376,7 +383,10 @@ where
             return Ok(effect);
         }
         let job = self.capture_consumer_offset_effect(&plan)?;
-        self.accept_consumer_offset_effect(plan, job.execute().await)
+        let result = job
+            .execute_with_storage(&self.storage(), self.consensus().message_bus())
+            .await;
+        self.accept_consumer_offset_effect(plan, result)
     }
 
     /// `table_emptied_at` is the emptied-at op of the table this effect lands in.

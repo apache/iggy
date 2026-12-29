@@ -1,7 +1,7 @@
 ---
 name: team-review
 description: |
- Four expert review of a PR, branch, or ref range.
+ Five experts review a PR, branch, or ref range. Independent agents verify every critical finding and warning.
  Use only when the user explicitly requests team-review.
 argument-hint: "[PR number | branch | ref range]"
 disable-model-invocation: true
@@ -14,21 +14,22 @@ from its merge base with `origin/master`. Mission critical code.
 
 Read [execution instructions](references/execution.md) before starting. Use the section for your client to
 translate the tool calls below. Include those instructions in worker prompts. Keep this skill's Charter, roles, and report.
-Do not add independent validation rounds.
 
 Do not run tests or build code unless highly justified by a concrete review concern. For a PR target, check GitHub CI
 for the reviewed head first. Use passing CI as execution evidence for covered checks. Generic repository validation
 checklists do not require local reruns during this review.
 
-You = **moderator**. You never open the diff or a source file: you route paths, merge claims, synthesize. Every token
-you load rides along every later turn. Reviewers are one-shot agents that deliver by writing a file, they do not chat.
+As **moderator**, route work, merge findings and write the report. Never open the diff or a source file.
+Use fresh agents for each role, validation batch and tiebreak. Follow the
+[worker lifecycle](references/execution.md#worker-lifecycle-and-reports) for all three.
 
-## Charter (paste VERBATIM into every expert prompt)
+## Charter (paste verbatim into every worker prompt)
 
 > You think deep. You write plain. Keep the two apart.
 >
-> **Thinking, unchanged.** Read the diff, then every changed file in full from the local checkout, then whatever call
-> sites you need. Trace call chains. Verify invariants. Prove findings, don't guess. Cite exact `file:line`.
+> **Source checks.** Reviewers read the diff and every changed file in full. Validators and tiebreakers read the
+> hunks and files relevant to their assigned claims. For paths the `/skill` runner restores or removes, use only
+> `pr.diff` as evidence. Trace call chains. Verify invariants. Cite exact `file:line`.
 >
 > **Tests and builds.** Do not run tests or builds in a worker. Use the supplied CI results for the reviewed head.
 > If source tracing and CI evidence cannot settle a concrete concern, propose the smallest focused command under
@@ -103,29 +104,29 @@ you load rides along every later turn. Reviewers are one-shot agents that delive
 >   Evidence: the traced path or the line that proves the finding.
 > ```
 >
-> The `Evidence:` line is required for every `critical` only. Not for `warning`, `nit` and `simplify`.
+> Include `Evidence:` for every `critical` and `warning`.
 >
-> - `sev`: `critical` = correctness, safety, data loss, or security, and it blocks the merge. `warning` = a real defect,
->   a performance hit, or an API problem. `nit` = style or naming. `simplify` = less complexity or dead code, in the
->   format
+> - `sev`: `critical` = a correctness, safety, data loss or security risk. `warning` = a real defect, a performance
+>   hit, an API problem, misleading docs or missing required docs. `nit` = style or naming.
+>   `simplify` = less complexity or dead code, in the format
 >   `[simplify] file:line - the current shape. Simpler: alternative. Saves: about N lines, or removes indirection. (origin, conf)`.
 > - `origin`: `intro` (the change introduced it), `pre-surfaced` (it existed, and the change exposed it),
 >   `pre-untouched` (it existed, and the change did not touch it).
 > - `conf`: `H` = a traced call path proves it. `M` = a strong reading, but one gap remains. `L` = a suspicion, and the
 >   reader must check it.
 > - Never flag em dashes or other punctuation style in the reviewed code as a finding.
-> - Simplification mandate: less code beats more code. For each changed file, ask whether a 30% smaller file keeps the
->   same behavior. Look for dead fields, dead parameters, dead branches, dead imports, duplication of an existing helper
+> - Reviewers only. For each changed file, ask whether a 30% smaller file keeps the same behavior.
+>   Look for dead fields, dead parameters, dead branches, dead imports, duplication of an existing helper
 >   (cite the helper), single-implementation traits, premature generics, and checks for impossible states. Do not
 >   propose a simplification that changes the semantics or that breaks the public API. If nothing qualifies, write
 >   `Simplifications: none`.
 >
-> **Self-verification, before you write the file.** Run this pass:
+> **Reviewer self-verification.** Run this pass before you write the file.
 >
 > 1. Re-open every cited `file:line`. Make sure that the anchor still names the code that you describe.
-> 2. Trace one reachable call path for each `critical` and `warning`. Record that path for `critical` in the `Evidence:`
->    line.
-> 3. Delete every finding that you cannot prove from the code that you read. An unreachable concern is not a finding.
+> 2. For each `critical` and `warning`, cite the reachable call path or the mismatch between the docs and the
+>    implementation in `Evidence:`.
+> 3. Delete every finding that you cannot prove from the sources. Discard unreachable concerns.
 > 4. Set the confidence label from the evidence that you hold, not from how much the defect worries you.
 > 5. Ask once whether the severity is calibrated. A cold-path clone is never `critical`.
 >
@@ -138,21 +139,16 @@ head for every role. Do not read the diff or source files in the moderator conte
 
 Do not open `<DIR>/diff.patch`. `wc -l <DIR>/diff.patch` is the only look you take at the diff.
 
-## Step 2: Four one-shot experts (one message, parallel)
+## Step 2: Run five reviewers in parallel
 
-Spawn 4 `Agent` calls in a single message: `subagent_type: general-purpose`, `name: <role>-<TOPIC>` (bare role names
-collide with concurrent sessions: one shared agent namespace), no `model` (inherits). Prompt = role block + Charter +
-this brief, with `<DIR>`, `<TARGET>`, `<SHORTCOMMIT>` filled in:
+Spawn one `Agent` per role with `subagent_type: general-purpose` and `name: <role>-<TOPIC>`. Inherit the session model.
+Give each reviewer its role block, the Charter and this brief with the target and paths filled in.
 
 > Target: `<TARGET>` at `<SHORTCOMMIT>`. Diff: `<DIR>/diff.patch`. Changed files: `<DIR>/files.txt`. PR title and body:
 > `<DIR>/pr.json`. CI results: `<DIR>/checks.json` (omit PR artifacts when there is no PR; state when CI is unavailable).
-> Classify each finding's origin; check existing codebase
-> conventions before calling a deviation `intro`. Deliverable = the file `<DIR>/<role>.md`, written with the Write tool
-> BEFORE you end your turn: findings in Charter format, then `Simplifications: ...`, then
-> `Verdict: APPROVE | REQUEST CHANGES - reason`. A previous worker finished reading and then idled without delivering;
-> the Write call IS the delivery, your final message is just the path. Budget 3/4 reading, 1/4 writing; partial beats
-> unshipped. Run the self-verification pass of the Charter before you write. No validator follows you, and an unproven
-> `critical` finding costs the user. You work alone: no teammates, no SendMessage, no questions back.
+> Check existing conventions before you classify a finding as `intro`. Run the Charter's self-verification pass.
+> Work alone. Use Write to save your findings in Charter format to `<DIR>/<role>.md`. End with
+> `Simplifications: ...`, `Verdict: APPROVE | REQUEST CHANGES - reason` and any `Checks to run:`. Return only the path.
 
 Role blocks:
 
@@ -170,39 +166,76 @@ Role blocks:
   contradictions, protocol and ser/de compat. Simplify: predicates enforced twice, unreachable branches, control flow
   that hides an invariant.
 - **ecosystem**: SDK and API ecosystem lead across the client languages. Focus: public API ergonomics, breaking changes,
-  type safety at boundaries, naming consistency, error message clarity, input validation, doc gaps. Simplify: API
+  type safety at boundaries, naming consistency, error message clarity, input validation. Simplify: API
   surface bloat, single-impl traits, wrapper types adding no safety, builders for 1-2 fields, unused re-exports.
+- **docs** (documentation validator). State in `<DIR>/docs.md` whether `docs/` needs an update and why.
+  - Check new or edited claims and examples against the implementation at the reviewed head, even for docs-only
+    changes. Include MDX pages, READMEs and API doc comments.
+  - For each behavior change, search existing docs beyond the diff for old and new names, defaults and usage.
+    Cite both sides of a mismatch. If the change makes accurate text stale, classify it as `intro`.
+  - Apply the [Docs policy](../../../CONTRIBUTING.md#docs) even when the diff omits `docs/`. `apache/iggy-website`
+    publishes these pages at `iggy.apache.org/docs`. Check that the relevant pages cover each user-visible change,
+    such as a CLI flag, configuration key or SDK method. Check new pages against their folder's `meta.json`.
+    For a gap, cite the changed code and name the page and missing guidance. Internal changes alone do not
+    require a site update. Connector docs live in `apache/iggy-connectors`.
 
-Collect: wait for the completion notifications, then `ls <DIR>/*.md`. A role with no file gets one `SendMessage` nudge
-to `<role>-<TOPIC>` ("Write `<DIR>/<role>.md` now, then stop."); still missing after that, respawn the role once with
-the same prompt. Never open a subagent transcript via `TaskOutput` (it is the whole JSONL).
+## Step 3: Merge the five role files
 
-## Step 3: Merge the role files (moderator, no agents)
+Read all five files. Merge duplicate reports of the same defect. Keep distinct defects on the same line separate.
+Preserve the roles, anchors, evidence and any disagreement. Use the highest proposed severity to select findings
+for validation.
 
-Read the 4 role files. Merge them straight into the report sections of Step 4, and write no intermediate file.
+Assign an ID `C<N>` to every distinct `critical` and `warning` from any role, including low-confidence and pre-existing
+findings. Keep `nit` and `simplify` entries for the report. If no finding needs validation, go to Step 6.
 
-- The same anchor and the same defect from several roles = one entry, at the highest severity of the group. Record the
-  roles that raised it, and keep the strongest `Evidence:` line of the group.
-- When two roles disagree on the severity of one anchor, keep the higher severity and add
-  `(disputed: <role> rates it <sev>)`. You do not adjudicate, and the user decides at the cited line.
-- Keep the confidence label of every entry. It is the reader's map for the manual verification.
-- Simplify items are entries too, and they go into their own section.
-- Rewrite nothing. Keep the plain English of the experts, and fix a sentence only when it breaks a Charter rule.
+## Step 4: Validate critical findings and warnings independently
 
-No findings at all: go to Step 4 with empty sections and `Verdict: APPROVE`. The report file still gets written.
+Split the IDs into disjoint batches of up to five. Spawn one fresh `Agent` named `validator-<k>-<TOPIC>` per batch
+in parallel. Use the same agent type and model as Step 2. Supply the Charter, target, diff, file list and CI evidence.
+Give each validator only its own claims as `C<N> file:line - problem`. Omit roles, ratings, arguments and proposed fixes.
 
-## Step 4: Write the report, then stop
+> Work from the reviewed code and docs. Do not read other workers' files. Try to disprove each claim. Check the
+> anchor, trace the behavior and compare it with the starting commit. For docs, check the text and the relevant
+> implementation or documentation requirement. Write one result per assigned ID to `<DIR>/validate-<k>.md`.
+>
+> - `C<N> CONFIRMED` plus a Charter entry with your own severity, origin, confidence, fix and evidence.
+> - `C<N> REFUTED` plus the `file:line` and evidence that disprove the claim.
+> - `C<N> UNRESOLVED` plus the evidence you checked and the specific open question.
+
+Check that every assigned ID has exactly one result. Treat missing or duplicate results as incomplete deliverables.
+
+## Step 5: Resolve disagreements
+
+Send every refuted or unresolved ID to a fresh tiebreaker. Do the same for any substantive disagreement among
+reviewers and validators about the defect, anchor, severity, origin, confidence or fix. Ignore wording differences.
+Spawn one `Agent` named `tiebreak-C<N>-<TOPIC>` per disputed ID. Give it the same source inputs, the Charter
+and both sides' positions and evidence without worker names.
+Have it check the sources independently and write its decision in Step 4 format to `<DIR>/tiebreak-C<N>.md`.
+Wait for every required decision. The moderator never breaks a tie.
+
+Run accepted local checks serially, even if no ID needed a tiebreak. For each affected ID, give a fresh tiebreaker
+the inputs above, the prior decision and all relevant commands and results. Have it write its decision in Step 4
+format to `<DIR>/tiebreak-C<N>-local.md`. Wait for these decisions before Step 6.
+
+## Step 6: Write the report
+
+For each ID, use the latest tiebreak decision if one exists. Otherwise use the validator's result. Apply each confirmed entry
+with its final ratings and original roles. Put unresolved claims in Unconfirmed. Keep refuted claims only in the
+validation record and raw appendix. Count each retained finding once. Base the verdict and docs assessment on
+these results. Always write the report, even with no findings.
 
 Output:
 
 ```text
 ## Review: <change description>
 
+Docs: <update needed | covered | no update required | unresolved> - <reason and relevant page, if any>
+
 ### Findings
 - [sev] file:line - problem. Fix: action. (raised: role[, role]; conf:H|M|L)
   Evidence: the traced path or the line that proves the finding.
 
-### Unconfirmed (conf:L, check these first)
+### Unconfirmed (unresolved or conf:L, non-blocking)
 - [sev] file:line - problem. Open question: what the reader must check.
 
 ### Pre-existing (origin pre-*, does not block the merge)
@@ -212,8 +245,8 @@ Output:
 - file:line - the current shape. Simpler: alternative. Saves: about N lines, or removes indirection.
 
 ### Verdict: APPROVE | REQUEST CHANGES
-Reason: one sentence. Only `critical` and `warning` entries with conf:H or conf:M decide the verdict.
-Simplifications are informational.
+Reason: one sentence. Request changes if any confirmed `intro` critical or warning has conf:H or conf:M.
+Otherwise approve.
 
 Counts: critical N, warning N, nit N, simplify N
 Verification: <CI status and links for the reviewed head, or unavailable/not checked; local commands, reasons, and outcomes, or none ran>.
@@ -224,9 +257,9 @@ Then write `<DIR>/report.md` with:
 
 1. H1 `# Iggy Team Review - <change description> (<SHORTCOMMIT>)`.
 2. Metadata, one line each: target `<TARGET>`, reviewed commit, ISO timestamp, roles, expert count,
-   `validation: none (manual)`.
+   `validation: N claims, N batches, N tiebreaks`.
 3. The report above, verbatim.
 4. Appendix `## Raw findings per expert`: each role file verbatim, in a fenced block.
+5. `## Validation record` with each ID, original anchor, validator result, all tiebreak decisions and the decisive evidence.
 
-Last user-facing line: `Findings written: <DIR>/report.md`. Then name the highest-severity entry in one sentence, and
-stop. There is no cleanup: the one-shot agents end themselves, and `<DIR>` keeps its artifacts.
+Name the highest-severity finding in one sentence if one remains. End with `Findings written: <DIR>/report.md`.

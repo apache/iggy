@@ -309,6 +309,14 @@ wire_code_enum! {
         MoveAbandoned = 33,
         /// Abort an undecided export at its original deadline.
         MigrationExpired = 34,
+        /// Release the donors of an abandoned move whose partition is gone.
+        AbandonedDonorsReleased = 35,
+        /// Drop a closed metadata voter change from a full history.
+        MetadataTransitionPruned = 36,
+        /// Keep a released disk out of its old slot for good.
+        ReleasedDiskRecorded = 37,
+        /// Drop the settled objects record of a voter that stays.
+        StoreReleaseDropped = 38,
     }
 }
 
@@ -673,7 +681,23 @@ mod tests {
             WireClusterTransitionKind::from_code(34).unwrap(),
             WireClusterTransitionKind::MigrationExpired
         );
-        assert!(WireClusterTransitionKind::from_code(35).is_err());
+        assert_eq!(
+            WireClusterTransitionKind::from_code(35).expect("an abandoned donor release"),
+            WireClusterTransitionKind::AbandonedDonorsReleased
+        );
+        assert_eq!(
+            WireClusterTransitionKind::from_code(36).expect("a pruned voter change"),
+            WireClusterTransitionKind::MetadataTransitionPruned
+        );
+        assert_eq!(
+            WireClusterTransitionKind::from_code(37).expect("a released disk"),
+            WireClusterTransitionKind::ReleasedDiskRecorded
+        );
+        assert_eq!(
+            WireClusterTransitionKind::from_code(38).expect("a dropped store release"),
+            WireClusterTransitionKind::StoreReleaseDropped
+        );
+        assert!(WireClusterTransitionKind::from_code(39).is_err());
         assert!(WirePlacementPhase::from_code(0).is_err());
         assert!(WirePlacementPhase::from_code(6).is_err());
         assert!(WireGroupMovePhase::from_code(7).is_err());

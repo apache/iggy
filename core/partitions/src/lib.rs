@@ -20,8 +20,7 @@
 //! state transfer between replicas.
 //!
 //! The `shard` crate drives the partitions of one shard on its compio thread.
-//! The `server` builds them at boot, and the `simulator` builds them on
-//! in-memory storage.
+//! The `server` and `simulator` recover partition files through the same storage interface.
 
 #![expect(
     clippy::future_not_send,
@@ -79,6 +78,8 @@ pub mod producer_state;
 mod repair_memory;
 pub use persistence::FileSyncBarrier;
 pub(crate) use persistence::PersistenceDrain;
+#[cfg(feature = "simulator")]
+pub use persistence::SimulatedWriterProcess;
 pub use persistence::{
     APPEND_BATCH_WAL_BYTES_MAX, PartitionPersistence, PersistenceCompletion, PersistenceMetrics,
     PersistenceNotifier,
@@ -104,10 +105,11 @@ mod segment_upload;
 pub use object_delete::{
     ClaimReadOutcome, DeletedIncarnations, ExecutorDeleter, INCARNATION_DELETE_RETRY,
     IncarnationSettled, ListedSegment, MAX_QUEUED_INCARNATIONS, MAX_QUEUED_ORPHANS,
-    ObjectDeleteDone, ObjectDeleteJob, ObjectDeleteOutcome, ObjectDeleteStart, ObjectDeleteWork,
-    ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome, SweptObjects, UploadSweepOutcome,
-    delete_incarnation, delete_long_term_segments, delete_objects, delete_segments,
-    list_segment_starts, sweep_long_term, sweep_segments, sweepable,
+    ObjectDeleteDone, ObjectDeleteJob, ObjectDeleteOutcome, ObjectDeleteProgress,
+    ObjectDeleteStart, ObjectDeleteWork, ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome,
+    SweptObjects, UploadSweepOutcome, delete_incarnation, delete_long_term_segments,
+    delete_objects, delete_segments, list_segment_starts, sweep_long_term, sweep_segments,
+    sweepable,
 };
 mod orphan_sweep;
 pub use orphan_sweep::{
@@ -117,6 +119,7 @@ pub use orphan_sweep::{
 mod fresh_proofs;
 mod orphan_sweep_job;
 pub use fresh_proofs::{FreshProofs, ProofWalk, RebuiltProofs};
+pub use orphan_sweep_job::read_claim;
 mod fresh_upload;
 pub use fresh_upload::{ExecutorFreshUploader, FreshObjectUploader, FreshUploadOutcome};
 mod fresh_sweep;
@@ -138,15 +141,17 @@ mod placed_read;
 mod proven_batch;
 pub use manifest_publish::{
     ExecutorManifestPublisher, MANIFEST_PUT_ATTEMPTS, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
-    ManifestPublished, ManifestPublisher, put_manifest,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishError,
+    ManifestPublishOutcome, ManifestPublished, ManifestPublisher, put_manifest,
 };
 pub use origin_recovery::{
-    DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, PartitionRecovery,
-    RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError, RecoveryPlan, RecoveryPlanError, SkipReason,
-    SkippedObject, plan_partition, scan_fresh_objects,
+    DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, LeftReason, LeftSegment,
+    PartitionRecovery, PublishedSegments, RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError,
+    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, read_own_positions,
+    scan_fresh_objects, take_leftover_segments,
 };
 pub use proven_batch::{ProvenBatch, ProvenBatchError};
+mod positions_publish;
 mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
@@ -179,6 +184,7 @@ pub use long_term_rewrite::{
     SegmentRewrite,
 };
 mod rewrite_share;
+pub use positions_publish::{LogPositions, PositionsPut, StoredPositions};
 pub use rewrite_share::{RewriteBudget, RewriteClock};
 pub use topic_object::{
     ExecutorTopicObjects, TOPIC_OBJECT_RETRY, TopicObjectOutcome, TopicObjects, delete_topic,
@@ -192,13 +198,15 @@ pub mod tiered_floor;
 mod types;
 mod view_fence;
 #[cfg(feature = "simulator")]
-mod wal_storage;
-#[cfg(feature = "simulator")]
-pub use wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
+pub use ::journal::wal_storage::{InjectedFile, InjectedStorage, WalFile, WalStorage};
 
 /// The storage under every partition WAL.
 #[cfg(not(feature = "simulator"))]
 pub type WalStorage = ::journal::durable_storage::DiskStorage;
+
+#[cfg(not(feature = "simulator"))]
+/// File opened through [`WalStorage`].
+pub type WalFile = server_common::disk_io::DataFile;
 
 pub use free_space::{DiskSample, FreeSpaceChange, FreeSpaceReserve, TransferSlots};
 use iggy_binary_protocol::PrepareHeader;
@@ -221,7 +229,7 @@ pub use io::{
     PartitionIncarnation, PartitionIoContinuation, PartitionIoIdentity, PartitionIoJob,
     PartitionIoNotifier, PartitionIoPlan, PartitionIoQuiescence, PartitionIoResources,
     PartitionIoResult, PartitionIoStep, PartitionTeardown, PreparedPrimaryTransfer,
-    largest_legal_job_charge,
+    PrimaryTransferOrigin, largest_legal_job_charge,
 };
 pub use journal::{
     BodyPosition, EVICTED_RING_BYTES_MAX, EVICTED_RING_CAPACITY, EvictedHeader, PollWindowMetrics,
@@ -254,21 +262,26 @@ pub use messages_writer::MessagesWriter;
 pub use offset_storage::delete_persisted_offset;
 pub use partition_storage::{
     CREATED_REVISION_FILE, RevisionRecord, clamp_consumer_offsets,
-    configure_consumer_offsets_with_storage, create_partition_file_hierarchy,
-    delete_partitions_from_disk, ensure_initial_segment, hydrate_partition_log,
-    read_created_revision, read_revision_record, recover_consumer_offsets,
+    clamp_consumer_offsets_with_storage, configure_consumer_offsets_with_storage,
+    create_partition_file_hierarchy, create_partition_file_hierarchy_with_storage,
+    delete_partitions_from_disk, ensure_initial_segment, ensure_initial_segment_with_storage,
+    hydrate_partition_log, hydrate_partition_log_with_storage, read_created_revision,
+    read_revision_record, read_revision_record_with_storage, recover_consumer_offsets,
     recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
+    write_revision_record_with_storage,
 };
 pub use poll_plan::{
-    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult, ReservedPollReply,
+    DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, MissingSegment, PollPlan, PollReadResult,
+    ReservedPollReply,
 };
 pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment, SegmentFiles,
-    SegmentInspection, SegmentInspectionError, SegmentRepair, holds_neither_chain_nor_log,
-    inspect_segments, load_long_term_segments, load_persisted_segments,
-    load_persisted_segments_with_checkpoint, load_placed_segments, load_tiered_segments,
-    read_gap_start,
+    PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
+    RecoverySource, SegmentFiles, SegmentInspection, SegmentInspectionError, SegmentRepair,
+    holds_neither_chain_nor_log, holds_neither_chain_nor_log_with_storage, inspect_segments,
+    load_long_term_segments, load_persisted_segments, load_persisted_segments_with_checkpoint,
+    load_persisted_segments_with_storage, load_placed_segments, load_segments,
+    load_tiered_segments, read_gap_start, read_gap_start_with_storage,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};
@@ -281,80 +294,6 @@ pub use types::{
     PollingConsumer, REPAIR_MAX_STALL_RETRIES, REPAIR_RETRY_BACKOFF_SHIFT_MAX, REPAIR_RETRY_TICKS,
     RepairConclusion, RepairIngest, RepairSession,
 };
-
-/// A partition's message log, named so a caller can carry one across a rebuild.
-///
-/// Exists for the simulator, which has no segment files and so must hold the log
-/// itself for a restarted replica to come back with its data (see
-/// [`IggyPartition::adopt_retained_log`]). Names the only journal
-/// `IggyPartition::log` is instantiated with rather than widening anything.
-#[cfg(any(test, feature = "simulator"))]
-pub type RetainedPartitionLog =
-    log::SegmentedLog<journal::PartitionJournal<journal::PartitionJournalMemStorage>>;
-
-/// Everything a partition hands its own next incarnation across a simulated
-/// restart.
-#[cfg(any(test, feature = "simulator"))]
-#[derive(Default)]
-pub struct RetainedPartitionState {
-    /// The message log, segments and journal.
-    pub log: RetainedPartitionLog,
-    /// The sequencer's op: the newest prepare the partition held.
-    pub head_op: u64,
-    /// The `commit_min` of the partition: the newest op it applied.
-    pub applied_op: u64,
-    /// Checksum of the prepare at `head_op`, which the next prepare stamps as
-    /// its parent.
-    pub prepare_checksum: u128,
-    /// Capacity of the retry table, `None` while the log has not fixed it.
-    pub retry_capacity: Option<usize>,
-    /// The retry table's watermarks, ascending by client.
-    pub retry_protection: Vec<consensus::DedupWatermark>,
-    /// Newest metadata op the partition's state depends on. A client request
-    /// with an older metadata watermark is refused.
-    pub required_metadata_frontier: u64,
-    /// Newest metadata `FinalizeSession` op whose retirement debt a committed
-    /// payment covers.
-    pub retirement_paid_through: u64,
-    /// Offset counter the previous incarnation had proved durable.
-    pub durable_offset: u64,
-    /// Highest offset it had written, durable or not.
-    pub write_offset: u64,
-    pub(crate) offset_space: iggy_partition::OffsetSpace,
-    /// Stored offsets of consumers, as `(consumer id, offset)`.
-    pub consumer_offsets: Vec<(u32, u64)>,
-    /// Stored offsets of consumer groups, as `(group id, offset)`.
-    pub consumer_group_offsets: Vec<(u32, u64)>,
-    /// Durable offsets of external groups, as `(group id, offset)`.
-    pub external_group_offsets: Vec<(u32, u64)>,
-    pub(crate) emptied_at: u64,
-    pub(crate) consumer_group_owners:
-        std::collections::BTreeMap<u64, iggy_partition::InstalledConsumerGroupOwner>,
-    pub(crate) history_transition: Option<iggy_partition::InstalledPartitionHistory>,
-    pub(crate) owner_retirement:
-        Option<iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest>,
-    pub(crate) producers: producer_state::ProducerTable,
-    pub(crate) machines: Option<state_machine::StateMachineSnapshot>,
-}
-
-#[cfg(any(test, feature = "simulator"))]
-impl RetainedPartitionState {
-    /// The state of a partition whose boot recovered a log with nothing in it:
-    /// the first segment of the chain, as
-    /// [`IggyPartition::with_in_memory_storage`] plants it, and no op.
-    /// `Default` alone leaves the chain without that segment.
-    #[must_use]
-    pub fn empty(segment_size: iggy_common::IggyByteSize) -> Self {
-        let mut state = Self::default();
-        state.log.add_persisted_segment(
-            Segment::new(0, segment_size),
-            server_common::SegmentStorage::default(),
-            None,
-            None,
-        );
-        state
-    }
-}
 
 /// Partition-level data plane operations.
 ///

@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use iggy::prelude::{ConsumerGroupClient, Identifier, IggyClient};
 use kafka_protocol::messages::find_coordinator_request::FindCoordinatorRequest;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::offset_commit_request::{
@@ -42,8 +43,9 @@ use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
 use kafka_protocol::messages::{
     FindCoordinatorResponse, GroupId, HeartbeatRequest, HeartbeatResponse, JoinGroupRequest,
-    JoinGroupResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetFetchRequest,
-    OffsetFetchResponse, SyncGroupRequest, SyncGroupResponse, TopicName,
+    JoinGroupResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, SyncGroupRequest,
+    SyncGroupResponse, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use tokio::io::AsyncWriteExt;
@@ -51,12 +53,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use iggy_gateway_kafka::bridge::{IggyBridge, IggyBridgeConfig};
+use iggy_gateway_kafka::bridge::{
+    COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, IggyBridge, IggyBridgeConfig, cluster_id_stream,
+};
+use iggy_gateway_kafka::coordinator::{CoordinationConfig, PARTITIONS};
 use iggy_gateway_kafka::group::GroupCoordinatorConfig;
 use iggy_gateway_kafka::listener::{BrokerEntry, ListenerConfig, SecurityProtocol, parse_brokers};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT, API_KEY_JOIN_GROUP, API_KEY_OFFSET_COMMIT,
-    API_KEY_OFFSET_FETCH, API_KEY_SYNC_GROUP, ERROR_NONE,
+    API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT, API_KEY_JOIN_GROUP, API_KEY_METADATA,
+    API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_FETCH, API_KEY_SYNC_GROUP, ERROR_NONE, NO_CONTROLLER_ID,
 };
 use iggy_gateway_kafka::server::{BoundListener, bind_listener};
 use iggy_gateway_kafka::{CoordinatorLog, GatewayConfig, KafkaGateway};
@@ -160,6 +165,95 @@ pub async fn start_gateway(
         shutdown,
         task,
     }
+}
+
+/// Gateway 1, which lists a gateway 2 that does not run.
+pub async fn beside_a_silent_gateway(bridge: IggyBridgeConfig) -> Gateway {
+    let handover = CoordinationConfig::default().controller_handover;
+    beside_a_silent_gateway_after(handover, bridge).await
+}
+
+/// [`beside_a_silent_gateway`], which adds partitions once it was the controller for `handover`.
+pub async fn beside_a_silent_gateway_after(
+    handover: Duration,
+    bridge: IggyBridgeConfig,
+) -> Gateway {
+    let sockets = [(); 2].map(|()| bind_listener("127.0.0.1:0").expect("bind ephemeral port"));
+    let addrs = [0, 1].map(|at: usize| sockets[at].local_addr().expect("local addr"));
+    let [socket, _] = sockets;
+    let mut config = gateway_config(1, listed(&addrs));
+    config.coordination.controller_handover = handover;
+    start_gateway(bridge, config, socket, addrs[0]).await
+}
+
+/// [`beside_a_silent_gateway`] while the log partition of the controller has no owner, until the
+/// holder leaves. `client` becomes the holder.
+pub async fn gateway_without_a_controller(
+    bridge: IggyBridgeConfig,
+    client: IggyClient,
+) -> (Gateway, LeaseHolder) {
+    // The first run creates the topics of the log.
+    let gateway = beside_a_silent_gateway(bridge.clone()).await;
+    eventually(SETTLE, "the gateway to be the controller", || async {
+        (named_controller(gateway.addr).await == 1).then_some(())
+    })
+    .await;
+    gateway.stop().await;
+    let holder = LeaseHolder::join(client, PARTITIONS as usize).await;
+    let gateway = beside_a_silent_gateway(bridge).await;
+    assert_eq!(named_controller(gateway.addr).await, NO_CONTROLLER_ID);
+    (gateway, holder)
+}
+
+/// A member of the lease group that claims none of the partitions Iggy gives it, as a gateway that
+/// crashed, until Iggy ends its session.
+pub struct LeaseHolder {
+    client: IggyClient,
+}
+
+impl LeaseHolder {
+    /// Joins the group, and waits until Iggy gives it `share` partitions. The first member gets all
+    /// of them and keeps the low ones when others join. So it also keeps log partition 0.
+    pub async fn join(client: IggyClient, share: usize) -> Self {
+        let [stream, topic, group] = Self::group();
+        client
+            .join_consumer_group(&stream, &topic, &group)
+            .await
+            .expect("join the lease group");
+        eventually(SETTLE, "the partitions for the holder", || async {
+            let given = client
+                .sync_consumer_group(&stream, &topic, &group)
+                .await
+                .ok()??;
+            (given.partitions.len() == share).then_some(())
+        })
+        .await;
+        Self { client }
+    }
+
+    pub async fn leave(self) {
+        let [stream, topic, group] = Self::group();
+        self.client
+            .leave_consumer_group(&stream, &topic, &group)
+            .await
+            .expect("leave the lease group");
+    }
+
+    fn group() -> [Identifier; 3] {
+        [
+            &cluster_id_stream("kafka"),
+            COORDINATOR_LOG_TOPIC,
+            COORDINATOR_LEASE_GROUP,
+        ]
+        .map(|name| Identifier::named(name).expect("a name"))
+    }
+}
+
+/// The controller that the Metadata of the gateway at `addr` names.
+pub async fn named_controller(addr: SocketAddr) -> i32 {
+    let request = MetadataRequest::default();
+    let response: MetadataResponse = call(addr, API_KEY_METADATA, 9, &request).await;
+    response.controller_id.0
 }
 
 /// A bridge, retried while a new cluster elects its metadata primary.
@@ -268,13 +362,32 @@ pub fn gateway_of(gateways: &[Gateway], node_id: u16) -> &Gateway {
         .expect("a listed gateway")
 }
 
-/// One member joins `group` at `addr` and syncs as its leader. Returns its member id and
-/// generation.
+/// One member with a session of 30 s joins `group` at `addr` and syncs as its leader. Returns its
+/// member id and generation.
 pub async fn join_and_sync(addr: SocketAddr, group: &str) -> (StrBytes, i32) {
+    join_and_sync_for(addr, group, 30_000).await
+}
+
+/// [`join_and_sync`] with a session of `session_timeout_ms`.
+pub async fn join_and_sync_for(
+    addr: SocketAddr,
+    group: &str,
+    session_timeout_ms: i32,
+) -> (StrBytes, i32) {
+    join_and_sync_within(addr, group, session_timeout_ms, 30_000).await
+}
+
+/// [`join_and_sync_for`] for a member that a later rebalance waits for `rebalance_timeout_ms`.
+pub async fn join_and_sync_within(
+    addr: SocketAddr,
+    group: &str,
+    session_timeout_ms: i32,
+    rebalance_timeout_ms: i32,
+) -> (StrBytes, i32) {
     let join = JoinGroupRequest::default()
         .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
-        .with_session_timeout_ms(30_000)
-        .with_rebalance_timeout_ms(30_000)
+        .with_session_timeout_ms(session_timeout_ms)
+        .with_rebalance_timeout_ms(rebalance_timeout_ms)
         .with_member_id(StrBytes::new())
         .with_protocol_type(StrBytes::from_static_str("consumer"))
         .with_protocols(vec![

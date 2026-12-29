@@ -957,10 +957,17 @@ async fn given_fs_put_cut_by_the_progress_timeout_when_putting_it_again_should_s
  {
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("a");
+    let calls = StoreCallPolicy {
+        // Real filesystem syncs on a loaded runner can exceed the 50 ms
+        // in-memory test timeout, so only the stalled streamed put uses a
+        // short progress timeout while the retry and read use the defaults.
+        progress_timeout: Duration::from_millis(200),
+        ..StoreCallPolicy::default()
+    };
     let store = TierStore::new(
         FsStore::new(directory.path()),
         bus(),
-        quick_calls(),
+        calls,
         StoreWriter::default(),
     );
     let if_absent = PutOptions {
@@ -980,10 +987,14 @@ async fn given_fs_put_cut_by_the_progress_timeout_when_putting_it_again_should_s
         "{left:?}"
     );
 
-    store.put("a/b", body(4, 4), &if_absent).await.unwrap();
+    let expected = [[0_u8; 4], [1; 4], [2; 4], [3; 4]].concat();
+    store
+        .put("a/b", PutBody::from_bytes(expected.clone()), &if_absent)
+        .await
+        .unwrap();
 
     let stored = store.get_range("a/b", 0..16).await.unwrap();
-    assert_eq!(stored.bytes, [[0_u8; 4], [1; 4], [2; 4], [3; 4]].concat());
+    assert_eq!(stored.bytes, expected);
     // A task of the retry removes the scratch file of the cut put.
     until(|| names(&parent) == ["b"]).await;
 }

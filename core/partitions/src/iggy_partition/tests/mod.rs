@@ -99,7 +99,7 @@ const MESSAGE_LESS_GROUP_ID: u64 = 7;
 const MESSAGE_LESS_EXTERNAL_GROUP_ID: u32 = 5;
 const MESSAGE_LESS_EXTERNAL_OFFSET: u64 = 9;
 
-pub(super) fn checksummed_segment_prepare(
+pub fn checksummed_segment_prepare(
     op: u64,
     parent: u128,
     offset: u64,
@@ -541,6 +541,7 @@ pub fn poll_read_result<B: MessageBus>(
         truncated: false,
         read_error: None,
         first_batch_over_limit: false,
+        missing_remote_segment: None,
     }
 }
 
@@ -755,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 
@@ -1311,8 +1313,8 @@ pub(super) fn recording_partition_at(
 
 /// The offer `partition` serves once the store answered its check and the I/O
 /// turn pinned its plan.
-async fn serve_offer(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn serve_offer<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
 ) -> Rc<crate::state_transfer::PartitionStateTransferOffer> {
     let config = repair_config();
     let first = after_store_check(partition, &config).await;
@@ -1325,8 +1327,8 @@ async fn serve_offer(
 }
 
 /// The first offer round of `partition` that does not wait for the store.
-async fn after_store_check(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn after_store_check<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
     config: &PartitionsConfig,
 ) -> Result<Rc<crate::state_transfer::PartitionStateTransferOffer>, PartitionTransferUnavailable> {
     const ROUNDS_MAX: usize = 100;
@@ -1653,6 +1655,21 @@ async fn partition_with_committed_send(
     PartitionsConfig,
     u128,
 ) {
+    partition_with_committed_send_at(root, durability, replica_count, 0).await
+}
+
+/// [`partition_with_committed_send`] whose primary stamped op 1 at `timestamp`.
+async fn partition_with_committed_send_at(
+    root: &std::path::Path,
+    durability: iggy_common::Durability,
+    replica_count: u8,
+    timestamp: u64,
+) -> (
+    IggyPartition<RecordingBus>,
+    SentFrames,
+    PartitionsConfig,
+    u128,
+) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
@@ -1669,7 +1686,7 @@ async fn partition_with_committed_send(
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-    let prepare = checksummed_segment_prepare(1, 0, 0, b"first");
+    let prepare = stamped_segment_prepare(1, 0, 0, b"first", timestamp);
     let header = *prepare.header();
     persistence
         .append(prepare.clone().into_frozen(), durability.is_persisted())
@@ -1908,8 +1925,8 @@ fn file_len(path: &std::path::Path) -> u64 {
 }
 
 /// Runs the tick's superblock step between install steps, as the shard does.
-async fn finish_install_io<SB: SuperblockStore>(
-    partition: &mut IggyPartition<IggyMessageBus, SB>,
+async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
 ) -> Result<
     crate::state_transfer::PartitionInstallOutcome,
     crate::state_transfer::PartitionInstallError,
@@ -1945,8 +1962,8 @@ async fn finish_install_io<SB: SuperblockStore>(
     panic!("install did not finish in {STEPS_MAX} steps");
 }
 
-/// [`DiskStorage`] whose read-only opens and link-following existence
-/// checks of one path fail with `EIO`.
+/// [`DiskStorage`] whose read-only opens, directory syncs and link-following
+/// existence checks of one path fail with `EIO`.
 struct FailingPathStorage(std::path::PathBuf);
 
 impl FailingPathStorage {
@@ -1975,6 +1992,7 @@ impl DurableStorage for FailingPathStorage {
     }
 
     async fn sync_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.check(path)?;
         DiskStorage::default().sync_directory(path).await
     }
 
@@ -2197,6 +2215,8 @@ mod eviction;
 mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
+mod geo_position_races;
+mod geo_position_room;
 mod geo_positions;
 mod handover_recovery;
 mod history;
@@ -2248,6 +2268,7 @@ mod state_transfer_offer;
 mod state_transfer_segments;
 mod superblock;
 mod tiering;
+mod timestamp_floor;
 mod topic_object;
 mod total_retention;
 mod transfer_ownership;

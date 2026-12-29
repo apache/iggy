@@ -226,7 +226,7 @@ type Client interface {
 	// deferred polls at once, and a call waits for a free slot within its
 	// deadline.
 	//
-	// Uncompressed payloads and user headers alias the reply buffer; copy
+	// Payloads and user headers alias the reply buffer; copy
 	// those bytes to retain only the message you need.
 	PollMessages(
 		ctx context.Context,
@@ -475,13 +475,28 @@ type Client interface {
 	// GetPersonalAccessTokens get the info about all the personal access tokens of the currently authenticated user.
 	GetPersonalAccessTokens(ctx context.Context) ([]PersonalAccessTokenInfo, error)
 
-	// LoginWithPersonalAccessToken login the user with the provided personal access token.
+	// LoginWithPersonalAccessToken logs in the user with the provided personal
+	// access token. When a session is already bound, the client attempts to
+	// log out the previous session within a bounded timeout before signing in;
+	// if no node answers within that cap, the old session can linger until its
+	// lease expires.
 	LoginWithPersonalAccessToken(ctx context.Context, token string) (*IdentityInfo, error)
 
-	// LoginUser login a user by username and password.
+	// LoginUser logs in a user by username and password. When a session is
+	// already bound, the client attempts to log out the previous session
+	// within a bounded timeout before signing in; if no node answers within
+	// that cap, the old session can linger until its lease expires.
 	LoginUser(ctx context.Context, username string, password string) (*IdentityInfo, error)
 
-	// LogoutUser logout the currently authenticated user.
+	// LogoutUser logs out the currently authenticated user. It signs the
+	// client out locally on success, on a committed server outcome, on an
+	// uncertain outcome (OperationUncertain), or when stopping an in-progress
+	// automatic recovery on an already-unbound session. Pre-admission and
+	// uncommitted refusals (such as ErrTransientNotAccepted, ErrLifecycleBusy,
+	// ErrFreeSpaceReserveReached, ErrNotConnected, ErrClientShutdown,
+	// ErrPendingOperationsFull, ErrPendingOperationTooLarge, LaneBlocked,
+	// context.Canceled, or context.DeadlineExceeded) preserve the sign-in and
+	// any automatic recovery.
 	LogoutUser(ctx context.Context) error
 
 	// GetStats get the stats of the system such as PID, memory usage, streams count etc.

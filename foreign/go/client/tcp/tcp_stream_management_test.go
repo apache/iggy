@@ -256,13 +256,13 @@ func TestCreatePartitions_InvalidatesTheCachedPartitionCount(t *testing.T) {
 	streamId := numericIdentifier(t, 1)
 	topicId := numericIdentifier(t, 2)
 	key := newTopicKey(streamId, topicId)
-	client.topics.setPartitionsCount(key, 3)
+	client.topics.setPartitionsCount(key, 3, 0)
 
 	require.NoError(t, client.CreatePartitions(context.Background(), streamId, topicId, 2))
 	_, cached := client.topics.partitionsCount(key)
 	assert.False(t, cached, "a partition change must force a metadata reread")
 
-	client.topics.setPartitionsCount(key, 5)
+	client.topics.setPartitionsCount(key, 5, 0)
 	require.NoError(t, client.DeletePartitions(context.Background(), streamId, topicId, 2))
 	_, cached = client.topics.partitionsCount(key)
 	assert.False(t, cached)
@@ -277,7 +277,7 @@ func TestDeleteTopic_DropsTheTopicCacheEntry(t *testing.T) {
 	streamId := numericIdentifier(t, 1)
 	topicId := numericIdentifier(t, 2)
 	key := newTopicKey(streamId, topicId)
-	client.topics.setPartitionsCount(key, 3)
+	client.topics.setPartitionsCount(key, 3, 0)
 	client.topics.nextBalanced(key, 3)
 
 	require.NoError(t, client.DeleteTopic(context.Background(), streamId, topicId))

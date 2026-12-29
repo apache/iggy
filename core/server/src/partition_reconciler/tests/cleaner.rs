@@ -36,10 +36,11 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
         while let Ok(frame) = lanes.main.try_recv() {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
             }) = frame
             {
-                trims.push((namespace, up_to_offset));
+                trims.push((namespace, created_revision, up_to_offset));
             }
         }
         trims
@@ -62,6 +63,7 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: WATERMARK,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))
@@ -69,7 +71,7 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
 
     for _ in 0..2 {
         reconcile_pass(&ctx).await;
-        assert_eq!(trims(), [(namespace, WATERMARK)]);
+        assert_eq!(trims(), [(namespace, created_revision, WATERMARK)]);
         assert!(ctx.pending.borrow().contains(&namespace));
     }
 }
@@ -98,10 +100,11 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
         while let Ok(frame) = lanes.main.try_recv() {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
             }) = frame
             {
-                trims.push((namespace, up_to_offset));
+                trims.push((namespace, created_revision, up_to_offset));
             }
         }
         trims
@@ -137,6 +140,7 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: watermark,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))
@@ -144,7 +148,7 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
 
     for _ in 0..2 {
         reconcile_pass(&ctx).await;
-        assert_eq!(trims(), [(namespace, watermark)]);
+        assert_eq!(trims(), [(namespace, created_revision, watermark)]);
         assert!(ctx.pending.borrow().contains(&namespace));
     }
 
@@ -297,6 +301,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: WATERMARK,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
     ))

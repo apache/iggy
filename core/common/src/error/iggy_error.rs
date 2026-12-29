@@ -704,9 +704,12 @@ pub enum IggyError {
     /// path.
     #[error("Cannot open consumer offsets file for path: {0}")]
     CannotOpenConsumerOffsetsFile(String) = 3023,
-    /// The partition holds the maximum number of consumer offsets, `[partition]
-    /// consumer_offsets_max`, so a new consumer cannot store one.
-    #[error("Consumer offset limit reached for partition, raise [partition] consumer_offsets_max")]
+    /// The partition holds the maximum number of consumer offsets: either
+    /// `[partition] consumer_offsets_max` for local offsets, or the fixed
+    /// 4,096 positions per consumer kind on a geo or shadow partition.
+    #[error(
+        "Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind"
+    )]
     TooManyConsumerOffsets = 3024,
     /// The server and the Rust SDK do not return it. The code stays assigned,
     /// so that the SDK error tables keep their meaning.
@@ -920,9 +923,11 @@ pub enum IggyError {
         cause: Box<Self>,
         /// The messages of the send that no confirmation covers, in send order.
         failed: Arc<Vec<IggyMessage>>,
-        /// How many messages at the head of `failed` the request of an
-        /// `OperationUncertain` or `TransientNotCommitted` cause carried, which
-        /// may have committed. Zero for any other cause.
+        /// How many messages at the start of `failed` may have committed: those
+        /// carried by an `OperationUncertain` or `TransientNotCommitted` cause,
+        /// or by a `LaneBlocked` cause when another operation blocked an
+        /// idempotent retry after an earlier attempt lost its reply. Zero for
+        /// any other cause.
         uncertain: usize,
         /// Confirmations of the chunks that committed before `cause`; the
         /// durable prefix of a send that was split into several requests.
@@ -969,6 +974,17 @@ pub enum IggyError {
     /// Only the root user may do that, and it can never make itself inactive.
     #[error("Cannot modify root user")]
     CannotModifyRootUser = 4108,
+    /// The free space on the data disk of the partition primary, minus the
+    /// space this batch needs, would be below `[node] free_space_reserve`, so
+    /// the primary refuses the batch. The partition commits nothing of it, so a
+    /// resend is safe. A topic in the `geo` mode stores the batch in the object
+    /// store before this check, so an origin recovery with
+    /// `[geo] recover_unproven` can take back the refused batch and its resend.
+    /// The refusal lasts until space is freed or the reserve is lowered.
+    #[error(
+        "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
+    )]
+    FreeSpaceReserveReached = 4109,
     /// The topic has no consumer group with this id. Holds the group and the
     /// topic identifiers.
     #[error("Consumer group with ID: {0} for topic with ID: {1} was not found.")]
@@ -1191,10 +1207,10 @@ pub enum IggyError {
     /// Field order: `(partition_id, operation_id)`.
     #[error("Lane of partition {0} blocked by operation {1} with an unknown outcome")]
     PartitionLaneBlocked(u32, u64) = 14009,
-    /// A committing read, a fetch or a poll with `CommitPolicy::OnRead`,
-    /// has no replayable receipt. Its local recovery ID survives session
-    /// replacement. Only explicit abandonment frees progress.
-    #[error("Read {0} has unknown progress, explicit abandonment is required")]
+    /// A committing read has no replayable receipt. While its outcome is unknown, the client
+    /// blocks progress on the affected partitions even across sessions. A definitive late binary
+    /// reply or `abandon_operation` releases the block.
+    #[error("Read {0} may have advanced the stored offset")]
     FetchProgressUncertain(u64) = 14010,
 
     /// A cluster change named a membership revision that is no longer the
@@ -1523,6 +1539,15 @@ mod tests {
         assert_eq!(error.as_code(), 3024);
         assert_eq!(IggyError::from_code(3024), error);
         assert_eq!(IggyError::from_code_as_string(3024), error.as_string());
+    }
+
+    #[test]
+    fn free_space_reserve_reached_round_trips_by_code() {
+        let error = IggyError::FreeSpaceReserveReached;
+        assert_eq!(error.as_code(), 4109);
+        assert_eq!(IggyError::from_code(4109), error);
+        assert_eq!(error.as_string(), "free_space_reserve_reached");
+        assert_eq!(IggyError::from_code_as_string(4109), error.as_string());
     }
 
     #[test]

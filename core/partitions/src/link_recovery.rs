@@ -45,8 +45,8 @@ use futures::{StreamExt, stream};
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, decode_batch_slice};
 use iggy_binary_protocol::linked::carries_linked_flags;
 use iggy_object_store::{
-    KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, PutBody, PutMode, PutOptions,
-    SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
+    KeyLayout, ObjectMeta, ObjectPrefix, ObjectStore, ObjectStoreError, PutBody, PutMode,
+    PutOptions, SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -80,8 +80,8 @@ const LINK_PLAN_CHECKSUM_LEN: usize = 4;
 /// HEADs of `.log` objects one walk has in flight at once.
 const STORE_WALK_HEADS: usize = 16;
 
-/// How often a walk sends the HEAD of a segment it needs, the first one
-/// included, before the walk fails.
+/// How often a recovery sends the HEAD of a segment it needs, the first one
+/// included, before it fails.
 const STORE_WALK_HEAD_ATTEMPTS: u32 = 4;
 
 /// The pause before the second HEAD of a segment, doubled before each one
@@ -304,7 +304,18 @@ pub async fn walk_stored_segments<S: ObjectStore>(
         let Some((start, StopReason::Unreadable(_))) = walk.stopped_at else {
             return Ok(walk);
         };
-        let log = head_again(store, layout, prefix, start).await?;
+        let key = layout.segment_key(&SegmentKey {
+            prefix,
+            start_offset: start,
+            object: SegmentObject::Log,
+        });
+        let log = head_again(store, &key)
+            .await?
+            .map_or(StoredLog::Gone, |meta| StoredLog::Found {
+                size: meta.size,
+                crc32c: meta.crc32c,
+                metadata: SegmentMetadata::try_from(&meta.metadata),
+            });
         let _: Option<StoredLog> = logs.insert(start, log);
     }
 }
@@ -323,33 +334,23 @@ fn above_trim_point(
     listed
 }
 
-/// The HEAD of the `.log` object of the segment keyed `start`, whose first
-/// HEAD failed, sent again after a backoff until one gets an answer.
-async fn head_again<S: ObjectStore>(
+/// The HEAD of the object under `key`, whose first HEAD failed, sent again
+/// after a backoff until one gets an answer. `None` when the object is gone.
+///
+/// # Errors
+/// The store's error for the last attempt.
+pub async fn head_again<S: ObjectStore>(
     store: &S,
-    layout: &KeyLayout,
-    prefix: ObjectPrefix,
-    start: u64,
-) -> Result<StoredLog, ObjectStoreError> {
-    let key = layout.segment_key(&SegmentKey {
-        prefix,
-        start_offset: start,
-        object: SegmentObject::Log,
-    });
+    key: &str,
+) -> Result<Option<ObjectMeta>, ObjectStoreError> {
     let mut backoff = STORE_WALK_HEAD_BACKOFF;
     let mut attempt = 1;
     loop {
         compio::time::sleep(backoff).await;
         attempt += 1;
-        match store.head(&key).await {
-            Ok(meta) => {
-                return Ok(StoredLog::Found {
-                    size: meta.size,
-                    crc32c: meta.crc32c,
-                    metadata: SegmentMetadata::try_from(&meta.metadata),
-                });
-            }
-            Err(ObjectStoreError::NotFound { .. }) => return Ok(StoredLog::Gone),
+        match store.head(key).await {
+            Ok(meta) => return Ok(Some(meta)),
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
             Err(error) if attempt >= STORE_WALK_HEAD_ATTEMPTS => return Err(error),
             Err(_) => backoff = backoff.saturating_mul(2),
         }
