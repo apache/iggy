@@ -71,6 +71,7 @@ async fn given_a_frontier_above_the_recovered_log_when_loading_a_replicated_dura
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -166,6 +167,7 @@ async fn given_a_recorded_frontier_when_rebuilding_a_refused_chain_of_a_wider_gr
                     0,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions {
                     durability,
                     ..TopicRuntimeOptions::default()
@@ -235,6 +237,7 @@ async fn given_a_stored_consumer_offset_inside_wal_data_when_loading_should_keep
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -359,6 +362,7 @@ async fn given_a_failing_claim_when_rebuilding_a_fenced_chain_should_refuse_not_
             namespace,
             partition_stats: Arc::clone(&stats),
             partition_metadata: &partition_metadata,
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,

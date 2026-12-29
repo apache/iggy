@@ -54,6 +54,8 @@ use std::process::Stdio;
 pub mod barrier_chains;
 mod disk_records;
 mod frontier_rebuilds;
+mod legacy_wal_recovery;
+mod peer_receipts;
 mod placement;
 mod retention_recovery;
 mod superblocks;
@@ -100,6 +102,7 @@ async fn given_a_partition_created_inside_clock_skew_when_recovering_the_disk_sh
                     created_op: REVISION,
                     ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
                 },
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -148,6 +151,7 @@ async fn given_a_legacy_epoch_when_loading_a_missing_singleton_should_preserve_t
                     created_op: 7,
                     ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
                 },
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -297,6 +301,7 @@ async fn given_a_foreign_legacy_partition_without_a_wal_when_recovering_should_w
                 revision,
                 0,
             ),
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -359,6 +364,7 @@ async fn assert_uninitialized_partition_recovers(replica_count: u8) {
                     REVISION,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -439,6 +445,7 @@ async fn given_a_copy_restored_from_before_its_initialization_record_when_loadin
                 REVISION,
                 0,
             ),
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -509,6 +516,7 @@ async fn given_initialized_partition_when_directory_lost_should_preserve_recover
                     REVISION,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -577,6 +585,7 @@ async fn given_storage_younger_than_an_unrecorded_partition_when_loading_should_
                         created_op,
                         ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
                     },
+                    peer_prefix: None,
                     topic_runtime: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: 0,
@@ -926,6 +935,7 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                         0,
                         CREATED_VIEW,
                     ),
+                    peer_prefix: None,
                     topic_runtime: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: REPLICA,
@@ -1013,6 +1023,7 @@ async fn given_durable_state_below_creation_view_when_loading_should_refuse_unch
                     0,
                     CREATED_VIEW,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
@@ -1094,6 +1105,7 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
+            peer_prefix: None,
             topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -1122,6 +1134,7 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
+            peer_prefix: None,
             topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
@@ -1230,6 +1243,7 @@ async fn given_a_record_under_another_configuration_when_loading_should_tombston
                     0,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: self_node,
@@ -1444,6 +1458,7 @@ async fn given_an_unreadable_superblock_when_loading_should_tombstone_only_a_sin
                     7,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -1518,6 +1533,7 @@ async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_err
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &partition,
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
@@ -1792,6 +1808,7 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
                     0,
                     CREATED_VIEW,
                 ),
+                peer_prefix: None,
                 topic_runtime: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
@@ -1884,6 +1901,7 @@ async fn missing_or_corrupt_retry_checkpoints_fence_only_the_partition() {
                     0,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -1948,6 +1966,7 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
                     0,
                     0,
                 ),
+                peer_prefix: None,
                 topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
@@ -1967,103 +1986,6 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
         assert_eq!(std::fs::read(&log_path).unwrap(), bytes);
         assert!(!directory.join("prepares-0").exists());
     }
-}
-
-#[compio::test]
-async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty() {
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let namespace = IggyNamespace::new(1, 1, 0);
-    let mut parent = 0;
-    let prepares = [0, 1].map(|offset| {
-        let prepare = send_prepare(&config, offset + 1, parent, offset);
-        parent = prepare.header().checksum;
-        prepare
-    });
-    let tail_body = prepares[1].as_slice()[size_of::<PrepareHeader>()..].to_vec();
-    // One batch fills a segment, so the second batch starts the next one.
-    let segment_size = IggyByteSize::from(tail_body.len() as u64);
-    let runtime = TopicRuntimeOptions {
-        durability: iggy_common::Durability::Persisted,
-        segment_size: Some(segment_size),
-        preallocate_segments: Some(false),
-        ..Default::default()
-    };
-    drop(
-        build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(&config),
-            FreshPartition {
-                namespace,
-                stats: Arc::new(PartitionStats::default()),
-                created_revision: 0,
-                created_op: 0,
-                created_at_us: 0,
-                runtime_options: runtime.into(),
-                cluster_id: CLUSTER,
-                self_replica_id: REPLICA,
-            },
-            ReplicaSet::all(REPLICAS),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .unwrap(),
-    );
-    let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
-    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-        .await
-        .unwrap();
-    for prepare in prepares {
-        journal.append(prepare.into_frozen()).await.unwrap();
-    }
-    write_receipt_checkpoint(&wal, &config, namespace, 1, 1);
-    journal.checkpoint(1).await.unwrap();
-    drop(journal);
-    let partitions_config = solo_partitions_config(&config);
-    std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
-    std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
-    let partitions = solo_partitions(&config);
-    let partition = Box::pin(load_partition(
-        PartitionLoad {
-            config: &config,
-            dates: StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            partition_stats: Arc::new(PartitionStats::default()),
-            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            topic_runtime: runtime.into(),
-            cluster_id: CLUSTER,
-            self_replica_id: REPLICA,
-        },
-        partitions.config(),
-        ReplicaSet::all(REPLICAS),
-        Rc::new(IggyMessageBus::new(0)),
-        None,
-        &mut ChainRecovery::Kept,
-    ))
-    .await
-    .unwrap();
-    assert_eq!(partition.log.active_segment().start_offset, 1);
-    assert_eq!(partition.log.active_segment().size.as_bytes_u64(), 0);
-    assert!(partition.log.messages_writers().last().unwrap().is_none());
-    assert_eq!(
-        std::fs::read(partitions_config.get_messages_path(1, 1, 0, 1)).unwrap(),
-        tail_body
-    );
-    drop(partition);
-    let recovered = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-        .await
-        .unwrap();
-    assert_eq!(recovered.head(), 2);
-    assert_eq!(
-        recovered.prepares().await.unwrap()[1].as_slice()[size_of::<PrepareHeader>()..],
-        tail_body
-    );
 }
 
 #[compio::test]
@@ -2129,6 +2051,7 @@ async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() 
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
                 partition_metadata: &metadata,
+                peer_prefix: None,
                 topic_runtime: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
@@ -2328,6 +2251,7 @@ async fn try_load_incarnation(
                 created_revision,
                 created_view,
             ),
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions {
                 durability: iggy_common::Durability::Persisted,
                 consumer_offset_durability: iggy_common::Durability::Persisted,
@@ -2439,6 +2363,34 @@ async fn given_a_recorded_reservation_when_building_fresh_should_plant_at_the_ap
         RESERVED,
         "a rebuild resumes ON its recorded reservation, so re-claiming here would \
          burn a lease block and two fsyncs per rebuild"
+    );
+
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let loaded = Box::pin(load_partition(
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        &solo_partitions_config(&config),
+        ReplicaSet::all(1),
+        Rc::new(IggyMessageBus::new(0)),
+        None,
+        &mut ChainRecovery::Kept,
+    ))
+    .await
+    .expect("reopen the rebuilt partition and its WAL");
+    assert_eq!(loaded.mint_frontier(), RESERVED);
+    assert_eq!(
+        loaded.offset_frontier(),
+        0,
+        "an empty WAL checkpoint at a reservation does not commit any offsets"
     );
 }
 

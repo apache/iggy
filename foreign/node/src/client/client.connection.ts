@@ -44,7 +44,7 @@ import { evictionError } from '../wire/vsr/reply.js';
  * @returns TCP socket
  */
 const createTcpSocket = (options: TcpOption): Socket => {
-  return createConnection(options);
+  return createConnection({ noDelay: true, ...options });
 };
 
 /**
@@ -63,7 +63,9 @@ const createTlsSocket = ({ port, ...options }: TlsOption): Socket => {
       tlsOptions.servername === undefined &&
       isIP(tlsOptions.host) === 0)
     tlsOptions.servername = tlsOptions.host;
-  return TLSConnect(port, tlsOptions);
+  const socket = TLSConnect(port, tlsOptions);
+  if (options.noDelay !== false) socket.setNoDelay(true);
+  return socket;
 };
 
 // A missing or unreadable CA file is a configuration error rather than a
@@ -121,6 +123,7 @@ export class IggyConnection extends EventEmitter {
   socket!: Socket;
   connected = false;
   ending = false;
+  received = 0;
   /** Set when the connection was destroyed before it failed, so that its dial was never announced. */
   private cancelled = false;
   failure?: unknown;
@@ -217,9 +220,10 @@ export class IggyConnection extends EventEmitter {
     let release: (() => void) | undefined;
     let pending: Pending | undefined;
     try {
-      release = await this.admissions.acquire(deadline, signal);
+      release = this.admissions.tryAcquire(signal) ?? await this.admissions.acquire(deadline, signal);
       signal.throwIfAborted();
-      if (Date.now() >= deadline)
+      const remaining = deadline - Date.now();
+      if (remaining <= 0)
         throw new VsrResponseTimeoutError(0);
       if (!this.connected || this.failed)
         throw this.failure ?? new Error('replica connection is not ready');
@@ -241,7 +245,30 @@ export class IggyConnection extends EventEmitter {
         void this.writeFrames();
       }
       try {
-        return await waitWithin(response, deadline, signal);
+        return await new Promise<LinkAttempt>((complete, fail) => {
+          const left = deadline - Date.now();
+          if (left <= 0) {
+            fail(new VsrResponseTimeoutError(0));
+            return;
+          }
+          let timer: NodeJS.Timeout | undefined;
+          const onAbort = () => {
+            clearTimeout(timer);
+            fail(signal.reason ?? new Error('operation aborted'));
+          };
+          if (left <= 2_147_483_647) {
+            timer = setTimeout(() => {
+              signal.removeEventListener('abort', onAbort);
+              fail(new VsrResponseTimeoutError(left));
+            }, left);
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          void response.then((result) => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+            complete(result);
+          });
+        });
       } catch (error) {
         if (afterSend && pending.started && signal.aborted) {
           // The server answers a cancelled read that commits once: refused when the cancel won, or with what it
@@ -285,15 +312,23 @@ export class IggyConnection extends EventEmitter {
           if (pending.done)
             continue;
           pending.started = true;
-          const written = new Promise<void>((resolve, reject) => {
-            this.socket.write(pending.frame, (error?: Error | null) => error ? reject(new ConnectionClosedError(error)) : resolve());
+          await new Promise<void>((resolve) => {
+            let timedOut = false;
+            let settled = false;
+            const timer = setTimeout(() => {
+              if (settled) return;
+              timedOut = true;
+              this.fail(new VsrResponseTimeoutError(OPERATION_TIMEOUT_MS));
+            }, OPERATION_TIMEOUT_MS);
+            this.socket.write(pending.frame, (error?: Error | null) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (error && !timedOut)
+                this.fail(new ConnectionClosedError(error));
+              resolve();
+            });
           });
-          try {
-            await waitWithin(written, Date.now() + OPERATION_TIMEOUT_MS);
-          } catch (error) {
-            this.fail(error);
-            await written.catch(() => undefined);
-          }
         } finally {
           pending.owner?.release();
         }
@@ -311,6 +346,8 @@ export class IggyConnection extends EventEmitter {
     try {
       if (!Buffer.isBuffer(data))
         throw new ProtocolFrameError('socket returned text instead of binary data');
+      if (data.length > 0)
+        this.received += 1;
       const frames = this.decoder.push(data);
       if (!this.decoder.hasBufferedData) {
         clearTimeout(this.frameTimer);

@@ -18,6 +18,7 @@
 #[cfg(any(test, feature = "simulator"))]
 use super::PendingPartitionTransition;
 use super::{IggyPartition, OffsetSpace, SuperblockIntent, materialization_batch_meta};
+use crate::state_transfer::AppendReservation;
 use consensus::{PartitionDiagEvent, PlaneKind, ReplicaLogContext, emit_partition_diag};
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader};
@@ -82,6 +83,9 @@ where
                 reserved.max(self.durable_offset_reserved.get()),
             ),
             SuperblockIntent::Install(frontier) => (self.advanced_frontier(frontier), frontier),
+            SuperblockIntent::InstallReserved { frontier, reserved } => {
+                (self.advanced_frontier(frontier), reserved)
+            }
             SuperblockIntent::Quarantine(frontier) => {
                 (frontier, self.durable_offset_reserved.get())
             }
@@ -123,16 +127,18 @@ where
         crate::PartitionIoVerdict::Pending
     }
 
+    /// The peer log must cover this frontier before a restarted shadow can serve polls.
+    pub(crate) fn peer_replay_frontier(&self) -> u64 {
+        self.offset_frontier()
+            .max(self.durable_offset_frontier.get())
+    }
+
     /// A peer manifest can commit before a checkpoint or a later prepare
     /// records its commit. Persist its floor before exposing the new log.
     /// During replay, never publish a prefix below the last durable floor.
     pub(crate) fn peer_manifest_ready(&self, floor: Option<u64>) -> bool {
         let frontier = floor.map_or(0, |offset| offset.saturating_add(1));
-        if frontier
-            < self
-                .offset_frontier()
-                .max(self.durable_offset_frontier.get())
-        {
+        if frontier < self.peer_replay_frontier() {
             return false;
         }
         if self.superblock.is_none() || self.durable_offset_frontier.get() >= frontier {
@@ -197,7 +203,7 @@ where
 
     pub(crate) fn capture_isolated_install_frontier(
         &self,
-        frontier: u64,
+        intent: SuperblockIntent,
     ) -> Result<Option<crate::state_transfer::InlineInstallJob>, ()> {
         let Some(superblock) = self.superblock.as_ref() else {
             return Ok(None);
@@ -211,7 +217,7 @@ where
         Ok(Some((superblock.start_install)(
             Rc::clone(&superblock.store),
             Rc::clone(&self.superblock_lock),
-            self.superblock_state(SuperblockIntent::Install(frontier)),
+            self.superblock_state(intent),
         )))
     }
 
@@ -353,6 +359,7 @@ where
         }
         let frontier = state.offset_frontier;
         let reserved = if self.consensus.replica_count() == 1
+            && !self.consensus.is_learner()
             && !self.durability().is_persisted()
             && !self.linked
         {
@@ -401,6 +408,69 @@ where
         // nothing.
         self.offset_space.committed_seeded |= frontier > 0;
         self.publish_poll_visibility();
+    }
+
+    /// Restore the append-only frontier of an empty cursor validated against the WAL
+    /// and superblock. A replicated learner must not consume a local lease.
+    pub fn restore_reserved_append_position(&mut self, position: u64) {
+        if position > self.mint_frontier() {
+            self.dirty_offset.store(position - 1, Ordering::Relaxed);
+            self.note_append_live();
+        }
+    }
+
+    /// The WAL-backed empty append position above the committed frontier,
+    /// distinct from the end of an unused lease.
+    #[must_use]
+    pub fn handover_append_reservation(&self) -> Option<u64> {
+        self.handover_append_witness()
+            .map(|reserved| reserved.offset)
+    }
+
+    /// The gap this copy can attest to at cut, after all admitted writes settle.
+    #[must_use]
+    pub fn handover_append_witness(&self) -> Option<AppendReservation> {
+        let position = self.checkpoint_append_reservation()?;
+        if self.mint_frontier() != position {
+            return None;
+        }
+        self.reserved_tail_at(position)
+    }
+
+    pub(crate) const fn can_persist_append_reservation(&self) -> bool {
+        self.persistence.is_some() && self.superblock.is_some()
+    }
+
+    pub(crate) fn reserved_tail_at(&self, offset: u64) -> Option<AppendReservation> {
+        let (tail, history) = self.log.segments().split_last()?;
+        if tail.size.as_bytes_u64() != 0
+            || tail.start_offset != offset
+            || history.last().is_some_and(|sealed| {
+                !sealed.sealed
+                    || sealed.size.as_bytes_u64() == 0
+                    || sealed.start_offset > sealed.end_offset
+                    || sealed.end_offset.checked_add(1) != Some(self.offset_frontier())
+            })
+        {
+            return None;
+        }
+        Some(AppendReservation {
+            offset,
+            sealed_start: history.last().map(|sealed| sealed.start_offset),
+        })
+    }
+
+    /// A pinned snapshot describes the committed prefix. Its first post-snapshot
+    /// prepare may already have advanced the live mint counter.
+    pub(crate) fn checkpoint_append_reservation(&self) -> Option<u64> {
+        let wal = self.persistence.as_ref()?;
+        let cursor = wal.segment_checkpoint()?;
+        (wal.segment_checkpoint_is_reserved()
+            && cursor.length == 0
+            && cursor.start_offset == cursor.next_offset
+            && cursor.next_offset > self.offset_frontier()
+            && cursor.next_offset <= self.durable_offset_reserved.get())
+        .then_some(cursor.next_offset)
     }
 
     /// Path of the anchor whose lifecycle is this segment's.
@@ -549,8 +619,18 @@ where
     /// `store_consumer_offset` above 0 with `InvalidOffset` until the next send
     /// re-seeds it.
     pub(crate) fn publish_current_offset(&self) {
-        self.stats
-            .set_current_offset(self.offset.load(Ordering::Acquire));
+        self.stats.set_current_offset(self.reported_commit_offset());
+    }
+
+    /// A shadow can reopen before its manifest has been replayed. Its published
+    /// commit offset still includes the peer floor recorded in the superblock.
+    pub(super) fn reported_commit_offset(&self) -> u64 {
+        let committed = self.offset.load(Ordering::Acquire);
+        if self.peer_log().is_some() {
+            committed.max(self.durable_offset_frontier.get().saturating_sub(1))
+        } else {
+            committed
+        }
     }
 
     /// One past the local committed offset counter, `0` while the offset
@@ -682,6 +762,7 @@ where
     pub fn needs_offset_reservation_extension(&self) -> bool {
         // The shutdown collapse must stay the last superblock write.
         if self.consensus.replica_count() > 1
+            || self.consensus.is_learner()
             || self.superblock.is_none()
             || self.maintenance.shutdown.is_some()
         {

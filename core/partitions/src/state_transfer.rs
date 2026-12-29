@@ -45,8 +45,11 @@ use crate::partition_storage::{
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
 use crate::read_runtime::yield_between_chunks;
-use crate::segment_anchor::ANCHOR_SUFFIX;
-use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
+use crate::remote_segments::{RemoteSegments, ReplacementVersion};
+use crate::segment_anchor::{ANCHOR_SUFFIX, SegmentAnchor};
+use crate::segment_chain::{
+    CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentHasher, SegmentHashes, SegmentRecord,
+};
 use crate::state_machine::{
     SNAPSHOT_BYTES_MAX, SnapshotDecodeError, StateMachineError, StateMachineSnapshot,
 };
@@ -74,25 +77,39 @@ use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use server_common::DISK_USAGE;
 use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
-use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::decode_batch_slice;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::task::Poll;
+use std::time::Instant;
 
 mod retry_checkpoints;
 
-pub use retry_checkpoints::{inspect_retired_consumer_groups, inspect_retry_checkpoint};
+pub use retry_checkpoints::{
+    ReceiptCheckpoint, ReceiptFrontier, inspect_receipt_checkpoint, inspect_retry_checkpoint,
+    inspect_retry_checkpoint_frontier,
+};
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;
+mod local_expiry;
+pub use local_expiry::LocalExpiry;
+pub(crate) use local_expiry::{EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE};
 mod offers;
 mod offsets_wire;
+mod segment_files;
+pub use segment_files::InstallSidecarSweep;
+#[cfg(test)]
+use segment_files::is_injected;
+pub(crate) use segment_files::{
+    canonical_segment_stem, is_segment_sidecar, remove_public_segment_files, segment_dir_entries,
+};
 mod spills;
 
 /// Current state-transfer offsets format, including the prepare-chain anchor.
@@ -108,6 +125,16 @@ pub const CONSUMER_OFFSETS_VERSION: u8 = 9;
 pub const CONSUMER_OFFSETS_HANDOVER_VERSION: u8 = 11;
 /// Version written once the release level has been activated.
 pub const CONSUMER_OFFSETS_ACTIVATED_VERSION: u8 = 12;
+/// Transfer of an empty tail with a reserved append position.
+pub const CONSUMER_OFFSETS_RESERVATION_VERSION: u8 = 13;
+/// A reservation whose gap follows a specific sealed segment.
+pub const CONSUMER_OFFSETS_ANCHORED_VERSION: u8 = 14;
+/// Transfer of verified predecessor anchors between populated segments.
+pub const CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION: u8 = 15;
+/// Transfer of a durable local retention decision for an empty partition.
+pub const CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION: u8 = 16;
+/// Transfer of an empty partition with a nonzero lower bound on expired data.
+pub const CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION: u8 = 17;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -187,6 +214,8 @@ pub struct PartitionTransferSession {
     /// Whether a descriptor has been accepted (an accepted EMPTY manifest is
     /// distinguishable from "still waiting").
     pub target_accepted: bool,
+    /// The accepted manifest carries a segment chain that can name local seals.
+    pub hash_seals: bool,
     /// Ticks since the last frame progress or chunk request. At the
     /// configured repair-retry threshold, the missing piece is requested
     /// again.
@@ -435,7 +464,7 @@ pub struct SeededPrefix {
     hasher: Box<StateArtifactHasher>,
     /// `None` when the prefix failed its walk. The spill then walks the whole
     /// artifact, once the checksum proved that the bytes are the offered ones.
-    walk: Option<SegmentWalk>,
+    walk: Option<Box<SegmentWalk>>,
 }
 
 impl fmt::Debug for SeededPrefix {
@@ -569,6 +598,8 @@ pub struct StagedSegmentMeta {
     /// The manifest checksum of the staged log, which the install keeps as
     /// the stamp of the installed segment.
     pub checksum: u64,
+    /// Hashes of the staged bytes, recorded when the offer carries a chain.
+    pub hashes: Option<SegmentHashes>,
     /// The staged log is a hard link to a sealed segment that this replica
     /// held, so the transfer neither pulled nor rewrote its payload.
     pub linked: bool,
@@ -642,6 +673,7 @@ impl StagedSegmentMeta {
     const fn from_walk(
         entry: &consensus::StateArtifact,
         stats: SegmentWalkStats,
+        hashes: Option<SegmentHashes>,
         index_size: u64,
         log_staging: PathBuf,
         index_staging: PathBuf,
@@ -657,10 +689,30 @@ impl StagedSegmentMeta {
             log_staging,
             index_staging,
             checksum: entry.checksum,
+            hashes,
             linked: false,
             gap_start: stats.gap_start,
             holds_placed: stats.holds_placed,
         }
+    }
+}
+
+/// The reserved empty tail and the sealed predecessor whose end is the committed frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppendReservation {
+    /// The next offset the primary will mint.
+    pub offset: u64,
+    /// The start offset of the preceding segment, if any history is retained.
+    pub sealed_start: Option<u64>,
+}
+
+impl AppendReservation {
+    fn anchor(self, next_offset: u64) -> Option<SegmentAnchor> {
+        Some(SegmentAnchor {
+            planted_start: self.offset,
+            sealed_start: self.sealed_start?,
+            sealed_end: next_offset.checked_sub(1)?,
+        })
     }
 }
 
@@ -673,13 +725,15 @@ pub(crate) struct ConsumerOffsetsWire {
     /// Checksum of the prepare at the offer's committed operation.
     pub prepare_checksum: Option<u128>,
     pub checkpoint_prepare: Vec<u8>,
-    /// The origin group's message-offset frontier: the offset the NEXT
-    /// append will mint, `0` for a partition that never appended. Segments
+    /// The origin group's committed message-offset frontier, `0` for a
+    /// partition that never committed a message. Segments
     /// alone cannot carry this -- retention can GC every sealed segment
     /// while the counter stands at N, and installing such an offer without
     /// this field would restart the receiver's offset space at 0, forking
     /// every future batch stamp from the rest of the group.
     pub next_offset: u64,
+    /// A durable append position above the committed frontier of an empty tail.
+    pub reserved_append_offset: Option<AppendReservation>,
     /// The op of the committed delete that left every offset kind empty, `0`
     /// when the origin knows of none. It lets a receiver that applied less
     /// than that op accept an empty table that a delete emptied. A donor whose
@@ -710,6 +764,13 @@ pub(crate) struct ConsumerOffsetsWire {
     /// 9 layout byte for byte, and a decoder that predates it refuses the tail
     /// as trailing bytes.
     pub machines: Option<StateMachineSnapshot>,
+}
+
+impl ConsumerOffsetsWire {
+    fn append_start(&self) -> u64 {
+        self.reserved_append_offset
+            .map_or(self.next_offset, |reservation| reservation.offset)
+    }
 }
 
 /// Failure decoding the consumer-offsets WIRE artifact (state transfer).
@@ -788,6 +849,10 @@ pub enum ConsumerOffsetsWireError {
     InvalidStateMachines(SnapshotDecodeError),
     /// The release floor disagrees with the artifact version or exceeds its metadata frontier.
     InvalidActivationFloor,
+    /// The reservation does not name the next append of an empty history.
+    InvalidAppendReservation,
+    /// A gap anchor is malformed or does not match the installed segment pair.
+    InvalidSegmentAnchor,
 }
 
 impl From<Truncated> for ConsumerOffsetsWireError {
@@ -825,7 +890,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -868,6 +933,13 @@ impl fmt::Display for ConsumerOffsetsWireError {
                 write!(
                     f,
                     "consumer offset artifact release version differs from its activation floor"
+                )
+            }
+            Self::InvalidSegmentAnchor => write!(f, "invalid transferred segment gap anchor"),
+            Self::InvalidAppendReservation => {
+                write!(
+                    f,
+                    "invalid reserved append position in consumer-offsets artifact"
                 )
             }
         }
@@ -982,8 +1054,9 @@ pub(crate) async fn walk_segment_payload(
     base_offset: u64,
     bytes: &[u8],
     long_term: bool,
-) -> Result<(SegmentWalkStats, Vec<u8>), SegmentWalkError> {
-    let mut walk = SegmentWalk::new(base_offset, long_term);
+    hash_seals: bool,
+) -> Result<(SegmentWalkStats, Vec<u8>, Option<SegmentHashes>), SegmentWalkError> {
+    let mut walk = SegmentWalk::new(base_offset, long_term, hash_seals);
     walk.advance(bytes).await?;
     walk.finish()
 }
@@ -1003,12 +1076,13 @@ pub(crate) struct SegmentWalk {
     position: usize,
     next_offset: u64,
     stats: Option<SegmentWalkStats>,
+    hasher: Option<SegmentHasher>,
     index_bytes: Vec<u8>,
     indexed_position: Option<usize>,
 }
 
 impl SegmentWalk {
-    pub(crate) const fn new(base_offset: u64, long_term: bool) -> Self {
+    pub(crate) fn new(base_offset: u64, long_term: bool, hash_seals: bool) -> Self {
         Self {
             long_term,
             placed: false,
@@ -1016,6 +1090,7 @@ impl SegmentWalk {
             position: 0,
             next_offset: base_offset,
             stats: None,
+            hasher: hash_seals.then(SegmentHasher::default),
             index_bytes: Vec::new(),
             indexed_position: None,
         }
@@ -1024,7 +1099,7 @@ impl SegmentWalk {
     /// Walk `bytes`, the payload from its first byte, from where the last
     /// call stopped to its end.
     async fn advance(&mut self, bytes: &[u8]) -> Result<(), SegmentWalkError> {
-        let mut since_yield = 0usize;
+        let mut unhashed_start = self.position;
         while self.position < bytes.len() {
             // The walk re-hashes every message (`decode_batch_slice` verifies
             // `batch_checksum`), so a multi-GiB artifact is a long CPU pass. On the
@@ -1036,9 +1111,13 @@ impl SegmentWalk {
             // detached tasks and io_uring completions make progress instead of
             // waiting out the whole pass. In a detached task, such as the prefix
             // seed read, the same yields let the pump run.
-            if since_yield >= OFFER_HASH_CHUNK_LEN {
-                since_yield = 0;
-                yield_between_chunks().await;
+            if self.position - unhashed_start >= OFFER_HASH_CHUNK_LEN {
+                if let Some(hasher) = &mut self.hasher {
+                    hash_yielding(hasher, [&bytes[unhashed_start..self.position]]).await;
+                } else {
+                    yield_between_chunks().await;
+                }
+                unhashed_start = self.position;
             }
             if self.position == 0 {
                 self.placed = self.long_term && placement::is_placed(bytes);
@@ -1143,14 +1222,37 @@ impl SegmentWalk {
             // and `decode_batch_slice` already rejects a body shorter than
             // `total_size()`.
             self.position += stored_len;
-            since_yield += stored_len;
+        }
+        if let Some(hasher) = &mut self.hasher {
+            hash_yielding(hasher, [&bytes[unhashed_start..self.position]]).await;
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<(SegmentWalkStats, Vec<u8>), SegmentWalkError> {
+    pub(crate) async fn advance_prefix(
+        &mut self,
+        bytes: &[u8],
+        cancelled: &Cell<bool>,
+    ) -> std::io::Result<bool> {
+        let mut walk = std::pin::pin!(self.advance(bytes));
+        poll_fn(|cx| {
+            if let Err(error) = check_prefix_read(cancelled) {
+                return Poll::Ready(Err(error));
+            }
+            walk.as_mut().poll(cx).map(|result| Ok(result.is_ok()))
+        })
+        .await
+    }
+
+    fn finish(
+        self,
+    ) -> Result<(SegmentWalkStats, Vec<u8>, Option<SegmentHashes>), SegmentWalkError> {
         self.stats.map_or(Err(SegmentWalkError::Empty), |stats| {
-            Ok((stats, self.index_bytes))
+            Ok((
+                stats,
+                self.index_bytes,
+                self.hasher.as_ref().map(SegmentHasher::finalize),
+            ))
         })
     }
 }
@@ -1246,6 +1348,8 @@ impl PartitionStateTransferOffer {
     }
 }
 
+type LocalExpiryRead = futures::channel::oneshot::Receiver<std::io::Result<Option<LocalExpiry>>>;
+
 /// The state one offer describes, captured in the turn that found every
 /// applied op in its segment and none after it. Later commits only append past
 /// these lengths, so hash rounds that span them still describe `commit_op`.
@@ -1253,6 +1357,12 @@ pub(crate) struct TransferPlan {
     commit_op: u64,
     /// Each non-empty segment after the stored front, in chain order.
     segments: Vec<PlannedSegment>,
+    /// Unmarked gaps in the retained logs. Each needs a matching on-disk anchor.
+    gaps: Vec<SegmentAnchor>,
+    checked_anchors: Cell<usize>,
+    /// Only a lone physical tail at the offered append position can carry expiry.
+    expected_expiry: Option<LocalExpiry>,
+    expiry_read: RefCell<Option<LocalExpiryRead>>,
     /// The chain as of `commit_op`, `None` for a partition without one.
     chain: Option<Chain>,
     offsets: ConsumerOffsetsWire,
@@ -1272,29 +1382,41 @@ pub(crate) struct PlannedSegment {
 
 /// What the store answered, for one offer build, about the stored segments
 /// whose `.log` is still on this disk. Filled by a detached task.
-#[derive(Default)]
 pub(crate) struct StoredFrontCheck {
-    held: Rc<RefCell<Option<Vec<SegmentRecord>>>>,
+    source: Option<(Rc<RemoteSegments>, ObjectPrefix)>,
+    front: Rc<RefCell<Option<StoredFront>>>,
+    scope: iggy_object_store::TierScope,
+}
+
+#[derive(Default)]
+struct StoredFront {
+    records: Vec<SegmentRecord>,
+    /// Taken when the pinned offer is ready for the final metadata pass.
+    versions: Option<Vec<ReplacementVersion>>,
+    rechecked: Option<Result<Instant, u64>>,
 }
 
 impl StoredFrontCheck {
-    /// An answered check that holds no segment, for a build with nothing to
-    /// ask or no store to ask.
-    fn answered_empty() -> Self {
+    fn new(source: Option<(Rc<RemoteSegments>, ObjectPrefix)>) -> Self {
+        let front = source.is_none().then(StoredFront::default);
         Self {
-            held: Rc::new(RefCell::new(Some(Vec::new()))),
+            source,
+            front: Rc::new(RefCell::new(front)),
+            scope: iggy_object_store::TierScope::new(),
         }
     }
 
     fn answered(&self) -> bool {
-        self.held.borrow().is_some()
+        self.front.borrow().is_some()
     }
 
     fn holds(&self, record: &SegmentRecord) -> bool {
-        self.held
-            .borrow()
-            .as_ref()
-            .is_some_and(|held| held.contains(record))
+        self.front.borrow().as_ref().is_some_and(|front| {
+            front
+                .records
+                .binary_search_by_key(&record.start_offset, |entry| entry.start_offset)
+                .is_ok_and(|slot| front.records[slot] == *record)
+        })
     }
 }
 
@@ -1353,6 +1475,16 @@ pub enum PartitionTransferUnavailable {
     /// a group of two that holds nothing serves instead, because this refusal
     /// would never end there.
     NothingCommitted,
+    /// The source cannot prove a gap left by an append reservation.
+    UnprovenAppendReservation {
+        /// Start of the empty or populated segment above the gap.
+        offset: u64,
+    },
+    /// More populated gap anchors than the offsets artifact can carry.
+    TooManySegmentAnchors {
+        /// The number of unmarked gaps between populated segments.
+        count: usize,
+    },
     /// More retained segments than the manifest can carry entries for.
     ManifestTooLarge {
         /// How many entries the offer needs.
@@ -1380,6 +1512,8 @@ pub enum PartitionTransferUnavailable {
     /// The plan of the offer waits for a flush of the committed messages, or
     /// for a new pin after its repair tail went. The next request asks again.
     FlushPending,
+    /// A pinned plan is still checking on-disk predecessor or expiry evidence.
+    AnchorCheckPending,
     /// The store has not answered yet whether it holds the stored segments
     /// that this replica still keeps on its disk.
     StoreCheckPending,
@@ -1392,6 +1526,8 @@ pub enum PartitionTransferUnavailable {
         /// The I/O error.
         source: std::io::Error,
     },
+    /// Reading the partition's durable local retention decision failed.
+    LocalExpiryUnreadable(std::io::Error),
     /// The machines' snapshot is past the size a receiver accepts.
     StateMachines(StateMachineError),
     /// The offset file of a consumer or a consumer group of a tiered
@@ -1419,16 +1555,20 @@ impl PartitionTransferUnavailable {
             | Self::SegmentSetChanged
             | Self::RepairTailExpired
             | Self::FlushPending
+            | Self::AnchorCheckPending
             | Self::StoreCheckPending
             | Self::ConsumerOffsetUnloaded
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
+            | Self::UnprovenAppendReservation { .. }
             | Self::MissingPrepareChecksum { .. }
             | Self::ConsumerOffsetsTooLarge { .. }
             | Self::ConsumerOffsetStateInconsistent { .. }
+            | Self::TooManySegmentAnchors { .. }
             | Self::ManifestTooLarge { .. }
             | Self::FlushFailed(_)
             | Self::SegmentUnreadable { .. }
+            | Self::LocalExpiryUnreadable(_)
             | Self::StateMachines(_) => false,
         }
     }
@@ -1439,7 +1579,10 @@ impl PartitionTransferUnavailable {
     pub const fn resumable(&self) -> bool {
         matches!(
             self,
-            Self::FlushPending | Self::StoreCheckPending | Self::OfferBuildInProgress { .. }
+            Self::FlushPending
+                | Self::AnchorCheckPending
+                | Self::StoreCheckPending
+                | Self::OfferBuildInProgress { .. }
         )
     }
 }
@@ -1451,6 +1594,9 @@ impl fmt::Display for PartitionTransferUnavailable {
             Self::RepairTailExpired => write!(f, "the snapshot's retained repair tail expired"),
             Self::MissingPrepareChecksum { op } => {
                 write!(f, "partition has no checksum for committed op {op}")
+            }
+            Self::UnprovenAppendReservation { offset } => {
+                write!(f, "cannot prove the reserved append position at {offset}")
             }
             Self::NoPartitionDir => write!(f, "partition has no on-disk directory"),
             Self::RepairInProgress => write!(f, "partition is itself mid-repair"),
@@ -1466,6 +1612,10 @@ impl fmt::Display for PartitionTransferUnavailable {
                 f,
                 "primary by index at view 0 with nothing committed; refusing to serve an empty offer"
             ),
+            Self::TooManySegmentAnchors { count } => write!(
+                f,
+                "offer needs {count} segment anchors, past the {CONSUMER_OFFSETS_ENTRIES_MAX} ceiling"
+            ),
             Self::ManifestTooLarge { entries, max } => write!(
                 f,
                 "offer needs {entries} manifest entries, past the {max} ceiling"
@@ -1479,6 +1629,9 @@ impl fmt::Display for PartitionTransferUnavailable {
                  resuming on the next request"
             ),
             Self::FlushPending => write!(f, "committed partition flush is pending"),
+            Self::AnchorCheckPending => {
+                write!(f, "checking retention or gap evidence for the pinned offer")
+            }
             Self::StoreCheckPending => write!(
                 f,
                 "the object store has not confirmed the stored segments still on this disk"
@@ -1490,6 +1643,9 @@ impl fmt::Display for PartitionTransferUnavailable {
                 start_offset,
                 source,
             } => write!(f, "segment {start_offset:0>20}.log is unreadable: {source}"),
+            Self::LocalExpiryUnreadable(source) => {
+                write!(f, "cannot read {LOCAL_EXPIRY_FILE}: {source}")
+            }
             Self::StateMachines(source) => {
                 write!(f, "cannot offer the state machines: {source}")
             }
@@ -1559,11 +1715,8 @@ pub enum PartitionInstallError {
         /// The offset frontier of the offer.
         frontier: u64,
     },
-    /// The offer's offset frontier is below this replica's own offset
-    /// counter, so installing it would rewind the offset space: the next
-    /// replicated prepare would be re-stamped from the rewound counter and
-    /// persist different bytes (and a different `batch_checksum`) here than
-    /// on the rest of the group.
+    /// The offer would rewind a committed message frontier, including a shadow's
+    /// durable peer frontier while the matching manifest is still being replayed.
     OfferRewindsDurableData {
         /// The next offset that the offer holds.
         offer_next_offset: u64,
@@ -1595,6 +1748,19 @@ pub enum PartitionInstallError {
     /// The offer's state machines are not this replica's: its snapshot is at
     /// another op, or names a machine this replica does not register.
     StateMachines(StateMachineError),
+    /// The offered manifest cannot advance this receiver's peer log.
+    PeerManifest(crate::PeerManifestRefusal),
+    /// Installing the snapshot would erase the receiver's peer manifest.
+    MissingPeerManifest,
+    /// A shadow's log comes entirely from its manifest.
+    LocalSegmentsOnShadow,
+    /// The offer and its committed peer manifest name different frontiers.
+    PeerFrontierMismatch {
+        /// One past the message offset the offer claims.
+        offer_next_offset: u64,
+        /// One past the floor proven by the manifest, or zero without one.
+        manifest_next_offset: u64,
+    },
     /// The dedup table of the artifact does not rebuild into a client table
     /// at the offer's op.
     RetryProtection(consensus::ClientTableWireError),
@@ -1626,6 +1792,65 @@ pub enum PartitionInstallError {
         /// The trim point of the chain.
         trim_point: u64,
     },
+    /// A live seal or staged log starts in the retired offset range.
+    SegmentStartsAtOrBelowTrimPoint {
+        /// The segment's base offset.
+        start_offset: u64,
+        /// The segment's last offset.
+        end_offset: u64,
+        /// The trim point of the chain.
+        trim_point: u64,
+    },
+    /// The offer has no writable offset above its trim point.
+    FrontierAtOrBelowTrimPoint {
+        /// The next offset the offer advertises.
+        next_offset: u64,
+        /// The trim point of the chain.
+        trim_point: u64,
+    },
+    /// A remote chain record does not describe a nonempty segment with a successor.
+    InvalidRemoteSegment {
+        /// The segment's base offset.
+        start_offset: u64,
+        /// The segment's last offset.
+        end_offset: u64,
+        /// The segment's byte length.
+        size: u64,
+    },
+    /// A remote record would replace local bytes, but the receiver could not
+    /// confirm that the store still holds the segment.
+    UnconfirmedRemoteReplacement {
+        /// The base offset in the offered chain.
+        start_offset: u64,
+    },
+    /// The staged tail and the offer's checkpoint disagree.
+    TailOffsetMismatch {
+        /// The staged tail's last offset.
+        end_offset: u64,
+        /// The next offset the offer advertises.
+        next_offset: u64,
+    },
+    /// The transferred chain seals a local segment that was not staged.
+    MissingSealedSegment {
+        /// The missing segment's base offset.
+        start_offset: u64,
+    },
+    /// A staged segment does not end where the transferred chain seals it.
+    SealedSegmentMismatch {
+        /// The segment's base offset.
+        start_offset: u64,
+        /// The staged segment's last offset.
+        staged_end: u64,
+        /// The last offset in the transferred seal.
+        sealed_end: u64,
+    },
+    /// The staged log's length or hashes differ from its transferred seal.
+    SealedSegmentBytesMismatch {
+        /// The segment's base offset.
+        start_offset: u64,
+    },
+    /// The combined length of the staged and remote logs does not fit in a u64.
+    SegmentSizeOverflow,
     /// A writer sync or backup preparation failure returns before the swap;
     /// the old in-memory partition remains in place and may be fenced.
     /// At/after the swap, disk holds a contiguous prefix of the new state
@@ -1664,6 +1889,10 @@ pub enum PartitionInstallError {
 }
 
 impl fmt::Display for PartitionInstallError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match arm for each structured install error"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ShuttingDown => write!(f, "partition is shutting down"),
@@ -1713,6 +1942,16 @@ impl fmt::Display for PartitionInstallError {
             Self::StateMachines(source) => {
                 write!(f, "transferred state machines rejected: {source}")
             }
+            Self::PeerManifest(source) => write!(f, "transferred peer manifest rejected: {source}"),
+            Self::MissingPeerManifest => write!(f, "snapshot omits the manifest of the peer log"),
+            Self::LocalSegmentsOnShadow => write!(f, "shadow offer carries local segment state"),
+            Self::PeerFrontierMismatch {
+                offer_next_offset,
+                manifest_next_offset,
+            } => write!(
+                f,
+                "offered frontier {offer_next_offset} differs from peer manifest frontier {manifest_next_offset}"
+            ),
             Self::RetryProtection(source) => write!(f, "retry protection rejected: {source}"),
             Self::DuplicateSegment { start_offset } => {
                 write!(f, "duplicate staged segment at base offset {start_offset}")
@@ -1737,6 +1976,57 @@ impl fmt::Display for PartitionInstallError {
                 "transferred segments start at {first_start}, above the chain's trim point \
                  {trim_point}"
             ),
+            Self::SegmentStartsAtOrBelowTrimPoint {
+                start_offset,
+                end_offset,
+                trim_point,
+            } => write!(
+                f,
+                "transferred segment {start_offset}..={end_offset} starts at or below trim point {trim_point}"
+            ),
+            Self::FrontierAtOrBelowTrimPoint {
+                next_offset,
+                trim_point,
+            } => write!(
+                f,
+                "transferred next offset {next_offset} is not above trim point {trim_point}"
+            ),
+            Self::InvalidRemoteSegment {
+                start_offset,
+                end_offset,
+                size,
+            } => write!(
+                f,
+                "invalid transferred remote segment {start_offset}..={end_offset} with {size} bytes"
+            ),
+            Self::UnconfirmedRemoteReplacement { start_offset } => write!(
+                f,
+                "cannot confirm transferred remote segment {start_offset} before replacing local bytes"
+            ),
+            Self::TailOffsetMismatch {
+                end_offset,
+                next_offset,
+            } => write!(
+                f,
+                "transferred tail ends at {end_offset}, but the offer advertises next offset {next_offset}"
+            ),
+            Self::MissingSealedSegment { start_offset } => write!(
+                f,
+                "transferred chain seals segment {start_offset}, but its staged log is missing"
+            ),
+            Self::SealedSegmentMismatch {
+                start_offset,
+                staged_end,
+                sealed_end,
+            } => write!(
+                f,
+                "staged segment {start_offset} ends at {staged_end}, but its seal ends at {sealed_end}"
+            ),
+            Self::SealedSegmentBytesMismatch { start_offset } => write!(
+                f,
+                "staged segment {start_offset} does not match its seal's size or digest"
+            ),
+            Self::SegmentSizeOverflow => f.write_str("transferred segment byte total overflows"),
             Self::SwapIo { path, source } => write!(f, "swap io failed at {path}: {source}"),
             Self::SegmentOpen { path, source } => {
                 write!(f, "re-opening installed segment {path} failed: {source}")
@@ -1781,190 +2071,6 @@ fn staging_paths(partition_dir: &str, start_offset: u64) -> (PathBuf, PathBuf) {
             "{partition_dir}/{start_offset:0>20}.index{STAGING_SUFFIX}"
         )),
     )
-}
-
-const fn is_injected(storage: &WalStorage) -> bool {
-    #[cfg(feature = "simulator")]
-    {
-        matches!(storage, WalStorage::Injected(_))
-    }
-    #[cfg(not(feature = "simulator"))]
-    {
-        let _ = storage;
-        false
-    }
-}
-
-/// Every entry of one partition directory, as paths.
-///
-/// Boot recovery must refuse an incomplete listing before changing segments.
-pub(crate) async fn segment_dir_entries(
-    storage: &WalStorage,
-    partition_dir: &str,
-) -> std::io::Result<Vec<PathBuf>> {
-    if !is_injected(storage) {
-        let partition_dir = partition_dir.to_owned();
-        return run_blocking("iggy-segment-scan", move || {
-            std::fs::read_dir(partition_dir)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect()
-        })
-        .await;
-    }
-    let directory = Path::new(partition_dir);
-    storage
-        .entries_with_links(directory)
-        .await?
-        .map_ok(|entry| directory.join(entry.name))
-        .try_collect()
-        .await
-}
-
-const SEGMENT_SWEEP_ENTRIES_PER_BATCH: usize = 64;
-
-/// Tracks failures only for sidecars already owned by the bounded retention
-/// queues. Other orphan files do not consume retry slots during a sweep.
-#[derive(Default)]
-pub struct InstallSidecarSweep(Vec<(u64, bool)>);
-
-impl InstallSidecarSweep {
-    pub(crate) fn new(starts: impl Iterator<Item = u64>) -> Self {
-        Self(starts.map(|start| (start, false)).collect())
-    }
-
-    pub(crate) fn note_failure(&mut self, start: Option<u64>) {
-        if let Some(start) = start
-            && let Some((_, failed)) = self.0.iter_mut().find(|(known, _)| *known == start)
-        {
-            *failed = true;
-        }
-    }
-
-    fn unlink_failed(
-        &mut self,
-        path: &Path,
-        targets: &[u64],
-        error: std::io::Error,
-    ) -> std::io::Result<()> {
-        let start = canonical_segment_stem(path);
-        if !is_segment_sidecar(path)
-            || start.is_some_and(|start| targets.binary_search(&start).is_ok())
-        {
-            return Err(error);
-        }
-        self.note_failure(start);
-        tracing::warn!(path = %path.display(), %error, "cannot sweep an orphan segment sidecar");
-        Ok(())
-    }
-
-    pub(crate) fn needs_retry(&self, start: u64) -> bool {
-        self.0
-            .iter()
-            .any(|&(known, failed)| known == start && failed)
-    }
-}
-
-/// Best-effort cleanup of retired sidecars, except at the exact names the
-/// install will reuse. A stale anchor at one of those names can vouch for
-/// the wrong history at boot.
-pub(crate) async fn remove_public_segment_files(
-    storage: &WalStorage,
-    partition_dir: &str,
-    untracked_logs: bool,
-    sidecar_targets: Vec<u64>,
-    mut sidecars: InstallSidecarSweep,
-) -> std::io::Result<InstallSidecarSweep> {
-    if is_injected(storage) {
-        let directory = Path::new(partition_dir);
-        let mut entries = storage.entries_with_links(directory).await?;
-        loop {
-            for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
-                let Some(entry) = entries.try_next().await? else {
-                    return Ok(sidecars);
-                };
-                let name = directory.join(entry.name);
-                if sweep_candidate(&name, untracked_logs, || Ok(entry.directory))?
-                    && let Err(error) = remove_if_present(storage, &name).await
-                {
-                    sidecars.unlink_failed(&name, &sidecar_targets, error)?;
-                }
-            }
-            yield_between_chunks().await;
-        }
-    }
-    let mut entries = None;
-    let mut targets = sidecar_targets;
-    loop {
-        let directory = PathBuf::from(partition_dir);
-        (entries, targets, sidecars) = run_blocking("iggy-segment-sweep", move || {
-            let entries = entries.map_or_else(|| std::fs::read_dir(directory), Ok)?;
-            let next =
-                sweep_public_segment_batch(entries, untracked_logs, &targets, &mut sidecars)?;
-            Ok((next, targets, sidecars))
-        })
-        .await?;
-        if entries.is_none() {
-            return Ok(sidecars);
-        }
-        // Keep the cursor, but let other shard work take the filesystem permit
-        // before we submit another batch.
-        yield_between_chunks().await;
-    }
-}
-
-fn sweep_public_segment_batch(
-    mut entries: std::fs::ReadDir,
-    untracked_logs: bool,
-    sidecar_targets: &[u64],
-    sidecars: &mut InstallSidecarSweep,
-) -> std::io::Result<Option<std::fs::ReadDir>> {
-    for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
-        let Some(entry) = entries.next().transpose()? else {
-            return Ok(None);
-        };
-        let name = entry.path();
-        if sweep_candidate(&name, untracked_logs, || Ok(entry.file_type()?.is_dir()))?
-            && let Err(error) = std::fs::remove_file(&name)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            sidecars.unlink_failed(&name, sidecar_targets, error)?;
-        }
-    }
-    Ok(Some(entries))
-}
-
-fn sweep_candidate(
-    path: &Path,
-    untracked_logs: bool,
-    is_directory: impl FnOnce() -> std::io::Result<bool>,
-) -> std::io::Result<bool> {
-    let candidate = is_segment_sidecar(path)
-        || (untracked_logs
-            && path.extension().is_some_and(|extension| extension == "log")
-            && !is_directory()?);
-    Ok(candidate
-        && path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| stem.parse::<u64>().is_ok()))
-}
-
-pub(crate) fn is_segment_sidecar(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        // Mixed-case spellings can name the same file on a case-insensitive disk.
-        extension.eq_ignore_ascii_case("index")
-            || extension.eq_ignore_ascii_case(crate::segment_anchor::ANCHOR_EXTENSION)
-    })
-}
-
-/// An install publishes only zero-padded segment filenames.
-pub(crate) fn canonical_segment_stem(path: &Path) -> Option<u64> {
-    let stem = path.file_stem()?.to_str()?;
-    if stem.len() == 20 && !stem.starts_with('+') {
-        stem.parse().ok()
-    } else {
-        None
-    }
 }
 
 const MATERIALIZATION_MISSING: &str = "materialization.missing";
@@ -2215,9 +2321,17 @@ pub(crate) async fn sweep_staging_except(
 
 pub(crate) fn is_partition_artifact(path: &Path) -> bool {
     path.to_str().is_some_and(|path| {
-        [".log", ".index", STAGING_SUFFIX, ANCHOR_SUFFIX, CHAIN_FILE]
-            .iter()
-            .any(|suffix| path.ends_with(suffix))
+        [
+            ".log",
+            ".index",
+            STAGING_SUFFIX,
+            ANCHOR_SUFFIX,
+            CHAIN_FILE,
+            LOCAL_EXPIRY_FILE,
+            EXPIRY_RESERVATION_FILE,
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
     })
 }
 
@@ -2280,6 +2394,12 @@ pub struct PlannedOffsetWrite {
 pub(crate) type InlineInstallJob =
     futures::future::LocalBoxFuture<'static, crate::PartitionIoResult>;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TransferProofs {
+    anchors: Vec<SegmentAnchor>,
+    local_expiry: Option<LocalExpiry>,
+}
+
 pub(crate) struct PendingInstall {
     floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
@@ -2288,10 +2408,18 @@ pub(crate) struct PendingInstall {
     commit_op: u64,
     cleared_journal_head: u64,
     peer: u8,
+    isolated: bool,
     partition_dir: String,
     staged: Vec<StagedSegmentMeta>,
+    proofs: TransferProofs,
+    size_bytes: u64,
     /// The sender's chain, which replaces this replica's.
     chain: Option<TransferredChain>,
+    remote_replacements: Vec<usize>,
+    validated_replacements: Option<ValidatedReplacements>,
+    remote_proof: Option<RemoteReplacementProof>,
+    /// The offer omits the empty tail after a sealed segment, or holds no local log at all.
+    plant_empty_tail: bool,
     offsets_wire: ConsumerOffsetsWire,
     /// The emptied-at op the installed table keeps, `0` for none.
     emptied_at: u64,
@@ -2309,11 +2437,24 @@ pub(crate) struct PendingInstall {
     /// The receipt file the WAL names once it restarts at `commit_op`.
     retry_checkpoint: Vec<u8>,
     failure: Option<PartitionInstallError>,
+    recovery: InstallRecovery,
+}
+
+/// The rollback point and established frontier belong to the same on-disk
+/// history and must move together on an isolated retry.
+#[derive(Clone, Copy, Default)]
+struct InstallRecovery {
     disposition: InstallDisposition,
     /// The replacement history established on disk across isolated retries.
     established: InstallFrontier,
     /// The original rollback snapshot exists until its retirement is accepted.
     backup_ready: bool,
+}
+
+impl PendingInstall {
+    fn append_start(&self) -> u64 {
+        self.offsets_wire.append_start()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2322,8 +2463,9 @@ struct InstallFrontier {
     next_offset: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum InstallDisposition {
+    #[default]
     Prepared,
     Backup,
     Mutating,
@@ -2339,7 +2481,42 @@ struct TransferredChain {
     /// What the partition keeps of it once the install is published.
     live: LiveChain,
     /// The segments planted without bytes, in offset order.
-    remote: Vec<SegmentRecord>,
+    #[expect(
+        clippy::rc_buffer,
+        reason = "share the existing buffer without allocating and copying all records into an Rc slice"
+    )]
+    remote: Rc<Vec<SegmentRecord>>,
+}
+
+struct ValidatedReplacements {
+    prefix: ObjectPrefix,
+    store: Rc<crate::RemoteSegments>,
+    first_offset: u64,
+    versions: Vec<crate::remote_segments::ReplacementVersion>,
+}
+
+struct RemoteInstallCheck<T> {
+    first_offset: u64,
+    answer: futures::channel::oneshot::Receiver<Result<T, u64>>,
+    ready: Option<Result<T, u64>>,
+    _scope: iggy_object_store::TierScope,
+}
+
+impl<T> fmt::Debug for RemoteInstallCheck<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteInstallCheck")
+            .field("first_offset", &self.first_offset)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The age of a remote replacement check, carried to rollback retirement.
+#[derive(Clone)]
+pub struct RemoteReplacementProof {
+    // The final pass already bounded the age of its first observation.
+    completed: Instant,
+    first_offset: u64,
+    store: Rc<crate::RemoteSegments>,
 }
 
 #[derive(Debug)]
@@ -2347,6 +2524,7 @@ enum InstallPhase {
     StageOffsets(usize),
     Drain,
     Backup,
+    Preflight(Option<RemoteInstallCheck<ValidatedReplacements>>),
     Frontier,
     RemoveSegments,
     Sweep,
@@ -2366,6 +2544,7 @@ enum InstallPhase {
     CertifyDraining,
     ReclaimRetry,
     FinalFrontier,
+    Recheck(Option<RemoteInstallCheck<RemoteReplacementProof>>),
     FinishBackup,
     ClearMissing,
     DiscardOffsets(usize),
@@ -2429,6 +2608,22 @@ pub(crate) async fn discard_offset_writes(storage: &WalStorage, planned: &[Plann
     for write in planned {
         discard_offset_replacement(storage, &write.path).await;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIRECTORY_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// fsync the partition directory so a rename made durable stays durable.
+/// Async so the wait parks the task instead of the whole shard reactor;
+/// every other future on the pump keeps running through it.
+#[cfg(test)]
+pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
+    DIRECTORY_SYNC_CALLS.set(DIRECTORY_SYNC_CALLS.get() + 1);
+    WalStorage::default()
+        .sync_directory(Path::new(partition_dir))
+        .await
 }
 
 /// The requester a donor serves: a voter by its member index, or a learner,
@@ -2657,13 +2852,14 @@ pub async fn load_segment_chunk(
 
 /// Read, hash and walk the first `len` bytes of a local segment file into a
 /// buffer sized for the whole artifact, so the pulled suffix appends in place.
-/// Once `cancelled` is set, the read stops before its next piece or the walk
+/// Once `cancelled` is set, the read stops before its next piece or walk turn
 /// with [`std::io::ErrorKind::Interrupted`] and frees the buffer.
 pub(crate) async fn read_segment_prefix(
     log_path: &str,
     entry: consensus::StateArtifact,
     len: u64,
     placed: bool,
+    hash_seals: bool,
     cancelled: &Cell<bool>,
     storage: impl Into<WalStorage>,
 ) -> std::io::Result<(Vec<u8>, SeededPrefix)> {
@@ -2673,12 +2869,7 @@ pub(crate) async fn read_segment_prefix(
     let mut hasher = Box::<StateArtifactHasher>::default();
     let mut position = 0;
     loop {
-        if cancelled.get() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "the transfer gave up this prefix read",
-            ));
-        }
+        check_prefix_read(cancelled)?;
         if position == len {
             break;
         }
@@ -2696,9 +2887,22 @@ pub(crate) async fn read_segment_prefix(
         .await?;
         position = end;
     }
-    let mut walk = SegmentWalk::new(entry.frontier, placed);
-    let walk = walk.advance(&bytes).await.is_ok().then_some(walk);
+    let mut walk = SegmentWalk::new(entry.frontier, placed, hash_seals);
+    let walk = walk
+        .advance_prefix(&bytes, cancelled)
+        .await?
+        .then(|| Box::new(walk));
     Ok((bytes, SeededPrefix { len, hasher, walk }))
+}
+
+fn check_prefix_read(cancelled: &Cell<bool>) -> std::io::Result<()> {
+    if cancelled.get() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the transfer gave up this prefix read",
+        ));
+    }
+    Ok(())
 }
 
 /// Lands the result of local work and wakes the partition. A task that stops
@@ -2746,6 +2950,7 @@ struct SegmentSpillJob {
     disk_io: DiskIo,
     /// Whether the segment may hold placed batches, see [`SegmentWalk`].
     placed: bool,
+    hash_seals: bool,
     partition_dir: String,
     entry: consensus::StateArtifact,
     bytes: Vec<u8>,
@@ -2761,6 +2966,7 @@ impl SegmentSpillJob {
             storage,
             disk_io,
             placed,
+            hash_seals,
             partition_dir,
             entry,
             bytes,
@@ -2791,9 +2997,12 @@ impl SegmentSpillJob {
                 frontier: entry.frontier,
             });
         }
-        let mut walk = walk.unwrap_or_else(|| SegmentWalk::new(entry.frontier, placed));
+        let mut walk = walk.map_or_else(
+            || SegmentWalk::new(entry.frontier, placed, hash_seals),
+            |walk| *walk,
+        );
         walk.advance(&bytes).await.map_err(SpillError::Walk)?;
-        let (stats, index_bytes) = walk.finish().map_err(SpillError::Walk)?;
+        let (stats, index_bytes, segment_digest) = walk.finish().map_err(SpillError::Walk)?;
         if cancelled.get() {
             return Err(SpillError::Cancelled);
         }
@@ -2830,6 +3039,7 @@ impl SegmentSpillJob {
             meta: StagedSegmentMeta::from_walk(
                 &entry,
                 stats,
+                segment_digest,
                 index_size,
                 log_staging,
                 index_staging,
@@ -2849,6 +3059,7 @@ struct ReuseScanJob {
     storage: WalStorage,
     /// Whether the segments may hold placed batches, see [`SegmentWalk`].
     placed: bool,
+    hash_seals: bool,
     partition_dir: String,
     namespace_raw: u64,
     memoized: BTreeMap<u64, StagedSegmentMeta>,
@@ -2869,10 +3080,12 @@ impl ReuseScanJob {
                 complete = false;
                 break;
             }
-            let memoized = self
-                .memoized
-                .remove(&entry.frontier)
-                .filter(|meta| (meta.size, meta.checksum) == (entry.len, entry.checksum));
+            // A chained offer re-adopts a log without digests so that the batch
+            // walk and new digests cover the same verified bytes.
+            let memoized = self.memoized.remove(&entry.frontier).filter(|meta| {
+                (meta.size, meta.checksum) == (entry.len, entry.checksum)
+                    && (!self.hash_seals || meta.hashes.is_some())
+            });
             let meta = if let Some(meta) = memoized
                 && matches!(
                     self.storage.metadata(&meta.log_staging).await,
@@ -2940,6 +3153,7 @@ impl ReuseScanJob {
                     entry,
                     self.namespace_raw,
                     self.placed,
+                    self.hash_seals,
                     &self.storage,
                 )
                 .await
@@ -2954,6 +3168,7 @@ impl ReuseScanJob {
             entry,
             &bytes,
             self.placed,
+            self.hash_seals,
         )
         .await
         .ok()
@@ -2979,6 +3194,7 @@ impl HeldSegment {
         entry: &consensus::StateArtifact,
         namespace_raw: u64,
         placed: bool,
+        hash_seals: bool,
         storage: &WalStorage,
     ) -> Option<StagedSegmentMeta> {
         let log_metadata = storage.metadata(Path::new(&self.log_path)).await.ok()?;
@@ -2998,9 +3214,10 @@ impl HeldSegment {
             );
             return None;
         }
-        let mut meta = adopt_staged_segment(storage, partition_dir, entry, &bytes, placed)
-            .await
-            .ok()?;
+        let mut meta =
+            adopt_staged_segment(storage, partition_dir, entry, &bytes, placed, hash_seals)
+                .await
+                .ok()?;
         meta.linked = true;
         Some(meta)
     }
@@ -3023,10 +3240,12 @@ async fn adopt_staged_segment(
     entry: &consensus::StateArtifact,
     bytes: &[u8],
     placed: bool,
+    hash_seals: bool,
 ) -> Result<StagedSegmentMeta, SpillError> {
-    let (stats, index_bytes) = walk_segment_payload(entry.frontier, bytes, placed)
-        .await
-        .map_err(SpillError::Walk)?;
+    let (stats, index_bytes, hashes) =
+        walk_segment_payload(entry.frontier, bytes, placed, hash_seals)
+            .await
+            .map_err(SpillError::Walk)?;
     let (log_staging, index_staging) = staging_paths(partition_dir, entry.frontier);
     let index_size = index_bytes.len() as u64;
     write_staging_file(storage, &index_staging, index_bytes, DiskIo::Buffered)
@@ -3038,6 +3257,7 @@ async fn adopt_staged_segment(
     Ok(StagedSegmentMeta::from_walk(
         entry,
         stats,
+        hashes,
         index_size,
         log_staging,
         index_staging,
@@ -3217,7 +3437,7 @@ fn retry_checkpoint_bytes(
     bytes.extend_from_slice(&group.to_le_bytes());
     bytes.extend_from_slice(&incarnation.to_le_bytes());
     bytes.extend_from_slice(&through_op.to_le_bytes());
-    bytes.extend_from_slice(&wire.encode());
+    bytes.extend_from_slice(&wire.encode_for_checkpoint());
     bytes.extend_from_slice(&state_artifact_checksum(&bytes).to_le_bytes());
     bytes
 }

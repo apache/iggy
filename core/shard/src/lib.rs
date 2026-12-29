@@ -1888,25 +1888,17 @@ pub enum LifecycleFrame {
         max_bytes: Option<u64>,
     },
     /// Shard 0 asks the shard for the consumer group positions of its geo
-    /// and shadow partitions, for the round `round`, of the topics in
-    /// `scope` by stream and topic id, or of every log. The primaries here
-    /// propose to fold what their groups committed first.
-    ReportGeoPositions {
-        /// The round to answer.
-        round: u64,
-        /// The topics to report, by stream and topic id. `None` reports every log.
-        scope: Option<Vec<(usize, usize)>>,
-    },
+    /// and shadow partitions for a round. The primaries here propose to fold
+    /// what their groups committed first.
+    ReportGeoPositions(geo_positions::GeoReportRequest),
     /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
     /// the round with the partitions' positions now.
-    ReportGeoPositionsFolded {
-        /// The round to answer.
-        round: u64,
-        /// The topics to report, by stream and topic id. `None` reports every log.
-        scope: Option<Vec<(usize, usize)>>,
-    },
+    ReportGeoPositionsFolded(geo_positions::GeoReportRequest),
     /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
     GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),
+    /// Shard 0 accepted a shard's followed-partition report for these
+    /// `(namespace, followed_epoch, refresh_epoch)` markers.
+    GeoFollowedAccepted(Vec<(IggyNamespace, u64, u64)>),
     /// What the store took of a round's objects, sent to shard 0 by the task
     /// that stored them.
     GeoPositionsStored(Box<geo_positions::FinishedPositionsStore>),
