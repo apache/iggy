@@ -56,6 +56,7 @@ mod fs;
 pub mod gcs;
 mod http;
 mod identity;
+mod indexed_log;
 mod inline;
 mod layout;
 mod manifest;
@@ -88,6 +89,7 @@ pub use fresh_index::{
 };
 pub use fs::FsStore;
 pub use identity::{IdentityRead, InvalidStoreIdentity, MAX_IDENTITY_LEN, StoreIdentity};
+pub use indexed_log::{IndexWalk, verify_indexed_ranges};
 pub use inline::InlineTierExecutor;
 pub use layout::{KeyLayout, LongTermKey, ObjectPrefix, SegmentKey, SegmentObject, TopicKey};
 pub use manifest::{ManifestError, ManifestSegment, ManifestWriter, PartitionManifest};
@@ -107,12 +109,12 @@ pub use recovery::{
 pub use resolver::ShardResolver;
 pub use segment_metadata::{SEGMENT_HASH_LEN, SegmentMetadata, SegmentMetadataError};
 pub use store::{
-    DeleteFailure, DeleteOutcome, ListPage, ListRequest, ListedObject, MAX_KEY_LEN,
-    MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST, MAX_METADATA_LEN, ObjectMeta,
-    ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits, PartsUpload, PutBody, PutMode,
-    PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads, UserMetadata, compose_unsupported,
-    copies_unsupported, validate_delete, validate_key, validate_metadata, validate_prefix,
-    validate_range,
+    DeleteFailure, DeleteOutcome, FilesystemRevision, IndexedLogCheck, ListPage, ListRequest,
+    ListedObject, MAX_KEY_LEN, MAX_KEY_SEGMENT_LEN, MAX_KEY_SEGMENTS, MAX_KEYS_PER_REQUEST,
+    MAX_METADATA_LEN, ObjectMeta, ObjectRange, ObjectStore, PUT_ID_METADATA, PartsLimits,
+    PartsUpload, PutBody, PutMode, PutOptions, PutOutcome, PutParts, StoredPart, SweptUploads,
+    UserMetadata, VerificationProgress, compose_unsupported, copies_unsupported, validate_delete,
+    validate_key, validate_metadata, validate_prefix, validate_range,
 };
 pub use tier::{
     ScopeCancelled, TierExecutor, TierJobCancelled, TierJobClass, TierJobHandle, TierJobRequest,

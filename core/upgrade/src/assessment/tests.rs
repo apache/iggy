@@ -1247,8 +1247,8 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
         &[4, 11, 12, 13, 14, 15][..],
     );
     let candidate = (
-        ReleaseKey::parse("0.10.1-edge.19", 30).unwrap(),
-        "edge_19_wire_30",
+        ReleaseKey::parse("0.10.1-edge.19", 34).unwrap(),
+        "edge_19_wire_34",
         crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
         &[4, 11, 12, 13, 14, 15, 16][..],
     );
@@ -1312,10 +1312,10 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
 }
 
 #[test]
-fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
+fn given_wire_34_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.16", 26).unwrap();
-    assert!(matrix.identity(&target).is_some());
+    let target = crate::catalog::candidate_identity().unwrap().key;
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.19", 34).unwrap());
     let request = request(
         target.clone(),
         &[
@@ -1324,8 +1324,29 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
             StepMode::OnlineTransfer,
         ],
     );
-    for (release, wire) in [("0.10.1-edge.9", 17), ("0.10.1-edge.16", 23)] {
+    // Published builds up to edge.16 on wire 22 restart to the candidate on
+    // evidence of the catalog.
+    for (release, wire) in [
+        ("0.10.1-edge.16", 23),
+        ("0.10.1-edge.16", 24),
+        ("0.10.1-edge.16", 25),
+        ("0.10.1-edge.16", 26),
+        ("0.10.1-edge.16", 27),
+        ("0.10.1-edge.16", 28),
+        ("0.10.1-edge.16", 29),
+        ("0.10.1-edge.17", 27),
+        ("0.10.1-edge.17", 28),
+        ("0.10.1-edge.17", 30),
+        ("0.10.1-edge.17", 31),
+        ("0.10.1-edge.17", 32),
+    ] {
         let source = ReleaseKey::parse(release, wire).unwrap();
+        let is_ambiguous = release == "0.10.1-edge.16" && wire == 28;
+        assert_eq!(
+            matrix.identity(&source).is_some(),
+            !is_ambiguous,
+            "{source}"
+        );
         let snapshot = DeploymentObservation {
             slots: slots(&source),
             ..observation(17)
@@ -1339,7 +1360,10 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
         );
     }
     assert!(matrix.steps().iter().all(|step| {
-        step.to != target || step.from == target || step.qualification == Qualification::Unqualified
+        step.to != target
+            || step.from == target
+            || step.qualification == Qualification::Unqualified
+            || step.from.wire <= WireRevision(22)
     }));
 }
 
@@ -1348,6 +1372,15 @@ fn given_wire_28_when_upgrading_should_only_offer_a_restart_from_published_edge_
     let matrix = compiled_matrix().unwrap();
     let source = ReleaseKey::parse("0.10.1-edge.16", 22).unwrap();
     let target = ReleaseKey::parse("0.10.1-edge.17", 28).unwrap();
+    let edge_16_wire_27 = ReleaseKey::parse("0.10.1-edge.16", 27).unwrap();
+    let edge_17_wire_27 = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
+    assert_eq!(
+        matrix
+            .identity(&edge_16_wire_27)
+            .unwrap()
+            .link(matrix.identity(&edge_17_wire_27).unwrap()),
+        crate::release::LinkVerdict::Incompatible(crate::release::LinkRefusal::EdgeBuild)
+    );
     let mut upgrades = matrix
         .steps()
         .iter()

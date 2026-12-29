@@ -58,9 +58,10 @@
 //!
 //! The machine holds the last applied manifest whole. The partition's peer
 //! log follows it after every change, and again whenever the partition
-//! starts to follow its peer. A state transfer install retires every
-//! segment of the log, so the peer log then lists the installed manifest
-//! from its first segment on.
+//! starts to follow its peer. A state transfer install keeps the segments
+//! of the log and follows the installed manifest from them. A converge
+//! after a failed install retires every segment of the log, so the peer log
+//! then lists the committed manifest from its first segment on.
 //!
 //! A replica with a superblock waits for it to cover the manifest's floor
 //! before making the range visible to polls. If several manifests commit
@@ -77,7 +78,7 @@
 //! install keep those, and a restart that lost the peer log tells from it a
 //! rewind whose collapse the superblock has yet to record.
 
-use iggy_binary_protocol::RoutedRequestHeader;
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{ManifestSegment, ManifestWriter, ObjectPrefix, PartitionManifest};
 use journal::superblock::SuperblockStore;
@@ -552,7 +553,7 @@ pub struct PeerRewind {
 }
 
 /// The last peer manifest that the partition committed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PeerManifests {
     applied: Option<PartitionManifest>,
     /// The exclusive end of the committed log before the last rewind that
@@ -573,6 +574,51 @@ impl PeerManifests {
     #[must_use]
     pub const fn rewound_end(&self) -> Option<u64> {
         self.rewound_end
+    }
+
+    /// The end of the offsets that a shadow's consumers can have committed
+    /// once the proven WAL prefix is applied: the end of the peer log, or
+    /// the end before a rewind lowered it, see [`Self::rewound_end`]. Boot
+    /// uses it to check stored consumer positions before the shard runs its
+    /// commit walk.
+    ///
+    /// # Errors
+    /// The committed machine holds a manifest on a local partition or for
+    /// a different peer incarnation.
+    pub fn recovered_end(
+        checkpoint: Option<&Self>,
+        prefix: Option<ObjectPrefix>,
+        prepares: &[Message<PrepareHeader>],
+        checkpoint_op: u64,
+        commit: u64,
+    ) -> std::io::Result<Option<u64>> {
+        let mut replay = None;
+        for prepare in prepares {
+            let header = prepare.header();
+            if header.op > checkpoint_op
+                && header.op <= commit
+                && header.operation == Operation::StateMachineCommand
+                && let Ok(command) = MachineCommand::decode(prepare.body())
+                && command.kind == FOLLOW_PEER_MANIFEST
+            {
+                let machine = replay.get_or_insert_with(|| checkpoint.cloned().unwrap_or_default());
+                let _: Applied = machine.apply_prepared(header, command);
+            }
+        }
+        let machine = replay.as_ref().or(checkpoint);
+        if let Some(manifest) = machine.and_then(Self::applied)
+            && Some(manifest.prefix) != prefix
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                if prefix.is_none() {
+                    "local partition history contains a committed peer manifest"
+                } else {
+                    "committed WAL names a different peer incarnation"
+                },
+            ));
+        }
+        Ok(prefix.map(|_| machine.and_then(Self::offset_space_end).unwrap_or(0)))
     }
 
     /// The machine that `snapshot` holds, `None` without a committed
@@ -790,6 +836,22 @@ where
         trimmed_as_committed(self.committed_peer_manifest(), fetched)
     }
 
+    /// A transfer or a fetched manifest must preserve both the visible log
+    /// and any newer segments committed while the floor waits for a sync.
+    pub(crate) fn check_peer_manifest_progress(
+        &self,
+        fetched: &PartitionManifest,
+    ) -> Result<(), PeerManifestRefusal> {
+        let peer = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
+        peer.check(fetched)?;
+        if let Some(committed) = self.committed_peer_manifest()
+            && !keeps_committed_prefix(committed, fetched)
+        {
+            PeerLog::of_manifest(committed.prefix, Some(committed)).check(fetched)?;
+        }
+        Ok(())
+    }
+
     /// The requests that commit `fetched`, for the primary's `on_request`,
     /// numbered from `first_request`. Empty when the committed manifest
     /// lists the same as `fetched`, whatever it says of the time it was
@@ -805,14 +867,15 @@ where
         fetched: &PartitionManifest,
         first_request: u64,
     ) -> Result<Vec<Message<RoutedRequestHeader>>, PeerManifestCommitError> {
-        let peer = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
         let committed = self.committed_peer_manifest();
         let trimmed = trimmed_as_committed(committed, fetched);
         let target = trimmed.as_ref().unwrap_or(fetched);
-        if committed.is_some_and(|committed| lists_the_same(committed, target)) {
+        if self.peer_log().is_some()
+            && committed.is_some_and(|committed| lists_the_same(committed, target))
+        {
             return Ok(Vec::new());
         }
-        peer.check(target)?;
+        self.check_peer_manifest_progress(target)?;
         deltas(committed, target)?
             .iter()
             .zip(first_request..)
@@ -1015,31 +1078,36 @@ where
         }
     }
 
-    /// [`Self::follow_committed_peer_manifest`] once a state transfer install
-    /// retired every segment of the log, the remote ones of the peer log
-    /// among them: the peer log lists the committed manifest from its first
-    /// segment on, whatever it listed before the install.
+    /// [`Self::follow_committed_peer_manifest`] once the converge after a
+    /// failed state transfer install retired every segment of the log, the
+    /// remote ones of the peer log among them: the peer log lists the
+    /// committed manifest from its first segment on, whatever it listed
+    /// before the install.
     pub(crate) fn follow_installed_peer_manifest(&mut self) {
         self.forget_peer_segments();
         self.follow_committed_peer_manifest();
     }
 
     /// Whether a state transfer at `commit_op` that carries `machines` and
-    /// ends at `next_offset`, below this replica's own frontier, shows a
-    /// rewind that this replica missed, so its install may take the lower
-    /// frontier. It does when the partition follows a peer, the transfer is
-    /// newer than what this replica's machines applied, and the peer
-    /// manifest it carries is of the incarnation the partition follows,
-    /// trims no less than the one this replica committed, and ends where
-    /// `next_offset` says. A shadow partition's frontier is the floor of its
-    /// committed peer manifest, and a committed peer manifest ends below an
-    /// earlier one of its incarnation only after a rewind, see
-    /// [`PeerManifests`].
+    /// ends at `next_offset`, below `local_next_offset`, this replica's own
+    /// frontier, shows a rewind that this replica missed, so its install may
+    /// take the lower frontier. It does when the partition follows a peer,
+    /// the transfer is newer than what this replica's machines applied, its
+    /// machine records an end before the rewind that reaches
+    /// `local_next_offset`, and the peer manifest it carries is of the
+    /// incarnation the partition follows, trims no less than the one this
+    /// replica committed, and ends where `next_offset` says. A shadow
+    /// partition's frontier is the floor of its committed peer manifest, and
+    /// a committed peer manifest ends below an earlier one of its
+    /// incarnation only after a rewind, see [`PeerManifests`]. A cold
+    /// shadow that has not replayed its manifests yet applied nothing, so
+    /// only the recorded end tells a rewind from a stale transfer.
     pub(crate) fn proves_peer_rewind(
         &self,
         machines: Option<&StateMachineSnapshot>,
         commit_op: u64,
         next_offset: u64,
+        local_next_offset: u64,
     ) -> bool {
         let Some(peer) = self.peer_log() else {
             return false;
@@ -1047,10 +1115,16 @@ where
         if commit_op <= self.state_machines.applied_op() {
             return false;
         }
-        let Some(transferred) = machines
-            .and_then(PeerManifests::of_snapshot)
-            .and_then(|machine| machine.applied)
-        else {
+        let Some(machine) = machines.and_then(PeerManifests::of_snapshot) else {
+            return false;
+        };
+        if machine
+            .rewound_end
+            .is_none_or(|rewound| rewound < local_next_offset)
+        {
+            return false;
+        }
+        let Some(transferred) = machine.applied else {
             return false;
         };
         transferred.prefix == peer.prefix()
@@ -1061,12 +1135,19 @@ where
     }
 }
 
+/// Appends keep every committed segment as it was. Only a trim, merge or
+/// contradiction needs the full progression check against a second peer log.
+fn keeps_committed_prefix(committed: &PartitionManifest, fetched: &PartitionManifest) -> bool {
+    fetched.prefix == committed.prefix
+        && fetched.trim_point == committed.trim_point
+        && fetched.segments_keyed_by_both_offsets == committed.segments_keyed_by_both_offsets
+        && fetched.segments.starts_with(&committed.segments)
+}
+
 /// Whether two manifests list the same, apart from when they were published
 /// and whether the origin may hold whole batches past them.
 fn lists_the_same(left: &PartitionManifest, right: &PartitionManifest) -> bool {
-    left.prefix == right.prefix
-        && left.floor == right.floor
-        && left.trim_point == right.trim_point
-        && left.segments_keyed_by_both_offsets == right.segments_keyed_by_both_offsets
-        && left.segments == right.segments
+    left.floor == right.floor
+        && left.segments.len() == right.segments.len()
+        && keeps_committed_prefix(left, right)
 }

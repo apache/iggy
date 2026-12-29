@@ -584,7 +584,7 @@ How the copy works:
   the copy drops them from its manifest once the rewind commits, so it copies the rebuilt
   cluster's segments at those offsets. Their objects wait until the rebuilt cluster's manifests
   pass them. A copy manifest records the writer of the segments it lists, and one that names no
-  writer, as one that a build before replica wire revision 30 stored or one of a peer whose
+  writer, as one that a build before replica wire revision 34 stored or one of a peer whose
   manifests name none, cannot tell the lost cluster's segments from the rebuilt cluster's. Such
   a copy keeps a segment of the lost cluster until the committed floor or trim point reaches its
   end, and copies the rebuilt cluster's shorter segments at those offsets only then.
@@ -2199,18 +2199,18 @@ For each partition of each `geo_link` topic that the lost cluster held:
   such a shadow committed as a tail like any other, and reports the loss of what commits past the
   cutover. An unsettled answer still tells where the peer holds the shadow, so the recovery reads
   what it committed also when only its primary answers, and one batch that waits for its commit
-  does not cost the committed tail. Earlier builds of revision 30 refuse the question instead,
+  does not cost the committed tail. Earlier builds of revision 34 refuse the question instead,
   and when no other node of such a peer names the shadow, the recovery gets no answer from that
   peer and, with `recover_accept_link_loss` set, goes on without its tail. The reason in
   the report and the log names the node that served the read and its answer to the question.
-- **The origin and its peers need 0.10.1-edge.19 on replica wire revision 30 or later** before
+- **The origin and its peers need 0.10.1-edge.19 on replica wire revision 34 or later** before
   the origin loses its disks. Earlier development builds of 0.10.1-edge.19 report revision 26
   and lack these safeguards, so check both values with `iggy-server --build-identity`. Peers on
-  0.10.1-edge.17 (revision 27 or 28) or earlier name a shadow whose primary holds batches it did
-  not commit as settled, and do not stop taking the lost cluster's segments from its bucket once
-  asked, so a recovery can restart a partition below what their shadows hold. An origin on such
-  a build records no peer that pulls its topics either, see
-  [Upgrade from replica wire revision 28 to 30](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-30).
+  0.10.1-edge.17 (revision 27, 28, 30, 31 or 32) or earlier name a shadow whose primary holds
+  batches it did not commit as settled, and do not stop taking the lost cluster's segments from
+  its bucket once asked, so a recovery can restart a partition below what their shadows hold. An
+  origin on such a build records no peer that pulls its topics either, see
+  [Upgrade from replica wire revision 32 to 34](../../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-34).
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
