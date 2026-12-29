@@ -32,7 +32,7 @@ jobs:
   run:
     name: ${{ matrix.name || matrix.task }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix: ${{ fromJSON(inputs.matrix) }}
     # Examples start servers on fixed ports and need separate host networks.
     runs-on: ubuntu-26.04

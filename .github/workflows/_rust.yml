@@ -40,7 +40,7 @@ jobs:
     name: ${{ matrix.partition && format('{0} ({1})', matrix.task, matrix.partition) || matrix.task }}
     if: ${{ fromJSON(inputs.plan).checks[0] != null }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include: ${{ fromJSON(inputs.plan).checks }}
     # Miri shares a sysroot on Infra. Storage compatibility runs the hosted runtime.

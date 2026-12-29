@@ -686,18 +686,21 @@ class RunnerSelection(unittest.TestCase):
                 self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
 
     def test_forks_and_opt_out_never_select_infra(self):
-        for workflow, job, component, task in [
-            ("asf-runner-probe", "probe", "", ""),
-            ("_rust", "checks", "rust", "clippy"), ("_test", "run", "sdk-go", "lint"),
+        for workflow, job, component, task, expected in [
+            ("_common", "license-headers", "", "", "ubuntu-slim"),
+            ("_common", "typos", "", "", "ubuntu-slim"),
+            ("_test_docs", "build", "", "", "ubuntu-26.04"),
+            ("_rust", "checks", "rust", "clippy", "ubuntu-26.04"),
+            ("_test", "run", "sdk-go", "lint", "ubuntu-26.04"),
         ]:
             for options in [
                 {"head_repository": "contributor/iggy"},
                 {"repository": "contributor/iggy", "head_repository": "contributor/iggy"},
                 {"opt_out": True}, {"opt_out": True, "event": "workflow_dispatch"},
             ]:
-                with self.subTest(workflow=workflow, options=options):
+                with self.subTest(workflow=workflow, job=job, options=options):
                     self.assertEqual(self.select(workflow, job, component=component, task=task,
-                                                 **options), "ubuntu-26.04")
+                                                 **options), expected)
 
     def test_supported_jobs_still_use_infra(self):
         for task in ("clippy", "deny", "verify-publish", "test-scaling-compat"):
@@ -708,9 +711,9 @@ class RunnerSelection(unittest.TestCase):
             with self.subTest(component=component):
                 self.assertEqual(self.select("_test", component=component, task="lint"),
                                  ["self-hosted", "asf-infra-public-runner"])
-        for event in ("pull_request", "push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assertEqual(self.select("asf-runner-probe", "probe", event=event),
+        for workflow, job in [("_common", "license-headers"), ("_common", "typos"), ("_test_docs", "build")]:
+            with self.subTest(workflow=workflow, job=job):
+                self.assertEqual(self.select(workflow, job),
                                  ["self-hosted", "asf-infra-public-runner"])
 
     def test_native_build_targets_keep_their_hosts(self):
@@ -725,17 +728,9 @@ class RunnerSelection(unittest.TestCase):
                 self.assertEqual(self.select("_rust", "checks", task=task), expected)
         self.assertEqual(self.select("_test", component="sdk-swift", task="build-macos"), "macos-15")
 
-    def test_probe_checks_out_trusted_scripts_before_running_them(self):
-        document = yaml.safe_load((REPO_ROOT / ".github/workflows/asf-runner-probe.yml").read_text())
-        steps = document["jobs"]["probe"]["steps"]
-        checkout = next(index for index, step in enumerate(steps)
-                        if step.get("uses", "").startswith("actions/checkout@"))
-        packages = next(index for index, step in enumerate(steps)
-                        if "./scripts/ci/apt-install.sh" in step.get("run", ""))
-        self.assertLess(checkout, packages)
-        self.assertEqual(steps[checkout]["with"]["ref"],
-                         "${{ github.event.pull_request.base.sha || github.sha }}")
-        self.assertFalse(steps[checkout]["with"]["persist-credentials"])
+    def test_new_matrix_entries_default_to_hosted_runners(self):
+        self.assertEqual(self.select("_test", component="sdk-go", task="new-task"), "ubuntu-26.04")
+        self.assertEqual(self.select("_rust", "checks", task="new-task"), "ubuntu-26.04")
 
 
 class RuntimeConsumers(unittest.TestCase):
