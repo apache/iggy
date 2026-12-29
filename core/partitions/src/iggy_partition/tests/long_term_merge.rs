@@ -227,6 +227,62 @@ async fn given_small_segments_when_merging_should_store_one_object_that_reads_as
     assert_eq!(log_after, log_before);
 }
 
+#[compio::test]
+async fn given_an_existing_index_of_the_second_batch_when_merging_should_commit_the_replacement() {
+    let (_directory, mut partition, store, sources) =
+        Box::pin(leader_with_segments(1, &[0, 1])).await;
+    let key = long_term_key(0, 1, SegmentObject::Index);
+    // The merge indexes the first batch. The second batch is also a valid anchor.
+    let second = IggyIndex::new(1, sources[1].start_timestamp, sources[0].size);
+    let sparse = IggyIndexCache::serialize(&second);
+    store
+        .put(
+            &key,
+            PutBody::from_bytes(sparse.clone()),
+            &PutOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let merged = Box::pin(merge_pass(&mut partition, &store, MergePass::Scan))
+        .await
+        .unwrap();
+    Box::pin(commit_replace(&mut partition, &merged)).await;
+
+    assert_eq!(
+        partition.settle_segment_merge(),
+        MergeSettled::Committed { replaced: 2 }
+    );
+    assert_eq!(partition.long_term_segments(), [merged]);
+    assert_eq!(Box::pin(object_bytes(&store, &key)).await, sparse);
+}
+
+#[compio::test]
+async fn given_an_existing_index_with_the_wrong_batch_position_when_merging_should_refuse_the_replacement()
+ {
+    let (_directory, mut partition, store, sources) =
+        Box::pin(leader_with_segments(1, &[0, 1])).await;
+    // In the second source offset 1 starts at byte zero. In the merged log offset 0 does.
+    let source_key = long_term_key(1, 1, SegmentObject::Index);
+    let misplaced = Box::pin(object_bytes(&store, &source_key)).await;
+    assert_eq!(misplaced.len(), IGGY_INDEX_SIZE);
+    let key = long_term_key(0, 1, SegmentObject::Index);
+    store
+        .put(&key, PutBody::from_bytes(misplaced), &PutOptions::default())
+        .await
+        .unwrap();
+    let (id, merge, scope) = Box::pin(begin_merge(&mut partition, MergePass::Scan))
+        .await
+        .unwrap();
+
+    let outcome = merger(&store).merge(merge, scope).await;
+
+    assert!(matches!(outcome, Ok(Err(_))), "{outcome:?}");
+    assert_eq!(partition.finish_segment_merge(id, outcome), None);
+    assert_eq!(partition.settle_segment_merge(), MergeSettled::Nothing);
+    assert_eq!(partition.long_term_segments(), sources);
+}
+
 /// Put other bytes of the same length under the key of the segment's log.
 async fn damage_source(store: &MemoryStore, segment: &ManifestSegment) {
     let key = long_term_key(segment.start_offset, segment.end_offset, SegmentObject::Log);

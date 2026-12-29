@@ -36,7 +36,7 @@
 //! range visible to polls. If several manifests commit while a write is
 //! pending, the peer log can skip intermediate ranges.
 
-use iggy_binary_protocol::RoutedRequestHeader;
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{ManifestSegment, ManifestWriter, ObjectPrefix, PartitionManifest};
 use journal::superblock::SuperblockStore;
@@ -313,6 +313,54 @@ impl PeerManifests {
         self.applied.as_ref()
     }
 
+    /// The peer frontier after the proven WAL prefix is applied. Boot uses it
+    /// to check stored consumer positions before the shard runs its commit walk.
+    ///
+    /// # Errors
+    /// The committed machine holds a manifest on a local partition or for
+    /// a different peer incarnation.
+    pub fn recovered_end(
+        checkpoint: Option<&PartitionManifest>,
+        prefix: Option<ObjectPrefix>,
+        prepares: &[Message<PrepareHeader>],
+        checkpoint_op: u64,
+        commit: u64,
+    ) -> std::io::Result<Option<u64>> {
+        let mut replay = None;
+        for prepare in prepares {
+            let header = prepare.header();
+            if header.op > checkpoint_op
+                && header.op <= commit
+                && header.operation == Operation::StateMachineCommand
+                && let Ok(command) = MachineCommand::decode(prepare.body())
+                && command.kind == FOLLOW_PEER_MANIFEST
+            {
+                let machine = replay.get_or_insert_with(|| Self {
+                    applied: checkpoint.cloned(),
+                });
+                let _: Applied = machine.apply_prepared(header, command);
+            }
+        }
+        let manifest = replay.as_ref().and_then(Self::applied).or(checkpoint);
+        if let Some(manifest) = manifest
+            && Some(manifest.prefix) != prefix
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                if prefix.is_none() {
+                    "local partition history contains a committed peer manifest"
+                } else {
+                    "committed WAL names a different peer incarnation"
+                },
+            ));
+        }
+        Ok(prefix.map(|_| {
+            manifest
+                .and_then(|manifest| manifest.floor)
+                .map_or(0, |floor| floor.saturating_add(1))
+        }))
+    }
+
     /// The manifest of `delta` over the applied one, when the peer log takes
     /// it: of the incarnation the applied one names, not older, and in line
     /// with its segments.
@@ -418,6 +466,22 @@ where
             .and_then(PeerManifests::applied)
     }
 
+    /// A transfer or a fetched manifest must preserve both the visible log
+    /// and any newer segments committed while the floor waits for a sync.
+    pub(crate) fn check_peer_manifest_progress(
+        &self,
+        fetched: &PartitionManifest,
+    ) -> Result<(), PeerManifestRefusal> {
+        let peer = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
+        peer.check(fetched)?;
+        if let Some(committed) = self.committed_peer_manifest()
+            && !keeps_committed_prefix(committed, fetched)
+        {
+            PeerLog::of_manifest(committed.prefix, Some(committed)).check(fetched)?;
+        }
+        Ok(())
+    }
+
     /// The requests that commit `fetched`, for the primary's `on_request`,
     /// numbered from `first_request`. Empty when the committed manifest
     /// lists the same as `fetched`, whatever it says of the time it was
@@ -431,12 +495,13 @@ where
         fetched: &PartitionManifest,
         first_request: u64,
     ) -> Result<Vec<Message<RoutedRequestHeader>>, PeerManifestCommitError> {
-        let peer = self.peer_log().ok_or(PeerManifestRefusal::NotFollowing)?;
         let committed = self.committed_peer_manifest();
-        if committed.is_some_and(|committed| lists_the_same(committed, fetched)) {
+        if self.peer_log().is_some()
+            && committed.is_some_and(|committed| lists_the_same(committed, fetched))
+        {
             return Ok(Vec::new());
         }
-        peer.check(fetched)?;
+        self.check_peer_manifest_progress(fetched)?;
         deltas(committed, fetched)?
             .iter()
             .zip(first_request..)
@@ -534,12 +599,19 @@ where
     }
 }
 
+/// Appends keep every committed segment as it was. Only a trim, merge or
+/// contradiction needs the full progression check against a second peer log.
+fn keeps_committed_prefix(committed: &PartitionManifest, fetched: &PartitionManifest) -> bool {
+    fetched.prefix == committed.prefix
+        && fetched.trim_point == committed.trim_point
+        && fetched.segments_keyed_by_both_offsets == committed.segments_keyed_by_both_offsets
+        && fetched.segments.starts_with(&committed.segments)
+}
+
 /// Whether two manifests list the same, apart from when they were published
 /// and whether the origin may hold whole batches past them.
 fn lists_the_same(left: &PartitionManifest, right: &PartitionManifest) -> bool {
-    left.prefix == right.prefix
-        && left.floor == right.floor
-        && left.trim_point == right.trim_point
-        && left.segments_keyed_by_both_offsets == right.segments_keyed_by_both_offsets
-        && left.segments == right.segments
+    left.floor == right.floor
+        && left.segments.len() == right.segments.len()
+        && keeps_committed_prefix(left, right)
 }
