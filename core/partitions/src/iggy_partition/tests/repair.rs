@@ -314,16 +314,13 @@ async fn checkpoint_only_recovery_restores_the_prepare_chain_anchor() {
     assert_eq!(partition.consensus().last_prepare_checksum(), 1234);
 }
 
-/// A restored counter above the chain must move the chain, not just the
-/// counter. Left as one segment named at 0, the next mint lands INSIDE it --
-/// a shape production's boot never produces, so the harness would model
-/// something the server cannot reach and could not expose the chain refusal
-/// the boot after would hit.
-#[test]
-fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_at_the_mint() {
-    let mut partition = solo_recording_partition();
+#[compio::test]
+async fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_at_the_mint() {
+    let config = repair_config();
+    let (directory, mut partition) = disk_poll_partition(&config).await;
     let recovered = recorded_state(0, 65_537);
-    partition.set_superblock(Rc::new(RecordingSuperblock::default()), Some(&recovered));
+    let store = PingPongSuperblock::open(directory.path()).await.unwrap();
+    partition.set_superblock(Rc::new(store), Some(&recovered));
     partition.restore_offset_frontier(Some(&recovered));
     assert_eq!(partition.mint_frontier(), 65_537);
     assert_eq!(
@@ -332,7 +329,10 @@ fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_a
         "the premise: one empty segment named at 0, as the rebuild leaves it"
     );
 
-    partition.reanchor_in_memory_to_mint_frontier(IggyByteSize::from(1024 * 1024));
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let starts: Vec<u64> = partition
         .log
@@ -348,24 +348,32 @@ fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_a
     );
 }
 
-/// A SIZED tail is the only copy of its messages, so it is sealed and the
-/// plant goes past it, leaving the gap the chain guard admits by anchor.
-#[test]
-fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_plant_past_it() {
-    let mut partition = solo_recording_partition();
-    {
-        let tail = partition.log.active_segment_mut();
-        tail.size = IggyByteSize::from(4_096);
-        tail.end_offset = 9;
+async fn disk_partition_with_ten_messages(
+    config: &PartitionsConfig,
+) -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+    let (directory, mut partition) = disk_poll_partition(config).await;
+    for op in 1..=10 {
+        journal_send_batch(&mut partition, op).await;
     }
-    partition.note_committed_seeded();
-    partition.offset.store(9, Ordering::Release);
-    partition.dirty_offset.store(9, Ordering::Relaxed);
+    commit_log(&mut partition).await;
+    assert!(partition.flush_committed_messages(config).await.unwrap());
+    assert_eq!(partition.mint_frontier(), 10);
+    (directory, partition)
+}
+
+#[compio::test]
+async fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_plant_past_it()
+ {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(disk_partition_with_ten_messages(&config)).await;
     let recovered = recorded_state(10, 65_547);
     partition.restore_offset_frontier(Some(&recovered));
     assert_eq!(partition.mint_frontier(), 65_547);
 
-    partition.reanchor_in_memory_to_mint_frontier(IggyByteSize::from(1024 * 1024));
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let segments = partition.log.segments();
     assert_eq!(segments.len(), 2, "the sized tail is kept, not retired");
@@ -378,32 +386,19 @@ fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_
     );
 }
 
-/// A tail already named AT the append point takes the appends as it stands.
-/// Planting beside it would leave two segments claiming the same start
-/// offset, which no chain guard admits.
-#[test]
-fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_alone() {
-    let segment_size = IggyByteSize::from(1024 * 1024);
-    let mut partition = solo_recording_partition();
-    {
-        let tail = partition.log.active_segment_mut();
-        tail.size = IggyByteSize::from(4_096);
-        tail.end_offset = 9;
-    }
-    // The shape a clean boot leaves: the flushed tail, then an empty segment
-    // already named for the append point.
-    partition.log.add_persisted_segment(
-        crate::Segment::new(10, segment_size),
-        server_common::SegmentStorage::default(),
-        None,
-        None,
-    );
-    partition.note_committed_seeded();
-    partition.offset.store(9, Ordering::Release);
-    partition.dirty_offset.store(9, Ordering::Relaxed);
-    assert_eq!(partition.mint_frontier(), 10);
+#[compio::test]
+async fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_alone() {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(disk_partition_with_ten_messages(&config)).await;
+    partition
+        .install_empty_segment(&config, partition.mint_frontier())
+        .await
+        .unwrap();
 
-    partition.reanchor_in_memory_to_mint_frontier(segment_size);
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let starts: Vec<u64> = partition
         .log

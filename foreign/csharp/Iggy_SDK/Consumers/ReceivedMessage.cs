@@ -79,6 +79,10 @@ public sealed class ReceivedMessage<T>
 /// </summary>
 public class ReceivedMessage
 {
+    private Checkpoint? _checkpoint;
+    private ReaderStamp? _checkpointStamp;
+    private bool _hasLazyCheckpoint;
+
     /// <summary>
     ///     The underlying message response containing headers, payload, and user headers
     /// </summary>
@@ -101,7 +105,22 @@ public class ReceivedMessage
     public PartitionContext Context { get; init; }
 
     /// <summary>The position after this message, to commit it with <see cref="IggyConsumer.CommitAsync" />.</summary>
-    public Checkpoint? Checkpoint { get; init; }
+    public Checkpoint? Checkpoint
+    {
+        get => _checkpoint ??= _hasLazyCheckpoint
+            ? new Checkpoint(PartitionId, CurrentOffset, Context, _checkpointStamp)
+            : null;
+        init => _checkpoint = value;
+    }
+
+    internal ReaderStamp? LazyCheckpointStamp
+    {
+        init
+        {
+            _checkpointStamp = value;
+            _hasLazyCheckpoint = true;
+        }
+    }
 
     /// <summary>
     ///     The status of the message (Success, DeserializationFailed)

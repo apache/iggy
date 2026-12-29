@@ -47,8 +47,10 @@ use super::*;
 use crate::client::SimClient;
 use crate::packet::Packet;
 use crate::partition_repair_driver_tests::{
-    send_messages_to, step_until_committed, step_until_true,
+    partition_copy, send_messages_to, step_until_committed, step_until_true, wait_for_install_on,
 };
+use crate::stale_prepare_commit_tests::polled;
+use crate::workload::oracle::partition_view_is_settled;
 use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
 use iggy_binary_protocol::{Command, PrimaryRebalanceHeader, RoutedRequestHeader, WireDecode};
 use metadata::stm::stream::Streams;
@@ -905,16 +907,46 @@ fn cluster_below_write_quorum(sim: &Simulator, down: Option<u8>) -> i64 {
         .sum()
 }
 
+fn restore_from_surviving_member(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    primary: u8,
+    wiped: u8,
+    survivor: u8,
+) {
+    sim.replica_crash(wiped);
+    sim.replica_restart_losing_partitions(wiped, &[namespace]);
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(wiped), namespace)
+                .is_some()
+        }),
+        "the restarted member rebuilds the partition"
+    );
+    assert!(partition_copy(sim, wiped, namespace).requires_state_transfer());
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(survivor), namespace)
+                .is_some_and(|state| {
+                    state.status == Status::Normal
+                        && state.is_primary
+                        && (wiped != primary || state.view > 0)
+                })
+        }),
+        "wiped={wiped}: node {survivor} never led: {:?}",
+        sim.partition_consensus_state(usize::from(survivor), namespace)
+    );
+}
+
 /// Either member of a two-member partition can lose its storage, as one
 /// `--fresh` replica at a time does. Both durabilities are persisted, so
 /// only that member's empty vote lets the survivor, which holds every
-/// committed op, lead a view to transfer the history back from. In-memory
-/// storage does not model the transfer, so this stops at the view.
+/// committed op, lead a view to transfer the history back from.
 #[test]
 fn given_a_two_member_partition_when_either_member_returns_without_its_storage_should_lead_on_the_survivor()
  {
     const REPLICAS: u8 = 5;
-    for wipe_primary in [true, false] {
+    for (wipe_primary, survivor_applied) in [(true, true), (false, true), (true, false)] {
         let (mut sim, client, namespace) =
             placed_partition_cluster(REPLICAS, 2, 0xF2E5_0060 + u64::from(wipe_primary));
         let members = partition_members(&sim, namespace);
@@ -938,53 +970,68 @@ fn given_a_two_member_partition_when_either_member_returns_without_its_storage_s
             .partition_consensus_state(usize::from(primary), namespace)
             .expect("the primary hosts the partition")
             .commit_min;
+        if survivor_applied {
+            assert!(step_until_committed(
+                &mut sim,
+                survivor,
+                namespace,
+                committed,
+                SETUP_TOTAL_STEPS
+            ));
+        } else {
+            assert_eq!(
+                partition_copy(&sim, survivor, namespace)
+                    .consensus()
+                    .commit_min(),
+                0
+            );
+        }
 
-        sim.replica_crash(wiped);
-        sim.replica_restart_losing_partitions(wiped, &[namespace]);
-        let rebuilt = |sim: &Simulator| {
-            sim.replicas[usize::from(wiped)]
-                .partition_shard(namespace)
-                .plane
-                .partitions()
-                .contains(&namespace)
-        };
-        assert!(
-            (0..SETUP_TOTAL_STEPS).any(|_| {
-                sim.step();
-                rebuilt(&sim)
-            }),
-            "the restarted member rebuilds the partition"
+        restore_from_surviving_member(&mut sim, namespace, primary, wiped, survivor);
+        if survivor_applied {
+            let installed = wait_for_install_on(&mut sim, namespace, wiped);
+            assert_eq!(installed.donor, survivor);
+            assert_eq!(installed.applied_op, Some(committed));
+        } else {
+            // The survivor has the prepare but has not learned its commit.
+            // It offers op 0, then replicates the acknowledged send again.
+            assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+                sim.transfer_history
+                    .partition_counts(namespace, wiped)
+                    .empty_offers
+                    == 1
+            }));
+            assert!(step_until_committed(
+                &mut sim,
+                wiped,
+                namespace,
+                committed,
+                SETUP_TOTAL_STEPS
+            ));
+        }
+        assert!(!partition_copy(&sim, wiped, namespace).requires_state_transfer());
+        assert_eq!(
+            write_through(&mut sim, &client, namespace, survivor, b"after the wipe"),
+            0,
+            "both members must acknowledge a new write"
         );
-        // As the server marks a group whose storage went with the disk.
-        sim.replicas[usize::from(wiped)]
-            .partition_shard(namespace)
-            .plane
-            .partitions()
-            .get_mut_by_ns(&namespace)
-            .expect("the rebuilt partition is live")
-            .force_requires_state_transfer_for_test();
-        // Nothing commits until the transfer lands, since both members ack.
-        assert!(
-            (0..SETUP_TOTAL_STEPS).any(|_| {
-                sim.step();
-                sim.partition_consensus_state(usize::from(survivor), namespace)
-                    .is_some_and(|state| {
-                        state.status == Status::Normal
-                            && state.is_primary
-                            && (!wipe_primary || state.view > 0)
-                    })
-            }),
-            "wipe_primary={wipe_primary}: node {survivor} never led: {:?}",
-            sim.partition_consensus_state(usize::from(survivor), namespace)
-        );
-        let kept =
-            super::tests::retained_prepare(&sim, usize::from(survivor), namespace, committed);
-        assert!(
-            kept.body()
-                .windows(b"before the wipe".len())
-                .any(|bytes| bytes == b"before the wipe"),
-            "wipe_primary={wipe_primary}: the view dropped the committed op"
-        );
+        assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_view_is_settled(sim, namespace)
+                && sim
+                    .partition_consensus_state(usize::from(wiped), namespace)
+                    .is_some_and(|state| state.commit_min == committed + 1)
+        }));
+        let expected = [
+            (0, "before the wipe".to_owned()),
+            (1, "after the wipe".to_owned()),
+        ];
+        for member in [wiped, survivor] {
+            assert_eq!(
+                polled(&mut sim, member, namespace),
+                expected,
+                "wipe_primary={wipe_primary}, member={member}"
+            );
+        }
     }
 }
 

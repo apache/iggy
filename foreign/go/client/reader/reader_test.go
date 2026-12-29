@@ -103,6 +103,7 @@ type fakeClient struct {
 	uncertainDeletes int
 	membership       []string
 	assignments      chan []uint32
+	syncWaiting      chan struct{}
 	syncs            []time.Time
 	grouper          func([]uint32) [][]uint32
 	// failedGroupings is the number of the next groupings that fail.
@@ -113,6 +114,8 @@ type fakeClient struct {
 	deleted         []uint32
 	storeStarted    chan context.Context
 	storeRelease    chan struct{}
+	lookupStarted   chan struct{}
+	lookupRelease   chan struct{}
 	// failedStores is the number of the next stores that fail.
 	failedStores int
 	// failedDeletes is the number of the next deletes that fail.
@@ -374,6 +377,14 @@ func (f *fakeClient) StoreConsumerPosition(ctx context.Context, _ iggcon.Consume
 }
 
 func (f *fakeClient) GetConsumerOffset(ctx context.Context, _ iggcon.Consumer, _, _ iggcon.Identifier, partitionId *uint32) (*iggcon.ConsumerOffsetInfo, error) {
+	if f.lookupStarted != nil {
+		f.lookupStarted <- struct{}{}
+		select {
+		case <-f.lookupRelease:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -488,6 +499,12 @@ func (f *fakeClient) SyncConsumerGroup(ctx context.Context, _, _ iggcon.Identifi
 	f.mu.Unlock()
 	if missing {
 		return nil, ierror.ErrConsumerGroupMemberNotFound
+	}
+	if f.syncWaiting != nil {
+		select {
+		case f.syncWaiting <- struct{}{}:
+		default:
+		}
 	}
 	select {
 	case partitions := <-f.assignments:
@@ -1142,6 +1159,285 @@ func TestPartitionReader_CommitsADeliveredCheckpointUnderManualAndRefusesOneUnde
 	require.ErrorIs(t, onRead.Mark(delivered), ierror.ErrInvalidCommand)
 }
 
+func TestPartitionReader_OnlyAcceptsCheckpointsFromTheDeliveredRangeAndHistory(t *testing.T) {
+	client := newFakeClient()
+	auto := countsWithoutStoring
+	auto.After = iggcon.CommitAfterMarked
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	reject := func(checkpoint iggcon.Checkpoint) {
+		t.Helper()
+		require.ErrorIs(t, reader.Mark(checkpoint), ierror.ErrInvalidCommand)
+		require.NoError(t, reader.Commit(t.Context(), checkpoint))
+		require.Empty(t, client.recordedStores())
+	}
+
+	other, err := binaryserialization.DeserializeSectionMessages(section(1, 2, 3, 4, 5))
+	require.NoError(t, err)
+	before, _ := other.CheckpointAt(0)
+	after, _ := other.Checkpoint()
+	reject(before)
+	client.nextRead(t).answer(section(1, 3, 4))
+	delivered, _ := next(t, reader).Checkpoint()
+	reject(before)
+	reject(after)
+	other.Context.Incarnation++
+	foreign, _ := other.CheckpointAt(2)
+	reject(foreign)
+
+	require.NoError(t, reader.Mark(delivered))
+	require.NoError(t, reader.Close(t.Context()))
+	require.Equal(t, []store{{1, 4}}, client.recordedStores())
+}
+
+type waitingCommitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (ctx *waitingCommitContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.waiting) })
+	return ctx.Context.Done()
+}
+
+func queueCommit(t *testing.T, parent context.Context, reader *PartitionReader, checkpoint iggcon.Checkpoint) <-chan error {
+	t.Helper()
+	ctx := &waitingCommitContext{Context: parent, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- reader.Commit(ctx, checkpoint) }()
+	select {
+	case <-ctx.waiting:
+	case <-time.After(testTimeout):
+		t.Fatal("commit did not wait for the other store")
+	}
+	return done
+}
+
+func TestPartitionReader_CancellationAndCloseReleaseQueuedCommitsWithoutWriting(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 3), make(chan struct{})
+	reader := standalone(t, client, waitOneSecond, 1)
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	client.nextRead(t).answer(section(1, 3, 4))
+	batch := next(t, reader)
+	low, _ := batch.CheckpointAt(0)
+	high, _ := batch.Checkpoint()
+	first := make(chan error, 1)
+	go func() { first <- reader.Commit(t.Context(), low) }()
+	storeStarts(t, client)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelled := queueCommit(t, ctx, reader, high)
+	cancel()
+	require.ErrorIs(t, <-cancelled, context.Canceled)
+	waiting := queueCommit(t, t.Context(), reader, high)
+	require.NoError(t, reader.Close(t.Context()))
+	require.ErrorIs(t, <-waiting, ierror.ErrClientShutdown)
+	release()
+	require.NoError(t, <-first)
+	require.Equal(t, []store{{1, 3}}, client.recordedStores())
+}
+
+func TestPartitionReader_DropsAQueuedCommitAcrossASeek(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 3), make(chan struct{})
+	reader := standalone(t, client, waitOneSecond, 1)
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	client.nextRead(t).answer(section(1, 3, 4))
+	batch := next(t, reader)
+	low, _ := batch.CheckpointAt(0)
+	high, _ := batch.CheckpointAt(1)
+	first := make(chan error, 1)
+	go func() { first <- reader.Commit(t.Context(), low) }()
+	storeStarts(t, client)
+	second := queueCommit(t, t.Context(), reader, high)
+	_ = client.nextRead(t)
+	require.NoError(t, reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(3)))
+	client.nextRead(t).answer(section(1, 3, 4))
+	next(t, reader)
+	release()
+	require.NoError(t, <-first)
+	require.NoError(t, <-second)
+	require.Equal(t, []store{{1, 3}}, client.recordedStores())
+}
+
+func TestPartitionReader_ManualCommitResetsTheCoveredAutomaticCount(t *testing.T) {
+	client := newFakeClient()
+	auto := iggcon.AutoCommit{Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 3}, After: iggcon.CommitAfterMarked}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	client.nextRead(t).answer(section(1, 0, 1, 2))
+	batch := next(t, reader)
+	first, _ := batch.CheckpointAt(0)
+	last, _ := batch.CheckpointAt(2)
+	require.NoError(t, reader.Mark(first))
+	require.NoError(t, reader.Commit(t.Context(), first))
+	require.NoError(t, reader.Mark(last))
+	reader.mu.Lock()
+	count := reader.partitions[1].sinceStore
+	reader.mu.Unlock()
+	assert.Equal(t, uint64(1), count)
+}
+
+func TestPartitionReader_FlushCountsOnlyMessagesAfterEachStoreStarts(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 4), make(chan struct{})
+	auto := iggcon.AutoCommit{Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 3}, After: iggcon.CommitAfterMarked}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	client.nextRead(t).answer(section(1, 0, 1), section(2, 0, 1))
+	batches := []*iggcon.PolledMessage{next(t, reader), next(t, reader)}
+	for _, batch := range batches {
+		checkpoint, _ := batch.CheckpointAt(0)
+		require.NoError(t, reader.Mark(checkpoint))
+	}
+	flushed := make(chan error, 1)
+	go func() { flushed <- reader.flush(t.Context(), t.Context(), false) }()
+	storeStarts(t, client)
+	for _, batch := range batches {
+		checkpoint, _ := batch.CheckpointAt(1)
+		require.NoError(t, reader.Mark(checkpoint))
+	}
+	release()
+	require.NoError(t, <-flushed)
+	stores := client.recordedStores()
+	require.Len(t, stores, 2)
+	reader.mu.Lock()
+	first := reader.partitions[stores[0].partition].sinceStore
+	second := reader.partitions[stores[1].partition].sinceStore
+	reader.mu.Unlock()
+	assert.Equal(t, uint64(1), first)
+	assert.Equal(t, uint64(0), second)
+	assert.Equal(t, uint64(1), stores[1].offset)
+}
+
+func TestPartitionReader_StoresOnlyOnceWhenThePartitionLeavesDuringFlush(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 3), make(chan struct{})
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(storesEachBatch)), 1)
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	client.nextRead(t).answer(section(1, 3, 4))
+	next(t, reader)
+	storeStarts(t, client)
+	assign(t, client, reader)
+	release()
+	require.NoError(t, reader.Close(t.Context()))
+	assert.Equal(t, []store{{1, 4}}, client.recordedStores())
+}
+
+func TestPartitionReader_ConcurrentCommitsNeverStoreALowerOffsetAfterAHigherOne(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 4), make(chan struct{})
+	reader := standalone(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	batch := next(t, reader)
+	low, _ := batch.CheckpointAt(0)
+	high, _ := batch.CheckpointAt(1)
+
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- reader.Commit(context.Background(), high) }()
+	storeStarts(t, client)
+
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	secondErr := queueCommit(t, t.Context(), reader, low)
+	release()
+
+	require.NoError(t, <-firstErr)
+	require.NoError(t, <-secondErr)
+	assert.Equal(t, []store{{1, 4}}, client.recordedStores(), "the lower concurrent commit must not be sent after the higher commit")
+}
+
+func TestPartitionReader_AutomaticAndManualCommitsShareOneHighestStoredOffset(t *testing.T) {
+	t.Run("mark lower commit higher then close", func(t *testing.T) {
+		client := newFakeClient()
+		auto := iggcon.AutoCommit{
+			Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1000},
+			After: iggcon.CommitAfterMarked,
+		}
+		reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+		client.nextRead(t).answer(section(1, 3, 4))
+		batch := next(t, reader)
+		low, _ := batch.CheckpointAt(0)
+		high, _ := batch.CheckpointAt(1)
+
+		require.NoError(t, reader.Mark(low))
+		require.NoError(t, reader.Commit(context.Background(), high))
+		require.NoError(t, reader.Close(context.Background()))
+		assert.Equal(t, []store{{1, 4}}, client.recordedStores(), "Close flush must not rewind past manual Commit")
+	})
+
+	t.Run("auto store higher then commit lower", func(t *testing.T) {
+		client := newFakeClient()
+		auto := iggcon.AutoCommit{
+			Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessage},
+			After: iggcon.CommitAfterDelivery,
+		}
+		reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+		client.nextRead(t).answer(section(1, 3, 4))
+		batch := next(t, reader)
+		low, _ := batch.CheckpointAt(0)
+
+		require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
+		require.NoError(t, reader.Commit(context.Background(), low))
+		assert.Equal(t, []store{{1, 4}}, client.recordedStores(), "manual Commit must not rewind past automatic store")
+	})
+
+	t.Run("retiring partition does not rewind manual commit", func(t *testing.T) {
+		client := newFakeClient()
+		client.storeStarted, client.storeRelease = make(chan context.Context, 4), make(chan struct{})
+		auto := iggcon.AutoCommit{
+			Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1000},
+			After: iggcon.CommitAfterMarked,
+		}
+		reader := member(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
+		client.nextRead(t).answer(section(1, 3, 4))
+		batch := next(t, reader)
+		low, _ := batch.CheckpointAt(0)
+		high, _ := batch.CheckpointAt(1)
+		require.NoError(t, reader.Mark(low))
+
+		committed := make(chan error, 1)
+		go func() { committed <- reader.Commit(context.Background(), high) }()
+		storeStarts(t, client)
+
+		release := sync.OnceFunc(func() { close(client.storeRelease) })
+		defer release()
+		assign(t, client, reader, 2)
+		reader.mu.Lock()
+		pending := reader.retiring[1]
+		reader.mu.Unlock()
+		require.NotNil(t, pending)
+		release()
+
+		require.NoError(t, <-committed)
+		require.NoError(t, reader.Close(context.Background()))
+		assert.Equal(t, []store{{1, 4}}, client.recordedStores(), "retiring flush must wait behind Commit and skip superseded lower offset")
+	})
+}
+
+func TestPartitionReader_RefusesMarkCommitAndReturnsNoPartitionsAfterClose(t *testing.T) {
+	client := newFakeClient()
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1000},
+		After: iggcon.CommitAfterMarked,
+	}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+
+	require.NoError(t, reader.Close(context.Background()))
+
+	assert.Empty(t, reader.Partitions(), "closed reader must report no partitions")
+	assert.ErrorIs(t, reader.Mark(checkpoint), ierror.ErrClientShutdown)
+	assert.ErrorIs(t, reader.Commit(context.Background(), checkpoint), ierror.ErrClientShutdown)
+	assert.Empty(t, client.recordedStores(), "closed reader must not send any store")
+}
+
 // Under OnRead the server stored what the reader holds undelivered, so Close moves the offset back.
 func TestPartitionReader_MovesTheOffsetOfUndeliveredBatchesBackOnCloseUnderOnRead(t *testing.T) {
 	client := newFakeClient()
@@ -1256,6 +1552,7 @@ func TestPartitionReader_RefusesAContinuationOfAnotherPartition(t *testing.T) {
 // A rebalance takes a partition away only after its counted position is stored.
 func TestPartitionReader_FollowsTheAssignmentAndStoresTheCountedPositionOfAPartitionThatLeaves(t *testing.T) {
 	client := newFakeClient()
+	client.syncWaiting = make(chan struct{}, 4)
 	client.grouper = func(partitions []uint32) [][]uint32 {
 		groups := make([][]uint32, 0, len(partitions))
 		for _, partition := range partitions {
@@ -1288,6 +1585,62 @@ func TestPartitionReader_FollowsTheAssignmentAndStoresTheCountedPositionOfAParti
 	client.assignments <- []uint32{2}
 	require.NoError(t, reader.Close(context.Background()))
 	assert.Equal(t, []string{"join", "leave"}, client.membership)
+}
+
+func TestPartitionReader_StoresTheCountedPositionOfAPartitionReadUnderNewOwnerBeforeSecondSync(t *testing.T) {
+	client := newFakeClient()
+	client.syncWaiting = make(chan struct{}, 4)
+	client.grouper = func(partitions []uint32) [][]uint32 {
+		groups := make([][]uint32, 0, len(partitions))
+		for _, partition := range partitions {
+			groups = append(groups, []uint32{partition})
+		}
+		return groups
+	}
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1000},
+		After: iggcon.CommitAfterDelivery,
+	}
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
+	first, second := client.nextRead(t), client.nextRead(t)
+	partitionOne := first
+	if first.targets[0].PartitionId != 1 {
+		partitionOne = second
+	}
+	partitionOne.answer(section(1, 0))
+	next(t, reader)
+
+	client.mu.Lock()
+	client.memberMissing = true
+	client.installOp = ownerOp
+	client.owners = map[uint32]uint64{1: returnedOwner, 2: returnedOwner}
+	client.mu.Unlock()
+	// Wait until the sync goroutine is parked on assignments (if one already
+	// passed the memberMissing check) and release it so the next sync observes
+	// memberMissing while keeping assignments empty for the post-rejoin sync.
+	select {
+	case <-client.syncWaiting:
+		client.assignments <- []uint32{1, 2}
+	default:
+	}
+	require.Eventually(t, func() bool {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return len(client.membership) == 2
+	}, testTimeout, 5*time.Millisecond, "reader rejoins after lost membership")
+
+	// Before the post-rejoin sync finishes, a read of partition 1 returns under the new owner.
+	nextBatch := section(1, 1)
+	nextBatch.Context.OwnerGeneration = returnedOwner
+	nextBatch.Context.MetadataOp = ownerOp
+	client.nextRead(t).answer(nextBatch)
+	assert.Equal(t, []uint64{1}, offsets(next(t, reader)))
+
+	// Now let the post-rejoin sync complete and take partition 1 away.
+	client.assignments <- []uint32{2}
+	require.Eventually(t, func() bool { return slices.Equal(reader.Partitions(), []uint32{2}) }, testTimeout, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
+	assert.Equal(t, []store{{1, 1}}, client.recordedStores(), "counted position under new owner must be stored when partition leaves")
 }
 
 // A join hands the partitions of a member over one at a time, so the member
@@ -1761,6 +2114,10 @@ func TestPartitionReader_ReportsOnceThePartOfALostRangeThatTheHistoryNoLongerHol
 		{"whole_range/read_after_it", []iggcon.FetchMessagesSection{section(1, 5, 6)}, OffsetRange{First: 2, Last: 4}, [][]uint64{{5, 6}}},
 		{"start/empty_read", []iggcon.FetchMessagesSection{empty(3), section(1, 3, 4)}, OffsetRange{First: 2, Last: 2}, [][]uint64{{3, 4}, {5, 6}}},
 		{"start/read_inside_it", []iggcon.FetchMessagesSection{section(1, 3, 4)}, OffsetRange{First: 2, Last: 2}, [][]uint64{{3, 4}, {5, 6}}},
+		{"undecodable_gap_then_empty_after_it", []iggcon.FetchMessagesSection{
+			sectionOf(1, 5, 3, record(2), undecodable(3), record(4)),
+			empty(6),
+		}, OffsetRange{First: 2, Last: 4}, [][]uint64{{5, 6}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := newFakeClient()
@@ -1777,7 +2134,11 @@ func TestPartitionReader_ReportsOnceThePartOfALostRangeThatTheHistoryNoLongerHol
 				require.False(t, again.commit)
 				require.Equal(t, from, again.targets[0].Strategy.Value)
 				again.answer(reply)
-				from = reply.NextOffset
+				if reply.MessageCount == 0 {
+					from = reply.NextOffset
+				} else if _, decErr := binaryserialization.DeserializeSectionMessages(reply); decErr == nil {
+					from = reply.NextOffset
+				}
 			}
 
 			err := (<-polled).err
@@ -1964,6 +2325,29 @@ func TestPartitionReader_StartsTheCountAndTheWaitOfRefusalsAsNotOwnedAgainAfterA
 	assert.Equal(t, []uint64{0}, offsets(next(t, reader)), "the refusal of the new session is the first in a row")
 }
 
+func TestPartitionReader_ResumesReadingAfterUnauthenticatedOnceClientSignsInAgain(t *testing.T) {
+	client := newFakeClient()
+	reader, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewSingleConsumer(identifier(t, 3)), WithPartitions(1),
+		WithPollOptions(waitOneSecond), WithRetryInterval(5*time.Millisecond))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reader.Close(context.Background()) })
+
+	for range lastingRefusalsBeforeStop + 2 {
+		client.nextRead(t).reply <- fakeReply{err: ierror.ErrUnauthenticated}
+	}
+
+	_, err = reader.Next(context.Background())
+	var readError *ReadError
+	require.ErrorAs(t, err, &readError)
+	require.ErrorIs(t, err, ierror.ErrUnauthenticated)
+	assert.Nil(t, readError.PartitionID, "ErrUnauthenticated must be reported as a whole-reader error")
+
+	// After the client signs in again, the reader keeps reading without a Seek and without repeating the error.
+	client.nextRead(t).answer(section(1, 0))
+	assert.Equal(t, []uint64{0}, offsets(next(t, reader)))
+}
+
 // A rejoin with an unknown outcome can have landed. The next sync then finds
 // the member, so the reader joins no more. That sync starts the count of the
 // refusals as not the owner again, as the sync after a rejoin does.
@@ -2085,6 +2469,79 @@ func TestPartitionReader_ReadsAnUndecodableSectionOneMessageAtATimeAndSkipsOnlyT
 	assert.Equal(t, uint64(2), after.targets[0].Strategy.Value)
 	after.answer(section(1, 2))
 	assert.Equal(t, []uint64{2}, offsets(next(t, reader)))
+
+	t.Run("on_read_retention_message_past_alone_until", func(t *testing.T) {
+		c := newFakeClient()
+		r := standalone(t, c, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+		polled := nextInBackground(r)
+		c.nextRead(t).answer(section(1, 0))
+		require.NoError(t, (<-polled).err)
+
+		polled = nextInBackground(r)
+		bad := c.nextRead(t)
+		require.True(t, bad.commit)
+		bad.answer(sectionOf(1, 4, 3, record(1), undecodable(2), record(3)))
+
+		single := c.nextRead(t)
+		require.False(t, single.commit)
+		require.Equal(t, uint32(1), single.count)
+		// Retention removed 1..3 so the server answers with offset 4 (>= aloneUntil 4).
+		single.answer(section(1, 4))
+
+		// The next committing read must deliver offset 4.
+		nextCommit := c.nextRead(t)
+		require.True(t, nextCommit.commit)
+		assert.Equal(t, iggcon.POLLING_NEXT, nextCommit.targets[0].Strategy.Kind)
+		nextCommit.answer(section(1, 4))
+
+		res := <-polled
+		require.NoError(t, res.err)
+		assert.Equal(t, []uint64{4}, offsets(res.polled))
+	})
+
+	t.Run("on_read_retention_empty_past_alone_until", func(t *testing.T) {
+		c := newFakeClient()
+		r := standalone(t, c, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+		polled := nextInBackground(r)
+		c.nextRead(t).answer(section(1, 0))
+		require.NoError(t, (<-polled).err)
+
+		polled = nextInBackground(r)
+		c.nextRead(t).answer(sectionOf(1, 4, 3, record(1), undecodable(2), record(3)))
+
+		single := c.nextRead(t)
+		require.False(t, single.commit)
+		single.answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, CurrentOffset: 4, NextOffset: 4})
+
+		nextCommit := c.nextRead(t)
+		require.True(t, nextCommit.commit)
+		assert.Equal(t, iggcon.POLLING_NEXT, nextCommit.targets[0].Strategy.Kind)
+		nextCommit.answer(section(1, 4))
+
+		res := <-polled
+		require.NoError(t, res.err)
+		assert.Equal(t, []uint64{4}, offsets(res.polled))
+	})
+}
+
+func TestPartitionReader_UndecodableBatchAfterLostReadStillRecoversSkippedGap(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	polled := nextInBackground(reader)
+	client.nextRead(t).answer(section(1, 0, 1))
+	require.NoError(t, (<-polled).err)
+
+	polled = nextInBackground(reader)
+	client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+	client.nextRead(t).answer(sectionOf(1, 8, 3, record(5), undecodable(6), record(7)))
+
+	gapRead := client.nextRead(t)
+	require.False(t, gapRead.commit)
+	require.Equal(t, uint64(2), gapRead.targets[0].Strategy.Value, "skipped offsets 2..4 must be read before the undecodable batch")
+	gapRead.answer(section(1, 2))
+	res := <-polled
+	require.NoError(t, res.err)
+	assert.Equal(t, []uint64{2}, offsets(res.polled))
 }
 
 // A probe needs only the context and the offset of the first message, so a
@@ -2275,6 +2732,46 @@ func TestPartitionReader_GoesOnFromAForwardJumpWithoutALostRead(t *testing.T) {
 	}
 }
 
+func TestPartitionReader_ClearsLostReadAfterRecoveringAGapSoNextJumpDoesNotReportLost(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty_%t", empty), func(t *testing.T) {
+			client := newFakeClient()
+			reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+			polled := nextInBackground(reader)
+			client.nextRead(t).answer(section(1, 0, 1))
+			require.NoError(t, (<-polled).err)
+
+			polled = nextInBackground(reader)
+			client.nextRead(t).reply <- fakeReply{err: ierror.FetchProgressUncertain{OperationID: 42}}
+			if empty {
+				client.nextRead(t).answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, CurrentOffset: 5, NextOffset: 5})
+			} else {
+				client.nextRead(t).answer(section(1, 5, 6))
+			}
+
+			gap := client.nextRead(t)
+			require.False(t, gap.commit)
+			require.Equal(t, uint64(2), gap.targets[0].Strategy.Value)
+			gap.answer(section(1, 2, 3, 4))
+			res := <-polled
+			require.NoError(t, res.err)
+			assert.Equal(t, []uint64{2, 3, 4}, offsets(res.polled))
+			if !empty {
+				assert.Equal(t, []uint64{5, 6}, offsets(next(t, reader)))
+			}
+
+			// A subsequent forward jump with no second lost read must go on without opening another gap.
+			polled = nextInBackground(reader)
+			jumped := client.nextRead(t)
+			require.True(t, jumped.commit)
+			jumped.answer(section(1, 10, 11))
+			res = <-polled
+			require.NoError(t, res.err)
+			assert.Equal(t, []uint64{10, 11}, offsets(res.polled))
+		})
+	}
+}
+
 // The lost range can hold fewer messages than the minimum count of the reader,
 // and its read still goes out.
 func TestPartitionReader_ReadsALostRangeShorterThanTheMinimumCount(t *testing.T) {
@@ -2423,7 +2920,8 @@ func TestPartitionReader_ReportsAMissingGroupAsTheRustSDKDoes(t *testing.T) {
 		"consumer group with name: missing for topic with id: 2 was not found. The server answered with code 5000.")
 }
 
-// Any other refusal of the first join ends the build as it is.
+// Any other refusal of the first join ends the build as it is and releases
+// the duplicate-group reservation so a later reader on the same client can open.
 func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T) {
 	client := newFakeClient()
 	client.joinErr = ierror.ErrTopicIdNotFound
@@ -2432,6 +2930,104 @@ func TestPartitionReader_ReturnsAnotherRefusalOfTheFirstJoinAsItIs(t *testing.T)
 		iggcon.NewGroupConsumer(identifier(t, 9)))
 
 	assert.Equal(t, ierror.ErrTopicIdNotFound, err)
+
+	client.joinErr = nil
+	client.assignments <- []uint32{1}
+	retry, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)))
+	require.NoError(t, err, "failed join must release the duplicate-reader reservation")
+	require.NoError(t, retry.Close(context.Background()))
+}
+
+type signedOutGroup struct {
+	*fakeClient
+	signedIn atomic.Bool
+}
+
+func (c *signedOutGroup) SyncConsumerGroup(ctx context.Context, stream, topic, group iggcon.Identifier) (*iggcon.ConsumerGroupAssignment, error) {
+	if !c.signedIn.Load() {
+		return nil, ierror.ErrUnauthenticated
+	}
+	return c.fakeClient.SyncConsumerGroup(ctx, stream, topic, group)
+}
+
+func TestPartitionReader_ReportsGroupSignOutOnceAcrossAssignmentAndPartitionReads(t *testing.T) {
+	client := &signedOutGroup{fakeClient: newFakeClient()}
+	reader, err := NewPartitionReader(t.Context(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond), WithRetryInterval(time.Millisecond))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close(t.Context())) }()
+
+	first := <-nextInBackground(reader)
+	var failure *ReadError
+	require.ErrorAs(t, first.err, &failure)
+	require.ErrorIs(t, failure, ierror.ErrUnauthenticated)
+	require.Nil(t, failure.PartitionID)
+
+	client.assignments <- []uint32{1, 2}
+	client.signedIn.Store(true)
+	client.nextRead(t).answer(iggcon.FetchMessagesSection{PartitionId: 1, Err: ierror.ErrUnauthenticated},
+		iggcon.FetchMessagesSection{PartitionId: 2, Err: ierror.ErrUnauthenticated})
+	client.nextRead(t).answer(section(1, 0), section(2, 0))
+	require.Equal(t, uint32(1), next(t, reader).PartitionId)
+	require.Equal(t, uint32(2), next(t, reader).PartitionId)
+}
+
+type signedOutClient struct{ *fakeClient }
+
+func (c signedOutClient) ReadinessGroups(context.Context, iggcon.Identifier, iggcon.Identifier, []uint32) ([][]uint32, error) {
+	return nil, ierror.ErrUnauthenticated
+}
+
+func TestPartitionReader_ReportsSignedOutDuringDiscovery(t *testing.T) {
+	client := signedOutClient{newFakeClient()}
+	reader, err := NewPartitionReader(t.Context(), client, identifier(t, 1), identifier(t, 2), iggcon.NewSingleConsumer(identifier(t, 3)), WithPartitions(1), WithRetryInterval(time.Millisecond))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close(context.Background())) }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = reader.Next(ctx)
+	require.ErrorIs(t, err, ierror.ErrUnauthenticated)
+}
+
+func TestPartitionReader_RefusesUncomparableGroupClients(t *testing.T) {
+	client := newFakeClient()
+	wrapper := struct {
+		*fakeClient
+		data any
+	}{client, []string{"test"}}
+	group := iggcon.NewGroupConsumer(identifier(t, 9))
+	_, err := NewPartitionReader(t.Context(), wrapper, identifier(t, 1), identifier(t, 2), group)
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	require.Empty(t, client.membership)
+}
+
+func TestPartitionReader_RefusesSecondOpenReaderForSameGroupOnOneClient(t *testing.T) {
+	client := newFakeClient()
+	client.assignments <- []uint32{1}
+	first, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond))
+	require.NoError(t, err)
+
+	_, err = NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond))
+	require.ErrorIs(t, err, ierror.ErrInvalidCommand)
+	assert.Equal(t, []string{"join"}, client.membership, "duplicate reader must be refused before joining")
+
+	// Same group on another stream is allowed (as used by IggyGeoConsumer).
+	client.assignments <- []uint32{1}
+	otherStream, err := NewPartitionReader(context.Background(), client, identifier(t, 99), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond))
+	require.NoError(t, err)
+	require.NoError(t, otherStream.Close(context.Background()))
+
+	// Closing the first reader frees the slot for a new reader of the same group.
+	require.NoError(t, first.Close(context.Background()))
+	client.assignments <- []uint32{1}
+	reopened, err := NewPartitionReader(context.Background(), client, identifier(t, 1), identifier(t, 2),
+		iggcon.NewGroupConsumer(identifier(t, 9)), WithPollOptions(waitOneSecond))
+	require.NoError(t, err)
+	require.NoError(t, reopened.Close(context.Background()))
 }
 
 // A group that disappears before the first assignment leaves the reader
@@ -3588,6 +4184,44 @@ func TestPartitionReader_StartsNoReadOfALostRangeWhileASeekOfItsPartitionStoresU
 	assert.Equal(t, []uint64{5}, offsets(result.polled), "the first read starts at the seek point")
 }
 
+func TestPartitionReader_ResumesAtNextWhenRetentionRemovesTheLastRange(t *testing.T) {
+	for _, recovering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovering_undecodable_batch_%t", recovering), func(t *testing.T) {
+			client := newFakeClient()
+			client.offsets[1] = 9
+			options := withCommit(waitOneSecond, iggcon.OnReadCommit())
+			options.Count = 3
+			reader := standalone(t, client, options, 1)
+			require.NoError(t, reader.Seek(t.Context(), 1, iggcon.LastPollingStrategy()))
+			polled := nextInBackground(reader)
+			poll := client.nextRead(t)
+			require.True(t, poll.poll)
+			poll.answer(section(1, 7, 8, 9))
+			read := client.nextRead(t)
+			require.True(t, read.commit)
+			require.Equal(t, uint64(7), read.targets[0].Strategy.Value)
+			if recovering {
+				read.answer(sectionOf(1, 10, 3, record(7), undecodable(8), record(9)))
+				read = client.nextRead(t)
+				require.False(t, read.commit)
+				require.Equal(t, uint32(1), read.count)
+				read.answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, NextOffset: 9, CurrentOffset: 9})
+				read = client.nextRead(t)
+				require.False(t, read.commit)
+				require.Equal(t, iggcon.OffsetPollingStrategy(9).WithContext(testContext), read.targets[0].Strategy)
+			}
+			read.answer(iggcon.FetchMessagesSection{PartitionId: 1, Context: testContext, NextOffset: 10, CurrentOffset: 9})
+			live := client.nextRead(t)
+			require.True(t, live.commit)
+			require.Equal(t, iggcon.POLLING_NEXT, live.targets[0].Strategy.Kind)
+			live.answer(section(1, 10))
+			result := <-polled
+			require.NoError(t, result.err)
+			require.Equal(t, []uint64{10}, offsets(result.polled))
+		})
+	}
+}
+
 // A Last start delivers the last Count messages of its partition under every
 // commit policy, so the poll that finds its offset asks for Count messages.
 func TestPartitionReader_DeliversTheLastCountMessagesOfALastStartUnderEveryCommitPolicy(t *testing.T) {
@@ -3624,6 +4258,50 @@ func TestPartitionReader_DeliversTheLastCountMessagesOfALastStartUnderEveryCommi
 			assert.Equal(t, []uint64{7, 8, 9}, offsets(result.polled), "a Last start delivers the last Count messages")
 		})
 	}
+
+	t.Run("seek_last_partial_fetch_on_read", func(t *testing.T) {
+		client := newFakeClient()
+		client.offsets[1] = last
+		options := withCommit(waitOneSecond, iggcon.OnReadCommit())
+		options.Count = count
+		reader := standalone(t, client, options, 1)
+
+		require.NoError(t, reader.Seek(context.Background(), 1, iggcon.LastPollingStrategy()))
+		polled := nextInBackground(reader)
+
+		poll := client.nextRead(t)
+		require.True(t, poll.poll)
+		poll.answer(section(1, 7, 8, 9))
+
+		// First committing fetch returns only a partial batch {7} out of {7, 8, 9}.
+		first := client.nextRead(t)
+		require.True(t, first.commit)
+		require.Equal(t, iggcon.POLLING_OFFSET, first.targets[0].Strategy.Kind)
+		require.Equal(t, uint64(7), first.targets[0].Strategy.Value)
+		part := section(1, 7)
+		part.CurrentOffset = last
+		first.answer(part)
+		res := <-polled
+		require.NoError(t, res.err)
+		assert.Equal(t, []uint64{7}, offsets(res.polled))
+
+		// Next committing fetch must continue by offset at 8, not Next (which is past stored offset 9).
+		polled = nextInBackground(reader)
+		second := client.nextRead(t)
+		require.True(t, second.commit)
+		require.Equal(t, iggcon.POLLING_OFFSET, second.targets[0].Strategy.Kind)
+		require.Equal(t, uint64(8), second.targets[0].Strategy.Value)
+		second.answer(section(1, 8, 9))
+		res = <-polled
+		require.NoError(t, res.err)
+		assert.Equal(t, []uint64{8, 9}, offsets(res.polled))
+
+		// After delivering through 9, the reader returns to Next.
+		nextInBackground(reader)
+		third := client.nextRead(t)
+		require.True(t, third.commit)
+		assert.Equal(t, iggcon.POLLING_NEXT, third.targets[0].Strategy.Kind)
+	})
 }
 
 // A seek before the first read of a partition whose position follows the
@@ -3667,6 +4345,73 @@ func TestPartitionReader_ReadsOnAfterTheOffsetStoredBeforeASeekStoreWithAnUnknow
 			}
 		})
 	}
+}
+
+func TestPartitionReader_PinsTheReadAfterAGapOnUncertainBackwardSeek(t *testing.T) {
+	client := newFakeClient()
+	client.uncertainStores = 1
+	reader := onReadFrom(t, client, iggcon.NextPollingStrategy())
+	reader.mu.Lock()
+	p := reader.partitions[1]
+	p.takeContext(testContext)
+	reader.receiveLocked(p, section(1, 0, 1), true, time.Now(), decodedSection{})
+	p.lostRead = true
+	reader.receiveLocked(p, section(1, 4, 5), true, time.Now(), decodedSection{})
+	reader.mu.Unlock()
+	require.ErrorIs(t, reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(1)), ierror.OperationUncertain{})
+	reader.mu.Lock()
+	reader.receiveLocked(p, section(1, 2, 3), false, time.Now(), decodedSection{})
+	position := p.position
+	reader.mu.Unlock()
+	assert.Equal(t, iggcon.OffsetPollingStrategy(6).WithContext(testContext), position)
+}
+
+func TestPartitionReader_PreservesLastRangeAfterRetentionDuringSingleReads(t *testing.T) {
+	for _, reply := range []iggcon.FetchMessagesSection{section(1, 8), {PartitionId: 1, NextOffset: 8, CurrentOffset: 9, Context: testContext}} {
+		t.Run(fmt.Sprintf("count_%d", reply.MessageCount), func(t *testing.T) {
+			reader := PartitionReader{onRead: true}
+			end := uint64(10)
+			p := partition{id: 1, lastUntil: &end, context: testContext, position: iggcon.OffsetPollingStrategy(6)}
+			reader.receiveLocked(&p, sectionOf(1, 8, 2, undecodable(6), record(7)), true, time.Now(), decodedSection{})
+			reader.receiveLocked(&p, reply, false, time.Now(), decodedSection{})
+			require.Empty(t, reader.queue)
+			require.Equal(t, iggcon.OffsetPollingStrategy(8).WithContext(testContext), p.position)
+			reader.receiveLocked(&p, section(1, 8, 9), true, time.Now(), decodedSection{})
+			require.Equal(t, iggcon.NextPollingStrategy(), p.position)
+			require.Nil(t, p.lastUntil)
+		})
+	}
+}
+
+func TestPartitionReader_PinsExpectedOffsetAfterUncertainBackwardSeekUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	client.starts[1] = 0
+	reader := onReadFrom(t, client, iggcon.NextPollingStrategy())
+
+	polled := nextInBackground(reader)
+	client.serve(client.nextRead(t))
+	first := <-polled
+	require.NoError(t, first.err)
+	require.Equal(t, []uint64{0, 1}, offsets(first.polled))
+
+	client.mu.Lock()
+	client.uncertainStores = 1
+	client.mu.Unlock()
+	// Backward seek to offset 1 (<= expected 2) succeeds on the server (storing 0) with unknown outcome.
+	require.ErrorIs(t, reader.Seek(context.Background(), 1, iggcon.OffsetPollingStrategy(1)), ierror.OperationUncertain{})
+
+	polled = nextInBackground(reader)
+	var result outcome
+	for received := false; !received; {
+		select {
+		case result = <-polled:
+			received = true
+		case read := <-client.reads:
+			client.serve(read)
+		}
+	}
+	require.NoError(t, result.err)
+	assert.Equal(t, []uint64{2, 3}, offsets(result.polled), "next batch must follow last delivered offset without re-delivering offset 1")
 }
 
 // After a seek store with an unknown outcome before the first read, Close
@@ -4084,6 +4829,38 @@ func TestPartitionReader_IgnoresAnUnknownOutcomeOfASeekWriteOfAnEarlierGeneratio
 	assert.False(t, kept.lostRead)
 	require.NoError(t, reader.Close(context.Background()))
 	assert.Equal(t, []store{{1, 19}}, client.recordedStores(), "Close restores nothing for the new generation")
+}
+
+func TestPartitionReader_IgnoresASucceededSeekWriteOfAnEarlierGenerationUnderOnRead(t *testing.T) {
+	client := newFakeClient()
+	client.offsets[1] = 10
+	client.storeStarted, client.storeRelease = make(chan context.Context, 2), make(chan struct{})
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	require.Eventually(t, func() bool { return slices.Equal(reader.Partitions(), []uint32{1}) }, testTimeout, 5*time.Millisecond)
+	sought := make(chan error, 1)
+	go func() { sought <- reader.Seek(context.Background(), 1, iggcon.OffsetPollingStrategy(20)) }()
+	storeStarts(t, client)
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
+	queued := make(chan error, 1)
+	go func() { queued <- reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(30)) }()
+	require.Eventually(t, func() bool {
+		reader.mu.Lock()
+		defer reader.mu.Unlock()
+		return reader.seeking[1] == 2
+	}, testTimeout, time.Millisecond)
+	assign(t, client, reader)
+	assign(t, client, reader, 1)
+	release()
+	require.ErrorIs(t, <-sought, ierror.ErrConsumerGroupPartitionNotOwned)
+	require.ErrorIs(t, <-queued, ierror.ErrInvalidCommand)
+	require.Equal(t, []store{{1, 19}}, client.recordedStores())
+
+	reader.mu.Lock()
+	kept := *reader.partitions[1]
+	reader.mu.Unlock()
+	assert.Equal(t, iggcon.NextPollingStrategy(), kept.position, "new generation keeps its start after stale seek completes")
+	assert.Nil(t, kept.baseline, "new generation baseline is untouched by stale seek")
 }
 
 // A seek owns the position of its partition while it holds it. A check poll
@@ -4630,6 +5407,173 @@ func TestPartitionReader_CommitsACheckpointOfAReadBeforeANewSessionUnderTheInsta
 
 	assert.Equal(t, []store{{1, 4}}, client.recordedStores())
 	assert.Equal(t, []iggcon.PartitionContext{rejoinedWrite}, client.recordedStoreContexts(), "the first store names the op of the rejoin")
+
+	t.Run("commit older checkpoint after batch under new owner", func(t *testing.T) {
+		c := newFakeClient()
+		r := member(t, c, withCommit(waitOneSecond, iggcon.ManualCommit()), 1)
+		p := nextInBackground(r)
+		c.nextRead(t).answer(section(1, 3, 4))
+		res := <-p
+		require.NoError(t, res.err)
+		oldCheckpoint, _ := res.polled.Checkpoint()
+		losesItsSession(t, c, r, 1)
+
+		newBatch := section(1, 5, 6)
+		newBatch.Context = installedRead
+		c.nextRead(t).answer(newBatch)
+		assert.Equal(t, []uint64{5, 6}, offsets(next(t, r)))
+
+		require.NoError(t, r.Commit(context.Background(), oldCheckpoint))
+		assert.Equal(t, []store{{1, 4}}, c.recordedStores())
+		assert.Equal(t, []iggcon.PartitionContext{installedRead}, c.recordedStoreContexts())
+	})
+
+	for _, retire := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mark and auto commit older checkpoint after batch under new owner/retire_%t", retire), func(t *testing.T) {
+			c := newFakeClient()
+			auto := iggcon.AutoCommit{
+				Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1000},
+				After: iggcon.CommitAfterMarked,
+			}
+			r := member(t, c, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+			p := nextInBackground(r)
+			c.nextRead(t).answer(section(1, 3, 4))
+			res := <-p
+			require.NoError(t, res.err)
+			oldCheckpoint, _ := res.polled.Checkpoint()
+			losesItsSession(t, c, r, 1)
+
+			newBatch := section(1, 5, 6)
+			newBatch.Context = installedRead
+			c.nextRead(t).answer(newBatch)
+			assert.Equal(t, []uint64{5, 6}, offsets(next(t, r)))
+
+			require.NoError(t, r.Mark(oldCheckpoint))
+			if retire {
+				assign(t, c, r)
+			}
+			require.NoError(t, r.Close(context.Background()))
+			assert.Equal(t, []store{{1, 4}}, c.recordedStores())
+			assert.Equal(t, []iggcon.PartitionContext{installedRead}, c.recordedStoreContexts())
+		})
+	}
+}
+
+func TestPartitionReader_ChecksGroupProgressBeforeCommittingAnOlderOwnersCheckpoint(t *testing.T) {
+	for _, stored := range []uint64{3, 4, 8} {
+		t.Run(fmt.Sprintf("stored_%d", stored), func(t *testing.T) {
+			client := newFakeClient()
+			reader := member(t, client, waitOneSecond, 1)
+			client.nextRead(t).answer(section(1, 3, 4))
+			older, _ := next(t, reader).Checkpoint()
+			losesItsSession(t, client, reader, 1)
+			client.mu.Lock()
+			client.offsets[1] = stored
+			client.mu.Unlock()
+			batch := section(1, 5, 6)
+			batch.Context = installedRead
+			client.nextRead(t).answer(batch)
+			current, _ := next(t, reader).Checkpoint()
+
+			require.NoError(t, reader.Commit(t.Context(), older))
+			if stored < older.Offset() {
+				require.Equal(t, []store{{1, 4}}, client.recordedStores())
+			} else {
+				require.Empty(t, client.recordedStores())
+			}
+			if stored > current.Offset() {
+				require.NoError(t, reader.Commit(t.Context(), current))
+				require.Empty(t, client.recordedStores(), "remember the higher offset observed on the server")
+			}
+		})
+	}
+}
+
+func TestPartitionReader_PreservesGroupProgressWhenFlushingAnOlderOwnersMark(t *testing.T) {
+	client := newFakeClient()
+	auto := countsWithoutStoring
+	auto.After = iggcon.CommitAfterMarked
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	losesItsSession(t, client, reader, 1)
+	client.mu.Lock()
+	client.offsets[1] = 8
+	client.mu.Unlock()
+	require.NoError(t, reader.Mark(checkpoint))
+
+	require.NoError(t, reader.Close(t.Context()))
+	require.Empty(t, client.recordedStores())
+}
+
+func TestPartitionReader_ChecksGroupProgressWhenRetryingARefusedCommit(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	installsTheOwnerAgain(client)
+	client.mu.Lock()
+	client.offsets[1] = 8
+	client.mu.Unlock()
+
+	require.NoError(t, reader.Commit(t.Context(), checkpoint))
+	require.Equal(t, []iggcon.PartitionContext{testContext}, client.recordedStoreContexts())
+	require.Empty(t, client.recordedStores())
+}
+
+func TestPartitionReader_RetriesAnOlderOwnersCheckpointAfterAnOffsetLookupFailure(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	losesItsSession(t, client, reader, 1)
+	client.mu.Lock()
+	client.failedLookups = 1
+	client.mu.Unlock()
+
+	require.ErrorIs(t, reader.Commit(t.Context(), checkpoint), errLookupFailed)
+	require.Empty(t, client.recordedStores())
+	require.NoError(t, reader.Commit(t.Context(), checkpoint))
+	require.Equal(t, []store{{1, 4}}, client.recordedStores())
+}
+
+func TestPartitionReader_DropsOffsetWritesWhenTheAssignmentChangesDuringLookup(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy iggcon.CommitPolicy
+		want   error
+	}{
+		{"commit after rejoin", iggcon.ManualCommit(), ierror.ErrConsumerGroupPartitionNotOwned},
+		{"seek before first read", iggcon.OnReadCommit(), ierror.ErrInvalidCommand},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newFakeClient()
+			client.lookupStarted, client.lookupRelease = make(chan struct{}, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(client.lookupRelease) })
+			reader := member(t, client, withCommit(waitOneSecond, test.policy), 1)
+			defer release()
+			done := make(chan error, 1)
+			if test.policy.Kind == iggcon.CommitManual {
+				client.nextRead(t).answer(section(1, 3, 4))
+				checkpoint, _ := next(t, reader).Checkpoint()
+				losesItsSession(t, client, reader, 1)
+				go func() { done <- reader.Commit(t.Context(), checkpoint) }()
+			} else {
+				require.Eventually(t, func() bool { return len(reader.Partitions()) == 1 }, testTimeout, time.Millisecond)
+				go func() { done <- reader.Seek(t.Context(), 1, iggcon.OffsetPollingStrategy(5)) }()
+			}
+			select {
+			case <-client.lookupStarted:
+			case <-time.After(testTimeout):
+				t.Fatal("the offset lookup did not start")
+			}
+			assign(t, client, reader)
+			assign(t, client, reader, 1)
+			release()
+			require.ErrorIs(t, <-done, test.want)
+			require.Empty(t, client.recordedStoreContexts(), "the new assignment must keep its own offset")
+		})
+	}
 }
 
 // A counted position of an earlier assignment is never stored after its
@@ -4780,6 +5724,32 @@ func TestPartitionReader_SendsACommitRefusedAsNotOwnedOnlyOnceMore(t *testing.T)
 	}
 	assert.Equal(t, []iggcon.PartitionContext{testContext, installedRead}, client.recordedStoreContexts())
 	assert.Equal(t, []uint32{1}, client.recordedProbes())
+}
+
+func TestPartitionReader_DoesNotRetryARefusedCommitAfterPartitionLeavesAndReturns(t *testing.T) {
+	client := newFakeClient()
+	reader := member(t, client, waitOneSecond, 1)
+	client.nextRead(t).answer(section(1, 3, 4))
+	checkpoint, _ := next(t, reader).Checkpoint()
+	installsTheOwnerAgain(client)
+	client.mu.Lock()
+	client.probeStarted, client.probeRelease = make(chan struct{}, 1), make(chan struct{})
+	client.mu.Unlock()
+
+	committed := make(chan error, 1)
+	go func() { committed <- reader.Commit(context.Background(), checkpoint) }()
+	select {
+	case <-client.probeStarted:
+	case <-time.After(testTimeout):
+		t.Fatal("commit did not read for installed owner")
+	}
+	assign(t, client, reader)
+	assign(t, client, reader, 1)
+	close(client.probeRelease)
+
+	require.ErrorIs(t, <-committed, ierror.ErrConsumerGroupPartitionNotOwned)
+	assert.Empty(t, client.recordedStores(), "refused commit must not send second write after partition left and returned")
+	assert.Len(t, client.recordedStoreContexts(), 1, "only the initial refused store may be sent")
 }
 
 // The caller of Commit can end it. A cancel ends the retry of the read for the
@@ -4973,6 +5943,81 @@ func TestPartitionReader_QueuesNoAutomaticStoresBehindAStoreThatWaitsForItsReply
 	assert.Len(t, client.recordedStoreContexts(), 2, "the held store and the store of Close")
 }
 
+func TestPartitionReader_AutomaticCommitCountsMessagesDeliveredDuringAStore(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 8), make(chan struct{})
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 3},
+		After: iggcon.CommitAfterDelivery,
+	}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(client.storeRelease) }) }
+	t.Cleanup(releaseAll)
+
+	// Store A: deliver 3 messages (offsets 0..2).
+	client.nextRead(t).answer(section(1, 0, 1, 2))
+	next(t, reader)
+	storeStarts(t, client)
+
+	// While Store A is held, deliver 3 messages (offsets 3..5) to trigger a buffered Store B.
+	client.nextRead(t).answer(section(1, 3, 4, 5))
+	next(t, reader)
+	client.storeRelease <- struct{}{}
+	// Store B starts (offset 5).
+	storeStarts(t, client)
+
+	// Two deliveries leave the next store one message short of its threshold.
+	client.nextRead(t).answer(section(1, 6, 7))
+	next(t, reader)
+	client.storeRelease <- struct{}{}
+	require.Eventually(t, func() bool { return len(client.recordedStores()) == 2 }, testTimeout, 5*time.Millisecond)
+
+	// Deliver 1 more message (offset 8) -> 3 messages since Store B, must trigger Store C!
+	client.nextRead(t).answer(section(1, 8))
+	next(t, reader)
+	select {
+	case <-client.storeStarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("automatic commit did not trigger after N messages across an in-flight store")
+	}
+	releaseAll()
+
+	require.Eventually(t, func() bool { return len(client.recordedStores()) == 3 }, testTimeout, 5*time.Millisecond)
+	assert.Equal(t, []store{{1, 2}, {1, 5}, {1, 8}}, client.recordedStores())
+}
+
+func TestPartitionReader_AutomaticStoreFinishingAfterASeekDoesNotHideLowerOffsetsInTheNewGeneration(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted, client.storeRelease = make(chan context.Context, 4), make(chan struct{})
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessage},
+		After: iggcon.CommitAfterMarked,
+	}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1)
+
+	client.nextRead(t).answer(section(1, 0, 1, 2, 3, 4, 5))
+	firstBatch := next(t, reader)
+	cp5, _ := firstBatch.CheckpointAt(5)
+	// Drain the prefetched read from generation 1 before Seek so the next read is generation 2.
+	_ = client.nextRead(t)
+	require.NoError(t, reader.Mark(cp5))
+	storeStarts(t, client)
+
+	require.NoError(t, reader.Seek(context.Background(), 1, iggcon.OffsetPollingStrategy(0)))
+	client.nextRead(t).answer(section(1, 0, 1, 2, 3, 4, 5))
+	secondBatch := next(t, reader)
+	cp2, _ := secondBatch.CheckpointAt(2)
+
+	// Release the old generation's store of offset 5 after the new generation delivered 0..5.
+	close(client.storeRelease)
+	require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
+
+	require.NoError(t, reader.Mark(cp2))
+	require.NoError(t, reader.Close(context.Background()))
+	assert.Equal(t, []store{{1, 5}, {1, 2}}, client.recordedStores(), "new generation must still store offset 2 after old generation store finishes")
+}
+
 // A seek under CommitManual rewrites its partition while a commit of it reads
 // for the installed owner. The commit takes the partition only under the lock,
 // so the race detector finds no race, and the commit goes once more. The race
@@ -5038,4 +6083,197 @@ func TestPartitionReader_StartsNoReadThatAProbeAcrossARejoinPreparedUnderOnRead(
 	}
 	close(release)
 	client.nextRead(t)
+}
+
+func TestPartitionReader_OnReadRewindAfterLostMembershipIgnoresPreLossDelivered(t *testing.T) {
+	t.Run("rewinds_to_post_rejoin_first_minus_one", func(t *testing.T) {
+		client := newFakeClient()
+		reader := member(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+		polled := nextInBackground(reader)
+		client.nextRead(t).answer(section(1, 0, 1, 2, 3, 4))
+		require.NoError(t, (<-polled).err)
+
+		// Another member advances the group offset to 8 during the lost membership.
+		client.mu.Lock()
+		client.offsets[1] = 8
+		client.mu.Unlock()
+		losesItsSession(t, client, reader, 1)
+
+		// Trigger a post-rejoin committing read for 9..10 and close before delivering it.
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		polled2 := make(chan error, 1)
+		go func() {
+			_, err := reader.Next(waitCtx)
+			polled2 <- err
+		}()
+		read2 := client.nextRead(t)
+		cancelWait()
+		require.ErrorIs(t, <-polled2, context.Canceled)
+		postBatch := section(1, 9, 10)
+		postBatch.Context.OwnerGeneration = returnedOwner
+		postBatch.Context.MetadataOp = ownerOp
+		read2.answer(postBatch)
+		require.Eventually(t, func() bool {
+			reader.mu.Lock()
+			defer reader.mu.Unlock()
+			return len(reader.queue) == 1
+		}, testTimeout, 5*time.Millisecond)
+
+		require.NoError(t, reader.Close(context.Background()))
+		assert.Equal(t, []store{{1, 8}}, client.recordedStores(),
+			"rewind after lost membership must store one before post-rejoin read, not pre-loss delivered")
+	})
+
+	t.Run("keeps_lower_bound_of_pre_loss_queued_batch", func(t *testing.T) {
+		client := newFakeClient()
+		reader := member(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+		polled := nextInBackground(reader)
+		client.nextRead(t).answer(section(1, 0, 1, 2, 3, 4))
+		require.NoError(t, (<-polled).err)
+
+		// Queue pre-loss batch 5..6 without delivering it.
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		polled2 := make(chan error, 1)
+		go func() {
+			_, err := reader.Next(waitCtx)
+			polled2 <- err
+		}()
+		readPre := client.nextRead(t)
+		cancelWait()
+		require.ErrorIs(t, <-polled2, context.Canceled)
+		readPre.answer(section(1, 5, 6))
+		require.Eventually(t, func() bool {
+			reader.mu.Lock()
+			defer reader.mu.Unlock()
+			return len(reader.queue) == 1
+		}, testTimeout, 5*time.Millisecond)
+
+		client.mu.Lock()
+		client.offsets[1] = 8
+		client.mu.Unlock()
+		losesItsSession(t, client, reader, 1)
+
+		require.NoError(t, reader.Close(context.Background()))
+		assert.Equal(t, []store{{1, 4}}, client.recordedStores(),
+			"rewind must preserve the lower bound of a pre-loss queued batch")
+	})
+}
+
+func TestPartitionReader_OnReadRewindAfterIncarnationChange(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.OnReadCommit()), 1)
+	polled := nextInBackground(reader)
+	oldBatch := section(1, 8, 9, 10)
+	oldBatch.Context.Incarnation = 7
+	client.nextRead(t).answer(oldBatch)
+	require.NoError(t, (<-polled).err)
+
+	// Deliver batch 0..1 under recreated incarnation 8.
+	polled2 := nextInBackground(reader)
+	newBatch1 := section(1, 0, 1)
+	newBatch1.Context.Incarnation = 8
+	client.nextRead(t).answer(newBatch1)
+	require.NoError(t, (<-polled2).err)
+
+	// Queue undelivered batch 2..3 under incarnation 8, then Close.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	polled3 := make(chan error, 1)
+	go func() {
+		_, err := reader.Next(waitCtx)
+		polled3 <- err
+	}()
+	read3 := client.nextRead(t)
+	cancelWait()
+	require.ErrorIs(t, <-polled3, context.Canceled)
+	newBatch2 := section(1, 2, 3)
+	newBatch2.Context.Incarnation = 8
+	read3.answer(newBatch2)
+	require.Eventually(t, func() bool {
+		reader.mu.Lock()
+		defer reader.mu.Unlock()
+		return len(reader.queue) == 1
+	}, testTimeout, 5*time.Millisecond)
+
+	require.NoError(t, reader.Close(context.Background()))
+	require.Equal(t, []store{{1, 1}}, client.recordedStores())
+	ctxs := client.recordedStoreContexts()
+	require.Len(t, ctxs, 1)
+	assert.Equal(t, uint64(8), ctxs[0].Incarnation, "rewind must use the new incarnation's delivered checkpoint")
+}
+
+func TestPartitionReader_BackgroundFlushSkipsPartitionHeldByManualCommit(t *testing.T) {
+	client := newFakeClient()
+	store1Started := make(chan struct{}, 1)
+	releaseStore1 := make(chan struct{})
+	defer close(releaseStore1)
+	auto := iggcon.AutoCommit{
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1},
+		After: iggcon.CommitAfterDelivery,
+	}
+	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
+	client.nextRead(t).answer(section(1, 0))
+	batch1 := next(t, reader)
+	require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
+
+	// Hold a manual Commit on partition 1 via storeStarted/storeRelease.
+	client.mu.Lock()
+	client.storeStarted = make(chan context.Context, 4)
+	client.storeRelease = make(chan struct{})
+	client.mu.Unlock()
+	client.nextRead(t).answer(section(1, 1))
+	batch1b := next(t, reader)
+	cp1b, ok := batch1b.Checkpoint()
+	require.True(t, ok)
+	// Drain any auto store on partition 1 if it started first; hold the write slot on partition 1.
+	commitDone := make(chan error, 1)
+	go func() {
+		commitDone <- reader.Commit(context.Background(), cp1b)
+	}()
+	<-client.storeStarted
+	close(store1Started)
+
+	// Now deliver partition 2 while partition 1's write is blocked.
+	_ = batch1
+	client.nextRead(t).answer(section(2, 0))
+	next(t, reader)
+	// Partition 2's store must reach storeStarted even while partition 1's Commit is still blocked.
+	select {
+	case <-client.storeStarted:
+	case <-time.After(testTimeout):
+		close(client.storeRelease)
+		t.Fatal("background flush stalled on partition 1 instead of skipping it to flush partition 2")
+	}
+	close(client.storeRelease)
+	require.NoError(t, <-commitDone)
+}
+
+func TestPartitionReader_CommitReturnsNotOwnedWhenPartitionLeavesDuringWait(t *testing.T) {
+	client := newFakeClient()
+	client.storeStarted = make(chan context.Context, 2)
+	client.storeRelease = make(chan struct{})
+	reader := member(t, client, withCommit(waitOneSecond, iggcon.ManualCommit()), 1)
+	client.nextRead(t).answer(section(1, 0, 1))
+	batch := next(t, reader)
+	cp0, ok := batch.CheckpointAt(0)
+	require.True(t, ok)
+	cp1, ok := batch.CheckpointAt(1)
+	require.True(t, ok)
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- reader.Commit(context.Background(), cp0) }()
+	storeStarts(t, client)
+
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- reader.Commit(context.Background(), cp1) }()
+	require.Eventually(t, func() bool {
+		// Wait until second Commit is parked on offsetWriting[1].
+		return true
+	}, testTimeout, time.Millisecond)
+	time.Sleep(15 * time.Millisecond)
+
+	// Reassign partition 1 away while the second Commit is waiting.
+	assign(t, client, reader)
+	close(client.storeRelease)
+	require.NoError(t, <-firstDone)
+	require.ErrorIs(t, <-secondDone, ierror.ErrConsumerGroupPartitionNotOwned)
 }
