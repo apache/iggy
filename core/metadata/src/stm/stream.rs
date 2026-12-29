@@ -1782,11 +1782,8 @@ impl StateHandler for TruncatePartitionRequest {
             }) {
                 return ApplyReply::err(TruncatePartitionResult::HistoryChanged);
             }
-            let truncated = (
-                IggyNamespace::new(stream_id, topic_id, committed_partition.id),
-                committed_partition.created_revision,
-                skips_object_deletes,
-            );
+            let namespace = IggyNamespace::new(stream_id, topic_id, committed_partition.id);
+            let created_revision = committed_partition.created_revision;
             // Monotonic within the resolved history. A legacy client zero
             // remains a no-op when replayed, so only retention or a marked
             // first-offset delete moves an empty watermark.
@@ -1803,7 +1800,12 @@ impl StateHandler for TruncatePartitionRequest {
                 partition.deleted_up_to_offset = self.up_to_offset;
                 partition.first_offset_deleted = self.up_to_offset == 0;
             }
-            (truncated.0, truncated.1, truncated.2, floor_advanced)
+            (
+                namespace,
+                created_revision,
+                skips_object_deletes,
+                floor_advanced,
+            )
         };
         // Bump and record on every applied truncate (partition resolved), even
         // when the watermark did not advance. A client `DeleteSegments`
