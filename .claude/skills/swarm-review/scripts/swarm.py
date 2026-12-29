@@ -61,6 +61,8 @@ SEVERITIES = ["critical", "warning", "nit", "simplify"]
 GENERATED = re.compile(r"(\.lock|\.sum|\.snap|\.min\.(js|css)|(^|/)(package-lock|npm-shrinkwrap)\.json)$")
 DOCS = re.compile(r"(\.(md|mdx|rst|adoc)$|^docs/)")
 TESTS = re.compile(r"(^|/)(tests?|e2e|[^/]*Tests?)/|(_test|_tests|\.test|\.spec|Tests?)\.[a-z]+$")
+# The heading of a candidate. An agent can put backticks around the path or around the whole place.
+PLACE = re.compile(r"`?([^\s`]+?)`?:(\d+)(.*)")
 
 SKILL = Path(__file__).resolve().parent.parent
 
@@ -302,7 +304,7 @@ def gate(options):
     workers = sorted(task.stem for task in (options.dir / "tasks").glob("*.md"))
     for worker in workers:
         file = options.dir / "candidates" / f"{worker}.txt"
-        text = file.read_text(encoding="utf-8").strip() if file.exists() else ""
+        text = file.read_text(encoding="utf-8", errors="replace").strip() if file.exists() else ""
         candidates = list(parse(worker, text))
         written = candidates or text.strip("`. ").lower() == "none"
         if not written or not all(candidate.complete for candidate in candidates):
@@ -322,28 +324,35 @@ def gate(options):
     counts = Counter(group[0].severity for group in places)
     print(f"{len(places)} places: " + ", ".join(f"{counts[severity]} {severity}" for severity in SEVERITIES))
     claims = [describe_place(number, group) for number, group in enumerate(places, 1)]
-    first = 1
+    first, files = 1, []
     for judge, part in enumerate(in_groups(claims, PLACES_PER_JUDGE), 1):
-        write(options.dir / f"claims-{judge}.md", "\n".join(part))
+        files.append(options.dir / f"claims-{judge}.md")
+        write(files[-1], "\n".join(part))
         print(f"judge {judge}: C{first} to C{first + len(part) - 1}")
         first += len(part)
+    # The run before a retry can have had more claims.
+    for file in options.dir.glob("claims-[0-9]*.md"):
+        if file not in files:
+            file.unlink()
 
 
 def describe_place(number, group):
     first = group[0]
-    side = "" if first.side == "head" else " (line removed by the change)"
-    lines = [f"C{number} [{first.severity}] {first.path}:{first.line}{side} `{first.quote}`"]
+    lines = [f"C{number} [{first.severity}] {first.path}:{first.line}"]
     for letter, candidate in zip(letters(), group):
+        side = "" if candidate.side == "head" else " (removed by the change)"
+        place = f"line {candidate.line}{side} `{candidate.quote}`"
         see = f" See: {candidate.checked}" if candidate.checked else ""
-        lines.append(f"  {letter}) {candidate.problem} When: {candidate.when}{see}")
+        lines.append(f"  {letter}) {place}: {candidate.problem} When: {candidate.when}{see}")
     return "\n".join(lines) + "\n"
 
 
 def parse(finder, text):
     """Read `### path:line` blocks with `key: value` lines. Prose that wraps belongs to the key above it."""
-    for block in re.split(r"^#{2,4} +(?=\S+:\d+)", text, flags=re.M)[1:]:
-        title, *body = block.splitlines()
-        place = re.match(r"`?([^\s`]+?):(\d+)", title)
+    for block in re.split(r"^#{2,4} +", text, flags=re.M)[1:]:
+        title, *body = block.split("\n")
+        place = PLACE.match(title)
+        path, number, mark = place.groups() if place else (title.strip("` "), 0, "")
         found, key = [{}], None
         for line in body:
             entry = re.match(r"[-* ]*\**(severity|quote|problem|when|checked)\**:\**\s*(.*)", line, re.I)
@@ -358,18 +367,18 @@ def parse(finder, text):
         for values in found:
             severity = values.get("severity", "").strip("[]` ").lower()
             quote = values.get("quote", "").strip("`").strip()
-            problem, when = values.get("problem", ""), values.get("when", "")
+            problem, when, checked = (values.get(name, "") for name in ("problem", "when", "checked"))
             yield Candidate(
                 finder=finder,
-                path=place[1].removeprefix(f"{Path.cwd()}/").removeprefix("./"),
-                line=int(place[2]),
+                path=path.removeprefix(f"{Path.cwd()}/").removeprefix("./"),
+                line=int(number),
                 severity=severity if severity in SEVERITIES else "nit",
                 quote=quote,
                 problem=problem,
                 when=when,
-                checked=values.get("checked", ""),
-                side="start" if "removed" in title[place.end() :].lower() else "head",
-                complete=bool(severity in SEVERITIES and quote and problem and when),
+                checked=checked,
+                side="start" if "removed" in mark.lower() else "head",
+                complete=bool(place and severity in SEVERITIES and quote and problem and when and checked),
             )
 
 
@@ -394,9 +403,12 @@ class Code:
             places += [(side, path, number) for number, line in lines.items() if wanted in line]
 
         def distance(place):
-            # The cited line comes first on both sides, because another function can hold the same text.
             side, _, number = place
-            return number != candidate.line, side != candidate.side, abs(number - candidate.line)
+            other_side, other_line = side != candidate.side, number != candidate.line
+            # `(removed)` decides the side. Without it, the cited line comes first on both sides, because a finder
+            # can forget the mark, and another function can hold the same text.
+            order = (other_side, other_line) if candidate.side == "start" else (other_line, other_side)
+            return *order, abs(number - candidate.line)
 
         nearest = min(places, key=distance, default=None)
         if not nearest or (nearest[2] != candidate.line and len(wanted) < SHORTEST_QUOTE):
