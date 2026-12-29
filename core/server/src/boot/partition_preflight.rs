@@ -42,7 +42,7 @@ use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
     OffsetsInspection, builtin_state_machines, inspect_offsets, inspect_retired_consumer_groups,
     install_backup_path, prepared_data_end, recovered_import_end, recovered_tiered_floor,
-    unowned_commands, verify_remote_segments,
+    staged_offset_floor, unowned_commands, verify_remote_segments,
 };
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
@@ -145,6 +145,9 @@ struct WalFacts {
     /// The consumer group retirement catalog that boot restores from the
     /// receipt checkpoint.
     owner_retirement: Option<RetireConsumerGroupOwnersRequest>,
+    /// The lowest offset that the consumer offset stores past the checkpoint
+    /// name, which boot counts in the consumer barrier of a lost chain.
+    staged_offset_floor: Option<u64>,
 }
 
 struct OwnedCopy {
@@ -575,6 +578,7 @@ impl Preflight<'_> {
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
             owner_retirement,
+            staged_offset_floor: staged_offset_floor(&prepares, checkpoint_op),
         })
     }
 
@@ -738,7 +742,9 @@ impl Preflight<'_> {
         segments: &mut SegmentInspection,
         replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
-        let barrier = offsets.consumer_barrier();
+        let barrier = offsets
+            .consumer_barrier()
+            .lowered_by(wal.staged_offset_floor);
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
@@ -1072,7 +1078,8 @@ mod tests {
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::partition_initialization_path;
     use crate::partition_helpers::tests::barrier_chains::{
-        BARRIER, consumer_offset_path, evict_the_kept_segments,
+        BARRIER, CONSUMER, PASSED, consumer_offset_path, evict_the_kept_segments,
+        store_offset_past_the_checkpoint,
     };
     use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
@@ -1555,6 +1562,30 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = solo_config(&root);
         let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 5)).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("skips the offsets 2 to 5")),
+            "{changes:?}"
+        );
+    }
+
+    /// As above, with the offset file of the consumer at 5 and a store past
+    /// the checkpoint of the WAL that rewinds it to 1, which boot replays.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_the_skipped_offsets()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, PASSED)).await;
+        Box::pin(store_offset_past_the_checkpoint(&config, CONSUMER, BARRIER)).await;
 
         let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 5)).await {
             Ok(Verdict::Repairable(changes, _)) => changes,

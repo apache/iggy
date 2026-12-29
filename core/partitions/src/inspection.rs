@@ -78,6 +78,22 @@ impl OffsetsInspection {
     }
 }
 
+/// The lowest offset that the consumer offset stores in `prepares` past
+/// `checkpoint_op` name. Boot replays them before it settles a lost chain
+/// and counts them in its consumer barrier, see
+/// `IggyPartition::recovered_offset_barrier`.
+#[must_use]
+pub fn staged_offset_floor(prepares: &[Message<PrepareHeader>], checkpoint_op: u64) -> Option<u64> {
+    prepares
+        .iter()
+        .filter(|prepare| prepare.header().op > checkpoint_op)
+        .filter_map(|prepare| match ReplicatedOperation::try_from(prepare) {
+            Ok(ReplicatedOperation::Offset(pending)) => pending.barrier_offset(),
+            Ok(ReplicatedOperation::Append | ReplicatedOperation::Send) | Err(_) => None,
+        })
+        .min()
+}
+
 /// A position a consumer or a consumer group stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredPosition {

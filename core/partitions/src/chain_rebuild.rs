@@ -145,6 +145,21 @@ impl ConsumerBarrier {
             Self::None | Self::At(_) | Self::Unknown { .. } => None,
         }
     }
+
+    /// The barrier once offsets that may still apply are stored too.
+    #[must_use]
+    pub fn lowered_by(self, offsets: impl IntoIterator<Item = u64>) -> Self {
+        let Some(lowest) = offsets.into_iter().min() else {
+            return self;
+        };
+        match self {
+            Self::None => Self::At(lowest),
+            Self::At(barrier) => Self::At(barrier.min(lowest)),
+            Self::Unknown { lowest_loaded } => Self::Unknown {
+                lowest_loaded: Some(lowest_loaded.map_or(lowest, |loaded| loaded.min(lowest))),
+            },
+        }
+    }
 }
 
 /// The offsets after `barrier` and before `resume`, which a consumer that

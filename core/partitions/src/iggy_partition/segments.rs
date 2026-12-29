@@ -20,8 +20,8 @@ use super::SegmentEviction;
 use super::link_hold::held_retention;
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHoldCap,
-    LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup, PendingTiering,
-    RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    LocalEnvelope, PendingConsumerOffsetCommit, PendingSegmentRemoval, PendingSidecarCleanup,
+    PendingTiering, RETENTION_SIDECAR_RETRIES_MAX, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
     SidecarCleanupTarget, leading_expired_end, leading_oversized_end, peek_operation,
     retention_end, settle_cleaned_segment,
 };
@@ -535,6 +535,22 @@ where
             return ConsumerBarrier::Unknown { lowest_loaded };
         }
         lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
+    }
+
+    /// [`Self::committed_offset_barrier`] with the consumer offset stores that
+    /// the load replayed from the WAL past its checkpoint. They apply only
+    /// once they commit after the load, while the offset files hold what the
+    /// checkpoint flushed, so a committed store that rewound a consumer is
+    /// not in them yet. A staged store applies or fails, so it only lowers
+    /// the barrier, and a staged delete may fail, so the offset it would
+    /// remove still counts.
+    #[must_use]
+    pub fn recovered_offset_barrier(&self) -> ConsumerBarrier {
+        self.committed_offset_barrier().lowered_by(
+            self.pending_consumer_offset_commits
+                .values()
+                .filter_map(PendingConsumerOffsetCommit::barrier_offset),
+        )
     }
 
     /// Time-expiry plus size-retention in one pass, for a partition that is not

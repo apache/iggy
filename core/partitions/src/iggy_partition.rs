@@ -1260,6 +1260,21 @@ impl PendingConsumerOffsetCommit {
         }
     }
 
+    /// The offset a store bounds the consumer barrier by once it applies,
+    /// `None` for a delete and for a group managed outside the server.
+    pub(crate) const fn barrier_offset(&self) -> Option<u64> {
+        match self.mutation {
+            PendingConsumerOffsetMutation::Upsert(offset)
+                if !matches!(self.kind, ConsumerKind::ExternalGroup) =>
+            {
+                Some(offset)
+            }
+            PendingConsumerOffsetMutation::Upsert(_) | PendingConsumerOffsetMutation::Delete => {
+                None
+            }
+        }
+    }
+
     /// An explicit client mutation: a store for `Some(offset)`, a delete for
     /// `None`.
     const fn explicit(kind: ConsumerKind, consumer_id: u32, offset: Option<u64>) -> Self {

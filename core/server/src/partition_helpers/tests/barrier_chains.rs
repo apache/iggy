@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
+use iggy_binary_protocol::{AckLevel, WireConsumer, WireIdentifier};
 use std::fmt::Debug;
 use std::sync::Mutex;
 use tracing::field::{Field, Visit};
@@ -27,10 +29,10 @@ use tracing::{Event, Metadata, Subscriber};
 pub const BARRIER: u64 = 1;
 
 /// The offset a consumer committed past every segment below the front.
-const PASSED: u64 = 5;
+pub const PASSED: u64 = 5;
 
 /// The consumer that stores the offsets.
-const CONSUMER: u32 = 7;
+pub const CONSUMER: u32 = 7;
 
 /// The copy lost its chain while a consumer that committed below the
 /// truncation watermark kept segment 2, and only the `.index` files of the
@@ -89,6 +91,27 @@ async fn given_a_replicated_copy_whose_consumer_passed_the_watermark_when_its_ch
     let loaded = Box::pin(load_tiered_copy(&config, runtime, REPLICAS, Some(3))).await;
 
     assert_eq!(store_read_from(loaded), 4);
+}
+
+/// The offset file says the consumer passed the watermark, while a store
+/// the WAL holds past its checkpoint rewound it below, and that store
+/// applies once it commits after the load. A chain rebuilt from the first
+/// kept offset would skip what the consumer reads next.
+#[compio::test]
+async fn given_a_replicated_copy_whose_wal_rewinds_its_consumer_below_the_watermark_when_its_chain_is_lost_should_wait_for_a_state_transfer()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(evict_the_kept_segments(&config, REPLICAS, PASSED)).await;
+    store_offset_past_the_checkpoint(&config, CONSUMER, BARRIER).await;
+
+    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, REPLICAS, Some(3)))
+        .await
+        .unwrap();
+    let partition = partition.expect("the copy is built again for a state transfer");
+
+    assert_eq!(chain, ChainRecovery::Refused);
+    assert_waits_for_a_state_transfer(&config, &partition);
 }
 
 /// A sole copy has no peer to take the chain from, so it rebuilds from the
@@ -468,13 +491,7 @@ pub async fn evict_the_kept_segments(
 async fn write_the_segments(config: &ServerConfig, replicas: u8) -> TopicRuntimeOptions {
     let namespace = namespace();
     let directory = config.get_partition_path(1, 1, 0);
-    let mut parent = 0;
-    let prepares: [_; 8] = std::array::from_fn(|offset| {
-        let offset = offset as u64;
-        let prepare = send_prepare(config, offset + 1, parent, offset);
-        parent = prepare.header().checksum;
-        prepare
-    });
+    let prepares = segment_prepares(config);
     let body_len = prepares[0].as_slice()[size_of::<PrepareHeader>()..].len() as u64;
     let runtime = TopicRuntimeOptions {
         tiered_storage: true,
@@ -558,6 +575,64 @@ async fn write_the_segments(config: &ServerConfig, replicas: u8) -> TopicRuntime
     journal.checkpoint(8).await.unwrap();
     drop(journal);
     runtime
+}
+
+/// The prepares of ops 1 to 8, which send one message each at the offsets 0
+/// to 7.
+fn segment_prepares(config: &ServerConfig) -> [Message<PrepareHeader>; 8] {
+    let mut parent = 0;
+    std::array::from_fn(|offset| {
+        let offset = offset as u64;
+        let prepare = send_prepare(config, offset + 1, parent, offset);
+        parent = prepare.header().checksum;
+        prepare
+    })
+}
+
+/// Append to the WAL of the copy under `config` op 9, past the checkpoint at
+/// op 8, a store of `offset` for the consumer `consumer_id` by a client. The
+/// offset file holds what the checkpoint flushed, so it misses the store.
+pub async fn store_offset_past_the_checkpoint(
+    config: &ServerConfig,
+    consumer_id: u32,
+    offset: u64,
+) {
+    let namespace = namespace();
+    let [.., checkpoint] = segment_prepares(config);
+    let mut body = StoreConsumerOffsetRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(consumer_id)),
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(1),
+        partition_id: Some(0),
+        offset,
+        ack: AckLevel::Quorum,
+    }
+    .to_bytes()
+    .to_vec();
+    // The owner generation, which only a consumer group store carries.
+    body.extend_from_slice(&0_u64.to_le_bytes());
+    let total = size_of::<PrepareHeader>() + body.len();
+    let mut prepare = Message::<PrepareHeader>::new(total);
+    prepare.as_mut_slice()[size_of::<PrepareHeader>()..].copy_from_slice(&body);
+    let prepare = prepare.transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::StoreConsumerOffset;
+        header.cluster = CLUSTER;
+        header.group = namespace.inner();
+        header.op = 9;
+        header.retry_capacity = u32::try_from(config.partition.dedup_clients_max).unwrap();
+        header.client = u128::from(consumer_id);
+        header.session = 1;
+        header.request = 1;
+        header.parent = checkpoint.header().checksum;
+        header.size = u32::try_from(total).unwrap();
+        header.checksum = header.identity_checksum();
+    });
+    let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
+    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
+        .await
+        .unwrap();
+    journal.append(prepare.into_frozen()).await.unwrap();
 }
 
 /// Remove segment 0, evict segments 2 and 4, and store `barrier` as the
