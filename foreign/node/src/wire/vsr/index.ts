@@ -20,7 +20,7 @@ import { randomFillSync } from 'node:crypto';
 import type { CommandResponse } from '../../client/client.type.js';
 import { COMMAND_CODE } from '../command.code.js';
 import { responseError } from '../error.utils.js';
-import { HEADER_SIZE, REQUEST_OFFSET, encodeRequestHeader, type PartitionContext } from './header.js';
+import { HEADER_SIZE, REQUEST_OFFSET, writeRequestHeader, type PartitionContext } from './header.js';
 import { Operation, operationForCode } from './operation.js';
 import {
   deserializeLoginRegister,
@@ -42,6 +42,62 @@ const MAX_U32 = 0xFFFF_FFFF;
 const SESSION_IDENTITY_OFFSET = { clientLow: 0, clientHigh: 8, session: 16, metadataWatermark: 24 };
 /** `IggyError::Unauthenticated`, matching the Rust SDK's unbound-session error. */
 const UNAUTHENTICATED = 40;
+
+const MIN_POOL_SHIFT = 12; // 4 KiB
+const MAX_POOL_SHIFT = 22; // 4 MiB
+const MAX_POOLED_PER_BUCKET = 16;
+const sendBufferBuckets: Buffer[][] = Array.from(
+  { length: MAX_POOL_SHIFT - MIN_POOL_SHIFT + 1 },
+  () => []
+);
+
+const poolBucketFor = (size: number): number => {
+  if (size <= (1 << MIN_POOL_SHIFT)) return 0;
+  if (size > (1 << MAX_POOL_SHIFT)) return -1;
+  return 32 - Math.clz32(size - 1) - MIN_POOL_SHIFT;
+};
+
+/** @internal Acquires a reusable buffer of at least `size` bytes for single-pass send framing. */
+export const acquireSendBuffer = (size: number): Buffer => {
+  const bucket = poolBucketFor(size);
+  if (bucket < 0) return Buffer.allocUnsafe(size);
+  const pooled = sendBufferBuckets[bucket].pop();
+  if (pooled !== undefined) return pooled;
+  return Buffer.allocUnsafe(1 << (bucket + MIN_POOL_SHIFT));
+};
+
+/** @internal Returns a backing buffer to the send pool once all frame references are released. */
+export const releaseSendBuffer = (backing: Buffer): void => {
+  const bucket = poolBucketFor(backing.length);
+  if (bucket < 0 || backing.length !== (1 << (bucket + MIN_POOL_SHIFT))) return;
+  const list = sendBufferBuckets[bucket];
+  if (list.length < MAX_POOLED_PER_BUCKET) list.push(backing);
+};
+
+/**
+ * One-shot tracking of payload views that carry `HEADER_SIZE` reserved bytes immediately
+ * before `byteOffset`, allowing `VsrSession.encode` to prepend the VSR header in place
+ * without copying the payload. Consumed atomically on first encode so retries never alias.
+ */
+const headroomPayloads = new WeakMap<Buffer, Buffer>();
+/** One-shot transfer of pooled backing buffers from `VsrSession.encode` to `FrozenFrame`. */
+const pooledFrames = new WeakMap<Buffer, Buffer>();
+
+/** @internal Marks a `Buffer` subarray that owns `HEADER_SIZE` unused bytes before `byteOffset`. */
+export const markHeaderHeadroom = (payload: Buffer, backing: Buffer): Buffer => {
+  headroomPayloads.set(payload, backing);
+  return payload;
+};
+
+/** @internal Whether `payload` is an SDK-owned freshly encoded buffer with VSR header headroom. */
+export const hasHeaderHeadroom = (payload: Buffer): boolean => headroomPayloads.has(payload);
+
+/** @internal Claims ownership of a pooled frame backing buffer for `FrozenFrame` release. */
+export const takePooledFrameBacking = (frame: Buffer): Buffer | undefined => {
+  const backing = pooledFrames.get(frame);
+  if (backing !== undefined) pooledFrames.delete(frame);
+  return backing;
+};
 
 export class VsrSession {
   private state: ConsensusSession;
@@ -125,7 +181,21 @@ export class VsrSession {
       session = this.state.session;
     }
 
-    const header = encodeRequestHeader({
+    let frame: Buffer;
+    if (payload.length === 0) {
+      frame = Buffer.allocUnsafe(HEADER_SIZE);
+    } else {
+      const backing = headroomPayloads.get(payload);
+      if (backing !== undefined && payload.byteOffset >= HEADER_SIZE) {
+        headroomPayloads.delete(payload);
+        frame = backing.subarray(0, size);
+        pooledFrames.set(frame, backing);
+      } else {
+        frame = Buffer.allocUnsafe(size);
+        payload.copy(frame, HEADER_SIZE);
+      }
+    }
+    writeRequestHeader(frame, {
       size,
       context,
       client: this.state.clientId,
@@ -136,14 +206,14 @@ export class VsrSession {
         operation === Operation.NonReplicated ? command : undefined,
     });
     if (operation === Operation.Register) {
-      this.state.registerRequestIdentifier.copy(header, REQUEST_OFFSET.requestChecksum);
+      this.state.registerRequestIdentifier.copy(frame, REQUEST_OFFSET.requestChecksum);
     } else if (operation !== Operation.NonReplicated && operation < Operation.SendMessages) {
       do {
-        randomFillSync(header, REQUEST_OFFSET.requestChecksum, 16);
-      } while (header.subarray(REQUEST_OFFSET.requestChecksum, REQUEST_OFFSET.requestChecksum + 16)
+        randomFillSync(frame, REQUEST_OFFSET.requestChecksum, 16);
+      } while (frame.subarray(REQUEST_OFFSET.requestChecksum, REQUEST_OFFSET.requestChecksum + 16)
         .every(byte => byte === 0));
     }
-    return payload.length === 0 ? header : Buffer.concat([header, payload]);
+    return frame;
   }
 }
 
