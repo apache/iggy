@@ -159,6 +159,26 @@ struct OwnedCopy {
     release_floor: Option<PartitionReleaseFloor>,
 }
 
+impl OwnedCopy {
+    /// Refuse a sole copy whose superblock `commit_max` lies above the
+    /// recovered WAL `head` while both of its policies persist, and warn
+    /// about it otherwise.
+    fn check_sole_commits(&self, commit_max: u64, head: u64) -> Result<(), RefusalReason> {
+        let topic = &self.runtime.topic;
+        if self.metadata.configuration_epoch == 0
+            && topic.durability.is_persisted()
+            && topic.consumer_offset_durability.is_persisted()
+        {
+            return Err(RefusalReason::MissingCommits { commit_max, head });
+        }
+        eprintln!(
+            "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
+            PartitionCopy(self.namespace)
+        );
+        Ok(())
+    }
+}
+
 /// What the inspection of every copy shares.
 struct Preflight<'a> {
     config: &'a ServerConfig,
@@ -557,16 +577,7 @@ impl Preflight<'_> {
         let commit_max = recovered.map_or(0, |state| state.commit_max);
         let head = persistence.head();
         if replicas == 1 && commit_max > head {
-            if metadata.configuration_epoch == 0
-                && runtime.topic.durability.is_persisted()
-                && runtime.topic.consumer_offset_durability.is_persisted()
-            {
-                return Err(RefusalReason::MissingCommits { commit_max, head });
-            }
-            eprintln!(
-                "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
-                PartitionCopy(*namespace)
-            );
+            copy.check_sole_commits(commit_max, head)?;
         }
         let proven_commit = persistence.replay_commit(&prepares, replicas);
         Ok(WalFacts {
@@ -763,9 +774,11 @@ impl Preflight<'_> {
             ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
-        let skipped = barrier.skipped_before(local.first_kept());
+        let least_skipped = barrier.skipped_before(local.first_kept());
         let Some((store, layout)) = &self.store else {
-            return Err(RefusalReason::StoreUnverified { skipped });
+            return Err(RefusalReason::StoreUnverified {
+                skipped: least_skipped,
+            });
         };
         let front = local.front.ok_or(RefusalReason::MissingChain)?;
         let created_revision = copy.metadata.created_revision;
@@ -784,7 +797,10 @@ impl Preflight<'_> {
         };
         let view = read_store_view(store, layout, request)
             .await
-            .map_err(|source| RefusalReason::StoreRead { source, skipped })?;
+            .map_err(|source| RefusalReason::StoreRead {
+                source,
+                skipped: least_skipped,
+            })?;
         let anchors = read_anchors(
             &WalStorage::new(self.config.partition.disk_io),
             &located.effective.to_string_lossy(),
@@ -809,7 +825,7 @@ impl Preflight<'_> {
             RebuildFailure::Unread { start, error } => RefusalReason::SegmentUnread {
                 start,
                 error,
-                skipped,
+                skipped: least_skipped,
             },
         })?;
         for record in rebuilt.records {
