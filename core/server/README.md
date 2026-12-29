@@ -835,7 +835,10 @@ job of the check above goes first. A `.log` that the check above counts as
 verified, beside an `.index` of a whole number of entries, proves the
 segment stored: the replica records the advance in its chain, and the segment
 leaves the disk as the topic's local retention says. Only the largest timestamp
-in the metadata may differ. A segment that the store lacks, or holds
+in the metadata may differ. When the store's is the larger one, the replica
+first records it in its chain and on the segment, and the next run checks the
+segment again, so the segment never leaves the disk with a largest timestamp
+below its newest message's. A segment that the store lacks, or holds
 otherwise, is logged as a warning and stays on disk. No node uploads a
 segment at or below the floor again, so for it to leave the disk an operator
 has to put back its `.log` with the segment metadata it was uploaded with,

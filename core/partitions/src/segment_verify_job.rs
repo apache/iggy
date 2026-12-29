@@ -26,8 +26,8 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentKey, SegmentObject,
-    TierExecutor, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
+    KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentKey, SegmentMetadata,
+    SegmentObject, TierExecutor, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -391,6 +391,8 @@ where
             Some(state) if state.grant == grant => state,
             slot => slot.insert(Box::new(FloorRepair::new(grant))),
         };
+        // A job starts only once none of them waits for its record.
+        state.raises.clear();
         let scope = TierScope::new();
         let token = scope.token();
         state.running = Some(RunningRepair {
@@ -410,6 +412,12 @@ where
     /// would have sent, which the chain records like an applied one, so the
     /// segment may leave the disk. Returns how many segments got one, `None`
     /// for a result this replica does not wait for.
+    ///
+    /// The largest timestamp may differ, since boot can recover a smaller one
+    /// for the same bytes. Where the store holds a larger one, the chain and
+    /// the local segment take it first, so retention and timestamp polls do
+    /// not lose the newest message once the segment left the disk, and the
+    /// next job asks the store about the new record.
     ///
     /// A segment the store lacks, or holds otherwise, is asked for again once
     /// the floor moved, or after a number of passes of the segment cleaner
@@ -445,6 +453,7 @@ where
             .as_ref()
             .map(|unanswered| unanswered.start_offset);
         let mut stored = Vec::new();
+        let mut raised = Vec::new();
         let mut refused = false;
         for heads in &report.answered {
             let record = &heads.record;
@@ -457,7 +466,10 @@ where
                 continue;
             }
             match stored_copy_finding(heads) {
-                None => stored.push(*record),
+                None => match larger_stored_max_timestamp(heads) {
+                    Some(max_timestamp) => raised.push((*record, max_timestamp)),
+                    None => stored.push(*record),
+                },
                 Some(finding) => {
                     warn!(
                         namespace_raw,
@@ -475,8 +487,15 @@ where
                 }
             }
         }
-        if refused && let Some(state) = chain.floor_repair.as_deref_mut() {
-            state.back_off();
+        if let Some(state) = chain.floor_repair.as_deref_mut() {
+            if refused {
+                state.back_off();
+            }
+            state.raises.extend(
+                raised
+                    .iter()
+                    .map(|(record, max_timestamp)| (record.start_offset, *max_timestamp)),
+            );
         }
         if let Some(Unanswered {
             start_offset,
@@ -491,6 +510,7 @@ where
                  which the next job asks for again"
             );
         }
+        self.record_stored_max_timestamps(&raised);
         for record in &stored {
             info!(
                 namespace_raw,
@@ -508,6 +528,31 @@ where
         Some(stored.len())
     }
 
+    /// Have the tiering lane record, for each segment of `raised`, the larger
+    /// largest timestamp the store holds it with, before the floor repair
+    /// asks the store about it again.
+    fn record_stored_max_timestamps(&mut self, raised: &[(SegmentRecord, u64)]) {
+        let namespace_raw = self.namespace().inner();
+        for (record, max_timestamp) in raised {
+            info!(
+                namespace_raw,
+                start_offset = record.start_offset,
+                end_offset = record.end_offset,
+                recorded = record.max_timestamp,
+                stored = max_timestamp,
+                "the object store holds a segment at or below the tiered floor with a larger \
+                 largest timestamp than this replica records, which the replica records before \
+                 the segment may leave the disk"
+            );
+        }
+        if !raised.is_empty()
+            && let Some(prefix) = self.object_prefix()
+        {
+            self.request_tiering(prefix);
+            self.notify_io();
+        }
+    }
+
     /// The segments the next floor repair job under the verifier `grant`
     /// asks the store for, in offset order: none while a job runs, while an
     /// applied advance waits for its record or while a step toward a complete
@@ -521,7 +566,11 @@ where
         let ready = self.repairs_floor()
             && self.pending_advances.is_empty()
             && !self.tiering_retry_pending()
-            && state.is_none_or(|state| state.running.is_none());
+            && state.is_none_or(|state| state.running.is_none())
+            && self
+                .segment_chain
+                .as_deref()
+                .is_none_or(|chain| chain.pending_raise().is_none());
         let chain = self.segment_chain.as_deref().filter(|_| ready);
         chain
             .zip(self.tiered_floor())
@@ -557,6 +606,10 @@ pub struct FloorRepair {
     /// by each such job at the same floor up to
     /// [`FLOOR_REPAIR_RETRY_PASSES_MAX`].
     backoff: u32,
+    /// The segments the store holds as recorded but with a larger largest
+    /// timestamp, by start offset, each with the store's. The chain records
+    /// it before the next job asks the store again.
+    raises: BTreeMap<u64, u64>,
 }
 
 /// The passes of the segment cleaner that the floor repair waits after the
@@ -586,7 +639,16 @@ impl FloorRepair {
             refused: BTreeMap::new(),
             passes: 0,
             backoff: FLOOR_REPAIR_RETRY_PASSES_MIN,
+            raises: BTreeMap::new(),
         }
+    }
+
+    /// The start offset and the larger largest timestamp of each segment
+    /// whose record waits to take the store's, in offset order.
+    pub(crate) fn raises(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.raises
+            .iter()
+            .map(|(start_offset, max_timestamp)| (*start_offset, *max_timestamp))
     }
 
     /// Whether the store refused the segment starting at `start_offset` at
@@ -639,6 +701,18 @@ fn stored_copy_finding(heads: &SegmentHeads) -> Option<Finding> {
             .map(|divergence| Finding::Diverged(SegmentObject::Index, divergence)),
         Some(ObjectHead::NotFound) | None => Some(Finding::Missing(SegmentObject::Index)),
     }
+}
+
+/// The largest timestamp of the `.log` of `heads` when it is larger than the
+/// one the record holds.
+fn larger_stored_max_timestamp(heads: &SegmentHeads) -> Option<u64> {
+    let ObjectHead::Found(log) = &heads.log else {
+        return None;
+    };
+    SegmentMetadata::try_from(&log.metadata)
+        .ok()
+        .map(|metadata| metadata.max_timestamp)
+        .filter(|max_timestamp| *max_timestamp > heads.record.max_timestamp)
 }
 
 fn log_unanswered(namespace_raw: u64, unanswered: &Unanswered, postponed: bool) {

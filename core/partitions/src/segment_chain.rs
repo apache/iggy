@@ -1408,6 +1408,36 @@ impl SegmentChain {
                 .is_none()
     }
 
+    /// The record that gives the sealed segment starting at `start_offset`
+    /// the larger `max_timestamp` the store holds it with, `None` when its
+    /// latest record holds one at least as large, or it left the disk.
+    pub(crate) fn raise_max_timestamp(
+        &self,
+        start_offset: u64,
+        max_timestamp: u64,
+    ) -> Option<ChainAppend> {
+        let record = self
+            .sealed
+            .get(&start_offset)
+            .filter(|record| record.max_timestamp < max_timestamp)
+            .filter(|_| !self.remote.contains(&start_offset))?;
+        Some(self.append(ChainRecord::Sealed(SegmentRecord {
+            max_timestamp,
+            ..*record
+        })))
+    }
+
+    /// The next record the floor repair waits for before it asks the store
+    /// again, see [`FloorRepair::raises`].
+    pub(crate) fn pending_raise(&self) -> Option<ChainAppend> {
+        self.floor_repair
+            .as_deref()?
+            .raises()
+            .find_map(|(start_offset, max_timestamp)| {
+                self.raise_max_timestamp(start_offset, max_timestamp)
+            })
+    }
+
     /// The sealed segments from `start_offset` on whose hash a floor advance
     /// matched, in offset order.
     pub(crate) fn confirmed_from(

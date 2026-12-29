@@ -1618,7 +1618,7 @@ where
     /// A request already under way keeps its progress and its retry delay.
     /// A partition that follows another cluster's log keeps no chain, so it
     /// never starts one.
-    pub(super) fn request_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
+    pub(crate) fn request_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
         if self.peer_log.is_some() {
             return;
         }

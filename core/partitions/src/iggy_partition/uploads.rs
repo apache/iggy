@@ -942,6 +942,7 @@ where
             .pending_advances
             .front()
             .is_some_and(|advance| chain.lacks_advance(advance))
+            || chain.pending_raise().is_some()
         {
             return Some(0);
         }
@@ -998,6 +999,9 @@ where
         {
             return Some(crate::segment_chain::TieringJob::Append(append));
         }
+        if let Some(append) = chain.pending_raise() {
+            return Some(crate::segment_chain::TieringJob::Append(append));
+        }
         let digest = pending.digest.clone()?;
         let index = segments
             .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
@@ -1007,6 +1011,20 @@ where
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
         })
+    }
+
+    /// Give the local segment of `record` the largest timestamp the record
+    /// holds when it is larger, as one the floor repair took from the store.
+    fn take_recorded_max_timestamp(&mut self, record: &crate::segment_chain::SegmentRecord) {
+        let segments = self.log.segments_mut();
+        if let Ok(index) =
+            segments.binary_search_by_key(&record.start_offset, |segment| segment.start_offset)
+        {
+            let segment = &mut segments[index];
+            if segment.end_offset == record.end_offset {
+                segment.max_timestamp = segment.max_timestamp.max(record.max_timestamp);
+            }
+        }
     }
 
     /// The trim point of the first segment: the last offset retention
@@ -1036,7 +1054,8 @@ where
                     .map(|chain| chain.note_appended(&record));
                 // A segment that sealed without a record is uploadable only
                 // from here on.
-                if matches!(record, crate::segment_chain::ChainRecord::Sealed(_)) {
+                if let crate::segment_chain::ChainRecord::Sealed(sealed) = &record {
+                    self.take_recorded_max_timestamp(sealed);
                     self.want_upload();
                 }
                 self.chain_settled(&diverged.unwrap_or_default());

@@ -1007,16 +1007,17 @@ async fn given_a_stored_object_whose_metadata_differs_beyond_its_largest_timesta
 }
 
 /// Boot recovery can record another `max_timestamp` for the same bytes than
-/// the replica that uploaded them.
+/// the replica that uploaded them. A smaller one in the store takes nothing
+/// from the record, which keeps its own.
 #[compio::test]
-async fn given_a_stored_object_whose_largest_timestamp_differs_from_the_record_when_the_floor_repair_runs_should_confirm_the_segment()
+async fn given_a_stored_object_with_a_smaller_largest_timestamp_when_the_floor_repair_runs_should_confirm_the_segment()
  {
     let root = tempfile::tempdir().unwrap();
     let (directory, mut partition) =
         Box::pin(partition_with_an_unrecorded_floor(root.path())).await;
     let (id, asked) = floor_repair_job(&mut partition);
     let other_timestamps = SegmentMetadata {
-        max_timestamp: asked[0].max_timestamp + 1,
+        max_timestamp: asked[0].max_timestamp - 1,
         ..SegmentMetadata::from(&asked[0])
     };
     let report = SegmentVerifyReport {
@@ -1028,13 +1029,69 @@ async fn given_a_stored_object_whose_largest_timestamp_differs_from_the_record_w
     Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
 
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
-    assert!(
-        chain_records(&directory)
-            .await
-            .contains(&ChainRecord::Advanced(AdvanceTieredFloor {
-                start: asked[0].start_offset,
-                up_to: asked[0].end_offset,
-                hash: asked[0].hash,
-            }))
+    let records = chain_records(&directory).await;
+    assert!(records.contains(&ChainRecord::Advanced(AdvanceTieredFloor {
+        start: asked[0].start_offset,
+        up_to: asked[0].end_offset,
+        hash: asked[0].hash,
+    })));
+    assert!(records.contains(&ChainRecord::Remote(asked[0])));
+}
+
+/// A larger `max_timestamp` in the store is the one the newest message has.
+/// A segment that left the disk keeps only its chain record, so the record
+/// and the local segment take the larger one before the segment may leave,
+/// or after a restart retention could expire it early and a poll from a
+/// timestamp could skip its newest messages.
+#[compio::test]
+async fn given_a_stored_object_with_a_larger_largest_timestamp_when_the_floor_repair_runs_should_record_it_before_the_segment_leaves_the_disk()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let first = Box::pin(advance_over(&directory, SEALED[0])).await;
+    apply_to_floor(&mut partition, 100, first);
+    partition.set_local_envelope(Some(KEEP_NOTHING));
+    let (id, asked) = floor_repair_job(&mut partition);
+    let stored = SegmentMetadata {
+        max_timestamp: asked[0].max_timestamp + 1,
+        ..SegmentMetadata::from(&asked[0])
+    };
+    let report = |record| SegmentVerifyReport {
+        answered: vec![stored_heads(record, &stored)],
+        unanswered: None,
+    };
+
+    assert_eq!(
+        partition.finish_floor_repair(id, &Ok(report(asked[0]))),
+        Some(0)
+    );
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(locations(&partition), [LOCAL, LOCAL, LOCAL]);
+    let raised = SegmentRecord {
+        max_timestamp: stored.max_timestamp,
+        ..asked[0]
+    };
+    assert_eq!(partition.sealed_segment_record(SEALED[0].0), Some(raised));
+    assert_eq!(
+        partition.log.segments()[0].max_timestamp,
+        stored.max_timestamp
+    );
+
+    let (id, asked_again) = floor_repair_job(&mut partition);
+    assert_eq!(asked_again, [raised]);
+    assert_eq!(
+        partition.finish_floor_repair(id, &Ok(report(raised))),
+        Some(1)
+    );
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
+    drop(partition);
+
+    let rebooted = Box::pin(reboot(&config)).await;
+    let front = &rebooted.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (REMOTE, stored.max_timestamp)
     );
 }
