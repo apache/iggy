@@ -611,6 +611,28 @@ describe("SendMessages partition resolution", () => {
     assert.deepEqual(sentPartitions(sent), [7]);
   });
 
+  it("recomputes a balanced send over the partitions that the client prefers at the new count", async () => {
+    const { PartitionCountChangedError } = await import("../../client/client.operation.js");
+    const { client, sent } = sendClient(4);
+    const baseSend = client.sendCommand.bind(client);
+    let changedOnce = true;
+    client.sendCommand = async (code, payload, options) => {
+      if (code === COMMAND_CODE.SendMessages && changedOnce && options?.expectedPartitionCount === 4) {
+        changedOnce = false;
+        throw new PartitionCountChangedError(8);
+      }
+      return baseSend(code, payload, options);
+    };
+    const counts: number[] = [];
+    client.balancedPartitions = async (_stream, _topic, count) => {
+      counts.push(count);
+      return count === 4 ? [1, 3] : [5, 7];
+    };
+    await sendMessages(async () => client)(request);
+    assert.deepEqual(counts, [4, 8]);
+    assert.deepEqual(sentPartitions(sent), [5]);
+  });
+
   it("reads the partition count again after a session reset and after the 30 s TTL expires", async (context) => {
     const { client, sent } = sendClient(2);
     const send = sendMessages(async () => client);

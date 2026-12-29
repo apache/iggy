@@ -373,8 +373,10 @@ export const sendMessages = (getClient: ClientProvider) =>
                 const topic = getTopicPartitions(client, request.streamId, request.topicId);
                 if (topic.count !== nextCount) setTopicCount(topic, nextCount);
               }
+              const preferred = request.partition?.kind === PartitionKind.MessageKey ? []
+                : await client.balancedPartitions?.(request.streamId, request.topicId, nextCount, call) ?? [];
               resolved = {
-                partition: partitionForCount(request.partition, nextCount, resolved.balancedIndex),
+                partition: partitionForCount(request.partition, nextCount, resolved.balancedIndex, preferred),
                 usedCount: nextCount,
                 balancedIndex: resolved.balancedIndex
               };
