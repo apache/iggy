@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 
 /** The reads of a reader over TCP: one fetch per primary, sent to the primary of its partitions. */
 final class TcpReaderTransport implements ReaderTransport {
@@ -91,6 +92,31 @@ final class TcpReaderTransport implements ReaderTransport {
                 committing.remove(state);
             }
         });
+        return read;
+    }
+
+    @Override
+    public CompletableFuture<List<DecodedSection>> readDecoded(
+            Map<Long, PollingStrategy> targets,
+            long count,
+            boolean commit,
+            DeferredPollOptions options,
+            Executor decodeExecutor) {
+        DeferredPollOptions fetch =
+                options.requestTimeout().compareTo(options.maxWait().plus(DeferredPollOptions.REPLY_MARGIN)) < 0
+                        ? options.withRequestTimeout(options.maxWait().plus(DeferredPollOptions.REPLY_MARGIN))
+                        : options;
+        AsyncTcpConnection.TransientFailoverState state = messages().startCall();
+        CompletableFuture<List<DecodedSection>> read = messages()
+                .fetchMessagesDecoded(stream, topic, targets, consumer, count, commit, fetch, state, decodeExecutor);
+        if (commit) {
+            committing.add(state);
+            read.whenComplete((sections, error) -> {
+                if (!read.isCancelled()) {
+                    committing.remove(state);
+                }
+            });
+        }
         return read;
     }
 

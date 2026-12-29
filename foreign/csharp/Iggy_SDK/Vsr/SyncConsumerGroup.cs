@@ -65,9 +65,12 @@ internal readonly record struct SyncConsumerGroupAssignment(ulong Generation, IR
 ///     A <c>SyncConsumerGroup</c> reply. Only its reader knows whether the assignment changed, so the reader raises
 ///     the metadata watermark to the commit of the reply, through the guard of the link that carried it.
 /// </summary>
-internal sealed class SyncConsumerGroupReply(IMemoryOwner<byte> reply, Action raiseWatermark) : IMemoryOwner<byte>
+internal sealed class SyncConsumerGroupReply(IMemoryOwner<byte> reply, ulong commit, Action raiseWatermark)
+    : IMemoryOwner<byte>
 {
     public Memory<byte> Memory => reply.Memory;
+
+    internal ulong Commit => commit;
 
     internal void RaiseWatermark() => raiseWatermark();
 

@@ -1314,11 +1314,48 @@ public sealed class PartitionReaderTests
 
     /// <summary>
     ///     A committing read of partition 1 is in flight when a rebalance takes the partition away and gives it back.
-    ///     The lookup of the new assignment fails, so the new state reads nothing. A seek to offset 0 still waits for
-    ///     the old read, or its lookup would miss the offset that the old read then stores.
+    ///     The new assignment and a seek to offset 0 must wait for that read before they look up the stored offset.
     /// </summary>
     [Fact]
     public async Task given_on_read_when_seeking_a_partition_assigned_again_should_wait_for_the_read_of_its_old_assignment()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 10, Assignment = [1], HoldFetches = true };
+        using var client = await cluster.ConnectAsync();
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithStart(PollingStrategy.Offset(0))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = CommitPolicy.OnRead })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            var first = reader.NextAsync(waiting.Token).AsTask();
+            await UntilAsync(() => cluster.HeldFetches == 1);
+            cluster.Assignment = [];
+            await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+            cluster.Assignment = [1];
+            await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+            await waiting.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(PromptLimit, Token));
+
+            var seek = reader.SeekAsync(1, PollingStrategy.Offset(0), Token);
+
+            await Task.Delay(SettleWindow, Token);
+            Assert.False(seek.IsCompleted);
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            await seek.WaitAsync(PromptLimit, Token);
+            Assert.False(cluster.Stored.ContainsKey(1));
+        }
+        finally
+        {
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    [Fact]
+    public async Task given_on_read_when_reassigned_partition_lookup_is_refused_after_old_read_ends_should_report_read_exception()
     {
         using var cluster = new ReaderCluster(1) { Limit = 10, Assignment = [1], HoldFetches = true };
         using var client = await cluster.ConnectAsync();
@@ -1335,17 +1372,15 @@ public sealed class PartitionReaderTests
             await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
             cluster.Assignment = [1];
             await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
-            await Assert.ThrowsAsync<ReadException>(() => first.WaitAsync(PromptLimit, Token));
-            cluster.LookupRefusal = null;
 
-            var seek = reader.SeekAsync(1, PollingStrategy.Offset(0), Token);
-
-            await Task.Delay(SettleWindow, Token);
-            Assert.False(seek.IsCompleted);
             cluster.HoldFetches = false;
             await cluster.ReleaseHeldAsync();
-            await seek.WaitAsync(PromptLimit, Token);
-            Assert.False(cluster.Stored.ContainsKey(1));
+
+            // The old committing read delivers its batch first; then the reassigned partition's refused lookup
+            // surfaces as ReadException.
+            var delivered = await first.WaitAsync(PromptLimit, Token);
+            Assert.NotEmpty(delivered.Messages);
+            await Assert.ThrowsAsync<ReadException>(() => reader.NextAsync(Token).AsTask().WaitAsync(PromptLimit, Token));
         }
         finally
         {
@@ -1651,8 +1686,8 @@ public sealed class PartitionReaderTests
 
     /// <summary>
     ///     A committing read of partition 1 from the start 4 is in flight when a rebalance takes the partition away and
-    ///     gives it back under a new owner generation. The cluster holds the start lookup of the new assignment, so the
-    ///     new assignment reads nothing before a seek holds the partition. The seek waits for the old read, which
+    ///     gives it back under a new owner generation. The new assignment waits before its first lookup.
+    ///     The seek also waits for the old read, which
     ///     stores 5 and queues its batch at 4, and the application may take that batch. The seek store lands with an
     ///     unknown outcome. The batch of the earlier assignment decides nothing, so the close stores 5, the offset from
     ///     before the seek, and deletes nothing.
@@ -1675,20 +1710,17 @@ public sealed class PartitionReaderTests
             {
                 var first = reader.NextAsync(waiting.Token).AsTask();
                 await UntilAsync(() => cluster.HeldFetches == 1);
-                cluster.HoldLookupsOf = 1;
                 cluster.Assignment = [];
                 await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
                 cluster.OwnerGeneration = ReaderCluster.Served.OwnerGeneration + 1;
                 cluster.Assignment = [1];
-                await UntilAsync(() => cluster.HeldLookups == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+                await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
                 await waiting.CancelAsync();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
             }
 
             cluster.LoseNextStoreReply = true;
             var seek = reader.SeekAsync(1, PollingStrategy.Offset(8), Token);
-            cluster.HoldLookupsOf = null;
-            await cluster.ReleaseHeldLookupsAsync();
             cluster.HoldFetches = false;
             await cluster.ReleaseHeldAsync();
             await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => seek.WaitAsync(PromptLimit, Token));
@@ -3110,7 +3142,7 @@ public sealed class PartitionReaderTests
     {
         // The doubled wait of the old session must outlast the sync that finds the new session within a second.
         var retryInterval = TimeSpan.FromSeconds(2);
-        using var cluster = new ReaderCluster(1) { Assignment = [1] };
+        using var cluster = new ReaderCluster(1) { Assignment = [1], HoldFetches = true, HoldPolls = true };
         cluster.NotOwned.Add(1);
         using var client = await cluster.ConnectAsync();
         var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
@@ -3118,23 +3150,60 @@ public sealed class PartitionReaderTests
             .WithRetryInterval(retryInterval).BuildAsync(Token);
         try
         {
-            int Reads() => cluster.Fetches.Count + cluster.Polls.Count;
+            bool ReadHeld() => cluster.HeldFetches == 1 || cluster.HeldPolls.Count == 1;
 
             // After its second refusal in a row the partition waits two retry intervals.
-            await UntilAsync(() => Reads() >= 2);
-            var refused = Reads();
+            await UntilAsync(() => cluster.HeldFetches == 1);
+            await cluster.ReleaseHeldAsync(1);
+            await UntilAsync(() => cluster.HeldFetches == 1);
+
+            var lookups = cluster.RouteLookups;
             var sinceRefusal = Stopwatch.StartNew();
+            await cluster.ReleaseHeldAsync(1);
+            await UntilAsync(() => cluster.RouteLookups > lookups);
+
             await client.LogoutUserAsync(Token);
             await SignInAgainAsync(cluster, client);
-            await UntilAsync(() => Reads() > refused, (long)(retryInterval * 3).TotalMilliseconds);
+            await UntilAsync(ReadHeld, (long)(retryInterval * 3).TotalMilliseconds);
             Assert.InRange(sinceRefusal.Elapsed, TimeSpan.Zero, retryInterval * 1.5);
 
             var sinceRead = Stopwatch.StartNew();
-            await UntilAsync(() => Reads() > refused + 1, (long)(retryInterval * 2).TotalMilliseconds);
+            await (cluster.HeldFetches == 1 ? cluster.ReleaseHeldAsync(1) : cluster.ReleaseHeldPollsAsync(1));
+            await UntilAsync(ReadHeld, (long)(retryInterval * 2).TotalMilliseconds);
             Assert.InRange(sinceRead.Elapsed, retryInterval / 2, retryInterval * 1.5);
         }
         finally
         {
+            cluster.HoldFetches = false;
+            cluster.HoldPolls = false;
+            await cluster.ReleaseHeldAsync();
+            await cluster.ReleaseHeldPollsAsync();
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    [Fact]
+    public async Task given_a_group_reader_when_route_lookup_is_unauthorized_should_report_unauthorized_read_error()
+    {
+        using var cluster = new ReaderCluster(1) { Assignment = [1], HoldFetches = true };
+        cluster.NotOwned.Add(1);
+        using var client = await cluster.ConnectAsync();
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100) })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            await UntilAsync(() => cluster.HeldFetches == 1);
+            cluster.RoutesRefused = true;
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            var lookup = await NextErrorAsync(reader);
+            Assert.Equal(VsrError.UNAUTHORIZED,
+                Assert.IsType<IggyInvalidStatusCodeException>(lookup.InnerException).StatusCode);
+        }
+        finally
+        {
+            cluster.RoutesRefused = false;
             await reader.CloseAsync(Token);
         }
     }
@@ -4365,6 +4434,748 @@ public sealed class PartitionReaderTests
             (noPartitions.StatusCode, groupPartitions.StatusCode, continuation.StatusCode));
         Assert.NotNull(groupOverHttp);
         Assert.Equal(0, cluster.Joins);
+    }
+
+    [Fact]
+    public async Task given_a_refused_store_when_the_assignment_ends_should_stop_the_owner_probe_and_allow_refresh()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        await using var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions
+            {
+                MaxWait = TimeSpan.FromMilliseconds(100),
+                Commit = CommitPolicy.Auto(new AutoCommit
+                {
+                    Interval = TimeSpan.FromHours(1),
+                    After = CommitAfter.Delivery
+                })
+            })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        var first = await reader.NextAsync(Token);
+        cluster.NextStoreNotOwned = true;
+        cluster.ProbeRefusal = VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED;
+        var probes = cluster.Probes;
+        var commit = reader.CommitAsync(first.Checkpoint!, Token);
+        await UntilAsync(() => cluster.Probes > probes);
+        cluster.Assignment = [];
+        await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => commit.WaitAsync(PromptLimit, Token));
+        Assert.Equal(VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED, refusal.StatusCode);
+
+        cluster.ProbeRefusal = null;
+        cluster.Assignment = [1];
+        await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+    }
+
+    [Fact]
+    public async Task given_a_higher_commit_in_flight_when_a_partition_leaves_should_not_store_a_lower_mark()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        var policy = CommitPolicy.Auto(new AutoCommit { Interval = TimeSpan.FromHours(1), After = CommitAfter.Marked });
+        await using var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = policy })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        var batches = await ReadAsync(reader, 2);
+        reader.Mark(batches[0].Checkpoint!);
+        cluster.HoldStores = true;
+        var higher = reader.CommitAsync(batches[1].Checkpoint!, Token);
+        try
+        {
+            await UntilAsync(() => cluster.HeldStores == 1);
+            cluster.Assignment = [];
+            await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        }
+        finally
+        {
+            cluster.HoldStores = false;
+            await cluster.ReleaseHeldStoresAsync();
+        }
+
+        await higher.WaitAsync(PromptLimit, Token);
+        cluster.Assignment = [1];
+        await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        Assert.Equal(3ul, cluster.Stored[1]);
+        Assert.Single(cluster.StoreOwners);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task given_two_concurrent_commits_when_either_offset_starts_first_should_leave_higher_offset_stored(
+        bool higherFirst)
+    {
+        var firstStoreEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstStore = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storedOffsets = new List<ulong>();
+        ulong lastStored = 0;
+        var nextOffset = 0ul;
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                var start = Interlocked.Add(ref nextOffset, 2) - 2;
+                return Task.FromResult(start < 6
+                    ? Served(start)
+                    : new PolledMessages { PartitionId = 1, CurrentOffset = 5, Context = ReaderCluster.Served, Messages = [] });
+            });
+        client.Setup(instance => instance.StoreConsumerPositionAsync(It.IsAny<Consumer>(), Stream, Topic,
+                It.IsAny<Checkpoint>(), It.IsAny<CancellationToken>()))
+            .Returns<Consumer, Identifier, Identifier, Checkpoint, CancellationToken>(async (_, _, _, checkpoint, ct) =>
+            {
+                if (checkpoint.Offset == (higherFirst ? 5ul : 1ul))
+                {
+                    firstStoreEntered.TrySetResult();
+                    await releaseFirstStore.Task.WaitAsync(ct);
+                }
+
+                lock (storedOffsets)
+                {
+                    storedOffsets.Add(checkpoint.Offset);
+                    lastStored = checkpoint.Offset;
+                }
+            });
+
+        await using var reader = await client.Object.Reader(Stream, Topic, Consumer.New(4)).WithPartitions(1)
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.Manual })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        var batches = await ReadAsync(reader, 3);
+
+        var first = reader.CommitAsync(batches[higherFirst ? 2 : 0].Checkpoint!, Token);
+        await firstStoreEntered.Task.WaitAsync(PromptLimit, Token);
+        var second = reader.CommitAsync(batches[higherFirst ? 0 : 2].Checkpoint!, Token);
+        Assert.False(second.IsCompleted);
+        releaseFirstStore.SetResult();
+        await Task.WhenAll(first, second).WaitAsync(PromptLimit, Token);
+
+        Assert.Equal(5ul, lastStored);
+        Assert.Equal(higherFirst ? [5ul] : new[] { 1ul, 5ul }, storedOffsets);
+    }
+
+    [Fact]
+    public async Task given_auto_commit_and_manual_commit_when_running_concurrently_should_leave_higher_offset_stored()
+    {
+        var autoEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseAuto = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var autoFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storedOffsets = new List<ulong>();
+        var nextOffset = 0ul;
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                var start = Interlocked.Add(ref nextOffset, 2) - 2;
+                return Task.FromResult(start < 4
+                    ? Served(start)
+                    : new PolledMessages { PartitionId = 1, CurrentOffset = 3, Context = ReaderCluster.Served, Messages = [] });
+            });
+        client.Setup(instance => instance.StoreConsumerPositionAsync(It.IsAny<Consumer>(), Stream, Topic,
+                It.IsAny<Checkpoint>(), It.IsAny<CancellationToken>()))
+            .Returns<Consumer, Identifier, Identifier, Checkpoint, CancellationToken>(async (_, _, _, checkpoint, ct) =>
+            {
+                if (checkpoint.Offset == 1)
+                {
+                    autoEntered.TrySetResult();
+                    await releaseAuto.Task.WaitAsync(ct);
+                }
+
+                lock (storedOffsets)
+                {
+                    storedOffsets.Add(checkpoint.Offset);
+                }
+
+                if (checkpoint.Offset == 1)
+                {
+                    autoFinished.TrySetResult();
+                }
+            });
+
+        var policy = CommitPolicy.Auto(new AutoCommit { Every = CommitEvery.Batch, After = CommitAfter.Delivery });
+        await using var reader = await client.Object.Reader(Stream, Topic, Consumer.New(4)).WithPartitions(1)
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = policy })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        var first = await reader.NextAsync(Token);
+        await autoEntered.Task.WaitAsync(PromptLimit, Token);
+        var second = await reader.NextAsync(Token);
+
+        var manual = reader.CommitAsync(second.Checkpoint!, Token);
+        Assert.False(manual.IsCompleted);
+        releaseAuto.SetResult();
+        await Task.WhenAll(manual, autoFinished.Task).WaitAsync(PromptLimit, Token);
+
+        Assert.Equal([1ul, 3ul], storedOffsets);
+    }
+
+    [Fact]
+    public async Task given_a_refused_commit_probing_owner_when_higher_commit_runs_should_leave_higher_offset_stored()
+    {
+        var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storedOffsets = new List<ulong>();
+        var refusedOnce = 0;
+        var nextOffset = 0ul;
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns<Identifier, Identifier, uint, Consumer, PollingStrategy, PollOptions, CancellationToken>(
+                async (_, _, _, _, strategy, _, ct) =>
+                {
+                    if (strategy.Context is { OwnerGeneration: 0, Incarnation: > 0 })
+                    {
+                        probeEntered.TrySetResult();
+                        await releaseProbe.Task.WaitAsync(ct);
+                        return new PolledMessages
+                        {
+                            PartitionId = 1,
+                            CurrentOffset = 5,
+                            Context = ReaderCluster.Served with { OwnerGeneration = 10 },
+                            Messages = []
+                        };
+                    }
+
+                    var start = Interlocked.Add(ref nextOffset, 2) - 2;
+                    return start < 6
+                        ? Served(start)
+                        : new PolledMessages { PartitionId = 1, CurrentOffset = 5, Context = ReaderCluster.Served, Messages = [] };
+                });
+        client.Setup(instance => instance.StoreConsumerPositionAsync(It.IsAny<Consumer>(), Stream, Topic,
+                It.IsAny<Checkpoint>(), It.IsAny<CancellationToken>()))
+            .Returns<Consumer, Identifier, Identifier, Checkpoint, CancellationToken>((_, _, _, checkpoint, _) =>
+            {
+                if (checkpoint.Offset == 1 && Interlocked.Exchange(ref refusedOnce, 1) == 0)
+                {
+                    return Task.FromException(VsrError.Exception(VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED, "not owned"));
+                }
+
+                lock (storedOffsets)
+                {
+                    storedOffsets.Add(checkpoint.Offset);
+                }
+
+                return Task.CompletedTask;
+            });
+
+        await using var reader = await client.Object.Reader(Stream, Topic, Consumer.New(4)).WithPartitions(1)
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.Manual })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        var batches = await ReadAsync(reader, 3);
+
+        var lower = reader.CommitAsync(batches[0].Checkpoint!, Token);
+        await probeEntered.Task.WaitAsync(PromptLimit, Token);
+        var higher = reader.CommitAsync(batches[2].Checkpoint!, Token);
+        Assert.False(higher.IsCompleted);
+        releaseProbe.SetResult();
+        await Task.WhenAll(lower, higher).WaitAsync(PromptLimit, Token);
+
+        Assert.Equal(5ul, storedOffsets[^1]);
+        Assert.Equal([1ul, 5ul], storedOffsets);
+    }
+
+    [Fact]
+    public async Task given_a_commit_refused_as_not_owned_when_partition_leaves_and_returns_during_probe_should_not_resend()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = CommitPolicy.Manual })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            var batch = await reader.NextAsync(Token);
+            cluster.NextStoreNotOwned = true;
+            cluster.HoldPolls = true;
+
+            var commit = reader.CommitAsync(batch.Checkpoint!, Token);
+            await UntilAsync(() => cluster.HeldPolls.Count == 1);
+
+            cluster.Assignment = [];
+            await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+            cluster.Assignment = [1];
+            await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+
+            cluster.HoldPolls = false;
+            await cluster.ReleaseHeldPollsAsync();
+
+            var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => commit.WaitAsync(PromptLimit, Token));
+            Assert.Equal(VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED, refusal.StatusCode);
+            Assert.Single(cluster.StoreOwners);
+            Assert.False(cluster.Stored.ContainsKey(1));
+        }
+        finally
+        {
+            cluster.HoldPolls = false;
+            await cluster.ReleaseHeldPollsAsync();
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    [Fact]
+    public async Task given_a_partition_refused_as_not_owned_when_it_leaves_should_keep_old_owner_so_server_refuses_store()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        var policy = CommitPolicy.Auto(new AutoCommit { Interval = TimeSpan.FromHours(1), After = CommitAfter.Delivery });
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = policy })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            await reader.NextAsync(Token);
+            var fetchesBefore = cluster.Fetches.Count;
+            cluster.OwnerGeneration = ReaderCluster.Served.OwnerGeneration + 1;
+            cluster.NotOwned.Add(1);
+            await UntilAsync(() => cluster.Fetches.Count > fetchesBefore);
+
+            cluster.Assignment = [];
+            await UntilAsync(() => !cluster.StoreOwners.IsEmpty, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        }
+        finally
+        {
+            await reader.CloseAsync(Token);
+        }
+
+        Assert.Equal([ReaderCluster.Served.OwnerGeneration], cluster.StoreOwners);
+        Assert.False(cluster.Stored.ContainsKey(1));
+    }
+
+    [Fact]
+    public async Task given_a_closed_reader_when_committing_should_throw_object_disposed_without_sending()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 4 };
+        using var client = await cluster.ConnectAsync();
+        var reader = await Reader(client, CommitPolicy.Manual, 1).BuildAsync(Token);
+        var batch = await reader.NextAsync(Token);
+        var foreign = await client.PollMessagesAsync(Stream, Topic, 1, Consumer.New(4), PollingStrategy.Offset(0),
+            new PollOptions(), Token);
+        await reader.CloseAsync(Token);
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => reader.CommitAsync(batch.Checkpoint!, Token));
+        var foreignError = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() =>
+            reader.CommitAsync(foreign.Checkpoint!, Token));
+
+        Assert.Equal(VsrError.INVALID_COMMAND, foreignError.StatusCode);
+        Assert.Empty(cluster.StoreOwners);
+        Assert.False(cluster.Stored.ContainsKey(1));
+    }
+
+    [Fact]
+    public async Task given_on_read_when_partition_leaves_and_returns_while_committing_read_in_flight_should_deliver_in_offset_order()
+    {
+        var firstCommitInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstCommit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var assignment = new uint[] { 1 };
+        ulong? stored = null;
+        var commitCount = 0;
+
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.JoinConsumerGroupAsync(Stream, Topic, It.IsAny<Identifier>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        client.Setup(instance => instance.LeaveConsumerGroupAsync(Stream, Topic, It.IsAny<Identifier>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        client.Setup(instance => instance.GetOffsetAsync(It.IsAny<Consumer>(), Stream, Topic, 1,
+                It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromResult(stored is { } offset
+                ? new OffsetResponse { PartitionId = 1, CurrentOffset = 9, StoredOffset = offset }
+                : null));
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns<Identifier, Identifier, uint, Consumer, PollingStrategy, PollOptions, CancellationToken>(
+                async (_, _, _, _, strategy, options, ct) =>
+                {
+                    var from = strategy.Kind == MessagePolling.Next ? stored + 1 ?? 0 : strategy.Value;
+                    var batch = Served(from);
+                    if (options.Commit.Mode == CommitMode.OnRead)
+                    {
+                        stored = from + 1;
+                        if (Interlocked.Increment(ref commitCount) == 1)
+                        {
+                            firstCommitInFlight.TrySetResult();
+                            await releaseFirstCommit.Task.WaitAsync(ct);
+                        }
+                    }
+
+                    return batch;
+                });
+        var provider = new DelegateAssignmentProvider(() => Volatile.Read(ref assignment));
+        await using var reader = new PartitionReader(client.Object, provider,
+            new ReaderSettings(Stream, Topic, Consumer.Group("readers"), [], PollingStrategy.Offset(0),
+                new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.OnRead },
+                1024 * 1024, 1024, RetryInterval),
+            NullLogger.Instance);
+        await UntilAsync(() => reader.Partitions.Count == 1);
+
+        var firstTask = reader.NextAsync(Token).AsTask();
+        await firstCommitInFlight.Task.WaitAsync(PromptLimit, Token);
+
+        Volatile.Write(ref assignment, []);
+        await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        Volatile.Write(ref assignment, [1]);
+        await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+
+        Assert.Equal(1, Volatile.Read(ref commitCount));
+        releaseFirstCommit.SetResult();
+
+        var first = await firstTask.WaitAsync(PromptLimit, Token);
+        var second = await reader.NextAsync(Token).AsTask().WaitAsync(PromptLimit, Token);
+
+        Assert.Equal([0ul, 1ul], first.Messages.Select(message => message.Header.Offset));
+        Assert.Equal([2ul, 3ul], second.Messages.Select(message => message.Header.Offset));
+    }
+
+    [Fact]
+    public async Task given_on_read_when_partition_stopped_with_non_loss_error_then_leaves_and_returns_should_drop_old_error()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithStart(PollingStrategy.Offset(0))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = CommitPolicy.OnRead })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        try
+        {
+            var first = await reader.NextAsync(Token);
+            Assert.Equal([0ul, 1ul], first.Messages.Select(message => message.Header.Offset));
+
+            cluster.HoldFetches = true;
+            cluster.TieredReadRefused.Add(1);
+            using (var waiting = CancellationTokenSource.CreateLinkedTokenSource(Token))
+            {
+                var next = reader.NextAsync(waiting.Token).AsTask();
+                await UntilAsync(() => cluster.HeldFetches == 1);
+                await waiting.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next);
+            }
+
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            await UntilAsync(() => cluster.TieredReadRefusals == 1);
+
+            cluster.TieredReadRefused.Clear();
+            cluster.Assignment = [];
+            await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+            cluster.Assignment = [1];
+            await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+
+            var afterReturn = await reader.NextAsync(Token).AsTask().WaitAsync(PromptLimit, Token);
+            Assert.Equal([2ul, 3ul], afterReturn.Messages.Select(message => message.Header.Offset));
+        }
+        finally
+        {
+            cluster.HoldFetches = false;
+            await cluster.ReleaseHeldAsync();
+            await reader.CloseAsync(Token);
+        }
+    }
+
+    [Fact]
+    public async Task given_on_read_when_committing_read_lost_and_partition_leaves_before_next_read_should_report_14010()
+    {
+        var secondLost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var assignment = new uint[] { 1 };
+        var commitCount = 0;
+
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.JoinConsumerGroupAsync(Stream, Topic, It.IsAny<Identifier>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        client.Setup(instance => instance.LeaveConsumerGroupAsync(Stream, Topic, It.IsAny<Identifier>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns<Identifier, Identifier, uint, Consumer, PollingStrategy, PollOptions, CancellationToken>(
+                (_, _, _, _, _, _, _) =>
+                {
+                    if (Interlocked.Increment(ref commitCount) == 1)
+                    {
+                        return Task.FromResult(Served(0));
+                    }
+
+                    secondLost.TrySetResult();
+                    return Task.FromException<PolledMessages>(new VsrFetchProgressUncertainException(7));
+                });
+        var provider = new DelegateAssignmentProvider(() => Volatile.Read(ref assignment));
+        await using var reader = new PartitionReader(client.Object, provider,
+            new ReaderSettings(Stream, Topic, Consumer.Group("readers"), [], PollingStrategy.Offset(0),
+                new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.OnRead },
+                1024 * 1024, 1024, TimeSpan.FromSeconds(5)),
+            NullLogger.Instance);
+        await UntilAsync(() => reader.Partitions.Count == 1);
+
+        var first = await reader.NextAsync(Token);
+        Assert.Equal([0ul, 1ul], first.Messages.Select(message => message.Header.Offset));
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        timeout.CancelAfter(PromptLimit);
+        var next = reader.NextAsync(timeout.Token).AsTask();
+        await secondLost.Task.WaitAsync(PromptLimit, Token);
+
+        Volatile.Write(ref assignment, []);
+        var error = await Assert.ThrowsAsync<ReadException>(() => next);
+
+        var inner = Assert.IsAssignableFrom<IggyInvalidStatusCodeException>(error.InnerException);
+        Assert.Equal(VsrError.FETCH_PROGRESS_UNCERTAIN, inner.StatusCode);
+        Assert.Equal(new OffsetRange(2, null), error.Lost);
+        Assert.False(error.StopsPartition);
+        Assert.False(error.IsRetried);
+    }
+
+    [Fact]
+    public async Task given_on_read_when_committing_read_reply_lost_after_partition_left_should_report_14010()
+    {
+        var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource<PolledMessages>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var assignment = new uint[] { 1 };
+        var commitCount = 0;
+
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.JoinConsumerGroupAsync(Stream, Topic, It.IsAny<Identifier>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        client.Setup(instance => instance.LeaveConsumerGroupAsync(Stream, Topic, It.IsAny<Identifier>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns<Identifier, Identifier, uint, Consumer, PollingStrategy, PollOptions, CancellationToken>(
+                (_, _, _, _, _, _, _) =>
+                {
+                    if (Interlocked.Increment(ref commitCount) == 1)
+                    {
+                        return Task.FromResult(Served(0));
+                    }
+
+                    secondEntered.TrySetResult();
+                    return releaseSecond.Task;
+                });
+        var provider = new DelegateAssignmentProvider(() => Volatile.Read(ref assignment));
+        await using var reader = new PartitionReader(client.Object, provider,
+            new ReaderSettings(Stream, Topic, Consumer.Group("readers"), [], PollingStrategy.Offset(0),
+                new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.OnRead },
+                1024 * 1024, 1024, RetryInterval),
+            NullLogger.Instance);
+        await UntilAsync(() => reader.Partitions.Count == 1);
+
+        var first = await reader.NextAsync(Token);
+        Assert.Equal([0ul, 1ul], first.Messages.Select(message => message.Header.Offset));
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        timeout.CancelAfter(PromptLimit);
+        var next = reader.NextAsync(timeout.Token).AsTask();
+        await secondEntered.Task.WaitAsync(PromptLimit, Token);
+
+        Volatile.Write(ref assignment, []);
+        await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        releaseSecond.SetException(new VsrFetchProgressUncertainException(9));
+
+        var error = await Assert.ThrowsAsync<ReadException>(() => next);
+        var inner = Assert.IsAssignableFrom<IggyInvalidStatusCodeException>(error.InnerException);
+        Assert.Equal(VsrError.FETCH_PROGRESS_UNCERTAIN, inner.StatusCode);
+        Assert.NotNull(error.Lost);
+        Assert.Equal(2ul, error.Lost.Value.First);
+        Assert.False(error.StopsPartition);
+        Assert.False(error.IsRetried);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task given_an_undecodable_committed_section_when_the_partition_leaves_should_report_unread_offsets(
+        bool leaveBeforeReply)
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6, Assignment = [1] };
+        using var client = await cluster.ConnectAsync();
+        await using var reader = await client.Reader(Stream, Topic, Consumer.Group("readers"))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(100), Commit = CommitPolicy.OnRead })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+        Assert.Equal(1ul, (await reader.NextAsync(Token)).Checkpoint!.Offset);
+        cluster.Undecodable.Add(2);
+        cluster.HoldFetches = leaveBeforeReply;
+        cluster.HoldPolls = !leaveBeforeReply;
+        var pending = reader.NextAsync(Token).AsTask();
+        await UntilAsync(() => leaveBeforeReply ? cluster.Held.Count == 1 : cluster.HeldPolls.Count == 1);
+        cluster.Assignment = [];
+        await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        cluster.HoldFetches = cluster.HoldPolls = false;
+        await cluster.ReleaseHeldAsync();
+        await cluster.ReleaseHeldPollsAsync();
+
+        var error = await Assert.ThrowsAsync<ReadException>(() => pending.WaitAsync(PromptLimit, Token));
+        Assert.Equal(3ul, cluster.Stored[1]);
+        Assert.Equal(new OffsetRange(2, 3), error.Lost);
+        Assert.False(error.StopsPartition);
+    }
+
+    [Fact]
+    public async Task given_a_reported_loss_when_a_stopped_partition_leaves_should_report_the_loss_only_once()
+    {
+        var assignment = new uint[] { 1 };
+        var provider = new DelegateAssignmentProvider(() => Volatile.Read(ref assignment));
+        var client = new Mock<IIggyClient>();
+        client.SetupSequence(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Served(0))
+            .ThrowsAsync(new VsrFetchProgressUncertainException(7))
+            .ThrowsAsync(VsrError.FromServer(VsrError.TIERED_READ_FAILED, "Read failed."))
+            .ReturnsAsync(Served(4));
+        await using var reader = new PartitionReader(client.Object, provider,
+            new ReaderSettings(Stream, Topic, Consumer.Group("readers"), [], PollingStrategy.Offset(0),
+                new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.OnRead },
+                1024 * 1024, 1024, RetryInterval), NullLogger.Instance);
+        Assert.Equal(1ul, (await reader.NextAsync(Token)).Checkpoint!.Offset);
+        var lost = await NextErrorAsync(reader);
+        Assert.True(lost.StopsPartition);
+        Assert.Equal(new OffsetRange(2, null), lost.Lost);
+
+        Volatile.Write(ref assignment, []);
+        await UntilAsync(() => reader.Partitions.Count == 0, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        Volatile.Write(ref assignment, [1]);
+        await UntilAsync(() => reader.Partitions.Count == 1, ConsumerGroupClientState.AssignmentRefreshMs * 2);
+        Assert.Equal(4ul, (await reader.NextAsync(Token)).Messages[0].Header.Offset);
+    }
+
+    [Fact]
+    public async Task given_one_blocked_partition_in_fetch_group_when_reading_should_deliver_other_partitions()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 8 };
+        using var client = await cluster.ConnectAsync();
+        await using var reader = await client.Reader(Stream, Topic, Consumer.New(4))
+            .WithPartitions(0, 1)
+            .WithStart(PollingStrategy.Offset(0))
+            .WithOptions(new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.OnRead })
+            .WithRetryInterval(TimeSpan.Zero).BuildAsync(Token);
+
+        var initial = await ReadAsync(reader, 2);
+        Assert.Equal([0u, 1u], initial.Select(batch => batch.PartitionId).Order());
+
+        cluster.LoseNextStoreReply = true;
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() =>
+            client.StoreOffsetAsync(Consumer.New(4), Stream, Topic, 0, 0, Token));
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        PolledMessages? delivered = null;
+        while (delivered is null)
+        {
+            try
+            {
+                var batch = await reader.NextAsync(timeout.Token);
+                if (batch.PartitionId == 1)
+                {
+                    delivered = batch;
+                }
+            }
+            catch (ReadException error) when (error.PartitionId == 0 && error.InnerException is VsrLaneBlockedException)
+            {
+            }
+        }
+
+        Assert.Equal([2ul, 3ul], delivered.Messages.Select(message => message.Header.Offset));
+    }
+
+    private sealed class DelegateAssignmentProvider(Func<IReadOnlyList<uint>> get) : IConsumerGroupAssignmentProvider
+    {
+        public ulong MetadataWatermark => 0;
+
+        public Task<IReadOnlyList<uint>> GetAssignedPartitionsAsync(Identifier streamId, Identifier topicId,
+            Identifier groupId, bool resync, CancellationToken token = default)
+        {
+            return Task.FromResult(get());
+        }
+    }
+
+    [Fact]
+    public async Task given_on_read_when_closing_after_partial_catch_up_should_rewind_to_last_delivered_offset()
+    {
+        ulong? stored = null;
+        var loseNext = true;
+        var client = new Mock<IIggyClient>();
+        client.Setup(instance => instance.PollMessagesAsync(Stream, Topic, 1, It.IsAny<Consumer>(),
+                It.IsAny<PollingStrategy>(), It.IsAny<PollOptions>(), It.IsAny<CancellationToken>()))
+            .Returns<Identifier, Identifier, uint, Consumer, PollingStrategy, PollOptions, CancellationToken>(
+                (_, _, _, _, strategy, options, _) =>
+                {
+                    var commits = options.Commit.Mode == CommitMode.OnRead;
+                    if (commits)
+                    {
+                        if (stored is null)
+                        {
+                            stored = 1;
+                            return Task.FromResult(Served(0));
+                        }
+
+                        if (loseNext)
+                        {
+                            loseNext = false;
+                            stored = 5;
+                            return Task.FromException<PolledMessages>(new VsrFetchProgressUncertainException(7));
+                        }
+
+                        return Task.FromResult(new PolledMessages
+                        {
+                            PartitionId = 1,
+                            CurrentOffset = 5,
+                            Context = ReaderCluster.Served,
+                            Messages = []
+                        });
+                    }
+
+                    return Task.FromResult(Served(strategy.Value));
+                });
+        client.Setup(instance => instance.StoreOffsetAsync(It.IsAny<Consumer>(), Stream, Topic, It.IsAny<ulong>(),
+                1, It.IsAny<PartitionContext>(), It.IsAny<CancellationToken>()))
+            .Returns<Consumer, Identifier, Identifier, ulong, uint, PartitionContext, CancellationToken>(
+                (_, _, _, offset, _, _, _) =>
+                {
+                    stored = offset;
+                    return Task.CompletedTask;
+                });
+
+        var reader = await client.Object.Reader(Stream, Topic, Consumer.New(4)).WithPartitions(1)
+            .WithStart(PollingStrategy.Offset(0))
+            .WithOptions(new PollOptions
+            {
+                Count = 2,
+                MaxWait = TimeSpan.FromMilliseconds(50),
+                Commit = CommitPolicy.OnRead
+            })
+            .WithRetryInterval(RetryInterval).BuildAsync(Token);
+
+        var first = await reader.NextAsync(Token);
+        Assert.Equal([0ul, 1ul], first.Messages.Select(message => message.Header.Offset));
+        var partialCatchUp = await reader.NextAsync(Token);
+        Assert.Equal([2ul, 3ul], partialCatchUp.Messages.Select(message => message.Header.Offset));
+
+        await reader.CloseAsync(Token);
+
+        Assert.Equal(3ul, stored);
+    }
+
+    [Fact]
+    public async Task given_on_read_when_stopped_after_complete_catch_up_should_report_real_error_instead_of_14010()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 8 };
+        using var client = await cluster.ConnectAsync();
+        await using var reader = await Reader(client, CommitPolicy.OnRead, 1)
+            .WithStart(PollingStrategy.Offset(0)).BuildAsync(Token);
+
+        Assert.Equal([0ul, 1ul], (await reader.NextAsync(Token)).Messages.Select(message => message.Header.Offset));
+        cluster.LoseNextCommittingRead = true;
+        Assert.Equal([2ul, 3ul], (await reader.NextAsync(Token)).Messages.Select(message => message.Header.Offset));
+        Assert.Equal([4ul, 5ul], (await reader.NextAsync(Token)).Messages.Select(message => message.Header.Offset));
+
+        cluster.HistoryRefused.Add(1);
+        var error = await NextErrorAsync(reader);
+
+        var inner = Assert.IsAssignableFrom<IggyInvalidStatusCodeException>(error.InnerException);
+        Assert.Equal(VsrError.HISTORY_UNAVAILABLE, inner.StatusCode);
+        Assert.True(error.StopsPartition);
+        Assert.Null(error.Lost);
     }
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;

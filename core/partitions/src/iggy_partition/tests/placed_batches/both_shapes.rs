@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::super::retention::seed_consumer_offset;
 use super::*;
 use iggy_common::PollingStrategy;
 use std::collections::BTreeSet;
@@ -742,10 +743,7 @@ async fn long_term_primary_with_a_stalled_consumer() -> (
             .unwrap();
         Box::pin(commit_long_term_request(&mut partition, command, false)).await;
     }
-    partition.consumer_offsets.borrow_mut().insert(
-        1,
-        ConsumerOffset::new(ConsumerKind::Consumer, 1, 0, String::new()),
-    );
+    seed_consumer_offset(&partition, 1, 0);
     (directory, partition, whole)
 }
 

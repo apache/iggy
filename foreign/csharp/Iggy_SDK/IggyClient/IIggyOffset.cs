@@ -46,6 +46,10 @@ public interface IIggyOffset
     /// </param>
     /// <param name="token">The cancellation token to cancel the operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
+    /// <exception cref="VsrRequestOutcomeUnknownException">
+    ///     Thrown when the offset write may have committed on the server (for example on a lost reply, HTTP 500/502/504,
+    ///     or in-flight cancellation).
+    /// </exception>
     Task StoreOffsetAsync(Consumer consumer, Identifier streamId, Identifier topicId, ulong offset, uint? partitionId,
         CancellationToken token = default);
 
@@ -62,6 +66,10 @@ public interface IIggyOffset
     /// <param name="context">The <see cref="PolledMessages.Context" /> of the poll that delivered the offset.</param>
     /// <param name="token">The cancellation token to cancel the operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
+    /// <exception cref="VsrRequestOutcomeUnknownException">
+    ///     Thrown when the offset write may have committed on the server (for example on a lost reply, HTTP 500/502/504,
+    ///     or in-flight cancellation).
+    /// </exception>
     Task StoreOffsetAsync(Consumer consumer, Identifier streamId, Identifier topicId, ulong offset, uint partitionId,
         PartitionContext context, CancellationToken token = default);
 
