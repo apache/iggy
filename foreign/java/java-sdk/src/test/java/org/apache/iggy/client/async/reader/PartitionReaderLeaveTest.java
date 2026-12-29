@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
@@ -230,6 +231,35 @@ class PartitionReaderLeaveTest {
             closeGroupReader(reader, transport);
         }
         assertLastStoredOffset(reader::lastStoredOffset, transport);
+    }
+
+    @Test
+    void shouldSendOnlyOneCloseStoreWhenCloseStartsBeforeScheduledFlushRetry() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, auto(CommitEvery.messages(1000), CommitAfter.MARKED));
+        try {
+            Checkpoint delivered = deliver(transport, reader);
+            leave(transport, reader);
+            transport.storeFailures.add(serverError(IggyErrorCode.TRANSIENT_NOT_ACCEPTED));
+
+            reader.mark(delivered).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            await(() -> transport.sent.size() == 1);
+
+            CompletableFuture<Void> holdCloseStore = new CompletableFuture<>();
+            transport.storeReply = holdCloseStore;
+            CompletableFuture<Void> closing = reader.closeAsync();
+            await(() -> transport.sent.size() == 2);
+            ((ScheduledExecutorService) loop(reader))
+                    .schedule(() -> holdCloseStore.complete(null), RETRY_INTERVAL.toNanos(), TimeUnit.NANOSECONDS);
+            closing.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(transport.sent)
+                    .as("initial failed store plus exactly one close store")
+                    .containsExactly(new Store(1, 1), new Store(1, 1));
+        } finally {
+            transport.storeReply.complete(null);
+            closeGroupReader(reader, transport);
+        }
     }
 
     @Test
@@ -454,6 +484,33 @@ class PartitionReaderLeaveTest {
         closed.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(transport.membership).containsExactly("join", "leave");
         assertLastStoredOffset(reader::lastStoredOffset, transport);
+    }
+
+    @Test
+    void shouldWaitForInFlightManualCommitGateBeforeSendingLeaveOnClose() throws Exception {
+        FakeTransport transport = new FakeTransport(true);
+        PartitionReader reader = member(transport, MANUAL);
+        try {
+            Checkpoint delivered = deliver(transport, reader);
+            transport.storeReply = new CompletableFuture<>();
+            CompletableFuture<Void> commit = reader.commit(delivered);
+            await(() -> !transport.sent.isEmpty());
+
+            CompletableFuture<Void> closing = reader.closeAsync();
+            TimeUnit.MILLISECONDS.sleep(50);
+            assertThat(transport.membership)
+                    .as("leave must wait until in-flight commit gate settles")
+                    .containsExactly("join");
+
+            transport.storeReply.complete(null);
+            commit.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            closing.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            assertThat(transport.membership).containsExactly("join", "leave");
+            assertThat(transport.stores).containsExactly(new Store(1, 1));
+        } finally {
+            transport.storeReply.complete(null);
+            closeGroupReader(reader, transport);
+        }
     }
 
     private static PollOptions auto(CommitEvery every, CommitAfter after) {

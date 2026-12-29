@@ -211,7 +211,7 @@ public sealed class ConsumerOnReaderTests
             Assert.Same(failure, await Assert.ThrowsAsync<ApplicationException>(() => consuming));
         }
 
-        Assert.Equal(1ul, (await ReceiveAsync(consumer, 1))[0].CurrentOffset);
+        Assert.Equal(0ul, (await ReceiveAsync(consumer, 1))[0].CurrentOffset);
     }
 
     [Fact]
@@ -341,7 +341,7 @@ public sealed class ConsumerOnReaderTests
             return Task.FromException(failure);
         }, Token));
         Assert.Same(failure, error);
-        Assert.Equal(2ul, (await ReceiveAsync(consumer, 1))[0].CurrentOffset);
+        Assert.Equal(1ul, (await ReceiveAsync(consumer, 1))[0].CurrentOffset);
     }
 
     [Fact]
@@ -896,6 +896,202 @@ public sealed class ConsumerOnReaderTests
         foreach (var message in received)
         {
             message.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(CommitMode.Auto, CommitAfter.Processing)]
+    [InlineData(CommitMode.Auto, CommitAfter.Marked)]
+    [InlineData(CommitMode.Manual, CommitAfter.Processing)]
+    public async Task given_a_failing_handler_when_consuming_again_should_redeliver_the_failed_message(
+        CommitMode mode, CommitAfter after)
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6 };
+        using var client = await cluster.ConnectAsync();
+        var commit = mode == CommitMode.Manual
+            ? CommitPolicy.Manual
+            : CommitPolicy.Auto(new AutoCommit { Interval = TimeSpan.FromHours(1), After = after });
+        await using var consumer = await StartAsync(client, commit, 1);
+
+        var failedOnce = false;
+        var seen = new List<ulong>();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => consumer.ConsumeAsync((message, _) =>
+        {
+            seen.Add(message.CurrentOffset);
+            if (message.CurrentOffset == 1 && !failedOnce)
+            {
+                failedOnce = true;
+                return Task.FromException(new InvalidOperationException("transient handler error"));
+            }
+
+            return Task.CompletedTask;
+        }, Token));
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        await consumer.ConsumeAsync((message, _) =>
+        {
+            seen.Add(message.CurrentOffset);
+            if (message.CurrentOffset >= 2)
+            {
+                stop.Cancel();
+            }
+
+            return Task.CompletedTask;
+        }, stop.Token);
+
+        Assert.Equal([0ul, 1ul, 1ul, 2ul], seen);
+    }
+
+    [Fact]
+    public async Task given_shutdown_during_init_join_when_join_finishes_should_leave_group_and_throw_disposed()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 4, Assignment = [1], HoldJoins = true };
+        using var client = await cluster.ConnectAsync();
+
+        var consumer = new IggyConsumer(client, new IggyConsumerConfig
+        {
+            StreamId = Stream,
+            TopicId = Topic,
+            Consumer = Consumer.Group("readers"),
+            PollOptions = new PollOptions { MaxWait = TimeSpan.FromMilliseconds(50), Commit = CommitPolicy.Manual },
+            RetryInterval = RetryInterval
+        }, NullLoggerFactory.Instance);
+
+        var init = consumer.InitAsync(Token);
+        await UntilAsync(() => cluster.HeldJoins == 1);
+
+        var shutdown = consumer.ShutdownAsync(Token);
+        Assert.False(shutdown.IsCompleted);
+        cluster.HoldJoins = false;
+        await cluster.ReleaseHeldJoinsAsync();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => init.WaitAsync(PromptLimit, Token));
+        await shutdown.WaitAsync(PromptLimit, Token);
+        Assert.Equal(1, cluster.Leaves);
+    }
+
+    [Fact]
+    public async Task given_a_consume_handler_when_calling_shutdown_under_auto_processing_should_store_handled_message_offset()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 4 };
+        using var client = await cluster.ConnectAsync();
+        var commit = CommitPolicy.Auto(new AutoCommit
+        {
+            Interval = TimeSpan.FromHours(1),
+            After = CommitAfter.Processing
+        });
+        await using var consumer = await StartAsync(client, commit, 1);
+
+        await consumer.ConsumeAsync(async (message, _) =>
+        {
+            if (message.CurrentOffset == 0)
+            {
+                await consumer.ShutdownAsync(Token);
+            }
+        }, Token);
+
+        Assert.True(cluster.Stored.TryGetValue(1, out var stored));
+        Assert.Equal(0ul, stored);
+    }
+
+    [Fact]
+    public async Task given_background_task_spawned_by_handler_when_it_calls_shutdown_later_should_wait_for_active_handler()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 6 };
+        using var client = await cluster.ConnectAsync();
+        await using var consumer = await StartAsync(client, CommitPolicy.Manual, 1);
+
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondFinished = 0;
+        var startedShutdown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? spawnedShutdown = null;
+
+        var consume = consumer.ConsumeAsync(async (message, _) =>
+        {
+            if (message.CurrentOffset == 0)
+            {
+                spawnedShutdown = Task.Run(async () =>
+                {
+                    await secondStarted.Task.WaitAsync(PromptLimit, Token);
+                    var shutdown = consumer.ShutdownAsync(Token);
+                    startedShutdown.SetResult();
+                    await shutdown;
+                    Assert.Equal(1, Volatile.Read(ref secondFinished));
+                }, Token);
+                return;
+            }
+
+            if (message.CurrentOffset == 1)
+            {
+                secondStarted.TrySetResult();
+                await releaseSecond.Task.WaitAsync(PromptLimit, Token);
+                Volatile.Write(ref secondFinished, 1);
+            }
+        }, Token);
+
+        await secondStarted.Task.WaitAsync(PromptLimit, Token);
+        await startedShutdown.Task.WaitAsync(PromptLimit, Token);
+        Assert.NotNull(spawnedShutdown);
+        Assert.False(spawnedShutdown.IsCompleted);
+
+        releaseSecond.SetResult();
+        await Task.WhenAll(consume, spawnedShutdown).WaitAsync(PromptLimit, Token);
+    }
+
+    [Fact]
+    public async Task given_receive_under_auto_processing_when_shutdown_runs_concurrently_should_never_throw_null_reference()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 200 };
+        using var client = await cluster.ConnectAsync();
+        var commit = CommitPolicy.Auto(new AutoCommit
+        {
+            Interval = TimeSpan.FromHours(1),
+            After = CommitAfter.Processing
+        });
+
+        for (var iteration = 0; iteration < 30; iteration++)
+        {
+            await using var consumer = await StartAsync(client, commit, 1);
+            await using var messages = consumer.ReceiveAsync(Token).GetAsyncEnumerator(Token);
+            Assert.True(await messages.MoveNextAsync().AsTask().WaitAsync(PromptLimit, Token));
+            var handed = messages.Current.CurrentOffset;
+            var move = Task.Run(async () => await messages.MoveNextAsync(), Token);
+            var shutdown = consumer.ShutdownAsync(Token);
+            await Task.WhenAll(move, shutdown).WaitAsync(PromptLimit, Token);
+            Assert.Equal(await move ? messages.Current.CurrentOffset : handed, cluster.Stored[1]);
+        }
+    }
+
+    [Fact]
+    public async Task given_consume_when_shutdown_runs_concurrently_should_never_run_handler_after_shutdown_returns()
+    {
+        using var cluster = new ReaderCluster(1) { Limit = 200 };
+        using var client = await cluster.ConnectAsync();
+
+        for (var iteration = 0; iteration < 30; iteration++)
+        {
+            var consumer = await StartAsync(client, CommitPolicy.Manual, 1);
+            var shutdownReturned = 0;
+            var startedAfterShutdown = 0;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var consumeTask = consumer.ConsumeAsync(async (_, _) =>
+            {
+                if (Volatile.Read(ref shutdownReturned) != 0)
+                {
+                    Volatile.Write(ref startedAfterShutdown, 1);
+                }
+
+                entered.TrySetResult();
+                await Task.Yield();
+            }, Token);
+
+            await entered.Task.WaitAsync(PromptLimit, Token);
+            await consumer.ShutdownAsync(Token);
+            Volatile.Write(ref shutdownReturned, 1);
+            await consumeTask.WaitAsync(PromptLimit, Token);
+
+            Assert.Equal(0, Volatile.Read(ref startedAfterShutdown));
         }
     }
 

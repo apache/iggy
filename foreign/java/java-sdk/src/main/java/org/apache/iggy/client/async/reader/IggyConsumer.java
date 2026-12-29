@@ -20,6 +20,8 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.exception.IggyClientException;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.AutoCommit;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.CommitAfter;
@@ -34,10 +36,14 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Reads one message at a time from a {@link PartitionReader}: a standalone consumer over its partitions, or a
@@ -67,10 +73,12 @@ public final class IggyConsumer {
     private final Map<Long, Parked> parked = new HashMap<>();
     private long seeks;
     private ReceivedMessage uncounted;
-    private CompletableFuture<ReceivedMessage> waiting;
+    private Pending<ReceivedMessage> waiting;
     // The wait of an IggyGeoConsumer for a held message, which hands nothing over.
-    private CompletableFuture<Void> arrival;
+    private Pending<Void> arrival;
     private CompletableFuture<PartitionReader.Entry> reading;
+    // A read error that arrived after the active waiter was cancelled, timed out, or completed externally.
+    private Throwable pendingError;
     private boolean waitingProcesses;
     private volatile boolean stopping;
     private CompletableFuture<Void> loop = CompletableFuture.completedFuture(null);
@@ -87,22 +95,41 @@ public final class IggyConsumer {
 
     /**
      * The next message. Fails with a {@link ReadException} for an error of a read, after which the consumer goes on.
+     *
+     * <p>Cancelling, timing out (for example with {@link CompletableFuture#orTimeout}), or completing the returned
+     * future externally before a result is claimed leaves any unread message or read error in the consumer for the
+     * next call and stops an idle read. Once the consumer claims a result, a timeout leaves it intact and
+     * {@link CompletableFuture#cancel} returns {@code false}. In the narrow window between that claim and the handover
+     * completion, {@code cancel()} and external completion return {@code false} while {@code isDone()} is still
+     * {@code false}.
      */
-    public synchronized CompletableFuture<ReceivedMessage> next() {
-        countUncounted();
-        return take(true);
+    public CompletableFuture<ReceivedMessage> next() {
+        Handover handover;
+        Pending<ReceivedMessage> result;
+        synchronized (this) {
+            countUncounted();
+            result = new Pending<>();
+            waiting = result;
+            waitingProcesses = true;
+            handover = resumeTakeLocked();
+        }
+        handover.run();
+        return result;
     }
 
     /**
      * Runs {@code handler} on each message, one after another, until {@link #shutdown()} or the first failure of a
-     * handler or a read.
+     * handler or a read. A sign-in {@link ReadException} caused by {@link IggyErrorCode#UNAUTHENTICATED} (40) is
+     * non-fatal: the loop keeps running so the reader resumes reading by itself after the next login.
      *
      * @return a future that ends with the shutdown, or fails with the first error
      */
-    public synchronized CompletableFuture<Void> consume(Function<ReceivedMessage, CompletableFuture<Void>> handler) {
-        countUncounted();
+    public CompletableFuture<Void> consume(Function<ReceivedMessage, CompletableFuture<Void>> handler) {
         CompletableFuture<Void> done = new CompletableFuture<>();
-        loop = done;
+        synchronized (this) {
+            countUncounted();
+            loop = done;
+        }
         step(handler, done);
         return done;
     }
@@ -114,11 +141,13 @@ public final class IggyConsumer {
      */
     synchronized Optional<ReceivedMessage> poll() {
         countUncounted();
-        dropUndeliverable();
-        if (stopping || held.isEmpty()) {
+        if (stopping) {
             return Optional.empty();
         }
-        ReceivedMessage message = handOver(held.peekFirst());
+        ReceivedMessage message = takeHeld();
+        if (message == null) {
+            return Optional.empty();
+        }
         if (after == CommitAfter.PROCESSING) {
             uncounted = message;
         }
@@ -127,23 +156,17 @@ public final class IggyConsumer {
 
     /**
      * Completes once the consumer holds a message for {@link #poll()}, and fails with the error of a read. It hands
-     * nothing over, and a cancel leaves the batch of its read in the reader.
+     * nothing over, and a cancel or timeout leaves the batch of its read in the reader.
      */
-    synchronized CompletableFuture<Void> awaitHeld() {
-        CompletableFuture<Void> result = new CompletableFuture<>() {
-            @Override
-            public boolean cancel(boolean mayInterruptIfRunning) {
-                synchronized (IggyConsumer.this) {
-                    boolean cancelled = super.cancel(mayInterruptIfRunning);
-                    if (cancelled && arrival == this && reading != null && (waiting == null || waiting.isDone())) {
-                        reading.cancel(false);
-                    }
-                    return cancelled;
-                }
-            }
-        };
-        arrival = result;
-        resumeArrival();
+    CompletableFuture<Void> awaitHeld() {
+        Handover handover;
+        Pending<Void> result;
+        synchronized (this) {
+            result = new Pending<>();
+            arrival = result;
+            handover = resumeArrivalLocked();
+        }
+        handover.run();
         return result;
     }
 
@@ -205,14 +228,28 @@ public final class IggyConsumer {
     public CompletableFuture<Void> shutdown() {
         stopping = true;
         CompletableFuture<Void> running;
+        Pending<ReceivedMessage> abandonedWaiting = null;
+        Pending<Void> abandonedArrival = null;
         synchronized (this) {
-            if (waiting != null && !waiting.isDone()) {
-                waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
+            if (waiting != null && !waiting.claimed) {
+                waiting.claimed = true;
+                abandonedWaiting = waiting;
+                waiting = null;
             }
-            if (arrival != null && !arrival.isDone()) {
-                arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
+            if (arrival != null && !arrival.claimed) {
+                arrival.claimed = true;
+                abandonedArrival = arrival;
+                arrival = null;
             }
+            pendingError = null;
             running = loop;
+        }
+        IggyClientException shutDown = new IggyClientException("The consumer is shut down");
+        if (abandonedWaiting != null) {
+            abandonedWaiting.deliver(null, shutDown);
+        }
+        if (abandonedArrival != null) {
+            abandonedArrival.deliver(null, shutDown);
         }
         CompletableFuture<Void> result = new CompletableFuture<>();
         running.handle((ignored, error) -> null)
@@ -257,85 +294,107 @@ public final class IggyConsumer {
     }
 
     private CompletableFuture<Void> handleNext(Function<ReceivedMessage, CompletableFuture<Void>> handler) {
-        CompletableFuture<ReceivedMessage> taken;
+        Handover handover;
+        Pending<ReceivedMessage> taken;
         synchronized (this) {
-            taken = take(false);
+            taken = new Pending<>();
+            waiting = taken;
+            waitingProcesses = false;
+            handover = resumeTakeLocked();
         }
-        return taken.thenCompose(message -> {
-            CompletableFuture<Void> handled;
-            try {
-                handled = handler.apply(message);
-            } catch (RuntimeException failure) {
-                handled = CompletableFuture.failedFuture(failure);
-            }
-            return handled.thenCompose(ignored -> after == CommitAfter.PROCESSING
-                    ? reader.countDelivered(message.checkpoint(), 1, message.endsBatch())
-                    : CompletableFuture.completedFuture(null));
-        });
+        handover.run();
+        return taken.handle((message, readError) -> {
+                    if (readError != null) {
+                        Throwable cause = unwrap(readError);
+                        if (isSignInReadError(cause)) {
+                            return CompletableFuture.<Void>completedFuture(null);
+                        }
+                        return CompletableFuture.<Void>failedFuture(cause);
+                    }
+                    CompletableFuture<Void> handled;
+                    try {
+                        handled = handler.apply(message);
+                    } catch (RuntimeException failure) {
+                        handled = CompletableFuture.failedFuture(failure);
+                    }
+                    return handled.thenCompose(ignored -> after == CommitAfter.PROCESSING
+                            ? reader.countDelivered(message.checkpoint(), 1, message.endsBatch())
+                            : CompletableFuture.completedFuture(null));
+                })
+                .thenCompose(Function.identity());
+    }
+
+    private static boolean isSignInReadError(Throwable error) {
+        return error instanceof ReadException readError
+                && readError.getCause() instanceof IggyServerException server
+                && server.getRawErrorCode() == IggyErrorCode.UNAUTHENTICATED.getCode();
     }
 
     private static Throwable unwrap(Throwable error) {
         return error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
     }
 
-    /** Hands the next held message over, or takes the next batch from the reader first. */
-    private CompletableFuture<ReceivedMessage> take(boolean processing) {
-        CompletableFuture<ReceivedMessage> result = new CompletableFuture<>() {
-            @Override
-            public boolean cancel(boolean mayInterruptIfRunning) {
-                synchronized (IggyConsumer.this) {
-                    boolean cancelled = super.cancel(mayInterruptIfRunning);
-                    if (cancelled && waiting == this && reading != null) {
-                        reading.cancel(false);
-                    }
-                    return cancelled;
-                }
-            }
-        };
-        waiting = result;
-        waitingProcesses = processing;
-        resumeTake();
-        return result;
-    }
-
-    private void resumeTake() {
-        if (waiting == null || waiting.isDone()) {
-            return;
+    private Handover resumeTakeLocked() {
+        if (waiting == null || waiting.claimed) {
+            return Handover.NONE;
         }
         if (stopping) {
-            waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
-            return;
+            Pending<ReceivedMessage> result = claimWaiting();
+            return Handover.of(result, null, new IggyClientException("The consumer is shut down"));
         }
-        dropUndeliverable();
-        if (!held.isEmpty()) {
-            CompletableFuture<ReceivedMessage> result = waiting;
-            waiting = null;
-            ReceivedMessage message = handOver(held.peekFirst());
+        ReceivedMessage message = takeHeld();
+        if (message != null) {
+            Pending<ReceivedMessage> result = claimWaiting();
             if (waitingProcesses && after == CommitAfter.PROCESSING) {
                 uncounted = message;
             }
-            result.complete(message);
-            return;
+            return Handover.of(result, message, null);
+        }
+        if (pendingError != null) {
+            Pending<ReceivedMessage> result = claimWaiting();
+            Throwable error = pendingError;
+            pendingError = null;
+            return Handover.of(result, null, error);
         }
         read();
+        return Handover.NONE;
     }
 
-    private void resumeArrival() {
-        if (arrival == null || arrival.isDone()) {
-            return;
+    private Handover resumeArrivalLocked() {
+        if (arrival == null || arrival.claimed) {
+            return Handover.NONE;
         }
         if (stopping) {
-            arrival.completeExceptionally(new IggyClientException("The consumer is shut down"));
-            return;
+            Pending<Void> ready = claimArrival();
+            return Handover.of(ready, null, new IggyClientException("The consumer is shut down"));
         }
         dropUndeliverable();
         if (!held.isEmpty()) {
-            CompletableFuture<Void> ready = arrival;
-            arrival = null;
-            ready.complete(null);
-            return;
+            Pending<Void> ready = claimArrival();
+            return Handover.of(ready, null, null);
+        }
+        if (pendingError != null) {
+            Pending<Void> ready = claimArrival();
+            Throwable error = pendingError;
+            pendingError = null;
+            return Handover.of(ready, null, error);
         }
         read();
+        return Handover.NONE;
+    }
+
+    private Pending<ReceivedMessage> claimWaiting() {
+        Pending<ReceivedMessage> result = waiting;
+        result.claimed = true;
+        waiting = null;
+        return result;
+    }
+
+    private Pending<Void> claimArrival() {
+        Pending<Void> ready = arrival;
+        ready.claimed = true;
+        arrival = null;
+        return ready;
     }
 
     private void read() {
@@ -363,48 +422,95 @@ public final class IggyConsumer {
     }
 
     /** The reader hands a batch of a sought partition over before it applies the seek, so the batch waits for it. */
-    private synchronized void receiveBatch(PartitionReader.Entry next, Throwable error) {
-        reading = null;
-        if (error != null) {
-            if (waiting != null) {
-                waiting.completeExceptionally(unwrap(error));
+    @SuppressWarnings("checkstyle:CyclomaticComplexity")
+    private void receiveBatch(PartitionReader.Entry next, Throwable error) {
+        Handover takeHandover = Handover.NONE;
+        Handover arrivalHandover = Handover.NONE;
+        synchronized (this) {
+            reading = null;
+            if (error != null) {
+                Throwable cause = unwrap(error);
+                if (waiting != null && !waiting.claimed) {
+                    takeHandover = Handover.of(claimWaiting(), null, cause);
+                }
+                if (arrival != null && !arrival.claimed) {
+                    arrivalHandover = Handover.of(claimArrival(), null, cause);
+                }
+                if (takeHandover == Handover.NONE
+                        && arrivalHandover == Handover.NONE
+                        && !stopping
+                        && !(cause instanceof CancellationException)
+                        && pendingError == null) {
+                    pendingError = cause;
+                }
+            } else {
+                Parked kept = parked.get(next.partition());
+                if (kept != null) {
+                    kept.batches().add(new Held(next));
+                } else {
+                    held.addLast(new Held(next));
+                }
+                takeHandover = resumeTakeLocked();
+                arrivalHandover = resumeArrivalLocked();
             }
-            if (arrival != null) {
-                arrival.completeExceptionally(unwrap(error));
-            }
-            return;
         }
-        Parked kept = parked.get(next.partition());
-        if (kept != null) {
-            kept.batches().add(new Held(next));
-        } else {
-            held.addLast(new Held(next));
-        }
-        resumeTake();
-        resumeArrival();
+        takeHandover.run();
+        arrivalHandover.run();
     }
 
-    private synchronized void applied(long partitionId, long seek, boolean moved) {
-        Parked kept = parked.get(partitionId);
-        if (kept == null) {
-            return;
+    private void applied(long partitionId, long seek, boolean moved) {
+        Handover takeHandover = Handover.NONE;
+        Handover arrivalHandover = Handover.NONE;
+        synchronized (this) {
+            Parked kept = parked.get(partitionId);
+            if (kept == null) {
+                return;
+            }
+            if (moved) {
+                kept.batches().clear();
+            }
+            // A later seek of the partition decides what the batches before it become.
+            if (kept.seek() == seek) {
+                parked.remove(partitionId);
+                held.addAll(kept.batches());
+                takeHandover = resumeTakeLocked();
+                arrivalHandover = resumeArrivalLocked();
+            }
         }
-        if (moved) {
-            kept.batches().clear();
-        }
-        // A later seek of the partition decides what the batches before it become.
-        if (kept.seek() == seek) {
-            parked.remove(partitionId);
-            held.addAll(kept.batches());
-            resumeTake();
-            resumeArrival();
-        }
+        takeHandover.run();
+        arrivalHandover.run();
     }
 
-    private ReceivedMessage handOver(Held next) {
-        int at = next.index++;
+    private ReceivedMessage takeHeld() {
+        while (!held.isEmpty()) {
+            Held next = held.peekFirst();
+            if (next.index >= next.batch.messages().size()) {
+                held.pollFirst();
+                continue;
+            }
+            ReceivedMessage message = tryHandOver(next);
+            if (message != null) {
+                return message;
+            }
+            held.pollFirst();
+        }
+        return null;
+    }
+
+    private ReceivedMessage tryHandOver(Held next) {
+        int at = next.index;
         PolledMessages batch = next.batch;
         Checkpoint checkpoint = batch.checkpointAt(at).orElseThrow();
+        if (!reader.commitsOnRead()) {
+            if (!next.deliveryResolved) {
+                next.delivery = reader.deliveryFor(batch.partitionId(), next.generation);
+                next.deliveryResolved = true;
+            }
+            if (next.delivery == null || !next.delivery.claim(checkpoint.offset(), checkpoint)) {
+                return null;
+            }
+        }
+        next.index = at + 1;
         ReceivedMessage message = new ReceivedMessage(
                 batch.partitionId(),
                 batch.messages().get(at),
@@ -426,10 +532,114 @@ public final class IggyConsumer {
         }
     }
 
+    /**
+     * The future of {@link #next()} or {@link #awaitHeld()}. Once the consumer claims it for a handover, a later
+     * timeout cannot replace the result. Before that claim, the external call takes it back and
+     * cancels an idle read.
+     */
+    private final class Pending<T> extends CompletableFuture<T> {
+        // Guarded by IggyConsumer.this.
+        private boolean claimed;
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return release() && super.cancel(mayInterruptIfRunning);
+        }
+
+        @Override
+        public boolean complete(T value) {
+            return release() && super.complete(value);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable error) {
+            Objects.requireNonNull(error);
+            return release() && super.completeExceptionally(error);
+        }
+
+        @Override
+        public CompletableFuture<T> completeAsync(Supplier<? extends T> supplier) {
+            return completeAsync(supplier, defaultExecutor());
+        }
+
+        @Override
+        public CompletableFuture<T> completeAsync(Supplier<? extends T> supplier, Executor executor) {
+            Objects.requireNonNull(supplier);
+            CompletableFuture.supplyAsync(() -> isDone() ? null : supplier.get(), executor)
+                    .whenComplete((value, error) -> {
+                        if (error == null) {
+                            complete(value);
+                        } else {
+                            completeExceptionally(error);
+                        }
+                    });
+            return this;
+        }
+
+        @Override
+        public void obtrudeValue(T value) {
+            if (isDone() || release()) {
+                super.obtrudeValue(value);
+            }
+        }
+
+        @Override
+        public void obtrudeException(Throwable error) {
+            Objects.requireNonNull(error);
+            if (isDone() || release()) {
+                super.obtrudeException(error);
+            }
+        }
+
+        private boolean release() {
+            CompletableFuture<PartitionReader.Entry> toCancel = null;
+            synchronized (IggyConsumer.this) {
+                if (claimed) {
+                    return false;
+                }
+                claimed = true;
+                if (waiting == this) {
+                    waiting = null;
+                }
+                if (arrival == this) {
+                    arrival = null;
+                }
+                if (reading != null && waiting == null && arrival == null) {
+                    toCancel = reading;
+                }
+            }
+            if (toCancel != null) {
+                toCancel.cancel(false);
+            }
+            return true;
+        }
+
+        private void deliver(T value, Throwable error) {
+            if (error == null) {
+                super.complete(value);
+            } else {
+                super.completeExceptionally(error);
+            }
+        }
+    }
+
+    /** The completion of a claimed future, run after the consumer monitor is released. */
+    private interface Handover {
+        Handover NONE = () -> {};
+
+        void run();
+
+        static <T> Handover of(Pending<T> future, T value, Throwable error) {
+            return () -> future.deliver(value, error);
+        }
+    }
+
     /** A batch, the generation that read it, and the index of its next message to hand over. */
     private static final class Held {
         private final PolledMessages batch;
         private final long generation;
+        private PartitionReader.PartitionDelivery delivery;
+        private boolean deliveryResolved;
         private int index;
 
         private Held(PartitionReader.Entry entry) {

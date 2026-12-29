@@ -45,6 +45,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientEndpointFailoverTest.FIRST_PASSWORD;
 import static org.apache.iggy.client.async.tcp.AsyncIggyTcpClientEndpointFailoverTest.RECOVERY;
@@ -122,6 +123,243 @@ class AsyncIggyTcpClientCredentialChangeTest {
             }
             server.get(5, TimeUnit.SECONDS);
         }
+    }
+
+    @ParameterizedTest(name = "byName={0}")
+    @ValueSource(booleans = {true, false})
+    void shouldUseNewPasswordOnConfiguredLoginAfterSelfPasswordChangeInTokenSession(boolean byName) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            List<String> logins = new CopyOnWriteArrayList<>();
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    logins.add(request.bodyAsText());
+                    return Response.success(OPERATION_REGISTER, registerBody(logins.size()));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(1L, "configured-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                if (request.operation() == OPERATION_LOGOUT) {
+                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+                UserId target = byName ? UserId.of("configured-user") : UserId.of(1L);
+                client.users()
+                        .changePassword(target, "configured-password", "new-password")
+                        .get(5, TimeUnit.SECONDS);
+                client.users().logout().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                assertThat(logins).hasSize(2);
+                assertThat(logins.get(1))
+                        .contains("configured-user")
+                        .contains("new-password")
+                        .doesNotContain("configured-password");
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotCacheUserIdAsNonMatchingWhenGetUserFailsDuringTokenSessionPasswordChange() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            List<String> logins = new CopyOnWriteArrayList<>();
+            AtomicInteger getUserCalls = new AtomicInteger();
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    logins.add(request.bodyAsText());
+                    return Response.success(OPERATION_REGISTER, registerBody(logins.size()));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    if (getUserCalls.incrementAndGet() == 1) {
+                        return Response.error(OPERATION_NON_REPLICATED, IggyErrorCode.ERROR.getCode());
+                    }
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(1L, "configured-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                if (request.operation() == OPERATION_LOGOUT) {
+                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+                // First changePassword sees a failing getUser; the ID must not be cached as non-matching.
+                client.users()
+                        .changePassword(UserId.of(1L), "configured-password", "first-password")
+                        .get(5, TimeUnit.SECONDS);
+                client.users()
+                        .changePassword(UserId.of(1L), "first-password", "second-password")
+                        .get(5, TimeUnit.SECONDS);
+                client.users().logout().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                assertThat(getUserCalls).hasValue(2);
+                assertThat(logins).hasSize(2);
+                assertThat(logins.get(1))
+                        .contains("configured-user")
+                        .contains("second-password")
+                        .doesNotContain("configured-password");
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepBuilderCredentialsWhenAnotherUsersPasswordChangesByIdInTokenSession() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            List<String> logins = new CopyOnWriteArrayList<>();
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    logins.add(request.bodyAsText());
+                    return Response.success(OPERATION_REGISTER, registerBody(logins.size()));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(OTHER_USER_ID, "other-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                if (request.operation() == OPERATION_LOGOUT) {
+                    return Response.success(OPERATION_LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+                client.users()
+                        .changePassword(UserId.of(OTHER_USER_ID), "configured-password", "other-new-password")
+                        .get(5, TimeUnit.SECONDS);
+                client.users().logout().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                assertThat(logins).hasSize(2);
+                assertThat(logins.get(1))
+                        .contains("configured-user")
+                        .contains("configured-password")
+                        .doesNotContain("other-new-password");
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldNotDelayPasswordChangeReplyForTokenSessionGetUserAndCacheUnknownUserId() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        CompletableFuture<Void> getUserArrived = new CompletableFuture<>();
+        CompletableFuture<Void> releaseGetUser = new CompletableFuture<>();
+        AtomicInteger getUserCalls = new AtomicInteger();
+        try (ServerSocket serverSocket = new ServerSocket(0, 4, loopback)) {
+            CompletableFuture<Void> server = serve(serverSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, singleNodeMetadata(serverSocket.getLocalPort()));
+                }
+                if (request.is(CommandCode.User.GET.getValue(), OPERATION_NON_REPLICATED)) {
+                    getUserCalls.incrementAndGet();
+                    getUserArrived.complete(null);
+                    releaseGetUser.join();
+                    return Response.success(OPERATION_NON_REPLICATED, userDetailsBody(OTHER_USER_ID, "other-user"));
+                }
+                if (request.operation() == CHANGE_PASSWORD_OPERATION) {
+                    return Response.committed(
+                            committedOperation(request.operation()),
+                            11,
+                            Unpooled.buffer().writeIntLE(0));
+                }
+                throw new IllegalStateException("Unexpected request: " + request);
+            });
+            AsyncIggyTcpClient client = client(serverSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.personalAccessTokens()
+                        .loginWithPersonalAccessToken("iggy-pat-token")
+                        .get(5, TimeUnit.SECONDS);
+
+                // changePassword must complete immediately without waiting on the held getUser lookup.
+                client.users()
+                        .changePassword(UserId.of(OTHER_USER_ID), "old", "new")
+                        .get(1, TimeUnit.SECONDS);
+                getUserArrived.get(5, TimeUnit.SECONDS);
+                releaseGetUser.complete(null);
+
+                // Wait for the background getUser cache entry, then verify a second changePassword sends no getUser.
+                client.users().getUser(UserId.of(OTHER_USER_ID)).get(5, TimeUnit.SECONDS);
+                int callsAfterExplicitGet = getUserCalls.get();
+                client.users()
+                        .changePassword(UserId.of(OTHER_USER_ID), "new", "newer")
+                        .get(5, TimeUnit.SECONDS);
+                client.system().getClusterMetadata().get(5, TimeUnit.SECONDS);
+                assertThat(getUserCalls)
+                        .as("non-matching user id lookup must be cached")
+                        .hasValue(callsAfterExplicitGet);
+            } finally {
+                releaseGetUser.complete(null);
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            server.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static io.netty.buffer.ByteBuf userDetailsBody(long userId, String username) {
+        byte[] nameBytes = username.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return Unpooled.buffer()
+                .writeIntLE((int) userId)
+                .writeLongLE(0L)
+                .writeByte(1)
+                .writeByte(nameBytes.length)
+                .writeBytes(nameBytes)
+                .writeIntLE(0)
+                .writeIntLE(0)
+                .writeIntLE(0);
     }
 
     /**

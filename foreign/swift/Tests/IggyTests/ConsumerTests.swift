@@ -21,20 +21,9 @@ import Testing
 
 @testable import Iggy
 
-private func signedInClient(_ server: FakeVSRServer, logger: Logger = testLogger, requestTimeout: Duration = .seconds(10)) async throws -> IggyClient {
-    var configuration = ClientConfiguration(address: server.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
-    configuration.reconnection = ReconnectionOptions(maxRetries: nil, interval: .milliseconds(20), reestablishAfter: .zero)
-    configuration.requestTimeout = requestTimeout
-    configuration.connectTimeout = .seconds(2)
-    configuration.heartbeatInterval = .seconds(60)
-    let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: logger)
-    try await client.connect()
-    return client
-}
-
 /// Keeps the level and the metadata of each record, for a test that checks
 /// what the reader logged.
-private struct RecordingLogHandler: LogHandler {
+struct RecordingLogHandler: LogHandler {
     let records: Locked<[(level: Logger.Level, metadata: Logger.Metadata)]>
     var metadata: Logger.Metadata = [:]
     var logLevel: Logger.Level = .trace
@@ -44,19 +33,15 @@ private struct RecordingLogHandler: LogHandler {
         set { metadata[key] = newValue }
     }
 
-    func log(level: Logger.Level, message: Logger.Message, metadata: Logger.Metadata?, source: String, file: String, function: String, line: UInt) {
-        let merged = self.metadata.merging(metadata ?? [:]) { $1 }
-        records.withLock { $0.append((level, merged)) }
+    func log(event: LogEvent) {
+        let merged = metadata.merging(event.metadata ?? [:]) { $1 }
+        records.withLock { $0.append((event.level, merged)) }
     }
-}
-
-private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
-    await server.requests.filter { $0.code == code.rawValue }
 }
 
 /// The strategy, count and auto-commit flag a poll carries before its
 /// options: `[kind:1][value:8][count:4][auto_commit:1]`.
-private func polledStrategy(_ request: FakeVSRServer.Request) -> (kind: UInt8, value: UInt64, count: UInt32, autoCommit: Bool) {
+func polledStrategy(_ request: FakeVSRServer.Request) -> (kind: UInt8, value: UInt64, count: UInt32, autoCommit: Bool) {
     let end = request.payload.count - FakeVSRServer.Request.deferredOptionsSize
     return (
         request.payload[end - 14], UInt64(littleEndianBytes: request.payload[end - 13..<end - 5]),
@@ -66,13 +51,13 @@ private func polledStrategy(_ request: FakeVSRServer.Request) -> (kind: UInt8, v
 }
 
 /// The offset a store ends with: `[partition:4][offset:8][ack:1]`.
-private func storedOffset(_ request: FakeVSRServer.Request) -> UInt64 {
+func storedOffset(_ request: FakeVSRServer.Request) -> UInt64 {
     let end = request.payload.count
     return UInt64(littleEndianBytes: request.payload[end - 9..<end - 1])
 }
 
 /// The partition of a store, before its offset.
-private func storedPartition(_ request: FakeVSRServer.Request) -> UInt32 {
+func storedPartition(_ request: FakeVSRServer.Request) -> UInt32 {
     let end = request.payload.count
     return UInt32(littleEndianBytes: request.payload[end - 13..<end - 9])
 }
@@ -85,7 +70,7 @@ private func polledPartition(_ request: FakeVSRServer.Request) -> UInt32 {
 
 /// Whether a request reads one message without a commit, as the read that
 /// names the installed owner after an offset write refused as not owned.
-private func isOwnerRead(_ request: FakeVSRServer.Request) -> Bool {
+func isOwnerRead(_ request: FakeVSRServer.Request) -> Bool {
     guard request.code == CommandCode.pollMessagesDeferred.rawValue else {
         return false
     }
@@ -112,7 +97,7 @@ private func reportsRefusalAsNotOwned(_ record: (level: Logger.Level, metadata: 
 /// committing fetches and polls after they stored their offsets. As rule H2
 /// of the server, a poll, a store, a delete, a lookup and a fetch target
 /// that name incarnation 0 fail with `historyUnavailable`.
-private final class FakeTopic: Sendable {
+final class FakeTopic: Sendable {
     private struct State {
         var ends: [UInt32: UInt64]
         var stored: [UInt32: UInt64] = [:]
@@ -367,7 +352,7 @@ private final class FakeTopic: Sendable {
 
 /// Answers as a server that holds `topic` does: the stream, the topic and
 /// the group exist. `script` answers first, where it returns a reply.
-private func serve(
+func serve(
     _ server: FakeVSRServer, topic: FakeTopic, script: @escaping @Sendable (FakeVSRServer.Request) async -> FakeVSRServer.Reply? = { _ in nil }
 ) async {
     await server.respond { request in
@@ -387,13 +372,13 @@ private func serve(
 }
 
 /// The fetches the server got, decoded.
-private func fetches(_ server: FakeVSRServer) async throws -> [FakeVSRServer.Request.Fetch] {
+func fetches(_ server: FakeVSRServer) async throws -> [FakeVSRServer.Request.Fetch] {
     try await requests(server, .fetchMessages).map { try $0.fetch }
 }
 
 /// The committing reads of `partition` that the server got, fetches and
 /// polls of one partition.
-private func committingReads(_ server: FakeVSRServer, of partition: UInt32) async throws -> Int {
+func committingReads(_ server: FakeVSRServer, of partition: UInt32) async throws -> Int {
     let fetched = try await fetches(server).filter { $0.autoCommit && $0.targets.contains { $0.partitionID == partition } }
     let polled = await requests(server, .pollMessagesDeferred).filter { polledPartition($0) == partition && polledStrategy($0).autoCommit }
     return fetched.count + polled.count
@@ -402,7 +387,7 @@ private func committingReads(_ server: FakeVSRServer, of partition: UInt32) asyn
 /// A script whose first `write`, a store or a delete, reaches `topic` and
 /// answers `transientNotCommitted`, so its outcome is unknown. A replay of
 /// that write proves nothing either. The later writes go to `topic`.
-private func firstWriteWithUnknownOutcome(
+func firstWriteWithUnknownOutcome(
     _ topic: FakeTopic, _ write: CommandCode = .storeConsumerOffset
 ) -> @Sendable (FakeVSRServer.Request) async -> FakeVSRServer.Reply? {
     let uncertainWrite = Locked<UInt64?>(nil)
@@ -427,7 +412,7 @@ private func firstWriteWithUnknownOutcome(
 
 /// A script that answers the first read without a commit, the gap read of a
 /// lost read, with `reply`. The later reads go to the topic.
-private func firstGapRead(answeredWith reply: [UInt8]) -> @Sendable (FakeVSRServer.Request) async -> FakeVSRServer.Reply? {
+func firstGapRead(answeredWith reply: [UInt8]) -> @Sendable (FakeVSRServer.Request) async -> FakeVSRServer.Reply? {
     let answered = Locked(false)
     return { request in
         guard request.code == CommandCode.pollMessagesDeferred.rawValue, !polledStrategy(request).autoCommit else {
@@ -468,7 +453,7 @@ enum OwnerReadAtTheCloseStart: CaseIterable {
     case paused
 }
 
-private func read(_ consumer: IggyConsumer, _ count: Int) async throws -> [UInt64] {
+func read(_ consumer: IggyConsumer, _ count: Int) async throws -> [UInt64] {
     var offsets: [UInt64] = []
     while offsets.count < count, let received = try await consumer.next() {
         offsets.append(received.message.offset)
@@ -477,7 +462,7 @@ private func read(_ consumer: IggyConsumer, _ count: Int) async throws -> [UInt6
 }
 
 /// The offsets of the next `count` batches of `reader`.
-private func batches(_ reader: PartitionReader, _ count: Int) async throws -> [[UInt64]] {
+func batches(_ reader: PartitionReader, _ count: Int) async throws -> [[UInt64]] {
     var batches: [[UInt64]] = []
     while batches.count < count, let batch = try await reader.next() {
         batches.append(batch.messages.map(\.offset))
@@ -487,7 +472,7 @@ private func batches(_ reader: PartitionReader, _ count: Int) async throws -> [[
 
 /// The error `reader` throws next, or nil when it returns a batch or nothing
 /// within two seconds.
-private func readError(_ reader: PartitionReader) async -> ReadError? {
+func readError(_ reader: PartitionReader) async -> ReadError? {
     do {
         _ = try await withDeadline(.now + .seconds(2)) { try await reader.next() }
     } catch let error as ReadError {
@@ -498,34 +483,34 @@ private func readError(_ reader: PartitionReader) async -> ReadError? {
 
 /// The retry interval of the readers that ``standalone(_:partitions:start:count:commit:)``
 /// builds, and the default of ``member(_:commit:maxWait:start:retryInterval:)``.
-private let readerRetryInterval: Duration = .milliseconds(50)
+let readerRetryInterval: Duration = .milliseconds(50)
 
 /// A commit interval that no test outlives, so only a rebalance and the
 /// close store counted positions.
-private let unendingCommitInterval: Duration = .seconds(3600)
+let unendingCommitInterval: Duration = .seconds(3600)
 
 /// The metadata op of a session change in the tests, after the op of every
 /// partition context that the fake server hands out.
-private let sessionChangeOp = FakeVSRServer.routeContext.metadataOp + 10
+let sessionChangeOp = FakeVSRServer.routeContext.metadataOp + 10
 
 /// The context of a group offset write without an owner once a join at
 /// ``sessionChangeOp`` installed the owner: the incarnation of the route and
 /// the op of that join. The fake server binds it to the installed owner, so
 /// such a first write lands without the read and the second write that a
 /// refusal starts.
-private let ownerlessWriteContext = PartitionContext(incarnation: FakeVSRServer.routeContext.incarnation, ownerGeneration: 0, metadataOp: sessionChangeOp)
+let ownerlessWriteContext = PartitionContext(incarnation: FakeVSRServer.routeContext.incarnation, ownerGeneration: 0, metadataOp: sessionChangeOp)
 
 /// A new session of `client` as the server makes it: the member joins
 /// again, the join installs its owner with `generation` at the op of the
 /// session change, and the join reply raises the watermark of the client to
 /// that op.
-private func changeSession(of client: IggyClient, _ topic: FakeTopic, owner generation: UInt64) async throws {
+func changeSession(of client: IggyClient, _ topic: FakeTopic, owner generation: UInt64) async throws {
     client.core.groupState.clearSessionScoped()
     topic.installOwner(generation, at: sessionChangeOp)
     try await client.joinConsumerGroup(streamID: 1, topicID: 2, groupID: 3)
 }
 
-private func standalone(
+func standalone(
     _ client: IggyClient, partitions: [UInt32] = [1], start: PollingStrategy = .next, count: UInt32 = 2, commit: CommitPolicy = .manual
 ) async throws -> PartitionReader {
     try await client.reader(
@@ -536,7 +521,7 @@ private func standalone(
 }
 
 /// A member of group 3 that reads two messages a time.
-private func member(
+func member(
     _ client: IggyClient, commit: CommitPolicy, maxWait: Duration = .milliseconds(200), start: PollingStrategy = .next,
     retryInterval: Duration = readerRetryInterval
 ) async throws -> PartitionReader {
@@ -546,7 +531,7 @@ private func member(
             start: start, options: PollOptions(count: 2, maxWait: maxWait, commit: commit), retryInterval: retryInterval))
 }
 
-private let memberGroupKey = ConsumerGroupState.GroupKey(stream: 1, topic: 2, group: 3)
+let memberGroupKey = ConsumerGroupState.GroupKey(stream: 1, topic: 2, group: 3)
 
 @Suite("Partition reader and consumer", .serialized, .timeLimit(.minutes(1)))
 struct ConsumerTests {
@@ -2672,20 +2657,26 @@ struct ConsumerTests {
     @Test(arguments: [false, true])
     func aMemberSeekBeforeTheFirstReadOfAPartitionLands(rebalanced: Bool) async throws {
         let server = try await FakeVSRServer.started()
-        // Nothing follows the stored offset of partition 2, so no read delivers from it before the seek.
-        let topic = FakeTopic(ends: [1: 2, 2: 3], assignment: [1])
-        topic.store(2, for: 2)
+        // Partition 2 starts at offset 2 with no stored offset and no message at offset 2, so findStart
+        // runs no baseline fetch and no read reply arrives before the seek.
+        let topic = FakeTopic(ends: [1: 2, 2: 2], assignment: [1])
         topic.installOwner(1, at: sessionChangeOp)
         await serve(server, topic: topic)
         let client = try await signedInClient(server)
-        let reader = try await member(client, commit: .onRead)
-        #expect(try await batches(reader, 1) == [[0, 1]])
+        let reader = try await member(client, commit: .onRead, start: .offset(2))
+        topic.store(0, for: 1)
+        #expect(try await batches(reader, 1) == [[1]])
         topic.assign([1, 2])
         client.core.groupState.invalidateAssignment(memberGroupKey)
         let syncing = Task { try? await reader.next() }
         #expect(await eventually { await reader.partitions == [1, 2] })
         let routeOfPartition2 = try Requests.partitionRoute(streamID: 1, topicID: 2, partitionID: 2)
-        #expect(await eventually { await requests(server, .getPartitionRoute).contains { $0.payload == routeOfPartition2 } })
+        #expect(
+            await eventually {
+                let gotRoute = await requests(server, .getPartitionRoute).contains { $0.payload == routeOfPartition2 }
+                let gotOffset = await requests(server, .getConsumerOffset).contains { UInt32(littleEndianBytes: $0.payload.suffix(4)) == 2 }
+                return gotRoute && gotOffset
+            })
         if rebalanced {
             topic.installOwner(1, at: sessionChangeOp + 10)
         }
