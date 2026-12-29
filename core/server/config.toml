@@ -1616,10 +1616,10 @@ handshake_grace = "10 s"
 # Cap on open client sockets of the node: TCP, TCP-TLS, WebSocket, WSS, HTTP
 # and HTTPS together. Shard 0 closes a connection past the cap at accept, so
 # clients cannot take the file descriptors that storage writes need. QUIC does
-# not count, because its connections share one UDP socket. One shared memory
-# link counts as 15 connections, because the server holds 15 file descriptors
-# for each link. When unset, the cap is half the soft RLIMIT_NOFILE that the
-# server has after it raises the limit at boot. 0 means no cap.
+# not count, because its connections share one UDP socket. Each shared memory
+# link counts as one connection for its wake socket. When unset, the cap is
+# half the soft RLIMIT_NOFILE that the server has after it raises the limit
+# at boot. 0 means no cap.
 #
 # The server always raises the soft RLIMIT_NOFILE to the hard limit at boot
 # (on macOS, to at most 10240), and no setting turns this off. To keep a lower
@@ -1763,8 +1763,11 @@ handshake_grace = "10 s"
 #access_key_id = ""
 #secret_access_key = ""
 # The tuning values below are provisional.
-# The longest wait for one attempt at a store call other than a put, from
-# 1 s to 1 h.
+# The base timeout for one attempt at a store call other than a put, from
+# 1 s to 1 h. On the fs backend, a verified head adds one second per 64 MiB
+# it may scan, rounded up. A combined log and index check budgets both
+# reads and renews its window when it has verified new log bytes. Time
+# queued for a scan counts toward the caller's first window.
 #request_timeout = "30 s"
 # If the store takes no piece of the body of a put that streams from a file,
 # a sealed segment, for this long, or gives no answer for this long after the

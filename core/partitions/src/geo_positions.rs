@@ -264,7 +264,7 @@ impl GeoPositions {
 
     /// Whether the machine holds any recently forgotten confirmation records.
     #[must_use]
-    pub fn has_forgotten(&self) -> bool {
+    pub const fn has_forgotten(&self) -> bool {
         !self.forgotten.is_empty()
     }
 

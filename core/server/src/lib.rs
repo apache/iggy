@@ -139,7 +139,7 @@ pub(crate) mod external_auth;
 pub mod join;
 pub(crate) mod partition_helpers;
 pub use partition_helpers::{
-    GroupPlacement, LocalPartitionBoot, RecoveredPersistence, ResolvedGroup,
+    GroupPlacement, LocalPartitionBoot, RecoveredPartitionWal, RecoveredPersistence, ResolvedGroup,
 };
 /// The errors of boot and of the shard runtime.
 pub mod server_error;

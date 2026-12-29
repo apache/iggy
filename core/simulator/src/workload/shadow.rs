@@ -795,11 +795,8 @@ impl Shadow {
                 topic,
                 name,
             } => {
-                if self.topic_names.contains(&(stream.clone(), topic.clone())) {
-                    self.consumer_group_names.insert((stream, topic, name))
-                } else {
-                    false
-                }
+                self.topic_names.contains(&(stream.clone(), topic.clone()))
+                    && self.consumer_group_names.insert((stream, topic, name))
             }
             Effect::RemoveConsumerGroup {
                 stream,

@@ -118,6 +118,12 @@ pub enum ObjectStoreError {
     /// as a body without a field it needs or a file without a valid header.
     #[error("malformed store response: {0}")]
     Malformed(String),
+    /// A sparse index entry contradicts the batch boundaries or headers of its log.
+    #[error("{key:?}: index does not describe its log")]
+    IndexMismatch {
+        /// The key of the index checked against the log.
+        key: String,
+    },
     /// A read whose range starts at or past the end of the object. An empty
     /// object has no range that can be read.
     #[error("range {start}..{end} starts at or past the end of {key:?}")]
@@ -186,6 +192,7 @@ impl ObjectStoreError {
             | Self::BucketNotFound(_)
             | Self::Archived { .. }
             | Self::Malformed(_)
+            | Self::IndexMismatch { .. }
             | Self::InvalidRange { .. }
             | Self::InvalidKey { .. }
             | Self::InvalidRequest(_)
@@ -265,6 +272,10 @@ mod tests {
             ),
             (
                 ObjectStoreError::Malformed("xml".to_owned()),
+                ErrorClass::Permanent,
+            ),
+            (
+                ObjectStoreError::IndexMismatch { key: key() },
                 ErrorClass::Permanent,
             ),
             (
