@@ -2428,18 +2428,18 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 The first shard of each node sweeps the fresh objects that this replica wrote.
 
-| Metric                            | Kind    | Meaning                                                                                                                                                                             |
-| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep that settled listed. A held sweep leaves it unchanged.                                                                            |
-| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                                                                        |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one when that sweep settled. It grows when publication stops, but not while sweeps are held.                                                                      |
-| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                                                                      |
-| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                                                                               |
-| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept for proofs, until a stored manifest lists their batches and those of their proof rows, for remote coverage, grace after a move or a failed read. |
-| `fresh_objects_unreadable`        | gauge   | Objects kept across sweeps because the bucket refused the read of their index for good or their index does not decode.                                                              |
-| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.                                                                                        |
-| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                                                                                 |
-| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                                                                |
+| Metric                            | Kind    | Meaning                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep that settled listed. A held sweep leaves it unchanged.                                                                                                                                                                                  |
+| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                                                                                                                                                                              |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one when that sweep settled. It grows when publication stops, but not while sweeps are held.                                                                                                                                                                            |
+| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                                                                                                                                                                            |
+| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                                                                                                                                                                                     |
+| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes that the last sweep kept: for proofs until a stored manifest lists their batches and those of their proof rows, for remote coverage, for the grace after a move or after a failed read. Objects in their 10 minutes do not count.                           |
+| `fresh_objects_unreadable`        | gauge   | Objects that no record names and whose index a sweep found unreadable, because the bucket refused the read for good or the index does not decode. An object counts until it is deleted or named again, also after a later read succeeds, so the count can exceed `fresh_objects_proving`. |
+| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.                                                                                                                                                                                              |
+| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                                                                                                                                                                                       |
+| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                                                                                                                                                                      |
 
 A sweep deletes nothing while a placing partition of this node is rebuilt, waits for a state
 transfer, recovers its storage after a restart, has yet to prove the log of a view it took, or is
@@ -2460,16 +2460,18 @@ its manifest, the objects of the partition stay and `fresh_objects_proving` grow
 An object with batches or proof rows of a partition that has no copy on this node, as after a
 move, stays until the manifest of the partition's current assignment covers them, and 10 minutes
 more after that, as [Cost](#cost) describes. A missing manifest, or one the sweep cannot read,
-keeps it. This applies to the topics in the `geo` and the `geo_tiered` mode. So after a move
-`fresh_objects_proving` stays above zero until the new primary stores a manifest that covers the
-move.
+keeps it. This applies to the topics in the `geo` and the `geo_tiered` mode. `fresh_objects_proving`
+counts the objects past their 10 minutes that the last sweep kept, so after a move it can read zero
+while the objects of the partition are still in their 10 minutes, even before the new primary
+stores a manifest that covers the move.
 
 A sweep also keeps an object while the bucket refuses to read its index or such a manifest, for
 example after a policy change that denies reads under `<prefix>/meta/fresh/`, or while the index
 it reads is damaged, since the messages behind it can still be whole. A read that fails for a
 moment, and a failed read of the manifest of a partition of this node, log a warning with the
 error. An index that the bucket refuses for good or that does not decode counts in
-`fresh_objects_unreadable` and logs one warning per object. Each later sweep reads them again. A
+`fresh_objects_unreadable` and logs one warning per object. Each later sweep reads them again. An
+object stays in that count until it is deleted or named again, even after a later read succeeds. A
 policy that also denies the read of `<prefix>/meta/identity` fails the store identity check
 instead, and the node then stores and sweeps no object until the check passes again.
 
