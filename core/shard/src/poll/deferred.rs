@@ -859,7 +859,7 @@ impl State {
         }
     }
 
-    fn pending(&self) -> usize {
+    const fn pending(&self) -> usize {
         self.waiters.len() + self.readiness.len()
     }
 

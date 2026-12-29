@@ -675,7 +675,7 @@ impl TransportConn for QuicTransportConn {
             label,
             peer,
         } = ctx;
-        let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+        let mut shutdown_fut = pin!(shutdown.wait().fuse());
         // Unclaimed frames never outnumber what the outbound queue holds.
         let router = RefCell::new(ReplyRouter::new(rx.capacity().unwrap_or(usize::MAX)));
         let context = StreamContext {

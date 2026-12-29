@@ -336,7 +336,7 @@ mod ffi {
         OnRead = 1,
         /// The reader stores the latest counted position, as the `auto_`
         /// fields of `PollOptions` say. A one-shot poll refuses it with
-        /// InvalidConfiguration (12), as it has nothing to count.
+        /// `InvalidConfiguration` (12), as it has nothing to count.
         Auto = 2,
     }
 
@@ -458,9 +458,9 @@ mod ffi {
         /// A group consumer joins only a group that exists, also when it joins
         /// again after a session loss, and creates none. A group that the
         /// lookup before the join does not find fails with
-        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
-        /// between that lookup and the join fails with ConsumerGroupIdNotFound
-        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// `ConsumerGroupNameNotFound` (5003), and a group that is deleted
+        /// between that lookup and the join fails with `ConsumerGroupIdNotFound`
+        /// (5000). Over HTTP a group consumer fails with `FeatureUnavailable` (5)
         /// either way. A standalone consumer ignores it.
         do_not_create_group: bool,
     }
@@ -1523,7 +1523,7 @@ mod ffi {
     }
 
     /// One list page query. The cursor travels as bytes, so the bridge refuses
-    /// text that is not UTF-8 with InvalidCommand. The flag keeps an absent
+    /// text that is not UTF-8 with `InvalidCommand`. The flag keeps an absent
     /// cursor apart from an empty one, which is refused.
     struct PageQuery {
         order: PageOrder,
