@@ -910,7 +910,11 @@ async fn read_cache_counts(http: &HttpClient) -> ReadCacheCounts {
 
 /// The sum of `series` over the shards once two scrapes a poll interval apart
 /// agree and `ready` accepts it, within [`METRICS_DEADLINE`].
-async fn settled_metric(http: &HttpClient, series: &str, ready: impl Fn(u64) -> bool) -> u64 {
+pub(super) async fn settled_metric(
+    http: &HttpClient,
+    series: &str,
+    ready: impl Fn(u64) -> bool,
+) -> u64 {
     let deadline = Instant::now() + METRICS_DEADLINE;
     let mut last = metric(http, series).await;
     loop {

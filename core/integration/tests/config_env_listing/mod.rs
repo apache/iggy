@@ -17,6 +17,7 @@
 
 use assert_cmd::Command;
 use integration::harness::cargo_bin_path;
+use predicates::str::contains;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -138,6 +139,22 @@ fn config_env_listing_includes_vector_index_templates() {
             .any(|name| name.contains("IGGY_CLUSTER_NODES_<N>_ADVERTISED_ADDRESSES_<N>_")),
         "server should list nested vector templates"
     );
+}
+
+#[test]
+fn given_a_removed_memory_pool_variable_when_booting_should_reject_even_a_disabled_pool() {
+    let directory = tempfile::tempdir().unwrap();
+    Command::new(cargo_bin_path("iggy-server").expect("binary should be built"))
+        .current_dir(directory.path())
+        .arg("--with-default-root-credentials")
+        .env_clear()
+        .env("IGGY_MEMORY_POOL_ENABLED", "false")
+        .timeout(LIST_ENV_VARS_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(contains(
+            "'IGGY_MEMORY_POOL_ENABLED' sets config key 'memory_pool', which no longer exists",
+        ));
 }
 
 #[test]

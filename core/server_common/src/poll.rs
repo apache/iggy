@@ -27,6 +27,35 @@ use iggy_common::ConsumerKind;
 /// Per-shard cap on the buffers retained by immediate polls in direct mode.
 pub const IMMEDIATE_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Each shard drains its own counters on its next metrics tick. The TCP
+/// writer can run on a different shard from the reader.
+pub mod metrics {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Bytes of local cache hits borrowed before record selection.
+        pub static CACHE_BORROW_BYTES: Cell<u64> = const { Cell::new(0) };
+        /// Bytes copied to serve complete cache hits or assemble blocks after a miss.
+        pub static CACHE_COPY_BYTES: Cell<u64> = const { Cell::new(0) };
+        /// Selected bytes copied to release sparse journal or disk views.
+        pub static SPARSE_COPY_BYTES: Cell<u64> = const { Cell::new(0) };
+        /// Batch header bytes rewritten during selection or reply truncation.
+        pub static HEADER_COPY_BYTES: Cell<u64> = const { Cell::new(0) };
+        /// Record bytes copied to compact or pack poll replies.
+        pub static REPLY_PACK_BYTES: Cell<u64> = const { Cell::new(0) };
+        /// Retries of local poll reads after a transient fault.
+        pub static LOCAL_READ_RETRIES: Cell<u64> = const { Cell::new(0) };
+        /// Reply reservations refused for retry.
+        pub static REPLY_REFUSALS: Cell<u64> = const { Cell::new(0) };
+        /// Admitted replies limited to a prefix of the requested records.
+        pub static REPLY_TRUNCATIONS: Cell<u64> = const { Cell::new(0) };
+        /// Bytes charged at final admission across replies, including private headers and descriptors.
+        pub static REPLY_CHARGED_BYTES: Cell<u64> = const { Cell::new(0) };
+        /// Bytes from leased cache blocks submitted to the plaintext TCP writer.
+        pub static TCP_BORROW_BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+}
+
 static NEXT_POLL_HISTORY_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Identity of one serviceable message history. It is never serialized.

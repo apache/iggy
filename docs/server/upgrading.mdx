@@ -50,6 +50,8 @@ Encryption is selected when a stream is created. Each encrypted stream has its o
 
 ## Edge builds after 0.10.0
 
+Before running storage preflight or restarting with a build that reuses direct read buffers, remove the entire `[memory_pool]` table from each replica's configuration and unset all `IGGY_MEMORY_POOL_*` variables. These builds refuse to start with the old settings, even if the pool was disabled or the node uses buffered I/O. There is no replacement setting. See [Relocated configuration keys](/docs/server/configuration#relocated-configuration-keys) for older `[system]` configurations.
+
 The replica wire revision 4 build of server 0.10.1-edge.2 introduced storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).

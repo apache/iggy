@@ -349,11 +349,6 @@ fn given_an_unreadable_op_above_commit_under_a_readable_op_when_retransmitted_sh
 }
 
 fn three_client_cluster(seed: u64, group_size: u8) -> (Simulator, [SimClient; 3]) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let clients = [SimClient::new(1), SimClient::new(2), SimClient::new(3)];
     let network_opts = packet::PacketSimulatorOptions {
         node_count: group_size,

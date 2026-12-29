@@ -34,12 +34,6 @@ fn partition_tick_visits(sim: &Simulator) -> u64 {
 
 #[test]
 fn given_committed_metadata_when_solo_replica_restarts_should_recover_from_own_wal() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 1,
@@ -132,12 +126,6 @@ fn given_committed_metadata_when_solo_replica_restarts_should_recover_from_own_w
 
 #[test]
 fn given_registered_client_when_solo_replica_restarts_should_recover_session_from_own_wal() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 1,
@@ -311,12 +299,6 @@ fn failover_retry_absorbed_by_partition_dedup() {
 /// A five-replica cluster with `client_id` registered and the partition `ns`
 /// initialized.
 fn dedup_cluster(client_id: u128, ns: IggyNamespace) -> (Simulator, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 5;
     let network_opts = packet::PacketSimulatorOptions {
         node_count: replica_count,
@@ -346,12 +328,6 @@ fn crash_injection_spares_primary_and_keeps_quorum() {
         actions::Action,
         options::{ActionWeights, WorkloadOptions},
     };
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 5;
     let client_id: u128 = 1;
@@ -414,12 +390,6 @@ fn metadata_prepare_timestamps(seed: u64) -> Vec<u64> {
     use consensus::MetadataHandle;
     use journal::{Journal, JournalHandle};
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -471,12 +441,6 @@ fn metadata_prepare_timestamps(seed: u64) -> Vec<u64> {
 /// Schedule hash for `seed` after stepping the consensus plane with no
 /// client traffic, with the dispatch shell on or off.
 fn consensus_schedule_hash(seed: u64, shell: bool) -> u64 {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 3,
         client_count: 1,
@@ -725,12 +689,6 @@ fn idle_recovery_run(seed: u64, every_partition: bool) -> (u64, Vec<GroupState>,
 #[test]
 fn given_idle_groups_that_recover_a_replica_when_ticks_visit_every_partition_should_match_ticks_that_skip_sleepers()
  {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let (schedule, states, visits) = idle_recovery_run(0xD0D0_0001, false);
     for group in states.chunks(3) {
         let commits: Vec<_> = group
@@ -763,12 +721,6 @@ fn given_idle_groups_that_recover_a_replica_when_ticks_visit_every_partition_sho
 #[test]
 fn given_an_idle_cluster_that_loses_a_replica_when_ticks_visit_every_partition_should_match_ticks_that_skip_sleepers()
  {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let (schedule, states, visits) = idle_failover_run(0x1D1E_0001, false);
     assert!(
         states.iter().flatten().any(|(view, ..)| *view > 0),
@@ -802,12 +754,6 @@ fn given_an_idle_cluster_that_loses_a_replica_when_ticks_visit_every_partition_s
 /// differ.
 #[test]
 fn fault_runs_replay_from_their_seed() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let (first, visits) = fault_run(0xFA17_0001, false);
     assert_eq!(
         (first, visits),
@@ -963,12 +909,6 @@ fn committed_stream_slabs(sim: &Simulator, replica_idx: usize) -> Vec<(usize, St
 /// headers noticed, but partition ops address a namespace by slab id.
 #[test]
 fn a_restarted_replica_keeps_its_peers_slab_ids() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let mut sim = Simulator::new(

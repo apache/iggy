@@ -134,11 +134,6 @@ fn placing_cluster_of(
     shards: u16,
     network: PacketSimulatorOptions,
 ) -> (Simulator, SimClient, Shared) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let bucket = SimBucket::new(OWNER, network.seed, BucketFaults::default());
     let mut sim = Simulator::with_shards(
         usize::from(REPLICAS),

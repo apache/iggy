@@ -78,11 +78,6 @@ fn given_steady_produce_when_the_progress_timer_probes_a_backup_should_answer_wi
 /// rate. Asserts that each one is answered within [`LATENCY_TICKS_MAX`], and
 /// that flow control refused no live prepare and replayed none.
 fn assert_produce_latency(request_bytes: u64, ticks: u64) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let network = PacketSimulatorOptions {
         node_count: REPLICAS,
         client_count: CLIENTS,

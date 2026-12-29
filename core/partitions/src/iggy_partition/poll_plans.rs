@@ -659,6 +659,7 @@ where
         LocalReads {
             storage: self.storage(),
             disk_io: self.disk_io(),
+            encrypted: self.encryptor().is_some(),
             #[cfg(feature = "simulator")]
             runtime: None,
         }

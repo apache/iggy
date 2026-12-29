@@ -38,7 +38,7 @@ impl Display for ServerConfig {
             f,
             "{{ consumer_group: {}, data_maintenance: {}, \
              heartbeat: {}, path: {}, runtime: {{ path: {} }}, logging: {}, \
-             encryption: {}, memory_pool: {:?}, sharding: {:?}, \
+             encryption: {}, sharding: {:?}, \
              quic: {}, tcp: {}, http: {}, telemetry: {}, \
              metadata: {}, message_bus: {}, partition: {}, external_auth: {}, \
              tiered_storage: {}, geo: {}, ipc: {} }}",
@@ -49,7 +49,6 @@ impl Display for ServerConfig {
             self.runtime.path,
             self.logging,
             self.encryption,
-            self.memory_pool,
             self.sharding,
             self.quic,
             self.tcp,

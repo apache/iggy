@@ -48,6 +48,7 @@ use metadata::impls::metadata::PartitionPlacementView;
 use partitions::state_transfer::PrefixSeed;
 use partitions::{FatalCommit, IggyPartition, SentReport, TenureReading, WakeAt};
 use server_common::Message;
+use server_common::disk_io::ByteBudget;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -149,6 +150,11 @@ where
         self.metrics
             .set_partitions_storage_recovering(levels.storage_recovering);
         self.metrics.set_partition_levels(&levels);
+        self.metrics.record_poll_buffers(
+            self.poll_completions
+                .reply_budget()
+                .map_or(0, ByteBudget::used),
+        );
         if let Some(cache) = partitions.read_cache() {
             self.metrics.record_remote_reads(&cache.take_metrics());
         }

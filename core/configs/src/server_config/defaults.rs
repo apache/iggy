@@ -44,8 +44,8 @@ use super::websocket::{WebSocketConfig, WebSocketTlsConfig};
 use crate::common::defaults::server_config::cluster::nodes::values::Values as EmbeddedClusterNode;
 use crate::common::http::HttpConfig;
 use crate::common::server::{
-    ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, MemoryPoolConfig,
-    PersonalAccessTokenConfig, TelemetryConfig,
+    ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, PersonalAccessTokenConfig,
+    TelemetryConfig,
 };
 use crate::common::system::{EncryptionConfig, LoggingConfig, RuntimeConfig};
 use std::num::NonZeroU32;
@@ -66,7 +66,6 @@ impl Default for ServerConfig {
             runtime: RuntimeConfig::default(),
             logging: LoggingConfig::default(),
             encryption: EncryptionConfig::default(),
-            memory_pool: MemoryPoolConfig::default(),
             sharding: ShardingConfig::default(),
             quic: QuicConfig::default(),
             tcp: TcpConfig::default(),

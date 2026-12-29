@@ -96,6 +96,26 @@ Direct I/O and object store reads share one cache per shard. The local counters 
 | `local_read_ahead_bytes_in_flight` | gauge | Bytes reserved for local read-ahead |
 | `read_cache_block_bytes_in_flight` | gauge | Bytes reserved for local and remote blocks held across waits |
 
+The server samples the following values on each shard tick. For [direct reads](/docs/server/storage-engine), one physical block can serve several clients. Each reply pays for the whole block until its last view drops. The cache and the replies can hold the same bytes, so do not add their gauges to estimate process memory.
+
+| Metric | Type | What it counts |
+|--------|------|----------------|
+| `local_read_leased_bytes` | gauge | Payload bytes in live direct read slots, counted once across all views |
+| `local_read_idle_bytes` | gauge | Payload bytes in reusable direct read slots outside the cache budget |
+| `poll_reply_bytes_in_flight` | gauge | Bytes reserved for direct polls, including reads and replies that await the last write |
+| `poll_cache_borrow_bytes_total` | counter | Bytes of local cache hits borrowed before record selection |
+| `poll_cache_copy_bytes_total` | counter | Bytes copied to serve complete cache hits or assemble blocks after a miss |
+| `poll_sparse_copy_bytes_total` | counter | Selected bytes copied to release sparse journal or disk views |
+| `poll_header_copy_bytes_total` | counter | Batch header bytes rewritten during selection or reply truncation |
+| `poll_reply_pack_bytes_total` | counter | Record bytes copied to compact or pack poll replies |
+| `poll_local_read_retries_total` | counter | Retries of local poll reads after a transient fault |
+| `poll_reply_refusals_total` | counter | Reply reservations refused for retry |
+| `poll_reply_truncations_total` | counter | Admitted replies limited to a prefix of the requested records |
+| `poll_reply_charged_bytes_total` | counter | Bytes charged at final admission across replies, including private headers and descriptors |
+| `poll_tcp_borrow_bytes_total` | counter | Bytes from leased cache blocks submitted to the plaintext TCP writer |
+
+Compare rates across all shards because a different shard can write the reply. A poll can borrow a block for selection and still copy a sparse result or pack the reply to fit its budget. The TCP counter measures bytes at submission, before the socket reports success. Copy counters include work on repeated attempts. The refusal counter covers final admission, not requests refused before a read.
+
 The direct I/O series below cover all partitions on a shard. Compare `direct_io_repair_read_bytes_total` with poll traffic to identify replica repair reads during producer workloads.
 
 | Metric | Type | What it counts |

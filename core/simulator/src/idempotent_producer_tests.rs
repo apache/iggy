@@ -205,11 +205,6 @@ fn submit_and_wait(
 /// The partition cluster of `partition_repair_driver_tests::cluster`, with a
 /// second client: the gateway that takes over a producer.
 fn two_client_cluster(seed: u64) -> (Simulator, SimClient, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let clients = [FIRST_CLIENT, SECOND_CLIENT];
     let network_options = PacketSimulatorOptions {
         node_count: REPLICAS,

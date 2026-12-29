@@ -16,39 +16,13 @@
 // under the License.
 
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyByteSize, IggyDuration};
+use iggy_common::IggyDuration;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use server_common::MemoryPoolSettings;
 use server_common::log::{TelemetryEndpointSettings, TelemetrySettings};
 use std::time::Duration;
 
 pub use server_common::log::TelemetryTransport;
-
-/// Configuration for the memory pool.
-#[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
-pub struct MemoryPoolConfig {
-    /// Serve message buffers from the pool.
-    pub enabled: bool,
-    /// Memory budget of the pool, a multiple of 4096 and at least 512 MiB.
-    /// The pool allocates buffers on demand, and a buffer past the budget
-    /// comes from outside the pool.
-    #[config_env(leaf)]
-    pub size: IggyByteSize,
-    /// Most buffers that each of the 28 size buckets holds, a power of two
-    /// and at least 128.
-    pub bucket_capacity: u32,
-}
-
-impl From<&MemoryPoolConfig> for MemoryPoolSettings {
-    fn from(config: &MemoryPoolConfig) -> Self {
-        Self {
-            enabled: config.enabled,
-            size: config.size,
-            bucket_capacity: config.bucket_capacity,
-        }
-    }
-}
 
 /// The `[data_maintenance]` section: background cleanup of stored data.
 #[serde_as]

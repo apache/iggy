@@ -46,6 +46,7 @@ use compio::runtime::fd::PollFd;
 use futures::FutureExt;
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::{Frozen, IOV_MAX};
+use server_common::poll::metrics as poll_metrics;
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
@@ -456,7 +457,11 @@ async fn writer_loop(
         )]
         for mut frame in batch.drain(..) {
             write_receipts.extend(frame.take_write_receipt());
-            iovecs.extend(frame.into_fragments());
+            iovecs.extend(frame.into_fragments().into_iter().inspect(|view| {
+                if view.permit().is_some() && view.is_leased() {
+                    poll_metrics::TCP_BORROW_BYTES.update(|bytes| bytes + view.len() as u64);
+                }
+            }));
         }
         let result = write_iovecs(&mut write_half, &mut iovecs, &mut scratch).await;
 

@@ -1387,11 +1387,6 @@ mod tests {
     }
 
     fn offset_fixture() -> (Simulator, Workload) {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let mut sim = Simulator::new(
             3,
             std::iter::once(CLIENT),
@@ -1618,11 +1613,6 @@ mod tests {
     /// A shell cluster hosting [`namespace`] with one logged-in client, and a
     /// workload drawing `weights`.
     fn shell_fixture(weights: ActionWeights) -> (Simulator, Workload, [SimClient; 1]) {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let mut sim = Simulator::with_shards_shell(
             3,
             1,

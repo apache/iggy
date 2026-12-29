@@ -97,11 +97,6 @@ fn given_records_on_partitions_of_two_shards_when_fetched_each_round_should_retu
 /// Three replicas with two shards each, and the first two partitions of one topic
 /// that different shards own.
 fn cluster() -> (Simulator, SimClient, [IggyNamespace; 2]) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let network = PacketSimulatorOptions {
         node_count: REPLICAS,
         client_count: 1,

@@ -98,11 +98,6 @@ fn given_shell_user_when_deactivating_itself_should_end_its_session_and_keep_the
     const USER_CLIENT: u128 = 2;
     const USERNAME: &str = "self-deactivating";
     const PASSWORD: &str = "self-deactivating-password";
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         3,
         1,

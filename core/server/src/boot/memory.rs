@@ -23,7 +23,7 @@ use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use iggy_common::{DEFAULT_SEGMENT_SIZE, IggyByteSize};
 use journal::partition_journal::APPEND_EXTENT_BYTES_MAX;
 use partitions::{
-    APPEND_BATCH_WAL_BYTES_MAX, FRESH_CACHE_BYTES, RepairMemoryBudget, TransferSlots,
+    APPEND_BATCH_WAL_BYTES_MAX, FRESH_CACHE_BYTES, ReadCache, RepairMemoryBudget, TransferSlots,
 };
 use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::poll::IMMEDIATE_REPLY_BYTES;
@@ -66,6 +66,8 @@ fn log_direct_io_budgets(config: &ServerConfig, shards: u16, host_bytes: u64) {
     let backend = tier.backend != TieredStorageBackend::None;
     let services = u64::from(backend) + config.geo.store_peers().count() as u64;
     let cache = tier.read_cache_size.as_bytes_u64();
+    let block = tier.read_cache_block_size.as_bytes_u64();
+    let idle_read_buffers = ReadCache::idle_blocks(block, cache) * block;
     if cache == 0 {
         warn!(
             "direct reads bypass the cache and readahead because tiered_storage.read_cache_size is zero"
@@ -105,6 +107,7 @@ fn log_direct_io_budgets(config: &ServerConfig, shards: u16, host_bytes: u64) {
     let held_read_blocks = demand;
     let per_shard = [
         cache,
+        idle_read_buffers,
         demand,
         speculative,
         held_read_blocks,
@@ -133,6 +136,7 @@ fn log_direct_io_budgets(config: &ServerConfig, shards: u16, host_bytes: u64) {
         node_journal_bytes = journal,
         per_shard_bytes = per_shard,
         cache,
+        idle_read_buffers,
         demand,
         speculative,
         held_read_blocks,
