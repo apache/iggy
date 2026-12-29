@@ -20,12 +20,13 @@ import Logging
 /// A client for an Apache Iggy server over TCP, with or without TLS.
 ///
 /// The client speaks the consensus wire protocol, the only protocol the
-/// server accepts. One client owns one connection and is safe to share
-/// between tasks. The connection carries the polls that the server holds
-/// until a message arrives, and next to them the other requests of the
-/// client, one after another, so a single client feeds many producers and
-/// consumers. In a cluster, polls and offset writes go to each partition's
-/// primary, over one more connection to it bound to the same session.
+/// server accepts. You can share one client across tasks. Polls can wait
+/// for messages while other requests use the connection. In a cluster,
+/// sends, polls and offset writes go to the partition primary. A send
+/// reuses the coordinator connection if the primary and session match.
+/// Otherwise it uses a data connection bound to the same session.
+/// Writes to one partition stay in order. In a cluster, writes to
+/// different partitions can overlap on the same connection.
 ///
 /// ```swift
 /// let client = IggyClient(address: "localhost:8090", autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
@@ -100,6 +101,13 @@ public final class IggyClient: Sendable {
         self.configuration = configuration
         self.logger = logger
         core = ClientCore(configuration: configuration, connector: connector, logger: logger)
+        core.setHeartbeatHandler { [weak self] in
+            guard let self else {
+                return false
+            }
+            await self.heartbeat()
+            return true
+        }
     }
 
     // MARK: Lifecycle
@@ -108,16 +116,15 @@ public final class IggyClient: Sendable {
     /// settling on the cluster leader. Does nothing when already connected,
     /// but lets the client dial again the connections to the primaries of a
     /// cluster that closed while automatic reconnection was disabled.
+    /// If the server refuses automatic sign-in credentials, the client closes
+    /// the connection and throws the refusal. Only an explicit sign-in can
+    /// restore automatic sign-in. After a refusal with reconnection disabled,
+    /// a later `connect()` connects without signing in; then sign in with
+    /// `login`.
     public func connect() async throws {
         try await core.connectByCaller()
         core.pollRouter.forgetLostConnections()
-        await core.startHeartbeat { [weak self] in
-            guard let self else {
-                return false
-            }
-            await self.heartbeat()
-            return true
-        }
+        await core.ensureHeartbeatRunning()
     }
 
     /// Closes the connection and forgets the session. A call made before it
@@ -164,6 +171,7 @@ public final class IggyClient: Sendable {
         }
         do {
             try await ping()
+            core.pollRouter.recordCoordinatorPing(interval: configuration.heartbeatInterval)
         } catch {
             logger.debug("Heartbeat ping failed: \(error)")
             return
@@ -197,7 +205,10 @@ public final class IggyClient: Sendable {
     /// until the next ``login(username:password:)``, or the first
     /// ``connect()`` after a ``disconnect()``. A logout while the client is
     /// not signed in, such as after a lost connection, fails with
-    /// ``IggyErrorCode/unauthenticated`` and still signs out.
+    /// ``IggyErrorCode/unauthenticated`` and still signs out. A logout that
+    /// fails after its frame may have been written (for example on a lost
+    /// reply or timeout) also withdraws automatic sign-in and resets the
+    /// session locally, publishing ``DiagnosticEvent/signedOut``.
     public func logout() async throws {
         try await core.logout()
     }
@@ -337,14 +348,7 @@ public final class IggyClient: Sendable {
     /// since, the call is refused as unauthenticated before anything of it is
     /// written.
     func requireAuthenticated(under captured: UInt64?, within limit: ContinuousClock.Instant? = nil) async throws -> UInt64 {
-        let started = try await requireAuthenticated(within: limit)
-        guard let captured else {
-            return started
-        }
-        if let refusal = await core.lineageRefusal(captured) {
-            throw refusal
-        }
-        return captured
+        try await core.requireAuthenticated(under: captured, within: limit)
     }
 
     /// Whether the client comes back on its own after an outage.
@@ -429,7 +433,8 @@ extension IggyClient {
     /// The cluster roster: every node, its role, and its endpoints. Requires
     /// a signed-in session.
     public func getClusterMetadata() async throws -> ClusterMetadata {
-        try Responses.clusterMetadata(try await send(.getClusterMetadata)[...])
+        let lineage = try await requireAuthenticated()
+        return try Responses.clusterMetadata(try await send(.getClusterMetadata, lineage: lineage)[...])
     }
 
     /// What tells this cluster apart from every other one: its name, its geo
