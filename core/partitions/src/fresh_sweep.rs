@@ -60,11 +60,11 @@
 //! is of a batch above the long-term floor of its partition on this replica.
 //! A store that fails the read, for a moment or for good, keeps the object
 //! too: it may refuse a read and still take a delete. So does an index that
-//! is damaged. The placement of a batch leads to its messages without the
-//! index, and a partition that moved to other replicas can still name one of
-//! the object's batches. An object of another format goes only while no such
-//! partition is left. A kept object is due again at the next sweep, which
-//! reads it again.
+//! is damaged, its magic included. The placement of a batch leads to its
+//! messages without the index, and a partition that moved to other replicas
+//! can still name one of the object's batches. An object of the format
+//! before, which has no index, goes only while no such partition is left. A
+//! kept object is due again at the next sweep, which reads it again.
 //!
 //! The floor this replica committed is not the one a reader of the store
 //! alone starts from: an origin recovery starts at the floor of the stored
@@ -95,7 +95,7 @@ use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     ErrorClass, FreshIndex, FreshObjectError, FreshObjectId, FreshProofRow, KeyLayout, ListRequest,
     ObjectPrefix, ObjectStore, ObjectStoreError, TierExecutor, TierJobCancelled, TierJobClass,
-    TierJobRequest, TierScopeToken,
+    TierJobRequest, TierScopeToken, is_fresh_object,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -260,7 +260,7 @@ pub struct FreshDeleted {
     /// Remote rows first confirmed below their published floor in this job.
     pub covered: Vec<u128>,
     /// Those kept because the store refused the read of their index for
-    /// good or their index is damaged, and those of another format while
+    /// good or their index is damaged, and those of the format before while
     /// remote partitions exist.
     pub unreadable: Vec<u128>,
 }
@@ -535,9 +535,10 @@ enum Unread {
 /// What an object that was read starts with.
 enum ObjectStart {
     Index(FreshIndex),
-    /// The magic of an index that this build does not read.
+    /// The magic of the fresh objects of the format before, which have no
+    /// index.
     OtherFormat,
-    /// The object starts as a fresh object does, and its index is damaged.
+    /// The index is damaged, its magic included.
     Damaged,
     /// The object is gone or empty.
     Nothing,
@@ -553,9 +554,10 @@ enum ObjectStart {
 /// An object whose index the store refuses for good, or whose index is
 /// damaged, is unreadable and stays: a store that refuses a read may still
 /// take a delete, and the placement of a batch leads to its messages without
-/// the index. An object of another format does not say whose batches it
-/// holds, so it is unreadable while `floors` has a partition held elsewhere,
-/// which may name one of them. An object that is gone or empty goes.
+/// the index. An object of the format before has no index to say whose
+/// batches it holds, so it is unreadable while `floors` has a partition held
+/// elsewhere, which may name one of them. Any other magic is a damaged index.
+/// An object that is gone or empty goes.
 ///
 /// # Errors
 /// A transient error of the store on the index, and any error on the stored
@@ -664,7 +666,11 @@ async fn read_index<S: ObjectStore>(
             Err(FreshObjectError::Incomplete { have, need }) if have == read && need > read => {
                 read = need;
             }
-            Err(FreshObjectError::UnknownMagic(_)) => return Ok(ObjectStart::OtherFormat),
+            // Only the fresh objects of the format before carry another
+            // magic. Any other one is damaged.
+            Err(FreshObjectError::UnknownMagic(magic)) if is_fresh_object(&magic) => {
+                return Ok(ObjectStart::OtherFormat);
+            }
             Err(_) => return Ok(ObjectStart::Damaged),
         }
     }
@@ -709,8 +715,10 @@ async fn read_remote_manifest_floor<S: ObjectStore>(
 }
 
 /// The floor of the manifest stored under `prefix`. `None` without one, for
-/// one that lists no segment, and for one this build does not decode: none
-/// of them lists a segment a recovery from the store would read.
+/// one that lists no segment, for one this build does not decode, and for
+/// one that an origin recovery refuses: of another prefix, or with segments
+/// keyed by their first offset alone. None of them lists a segment a
+/// recovery from the store would read.
 ///
 /// # Errors
 /// An error of the store other than a missing or empty manifest.
@@ -720,8 +728,16 @@ async fn stored_manifest_floor<S: ObjectStore>(
     prefix: &ObjectPrefix,
 ) -> Result<Option<u64>, ObjectStoreError> {
     Ok(match read_manifest(store, layout, prefix).await? {
-        ManifestRead::Read(manifest) => manifest.floor,
-        ManifestRead::Absent | ManifestRead::TooLarge { .. } | ManifestRead::Undecodable(_) => None,
+        ManifestRead::Read(manifest)
+            if manifest.prefix == *prefix
+                && (manifest.segments.is_empty() || manifest.segments_keyed_by_both_offsets) =>
+        {
+            manifest.floor
+        }
+        ManifestRead::Read(_)
+        | ManifestRead::Absent
+        | ManifestRead::TooLarge { .. }
+        | ManifestRead::Undecodable(_) => None,
     })
 }
 
@@ -939,24 +955,22 @@ impl FreshSweep {
             });
         }
         let grace_micros = u64::try_from(grace.as_micros()).unwrap_or(u64::MAX);
-        let due: Vec<(u128, Unnamed)> = self
-            .unnamed
-            .iter()
-            .filter(|(_, unnamed)| monotonic_now.saturating_sub(unnamed.since) >= grace_micros)
-            .map(|(id, unnamed)| (*id, *unnamed))
-            .collect();
+        let mut due = Vec::new();
+        let mut last_found = None;
+        for (id, unnamed) in &self.unnamed {
+            if monotonic_now.saturating_sub(unnamed.since) >= grace_micros {
+                due.push(*id);
+                last_found = last_found.max(Some(unnamed.found_by));
+            }
+        }
         self.record_floors(floors, monotonic_now, grace);
-        let last_found = due.iter().map(|(_, unnamed)| unnamed.found_by).max();
         floors.unnamed_by = last_found.and_then(|last_found| {
             self.floor_history
                 .iter()
                 .find(|swept| swept.sweep >= last_found)
                 .map(|swept| Arc::clone(&swept.floors))
         });
-        FreshSettled {
-            due: due.into_iter().map(|(id, _)| id).collect(),
-            found_unnamed,
-        }
+        FreshSettled { due, found_unnamed }
     }
 
     /// Keep the local floors of this sweep, unless the newest kept is not
@@ -1003,7 +1017,8 @@ impl FreshSweep {
             .collect()
     }
 
-    /// Objects kept across sweeps because their fresh index could not be read.
+    /// Unnamed objects whose fresh index a sweep could not read, until they
+    /// are deleted or named again. A later read that succeeds leaves them.
     #[must_use]
     pub fn unreadable_count(&self) -> usize {
         self.unreadable_warned.len()
@@ -2318,8 +2333,8 @@ mod tests {
         }
     }
 
-    /// An object of another format may hold a batch that a partition held
-    /// elsewhere names, so it stays while there is one.
+    /// An object of the format before may hold a batch that a partition
+    /// held elsewhere names, so it stays while there is one.
     #[compio::test]
     async fn given_an_object_of_another_format_when_a_partition_is_held_elsewhere_should_keep_it() {
         let sweeper = sweeper();
@@ -2328,7 +2343,7 @@ mod tests {
         store_object(
             store,
             &layout().fresh_key(other),
-            b"IGGYFRS9 of another build",
+            b"IGGYFRS1 of an earlier build",
         )
         .await;
         let mut moved = ProofFloors::default();
@@ -2341,6 +2356,34 @@ mod tests {
 
         assert_eq!(deleted.kept, [other]);
         assert_eq!(store.keys(), vec![layout().fresh_key(other)]);
+    }
+
+    /// Only the objects of the format before carry another magic. Any other
+    /// one is a damaged index, so the object stays for a partition of this
+    /// replica too, and counts as unreadable.
+    #[compio::test]
+    async fn given_an_object_whose_magic_is_damaged_when_deleting_it_should_keep_it_as_unreadable()
+    {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let (batch, sealed) = batch_object(6);
+        let mut damaged = sealed.to_vec();
+        damaged[7] ^= 1;
+        assert!(matches!(
+            FreshIndex::decode(&damaged, FreshObjectId::from_raw(batch)),
+            Err(FreshObjectError::UnknownMagic(magic)) if &magic == b"IGGYFRS3"
+        ));
+        store_bytes(store, batch, Bytes::from(damaged)).await;
+        store_manifest(store, Some(11)).await;
+
+        let deleted = sweeper
+            .delete(vec![batch], floors(Some(11)), TierScope::new().token())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.kept, [batch]);
+        assert_eq!(deleted.unreadable, [batch]);
+        assert!(store.keys().contains(&layout().fresh_key(batch)));
     }
 
     /// An object that is gone, or empty, holds no index that keeps it.
@@ -2400,9 +2443,9 @@ mod tests {
         layout().manifest_key(&crate::object_prefix(proving(), REVISION))
     }
 
-    /// Store a manifest of [`proving`] whose floor is `floor`.
-    async fn store_manifest(store: &MemoryStore, floor: Option<u64>) {
-        let manifest = iggy_object_store::PartitionManifest {
+    /// A manifest of [`proving`] whose floor is `floor`.
+    fn manifest(floor: Option<u64>) -> iggy_object_store::PartitionManifest {
+        iggy_object_store::PartitionManifest {
             prefix: crate::object_prefix(proving(), REVISION),
             published_at: 1,
             writer: iggy_object_store::ManifestWriter::default(),
@@ -2411,7 +2454,16 @@ mod tests {
             segments_keyed_by_both_offsets: true,
             may_hold_unpublished_whole_batches: false,
             segments: Vec::new(),
-        };
+        }
+    }
+
+    /// Store a manifest of [`proving`] whose floor is `floor`.
+    async fn store_manifest(store: &MemoryStore, floor: Option<u64>) {
+        put_manifest(store, &manifest(floor)).await;
+    }
+
+    /// Store `manifest` under the manifest key of [`proving`].
+    async fn put_manifest(store: &MemoryStore, manifest: &iggy_object_store::PartitionManifest) {
         store
             .put(
                 &manifest_key(),
@@ -2420,6 +2472,61 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// An origin recovery refuses a manifest of another partition, and one
+    /// whose segments are keyed by their first offset alone, so neither
+    /// lists a batch for it. The objects of the partition stay as they do
+    /// without a stored manifest.
+    #[compio::test]
+    async fn given_a_stored_manifest_that_a_recovery_refuses_when_deleting_objects_of_its_partition_should_keep_them()
+     {
+        let sweeper = sweeper();
+        let store = sweeper.executor().store();
+        let (proof, proof_bytes) = proving_object(5, 1, 10, 2);
+        let (batch, batch_bytes) = batch_object(6);
+        let segment = iggy_object_store::ManifestSegment {
+            start_offset: 0,
+            end_offset: 11,
+            start_timestamp: 0,
+            end_timestamp: 0,
+            max_timestamp: 0,
+            size: 1,
+            crc32c: 0,
+            hash: [0; 32],
+        };
+        let refused = [
+            (
+                iggy_object_store::PartitionManifest {
+                    prefix: crate::object_prefix(IggyNamespace::new(1, 1, 1), REVISION),
+                    ..manifest(Some(11))
+                },
+                "of another partition",
+            ),
+            (
+                iggy_object_store::PartitionManifest {
+                    segments_keyed_by_both_offsets: false,
+                    segments: vec![segment],
+                    ..manifest(Some(11))
+                },
+                "keyed by the first offset alone",
+            ),
+        ];
+
+        for (manifest, why) in refused {
+            put_manifest(store, &manifest).await;
+            store_bytes(store, proof, proof_bytes.clone()).await;
+            store_bytes(store, batch, batch_bytes.clone()).await;
+            let deleted = sweeper
+                .delete(
+                    vec![proof, batch],
+                    floors(Some(11)),
+                    TierScope::new().token(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(deleted.kept, [proof, batch], "a manifest {why}");
+        }
     }
 
     /// A recovery from the store alone starts at the floor of the stored

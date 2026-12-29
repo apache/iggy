@@ -729,10 +729,11 @@ where
             failed: finished.objects.clone(),
             ..FreshDeleted::default()
         });
+        let left: BTreeSet<u128> = failed.iter().chain(&kept).copied().collect();
         let deleted: Vec<u128> = finished
             .objects
             .into_iter()
-            .filter(|object| !failed.contains(object) && !kept.contains(object))
+            .filter(|object| !left.contains(object))
             .collect();
         if !failed.is_empty() {
             tracing::warn!(
