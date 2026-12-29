@@ -290,6 +290,18 @@ pub(super) fn submit_request(
     answer
 }
 
+/// The status of the answer to a send, once it is there.
+pub(super) fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
+    answer
+        .try_recv()
+        .unwrap()
+        .unwrap()
+        .try_into_typed::<ReplyHeader>()
+        .unwrap()
+        .header()
+        .status
+}
+
 /// [`submit_send`] that waits for room in the shard's inbox, for a test that
 /// submits more sends at once than the inbox holds.
 async fn submit_send_when_room(
@@ -323,18 +335,6 @@ async fn submit_send_to_when_room(
             Err(crossfire::TrySendError::Disconnected(_)) => panic!("the shard's inbox is gone"),
         }
     }
-}
-
-/// The status of the answer to a send, once it is there.
-pub(super) fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
-    answer
-        .try_recv()
-        .unwrap()
-        .unwrap()
-        .try_into_typed::<iggy_binary_protocol::ReplyHeader>()
-        .unwrap()
-        .header()
-        .status
 }
 
 /// Objects with data this shard stored: every object it stored but those

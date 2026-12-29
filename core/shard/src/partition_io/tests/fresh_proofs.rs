@@ -559,7 +559,9 @@ async fn given_a_client_with_an_unanswered_send_when_it_sends_again_should_refus
 #[compio::test]
 async fn given_a_batch_that_skips_its_producers_next_one_when_its_object_is_sealed_should_answer_it_there_and_claim_where_the_later_batches_commit()
  {
-    const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
+    // A partition that keeps the long-term log keeps its last prepare slot
+    // for its geo position commands, so its sends fill one fewer.
+    const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64 - 1;
     const AFTER: u64 = 2;
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(placing_owner(directory.path())).await;

@@ -16,7 +16,7 @@
 // under the License.
 
 import {
-  LaneBlockedError, OPERATION_TIMEOUT_MS, OperationNotRetainedError, OperationUncertainError
+  LaneBlockedError, OPERATION_TIMEOUT_MS, OperationNotRetainedError, OperationUncertainError, subscribeSession
 } from '../../client/client.operation.js';
 import { idKey, type Id } from '../identifier.utils.js';
 import type {
@@ -87,11 +87,12 @@ const getGroupState = (client: RawClient): GroupState => {
     endedSessions: 0,
   };
   groupStates.set(client, state);
-  client.on('sessionReset', (signedIn) => {
+  subscribeSession(client, (change) => {
+    if (change?.state === 'active') return;
     state.cursors.clear();
     state.pendingJoin = undefined;
     state.sessionGeneration += 1;
-    if (signedIn) state.endedSessions += 1;
+    if (change?.signedIn) state.endedSessions += 1;
   });
   client.on('heartbeat', () => {
     // Expire instead of delete so an unchanged assignment keeps its

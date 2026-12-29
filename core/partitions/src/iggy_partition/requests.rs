@@ -585,7 +585,8 @@ where
             },
         );
 
-        let (message, frame_bytes) = self.convert_admitted_request(namespace, message, source)?;
+        let (mut message, frame_bytes) =
+            self.convert_admitted_request(namespace, message, source)?;
         self.refuse_unavailable_request(&message, reply, source)
             .await?;
 
@@ -595,7 +596,7 @@ where
         // Latched only once the request is queued or pipelined, so a refusal
         // below never leaves an install the partition will not apply.
         let owner_install = self.admitted_owner_install(&message, reply).await?;
-        self.refuse_unready_session(&message, reply, client_id, frame_bytes)
+        self.refuse_unready_session(&mut message, reply, client_id, frame_bytes)
             .await?;
 
         self.refuse_retirement_conflict(&message, reply, client_id)
@@ -645,6 +646,23 @@ where
         let offset_blocked = consumer_offset.is_some_and(|(kind, id, offset, _)| {
             self.consumer_offset_is_blocked(kind, id, offset, true)
         });
+        if let Some((kind, consumer_id, _, _)) = consumer_offset
+            && ((message.header().operation == Operation::DeleteConsumerOffset
+                && self.geo_delete_blocked_by_adoption(kind, consumer_id))
+                || (message.header().operation == Operation::StoreConsumerOffset
+                    && kind == ConsumerKind::Consumer
+                    && self.geo_plain_consumer_store_blocked(consumer_id)))
+        {
+            Self::send_partition_deny_or_log(
+                consensus,
+                message.header(),
+                IggyError::TransientNotAccepted.as_code(),
+                "geo position change waiting on adoption or bind",
+                reply.take(),
+            )
+            .await;
+            return ControlFlow::Break(());
+        }
         self.refuse_invalid_offset_change(&message, reply, consumer_offset, offset_blocked)
             .await?;
 
@@ -1152,14 +1170,14 @@ where
     )]
     async fn refuse_unready_session(
         &self,
-        message: &Message<RoutedRequestHeader>,
+        message: &mut Message<RoutedRequestHeader>,
         reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
         client_id: u128,
         frame_bytes: usize,
     ) -> ControlFlow<()> {
         let consensus = self.consensus();
         if message.header().operation == Operation::StateMachineCommand
-            && let Some((error, reason)) = self.command_refusal(message.header(), message.body())
+            && let Some((error, reason)) = self.command_refusal(message)
         {
             // The others are transient. This one is a caller's bug, and a
             // server-originated command has no client to report it to.
@@ -1675,6 +1693,32 @@ where
         ControlFlow::Continue(())
     }
 
+    /// Whether a single-replica `NoAck` consumer offset mutation can bypass
+    /// VSR without diverging `GeoPositions`.
+    fn local_no_ack_offset(
+        &self,
+        operation: Operation,
+        consumer_offset: Option<ParsedOffsetRequest>,
+    ) -> Option<(ConsumerKind, u32, Option<u64>)> {
+        let (kind, consumer_id, offset, AckLevel::NoAck) = consumer_offset? else {
+            return None;
+        };
+        if self.consensus().replica_count() != 1
+            || !matches!(
+                operation,
+                Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+            )
+            || (operation == Operation::DeleteConsumerOffset
+                && self.has_geo_delete_effect(kind, consumer_id))
+            || (operation == Operation::StoreConsumerOffset
+                && offset
+                    .is_some_and(|offset| self.has_geo_store_effect(kind, consumer_id, offset)))
+        {
+            return None;
+        }
+        Some((kind, consumer_id, offset))
+    }
+
     /// How an admitted request goes on: the node-local `NoAck` path, the
     /// request queue, or a prepare that this call pipelines.
     async fn dispose_admitted_request(
@@ -1687,15 +1731,8 @@ where
         source: RequestSource,
     ) -> ControlFlow<(), Disposition> {
         let consensus = self.consensus();
-        // The node-local fast path is safe only for a single-replica
-        // partition. Every mutation in a replicated partition enters VSR
-        // regardless of the acknowledgement byte.
-        if let Some((kind, consumer_id, offset, AckLevel::NoAck)) = consumer_offset
-            && consensus.replica_count() == 1
-            && matches!(
-                message.header().operation,
-                Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset,
-            )
+        if let Some((kind, consumer_id, offset)) =
+            self.local_no_ack_offset(message.header().operation, consumer_offset)
         {
             ControlFlow::Continue(Disposition::NoAck {
                 request_header: Box::new(*message.header()),
@@ -1721,7 +1758,8 @@ where
             // Two-queue: prepare slot -> project+replicate; prepare full +
             // request room -> buffer; both full -> drop+warn (client retries
             // via read-timeout).
-            let queued = self.local_request_must_queue() || offset_blocked;
+            let queued = offset_blocked
+                || (self.local_request_must_queue() && !Self::is_geo_command(&message));
             let linked = source == RequestSource::Linked;
             // A linked batch was checked against the end of the log. A
             // wait in the queue would let that end move under it, and the
@@ -1815,7 +1853,7 @@ where
         self.resynchronize_consumer_offset_reservations();
         let mut promoted = 0;
         let mut consecutive_denials = 0usize;
-        while promoted < slots_freed && !self.consensus.pipeline_is_full() {
+        while promoted < slots_freed && !self.local_pipeline_full() {
             if !self.consensus.is_primary()
                 || !self.consensus.is_normal()
                 || self.consensus.is_transferring()
@@ -2158,7 +2196,7 @@ where
                 && self.consensus.is_normal()
                 && !self.consensus.is_transferring()
                 && !self.consensus.needs_superblock_persist()
-                && !self.consensus.pipeline_is_full()
+                && !self.local_pipeline_full()
                 && self.consensus.with_pipeline(|pipeline| {
                     pipeline.request_head().is_some_and(|request| {
                         !self.queued_request_is_blocked(&request.message, request.local_order)
@@ -2284,7 +2322,7 @@ where
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             message.header().size as usize
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE
+                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OFFSET_OVERHEAD
         } else {
             message.as_slice().len()
         }
