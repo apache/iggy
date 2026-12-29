@@ -1658,19 +1658,25 @@ async fn given_a_refused_rewind_whose_read_for_the_owner_is_refused_for_now_past
             REFUSED_READS,
         ),
     );
+    cluster.hold(LEAVE_CONSUMER_GROUP_CODE);
     let started = Instant::now();
+    let mut closing = pin!(fed.reader.close());
+    let before_leave = (CLOSE_BUDGET * 3 / 4).saturating_sub(Duration::from_millis(1));
+    assert!(timeout(before_leave, &mut closing).await.is_err());
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 0);
 
-    let closed = fed.reader.close().await;
+    let closed = closing.await;
 
     assert!(
         matches!(closed, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
         "{closed:?}"
     );
     assert!(
-        started.elapsed() <= CLOSE_BUDGET + Duration::from_secs(1),
-        "the close exceeded the close budget: {:?}",
+        (CLOSE_BUDGET..=CLOSE_BUDGET + Duration::from_secs(1)).contains(&started.elapsed()),
+        "the close took {:?}",
         started.elapsed()
     );
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
     let mut stored = stored_offsets(&cluster);
     stored.sort_unstable();
     assert_eq!(stored, [BATCH.start() - 1, NEXT_BATCH.start() - 1]);
@@ -1701,6 +1707,28 @@ async fn given_a_binary_deadline_when_holding_a_partition_past_the_deadline_shou
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_lane_blocked_during_rewind_when_closing_should_skip_its_remaining_writes() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    let progress = Arc::clone(&fed.reader.shared.progress);
+    fed.send(Ok(vec![fed.batch(PARTITION, BATCH, CONTEXT)]));
+    fed.send(Ok(vec![fed.batch(PARTITION, BATCH, RECREATED)]));
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+
+    let (closed, ()) = tokio::join!(fed.reader.close(), async {
+        eventually("the first rewind is in flight", || {
+            cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        })
+        .await;
+        progress.block(PARTITION, 42);
+        cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    });
+
+    assert_eq!(closed, Err(IggyError::PartitionLaneBlocked(PARTITION, 42)));
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_silent_server_when_closing_multiple_partitions_should_end_at_the_close_budget() {
     const NEXT_BATCH: RangeInclusive<u64> = SEEK_OFFSET..=SEEK_OFFSET + 1;
     let (client, cluster) = connect_to_one_replica().await;
@@ -1723,10 +1751,11 @@ async fn given_a_silent_server_when_closing_multiple_partitions_should_end_at_th
         "expected close against silent server to fail"
     );
     assert!(
-        started.elapsed() <= CLOSE_BUDGET + Duration::from_secs(1),
-        "close against silent server exceeded the close budget: {:?}",
+        (CLOSE_BUDGET..=CLOSE_BUDGET + Duration::from_secs(1)).contains(&started.elapsed()),
+        "close against silent server took {:?}",
         started.elapsed()
     );
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
 }
 
 /// The close start ends the retries of a write outside the close, also of a write of the

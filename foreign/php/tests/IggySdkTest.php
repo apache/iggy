@@ -23,6 +23,7 @@ use Iggy\Client as IggyClient;
 use Iggy\CommitAfter;
 use Iggy\CommitEvery;
 use Iggy\CommitPolicy;
+use Iggy\Exception\IggyException;
 use Iggy\Exception\NotFoundException;
 use Iggy\Exception\PendingOperationException;
 use Iggy\Partition;
@@ -40,7 +41,9 @@ final class IggySdkTest extends TestCase
     private const GET_ME_CODE = 20;
     private const CONSUMER_ID = 1;
     private const INVALID_COMMAND_CODE = 3;
+    private const TRANSIENT_NOT_ACCEPTED_CODE = 58;
     private const HISTORY_UNAVAILABLE_CODE = 87;
+    private const OPERATION_UNCERTAIN_CODE = 14006;
     private const PARTITION_LANE_BLOCKED_CODE = 14009;
     private const FETCH_PROGRESS_UNCERTAIN_CODE = 14010;
     private const EMPTY_READ_TIMEOUT_MICROS = 100_000;
@@ -1126,6 +1129,39 @@ final class IggySdkTest extends TestCase
         }
     }
 
+    public function testIteratorAdvancesPastProbedMessagesWithoutCallingCurrent(): void
+    {
+        $client = new_client();
+        $stream = unique_name('skip-stream');
+        $topic = unique_name('skip-topic');
+        $group = unique_name('skip-group');
+        try {
+            create_stream_and_topic($client, $stream, $topic);
+            $client->sendMessages($stream, $topic, 0, [new SendMessage('first'), new SendMessage('second'), new SendMessage('third')]);
+            $consumer = $client->consumerGroup($group, $stream, $topic, PollingStrategy::first(),
+                new PollOptions(commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing))));
+            $iterator = $consumer->iterMessages(micros(2));
+            $limited = new LimitIterator($iterator, 1, 1);
+            assert_same(['second'], collect_payloads(iterator_to_array($limited, false)));
+            assert_same(2, $iterator->key());
+
+            $calls = 0;
+            iterator_apply($iterator, static function () use (&$calls): bool {
+                return ++$calls < 2;
+            });
+            assert_same(1, $calls);
+            assert_same(3, $iterator->key());
+
+            $client->sendMessages($stream, $topic, 0, [new SendMessage('fourth')]);
+            assert_same(1, iterator_count($iterator));
+            assert_same(4, $iterator->key());
+            unset($limited, $iterator, $consumer);
+            assert_same(3, $client->getConsumerOffset($stream, $topic, $group, 0, true)?->stored_offset);
+        } finally {
+            cleanup_stream_with_topics($client, $stream, [$topic]);
+        }
+    }
+
     public function testIteratorProbeDoesNotDeliverOrCommitAnUnseenMessage(): void
     {
         $client = new_client();
@@ -1148,6 +1184,30 @@ final class IggySdkTest extends TestCase
                 assert_null($iterator->current());
                 assert_null($client->getConsumerOffset($stream, $topic, $group, 0, true)?->stored_offset);
             }
+        } finally {
+            cleanup_stream_with_topics($client, $stream, [$topic]);
+        }
+    }
+
+    public function testIdleIteratorStopsRequestingCommittingReadsUntilTheNextWait(): void
+    {
+        $client = new_client();
+        $stream = unique_name('idle-stream');
+        $topic = unique_name('idle-topic');
+        $group = unique_name('idle-group');
+        try {
+            create_stream_and_topic($client, $stream, $topic);
+            $consumer = $client->consumerGroup($group, $stream, $topic, PollingStrategy::first(),
+                new PollOptions(max_wait_micros: 50_000, commit: CommitPolicy::onRead()));
+            $iterator = $consumer->iterMessages(self::EMPTY_READ_TIMEOUT_MICROS);
+            assert_same(false, $iterator->valid());
+            usleep(250_000);
+            $client->sendMessages($stream, $topic, 0, [new SendMessage('after-timeout')]);
+            $stored = static fn (): ?int => $client->getConsumerOffset($stream, $topic, $group, 0, true)?->stored_offset;
+            assert_null(read_until($stored, 0, self::UNCOUNTED_WAIT_SECONDS));
+            assert_same('after-timeout', $consumer->iterMessages(micros(5))->current()?->payload());
+            $consumer->shutdown();
+            assert_same(0, $stored());
         } finally {
             cleanup_stream_with_topics($client, $stream, [$topic]);
         }
@@ -1602,6 +1662,19 @@ PHP;
         }
     }
 
+    public function testChildCleanupAfterOutputCallbackThrows(): void
+    {
+        $child = start_php_child('<?php sleep(30);');
+        $failure = new RuntimeException('output callback failed');
+        $error = assert_throws(static fn () => finish_php_child($child, 2.0, static fn () => throw $failure));
+
+        assert_same($failure, $error);
+        assert_true(!is_resource($child['process']));
+        assert_true(!is_resource($child['stdout']));
+        assert_true(!is_resource($child['stderr']));
+        assert_true(!file_exists($child['script']));
+    }
+
     #[TestDox('Consumer shutdown() succeeds in a shutdown function after a PHP fatal error in the consumeMessages() callback')]
     public function testConsumerShutdownSucceedsAfterFatalErrorInConsumeMessagesCallback(): void
     {
@@ -1659,7 +1732,9 @@ register_shutdown_function(static function () use ($consumer): void {
 $consumer->consumeMessages(
     static function (ReceiveMessage $message): void {
         if ($message->offset() === 2) {
-            trigger_error('fatal in callback', E_USER_ERROR);
+            set_time_limit(1);
+            while (true) {
+            }
         }
     },
     3,
@@ -1682,8 +1757,8 @@ PHP;
 
             assert_true(!$result['timed_out'], "child timed out:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}");
             assert_true(
-                str_contains($result['stderr'], 'fatal in callback'),
-                "expected E_USER_ERROR in stderr, got:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}",
+                str_contains($result['stderr'], 'Maximum execution time'),
+                "expected a time limit fatal error in stderr, got:\nstdout: {$result['stdout']}\nstderr: {$result['stderr']}",
             );
             assert_true(
                 str_contains($result['stdout'], 'SHUTDOWN=OK'),
@@ -1825,48 +1900,50 @@ while (true) {
         if (is_resource($upstream)) {
             stream_set_blocking($accepted, false);
             stream_set_blocking($upstream, false);
-            $pairs[] = [$accepted, $upstream];
+            $pairs[] = [[$accepted, $upstream, ''], [$upstream, $accepted, '']];
         } else {
             fclose($accepted);
         }
     }
     $frozen = file_exists($freezeFile);
     $read = [$server];
+    $write = [];
     if (!$frozen) {
-        foreach ($pairs as [$clientSock, $upSock]) {
-            $read[] = $clientSock;
-            $read[] = $upSock;
+        foreach ($pairs as $pair) {
+            foreach ($pair as [$from, $to, $pending]) {
+                if ($pending === '') {
+                    $read[] = $from;
+                } else {
+                    $write[] = $to;
+                }
+            }
         }
     }
-    $write = null;
     $except = null;
-    @stream_select($read, $write, $except, 0, 20_000);
-    if ($frozen) {
+    if (@stream_select($read, $write, $except, 0, 20_000) === false || $frozen) {
         continue;
     }
-    foreach ($pairs as $index => [$clientSock, $upSock]) {
-        foreach ([[$clientSock, $upSock], [$upSock, $clientSock]] as [$from, $to]) {
-            if (!in_array($from, $read, true)) {
+    foreach ($pairs as $index => $pair) {
+        foreach ($pair as $direction => [$from, $to, $pending]) {
+            if (in_array($to, $write, true)) {
+                $written = @fwrite($to, $pending);
+                if ($written !== false) {
+                    $pairs[$index][$direction][2] = substr($pending, $written);
+                    continue;
+                }
+            } elseif (in_array($from, $read, true)) {
+                $data = @fread($from, 65536);
+                if ($data !== false && ($data !== '' || !feof($from))) {
+                    $pairs[$index][$direction][2] = $data;
+                    continue;
+                }
+            } else {
                 continue;
             }
-            $data = @fread($from, 65536);
-            if ($data === '' || $data === false) {
-                if (feof($from)) {
-                    @fclose($clientSock);
-                    @fclose($upSock);
-                    unset($pairs[$index]);
-                    break;
-                }
-                continue;
-            }
-            $remaining = $data;
-            while ($remaining !== '') {
-                $written = @fwrite($to, $remaining);
-                if ($written === false || $written === 0) {
-                    break;
-                }
-                $remaining = substr($remaining, $written);
-            }
+            fclose($from);
+            fclose($to);
+            unset($pairs[$index]);
+            break;
         }
     }
 }
@@ -1933,9 +2010,11 @@ PHP;
             $error = assert_throws(static fn () => $reader->close());
             $elapsed = microtime(true) - $started;
 
+            assert_instance_of(PendingOperationException::class, $error);
+            assert_same(self::OPERATION_UNCERTAIN_CODE, $error->getCode());
             assert_true(
-                $elapsed <= 13.0,
-                sprintf('close() exceeded the 10 s budget: took %.2fs (%s)', $elapsed, $error->getMessage()),
+                $elapsed >= 9.5 && $elapsed <= 13.0,
+                sprintf('close() took %.2fs with a 10 s budget (%s)', $elapsed, $error->getMessage()),
             );
         } finally {
             proc_terminate($proxy['process'], 9);
@@ -2207,12 +2286,10 @@ PHP;
                 $error = assert_throws(static fn () => $reader->seek($partitionId, PollingStrategy::offset(1)));
                 $elapsed = microtime(true) - $started;
 
+                assert_same(IggyException::class, $error::class);
+                assert_same(self::TRANSIENT_NOT_ACCEPTED_CODE, $error->getCode());
                 assert_true(
-                    !$error instanceof PendingOperationException,
-                    'timed-out wait before any write must not report OperationUncertain',
-                );
-                assert_true(
-                    $elapsed <= 12.0,
+                    $elapsed >= 9.5 && $elapsed <= 12.0,
                     sprintf('seek() waited %.2fs instead of ending at the 10 s deadline', $elapsed),
                 );
             } finally {

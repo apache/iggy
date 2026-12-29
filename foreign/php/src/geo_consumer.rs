@@ -291,6 +291,16 @@ fn poll_geo_consumer(
         .map(|message| message.map(GeoReceivedMessage::from))
 }
 
+impl GeoMessageIterator {
+    fn finish(&self, message: Option<GeoReceivedMessage>) {
+        if let Some(item) = message
+            && let Ok(mut consumer) = self.inner.try_lock()
+        {
+            consumer.finish_message(item.message.checkpoint);
+        }
+    }
+}
+
 #[php_impl]
 impl GeoMessageIterator {
     pub fn current(&mut self) -> PhpResult<Option<GeoReceivedMessage>> {
@@ -304,18 +314,19 @@ impl GeoMessageIterator {
         self.state.key()
     }
 
-    pub fn next(&mut self) {
-        if let Some(item) = self.state.advance()
-            && let Ok(mut consumer) = self.inner.try_lock()
-        {
-            consumer.finish_message(item.message.checkpoint);
-        }
+    pub fn next(&mut self) -> PhpResult {
+        let message = self
+            .state
+            .advance(|| poll_geo_consumer(&self.inner, Some(Duration::ZERO)))?;
+        self.finish(message);
+        Ok(())
     }
 
     /// Starts a loop on the next unread message, moving past a message only if `current()`
     /// already handed it out, as a stream has no earlier messages to go back to.
     pub fn rewind(&mut self) {
-        self.next();
+        let message = self.state.rewind();
+        self.finish(message);
     }
 
     pub fn valid(&mut self) -> PhpResult<bool> {

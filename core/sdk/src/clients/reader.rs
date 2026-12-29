@@ -603,34 +603,16 @@ impl PartitionReader {
     /// offset at offset 0. It does not move the offset back over the batches of a partition that
     /// left the assignment. A group reader then leaves its group.
     ///
-    /// The close waits at most until the deadlines of any in-flight `OnRead` committing reads
-    /// (which it cancels immediately on binary transports), then bounds all offset rewinds,
-    /// `Auto` offset flushes (sent concurrently across partitions so one silent node does not
-    /// exhaust the budget of healthy partitions), and leaving the group by one shared 10 s
-    /// budget. The start of the close ends owner-lookup retries of every other write, such as a
-    /// commit of the application: its refusal stands, and it does not go again. A dropped close
-    /// sends neither the writes that did not go yet nor the leave, so a group member stays in
-    /// its group until its session ends.
+    /// The reader waits for started seek writes to settle, then cancels in-flight `OnRead` reads on binary transports and waits up to each read's deadline. Final owner checks, offset rewinds, `Auto` flushes and group leave then share 10 s. Writes run concurrently across partitions. A group reader reserves the last quarter of the budget for leaving the group.
+    ///
+    /// Closing ends owner lookup retries for other writes, including application commits. Dropping the close future skips any unsent writes and the leave, so a group member can remain in its group until its session ends.
     ///
     /// # Errors
     ///
     /// The first failed store of the `OnRead` or the `Auto` close. The close abandons a store or
     /// a delete with an unknown outcome on the client, so a later reader of the partition can
     /// write. With `OnRead`, [`IggyError::FetchProgressUncertain`] means a lost read could not be separated from a trim or the final ownership check failed. The reader skips rewinds on unresolved partitions. For [`IggyError::PartitionLaneBlocked`], resolve an offset write or abandon a committing poll before another reader starts.
-    pub async fn close(self) -> Result<(), IggyError> {
-        self.close_with_budget(None).await
-    }
-
-    /// Runs [`Self::close`] using `budget` for the write and leave phase so callers such as
-    /// [`IggyConsumer::shutdown`] can share one overall close deadline with an earlier flush step.
-    pub(crate) async fn close_until(self, budget: Instant) -> Result<(), IggyError> {
-        self.close_with_budget(Some(budget)).await
-    }
-
-    async fn close_with_budget(
-        mut self,
-        explicit_budget: Option<Instant>,
-    ) -> Result<(), IggyError> {
+    pub async fn close(mut self) -> Result<(), IggyError> {
         self.shared.close_membership();
         self.shared.progress.stop_retries();
         // The rewind goes after each seek write, also of a seek dropped after its write started.
@@ -643,13 +625,8 @@ impl PartitionReader {
             // close abandons them.
             let _: Option<()> = task.await.ok();
         }
-        // The worker starts this budget before its final owner probes. Readers without
-        // committing reads can inherit the deadline of an earlier consumer flush.
-        let budget = *self
-            .shared
-            .progress
-            .close_deadline
-            .get_or_init(|| explicit_budget.unwrap_or_else(|| Instant::now() + CLOSE_BUDGET));
+        let deadlines = self.shared.progress.close_deadlines(None);
+        let budget = deadlines.writes;
         // A seek that moved after its caller dropped it replaced batches that its call did not
         // drop.
         self.drop_replaced();
@@ -700,10 +677,11 @@ impl PartitionReader {
         }
         // The server refuses a store from a member that left, so the rewind goes first.
         if let Some(membership) = &self.shared.membership {
-            let grace = budget
+            let grace = deadlines
+                .leave
                 .checked_add(Duration::from_millis(250))
-                .unwrap_or(budget);
-            let _left = timeout_at(grace, with_deadline(budget, membership.leave())).await;
+                .unwrap_or(deadlines.leave);
+            let _left = timeout_at(grace, with_deadline(deadlines.leave, membership.leave())).await;
         }
         result?;
         match self.shared.progress.blocks().first() {

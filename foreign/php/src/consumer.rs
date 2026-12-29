@@ -273,7 +273,10 @@ impl IggyConsumer {
                     }
                 });
                 match waited {
-                    None => return Ok(processed_count),
+                    None => {
+                        let _: bool = consumer.end_wait();
+                        return Ok(processed_count);
+                    }
                     Some(Ok(message)) => message,
                     Some(Err(error)) => {
                         drop(consumer);

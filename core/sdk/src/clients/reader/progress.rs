@@ -41,8 +41,8 @@ use tracing::{error, warn};
 
 use uncertain_stores::{PendingUncertainStore, UncertainStores};
 
-use super::ORDERING;
 use super::worker::{lasting_refusal, permanent_refusal, transient_refusal};
+use super::{CLOSE_BUDGET, ORDERING};
 use crate::client_wrappers::client_wrapper::{ClientWrapper, PollProbe};
 use crate::driver::{OperationDriver, STORE_DEADLINE, operation_deadline, with_deadline};
 
@@ -129,8 +129,14 @@ pub struct Progress {
     /// True once the reader closes or drops. Then only a write of the close retries its read
     /// for the owner.
     stopping: watch::Sender<bool>,
-    pub(super) close_deadline: OnceLock<Instant>,
+    close_deadlines: OnceLock<CloseDeadlines>,
     pub(super) unresolved_probes: OnceLock<BTreeMap<u32, u64>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CloseDeadlines {
+    pub(crate) writes: Instant,
+    pub(super) leave: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -384,7 +390,7 @@ impl Progress {
             refresh_requested: AtomicBool::new(false),
             retry_interval,
             stopping: watch::Sender::new(false),
-            close_deadline: OnceLock::new(),
+            close_deadlines: OnceLock::new(),
             unresolved_probes: OnceLock::new(),
         }
     }
@@ -714,6 +720,19 @@ impl Progress {
     /// without end. Their refusal stands.
     pub(crate) fn stop_retries(&self) {
         let _: bool = self.stopping.send_replace(true);
+    }
+
+    pub(crate) fn close_deadlines(&self, deadline: Option<Instant>) -> CloseDeadlines {
+        *self.close_deadlines.get_or_init(|| {
+            let now = Instant::now();
+            let leave = deadline.unwrap_or(now + CLOSE_BUDGET);
+            let writes = if self.consumer.kind == ConsumerKind::ConsumerGroup {
+                leave - leave.saturating_duration_since(now) / 4
+            } else {
+                leave
+            };
+            CloseDeadlines { writes, leave }
+        })
     }
 
     /// Resolves once the retries of the read for the owner of a write end: at the end of the

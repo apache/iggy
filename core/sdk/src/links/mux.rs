@@ -876,8 +876,8 @@ async fn read_tcp_reply<R: AsyncRead + Unpin>(
         .frame_size(&header)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     let body_len = size - HEADER_SIZE;
+    let buffered = buf.len().min(body_len);
     if !read {
-        let buffered = buf.len().min(body_len);
         buf.advance(buffered);
         let remaining = body_len - buffered;
         if remaining > 0 {
@@ -899,22 +899,16 @@ async fn read_tcp_reply<R: AsyncRead + Unpin>(
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
-        // A retained acknowledgement must not pin the whole read buffer.
-        let body = if body_len <= HEADER_SIZE {
-            let body = Bytes::copy_from_slice(&buf[..body_len]);
-            buf.advance(body_len);
-            body
-        } else {
-            buf.split_to(body_len).freeze()
-        };
+        let body = Bytes::copy_from_slice(&buf[..body_len]);
+        buf.advance(body_len);
         return Ok(Some(Reply { header, body }));
     }
     // Stream large frames directly into an exact-sized buffer so the reusable
     // chunk buffer stays small and a trailing small reply cannot pin this allocation.
     let mut body = BytesMut::with_capacity(body_len);
-    body.extend_from_slice(buf);
-    buf.clear();
-    let missing = body_len - body.len();
+    body.extend_from_slice(&buf[..buffered]);
+    buf.advance(buffered);
+    let missing = body_len - buffered;
     let mut frame_rest = (&mut *reader).take(missing as u64);
     while body.len() < body_len {
         if frame_rest.read_buf(&mut body).await? == 0 {
@@ -1937,6 +1931,34 @@ mod tests {
 
         assert_eq!(delivered.await.unwrap().unwrap().body, reply_body(1));
         assert!(spanning.buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_buffered_tcp_replies_when_reading_should_isolate_each_body_from_the_chunk() {
+        let (link, _peer) = tcp_link();
+        let (pending, _received) = oneshot::channel();
+        let _entry = link.shared.wait_for(1, pending, None, false).unwrap();
+        for size in [
+            HEADER_SIZE + 1,
+            TCP_READ_CHUNK_SIZE,
+            TCP_READ_CHUNK_SIZE + 1,
+        ] {
+            let body = vec![42; size];
+            let next = reply(1, b"next");
+            let mut buf = BytesMut::with_capacity(2 * TCP_READ_CHUNK_SIZE);
+            buf.extend_from_slice(&reply(1, &body));
+            buf.extend_from_slice(&next);
+            let allocation = buf.as_ptr().addr()..buf.as_ptr().addr() + buf.capacity();
+
+            let first = read_tcp_reply(&mut tokio::io::empty(), &mut buf, &link.shared)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(first.body, body);
+            assert_eq!(buf.as_ref(), next);
+            assert!(!allocation.contains(&first.body.as_ptr().addr()));
+        }
     }
 
     #[tokio::test]

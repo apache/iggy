@@ -160,6 +160,9 @@ impl Progress {
                 | Rewind::Delivered(start) => start,
             };
             let partition = checkpoint.partition_id();
+            if self.blocked.contains_key(&partition) {
+                break;
+            }
             let assignment = self.assignment(partition, checkpoint.stamp());
             let result = match step {
                 Rewind::Restore(start)

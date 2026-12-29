@@ -141,6 +141,10 @@ final class ConsumerGroupsTest extends TestCase
             $iterator->next();
             $geo->seek($first->origin, 0, PollingStrategy::first());
             assert_true($iterator->valid());
+            $iterator->next();
+            assert_same('second', $iterator->current()?->message->payload());
+            $iterator->next();
+            assert_true($iterator->valid());
             $geo->shutdown();
             assert_null($iterator->current());
         } finally {
@@ -337,8 +341,8 @@ PHP;
     {
         $repoRoot = dirname(__DIR__, 3);
         $candidates = [
-            $repoRoot . '/target/release/iggy-server',
             $repoRoot . '/target/debug/iggy-server',
+            $repoRoot . '/target/release/iggy-server',
         ];
         $binary = null;
         foreach ($candidates as $candidate) {
@@ -357,7 +361,8 @@ PHP;
         mkdir($dir . '/data', 0o777, true);
         mkdir($dir . '/store', 0o777, true);
 
-        $env = array_merge(getenv(), [
+        $inherited = array_filter(getenv(), static fn (string $key): bool => !str_starts_with($key, 'IGGY_'), ARRAY_FILTER_USE_KEY);
+        $env = array_merge($inherited, [
             'MIMALLOC_ALLOW_THP' => '0',
             'IGGY_PATH' => $dir . '/data',
             'IGGY_TCP_ADDRESS' => "127.0.0.1:{$tcpPort}",
@@ -371,7 +376,6 @@ PHP;
             'IGGY_ROOT_PASSWORD' => 'iggy',
             'IGGY_ENCRYPTION_ENABLED' => 'false',
         ]);
-        unset($env['IGGY_ENCRYPTION_KEY']);
 
         $descriptors = [
             0 => ['file', '/dev/null', 'r'],
@@ -381,8 +385,7 @@ PHP;
         $process = proc_open([$binary], $descriptors, $pipes, $repoRoot, $env);
         if (!is_resource($process)) {
             $this->removeDir($dir);
-
-            return null;
+            self::fail('failed to start the geo server');
         }
 
         $server = [

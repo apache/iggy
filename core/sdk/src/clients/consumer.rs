@@ -581,7 +581,8 @@ impl IggyConsumer {
     }
 
     /// As [`PartitionReader::end_wait`].
-    pub(crate) fn end_wait(&self) -> bool {
+    #[doc(hidden)]
+    pub fn end_wait(&self) -> bool {
         self.reader.as_ref().is_some_and(PartitionReader::end_wait)
     }
 
@@ -1238,6 +1239,7 @@ impl IggyConsumer {
         let close_deadline = shutdown_start
             .checked_add(super::reader::CLOSE_BUDGET.max(self.offset_drain_timeout.get_duration()))
             .unwrap_or_else(|| shutdown_start + super::reader::CLOSE_BUDGET);
+        let deadlines = progress.close_deadlines(Some(close_deadline));
         // The stores go out while the member still owns its partitions, before the close leaves
         // the group. A zero drain timeout skips the final flush wait while still stopping the
         // background committer cleanly.
@@ -1247,7 +1249,9 @@ impl IggyConsumer {
         } else if let Some(drain_deadline) =
             shutdown_start.checked_add(self.offset_drain_timeout.get_duration())
         {
-            let result = reader.flush_until(drain_deadline).await;
+            let result = reader
+                .flush_until(drain_deadline.min(deadlines.writes))
+                .await;
             if let Err(error) = &result {
                 warn!(
                     "Failed to store the counted offsets of consumer: {}. {error}",
@@ -1258,7 +1262,7 @@ impl IggyConsumer {
         } else {
             Ok(())
         };
-        let close_result = reader.close_until(close_deadline).await;
+        let close_result = reader.close().await;
         info!("Consumer: {} has been shut down.", self.consumer_name);
         flush_result.and(close_result)
     }

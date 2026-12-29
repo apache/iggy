@@ -370,10 +370,13 @@ function finish_php_child(array $child, float $timeoutSeconds = 15.0, ?callable 
         if ($restErr !== false) {
             $stderr .= $restErr;
         }
+    } catch (Throwable $error) {
+        proc_terminate($process, 9);
+        throw $error;
+    } finally {
         fclose($stdoutPipe);
         fclose($stderrPipe);
         $exitCode = proc_close($process);
-    } finally {
         @unlink($child['script']);
     }
 

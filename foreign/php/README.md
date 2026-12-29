@@ -531,7 +531,8 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   throws it. In the callback, `commit()`, `storeOffset()`, `deleteOffset()` and the
   getters work. `seek()`, `shutdown()`, `iterMessages()` and `consumeMessages()` throw
   there.
-- Use `iterMessages()` with `foreach` or `LimitIterator`. For both ordinary and geo consumers, `valid()` waits for a message without marking it delivered. `current()` takes the message. Repeated calls return the same item. Neither `next()` nor `rewind()` reads ahead. After a successful seek, the next read uses the new position. A new `foreach` resumes after the last message the iterator returned.
+- Use `iterMessages()` with `foreach` or `LimitIterator`. For both ordinary and geo consumers, `valid()` waits for a message without marking it delivered. After `valid()` returns true, `next()` skips the message if you omit `current()`. Neither `next()` nor `rewind()` reads ahead. A new `foreach` resumes after the last message the iterator returned.
+- `current()` takes a message from the shared stream. Repeated calls return the same item. A seek, rebalance or another iterator can change the next message after `valid()` returns true. In that case `current()` waits for a message at the new position and can return `null` on idle timeout or shutdown.
 - Iterators on one consumer share a stream. With automatic commits, `CommitAfter::Delivery` counts the message at `current()`. With `CommitAfter::Processing`, advancing the iterator, taking the next message through another iterator or calling `shutdown()` counts the previous message. A nested `consumeMessages()` counts its own successful callbacks. Committing a later message in the same partition also covers earlier messages, so finish the outer message first.
 - `pollMessages()` returns an `Iggy\PolledMessages` batch with `partition_id`,
   `current_offset`, `count` and `messages`. `Iggy\PollOptions` sets `count`,
@@ -612,7 +613,9 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   committing read or when you accept dropping an unresolved write, and then call
   `seek()`. If a late binary reply or resolution released the block first, abandonment
   throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
-- Call `close()` on a reader and `shutdown()` on a consumer. After started seek writes and in-flight committing reads settle, final owner checks, offset writes and group leave share a ten-second budget. Different partitions can rewind concurrently. With `CommitPolicy::onRead()`, the reader restores the last delivered position so the next run can read the remaining messages.
+- `PartitionReader::close()` waits for started seek writes and in-flight committing reads to settle. Final owner checks, offset writes and group leave then share ten seconds.
+- `Consumer::shutdown()` starts its ten-second budget at the call. Draining queued offsets, settling seek writes and waiting for committing reads all use time from that budget.
+- Both calls reserve the last quarter of the budget for leaving a consumer group. With `CommitPolicy::onRead()`, different partitions can rewind concurrently to their last delivered positions so the next run can read the remaining messages.
 - When the last `Consumer` or iterator reference disappears without `shutdown()`, cleanup tries for two seconds to flush counted automatic offsets and leave the group. It skips unfinished work and does not rewind `onRead()` prefetches. A failed leave can keep the member in its group until the session expires. Destroying a reader without `close()` or losing the process can also skip prefetched `onRead()` messages up to the effective budget, which holds at least 32 batches.
 - A poll with a fresh strategy, or an offset write without a checkpoint, uses the
   context of its route. It can fail once with `HistoryUnavailable` (87), or
