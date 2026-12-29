@@ -1546,13 +1546,14 @@ impl SegmentChain {
     /// neither an advance nor an eviction vouches for it. A seal syncs the
     /// record before the segment's bytes, so a power loss can cut a segment
     /// that boot then seals again shorter. The largest timestamp is left
-    /// out, since boot does not always recover it exactly.
+    /// out, since boot does not always recover it exactly. The fields go
+    /// first: a scan asks about every sealed segment, and nearly all match.
     pub(crate) fn outdated(&self, record: &SegmentRecord, segment: &Segment) -> bool {
-        !self.confirmed.contains(&record.start_offset)
+        (record.end_offset != segment.end_offset
+            || record.size != segment.size.as_bytes_u64()
+            || record.end_timestamp != segment.end_timestamp)
+            && !self.confirmed.contains(&record.start_offset)
             && !self.remote.contains(&record.start_offset)
-            && (record.end_offset != segment.end_offset
-                || record.size != segment.size.as_bytes_u64()
-                || record.end_timestamp != segment.end_timestamp)
     }
 
     /// The record of `segment` hashed from disk, with the hash still to fill
