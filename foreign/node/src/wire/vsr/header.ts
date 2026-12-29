@@ -159,23 +159,29 @@ const DEFERRED_CODES = new Set<number>([
   COMMAND_CODE.PollMessagesDeferred, COMMAND_CODE.FetchMessages, COMMAND_CODE.FetchMessagesFromReplica
 ]);
 
+/** Writes one request identity and its captured partition context into the first `HEADER_SIZE` bytes of `target`. */
+export const writeRequestHeader = (target: Buffer, fields: RequestHeaderFields): void => {
+  target.fill(0, 0, HEADER_SIZE);
+  target.writeUInt32LE(fields.size, REQUEST_OFFSET.size);
+  target.writeUInt8(Command.Request, REQUEST_OFFSET.command);
+  // u128 client id: two little-endian u64 halves, low half first.
+  target.writeBigUInt64LE(fields.client & U64_MASK, REQUEST_OFFSET.client);
+  target.writeBigUInt64LE(fields.client >> 64n, REQUEST_OFFSET.client + 8);
+  target.writeBigUInt64LE(fields.request, REQUEST_OFFSET.request);
+  target.writeUInt8(fields.operation, REQUEST_OFFSET.operation);
+  target.writeBigUInt64LE(fields.session, REQUEST_OFFSET.session);
+  const context = fields.context ?? EMPTY_PARTITION_CONTEXT;
+  target.writeBigUInt64LE(context.incarnation, REQUEST_OFFSET.partitionIncarnation);
+  target.writeBigUInt64LE(context.ownerGeneration, REQUEST_OFFSET.ownerGeneration);
+  target.writeBigUInt64LE(context.metadataOp, REQUEST_OFFSET.minimumMetadataOp);
+  if (fields.nonReplicatedCode !== undefined)
+    target.writeUInt32LE(fields.nonReplicatedCode, REQUEST_OFFSET.reserved);
+};
+
 /** Encodes one request identity and its captured partition context. */
 export const encodeRequestHeader = (fields: RequestHeaderFields): Buffer => {
-  const header = Buffer.alloc(HEADER_SIZE);
-  header.writeUInt32LE(fields.size, REQUEST_OFFSET.size);
-  header.writeUInt8(Command.Request, REQUEST_OFFSET.command);
-  // u128 client id: two little-endian u64 halves, low half first.
-  header.writeBigUInt64LE(fields.client & U64_MASK, REQUEST_OFFSET.client);
-  header.writeBigUInt64LE(fields.client >> 64n, REQUEST_OFFSET.client + 8);
-  header.writeBigUInt64LE(fields.request, REQUEST_OFFSET.request);
-  header.writeUInt8(fields.operation, REQUEST_OFFSET.operation);
-  header.writeBigUInt64LE(fields.session, REQUEST_OFFSET.session);
-  const context = fields.context ?? EMPTY_PARTITION_CONTEXT;
-  header.writeBigUInt64LE(context.incarnation, REQUEST_OFFSET.partitionIncarnation);
-  header.writeBigUInt64LE(context.ownerGeneration, REQUEST_OFFSET.ownerGeneration);
-  header.writeBigUInt64LE(context.metadataOp, REQUEST_OFFSET.minimumMetadataOp);
-  if (fields.nonReplicatedCode !== undefined)
-    header.writeUInt32LE(fields.nonReplicatedCode, REQUEST_OFFSET.reserved);
+  const header = Buffer.allocUnsafe(HEADER_SIZE);
+  writeRequestHeader(header, fields);
   return header;
 };
 

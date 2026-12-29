@@ -92,7 +92,34 @@ export type SendCommandOptions = {
    * command of an older lineage fails with status 40 and sends nothing, so no
    * part of the call runs under a session the caller opened after it started.
    */
-  lineage?: number
+  lineage?: number,
+  /**
+   * @internal Skip the client's single `HISTORY_UNAVAILABLE` retry on `SendMessages`
+   * so `sendMessages` can recompute a `Balanced` or `MessageKey` partition against the new topic.
+   */
+  skipHistoryRetry?: boolean,
+  /**
+   * @internal Partition count used to compute a `Balanced` or `MessageKey` partition id.
+   * When a fresh route lookup returns a different count, `sendCommand` rejects before sending
+   * so `sendMessages` can recompute once against the new count.
+   */
+  expectedPartitionCount?: number
+};
+
+/** Current session lifecycle state of a `RawClient`. */
+export type SessionState =
+  | 'idle'
+  | 'active'
+  | 'lost'
+  | 'disconnected'
+  | 'loggedOut'
+  | 'destroyed';
+
+/** Payload of the `session` event emitted by a `RawClient`. */
+export type SessionChange = {
+  readonly state: SessionState,
+  /** Always true on `active`. Otherwise true if this change ended a signed-in session. */
+  readonly signedIn: boolean
 };
 
 /**
@@ -122,6 +149,10 @@ export type RawClient = {
   ) => Promise<CommandResponse>,
   /** Whether the client has been authenticated */
   isAuthenticated: boolean
+  /** Current session lifecycle state of the client. */
+  readonly sessionState?: SessionState
+  /** Whether the client is signed in, signing in, or holds credentials to sign in again. */
+  readonly canAuthenticate?: boolean
   /** Raised by each sign-in and logout of the caller. */
   readonly lineage?: number
   /** Uses caller credentials. Any failed attempt withdraws automatic sign-in. */
@@ -178,11 +209,20 @@ export type RawClient = {
   /** Tracks one facade operation across multiple command submissions. */
   hold?: () => () => void,
   /** Registers an event listener */
-  on: (ev: string, cb: (e?: unknown) => void) => void
+  on: {
+    (ev: 'session', cb: (change: SessionChange) => void): void,
+    (ev: string, cb: (e?: unknown) => void): void
+  }
   /** Registers a one-time event listener */
-  once: (ev: string, cb: (e?: unknown) => void) => void
+  once: {
+    (ev: 'session', cb: (change: SessionChange) => void): void,
+    (ev: string, cb: (e?: unknown) => void): void
+  }
   /** Removes an event listener */
-  off?: (ev: string, cb: (e?: unknown) => void) => void
+  off?: {
+    (ev: 'session', cb: (change: SessionChange) => void): void,
+    (ev: string, cb: (e?: unknown) => void): void
+  }
   /** Returns the underlying readable stream */
   getReadStream: () => Readable
 }
