@@ -53,8 +53,8 @@ where
     }
 
     /// Crowded partitions reported by all shards on this node. The round
-    /// shard writes them after each round and relays them to shard 0, see
-    /// [`Self::relay_crowded_partitions`].
+    /// shard writes them after each round and relays them to shard 0 when
+    /// they change.
     #[must_use]
     pub fn crowded_geo_partitions(&self) -> Rc<BTreeSet<IggyNamespace>> {
         Rc::clone(&self.geo_positions.crowded_partitions.borrow())

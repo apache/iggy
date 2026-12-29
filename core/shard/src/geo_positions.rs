@@ -54,6 +54,7 @@
 //!
 //! [`IggyPartition::geo_notes`]: partitions::IggyPartition::geo_notes
 //! [`IggyPartition::geo_adoptions`]: partitions::IggyPartition::geo_adoptions
+//! [`PositionsObject`]: iggy_object_store::PositionsObject
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
