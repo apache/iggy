@@ -429,8 +429,8 @@ impl SendForecast {
             };
             let state = self.producers.entry(producer_id).or_insert_with(|| {
                 let mut state = committed.in_flight(producer_id);
-                for batch in by_producer.get(&producer_id).into_iter().flatten() {
-                    state.record(batch);
+                for stamped in by_producer.get(&producer_id).into_iter().flatten() {
+                    state.record(stamped);
                 }
                 state
             });
@@ -754,10 +754,11 @@ mod tests {
         let table = table(&[stamped(0, 0, 2, 100)]);
         let mut forecast = SendForecast::starting_at(102);
         let mut take = |producer, message_count| {
-            let _: Result<ProducerAdmission, IggyError> =
-                forecast.take(&forecast_batch(producer, message_count), &table, || {
+            let _: Option<ProducerAdmission> = forecast
+                .take(&forecast_batch(producer, message_count), &table, || {
                     Ok(UncommittedBatches::new())
-                });
+                })
+                .ok();
             forecast.next_offset()
         };
 

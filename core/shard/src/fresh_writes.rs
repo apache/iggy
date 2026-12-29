@@ -1480,11 +1480,11 @@ where
             .enumerate()
         {
             if send.object != sequence {
-                let _: Result<ProducerAdmission, IggyError> =
-                    partition.forecast_send(&mut forecast, &send.batch);
+                let _: Option<ProducerAdmission> =
+                    partition.forecast_send(&mut forecast, &send.batch).ok();
                 continue;
             }
-            let _: &mut u64 = first_offset.get_or_insert(forecast.next_offset());
+            let _: &mut u64 = first_offset.get_or_insert_with(|| forecast.next_offset());
             let admission = partition.forecast_send(&mut forecast, &send.batch);
             match partition.answer_to_producer_check(send.request.header(), admission) {
                 Some(answer) => refused.push((position, answer)),

@@ -433,7 +433,7 @@ async fn given_a_client_with_an_unanswered_send_when_it_sends_again_should_refus
             let before = uploader.started();
             let other = submit_send_to(&owner, stuck, 3, 100);
             until(&owner, |_| uploader.started() == before + 1).await;
-            for attempt in usize::from(first_prepared)..before + 1 {
+            for attempt in usize::from(first_prepared)..=before {
                 uploader.settle(attempt, true);
             }
             until(&owner, |owner| {

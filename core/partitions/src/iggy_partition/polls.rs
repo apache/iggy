@@ -659,7 +659,7 @@ where
         });
         let mut forecast = SendForecast::starting_at(self.mint_frontier());
         for batch in &queued {
-            let _: Result<ProducerAdmission, IggyError> = self.forecast_send(&mut forecast, batch);
+            let _: Option<ProducerAdmission> = self.forecast_send(&mut forecast, batch).ok();
         }
         forecast
     }
