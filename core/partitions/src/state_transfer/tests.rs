@@ -146,7 +146,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             link_trim_snapshot.as_slice(),
         ),
         (
-            28,
+            29,
             *b"ICO1",
             8,
             9,

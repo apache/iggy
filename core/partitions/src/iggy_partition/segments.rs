@@ -906,6 +906,28 @@ where
         self.remove_segments_up_to(up_to_offset, Some(hold)).await
     }
 
+    /// Enforce a committed truncation through `up_to_offset`. Without a
+    /// `hold` this is [`Self::remove_sealed_segments_up_to`]. With one,
+    /// nothing leaves past the trim that the partition's log committed, and
+    /// nothing at all before its first trim.
+    pub async fn remove_truncated_segments(
+        &mut self,
+        up_to_offset: u64,
+        hold: Option<&LinkHold>,
+    ) -> SegmentRemoval {
+        match (hold, self.link_trim_point()) {
+            (Some(hold), Some(trim_point)) => {
+                self.remove_held_segments_up_to(up_to_offset.min(trim_point), hold.clone())
+                    .await
+            }
+            (Some(_), None) => {
+                self.cancel_queued_retention();
+                SegmentRemoval::default()
+            }
+            (None, _) => self.remove_sealed_segments_up_to(up_to_offset).await,
+        }
+    }
+
     /// Drop the removal that waits for the I/O lane, so that it cannot run
     /// without the hold of a peer that stored a position since it was
     /// queued. For a partition whose topic the peers hold before its log

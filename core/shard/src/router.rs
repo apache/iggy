@@ -43,9 +43,7 @@ use message_bus::{
 };
 use metadata::impls::metadata::PartitionPlacementView;
 use metadata::stm::migration::MigrationGate;
-use partitions::{
-    FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion, SegmentRemoval,
-};
+use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::collections::{BTreeMap, VecDeque};
@@ -1586,14 +1584,22 @@ where
                 )
                 .await;
             }
-            LifecycleFrame::ReportGeoPositions { round, scope } => {
-                self.on_report_geo_positions(round, scope).await;
+            LifecycleFrame::ReportGeoPositions(request) => {
+                self.on_report_geo_positions(request.round, request.scope, request.followed_epoch)
+                    .await;
             }
-            LifecycleFrame::ReportGeoPositionsFolded { round, scope } => {
-                self.on_report_geo_positions_folded(round, scope.as_deref());
+            LifecycleFrame::ReportGeoPositionsFolded(request) => {
+                self.on_report_geo_positions_folded(
+                    request.round,
+                    request.scope.as_deref(),
+                    request.followed_epoch,
+                );
             }
             LifecycleFrame::GeoPositionsReported(report) => {
                 self.on_geo_positions_reported(*report);
+            }
+            LifecycleFrame::GeoFollowedAccepted(entries) => {
+                self.on_geo_followed_accepted(entries);
             }
             LifecycleFrame::GeoPositionsStored(finished) => {
                 self.on_positions_stored(*finished);
@@ -2003,18 +2009,9 @@ where
                 return;
             }
             link_hold = self.link_hold(namespace, partition);
-            let removal = match (&link_hold, partition.link_trim_point()) {
-                (Some(hold), Some(trim_point)) => {
-                    partition
-                        .remove_held_segments_up_to(up_to_offset.min(trim_point), hold.clone())
-                        .await
-                }
-                (Some(_), None) => {
-                    partition.cancel_queued_retention();
-                    SegmentRemoval::default()
-                }
-                (None, _) => partition.remove_sealed_segments_up_to(up_to_offset).await,
-            };
+            let removal = partition
+                .remove_truncated_segments(up_to_offset, link_hold.as_ref())
+                .await;
             if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
             }

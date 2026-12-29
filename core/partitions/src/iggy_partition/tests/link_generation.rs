@@ -235,6 +235,7 @@ fn given_a_store_that_a_newer_one_overtook_in_the_log_when_applied_should_change
         kind: ConsumerKind::ExternalGroup,
         consumer_id: LINK_GROUP,
         mutation: PendingConsumerOffsetMutation::Upsert(14),
+        geo_effects: true,
         auto_commit: false,
         owner_generation: DEMOTED.owner_generation(),
         link_revision: Some(DEMOTED.revision),

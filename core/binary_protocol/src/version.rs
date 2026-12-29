@@ -318,10 +318,14 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// stamps on local sends. Earlier replicas write a zero body seal for message
 /// batches and cannot replay the new sealed entries.
 ///
-/// Revision 28 builds on revision 27. It adds partition command kind 17 for
+/// Revision 28 marks `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS` with bit 15 of the row count. Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is full. New notes preserve peer resets on first bind and support `GeoNote::Forget`. New adoptions refuse new holders at capacity. Replicas prefix offset prepares with `0xff` so only new stores clear stale bases and only new deletes reset adopted positions at commit. Unmarked operations replay under their original rules.
+///
+/// Forgotten records use `GeoPositions` snapshot version 3, `IGGYPOS3` objects and `GetGeoPositions` kinds 3 and 4. Origin recovery plans with positions use `IGGYRPL2`.
+///
+/// Revision 29 branches from revision 28. It adds partition command kind 17 for
 /// machine 9, which commits how far a `geo_link` partition that a peer holds
 /// may remove segments. The machine's trim point is part of the partition's
-/// state machine snapshot, so checkpoints and state transfers carry it. Revision 28 also keeps the
+/// state machine snapshot, so checkpoints and state transfers carry it. Revision 29 also keeps the
 /// link generation that a `StoreConsumerOffset` of an external group names
 /// in `owner_generation`, with the full revision after the body. A partition
 /// refuses a store that names a lower generation than the one that stored
@@ -335,9 +339,9 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// of the partition, which earlier revisions take for a hold of nothing.
 /// A `CreateConsumerGroup` that names a topic revision commits
 /// `HistoryUnavailable` on a topic of another incarnation, where a server
-/// before client protocol 0.12.8 creates the group. Revisions 27 and 28
+/// before client protocol 0.12.8 creates the group. Revisions 28 and 29
 /// refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 28;
+pub const REPLICA_WIRE_REVISION: u32 = 29;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
