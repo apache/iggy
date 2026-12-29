@@ -27,6 +27,7 @@
 //! reads the first eight bytes and stops, and a file it wrote itself decodes
 //! here as unchecksummed.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
@@ -136,15 +137,19 @@ pub async fn reclaim_retired_group_files<S: DurableStorage, T>(
     recovered: &mut RecoveredOffsets<T>,
     retired: impl Fn(u64) -> bool,
 ) {
-    let mut removed = Vec::new();
+    let mut removed = HashSet::new();
     for &group_id in &recovered.stranded_ids {
         if !retired(u64::from(group_id)) {
             continue;
         }
         let file = Path::new(path).join(group_id.to_string());
         match storage.remove_file(&file).await {
-            Ok(()) => removed.push(group_id),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed.push(group_id),
+            Ok(()) => {
+                let _: bool = removed.insert(group_id);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _: bool = removed.insert(group_id);
+            }
             Err(error) => warn!(
                 group_id,
                 path = %file.display(),
