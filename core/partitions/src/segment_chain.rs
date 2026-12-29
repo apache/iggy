@@ -424,20 +424,27 @@ impl Chain {
     /// and the record it replaced must not come back.
     #[must_use]
     pub fn live_segments(&self) -> BTreeMap<u64, ChainRecord> {
-        let trim_point = self.trim_point();
-        let mut live = BTreeMap::new();
-        for record in &self.records {
-            if let Some(segment) = record.segment() {
-                let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
-            }
-        }
-        live.retain(|_, record| {
-            record.segment().is_some_and(|segment| {
-                trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
-            })
-        });
-        live
+        live_records(&self.records, self.trim_point())
     }
+}
+
+/// The latest record of every segment of `records` that `trim_point` has not
+/// retired, by start offset, see [`Chain::live_segments`]. One forward scan:
+/// a retired record also drops the earlier record of its segment, so neither
+/// a retired segment nor the record it replaced is kept on the way.
+fn live_records(records: &[ChainRecord], trim_point: Option<u64>) -> BTreeMap<u64, ChainRecord> {
+    let mut live = BTreeMap::new();
+    for record in records {
+        let Some(segment) = record.segment() else {
+            continue;
+        };
+        if trim_point.is_none_or(|trim_point| segment.end_offset > trim_point) {
+            let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
+        } else {
+            let _: Option<ChainRecord> = live.remove(&segment.start_offset);
+        }
+    }
+    live
 }
 
 /// Why a chain file cannot be read.
@@ -788,39 +795,21 @@ pub(crate) struct LiveChain {
 impl LiveChain {
     pub(crate) fn new(chain: &Chain) -> Self {
         let trim_point = chain.trim_point();
-        let mut latest: Vec<(&SegmentRecord, bool)> = chain
-            .records
-            .iter()
-            .filter_map(|record| {
-                record
-                    .segment()
-                    .map(|segment| (segment, matches!(record, ChainRecord::Remote(_))))
-            })
-            .collect();
-        // Sorted and deduplicated up front, so both collections below are
-        // built in one linear pass instead of an insert per record. The sort
-        // is stable and the walk is reversed, so the record kept for a start
-        // offset is the last the chain holds for it. The trim point retires a
-        // segment by that record only, see [`Chain::live_segments`].
-        latest.sort_by_key(|(segment, _)| segment.start_offset);
-        latest.reverse();
-        latest.dedup_by_key(|(segment, _)| segment.start_offset);
-        latest.reverse();
-        latest.retain(|(segment, _)| {
-            trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
-        });
+        let live = live_records(&chain.records, trim_point);
         Self {
             prefix: chain.prefix,
             valid_len: chain.valid_len,
             trim_point,
-            sealed: latest
+            remote: live
                 .iter()
-                .map(|(segment, _)| (segment.start_offset, **segment))
+                .filter(|(_, record)| matches!(record, ChainRecord::Remote(_)))
+                .map(|(start_offset, _)| *start_offset)
                 .collect(),
-            remote: latest
-                .iter()
-                .filter(|(_, remote)| *remote)
-                .map(|(segment, _)| segment.start_offset)
+            sealed: live
+                .into_iter()
+                .filter_map(|(start_offset, record)| {
+                    record.segment().map(|segment| (start_offset, *segment))
+                })
                 .collect(),
             advances: chain
                 .records
@@ -1613,21 +1602,38 @@ impl SegmentChain {
                     .trim_point
                     .map_or(*offset, |trim_point| trim_point.max(*offset));
                 self.trim_point = Some(trim_point);
-                self.sealed
-                    .retain(|_, segment| segment.end_offset > trim_point);
-                let sealed = &self.sealed;
-                self.remote
-                    .retain(|start_offset| sealed.contains_key(start_offset));
-                self.confirmed
-                    .retain(|start_offset| sealed.contains_key(start_offset));
-                self.unconfirmed
-                    .retain(|start_offset| sealed.contains_key(start_offset));
-                self.advances = trim_point
-                    .checked_add(1)
-                    .map_or_default(|kept| self.advances.split_off(&kept));
+                self.retire_through(trim_point);
             }
         }
         diverged
+    }
+
+    /// Forget the segments that end at or below `trim_point`, and the
+    /// advances that cover only such offsets. Each set drops the start
+    /// offsets the trim retires as it retires them, so a trim costs a lookup
+    /// in each set per retired segment, not a search of `sealed` for every
+    /// entry of the sets.
+    fn retire_through(&mut self, trim_point: u64) {
+        let Self {
+            sealed,
+            remote,
+            confirmed,
+            unconfirmed,
+            advances,
+            ..
+        } = self;
+        sealed.retain(|start_offset, segment| {
+            let kept = segment.end_offset > trim_point;
+            if !kept {
+                let _: bool = remote.remove(start_offset);
+                let _: bool = confirmed.remove(start_offset);
+                let _: bool = unconfirmed.remove(start_offset);
+            }
+            kept
+        });
+        *advances = trim_point
+            .checked_add(1)
+            .map_or_default(|kept| advances.split_off(&kept));
     }
 
     fn append(&self, record: ChainRecord) -> ChainAppend {

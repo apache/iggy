@@ -128,10 +128,7 @@ where
     /// for it.
     fn request_owed_trim_point(&mut self) {
         let owed = self
-            .log
-            .segments()
-            .first()
-            .and_then(|front| front.start_offset.checked_sub(1))
+            .front_trim_point()
             .is_some_and(|removed| self.chain_trim_point() < Some(removed));
         if owed && let Some(prefix) = self.object_prefix() {
             self.request_tiering(prefix);
@@ -785,7 +782,7 @@ where
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
         let front = self.log.segments().first()?;
-        let before_front = front.start_offset.checked_sub(1);
+        let before_front = self.front_trim_point();
         let last_removed = if front.starts_after_gap {
             self.chain_trim_point().max(before_front)
         } else {
