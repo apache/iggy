@@ -365,7 +365,7 @@ where
             .take(SEGMENT_VERIFY_BATCH_MAX)
             .copied()
             .collect();
-        let resume_after = segments.last().map(|segment| segment.start_offset);
+        let last_asked = segments.last().map(|segment| segment.start_offset);
         // Counted after the pick: a retry falls due between two passes, so
         // the shard sees the partition due and gives it a job slot first.
         if let Some(state) = self
@@ -394,12 +394,12 @@ where
         };
         // A job starts only once none of them waits for its record.
         state.raises.clear();
-        state.resume_after = resume_after;
         let scope = TierScope::new();
         let token = scope.token();
         state.running = Some(RunningRepair {
             id,
             floor,
+            last_asked,
             _scope: scope,
         });
         VerifyBegin::Job {
@@ -418,8 +418,8 @@ where
     /// The largest timestamp may differ, since boot can recover a smaller one
     /// for the same bytes. Where the store holds a larger one, the chain and
     /// the local segment take it first, so retention and timestamp polls do
-    /// not lose the newest message once the segment left the disk, and the
-    /// next job asks the store about the new record.
+    /// not lose the newest message once the segment left the disk, and a
+    /// later job asks the store about the new record when its turn comes.
     ///
     /// A segment the store lacks, or holds otherwise, is asked for again once
     /// the floor moved, or after a number of passes of the segment cleaner
@@ -427,7 +427,8 @@ where
     /// up to `FLOOR_REPAIR_RETRY_PASSES_MAX`. Each segment waits from its own
     /// answer, so a job that asks again for the first of many refused
     /// segments does not hold back the rest. One the store did not answer
-    /// for is asked for again by the next job.
+    /// for stopped the job: the next job starts after it, and asks for it
+    /// again once it comes around to it.
     pub fn finish_floor_repair(
         &mut self,
         id: u64,
@@ -441,12 +442,11 @@ where
             chain.floor_repair = None;
             return None;
         }
-        let started_at = chain
-            .floor_repair
-            .as_deref_mut()?
-            .running
-            .take_if(|running| running.id == id)?
-            .floor;
+        let repair = chain.floor_repair.as_deref_mut()?;
+        let running = repair.running.take_if(|running| running.id == id)?;
+        let started_at = running.floor;
+        // A cancelled job asked nothing that counts, so the next one starts
+        // where it did.
         let Ok(report) = outcome else {
             return Some(0);
         };
@@ -454,6 +454,11 @@ where
             .unanswered
             .as_ref()
             .map(|unanswered| unanswered.start_offset);
+        // A job stops at the first HEAD without an answer, so the next one
+        // starts after that segment, not after the last one this job picked:
+        // a segment the store never answers for would otherwise hold back
+        // every one after it in its job.
+        repair.resume_after = unanswered_at.or(running.last_asked);
         let mut stored = Vec::new();
         let mut raised = Vec::new();
         let mut refused = false;
@@ -616,11 +621,13 @@ pub struct FloorRepair {
     /// timestamp, by start offset, each with the store's. The chain records
     /// it before the next job asks the store again.
     raises: BTreeMap<u64, u64>,
-    /// The start offset of the last segment the last job asked for. The next
-    /// job starts after it and wraps around to the front, so the first
-    /// segments of a long run cannot fill every job: a floor that moves on
-    /// each pass asks for refused ones again at once, and at a steady floor
-    /// enough of them fall due again on each pass.
+    /// The start offset of the last segment the last job asked the store
+    /// about: the last one it picked, or the one whose HEAD went unanswered
+    /// and stopped it. The next job starts after it and wraps around to the
+    /// front, so the first segments of a long run cannot fill every job: a
+    /// floor that moves on each pass asks for refused ones again at once, at
+    /// a steady floor enough of them fall due again on each pass, and a
+    /// segment the store never answers for is asked for last.
     resume_after: Option<u64>,
 }
 
@@ -638,6 +645,8 @@ struct RunningRepair {
     id: u64,
     /// The tiered floor when the job started.
     floor: u64,
+    /// The start offset of the last segment the job picked.
+    last_asked: Option<u64>,
     /// The scope whose end stops the job.
     _scope: TierScope,
 }

@@ -839,9 +839,9 @@ verified, beside an `.index` of a whole number of entries, proves the
 segment stored: the replica records the advance in its chain, and the segment
 leaves the disk as the topic's local retention says. Only the largest timestamp
 in the metadata may differ. When the store's is the larger one, the replica
-first records it in its chain and on the segment, and the next run checks the
-segment again, so the segment never leaves the disk with a largest timestamp
-below its newest message's. A segment that the store lacks, or holds
+first records it in its chain and on the segment, and a later job checks the
+segment again when its turn comes, so the segment never leaves the disk with
+a largest timestamp below its newest message's. A segment that the store lacks, or holds
 otherwise, is logged as a warning and stays on disk. No node uploads a
 segment at or below the floor again, so for it to leave the disk an operator
 has to put back its `.log` with the segment metadata it was uploaded with,
@@ -849,10 +849,12 @@ and its `.index`. It is checked again once the floor moves, or else after
 two runs, a wait that doubles with each job that gets such an answer up to
 64 runs, so a segment put back later still leaves the disk of an idle
 partition. Each segment waits from its own answer, and each job starts after
-the last segment the job before it checked and goes on from the first such
-segment once it reaches the floor, so the first 64 of many such segments do
-not fill every job, even when the floor moves on each run. A store that does
-not answer is asked again at the next run.
+the last segment the job before it asked about and goes on from the first
+such segment once it reaches the floor, so the first 64 of many such segments
+do not fill every job, even when the floor moves on each run. A segment the
+store does not answer for ends its job, so the next job starts after it and
+asks for it again when it comes around to it, and a segment the store never
+answers for holds back no other.
 Boot never waits for the store for this.
 
 A committed delete of a partition, or of the topic or stream that holds it,

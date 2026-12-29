@@ -1038,6 +1038,65 @@ async fn given_a_store_that_does_not_answer_when_the_floor_repair_runs_should_as
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
 }
 
+/// A job stops at the first HEAD the store does not answer. A segment the
+/// store never answers for does not hold back the ones after it in its job:
+/// the next job starts after it and asks for it last.
+#[compio::test]
+async fn given_a_segment_the_store_never_answers_for_when_the_floor_repair_runs_again_should_ask_for_the_later_ones_first()
+ {
+    let sealed = 3;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk_with(
+        root.path(),
+        sealed as u64 * BATCHES_PER_SEGMENT + 1,
+    ))
+    .await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let last = partition.log.segments()[sealed - 1].clone();
+    assert!(last.sealed);
+    let advance = Box::pin(advance_over(
+        &directory,
+        (last.start_offset, last.end_offset),
+    ))
+    .await;
+    apply_to_floor(
+        &mut partition,
+        100,
+        AdvanceTieredFloor {
+            start: 0,
+            ..advance
+        },
+    );
+    let starts = |records: &[SegmentRecord]| -> Vec<u64> {
+        records.iter().map(|record| record.start_offset).collect()
+    };
+    let (id, asked) = floor_repair_job(&mut partition);
+    assert_eq!(asked.len(), sealed);
+    let silent = asked[0].start_offset;
+    let unanswered = || Unanswered {
+        start_offset: silent,
+        error: ObjectStoreError::Unavailable("503".to_owned()),
+    };
+    let report = SegmentVerifyReport {
+        answered: Vec::new(),
+        unanswered: Some(unanswered()),
+    };
+    assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(0));
+
+    let (id, asked_again) = floor_repair_job(&mut partition);
+
+    let first = starts(&asked);
+    assert_eq!(starts(&asked_again), [first[1], first[2], first[0]]);
+    let report = SegmentVerifyReport {
+        answered: asked_again[..2]
+            .iter()
+            .map(|record| stored_heads(*record, &SegmentMetadata::from(record)))
+            .collect(),
+        unanswered: Some(unanswered()),
+    };
+    assert_eq!(partition.finish_floor_repair(id, &Ok(report)), Some(2));
+}
+
 /// A change of one field of a segment's metadata.
 type MetadataShift = fn(&mut SegmentMetadata);
 
