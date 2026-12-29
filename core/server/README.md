@@ -844,7 +844,12 @@ segment again when its turn comes, so the segment never leaves the disk with
 a largest timestamp below its newest message's. A primary whose upload finds
 the segment already in the store with a larger largest timestamp records it
 the same way before it sends the floor advance, so its own record carries it
-before the advance lets the segment leave the disk. A segment that the store lacks, or holds
+before the advance lets the segment leave the disk. A replica that records a
+segment by hashing its `.log` reads every batch header on the way and records
+the largest batch timestamp when it is larger than the one boot recovered, so
+the segment that an advance confirms by its hash leaves the disk with it. A
+record that an older release wrote, or that a state transfer installed from
+such a replica, keeps its value. A segment that the store lacks, or holds
 otherwise, is logged as a warning and stays on disk. No node uploads a
 segment at or below the floor again, so for it to leave the disk an operator
 has to put back its `.log` with the segment metadata it was uploaded with,

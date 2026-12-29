@@ -998,7 +998,7 @@ where
             .as_ref()
             .is_some_and(|digest| digest.resumes(segment.start_offset, size))
         {
-            pending.digest = Some(Box::new(crate::segment_chain::SegmentDigest::new(
+            pending.digest = Some(Box::new(crate::segment_chain::SegmentDigest::from_disk(
                 segment.start_offset,
             )));
         }

@@ -35,6 +35,7 @@ use std::ops::Bound;
 use std::path::Path;
 
 use consensus::state_artifact_checksum;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_common::IggyByteSize;
 pub use iggy_object_store::ObjectPrefix;
 use iggy_object_store::SEGMENT_HASH_LEN;
@@ -725,6 +726,7 @@ pub struct SegmentDigest {
     start_offset: u64,
     hashed_len: u64,
     hasher: SegmentHasher,
+    timestamps: Option<BatchTimestamps>,
 }
 
 impl SegmentDigest {
@@ -736,7 +738,30 @@ impl SegmentDigest {
             start_offset,
             hashed_len: 0,
             hasher: SegmentHasher::default(),
+            timestamps: None,
         }
+    }
+
+    /// A digest for a hash from disk, which also reads the largest timestamp
+    /// of the segment's batches from their headers as the bytes pass. Boot
+    /// does not always recover that timestamp exactly, and every replica
+    /// evicts the segment on an advance that matches its hash, keeping only
+    /// the record.
+    pub(crate) fn from_disk(start_offset: u64) -> Self {
+        Self {
+            timestamps: Some(BatchTimestamps::default()),
+            ..Self::new(start_offset)
+        }
+    }
+
+    /// The largest timestamp of the batches hashed so far, `None` for a
+    /// digest that does not read them or a segment whose batch header did
+    /// not decode.
+    pub(crate) fn largest_timestamp(&self) -> Option<u64> {
+        self.timestamps
+            .as_ref()
+            .filter(|timestamps| timestamps.next_batch != u64::MAX)
+            .map(|timestamps| timestamps.largest)
     }
 
     /// Whether the digest covers exactly the first `size` bytes of the segment
@@ -774,7 +799,67 @@ impl SegmentDigest {
 impl ChunkHasher for SegmentDigest {
     fn update(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
+        if let Some(timestamps) = &mut self.timestamps {
+            timestamps.update(self.hashed_len, bytes);
+        }
         self.hashed_len += bytes.len() as u64;
+    }
+}
+
+/// The largest `base_timestamp` of the batches of a segment, taken from each
+/// batch header as the segment's bytes pass in any pieces.
+#[derive(Clone)]
+struct BatchTimestamps {
+    /// Where the header of the next batch starts, `u64::MAX` after a header
+    /// that did not decode.
+    next_batch: u64,
+    header: [u8; BATCH_HEADER_SIZE],
+    header_len: usize,
+    largest: u64,
+}
+
+impl Default for BatchTimestamps {
+    fn default() -> Self {
+        Self {
+            next_batch: 0,
+            header: [0; BATCH_HEADER_SIZE],
+            header_len: 0,
+            largest: 0,
+        }
+    }
+}
+
+impl BatchTimestamps {
+    /// Read the headers in `bytes`, which start at `position` in the segment.
+    fn update(&mut self, mut position: u64, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if position < self.next_batch {
+                let body = usize::try_from(self.next_batch - position)
+                    .map_or(bytes.len(), |body| body.min(bytes.len()));
+                position += body as u64;
+                bytes = &bytes[body..];
+                continue;
+            }
+            let take = (BATCH_HEADER_SIZE - self.header_len).min(bytes.len());
+            self.header[self.header_len..self.header_len + take].copy_from_slice(&bytes[..take]);
+            self.header_len += take;
+            position += take as u64;
+            bytes = &bytes[take..];
+            if self.header_len < BATCH_HEADER_SIZE {
+                return;
+            }
+            self.header_len = 0;
+            // Boot takes the timestamp of batches that hold a message only.
+            self.next_batch = match BatchHeader::decode(&self.header) {
+                Ok(header) => {
+                    if header.message_count > 0 {
+                        self.largest = self.largest.max(header.base_timestamp);
+                    }
+                    self.next_batch.saturating_add(header.batch_length)
+                }
+                Err(_) => u64::MAX,
+            };
+        }
     }
 }
 
@@ -942,7 +1027,8 @@ pub enum TieringJob {
     Append(ChainAppend),
     /// Hash the next `HASH_STEP_LEN` bytes of a sealed segment that has no
     /// record from its `.log`, and record the segment once `digest` holds all
-    /// of it. `append` holds the record with a zero hash.
+    /// of it, with the largest batch timestamp the hash read when that is
+    /// larger. `append` holds the record with a zero hash.
     Hash {
         /// The segment's `.log`.
         log_path: String,
@@ -1010,6 +1096,9 @@ async fn hash_step(
     let hashes = digest.finalize();
     segment.hash = hashes.blake3;
     segment.crc32c = hashes.crc32c;
+    if let Some(largest) = digest.largest_timestamp() {
+        segment.max_timestamp = segment.max_timestamp.max(largest);
+    }
     append.execute(storage).await?;
     Ok(TieringResult::Appended(Ok(append.record)))
 }

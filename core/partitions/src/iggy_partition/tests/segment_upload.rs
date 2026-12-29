@@ -2074,3 +2074,55 @@ async fn given_a_stored_log_with_a_larger_largest_timestamp_when_the_upload_fini
         (SegmentLocation::Remote, stored.max_timestamp)
     );
 }
+
+/// A follower can hold a segment whose last batch is not its newest one
+/// with the last batch's timestamp as the largest, as boot recovered it
+/// before 0.10.1-edge.17 and as a transfer from such a replica installs it.
+/// Its hash from disk reads every batch header, so the record it keeps when
+/// the advance confirms the segment by its hash and evicts it holds the
+/// newest message's timestamp, or after a restart retention could expire
+/// the segment early and a poll from a timestamp could skip its newest
+/// messages.
+#[compio::test]
+async fn given_a_follower_with_a_smaller_largest_timestamp_when_it_evicts_a_segment_hashed_from_disk_should_keep_the_newest()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut primary) =
+        Box::pin(imported_then_sent(&root.path().join("primary"), 1_000_000)).await;
+    let sealed = primary.log.segments()[0].clone();
+    assert!(sealed.max_timestamp > sealed.end_timestamp);
+    let mut follower_config = config.clone();
+    follower_config.path_layout.streams_root =
+        root.path().join("follower").to_string_lossy().into_owned();
+    copy_partition_files(&config, &follower_config);
+    let mut follower = Box::pin(reboot(&follower_config)).await;
+    let view = follower.consensus.view() + 1;
+    follower.consensus.set_view(view);
+    follower.log.segments_mut()[0].max_timestamp = sealed.end_timestamp;
+    let stored = Box::pin(first_upload(&mut primary, &config)).await;
+    let advance = primary.note_segment_uploaded(&stored.record).unwrap();
+
+    follower.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut follower, &follower_config)).await;
+    let record = follower.sealed_segment_record(0).unwrap();
+    assert_eq!(record.source, crate::segment_chain::HashSource::Disk);
+    assert_eq!(
+        (record.hash, record.max_timestamp),
+        (stored.record.hash, sealed.max_timestamp)
+    );
+    Box::pin(apply(&mut follower, 100, advance)).await;
+    Box::pin(evict(&mut follower, advance.up_to, KEEP_NOTHING)).await;
+
+    let front = &follower.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (SegmentLocation::Remote, sealed.max_timestamp)
+    );
+    drop(follower);
+    let rebooted = Box::pin(reboot(&follower_config)).await;
+    let front = &rebooted.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (SegmentLocation::Remote, sealed.max_timestamp)
+    );
+}
