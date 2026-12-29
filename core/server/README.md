@@ -131,7 +131,7 @@ Revision 27 includes the message batch in the identity of each `SendMessages` pr
 
 Revision 28 adds `GeoNote::Forget`, versioned geo notes and adoptions, replica markers for stores that clear stale bases and deletes that reset adopted positions, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and forgotten positions on geo links. Earlier builds cannot apply the new journal entries. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
 
-Revision 31 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary raises the partition's deletion floor to the offset below the lowest of them. Revisions 23, 26, 27 and 28 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-31).
+Revision 31 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revisions 23, 26, 27 and 28 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-31).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
