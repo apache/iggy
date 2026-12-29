@@ -617,7 +617,7 @@ class RuntimeSelection(unittest.TestCase):
 class RunnerSelection(unittest.TestCase):
     def select(self, workflow, job="run", *, component="", task="", event="pull_request",
                repository="apache/iggy", head_repository="apache/iggy", opt_out=False,
-               save_cache=False):
+               save_cache=False, partition=""):
         document = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())
         expression = document["jobs"][job]["runs-on"]
         if not isinstance(expression, str) or not expression.startswith("${{"):
@@ -631,7 +631,7 @@ class RunnerSelection(unittest.TestCase):
             },
             "vars": {"ASF_INFRA_RUNNER": "false" if opt_out else ""},
             "inputs": {"task": task, "save-cache": save_cache},
-            "matrix": {"component": component, "task": task},
+            "matrix": {"component": component, "task": task, "partition": partition},
         }
         # These selectors use only boolean operators and the functions below.
         script = """
@@ -650,6 +650,10 @@ class RunnerSelection(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_fixed_port_suites_use_separate_hosts(self):
+        for partition in ("storage", "upgrade"):
+            with self.subTest(partition=partition):
+                self.assertEqual(self.select("_rust", "checks", task="test-scaling-compat",
+                                             partition=partition), "ubuntu-26.04")
         for component, task in [
             ("sdk-python", "test"), ("sdk-java", "test"), ("sdk-cpp", "test"),
             ("sdk-go", "e2e"), ("sdk-node", "e2e"),
@@ -703,7 +707,7 @@ class RunnerSelection(unittest.TestCase):
                                                  **options), expected)
 
     def test_supported_jobs_still_use_infra(self):
-        for task in ("clippy", "deny", "verify-publish", "test-scaling-compat"):
+        for task in ("clippy", "deny", "verify-publish"):
             with self.subTest(task=task):
                 self.assertEqual(self.select("_rust", "checks", task=task),
                                  ["self-hosted", "asf-infra-public-runner"])
