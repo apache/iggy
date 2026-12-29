@@ -1590,7 +1590,7 @@ fn given_a_committed_rewind_when_snapshotted_should_keep_the_end_before_it() {
             &snapshot[16..24],
         ),
         (
-            29,
+            30,
             b"IGGYPMR1".as_slice(),
             30_u64.to_le_bytes().as_slice(),
             b"IGGYMAN2".as_slice()
