@@ -154,15 +154,20 @@ async fn attach_stored_segments(owner: &IoTestShard) {
     let layout = KeyLayout::new("segments").unwrap();
     let uploads: Vec<_> = {
         let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
-        (0..SEALED_SEGMENTS as usize)
-            .map(|slot| {
-                let start_offset = partition.log.segments()[slot].start_offset;
-                let (log_path, index_path) =
-                    partition.log.storages()[slot].segment_and_index_paths();
+        partition
+            .log
+            .segments()
+            .iter()
+            .zip(partition.log.storages())
+            .filter(|(segment, _)| segment.sealed)
+            .map(|(segment, storage)| {
+                let (log_path, index_path) = storage.segment_and_index_paths();
                 SegmentUpload {
                     disk_io: partition.disk_io(),
                     prefix: partitions::object_prefix(namespace(), 0),
-                    record: partition.sealed_segment_record(start_offset).unwrap(),
+                    record: partition
+                        .sealed_segment_record(segment.start_offset)
+                        .unwrap(),
                     log_path: log_path.unwrap(),
                     index_path: index_path.unwrap(),
                 }
