@@ -278,6 +278,36 @@ class AsyncIggyTcpClientNamespaceMissTest {
         }
     }
 
+    /** A lagging backup that answers missing and is elected before the roster read must be asked again once leader. */
+    @Test
+    void shouldSucceedWhenLaggingBackupMissesThenBecomesMetadataPrimary() throws Exception {
+        try (Cluster cluster = new Cluster(true)) {
+            cluster.backup.down = true;
+            cluster.primaryPort = cluster.third.socket.getLocalPort();
+            // Coordinator (leader) misses once while believed leader (backup) is down, then gets elected and has topic.
+            cluster.leader.lookupStatus = lookups -> {
+                if (lookups == 1) {
+                    cluster.leaderPort = cluster.leader.socket.getLocalPort();
+                    return IggyErrorCode.TOPIC_ID_NOT_FOUND.getCode();
+                }
+                return ANSWERED;
+            };
+            AsyncIggyTcpClient client = cluster.signIn();
+            try {
+                // Move believed metadata primary to backup, which is down so the client has no link to it.
+                cluster.leaderPort = cluster.backup.socket.getLocalPort();
+                client.findLeaderElsewhere(client.getConnectionInfo()).get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                send(client).get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } finally {
+                client.close().get(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            cluster.awaitServed();
+            assertThat(cluster.leader.lookups).hasSize(2);
+            assertThat(cluster.third.sends).hasSize(1);
+        }
+    }
+
     /** The miss refused the send before admission, so a deadline during its roster read retains no operation. */
     @Test
     void shouldEndAsNotAcceptedWhenTheDeadlineFindsTheRosterReadOfAMiss() throws Exception {

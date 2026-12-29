@@ -98,6 +98,9 @@ struct MuxShared {
     unbound: Mutex<()>,
     /// Turns true once, when the link closes.
     closed: watch::Sender<bool>,
+    /// Captured at link startup so `PendingEntry::drop` can spawn late
+    /// settlement even when a future is dropped outside a Tokio runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 #[derive(Debug)]
@@ -183,6 +186,20 @@ impl Spanning {
 }
 
 impl MuxLink {
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        let removed = {
+            let mut pending = self.shared.lock_pending();
+            if !matches!(
+                pending.waiters.get(&request),
+                Some((Awaiting::Cancelled(_), _))
+            ) {
+                return;
+            }
+            pending.waiters.remove(&request)
+        };
+        drop(removed);
+    }
+
     pub(crate) fn evicted(&self) -> bool {
         self.shared.evicted.load(Ordering::Acquire)
     }
@@ -306,12 +323,8 @@ impl MuxLink {
             .map_err(|_| IggyError::NotConnected)?;
         let (waiter, reply) = oneshot::channel();
         let cancellation = if let Some(header) = frame.header.deferred_cancellation() {
-            let permit = timeout_at(deadline, self.queue.clone().reserve_owned())
-                .await
-                .map_err(|_| IggyError::NotConnected)?
-                .map_err(|_| IggyError::NotConnected)?;
             Some((
-                permit,
+                self.reserve_cancel_slot(deadline).await?,
                 Frame {
                     header,
                     body: Bytes::new(),
@@ -324,21 +337,12 @@ impl MuxLink {
             .await
             .map_err(|_| IggyError::NotConnected)?
             .map_err(|_| IggyError::NotConnected)?;
-        let mut entry = self
-            .shared
-            .wait_for(request, waiter, frame.response_body_limit())?;
+        let late = late.filter(|_| cancellation.is_some());
+        let mut entry =
+            self.shared
+                .wait_for(request, waiter, frame.response_body_limit(), late.is_some())?;
         entry.reply = Some(reply);
-        if !matches!(
-            timeout_at(
-                deadline,
-                self.queue.send(QueuedFrame {
-                    frame,
-                    uses_write_permit: true,
-                })
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        if !self.enqueue_frame(frame, deadline).await {
             return Err(IggyError::NotConnected);
         }
         // A successful enqueue transfers the permit to the writer. A failed
@@ -346,7 +350,7 @@ impl MuxLink {
         write_permit.forget();
         *sent = true;
         entry.close_if_abandoned = unbound;
-        entry.late = late.filter(|_| cancellation.is_some());
+        entry.late = late;
         entry.cancellation = cancellation;
         let committing = entry.late.is_some();
         let Some(pending_reply) = entry.reply.as_mut() else {
@@ -371,8 +375,12 @@ impl MuxLink {
             pending_reply.await
         })
         .await;
-        // The caller takes the reply, or ends at its deadline without one.
-        entry.late = None;
+        // Only clear `late` when the caller actually received the result; a
+        // deadline expiry leaves `late` intact so `PendingEntry::drop` cancels
+        // the committing poll and settles it from the server's one reply.
+        if replied.is_ok() {
+            entry.late = None;
+        }
         match replied {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(IggyError::Disconnected),
@@ -384,6 +392,72 @@ impl MuxLink {
                 Err(IggyError::Disconnected)
             }
         }
+    }
+
+    async fn enqueue_frame(&self, frame: Frame, deadline: Instant) -> bool {
+        if *self.shared.closed.borrow() {
+            return false;
+        }
+        let queued_frame = QueuedFrame {
+            frame,
+            uses_write_permit: true,
+        };
+        match self.queue.try_send(queued_frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(queued_frame)) => {
+                Box::pin(self.enqueue_frame_slow(queued_frame, deadline)).await
+            }
+        }
+    }
+
+    async fn enqueue_frame_slow(&self, queued_frame: QueuedFrame, deadline: Instant) -> bool {
+        let closed = self.closed();
+        matches!(
+            timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    () = closed => false,
+                    enqueued = self.queue.send(queued_frame) => enqueued.is_ok(),
+                }
+            })
+            .await,
+            Ok(true)
+        )
+    }
+
+    async fn reserve_cancel_slot(
+        &self,
+        deadline: Instant,
+    ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
+        if *self.shared.closed.borrow() {
+            return Err(IggyError::NotConnected);
+        }
+        match self.queue.clone().try_reserve_owned() {
+            Ok(permit) => Ok(permit),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(IggyError::NotConnected),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Box::pin(self.reserve_cancel_slot_slow(deadline)).await
+            }
+        }
+    }
+
+    async fn reserve_cancel_slot_slow(
+        &self,
+        deadline: Instant,
+    ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
+        let closed = self.closed();
+        timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = closed => Err(IggyError::NotConnected),
+                permit = self.queue.clone().reserve_owned() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)?
     }
 
     /// Fails every waiting request. The writer task then ends the connection
@@ -439,6 +513,7 @@ impl MuxLink {
             write_permits: Semaphore::new(LINK_WRITE_QUEUE),
             unbound: Mutex::new(()),
             closed: watch::Sender::new(false),
+            runtime: tokio::runtime::Handle::current(),
         });
         // At most MAX_PENDING_PER_LINK slots are held for cancellation. The
         // remaining slots let the FIFO drain, while write_permits bounds payloads.
@@ -462,10 +537,14 @@ impl MuxShared {
         request: u64,
         waiter: Waiter,
         limit: Option<usize>,
+        committing: bool,
     ) -> Result<PendingEntry<'_>, IggyError> {
         let mut pending = self.lock_pending();
         if !pending.open {
             return Err(IggyError::NotConnected);
+        }
+        if committing && pending.waiters.len() >= MAX_PENDING_PER_LINK {
+            return Err(IggyError::TransientNotAccepted);
         }
         match pending.waiters.entry(request) {
             // Two requests with one id could not tell their replies apart.
@@ -509,13 +588,14 @@ impl MuxShared {
             if message.len() < size {
                 if !read {
                     spanning.skip = size - message.len();
-                    return self.dispatch(Reply {
-                        header,
-                        body: Bytes::new(),
-                    });
+                    return Ok(());
                 }
                 spanning.buffer.reserve(size);
                 break;
+            }
+            if !read {
+                message.advance(size);
+                continue;
             }
             let body = message.split_to(size).slice(HEADER_SIZE..);
             self.dispatch(Reply { header, body })?;
@@ -542,10 +622,6 @@ impl MuxShared {
         if !read {
             spanning.buffer = BytesMut::new();
             spanning.skip = remaining;
-            self.dispatch(Reply {
-                header,
-                body: Bytes::new(),
-            })?;
             return Ok(prefix + spanning.skip(bytes.len() - prefix));
         }
         let taken = remaining.min(bytes.len() - prefix);
@@ -693,7 +769,7 @@ impl Drop for PendingEntry<'_> {
             match reply.try_recv() {
                 Ok(result) => late(result),
                 Err(oneshot::error::TryRecvError::Empty) => {
-                    drop(tokio::spawn(async move {
+                    drop(self.shared.runtime.spawn(async move {
                         late(reply.await.unwrap_or(Err(IggyError::Disconnected)));
                     }));
                 }
@@ -749,11 +825,12 @@ async fn write_tcp<W: AsyncWrite + Unpin>(
 async fn read_tcp<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<MuxShared>) {
     let reason = loop {
         match read_tcp_reply(&mut reader, &shared).await {
-            Ok(reply) => {
+            Ok(Some(reply)) => {
                 if let Err(reason) = shared.dispatch(reply) {
                     break reason;
                 }
             }
+            Ok(None) => {}
             Err(error) => {
                 if shared.is_open() {
                     error!("Failed to read a reply from {}: {error}", shared.peer);
@@ -768,7 +845,7 @@ async fn read_tcp<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<MuxShared>) {
 async fn read_tcp_reply<R: AsyncRead + Unpin>(
     reader: &mut R,
     shared: &MuxShared,
-) -> io::Result<Reply> {
+) -> io::Result<Option<Reply>> {
     let mut header = [0; HEADER_SIZE];
     let _: usize = reader.read_exact(&mut header).await?;
     let (size, read) = shared
@@ -784,10 +861,7 @@ async fn read_tcp_reply<R: AsyncRead + Unpin>(
         if copied != body_len as u64 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        return Ok(Reply {
-            header,
-            body: Bytes::new(),
-        });
+        return Ok(None);
     }
     let mut body = BytesMut::with_capacity(body_len);
     // The limit stops a read at the end of the frame, even when the buffer
@@ -798,10 +872,10 @@ async fn read_tcp_reply<R: AsyncRead + Unpin>(
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
     }
-    Ok(Reply {
+    Ok(Some(Reply {
         header,
         body: body.freeze(),
-    })
+    }))
 }
 
 async fn write_websocket<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1478,6 +1552,57 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn given_a_full_send_queue_when_the_link_closes_should_fail_queue_waiters_at_once() {
+        let (link, _peer) = tcp_link();
+        // Stall the writer by filling the duplex stream with one large frame, then fill
+        // the send queue with cancel frames that do not consume `write_permits`.
+        let large = request_with_body(1, BOUND_SESSION, Bytes::from(vec![0; DUPLEX_CAPACITY * 2]));
+        link.queue
+            .try_send(QueuedFrame {
+                frame: large,
+                uses_write_permit: false,
+            })
+            .unwrap();
+        tokio::task::yield_now().await;
+        let mut id = 2_u64;
+        while link
+            .queue
+            .try_send(QueuedFrame {
+                frame: request(id, BOUND_SESSION),
+                uses_write_permit: false,
+            })
+            .is_ok()
+        {
+            id += 1;
+        }
+
+        let far = Instant::now() + Duration::from_secs(3600);
+        let started = Instant::now();
+        let mut deferred = request(id + 1, BOUND_SESSION);
+        deferred.header.reserved =
+            iggy_binary_protocol::codes::POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let waiting_reserve = send(&link, deferred, far);
+        let waiting_send = send(&link, request(id + 2, BOUND_SESSION), far);
+        tokio::pin!(waiting_reserve);
+        tokio::pin!(waiting_send);
+        tokio::select! {
+            result = &mut waiting_reserve => panic!("queue was full: {result:?}"),
+            result = &mut waiting_send => panic!("queue was full: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        link.close();
+
+        assert_eq!(waiting_reserve.await.unwrap_err(), IggyError::NotConnected);
+        assert_eq!(waiting_send.await.unwrap_err(), IggyError::NotConnected);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(
+            link.shared.write_permits.available_permits(),
+            LINK_WRITE_QUEUE
+        );
+    }
+
     #[tokio::test]
     async fn given_websocket_messages_that_split_and_join_frames_should_deliver_each_reply() {
         const HEADER_CUT: usize = HEADER_SIZE / 2;
@@ -1505,11 +1630,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_full_late_reply_map_when_another_poll_leaves_should_bound_retained_callbacks()
+    {
+        let (link, _peer) = tcp_link();
+        for request in 1..=MAX_PENDING_PER_LINK as u64 + 1 {
+            let (waiter, _reply) = oneshot::channel();
+            let Ok(mut entry) = link.shared.wait_for(request, waiter, None, true) else {
+                break;
+            };
+            entry.late = Some(Box::new(|_| {}));
+        }
+        assert_eq!(
+            link.shared.lock_pending().waiters.len(),
+            MAX_PENDING_PER_LINK
+        );
+    }
+
+    #[tokio::test]
     async fn given_a_reply_being_dispatched_when_its_caller_leaves_should_still_settle_it() {
         let (link, _peer) = tcp_link();
         let (waiter, reply) = oneshot::channel();
         let (settled, late_reply) = oneshot::channel();
-        let mut entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let mut entry = link.shared.wait_for(1, waiter, None, false).unwrap();
         entry.reply = Some(reply);
         entry.late = Some(Box::new(move |result| {
             let _ = settled.send(result);
@@ -1527,6 +1669,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_reply_being_dispatched_when_its_caller_drops_outside_a_runtime_should_still_settle_without_panicking()
+     {
+        let (link, _peer) = tcp_link();
+        let shared = Arc::clone(&link.shared);
+        let (waiter, reply) = oneshot::channel();
+        let (settled, late_reply) = oneshot::channel();
+        let mut entry = shared.wait_for(1, waiter, None, false).unwrap();
+        entry.reply = Some(reply);
+        entry.late = Some(Box::new(move |result| {
+            let _ = settled.send(result);
+        }));
+
+        let (dispatching, _) = shared.lock_pending().waiters.remove(&1).unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| drop(entry))
+                .join()
+                .expect("dropping PendingEntry outside a Tokio runtime must not panic");
+        });
+        dispatching.answer(Ok(Reply {
+            header: [0; HEADER_SIZE],
+            body: Bytes::from_static(b"stored"),
+        }));
+
+        let result = timeout(TEST_BUDGET, late_reply).await.unwrap().unwrap();
+        assert_eq!(result.unwrap().body[..], *b"stored");
+    }
+
+    #[tokio::test]
     async fn given_whole_replies_in_one_websocket_message_should_hand_over_slices_of_it() {
         let (link, _server) = websocket_link().await;
         let mut message = reply(1, &1u64.to_le_bytes());
@@ -1534,8 +1705,8 @@ mod tests {
         let message = Bytes::from(message);
         let (first_waiter, first) = oneshot::channel();
         let (second_waiter, second) = oneshot::channel();
-        let _first_entry = link.shared.wait_for(1, first_waiter, None).unwrap();
-        let _second_entry = link.shared.wait_for(2, second_waiter, None).unwrap();
+        let _first_entry = link.shared.wait_for(1, first_waiter, None, false).unwrap();
+        let _second_entry = link.shared.wait_for(2, second_waiter, None, false).unwrap();
         let mut spanning = Spanning::default();
 
         link.shared
@@ -1559,7 +1730,7 @@ mod tests {
         let (link, _peer) = tcp_link();
         let unwanted = reply(1, &reply_body(1));
         let (waiter, next) = oneshot::channel();
-        let _entry = link.shared.wait_for(2, waiter, None).unwrap();
+        let _entry = link.shared.wait_for(2, waiter, None, false).unwrap();
         let header_cut = HEADER_SIZE + 1;
         let tail_cut = unwanted.len() - 1;
         let mut spanning = Spanning::default();
@@ -1597,8 +1768,8 @@ mod tests {
         let late = reply(1, &reply_body(1));
         let (late_waiter, _late) = oneshot::channel();
         let (next_waiter, next) = oneshot::channel();
-        let late_entry = link.shared.wait_for(1, late_waiter, None).unwrap();
-        let _next_entry = link.shared.wait_for(2, next_waiter, None).unwrap();
+        let late_entry = link.shared.wait_for(1, late_waiter, None, false).unwrap();
+        let _next_entry = link.shared.wait_for(2, next_waiter, None, false).unwrap();
         let header_cut = HEADER_SIZE + 1;
         let tail_cut = late.len() - 1;
         let mut spanning = Spanning::default();
@@ -1633,11 +1804,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_skipped_reply_when_the_same_request_id_registers_before_its_body_arrives_should_not_deliver_empty_reply()
+     {
+        let (link, mut peer) = tcp_link();
+        let stale_body = vec![0xAA; 1024];
+        let stale = reply(1, &stale_body);
+        // Send only the header of an unwanted reply for request 1 first.
+        peer.write(stale[..HEADER_SIZE].to_vec()).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Now a repeated request with id 1 registers while the reader is skipping the body.
+        let (waiter, delivered) = oneshot::channel();
+        let _entry = link.shared.wait_for(1, waiter, None, false).unwrap();
+
+        // Finish the skipped body, then send the real reply for the repeated request 1.
+        peer.write(stale[HEADER_SIZE..].to_vec()).await;
+        peer.write(reply(1, b"fresh-reply")).await;
+
+        let got = timeout(TEST_BUDGET, delivered)
+            .await
+            .expect("repeated request must receive its real reply")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.body[..], *b"fresh-reply");
+    }
+
+    #[tokio::test]
     async fn given_a_cancelled_reply_when_its_last_byte_arrives_should_release_the_allocation() {
         let (link, _peer) = tcp_link();
         let late = reply(1, &reply_body(1));
         let (waiter, _reply) = oneshot::channel();
-        let entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let entry = link.shared.wait_for(1, waiter, None, false).unwrap();
         let mut spanning = Spanning::default();
         let tail = late.len() - 1;
         link.shared
@@ -1663,7 +1861,7 @@ mod tests {
         let (link, _peer) = tcp_link();
         let spanned = reply(1, &reply_body(1));
         let (waiter, delivered) = oneshot::channel();
-        let _entry = link.shared.wait_for(1, waiter, None).unwrap();
+        let _entry = link.shared.wait_for(1, waiter, None, false).unwrap();
         let header_cut = HEADER_SIZE / 2;
         let body_cut = HEADER_SIZE + 1;
         let mut spanning = Spanning::default();
@@ -1698,8 +1896,11 @@ mod tests {
         let (link, _peer) = tcp_link();
         let (limited, _limited_reply) = oneshot::channel();
         let (ordinary, _ordinary_reply) = oneshot::channel();
-        let _limited_entry = link.shared.wait_for(1, limited, Some(BODY_LIMIT)).unwrap();
-        let _ordinary_entry = link.shared.wait_for(2, ordinary, None).unwrap();
+        let _limited_entry = link
+            .shared
+            .wait_for(1, limited, Some(BODY_LIMIT), false)
+            .unwrap();
+        let _ordinary_entry = link.shared.wait_for(2, ordinary, None, false).unwrap();
         let body = vec![0; BODY_LIMIT + 1];
         let mut frames = reply(3, &body);
         frames.extend_from_slice(&reply(2, &body));
@@ -1707,10 +1908,13 @@ mod tests {
 
         let orphan = read_tcp_reply(&mut reader, &link.shared).await.unwrap();
         assert!(
-            orphan.body.is_empty(),
-            "a cancelled reply is drained without retaining its body"
+            orphan.is_none(),
+            "a cancelled reply is drained without retaining or dispatching its body"
         );
-        let ordinary = read_tcp_reply(&mut reader, &link.shared).await.unwrap();
+        let ordinary = read_tcp_reply(&mut reader, &link.shared)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ordinary.body.as_ref(), body);
 
         let oversized = reply(1, &body);

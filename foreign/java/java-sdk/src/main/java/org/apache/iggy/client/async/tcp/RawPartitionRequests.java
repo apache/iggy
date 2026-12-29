@@ -167,7 +167,7 @@ final class RawPartitionRequests {
         ByteBuf request = Unpooled.copiedBuffer(payload);
         DeferredPollOptions options;
         try {
-            options = PollRouter.deferredOptions(request);
+            options = PollPayloads.deferredOptions(request);
             options.validate(request.getUnsignedIntLE(limits - COUNT_AND_AUTO_COMMIT_BYTES));
         } catch (IggyInvalidArgumentException refused) {
             request.release();
@@ -215,7 +215,7 @@ final class RawPartitionRequests {
                 partitions,
                 System.nanoTime() + options.requestTimeout().toNanos(),
                 pollRouter.startCall());
-        return AsyncTcpConnection.mapResponse(reply, body -> {
+        return TcpConnectionSupport.mapResponse(reply, body -> {
             try {
                 FetchMessages.markMoved(
                         pollRouter, topicBytes, BytesDeserializer.readFetchedMessages(body.duplicate()));

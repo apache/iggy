@@ -27,6 +27,12 @@ import org.apache.iggy.exception.IggyInvalidArgumentException;
 import java.math.BigInteger;
 import java.util.Arrays;
 
+/**
+ * A 128-bit message identifier backed by a big-endian 16-byte array.
+ *
+ * <p>Messages decoded from server responses return an internal {@link MessageId} implementation rather than
+ * {@code BytesMessageId}; use the {@link MessageId} interface when reading decoded message headers.
+ */
 public class BytesMessageId implements MessageId {
 
     private final byte[] value;

@@ -73,8 +73,11 @@ public final class IggyProducer: Sendable {
     /// A direct producer returns once every request of the batch was
     /// answered, and throws ``ProducerSendError`` naming the unconfirmed
     /// tail, also when the calling task is cancelled. A background producer
-    /// returns once the batch is queued, with no confirmations, and throws
-    /// only what queueing ran into: ``IggyErrorCode/backgroundSendBufferOverflow``,
+    /// returns once the batch is queued, with no confirmations. A timestamp
+    /// span above `UInt32.max` microseconds fails before queueing with
+    /// ``IggyErrorCode/invalidMessageTimestampDelta``. An invalid per-call
+    /// key fails with ``IggyErrorCode/invalidKeyValueLength``.
+    /// Queueing can throw ``IggyErrorCode/backgroundSendBufferOverflow``,
     /// ``IggyErrorCode/backgroundSendTimeout``,
     /// ``IggyErrorCode/backgroundSendError``, or `CancellationError` with
     /// nothing queued. Both throw ``IggyErrorCode/producerClosed`` after
@@ -115,6 +118,9 @@ public final class IggyProducer: Sendable {
         // never has this send written under the new session.
         let lineage = await core.currentLineage()
         if let dispatcher {
+            if core.configuration.partitioner == nil {
+                try partitioning?.validate()
+            }
             try await dispatcher.dispatch(messages, streamID: streamID, topicID: topicID, partitioning: partitioning, lineage: lineage)
             return SendMessagesResponse()
         }
@@ -126,17 +132,23 @@ public final class IggyProducer: Sendable {
     /// caller waits for the same drain. A producer released without it
     /// still writes what it held, but nothing waits for those writes.
     ///
-    /// A direct send in progress is not waited for: the request it is
-    /// writing finishes, and its remaining requests fail with
-    /// ``IggyErrorCode/producerClosed``.
+    /// A stream or topic create already written by ``initialize()`` still
+    /// lands, while no further lookup or create runs after shutdown begins. A
+    /// direct send in progress is not waited for: a request already written
+    /// finishes, and any request not yet started (including the first chunk
+    /// during topic discovery, linger or retry pauses) throws
+    /// ``ProducerSendError`` with ``ProducerSendError/cause`` set to
+    /// ``IggyErrorCode/producerClosed``. A send started after shutdown throws
+    /// a plain ``IggyError`` with ``IggyErrorCode/producerClosed``.
     public func shutdown() async {
-        core.closed.withLockedValue { $0 = true }
+        let first = core.markClosed()
+        if first { core.shutdownSignal.release(.max) }
         await dispatcher?.shutdown()
         await core.shutdown()
     }
 
     private func checkOpen() throws {
-        if core.closed.withLockedValue({ $0 }) {
+        if core.isClosed {
             throw IggyError(.producerClosed)
         }
     }
@@ -145,7 +157,9 @@ public final class IggyProducer: Sendable {
 extension IggyClient {
     /// A producer for the stream and topic. Building it never talks to the
     /// server; ``IggyProducer/initialize()`` does. Throws
-    /// ``IggyErrorCode/invalidConfiguration`` for a negative option.
+    /// ``IggyErrorCode/invalidConfiguration`` for an option out of range, or
+    /// ``IggyErrorCode/invalidKeyValueLength`` for a
+    /// ``Partitioning/messagesKey(_:)`` outside 1 to 255 bytes.
     public func producer(
         streamID: Identifier, topicID: Identifier, configuration: ProducerConfiguration = ProducerConfiguration()
     ) throws -> IggyProducer {
@@ -173,19 +187,42 @@ actor ProducerCore: ProducerCoreBackend {
     /// A request when chunking is disabled carries at most this many messages.
     static let maxBatchLength = 1_000_000
 
-    /// Set when the producer shuts down. A direct send checks it between
-    /// requests.
-    let closed = NIOLockedValueBox(false)
+    /// Set when the producer shuts down. A direct send checks it off the
+    /// producer actor between requests and right before writing on the wire.
+    private nonisolated let closed = NIOLockedValueBox(false)
+    nonisolated let shutdownSignal = AsyncSemaphore(permits: 0)
+
+    nonisolated var isClosed: Bool {
+        closed.withLockedValue { $0 }
+    }
+
+    nonisolated func markClosed() -> Bool {
+        closed.withLockedValue { closed in
+            if closed { return false }
+            closed = true
+            return true
+        }
+    }
+
+    nonisolated var preWriteFence: PreWriteFence {
+        let closed = closed
+        return { closed.withLockedValue { $0 } ? IggyError(.producerClosed) : nil }
+    }
 
     private let client: IggyClient
-    private let configuration: ProducerConfiguration
+    fileprivate let configuration: ProducerConfiguration
     private let directOptions: DirectSendOptions?
     private let logger: Logger
+    nonisolated let initializationFlight = SingleFlight<Void>()
 
     private var isInitialized = false
     /// Follows the client's events once initialized, and is read only while
     /// a retry budget exists.
     private(set) var canSend = true
+    /// Counts every gate-closing event observed by ``observe(_:)`` so a late
+    /// ``openGate(ifCloseGeneration:)`` never reopens the gate over a newer
+    /// logout or disconnection.
+    private var gateCloseGeneration: UInt64 = 0
     private var lastSentAt: ContinuousClock.Instant?
     private var eventsTask: Task<Void, Never>?
 
@@ -204,51 +241,86 @@ actor ProducerCore: ProducerCoreBackend {
         eventsTask?.cancel()
     }
 
-    func initialize(streamID: Identifier, topicID: Identifier) async throws {
+    nonisolated func initialize(streamID: Identifier, topicID: Identifier) async throws {
+        try checkOpen()
+        if await isInitialized {
+            return
+        }
+        try await initializationFlight.run {
+            try await self.runInitialize(streamID: streamID, topicID: topicID)
+        }
+    }
+
+    private func runInitialize(streamID: Identifier, topicID: Identifier) async throws {
+        try checkOpen()
         if isInitialized {
             return
         }
         logger.info("Initializing the producer", metadata: ["stream": "\(streamID)", "topic": "\(topicID)"])
-        // A sign-in or sign-out by the caller ends the bootstrap, so nothing
-        // is created under another user's session.
-        let lineage = await client.operationLineage
-        await subscribeEvents()
-        if try await client.getStream(streamID, lineage: lineage) == nil {
-            guard let name = streamID.name else {
-                throw IggyError(.streamIdNotFound, context: "stream \(streamID) does not exist and cannot be created from a numeric id")
+        do {
+            // A sign-in or sign-out by the caller ends the bootstrap, so nothing
+            // is created under another user's session.
+            let lineage = await client.operationLineage
+            try checkOpen()
+            await subscribeEvents()
+            try checkOpen()
+            let existingStream = try await client.getStream(streamID, lineage: lineage)
+            try checkOpen()
+            if existingStream == nil {
+                guard let name = streamID.name else {
+                    throw IggyError(.streamIdNotFound, context: "stream \(streamID) does not exist and cannot be created from a numeric id")
+                }
+                guard configuration.createStreamIfNotExists else {
+                    throw IggyError(.streamNameNotFound, context: "stream \(name) does not exist and auto-creation is disabled")
+                }
+                try checkOpen()
+                logger.info("Creating the stream", metadata: ["stream": "\(name)"])
+                do {
+                    _ = try await client.createStream(name: name, lineage: lineage, beforeWrite: preWriteFence)
+                } catch let error as IggyError where error.code == .streamNameAlreadyExists {
+                    logger.info("The stream was created by someone else", metadata: ["stream": "\(name)"])
+                }
+                try checkOpen()
             }
-            guard configuration.createStreamIfNotExists else {
-                throw IggyError(.streamNameNotFound, context: "stream \(name) does not exist and auto-creation is disabled")
+            _ = try await client.requireAuthenticated(under: lineage)
+            try checkOpen()
+            let existingTopic = try await client.getTopic(streamID: streamID, topicID: topicID, lineage: lineage)
+            try checkOpen()
+            if existingTopic == nil {
+                guard let name = topicID.name else {
+                    throw IggyError(.topicIdNotFound, context: "topic \(topicID) does not exist and cannot be created from a numeric id")
+                }
+                guard configuration.createTopicIfNotExists else {
+                    throw IggyError(.topicNameNotFound, context: "topic \(name) does not exist in stream \(streamID) and auto-creation is disabled")
+                }
+                try checkOpen()
+                logger.info("Creating the topic", metadata: ["stream": "\(streamID)", "topic": "\(name)"])
+                let options = TopicCreateOptions(
+                    partitionsCount: configuration.topicPartitionsCount,
+                    messageExpiry: configuration.topicMessageExpiry == .serverDefault ? nil : configuration.topicMessageExpiry,
+                    maxTopicSize: configuration.topicMaxSize == .serverDefault ? nil : configuration.topicMaxSize,
+                    durability: configuration.topicDurability)
+                do {
+                    _ = try await client.createTopic(streamID: streamID, name: name, options: options, lineage: lineage, beforeWrite: preWriteFence)
+                } catch let error as IggyError where error.code == .topicNameAlreadyExists {
+                    logger.info("The topic was created by someone else", metadata: ["stream": "\(streamID)", "topic": "\(name)"])
+                }
+                try checkOpen()
             }
-            logger.info("Creating the stream", metadata: ["stream": "\(name)"])
-            do {
-                _ = try await client.createStream(name: name, lineage: lineage)
-            } catch let error as IggyError where error.code == .streamNameAlreadyExists {
-                logger.info("The stream was created by someone else", metadata: ["stream": "\(name)"])
-            }
+            isInitialized = true
+            logger.info("The producer has been initialized", metadata: ["stream": "\(streamID)", "topic": "\(topicID)"])
+        } catch {
+            eventsTask?.cancel()
+            eventsTask = nil
+            canSend = true
+            throw error
         }
-        _ = try await client.requireAuthenticated(under: lineage)
-        if try await client.getTopic(streamID: streamID, topicID: topicID, lineage: lineage) == nil {
-            guard let name = topicID.name else {
-                throw IggyError(.topicIdNotFound, context: "topic \(topicID) does not exist and cannot be created from a numeric id")
-            }
-            guard configuration.createTopicIfNotExists else {
-                throw IggyError(.topicNameNotFound, context: "topic \(name) does not exist in stream \(streamID) and auto-creation is disabled")
-            }
-            logger.info("Creating the topic", metadata: ["stream": "\(streamID)", "topic": "\(name)"])
-            let options = TopicCreateOptions(
-                partitionsCount: configuration.topicPartitionsCount,
-                messageExpiry: configuration.topicMessageExpiry == .serverDefault ? nil : configuration.topicMessageExpiry,
-                maxTopicSize: configuration.topicMaxSize == .serverDefault ? nil : configuration.topicMaxSize,
-                durability: configuration.topicDurability)
-            do {
-                _ = try await client.createTopic(streamID: streamID, name: name, options: options, lineage: lineage)
-            } catch let error as IggyError where error.code == .topicNameAlreadyExists {
-                logger.info("The topic was created by someone else", metadata: ["stream": "\(streamID)", "topic": "\(name)"])
-            }
+    }
+
+    private nonisolated func checkOpen() throws {
+        if isClosed {
+            throw IggyError(.producerClosed)
         }
-        isInitialized = true
-        logger.info("The producer has been initialized", metadata: ["stream": "\(streamID)", "topic": "\(topicID)"])
     }
 
     func shutdown() {
@@ -286,24 +358,33 @@ actor ProducerCore: ProducerCoreBackend {
                 throw Self.failure(error, failed: messages, committed: [], streamID: streamID, topicID: topicID)
             }
         }
-        do {
-            try await waitOutLinger(directOptions.lingerTime)
-        } catch {
-            throw Self.failure(error, failed: messages, committed: [], streamID: streamID, topicID: topicID)
+        if directOptions.lingerTime > .zero {
+            do {
+                try await waitOutLinger(directOptions.lingerTime)
+            } catch {
+                throw Self.failure(error, failed: messages, committed: [], streamID: streamID, topicID: topicID)
+            }
         }
         // Clamped so a `UInt32` length cannot trap where `Int` is 32 bits.
         let chunkLength = directOptions.batchLength == 0 ? Self.maxBatchLength : min(Int(clamping: directOptions.batchLength), Self.maxBatchLength)
         let requestBudget = Self.requestBudget(streamID: streamID, topicID: topicID)
+        let firstEnd = Self.chunkEnd(messages, from: 0, length: chunkLength, budget: requestBudget)
+        if firstEnd == messages.count {
+            do {
+                let response = try await trySend(streamID: streamID, topicID: topicID, partitioning: resolved, messages: &messages, lineage: lineage)
+                if directOptions.lingerTime > .zero {
+                    await markSent()
+                }
+                return response
+            } catch {
+                throw Self.failure(error, failed: messages, committed: [], streamID: streamID, topicID: topicID)
+            }
+        }
         var confirmations: [SendConfirmation] = []
         confirmations.reserveCapacity((messages.count - 1) / chunkLength + 1)
         var index = 0
         while index < messages.count {
-            if index > 0, closed.withLockedValue({ $0 }) {
-                throw Self.failure(
-                    IggyError(.producerClosed, context: "the producer shut down between requests"), failed: Array(messages[index...]),
-                    committed: confirmations, streamID: streamID, topicID: topicID)
-            }
-            let end = Self.chunkEnd(messages, from: index, length: chunkLength, budget: requestBudget)
+            let end = index == 0 ? firstEnd : Self.chunkEnd(messages, from: index, length: chunkLength, budget: requestBudget)
             var chunk = Array(messages[index..<end])
             do {
                 let response = try await trySend(streamID: streamID, topicID: topicID, partitioning: resolved, messages: &chunk, lineage: lineage)
@@ -329,17 +410,25 @@ actor ProducerCore: ProducerCoreBackend {
     }
 
     /// The end of the request that starts at `start`: at most `length`
-    /// messages within `budget` bytes, and at least one message, which the
-    /// client then refuses or sends on its own.
+    /// messages within `budget` bytes and within ``Batch/maxTimestampDelta``,
+    /// and at least one message, which the client then refuses or sends on
+    /// its own.
     static func chunkEnd(_ messages: [IggyMessage], from start: Int, length: Int, budget: Int) -> Int {
         var end = start
         var bytes = 0
+        var earliest = UInt64.max
+        var latest = UInt64.min
         while end < messages.count, end - start < length {
             let size = Batch.messageHeaderSize + messages[end].payload.count + (messages[end].rawUserHeaders?.count ?? 0)
-            if end > start, bytes + size > budget {
+            let timestamp = messages[end].originTimestamp.microseconds
+            let nextEarliest = min(earliest, timestamp)
+            let nextLatest = max(latest, timestamp)
+            if end > start, bytes + size > budget || !Batch.fitsTimestampSpan(earliest: nextEarliest, latest: nextLatest) {
                 break
             }
             bytes += size
+            earliest = nextEarliest
+            latest = nextLatest
             end += 1
         }
         return end
@@ -357,12 +446,10 @@ actor ProducerCore: ProducerCoreBackend {
     }
 
     private nonisolated func waitOutLinger(_ lingerTime: Duration) async throws {
-        guard lingerTime > .zero, let lastSentAt = await lastSentAt else {
-            return
-        }
-        let elapsed = ContinuousClock.now - lastSentAt
-        if elapsed < lingerTime {
-            try await Task.sleep(for: lingerTime - elapsed)
+        guard let lastSentAt = await lastSentAt else { return }
+        let deadline = lastSentAt + lingerTime
+        if deadline > .now, try await shutdownSignal.acquire(1, deadline: deadline) {
+            throw IggyError(.producerClosed)
         }
     }
 
@@ -375,33 +462,39 @@ actor ProducerCore: ProducerCoreBackend {
     private nonisolated func trySend(
         streamID: Identifier, topicID: Identifier, partitioning: Partitioning, messages: inout [IggyMessage], lineage: UInt64
     ) async throws -> SendMessagesResponse {
-        guard let maxRetries = configuration.sendRetries, maxRetries > 0 else {
-            return try await client.sendMessages(
-                streamID: streamID, topicID: topicID, partitioning: partitioning, messages: &messages, lineage: lineage)
+        let maxRetries = configuration.sendRetries ?? 0
+        if maxRetries > 0 {
+            try await waitUntilConnected(maxRetries: maxRetries, streamID: streamID, topicID: topicID, lineage: lineage)
         }
-        try await waitUntilConnected(maxRetries: maxRetries, streamID: streamID, topicID: topicID, lineage: lineage)
         var retries: UInt32 = 0
         var ticker = RetryTicker(interval: configuration.sendRetryInterval)
         while true {
+            if directOptions != nil {
+                try checkOpen()
+            }
             do {
                 return try await client.sendMessages(
-                    streamID: streamID, topicID: topicID, partitioning: partitioning, messages: &messages, lineage: lineage)
+                    streamID: streamID, topicID: topicID, partitioning: partitioning, messages: &messages, lineage: lineage,
+                    beforeWrite: directOptions == nil ? nil : preWriteFence)
             } catch let error as IggyError {
                 if Self.stopsSendRetries(error) {
                     logger.error("Send stopped", metadata: ["stream": "\(streamID)", "topic": "\(topicID)", "error": "\(error)"])
                     throw error
                 }
-                retries += 1
-                if retries > maxRetries {
+                if directOptions != nil {
+                    try checkOpen()
+                }
+                if retries >= maxRetries {
                     logger.error(
                         "Failed to send messages, giving up",
                         metadata: ["stream": "\(streamID)", "topic": "\(topicID)", "retries": "\(maxRetries)", "error": "\(error)"])
                     throw error
                 }
+                retries += 1
                 logger.error(
                     "Failed to send messages, retrying",
                     metadata: ["stream": "\(streamID)", "topic": "\(topicID)", "retry": "\(retries)/\(maxRetries)", "error": "\(error)"])
-                try await ticker.tick()
+                try await ticker.tick(shutdown: directOptions == nil ? nil : shutdownSignal)
             }
         }
     }
@@ -413,11 +506,18 @@ actor ProducerCore: ProducerCoreBackend {
     private nonisolated func waitUntilConnected(maxRetries: UInt32, streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws {
         var retries: UInt32 = 0
         var ticker = RetryTicker(interval: configuration.sendRetryInterval)
-        while await !canSend {
+        while true {
+            let gate = await gateState()
+            if gate.canSend {
+                return
+            }
             try Task.checkCancellation()
+            if directOptions != nil {
+                try checkOpen()
+            }
             do {
                 _ = try await client.requireAuthenticated(under: lineage)
-                await openGate()
+                await openGate(ifCloseGeneration: gate.closeGeneration)
                 return
             } catch let error as IggyError where error.code == .clientShutdown {
                 throw error
@@ -429,21 +529,30 @@ actor ProducerCore: ProducerCoreBackend {
                 }
                 // Still signed out; the budget below decides how long to wait.
             }
-            retries += 1
-            if retries > maxRetries {
+            if directOptions != nil {
+                try checkOpen()
+            }
+            if retries >= maxRetries {
                 logger.error(
                     "The client is disconnected, giving up sending", metadata: ["stream": "\(streamID)", "topic": "\(topicID)", "retries": "\(maxRetries)"])
                 throw IggyError(.cannotSendMessagesDueToClientDisconnection)
             }
+            retries += 1
             logger.error(
                 "The client is disconnected, retrying the send",
                 metadata: ["stream": "\(streamID)", "topic": "\(topicID)", "retry": "\(retries)/\(maxRetries)"])
-            try await ticker.tick()
+            try await ticker.tick(shutdown: directOptions == nil ? nil : shutdownSignal)
         }
     }
 
-    private func openGate() {
-        canSend = true
+    func gateState() -> (canSend: Bool, closeGeneration: UInt64) {
+        (canSend, gateCloseGeneration)
+    }
+
+    func openGate(ifCloseGeneration generation: UInt64) {
+        if gateCloseGeneration == generation {
+            canSend = true
+        }
     }
 
     /// A retry is a new request identity, so only a refusal or a failure
@@ -460,13 +569,15 @@ actor ProducerCore: ProducerCoreBackend {
         }
     }
 
-    /// The gate starts open and follows the events seen after initialization:
-    /// a connection, disconnection, sign-out, or shutdown closes it, and only
-    /// a sign-in opens it again. Nothing suspends between replacing the task
-    /// and storing it, so concurrent calls leave one subscription.
+    /// The gate starts open and follows the events seen after initialization
+    /// succeeds: a connection, disconnection, sign-out, or shutdown closes it,
+    /// and only a sign-in opens it again. If initialization fails, the event
+    /// subscription is cancelled and the gate is reopened. Nothing suspends
+    /// between replacing the task and storing it, so concurrent calls leave
+    /// one subscription.
     private func subscribeEvents() async {
         let events = await client.events
-        guard !closed.withLockedValue({ $0 }) else {
+        guard !isClosed else {
             return
         }
         eventsTask?.cancel()
@@ -480,14 +591,16 @@ actor ProducerCore: ProducerCoreBackend {
         }
     }
 
-    private func observe(_ event: DiagnosticEvent) {
+    func observe(_ event: DiagnosticEvent) {
         switch event {
         case .signedIn:
             canSend = true
         case .connected, .disconnected, .signedOut:
             canSend = false
+            gateCloseGeneration &+= 1
         case .shutdown:
             canSend = false
+            gateCloseGeneration &+= 1
             logger.warning("The client has been shut down")
         }
     }
@@ -515,7 +628,7 @@ struct RetryTicker {
         self.interval = interval
     }
 
-    mutating func tick() async throws {
+    mutating func tick(shutdown: AsyncSemaphore? = nil) async throws {
         guard let interval else {
             return
         }
@@ -523,7 +636,13 @@ struct RetryTicker {
             next = .now + interval
             return
         }
-        try await Task.sleep(until: next, clock: .continuous)
+        if let shutdown {
+            if try await shutdown.acquire(1, deadline: next) {
+                throw IggyError(.producerClosed)
+            }
+        } else {
+            try await Task.sleep(until: next, clock: .continuous)
+        }
         self.next = next + interval
     }
 }

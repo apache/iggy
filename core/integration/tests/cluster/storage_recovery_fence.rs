@@ -363,6 +363,13 @@ async fn given_four_unbuilt_copies_when_the_idle_primary_crashes_before_transfer
     let streams_dirs = create_partition_on(harness, &builders).await;
     wait_for_builders(harness, &builders).await;
     restart_voters(harness, &streams_dirs, None).await;
+    // An empty transfer lands in milliseconds and its mark goes right after, so
+    // the marks are held until the primary is down.
+    wait_for_builders(harness, &[3, 4, 5, 6]).await;
+    let marks: Vec<PathBuf> = (3..7)
+        .map(|node| history_mark(&harness.node(node).data_path()))
+        .collect();
+    set_marks_mode(&marks, READ_ONLY_DIRECTORY);
     wait_until(
         || (3..7).all(|node| harness.node(node).stdout_contains("adopted a live view while awaiting transfer; requesting partition state transfer")),
         CONVERGE_TIMEOUT,
@@ -380,21 +387,11 @@ async fn given_four_unbuilt_copies_when_the_idle_primary_crashes_before_transfer
     let survivor = builders.into_iter().find(|node| *node != primary).unwrap();
     let writer = root_client(harness, survivor).await;
     drop(client);
-    for node in 3..7 {
-        let records = harness
-            .node(node)
-            .data_path()
-            .join("partition-initialization");
-        assert!(
-            fs::read_dir(records).unwrap().any(|entry| entry
-                .unwrap()
-                .path()
-                .join("history.pending")
-                .is_file()),
-            "node {node} cleared its mark before transfer"
-        );
+    for mark in &marks {
+        assert!(mark.is_file(), "{} went before the crash", mark.display());
     }
     harness.kill_node(primary).expect("crash the idle primary");
+    set_marks_mode(&marks, WRITABLE_DIRECTORY);
     harness.start_node(primary).expect("restart the primary");
     send_within(
         &writer,
@@ -560,6 +557,24 @@ async fn wait_for_builders(harness: &TestHarness, builders: &[usize]) {
         "a builder never recorded that it built the partition",
     )
     .await;
+}
+
+/// The history mark of the only partition on a node that built it.
+fn history_mark(data_path: &Path) -> PathBuf {
+    fs::read_dir(data_path.join("partition-initialization"))
+        .expect("list the initialization records")
+        .map(|entry| entry.expect("read a record").path().join("history.pending"))
+        .find(|mark| mark.is_file())
+        .expect("the unbuilt copy holds a mark")
+}
+
+/// The server retries to clear a mark in a read-only directory.
+fn set_marks_mode(marks: &[PathBuf], mode: u32) {
+    for mark in marks {
+        let directory = mark.parent().expect("a mark has a directory");
+        fs::set_permissions(directory, fs::Permissions::from_mode(mode))
+            .expect("change the mode of the record directory");
+    }
 }
 
 async fn restart_voters(harness: &mut TestHarness, streams_dirs: &[PathBuf], wiped: Option<usize>) {

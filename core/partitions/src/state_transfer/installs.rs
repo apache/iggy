@@ -241,16 +241,14 @@ where
             self.settle_inline_install_io().await;
             return crate::PartitionIoStep::Progress;
         }
-        let Some(frontier) = self.install_frontier_to_write() else {
+        let Some(intent) = self.install_frontier_to_write() else {
             return self.drive_install_phase(crate::PartitionIoVerdict::Pending);
         };
         if self.has_io_dispatcher() {
-            let verdict = self
-                .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(frontier))
-                .await;
+            let verdict = self.transition_superblock(intent).await;
             return self.drive_install_phase(verdict);
         }
-        match self.capture_isolated_install_frontier(frontier) {
+        match self.capture_isolated_install_frontier(intent) {
             Ok(Some(job)) => {
                 self.io_active
                     .start_inline(crate::io::InlineIoKind::Install, job);
@@ -409,10 +407,11 @@ where
                 }
             }
             self.start_persistence();
+            let now = self.consensus().message_bus().monotonic_now();
             let drain = install
                 .drain
-                .get_or_insert_with(|| persistence.begin_drain());
-            match persistence.observe_drain(drain) {
+                .get_or_insert_with(|| persistence.begin_drain(now));
+            match persistence.observe_drain(drain, now) {
                 Ok(true) => {
                     install.phase = if install.backup_ready {
                         InstallPhase::Frontier
@@ -435,7 +434,11 @@ where
         crate::PartitionIoStep::Progress
     }
 
-    fn install_frontier_to_write(&self) -> Option<u64> {
+    /// The superblock write of the install's phase. The one before the swap
+    /// keeps the durable frontier where this replica's data reaches. The
+    /// final one lowers it to the installed frontier when a rewind of the
+    /// peer log explains the lower one, since the replaced data is gone.
+    fn install_frontier_to_write(&self) -> Option<crate::iggy_partition::SuperblockIntent> {
         let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
             self.transition.as_ref()
         else {
@@ -445,9 +448,16 @@ where
             if self.materialization_missing {
                 self.consensus().begin_storage_recovery();
             }
-            Some(install.offsets_wire.next_offset)
+            Some(crate::iggy_partition::SuperblockIntent::Install(
+                install.offsets_wire.next_offset,
+            ))
         } else if matches!(install.phase, InstallPhase::FinalFrontier) {
-            Some(self.offset_frontier())
+            let frontier = self.offset_frontier();
+            Some(if install.rewinds_peer {
+                Self::peer_rewind_intent(frontier)
+            } else {
+                crate::iggy_partition::SuperblockIntent::Install(frontier)
+            })
         } else {
             None
         }
@@ -532,7 +542,8 @@ where
                 )),
             );
             self.start_persistence();
-            install.drain = Some(persistence.begin_drain());
+            install.drain =
+                Some(persistence.begin_drain(self.consensus().message_bus().monotonic_now()));
             install.phase = InstallPhase::ResetDraining;
         } else {
             install.phase = InstallPhase::WalCertify;
@@ -550,7 +561,7 @@ where
             self.persistence.as_ref().expect("install drain has a WAL"),
             install.drain.as_ref().expect("install drain exists"),
         );
-        match persistence.observe_drain(drain) {
+        match persistence.observe_drain(drain, self.consensus().message_bus().monotonic_now()) {
             Ok(true) => {
                 if matches!(install.phase, InstallPhase::ResetDraining) {
                     // The durable replacement owns the install reservation even
@@ -582,7 +593,8 @@ where
                 install.offsets_wire.prepare_checksum.unwrap_or(0),
             );
             self.start_persistence();
-            install.drain = Some(persistence.begin_drain());
+            install.drain =
+                Some(persistence.begin_drain(self.consensus().message_bus().monotonic_now()));
             install.phase = InstallPhase::CertifyDraining;
         } else {
             install.phase = InstallPhase::FinalFrontier;
@@ -624,6 +636,12 @@ where
         if install.failure.is_none() {
             self.clear_discarded_install_op_through(install.commit_op);
             self.consensus().set_recovery_election_allowed(true);
+            // The follow after the swap waited for the final frontier write
+            // to lower the durable frontier, which an inline write does
+            // without the I/O lane that follows the peer log after it.
+            if install.rewinds_peer {
+                self.follow_committed_peer_manifest();
+            }
         }
         let outcome = install.failure.take().map_or_else(
             || {
@@ -814,6 +832,7 @@ where
             crate::PartitionIoJob::RemoveSegment {
                 namespace: IggyNamespace::from_raw(self.consensus().group()),
                 log,
+                has_backup: self.persistence.is_some(),
             },
             InstallFilePhase::RemoveSegment,
         ))
@@ -886,15 +905,17 @@ where
                 self.prepare_empty_segment(config, install.offsets_wire.next_offset),
             )
         } else {
-            crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment {
-                directory: install.partition_dir.clone(),
-                meta: install.staged[cursor].clone(),
-                segment_size: self.effective_segment_size(),
-                persisted: self.durability().is_persisted(),
-                preallocate: self.effective_preallocate_segments(config),
-                bodies: self.uses_segment_bodies(),
-                active: cursor + 1 == install.staged.len(),
-            })
+            crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::OpenSegment(
+                crate::io::OpenSegmentJob {
+                    directory: install.partition_dir.clone(),
+                    meta: install.staged[cursor].clone(),
+                    segment_size: self.effective_segment_size(),
+                    durability: self.durability(),
+                    preallocate: self.effective_preallocate_segments(config),
+                    bodies: self.uses_segment_bodies(),
+                    active: cursor + 1 == install.staged.len(),
+                },
+            ))
         };
         (job, InstallFilePhase::OpenSegment(cursor))
     }
@@ -1209,7 +1230,7 @@ where
 
     fn accept_index_directory(
         install: &mut PendingInstall,
-        outcome: std::io::Result<compio::fs::File>,
+        outcome: std::io::Result<crate::WalFile>,
     ) -> Result<InstallPhase, PartitionInstallError> {
         outcome
             .map(|directory| {
@@ -1652,6 +1673,7 @@ where
             while self.log.retire_front().is_some() {}
             self.clear_install_removals();
         }
+        self.forget_peer_segments();
         // Failed replacement restores the applied history. Keep acknowledged
         // prepares above that point for repair, even ones covered by the offer.
         if self
@@ -1732,7 +1754,7 @@ where
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
         let checkpoint = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
-        self.check_offer_rewind(&offsets_wire, commit_op, isolated_retry)?;
+        let rewinds_peer = self.check_offer_rewind(&offsets_wire, commit_op, isolated_retry)?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
         Self::check_staged_segments(&mut staged)?;
 
@@ -1795,17 +1817,18 @@ where
             disposition: InstallDisposition::Prepared,
             established: super::InstallFrontier::default(),
             backup_ready: false,
+            rewinds_peer,
         })
     }
 
     /// Refuse an offer whose next offset is below this replica's offset
-    /// counter.
+    /// counter, and say whether a rewind of the peer log explains a lower one.
     fn check_offer_rewind(
         &self,
         offsets_wire: &ConsumerOffsetsWire,
         commit_op: u64,
         isolated_retry: bool,
-    ) -> Result<(), PartitionInstallError> {
+    ) -> Result<bool, PartitionInstallError> {
         // Anti-rewind against the LOCAL OFFSET COUNTER, not the commit
         // frontier: the partition journal is memory-only and
         // `restore_partition_view` restores view/log_view alone, so `commit_min`
@@ -1834,20 +1857,20 @@ where
         // applies it. A replica that missed the rewind takes the lower frontier
         // only from a transfer that shows that rewind.
         let local_next_offset = self.install_rewind_frontier(isolated_retry);
-        if local_next_offset > 0
-            && offsets_wire.next_offset < local_next_offset
-            && !self.proves_peer_rewind(
-                offsets_wire.machines.as_ref(),
-                commit_op,
-                offsets_wire.next_offset,
-            )
-        {
+        if local_next_offset == 0 || offsets_wire.next_offset >= local_next_offset {
+            return Ok(false);
+        }
+        if !self.proves_peer_rewind(
+            offsets_wire.machines.as_ref(),
+            commit_op,
+            offsets_wire.next_offset,
+        ) {
             return Err(PartitionInstallError::OfferRewindsDurableData {
                 offer_next_offset: offsets_wire.next_offset,
                 local_next_offset,
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     fn install_directory(&self) -> Result<String, PartitionInstallError> {
@@ -2256,9 +2279,26 @@ where
                     match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config)
                     {
                         Ok(job) => {
+                            let storage = self.storage();
+                            #[cfg(test)]
+                            let storage = self
+                                .io_active
+                                .install_disk_io
+                                .get()
+                                .map_or(storage, crate::WalStorage::new);
+                            let runtime = self
+                                .persistence
+                                .as_ref()
+                                .and_then(|wal| wal.group_commit_runtime())
+                                .cloned();
                             self.io_active.start_inline(
                                 crate::io::InlineIoKind::Install,
-                                Box::pin(job.execute()),
+                                Box::pin(async move {
+                                    let runtime = runtime
+                                        .as_deref()
+                                        .unwrap_or(&crate::read_runtime::CompioRuntime);
+                                    job.execute_with_storage(&storage, runtime).await
+                                }),
                             );
                             self.settle_inline_install_io().await;
                         }

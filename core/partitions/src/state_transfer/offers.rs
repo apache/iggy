@@ -200,12 +200,17 @@ where
             .as_ref()
             .and_then(ImportFence::from_snapshot)
             .and_then(ImportFence::next_offset);
-        let frontier = next_offset.max(fence.unwrap_or(0));
-        let imports_open = self.migration_import && fence.is_none();
         // A rewind of a shadow partition's peer log lowers its frontier and
         // keeps the offsets its consumers committed above it, on every
         // replica that applies it, so the transfer keeps them too.
-        let follows_peer = self.peer_log().is_some();
+        let peer_end = offsets_wire
+            .machines
+            .as_ref()
+            .and_then(crate::peer_manifests::PeerManifests::offset_space_end_of);
+        let frontier = next_offset
+            .max(fence.unwrap_or(0))
+            .max(peer_end.unwrap_or(0));
+        let imports_open = self.migration_import && fence.is_none();
         let sections = offsets_wire.offset_sections();
         let mut planned =
             Vec::with_capacity(sections.iter().map(|entries| entries.len()).sum::<usize>());
@@ -214,7 +219,7 @@ where
                 .consumer_offsets_dir(kind)
                 .ok_or(PartitionInstallError::NoOffsetDir { kind })?;
             // An external group's value belongs to the external system, so it is never clamped.
-            let clamp = !imports_open && !follows_peer && kind != ConsumerKind::ExternalGroup;
+            let clamp = !imports_open && kind != ConsumerKind::ExternalGroup;
             planned.extend(offsets.iter().filter_map(|&(id, offset)| {
                 let value = if clamp {
                     offset.min(frontier.checked_sub(1)?)
@@ -274,6 +279,13 @@ where
         } else {
             consensus::is_caught_up_primary(self.consensus())
         }
+    }
+
+    /// Whether a simulator liveness check can expect an offer from this copy.
+    #[cfg(feature = "simulator")]
+    #[must_use]
+    pub fn can_offer_state_transfer(&self) -> bool {
+        self.check_serves_offer().is_ok()
     }
 
     async fn build_state_transfer_offer(
@@ -371,12 +383,6 @@ where
             return Err(PartitionTransferUnavailable::NotCaughtUpPrimary);
         }
         if self.partition_dir.is_none() {
-            // Also defuses the in-memory trap where `segment.size` grows with
-            // no bytes on disk ("simulated in-memory batch persistence").
-            // TODO: simulator cluster partitions have no directory, so the
-            // simulator never serves or installs a partition state transfer.
-            // A simulated replica that needs one stays behind until the
-            // simulator models partition state transfer.
             return Err(PartitionTransferUnavailable::NoPartitionDir);
         }
         if self.repair().is_some() {
@@ -758,7 +764,7 @@ where
             target,
             &mut hasher,
             None,
-            self.disk_io(),
+            self.storage(),
         )
         .await
         .map_err(|source| PartitionTransferUnavailable::SegmentUnreadable {
@@ -851,10 +857,8 @@ where
         })?;
         // Durable state is the only store of external offsets, so no live map can disagree.
         let external_groups = self.snapshot_offset_kind(ConsumerKind::ExternalGroup, |_| true)?;
-        // The append counter, not the segment end: retention can GC every
-        // sealed segment while the counter stands at N, and the receiver
-        // must resume minting at N either way.
-        let next_offset = self.offset_frontier();
+        // Retention can remove every sealed segment without resetting the frontier.
+        let next_offset = self.offset_frontier_with_peer_manifest();
         let dedup = self.dedup().watermarks_sorted();
         let commit_op = self.consensus().commit_min();
         let prepare_checksum = if commit_op == 0 {
