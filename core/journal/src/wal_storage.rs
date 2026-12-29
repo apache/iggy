@@ -119,6 +119,10 @@ impl WalFile {
 
 /// [`DurableStorage`] as a trait object.
 pub trait InjectedStorage {
+    /// An independent view on which WAL recovery can run without changing this filesystem.
+    fn inspection_copy(&self) -> Option<Rc<dyn InjectedStorage>> {
+        None
+    }
     /// Buffered handles for a mode change on the same simulated filesystem.
     fn buffered_recovery(&self) -> Option<Rc<dyn InjectedStorage>>;
     /// # Errors
@@ -163,6 +167,12 @@ pub trait InjectedStorage {
     /// [`DurableStorage::exists_following_links`], boxed.
     fn exists_following_links<'a>(&'a self, path: &'a Path)
     -> LocalBoxFuture<'a, io::Result<bool>>;
+    /// [`DurableStorage::same_file`], boxed.
+    fn same_file<'a>(
+        &'a self,
+        left: &'a Path,
+        right: &'a Path,
+    ) -> LocalBoxFuture<'a, io::Result<bool>>;
     /// [`DurableStorage::entries`], boxed.
     fn entries<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<Vec<StorageEntry>>>;
     /// [`DurableStorage::entries_with_links`], boxed.
@@ -178,6 +188,10 @@ pub trait InjectedStorage {
 
 /// [`DurableFile`] as a trait object.
 pub trait InjectedFile {
+    /// Identity of this regular file, when the backend never reuses it after unlink.
+    fn non_reusable_identity(&self) -> Option<(u64, u64)> {
+        None
+    }
     /// Share the open file description, including its writeback error cursor.
     fn clone_file(&self) -> Box<dyn InjectedFile>;
     /// Flush metadata and data on this handle.
@@ -238,6 +252,13 @@ pub trait InjectedFile {
 
 impl DurableStorage for WalStorage {
     type File = WalFile;
+
+    fn inspection_copy(&self) -> Option<Self> {
+        match self {
+            Self::Disk(storage) => DurableStorage::inspection_copy(storage).map(Self::Disk),
+            Self::Injected(storage) => storage.inspection_copy().map(Self::Injected),
+        }
+    }
 
     fn buffered_recovery(&self) -> Option<Self> {
         match self {
@@ -334,6 +355,13 @@ impl DurableStorage for WalStorage {
         }
     }
 
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        match self {
+            Self::Disk(storage) => DurableStorage::same_file(storage, left, right).await,
+            Self::Injected(storage) => storage.same_file(left, right).await,
+        }
+    }
+
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
         match self {
             Self::Disk(storage) => DurableStorage::entries(storage, path).await,
@@ -364,6 +392,13 @@ impl DurableStorage for WalStorage {
 }
 
 impl DurableFile for WalFile {
+    fn non_reusable_identity(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Disk(file) => DurableFile::non_reusable_identity(file),
+            Self::Injected(file) => file.non_reusable_identity(),
+        }
+    }
+
     async fn evict_after_sync(&self) -> io::Result<()> {
         match self {
             Self::Disk(file) => DurableFile::evict_after_sync(file).await,
@@ -533,6 +568,11 @@ where
     S: DurableStorage + 'static,
     S::File: Clone + 'static,
 {
+    fn inspection_copy(&self) -> Option<Rc<dyn InjectedStorage>> {
+        DurableStorage::inspection_copy(self)
+            .map(|storage| Rc::new(storage) as Rc<dyn InjectedStorage>)
+    }
+
     fn buffered_recovery(&self) -> Option<Rc<dyn InjectedStorage>> {
         DurableStorage::buffered_recovery(self)
             .map(|storage| Rc::new(storage) as Rc<dyn InjectedStorage>)
@@ -540,6 +580,14 @@ where
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         DurableStorage::writer_identity(self, path)
+    }
+
+    fn same_file<'a>(
+        &'a self,
+        left: &'a Path,
+        right: &'a Path,
+    ) -> LocalBoxFuture<'a, io::Result<bool>> {
+        Box::pin(DurableStorage::same_file(self, left, right))
     }
 
     fn open<'a>(
@@ -632,6 +680,10 @@ where
 }
 
 impl<F: DurableFile + Clone + 'static> InjectedFile for F {
+    fn non_reusable_identity(&self) -> Option<(u64, u64)> {
+        DurableFile::non_reusable_identity(self)
+    }
+
     fn clone_file(&self) -> Box<dyn InjectedFile> {
         Box::new(self.clone())
     }

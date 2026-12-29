@@ -70,7 +70,7 @@ public class PartitionsTcpClient implements PartitionsClient {
 
         log.debug("Creating {} partitions for stream: {}, topic: {}", partitionsCount, streamId, topicId);
 
-        return AsyncTcpConnection.mapResponse(connection().send(CommandCode.Partition.CREATE, payload), response -> {
+        return TcpConnectionSupport.mapResponse(connection().send(CommandCode.Partition.CREATE, payload), response -> {
             response.release();
             topologyChanged.run();
             return null;
@@ -85,7 +85,7 @@ public class PartitionsTcpClient implements PartitionsClient {
 
         log.debug("Deleting {} partitions for stream: {}, topic: {}", partitionsCount, streamId, topicId);
 
-        return AsyncTcpConnection.mapResponse(connection().send(CommandCode.Partition.DELETE, payload), response -> {
+        return TcpConnectionSupport.mapResponse(connection().send(CommandCode.Partition.DELETE, payload), response -> {
             response.release();
             topologyChanged.run();
             return null;

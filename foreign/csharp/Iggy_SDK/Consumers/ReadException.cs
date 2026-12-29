@@ -56,8 +56,10 @@ public sealed class ReadException(uint? partitionId, Exception error, PollingStr
     public bool IsResumable { get; internal init; }
 
     /// <summary>
-    ///     For offsets that a lost read stored and that the reader could not read again: the first and the last of
-    ///     them. The error is status 14010 (FetchProgressUncertain). Null for every other error.
+    ///     For offsets that a lost read may have stored and that the reader could not read again: the first and the
+    ///     last of them, with <see cref="OffsetRange.Last" /> null when the end is not known. The error is status
+    ///     14010 (FetchProgressUncertain). If <see cref="StopsPartition" /> is true, the partition needs a seek
+    ///     before it can read again. Null for every other error.
     /// </summary>
     public OffsetRange? Lost { get; internal init; }
 

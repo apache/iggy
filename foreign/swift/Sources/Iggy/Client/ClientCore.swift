@@ -17,6 +17,8 @@
 
 import Foundation
 import Logging
+import NIOConcurrencyHelpers
+import NIOCore
 
 /// The connection state machine behind ``IggyClient``: one connection, its
 /// consensus session, the credentials to restore it with, and the cluster
@@ -37,6 +39,13 @@ import Logging
 /// request waits for the new one.
 actor ClientCore {
     typealias ExchangeReply = (body: [UInt8], commit: UInt64, version: ProtocolVersion)
+    typealias ExchangeBufferReply = (body: ByteBuffer, commit: UInt64, version: ProtocolVersion)
+
+    @inline(__always)
+    static func copyBytes(_ buffer: ByteBuffer) -> [UInt8] {
+        guard buffer.readableBytes > 0 else { return [] }
+        return buffer.getBytes(at: buffer.readerIndex, length: buffer.readableBytes) ?? []
+    }
 
     /// Backoff before replaying a request the server answered with an explicit
     /// transient frame. The reply arrives promptly, so a short pause keeps the
@@ -47,8 +56,6 @@ actor ClientCore {
     static let transientFailoverCheckInterval: Duration = .seconds(2)
     /// Bound on one dial while other endpoints are queued behind it.
     static let failoverDialTimeout: Duration = .seconds(2)
-    /// Bound on the roster read that follows a manual sign-in.
-    static let rosterReadTimeout: Duration = .seconds(5)
     /// How long to wait for a transiently leaderless cluster to elect.
     static let leaderlessWaitBudget: Duration = .seconds(5)
     static let leaderlessPollInterval: Duration = .milliseconds(250)
@@ -74,11 +81,13 @@ actor ClientCore {
     /// The address the connection was dialed at. A redirect can name the
     /// next address in `currentAddress` while a connection still stands.
     private var connectionAddress = ""
+    /// Cached parsed socket address for the standing connection so coordinator
+    /// reuse checks do not re-parse endpoint strings on every clustered send.
+    private var connectionSocketAddress: SocketAddress?
     private var session: ConsensusSession
     private(set) var negotiatedProtocol: ProtocolVersion = .minimum
     private var currentAddress: String
     private var rosterEndpoints: [String] = []
-    private var rosterLearned = false
     private var rememberedSignIn: (credentials: Credentials, userID: UInt32)?
     /// Withdraws configured auto-login after a logout or failed sign-in.
     /// A successful explicit sign-in supplies remembered credentials instead.
@@ -95,6 +104,25 @@ actor ClientCore {
     /// Set by an explicit ``disconnect()`` and cleared by the caller's next
     /// ``connectByCaller()``: in between, nothing may bring the client back.
     private var disconnectedByCaller = false
+    /// Active explicit `disconnect()` teardowns that `connectByCaller()` must
+    /// wait for before clearing `disconnectedByCaller` and dialing.
+    private var callerTeardownDepth = 0
+    private var teardownWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    var hasTeardownWaiters: Bool { !teardownWaiters.isEmpty }
+    /// Active explicit `login()` calls settling on the leader, so concurrent
+    /// calls wait instead of failing with `.disconnected` while `.authenticating`.
+    private var explicitSignInCount = 0
+    private var signInWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    var hasSignInWaiters: Bool { !signInWaiters.isEmpty }
+    /// In-flight clustered sends reusing the coordinator connection without
+    /// taking `exchangeLock`. `disconnectTransport` waits for these to finish
+    /// before closing the socket so teardown never cuts an active write.
+    private var coordinatorReuseWrites = 0
+    private var coordinatorReuseDraining = false
+    private var coordinatorReuseDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The session currently being logged out, so a lost logout reply only
+    /// resumes that session and never triggers a fresh automatic sign-in.
+    private var loggingOutSession: (clientID: UInt128Value, session: UInt64)?
     /// Raised by every sign-in and sign-out of the caller: a login, a logout
     /// or a disconnect. A call keeps the value it started under and ends once
     /// it changes, so no frame of it is written under a session the caller
@@ -109,12 +137,15 @@ actor ClientCore {
     /// resumes, so a second sign-in must wait for the first to settle it.
     private let signInLock = AsyncMutex()
     private let routingLock = AsyncMutex()
-    private let connectGate = SingleFlight()
+    let connectGate = SingleFlight<Void>()
+    private let heartbeatHandler = NIOLockedValueBox<(@Sendable () async -> Bool)?>(nil)
     private var heartbeatTask: Task<Void, Never>?
     /// The highest metadata commit a reply reported. A route read before it
     /// may predate a change the client already saw, so it is read again.
     /// A session reset keeps it.
     private(set) var metadataWatermark: UInt64 = 0
+    private nonisolated let metadataWatermarkBox = NIOLockedValueBox<UInt64>(0)
+    nonisolated var currentMetadataWatermark: UInt64 { metadataWatermarkBox.withLockedValue { $0 } }
     /// Partitioning and consumer-group state that the typed calls share.
     nonisolated let groupState = ConsumerGroupState()
     nonisolated let pollRouter: PollRouter
@@ -122,6 +153,9 @@ actor ClientCore {
     /// unknown. Each of those blocks its lane until the caller resolves or
     /// abandons it.
     nonisolated let retainedWrites: RetainedWrites
+    /// Bounded pool of reusable send frame buffers to avoid repeated large
+    /// allocations and page faults on batches above the malloc mmap threshold.
+    nonisolated let sendBufferPool = SendBufferPool()
 
     init(configuration: ClientConfiguration, connector: any IggyConnector, logger: Logger) {
         self.configuration = configuration
@@ -202,33 +236,48 @@ actor ClientCore {
     /// of a partition write. A metadata write takes the metadata lane.
     func exchange(
         code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
-        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
+        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil,
+        mayHaveWritten: NIOLockedValueBox<Bool>? = nil
     ) async throws -> [UInt8] {
-        try await exchangeWithCommit(code: code, payload: payload, context: context, deadline: limit, lineage: captured, lane: partition).body
+        try await exchangeWithCommit(
+            code: code, payload: payload, context: context, deadline: limit, lineage: captured, lane: partition, mayHaveWritten: mayHaveWritten
+        ).body
     }
 
     /// ``exchange(code:payload:context:deadline:lineage:lane:)`` with the
     /// metadata commit that its reply names.
     func exchangeWithCommit(
         code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
-        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
+        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil,
+        mayHaveWritten: NIOLockedValueBox<Bool>? = nil
     ) async throws -> ExchangeReply {
         let lineage = captured ?? lineage
         let deadline = requestDeadline(within: limit)
-        guard let lane = RetainedWrites.lane(of: code, partition: partition) else {
-            return try await exchangeInLane(code: code, payload: payload, context: context, deadline: deadline, lineage: lineage, admission: .none)
+        let reply: ExchangeBufferReply
+        if let lane = RetainedWrites.lane(of: code, partition: partition) {
+            reply = try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane)
+        } else {
+            reply = try await exchangeInLane(
+                code: code, encoded: .bytes(payload), context: context, deadline: deadline, lineage: lineage, admission: .none,
+                mayHaveWritten: mayHaveWritten)
         }
-        return try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane)
+        return (body: Self.copyBytes(reply.body), commit: reply.commit, version: reply.version)
     }
 
     /// A write of `lane` that the call started under `lineage`, as
     /// ``exchange(code:payload:context:deadline:lineage:lane:)`` sends it.
-    /// A ``WriteBody/deferred(size:encode:)`` body is encoded only once the
-    /// lane admits the write and its place among the pending writes is
-    /// reserved, and outside the actor.
+    /// A ``WriteBody/deferred(size:encode:)`` or ``WriteBody/preframed(size:beforeWrite:encode:)``
+    /// body is encoded only once the lane admits the write and its place among
+    /// the pending writes is reserved, and outside the actor.
     nonisolated func exchangeWrite(
         code: UInt32, body: WriteBody, context: PartitionContext, deadline limit: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
     ) async throws -> [UInt8] {
+        Self.copyBytes(try await exchangeWriteBuffer(code: code, body: body, context: context, deadline: limit, lineage: lineage, lane: lane))
+    }
+
+    nonisolated func exchangeWriteBuffer(
+        code: UInt32, body: WriteBody, context: PartitionContext, deadline limit: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
+    ) async throws -> ByteBuffer {
         try await exchangeAdmitted(code: code, body: body, context: context, deadline: requestDeadline(within: limit), lineage: lineage, lane: lane).body
     }
 
@@ -237,20 +286,21 @@ actor ClientCore {
     /// its lane refuses, or that waits, costs no encoding.
     private nonisolated func exchangeAdmitted(
         code: UInt32, body: WriteBody, context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
-    ) async throws -> ExchangeReply {
+    ) async throws -> ExchangeBufferReply {
         try await checkCallGoesOn(lineage, code: code)
         try await retainedWrites.enter(lane, deadline: deadline)
         defer { retainedWrites.leave(lane) }
         let reservation = try await retainedWrites.reserve(bytes: VSRFrame.headerSize + body.size, deadline: deadline)
-        let payload: [UInt8]
+        let encoded: EncodedPayload
         do {
-            payload = try body.bytes()
+            encoded = try body.preparePayload()
         } catch {
             retainedWrites.free(reservation)
             throw error
         }
         return try await exchangeInLane(
-            code: code, payload: payload, context: context, deadline: deadline, lineage: lineage, admission: .write(lane, reservation))
+            code: code, encoded: encoded, context: context, deadline: deadline, lineage: lineage, admission: .write(lane, reservation),
+            beforeWrite: body.beforeWrite)
     }
 
     /// Replays the retained write `id` under its own request id until its
@@ -269,8 +319,13 @@ actor ClientCore {
         }
         defer { retainedWrites.leave(write.lane) }
         do {
-            _ = try await exchangeInLane(
-                code: write.code, payload: write.payload, context: write.context, deadline: deadline, lineage: lineage, admission: .resolution(write))
+            if let route = write.route, pollRouter.hasSeenCluster {
+                try await pollRouter.resolveSend(write, route: route, deadline: deadline, lineage: lineage, coordinator: self)
+            } else {
+                _ = try await exchangeInLane(
+                    code: write.code, encoded: .bytes(write.payload), context: write.context, deadline: deadline, lineage: lineage,
+                    admission: .resolution(write))
+            }
         } catch let error as IggyError {
             switch error.code {
             case .operationUncertain, .clientShutdown, .notConnected, .unauthenticated, .staleClient:
@@ -288,10 +343,38 @@ actor ClientCore {
         retainedWrites.prove(write, refusal: nil)
     }
 
-    private func checkCallGoesOn(_ lineage: UInt64, code: UInt32) throws {
+    func checkCallGoesOn(_ lineage: UInt64, code: UInt32) throws {
         if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(lineage, code: code) { throw refusal }
         if disconnectedByCaller { throw IggyError(.notConnected) }
+    }
+
+    func finishClusterWrite(
+        _ error: any Error, mayHaveCommitted: Bool, request: VSRFrame.EncodedRequest?, code: UInt32, context: PartitionContext,
+        route: PollRouter.RouteKey, lane: RetainedWrites.Lane, reservation: RetainedWrites.Reservation
+    ) -> any Error {
+        ending(
+            error, mayHaveCommitted: mayHaveCommitted, request: request, code: code, context: context, route: route,
+            admission: .write(lane, reservation))
+    }
+
+    func isBoundToFrame(_ frame: VSRFrame.EncodedRequest) -> Bool {
+        isOfBoundSession(frame)
+    }
+
+    func restampRequest(
+        _ frame: inout VSRFrame.EncodedRequest, for identity: Responses.SessionIdentity, lineage captured: UInt64
+    ) throws {
+        guard isBound(to: identity) else {
+            throw IggyError(.transientNotAccepted, context: "the route belongs to a replaced session")
+        }
+        guard identity.metadataWatermark >= metadataWatermark else {
+            throw IggyError(.transientNotAccepted, context: "the route predates metadata commit \(metadataWatermark)")
+        }
+        if let refusal = lineageRefusal(captured, code: CommandCode.sendMessages.rawValue) {
+            throw refusal
+        }
+        try frame.restamp(session: &session)
     }
 
     /// How a request holds its lane.
@@ -311,9 +394,10 @@ actor ClientCore {
     /// kept with its frame and its place before its lane takes the next
     /// write, as in the Rust SDK. Any other write gives its place back.
     private func exchangeInLane(
-        code: UInt32, payload: [UInt8], context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, admission: Admission
-    ) async throws -> ExchangeReply {
-        var outcome = RetryOutcome()
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, admission: Admission,
+        beforeWrite: PreWriteFence? = nil, mayHaveWritten: NIOLockedValueBox<Bool>? = nil
+    ) async throws -> ExchangeBufferReply {
+        var outcome = RetryOutcome(beforeWrite: beforeWrite)
         var backoff = PollRouter.Backoff()
         let reads = context == .empty && ConsensusOperation.forCode(code) == .nonReplicated
         let context = reads ? Self.readContext(metadataWatermark) : context
@@ -326,16 +410,20 @@ actor ClientCore {
         do {
             try checkCallGoesOn(lineage, code: code)
             let reply = try await exchangeLoop(
-                code: code, payload: payload, context: context, lineage: lineage, deadline: deadline, request: &request, failedEpoch: &failedEpoch,
-                outcome: &outcome, backoff: &backoff)
+                code: code, encoded: encoded, context: context, lineage: lineage, deadline: deadline, request: &request, failedEpoch: &failedEpoch,
+                outcome: &outcome, backoff: &backoff, mayHaveWritten: mayHaveWritten)
             if case .write(_, let reservation) = admission {
                 retainedWrites.free(reservation)
+            }
+            if case .preframed = encoded, let buffer = request?.buffer {
+                request = nil
+                sendBufferPool.release(buffer)
             }
             return reply
         } catch {
             throw ending(
                 error, mayHaveCommitted: outcome.isUncertain || (error as? IggyError)?.code == .transientNotCommitted, request: request, code: code,
-                payload: payload, context: context, admission: admission)
+                context: context, admission: admission)
         }
     }
 
@@ -345,8 +433,8 @@ actor ClientCore {
     /// ``IggyErrorCode/operationUncertain``, unless its caller was cancelled.
     /// A write of a session that ended can never be replayed.
     private func ending(
-        _ error: any Error, mayHaveCommitted: Bool, request: VSRFrame.EncodedRequest?, code: UInt32, payload: [UInt8], context: PartitionContext,
-        admission: Admission
+        _ error: any Error, mayHaveCommitted: Bool, request: VSRFrame.EncodedRequest?, code: UInt32, context: PartitionContext,
+        route: PollRouter.RouteKey? = nil, admission: Admission
     ) -> any Error {
         if mayHaveCommitted {
             refreshTopicDiscovery(afterChanging: code)
@@ -368,7 +456,8 @@ actor ClientCore {
                 return error
             }
             let uncertain = retainedWrites.retain(
-                RetainedWrites.Write(request: request, code: code, payload: payload, context: context, lane: lane, reservation: reservation), cause: error)
+                RetainedWrites.Write(
+                    request: request, code: code, context: context, lane: lane, reservation: reservation, route: route), cause: error)
             return error is IggyError ? uncertain : error
         }
     }
@@ -379,7 +468,7 @@ actor ClientCore {
     /// topic under two keys, so every topic goes.
     private func refreshTopicDiscovery(afterChanging code: UInt32) {
         switch CommandCode(rawValue: code) {
-        case .deleteStream, .deleteTopic, .createPartitions, .deletePartitions:
+        case .createStream, .deleteStream, .createTopic, .deleteTopic, .createPartitions, .deletePartitions, .updateResource:
             groupState.invalidateTopicDiscovery()
         default:
             break
@@ -388,17 +477,18 @@ actor ClientCore {
 
     /// Sends a request, and reconnects and replays it while the deadline lasts.
     private func exchangeLoop(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
-        request: inout VSRFrame.EncodedRequest?, failedEpoch: inout UInt64, outcome: inout RetryOutcome, backoff: inout PollRouter.Backoff
-    ) async throws -> ExchangeReply {
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
+        request: inout VSRFrame.EncodedRequest?, failedEpoch: inout UInt64, outcome: inout RetryOutcome, backoff: inout PollRouter.Backoff,
+        mayHaveWritten: NIOLockedValueBox<Bool>? = nil
+    ) async throws -> ExchangeBufferReply {
         // As in the Rust SDK, every lost connection is reconnected until the
         // deadline, so a write whose outcome is unknown keeps going under its
         // own session and request id.
         while true {
             do {
                 return try await sendRaw(
-                    code: code, payload: payload, context: context, lineage: lineage, deadline: deadline, request: &request, epoch: &failedEpoch,
-                    outcome: &outcome)
+                    code: code, encoded: encoded, context: context, lineage: lineage, deadline: deadline, request: &request, epoch: &failedEpoch,
+                    outcome: &outcome, mayHaveWritten: mayHaveWritten)
             } catch let error as IggyError {
                 // A cancelled caller cannot use a new connection: every exchange
                 // it starts is abandoned at once. A write that it may have sent
@@ -425,7 +515,7 @@ actor ClientCore {
                 if let refusal = lineageRefusal(lineage, code: code) {
                     throw replay ? refusal : failure
                 }
-                if code == CommandCode.getClusterMetadata.rawValue {
+                if code == CommandCode.getClusterMetadata.rawValue, !error.isConnectionLoss {
                     // An unauthenticated roster read cannot be repaired by a
                     // reconnect; it would re-issue the same read forever.
                     throw error
@@ -434,7 +524,7 @@ actor ClientCore {
                     throw replay ? IggyError(.disconnected, context: "automatic reconnection is disabled") : failure
                 }
                 let isLogin = CommandCode.isRegister(code)
-                if !isLogin, signInCredentials() == nil {
+                if !isLogin, loggingOutSession == nil, signInCredentials() == nil {
                     // With no credentials a reconnect cannot restore the session, so
                     // anything but a sign-in fails instead of replaying
                     // unauthenticated. The sign-in itself is the exception: the
@@ -469,7 +559,7 @@ actor ClientCore {
                     reconnected = try await withDeadline(deadline) { [self] in
                         // The retried sign-in is the sign-in: the reconnect must not
                         // run another one ahead of it.
-                        try await self.reconnect(failedEpoch: epoch, skipAutoLogin: isLogin, cause: error)
+                        try await self.reconnect(failedEpoch: epoch, code: code, cause: error)
                     }
                 } catch let reconnectError as IggyError {
                     if !replay {
@@ -499,6 +589,9 @@ actor ClientCore {
                     // stamped, and the server answers it from its reply cache if
                     // it committed.
                 } else if replay {
+                    if let frame = request {
+                        encoded.recycle(frame.buffer)
+                    }
                     request = nil
                 } else {
                     logger.warning("Reconnected under a new session, but the outcome of command \(code) is unknown: replaying it could apply it twice")
@@ -515,6 +608,12 @@ actor ClientCore {
     func exchangeOnce(
         code: UInt32, payload: [UInt8], context: PartitionContext, deadline limit: ContinuousClock.Instant? = nil, lineage captured: UInt64? = nil
     ) async throws -> [UInt8] {
+        Self.copyBytes(try await exchangeOnceBuffer(code: code, payload: payload, context: context, deadline: limit, lineage: captured))
+    }
+
+    func exchangeOnceBuffer(
+        code: UInt32, payload: [UInt8], context: PartitionContext, deadline limit: ContinuousClock.Instant? = nil, lineage captured: UInt64? = nil
+    ) async throws -> ByteBuffer {
         if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(captured ?? lineage, code: code) { throw refusal }
         if disconnectedByCaller { throw IggyError(.notConnected) }
@@ -523,7 +622,7 @@ actor ClientCore {
         var outcome = RetryOutcome()
         let now = ContinuousClock.now
         let attempted = try await attempt(
-            code: code, payload: payload, context: context, lineage: captured ?? lineage, request: &request, epoch: &epoch, outcome: &outcome,
+            code: code, encoded: .bytes(payload), context: context, lineage: captured ?? lineage, request: &request, epoch: &epoch, outcome: &outcome,
             transientDeadline: now, readDeadline: requestDeadline(within: limit), replaysUncommitted: false)
         switch attempted {
         case .success(let reply):
@@ -533,6 +632,20 @@ actor ClientCore {
             try Task.checkCancellation()
             throw Self.graded(error)
         }
+    }
+
+    func exchangeBuffer(
+        code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
+        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
+    ) async throws -> ByteBuffer {
+        let lineage = captured ?? lineage
+        let deadline = requestDeadline(within: limit)
+        if let lane = RetainedWrites.lane(of: code, partition: partition) {
+            return try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane).body
+        }
+        return try await exchangeInLane(
+            code: code, encoded: .bytes(payload), context: context, deadline: deadline, lineage: lineage, admission: .none
+        ).body
     }
 
     private nonisolated func requestDeadline(within limit: ContinuousClock.Instant?) -> ContinuousClock.Instant {
@@ -567,6 +680,71 @@ actor ClientCore {
         return (connection, connectionEpoch)
     }
 
+    /// Acquires a reuse slot on the bound coordinator connection when it
+    /// already stands at `endpoint`, so a clustered send whose partition
+    /// primary is the coordinator node reuses it without serializing on
+    /// `exchangeLock` while still keeping teardown from closing the socket
+    /// under an active write. Every non-nil return must pair with
+    /// ``endCoordinatorReuseWrite()``.
+    var isCoordinatorReuseDraining: Bool {
+        coordinatorReuseDraining
+    }
+
+    func beginCoordinatorReuseWrite(
+        for identity: Responses.SessionIdentity, at endpoint: String, socket: SocketAddress? = nil
+    ) -> (connection: any IggyConnection, epoch: UInt64)? {
+        guard !coordinatorReuseDraining,
+            let signedIn = signedInConnection(for: identity),
+            standsAt(endpoint: endpoint, socket: socket, reached: signedIn.connection.remoteAddress)
+        else {
+            return nil
+        }
+        coordinatorReuseWrites += 1
+        return signedIn
+    }
+
+    func reacquireCoordinatorReuseWrite(for identity: Responses.SessionIdentity, epoch: UInt64) -> Bool {
+        guard !coordinatorReuseDraining,
+            connectionEpoch == epoch,
+            signedInConnection(for: identity) != nil
+        else {
+            return false
+        }
+        coordinatorReuseWrites += 1
+        return true
+    }
+
+    func endCoordinatorReuseWrite() {
+        coordinatorReuseWrites -= 1
+        if coordinatorReuseWrites == 0, !coordinatorReuseDrainWaiters.isEmpty {
+            let waiters = coordinatorReuseDrainWaiters
+            coordinatorReuseDrainWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+    }
+
+    private func waitForCoordinatorReuseWrites() async {
+        guard coordinatorReuseWrites > 0 else {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            if coordinatorReuseWrites == 0 {
+                continuation.resume()
+            } else {
+                coordinatorReuseDrainWaiters.append(continuation)
+            }
+        }
+    }
+
+    private func standsAt(endpoint: String, socket: SocketAddress?, reached: String?) -> Bool {
+        if let socket, let connectionSocketAddress {
+            return socket == connectionSocketAddress
+        }
+        return stands(at: endpoint, dialed: connectionAddress, reached: reached)
+    }
+
     /// What `error` of a deferred request of the session `identity` names
     /// tells about the connection of `epoch` that carried it. A connection
     /// that closed is dropped. So is one that the server attaches to that
@@ -584,7 +762,20 @@ actor ClientCore {
             return
         }
         dropConnection(epoch: epoch)
-        await connection.close()
+        await connection.retire()
+    }
+
+    /// Drops the coordinator connection and session when a data connection
+    /// bind for `identity` was refused with `unauthenticated`, so later calls
+    /// sign in under a fresh session instead of retrying the dead one.
+    func dataConnectionSessionEnded(for identity: Responses.SessionIdentity) async {
+        guard isBound(to: identity), state != .shutdown else {
+            return
+        }
+        let old = connection
+        dropConnection(epoch: connectionEpoch)
+        resetSession(endDeferred: true)
+        await old?.retire()
     }
 
     private func isBound(to identity: Responses.SessionIdentity) -> Bool {
@@ -600,6 +791,12 @@ actor ClientCore {
     func stampRequest(
         code: UInt32, payload: [UInt8], context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
     ) throws -> VSRFrame.EncodedRequest {
+        try stampRequest(code: code, encoded: .bytes(payload), context: context, for: identity, lineage: captured)
+    }
+
+    func stampRequest(
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
+    ) throws -> VSRFrame.EncodedRequest {
         guard isBound(to: identity) else {
             throw IggyError(.transientNotAccepted, context: "the route belongs to a replaced session")
         }
@@ -609,7 +806,22 @@ actor ClientCore {
         if let refusal = lineageRefusal(captured, code: code) {
             throw refusal
         }
-        return try stamp(code: code, payload: payload, context: context)
+        return try stamp(code: code, encoded: encoded, context: context)
+    }
+
+    func stampFrameBuffer(
+        code: UInt32, frame: ByteBuffer, context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
+    ) throws -> VSRFrame.EncodedRequest {
+        guard isBound(to: identity) else {
+            throw IggyError(.transientNotAccepted, context: "the route belongs to a replaced session")
+        }
+        guard identity.metadataWatermark >= metadataWatermark else {
+            throw IggyError(.transientNotAccepted, context: "the route predates metadata commit \(metadataWatermark)")
+        }
+        if let refusal = lineageRefusal(captured, code: code) {
+            throw refusal
+        }
+        return try VSRFrame.stampFrame(session: &session, code: code, frame: frame, partitionContext: sentContext(context, code: code, payload: nil))
     }
 
     /// The context of a read without a partition context, as `read_context`
@@ -619,8 +831,21 @@ actor ClientCore {
         PartitionContext(incarnation: 0, ownerGeneration: 0, metadataOp: watermark)
     }
 
-    private func stamp(code: UInt32, payload: [UInt8], context: PartitionContext) throws -> VSRFrame.EncodedRequest {
-        try VSRFrame.encodeRequest(session: &session, code: code, payload: payload, partitionContext: sentContext(context, code: code, payload: payload))
+    private func stamp(code: UInt32, encoded: EncodedPayload, context: PartitionContext) throws -> VSRFrame.EncodedRequest {
+        switch encoded {
+        case .bytes(let payload):
+            return try VSRFrame.encodeRequest(
+                session: &session, code: code, payload: payload, partitionContext: sentContext(context, code: code, payload: payload))
+        case .preframed(let slot):
+            let frame = try slot.take()
+            do {
+                return try VSRFrame.stampFrame(
+                    session: &session, code: code, frame: frame, partitionContext: sentContext(context, code: code, payload: nil))
+            } catch {
+                slot.put(frame)
+                throw error
+            }
+        }
     }
 
     /// The context that `code` goes out with. The server binds a group offset
@@ -633,12 +858,12 @@ actor ClientCore {
     ///
     /// A fetch names only the watermark, read at each stamp, so every attempt
     /// names the commits the session saw before it.
-    private func sentContext(_ context: PartitionContext, code: UInt32, payload: [UInt8]) -> PartitionContext {
+    private func sentContext(_ context: PartitionContext, code: UInt32, payload: [UInt8]?) -> PartitionContext {
         if code == CommandCode.fetchMessages.rawValue {
             return Self.readContext(metadataWatermark)
         }
         let writesOffset = code == CommandCode.storeConsumerOffset.rawValue || code == CommandCode.deleteConsumerOffset.rawValue
-        guard writesOffset, context.ownerGeneration == 0,
+        guard writesOffset, context.ownerGeneration == 0, let payload,
             (try? RawRequest.consumerTarget(payload))?.consumerKind == Consumer.Kind.consumerGroup.rawValue
         else {
             return context
@@ -702,14 +927,27 @@ actor ClientCore {
     /// Returns the lineage the call started under, read before the reconnect
     /// can wait for a sign-in of the caller, so that no request of the call
     /// is written under the session that sign-in opens.
-    func requireAuthenticated(within limit: ContinuousClock.Instant? = nil) async throws -> UInt64 {
-        let started = lineage
+    func requireAuthenticated(under captured: UInt64? = nil, within limit: ContinuousClock.Instant? = nil) async throws -> UInt64 {
+        if let captured, let refusal = lineageRefusal(captured) {
+            throw refusal
+        }
+        let started = captured ?? lineage
+        let deadline = requestDeadline(within: limit)
+        if explicitSignInCount > 0 {
+            let finished: Void? = try await withDeadline(deadline) { [self] in
+                try await self.waitForExplicitSignIn()
+            }
+            if let refusal = lineageRefusal(started) { throw refusal }
+            if finished == nil {
+                throw IggyError(.transientNotAccepted, context: "the request deadline passed while waiting for sign-in")
+            }
+        }
         switch state {
         case .disconnected, .connecting, .authenticating:
             if !disconnectedByCaller, configuration.reconnection.enabled, signInCredentials() != nil {
                 let reconnected: Void?
                 do {
-                    reconnected = try await withDeadline(requestDeadline(within: limit)) { [self] in
+                    reconnected = try await withDeadline(deadline) { [self] in
                         try await self.connect()
                     }
                 } catch {
@@ -727,6 +965,7 @@ actor ClientCore {
         default:
             break
         }
+        if let refusal = lineageRefusal(started) { throw refusal }
         switch state {
         case .shutdown:
             throw IggyError(.clientShutdown)
@@ -739,9 +978,40 @@ actor ClientCore {
         }
     }
 
+    private func waitForExplicitSignIn() async throws {
+        while explicitSignInCount > 0 && state != .shutdown {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if explicitSignInCount == 0 || state == .shutdown {
+                        continuation.resume()
+                    } else {
+                        signInWaiters[id] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelSignInWaiter(id) }
+            }
+        }
+    }
+
+    private func cancelSignInWaiter(_ id: UUID) {
+        if let waiter = signInWaiters.removeValue(forKey: id) {
+            waiter.resume(throwing: CancellationError())
+        }
+    }
+
+    private func resumeSignInWaiters() {
+        let waiters = signInWaiters.values
+        signInWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
     /// Replaces the connection a request failed on. Serialized, so callers
     /// that failed together reconnect once.
-    private func reconnect(failedEpoch: UInt64, skipAutoLogin: Bool, cause: IggyError) async throws {
+    private func reconnect(failedEpoch: UInt64, code: UInt32, cause: IggyError) async throws {
         try await routingLock.lock()
         defer { routingLock.unlock() }
         // Another caller may have reconnected while this one waited for the
@@ -750,7 +1020,7 @@ actor ClientCore {
             await disconnectTransport()
         }
         logger.info("Reconnecting to the server", metadata: ["server_address": "\(currentAddress)", "error": "\(cause)"])
-        try await connect(skipAutoLogin: skipAutoLogin)
+        try await connect(skipAutoLogin: CommandCode.isRegister(code), forLogout: code == CommandCode.logoutUser.rawValue)
     }
 
     /// The end of a call that waited for a reconnect whose sign-in the server
@@ -786,9 +1056,10 @@ actor ClientCore {
     /// across every same-connection replay and every leader failover. `epoch`
     /// reports the connection the last attempt ran on.
     private func sendRaw(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
-        request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64, outcome: inout RetryOutcome
-    ) async throws -> ExchangeReply {
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
+        request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64, outcome: inout RetryOutcome,
+        mayHaveWritten: NIOLockedValueBox<Bool>? = nil
+    ) async throws -> ExchangeBufferReply {
         switch state {
         case .shutdown:
             throw IggyError(.clientShutdown)
@@ -810,12 +1081,16 @@ actor ClientCore {
             }
             let transientDeadline = isLogin ? deadline : min(deadline, clock.now + Self.transientFailoverCheckInterval)
             let attempted = try await attempt(
-                code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
+                code: code, encoded: encoded, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
                 transientDeadline: transientDeadline,
-                readDeadline: deadline, replaysUncommitted: true, refused: refused)
+                readDeadline: deadline, replaysUncommitted: true, refused: refused, mayHaveWritten: mayHaveWritten)
             switch attempted {
             case .success(let reply):
-                refreshCredentials(afterCommitting: code, payload: payload)
+                if (code == CommandCode.changePassword.rawValue || code == CommandCode.updateResource.rawValue),
+                    case .bytes(let payload) = encoded
+                {
+                    refreshCredentials(afterCommitting: code, payload: payload)
+                }
                 refreshTopicDiscovery(afterChanging: code)
                 return reply
             case .failure(let failure):
@@ -843,11 +1118,13 @@ actor ClientCore {
                 if code == CommandCode.getClusterMetadata.rawValue {
                     throw error
                 }
+                try Task.checkCancellation()
                 refused = error
                 let from = walk
+                let refusedEpoch = epoch
                 let moved: (moved: Bool, walk: RosterWalk)?
                 do {
-                    moved = try await withDeadline(deadline, { [self] in try await self.failOver(from) })
+                    moved = try await withDeadline(deadline, { [self] in try await self.failOver(from, refusedEpoch: refusedEpoch) })
                 } catch let failed as IggyError where outcome.isUncertain && !failed.isReconnectable {
                     // A failover that ends in a refusal, such as every node
                     // refusing the sign-in mid view change, proves nothing
@@ -869,12 +1146,16 @@ actor ClientCore {
                 } else {
                     // A queued caller may have spent a later id during failover.
                     // Only a request proved unaccepted can be stamped afresh.
+                    if let frame = request {
+                        encoded.recycle(frame.buffer)
+                    }
                     request = nil
                 }
                 if !step.moved {
                     // A single node: partition materialisation can outlast the
                     // short retry window, so keep replaying until the budget ends.
                     try? await Task.sleep(until: min(clock.now + Self.notReadyRetryInterval, deadline), clock: clock)
+                    try Task.checkCancellation()
                 }
             }
         }
@@ -895,6 +1176,7 @@ actor ClientCore {
             return
         }
         connection = nil
+        connectionSocketAddress = nil
         state = .disconnected
         publish(.disconnected)
     }
@@ -939,10 +1221,15 @@ actor ClientCore {
     /// Moves the connection for a request the current node keeps refusing to
     /// admit: to the metadata leader once, then along the roster. Reports
     /// whether the client moved.
-    private func failOver(_ from: RosterWalk) async throws -> (moved: Bool, walk: RosterWalk) {
+    private func failOver(_ from: RosterWalk, refusedEpoch: UInt64) async throws -> (moved: Bool, walk: RosterWalk) {
         var walk = from
         try await routingLock.lock()
         defer { routingLock.unlock() }
+        if connectionEpoch != refusedEpoch {
+            // Another request already moved or replaced the connection since
+            // this one was refused. Retry on it without tearing it down.
+            return (true, walk)
+        }
         if !walk.checkedLeader {
             walk.checkedLeader = true
             walk.visit(dialed: currentAddress, reached: connection?.remoteAddress)
@@ -969,10 +1256,10 @@ actor ClientCore {
     /// request that waits for the lock until `readDeadline` is refused as not
     /// accepted.
     private func attempt(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool,
-        refused: IggyError? = nil
-    ) async throws -> Result<ExchangeReply, IggyError> {
+        refused: IggyError? = nil, mayHaveWritten: NIOLockedValueBox<Bool>? = nil
+    ) async throws -> Result<ExchangeBufferReply, IggyError> {
         guard try await exchangeLock.lock(deadline: readDeadline) else {
             // Nothing went out, so the last refusal of the request still holds.
             return .failure(
@@ -980,9 +1267,10 @@ actor ClientCore {
                     ?? IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
         }
         defer { exchangeLock.unlock() }
-        return await exchangeLocked(
-            code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
-            transientDeadline: transientDeadline, readDeadline: readDeadline, replaysUncommitted: replaysUncommitted)
+        return try await exchangeLocked(
+            code: code, encoded: encoded, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
+            transientDeadline: transientDeadline, readDeadline: readDeadline, replaysUncommitted: replaysUncommitted,
+            mayHaveWritten: mayHaveWritten)
     }
 
     /// Stamps the request if it is not stamped yet and exchanges it, replaying
@@ -994,9 +1282,10 @@ actor ClientCore {
     /// out after `lineage`. A request marked with `needsRestamp` gets new ids
     /// and keeps its encoded body.
     private func exchangeLocked(
-        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
-        outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
-    ) async -> Result<ExchangeReply, IggyError> {
+        code: UInt32, encoded: EncodedPayload, context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
+        outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool,
+        mayHaveWritten: NIOLockedValueBox<Bool>? = nil
+    ) async throws -> Result<ExchangeBufferReply, IggyError> {
         if let refusal = lineageRefusal(lineage, code: code) {
             return .failure(refusal)
         }
@@ -1009,6 +1298,7 @@ actor ClientCore {
                 return .failure(Self.sessionEnded(frame, code: code))
             }
             // The request provably never committed, so it goes again as a new one.
+            encoded.recycle(frame.buffer)
             request = nil
         }
         let stamped: VSRFrame.EncodedRequest
@@ -1019,7 +1309,7 @@ actor ClientCore {
             if let request {
                 stamped = request
             } else {
-                stamped = try stamp(code: code, payload: payload, context: context)
+                stamped = try stamp(code: code, encoded: encoded, context: context)
                 request = stamped
             }
         } catch let error as IggyError {
@@ -1049,8 +1339,26 @@ actor ClientCore {
             let raw: RawFrame
             let version = negotiatedProtocol
             do {
-                raw = try await connection.exchange(stamped.bytes, timeout: remaining)
+                raw = try await connection.exchange(
+                    stamped.buffer, requestID: stamped.requestID, hasSession: stamped.session != 0,
+                    isLogout: stamped.operation == .logout, timeout: remaining, cancellation: nil, beforeWrite: outcome.preWriteFence)
+            } catch is CancelledBeforeWriteError {
+                throw CancellationError()
+            } catch let refusal as PreWriteRefusalError {
+                return .failure(refusal.error)
+            } catch is CancellationError {
+                mayHaveWritten?.withLockedValue { $0 = true }
+                if connection.isOpen == false {
+                    dropConnection(epoch: epoch)
+                }
+                if stamped.operation != .nonReplicated && stamped.operation != .register && stamped.operation != .logout {
+                    outcome.markUncertain()
+                }
+                throw CancellationError()
             } catch let error as IggyError {
+                if error.code != .notConnected && error.code != .cannotEstablishConnection {
+                    mayHaveWritten?.withLockedValue { $0 = true }
+                }
                 logger.error("Request failed", metadata: ["code": "\(code)", "error": "\(error)"])
                 switch error.code {
                 case .disconnected, .tcpError, .notConnected:
@@ -1059,27 +1367,47 @@ actor ClientCore {
                     return .failure(IggyError(.disconnected, context: "\(error)"))
                 }
             } catch {
+                mayHaveWritten?.withLockedValue { $0 = true }
                 return .failure(IggyError(.disconnected, context: "\(error)"))
             }
-            let header = raw.header[...]
-            observeMetadataReply(header)
+            let frameBuf = raw.buffer
+            observeMetadataReply(frameBuf)
             do {
-                let body = try VSRFrame.decodeReply(header: header, body: raw.body[...])
+                let body = try VSRFrame.decodeReply(raw)
+                mayHaveWritten?.withLockedValue { $0 = true }
                 if outcome.isUncertain && stamped.operation != .nonReplicated && stamped.operation != .register && stamped.operation != .logout
-                    && !VSRFrame.hasCommittedResult(header)
+                    && !VSRFrame.hasCommittedResult(frameBuf)
                 {
                     throw IggyError(.transientNotCommitted, context: "the reply does not prove the earlier attempt committed")
                 }
-                return .success((body: Array(body), commit: VSRFrame.readReplyCommit(header) ?? 0, version: version))
+                return .success((body: body, commit: VSRFrame.readReplyCommit(frameBuf) ?? 0, version: version))
             } catch let answer as IggyError {
-                let evicted = VSRFrame.peekCommand(header) == .eviction
+                let evicted = VSRFrame.peekCommand(frameBuf) == .eviction
+                let decodedRefusal = !evicted && VSRFrame.peekCommand(frameBuf) == .reply && VSRFrame.readReplyStatus(frameBuf) == answer.rawCode
+                if stamped.operation == .logout {
+                    if !decodedRefusal {
+                        mayHaveWritten?.withLockedValue { $0 = true }
+                    }
+                } else if evicted || !CommitErrorScope.request.provesNothingStored(answer.code) {
+                    mayHaveWritten?.withLockedValue { $0 = true }
+                }
+                if evicted, stamped.operation == .register, let eviction = VSRFrame.readEviction(frameBuf),
+                    eviction.error.code == .unauthenticated, eviction.reason != .userInactive
+                {
+                    // Session-level eviction (such as SessionError on a lagging
+                    // node) does not invalidate the credentials.
+                    dropConnection(epoch: epoch)
+                    await connection.retire()
+                    throw NonCredentialSignInError(error: answer)
+                }
                 if evicted, answer.code == .staleClient || Self.endsSessionOfWrite(answer, stamped.operation) {
                     // As in the Rust SDK, a stale client eviction ends only the
                     // binding of the connection and the session goes on over a
                     // new one, and a write can commit before an eviction ends
                     // its session. Either way the request is lost with the
                     // connection, not refused: only its own session replays it.
-                    await connection.close()
+                    dropConnection(epoch: epoch)
+                    await connection.retire()
                     return .failure(IggyError(.disconnected, context: "\(answer)"))
                 }
                 // After a stale client refusal or a session-ending eviction the
@@ -1091,7 +1419,7 @@ actor ClientCore {
                     || answer.code == .freeSpaceReserveReached
                 // Once one attempt left the outcome unknown, a later refusal
                 // of the same request no longer proves it never committed.
-                let error = outcome.observe(answer, committed: VSRFrame.hasCommittedResult(header))
+                let error = outcome.observe(answer, committed: VSRFrame.hasCommittedResult(frameBuf))
                 refusal = error
                 logger.debug(
                     "The server refused the request",
@@ -1099,7 +1427,7 @@ actor ClientCore {
                         "code": "\(code)", "request_id": "\(stamped.requestID)", "error": "\(answer)", "server_address": "\(currentAddress)",
                         "metadata_watermark": "\(metadataWatermark)",
                     ])
-                if answer.code == .notPrimary, !VSRFrame.hasCommittedResult(header) {
+                if answer.code == .notPrimary, !VSRFrame.hasCommittedResult(frameBuf) {
                     return .failure(answer)
                 }
                 switch error.code {
@@ -1108,15 +1436,17 @@ actor ClientCore {
                     // same request id is safe, which the client table answers
                     // from its reply cache if it did commit.
                     try? await Task.sleep(for: min(Self.notReadyRetryInterval, readDeadline - clock.now))
+                    try Task.checkCancellation()
                 case .transientNotAccepted where clock.now < transientDeadline:
                     try? await Task.sleep(for: min(Self.notReadyRetryInterval, transientDeadline - clock.now))
+                    try Task.checkCancellation()
                 default:
                     if endsSession {
                         // The connection goes as a lost one does: the next
                         // request or heartbeat dials again, then binds the
                         // session or signs in.
-                        await connection.close()
                         dropConnection(epoch: epoch)
+                        await connection.retire()
                     }
                     return .failure(error)
                 }
@@ -1145,9 +1475,9 @@ actor ClientCore {
     /// `observe_metadata_reply` in the Rust SDK. A read reply names the commit
     /// of the node that answered it, which only a changed group assignment
     /// takes, in ``applyGroupSync(_:member:scope:commit:)``.
-    private func observeMetadataReply(_ header: ArraySlice<UInt8>) {
-        guard VSRFrame.peekCommand(header) == .reply, let operation = VSRFrame.readReplyOperation(header),
-            operation != .nonReplicated, !operation.isPartition, let commit = VSRFrame.readReplyCommit(header)
+    private func observeMetadataReply(_ buffer: ByteBuffer) {
+        guard VSRFrame.peekCommand(buffer) == .reply, let operation = VSRFrame.readReplyOperation(buffer),
+            operation != .nonReplicated, !operation.isPartition, let commit = VSRFrame.readReplyCommit(buffer)
         else {
             return
         }
@@ -1168,14 +1498,22 @@ actor ClientCore {
     }
 
     private func observeMetadataCommit(_ commit: UInt64) {
-        metadataWatermark = max(metadataWatermark, commit)
+        let updated = max(metadataWatermark, commit)
+        metadataWatermark = updated
+        metadataWatermarkBox.withLockedValue { $0 = updated }
     }
 
     // MARK: Connecting
 
     /// The connect a caller asked for, which also lifts an earlier explicit
-    /// disconnect.
+    /// disconnect after any in-flight `disconnect()` teardown finishes.
     func connectByCaller() async throws {
+        while callerTeardownDepth > 0 && state != .shutdown {
+            try await waitForCallerTeardown()
+        }
+        if state == .shutdown {
+            throw IggyError(.clientShutdown)
+        }
         if disconnectedByCaller, !explicitSignInRequired {
             // The connect starts over, unless a caller sign-in failed.
             signInWithdrawn = false
@@ -1184,13 +1522,47 @@ actor ClientCore {
         try await connect()
     }
 
+    private func waitForCallerTeardown() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if callerTeardownDepth == 0 || state == .shutdown {
+                    continuation.resume()
+                } else {
+                    teardownWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelTeardownWaiter(id) }
+        }
+    }
+
+    private func cancelTeardownWaiter(_ id: UUID) {
+        if let waiter = teardownWaiters.removeValue(forKey: id) {
+            waiter.resume(throwing: CancellationError())
+        }
+    }
+
+    private func resumeTeardownWaiters() {
+        let waiters = teardownWaiters.values
+        teardownWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
     /// Connects unless a connection stands. Callers share one sweep; a caller
     /// that is cancelled leaves it, and the sweep ends when none is left.
     ///
     /// `skipAutoLogin` belongs to the caller whose own request is the sign-in.
-    func connect(skipAutoLogin: Bool = false, settleOffLeader: Bool = false) async throws {
-        try await connectGate.run { [self] in
-            try await self.connectInner(skipAutoLogin: skipAutoLogin, settleOffLeader: settleOffLeader)
+    func connect(skipAutoLogin: Bool = false, settleOffLeader: Bool = false, forLogout: Bool = false) async throws {
+        do {
+            try await connectGate.run { [self] in
+                try await self.connectInner(skipAutoLogin: skipAutoLogin, settleOffLeader: settleOffLeader)
+            }
+        } catch is LogoutConfirmedByServerError where !forLogout {
+            if state == .shutdown { throw IggyError(.clientShutdown) }
+            guard connection?.isOpen == true else { throw IggyError(.disconnected) }
         }
     }
 
@@ -1204,7 +1576,7 @@ actor ClientCore {
             // with its last caller is closed already.
             switch state {
             case .connecting:
-                failConnect()
+                await failConnect()
             case .connected, .authenticating:
                 if error is CancellationError {
                     await disconnectTransport()
@@ -1251,8 +1623,18 @@ actor ClientCore {
                 }
                 try endSweepIfStopped()
                 logger.info("Connecting to server \(address)")
+                let established: (any IggyConnection)?
                 do {
-                    let established = try await establishBounded(address, candidates: candidates)
+                    established = try await establishBounded(address, candidates: candidates)
+                } catch let error as IggyError where error.code == .cannotEstablishConnection {
+                    logger.warning("Cannot connect to \(address): \(error)")
+                    dialFailure = error
+                    established = nil
+                } catch let error as IggyError {
+                    configurationFault = error
+                    established = nil
+                }
+                if let established {
                     if state == .shutdown || disconnectedByCaller || Task.isCancelled {
                         // The client was stopped while this was being dialed:
                         // the connection is dropped before it is installed,
@@ -1263,6 +1645,7 @@ actor ClientCore {
                     currentAddress = address
                     connection = established
                     connectionAddress = address
+                    connectionSocketAddress = established.remoteAddress.flatMap(socketAddress) ?? socketAddress(address)
                     connectionEpoch += 1
                     state = .connected
                     connectedAt = ContinuousClock().now
@@ -1277,17 +1660,17 @@ actor ClientCore {
                             logger.warning("The sign-in on \(address) did not complete: \(failure.error)")
                             signInFailure = failure.error
                             state = .connecting
-                        } else {
-                            // The connection stands and only the session is
-                            // missing; no other endpoint would answer differently.
+                        } else if failure.fatal {
+                            if failure.closeConnection {
+                                await failConnect()
+                            }
                             throw failure.error
+                        } else {
+                            await disconnectTransport()
+                            state = .connecting
+                            configurationFault = failure.error
                         }
                     }
-                } catch let error as IggyError where error.code == .cannotEstablishConnection {
-                    logger.warning("Cannot connect to \(address): \(error)")
-                    dialFailure = error
-                } catch let error as IggyError {
-                    configurationFault = error
                 }
 
                 candidateIndex += 1
@@ -1297,12 +1680,12 @@ actor ClientCore {
                 candidateIndex = 0
 
                 if let configurationFault {
-                    failConnect()
+                    await failConnect()
                     throw configurationFault
                 }
                 guard configuration.reconnection.enabled else {
                     logger.warning("Automatic reconnection is disabled")
-                    failConnect()
+                    await failConnect()
                     throw signInFailure ?? dialFailure ?? IggyError(.cannotEstablishConnection, context: currentAddress)
                 }
                 let maxRetries = configuration.reconnection.maxRetries
@@ -1313,7 +1696,7 @@ actor ClientCore {
                     try await Task.sleep(for: configuration.reconnection.interval)
                     continue
                 }
-                failConnect()
+                await failConnect()
                 throw signInFailure ?? dialFailure ?? IggyError(.cannotEstablishConnection, context: currentAddress)
             }
             if shouldRedirect {
@@ -1326,13 +1709,57 @@ actor ClientCore {
     private struct SignInFailure: Error {
         let error: IggyError
         let connectionLost: Bool
+        var fatal: Bool = false
+        var closeConnection: Bool = true
     }
+
+    private struct NonCredentialSignInError: Error {
+        let error: IggyError
+    }
+
+    private struct LogoutConfirmedByServerError: Error {}
 
     /// Re-establishes the session on a connection that just came up and
     /// settles it on the leader. Reports whether the leader check asks for a
     /// redirect.
     private func establishSession(skipAutoLogin: Bool, settleOffLeader: Bool) async throws -> Bool {
         let started = lineage
+        if let target = loggingOutSession {
+            guard session.isBound, session.clientID == target.clientID, session.session == target.session else {
+                // The session being logged out has already ended; never fall
+                // through to automatic sign-in while a logout is in progress.
+                if connection?.isOpen == false {
+                    connection = nil
+                    connectionSocketAddress = nil
+                    state = .disconnected
+                } else if state == .authenticating {
+                    state = .connected
+                }
+                throw LogoutConfirmedByServerError()
+            }
+            do {
+                try await resumeSession()
+                // Re-authenticated for the logout replay without publishing `.signedIn`.
+                state = .authenticated
+                return false
+            } catch let error as IggyError where error.code == .unauthenticated {
+                if let refusal = lineageRefusal(started, code: CommandCode.bindSession.rawValue) {
+                    throw SignInFailure(error: refusal, connectionLost: false, fatal: true, closeConnection: false)
+                }
+                if connection?.isOpen == false {
+                    connection = nil
+                    connectionSocketAddress = nil
+                    state = .disconnected
+                } else if state == .authenticating {
+                    state = .connected
+                }
+                throw LogoutConfirmedByServerError()
+            } catch let error as IggyError {
+                let connectionLost = error.isConnectionLoss || error.code == .transientNotAccepted
+                await disconnectTransport()
+                throw SignInFailure(error: error, connectionLost: connectionLost, fatal: !connectionLost)
+            }
+        }
         guard let credentials = signInCredentials() else {
             logger.info("No credentials to sign in with")
             return false
@@ -1342,12 +1769,13 @@ actor ClientCore {
             return false
         }
         if session.isBound {
+            var resumed = false
             do {
                 try await resumeSession()
-                return settleOffLeader ? false : try await settleAfterSignIn()
+                resumed = true
             } catch let error as IggyError where error.code == .unauthenticated || error.code == .transientNotCommitted {
                 if let refusal = lineageRefusal(started, code: CommandCode.bindSession.rawValue) {
-                    throw SignInFailure(error: refusal, connectionLost: false)
+                    throw SignInFailure(error: refusal, connectionLost: false, fatal: true)
                 }
                 // The server no longer holds the session, or cannot tell yet:
                 // the client signs in under a new one.
@@ -1356,30 +1784,62 @@ actor ClientCore {
             } catch let error as IggyError {
                 let connectionLost = error.isConnectionLoss || error.code == .transientNotAccepted
                 await disconnectTransport()
-                throw SignInFailure(error: error, connectionLost: connectionLost)
+                let fatal = error.code == .clientShutdown || (disconnectedByCaller && error.code == .notConnected)
+                throw SignInFailure(error: error, connectionLost: connectionLost, fatal: fatal)
+            }
+            if resumed {
+                let redirect = settleOffLeader ? false : try await settleAfterSignIn()
+                if !redirect, explicitSignInCount == 0 {
+                    try finishAuthenticated(started: started)
+                }
+                return redirect
             }
         }
         state = .authenticating
         do {
             _ = try await signIn(credentials, byCaller: false, lineage: started)
             logger.info("Signed in with \(credentials)")
+        } catch let sessionLoss as NonCredentialSignInError {
+            await disconnectTransport()
+            throw SignInFailure(error: sessionLoss.error, connectionLost: true)
         } catch let error as IggyError {
             throw await failSignIn(error, refusedByServer: started == lineage)
         }
-        if settleOffLeader {
-            // A failover walking the roster past the metadata leader stays
-            // where it dialed; the leader settlement would put it straight
-            // back on the node whose partition replica keeps refusing.
-            return false
+        let redirect = settleOffLeader ? false : try await settleAfterSignIn()
+        if !redirect, explicitSignInCount == 0 {
+            try finishAuthenticated(started: started)
         }
-        return try await settleAfterSignIn()
+        return redirect
+    }
+
+    private func finishAuthenticated(started: UInt64) throws {
+        if state == .shutdown {
+            throw SignInFailure(error: IggyError(.clientShutdown), connectionLost: false, fatal: true)
+        }
+        if disconnectedByCaller {
+            throw SignInFailure(error: IggyError(.notConnected), connectionLost: false, fatal: true)
+        }
+        if let refusal = lineageRefusal(started) {
+            throw SignInFailure(error: refusal, connectionLost: false, fatal: true, closeConnection: false)
+        }
+        guard connection?.isOpen == true, session.isBound else {
+            throw SignInFailure(error: IggyError(.disconnected, context: "the connection closed before sign-in finished"), connectionLost: true)
+        }
+        state = .authenticated
+        publish(.signedIn)
+        ensureHeartbeatRunning()
     }
 
     private func settleAfterSignIn() async throws -> Bool {
         do {
             return try await handleLeaderRedirection()
         } catch let error as IggyError {
-            throw SignInFailure(error: error, connectionLost: false)
+            let connectionLost = error.isConnectionLoss
+            if connectionLost {
+                await disconnectTransport()
+            }
+            let fatal = error.code == .clientShutdown || (disconnectedByCaller && error.code == .notConnected)
+            throw SignInFailure(error: error, connectionLost: connectionLost, fatal: fatal)
         }
     }
 
@@ -1400,8 +1860,6 @@ actor ClientCore {
             throw IggyError(.notConnected, context: "the session was ended while it was being resumed")
         }
         logger.info("Resumed session \(bound)")
-        state = .authenticated
-        publish(.signedIn)
     }
 
     func refreshProtocol(lineage started: UInt64, deadline: ContinuousClock.Instant) async throws {
@@ -1443,13 +1901,14 @@ actor ClientCore {
     /// the sign-in, so its refusal came from the client and says nothing
     /// about the credential.
     private func failSignIn(_ error: IggyError, refusedByServer: Bool) async -> SignInFailure {
-        let connectionLost = error.isConnectionLoss
+        let connectionLost = error.isConnectionLoss || error.code == .transientNotAccepted
         if connectionLost {
             await disconnectTransport()
         } else if state == .authenticating {
             state = .connected
         }
-        if refusedByServer, error.isCredentialRejection {
+        let credentialRejected = refusedByServer && error.isCredentialRejection
+        if credentialRejected {
             // A rejected credential does not become valid on the next reconnect
             // and replaying it costs an argon2 on the server every time. The
             // configured auto-login is no fallback: the caller may have signed
@@ -1457,12 +1916,23 @@ actor ClientCore {
             logger.warning("The server refused the automatic sign-in, the client stays signed out until the next login: \(error)")
             rememberedSignIn = nil
             signInWithdrawn = true
+            explicitSignInRequired = true
         }
-        return SignInFailure(error: error, connectionLost: connectionLost)
+        let fatal =
+            credentialRejected || !refusedByServer || error.code == .clientShutdown || (disconnectedByCaller && error.code == .notConnected)
+        // A concurrent caller login or logout that superseded automatic sign-in
+        // can reuse the already-open connection without paying another dial and
+        // TLS handshake.
+        let closeConnection = credentialRejected || error.code == .clientShutdown || disconnectedByCaller || refusedByServer
+        return SignInFailure(error: error, connectionLost: connectionLost, fatal: fatal, closeConnection: closeConnection)
     }
 
-    private func failConnect() {
+    private func failConnect() async {
+        let old = connection
+        connection = nil
+        connectionSocketAddress = nil
         state = .disconnected
+        await old?.close()
         publish(.disconnected)
     }
 
@@ -1487,10 +1957,21 @@ actor ClientCore {
     /// currently is, the configured address, then the roster it learned.
     private func dialCandidates() -> [String] {
         var candidates = [currentAddress]
-        for endpoint in [configuration.address] + rosterEndpoints where !candidates.contains(where: { isSameSpelling($0, endpoint) }) {
+        for endpoint in [configuration.address] + rosterEndpoints
+        where !candidates.contains(where: { Self.isSameDialCandidate($0, endpoint) }) {
             candidates.append(endpoint)
         }
         return candidates
+    }
+
+    private static func isSameDialCandidate(_ lhs: String, _ rhs: String) -> Bool {
+        guard let left = try? Endpoint(parsing: lhs), let right = try? Endpoint(parsing: rhs) else {
+            return lhs == rhs
+        }
+        if left.isIPLiteral || right.isIPLiteral {
+            return isSameSocket(lhs, rhs)
+        }
+        return left.port == right.port && left.host.lowercased() == right.host.lowercased()
     }
 
     private func establishBounded(_ address: String, candidates: [String]) async throws -> any IggyConnection {
@@ -1516,8 +1997,11 @@ actor ClientCore {
     /// leave a request that may commit with an unknown outcome, and its replay
     /// on the next node could apply it twice. A deferred request can wait for
     /// minutes, so it does not keep the connection and ends with it.
-    func disconnectTransport() async {
+    func disconnectTransport(resettingSession: Bool = false) async {
         guard canTearDown else {
+            if resettingSession {
+                resetSession()
+            }
             return
         }
         let epoch = connectionEpoch
@@ -1525,16 +2009,33 @@ actor ClientCore {
         if holdsExchange {
             await waitForExchange()
             guard canTearDown, epoch == connectionEpoch else {
+                if resettingSession, epoch == connectionEpoch {
+                    resetSession()
+                }
                 // The caller in flight dropped the connection, or a reconnect
                 // replaced it, while this waited.
                 exchangeLock.unlock()
                 return
             }
+            coordinatorReuseDraining = true
+            await waitForCoordinatorReuseWrites()
+            coordinatorReuseDraining = false
+            guard canTearDown, epoch == connectionEpoch else {
+                if resettingSession, epoch == connectionEpoch {
+                    resetSession()
+                }
+                exchangeLock.unlock()
+                return
+            }
         }
-        logger.info("Disconnecting from server \(currentAddress)")
+        logger.info("Disconnecting from server \(connectionAddress)")
         state = .disconnected
         let old = connection
         connection = nil
+        connectionSocketAddress = nil
+        if resettingSession {
+            resetSession()
+        }
         await old?.close()
         if holdsExchange {
             exchangeLock.unlock()
@@ -1574,8 +2075,14 @@ actor ClientCore {
         // A read that the server holds ends now, a committing one with an
         // unknown outcome, before the server can answer it for the session.
         endDeferredRequests(committing: true)
-        await disconnectTransport()
-        resetSession()
+        callerTeardownDepth += 1
+        defer {
+            callerTeardownDepth -= 1
+            if callerTeardownDepth == 0 {
+                resumeTeardownWaiters()
+            }
+        }
+        await disconnectTransport(resettingSession: true)
     }
 
     func shutdown() async {
@@ -1586,8 +2093,11 @@ actor ClientCore {
         endDeferredRequests(committing: true)
         let old = connection
         connection = nil
+        connectionSocketAddress = nil
         resetSession()
         state = .shutdown
+        resumeTeardownWaiters()
+        resumeSignInWaiters()
         await old?.close()
         publish(.shutdown)
         for continuation in eventSubscribers.values {
@@ -1635,6 +2145,15 @@ actor ClientCore {
             rememberedSignIn = nil
             signInWithdrawn = true
             explicitSignInRequired = true
+            explicitSignInCount += 1
+        }
+        defer {
+            if byCaller {
+                explicitSignInCount -= 1
+                if explicitSignInCount == 0 {
+                    resumeSignInWaiters()
+                }
+            }
         }
         let started = captured ?? lineage
         let deadline = ContinuousClock.now + configuration.requestTimeout
@@ -1664,17 +2183,36 @@ actor ClientCore {
                 }
             }
             let response = try await register(code: code.rawValue, payload: makePayload, lineage: started, byCaller: byCaller, deadline: deadline)
+            if state == .shutdown { throw IggyError(.clientShutdown) }
+            if disconnectedByCaller { throw IggyError(.notConnected) }
             if let refusal = lineageRefusal(started, code: code.rawValue) { throw refusal }
             rememberSignIn(credentials, userID: response.userID)
-            await learnRosterOnce()
-            if byCaller, try await handleLeaderRedirection() {
-                try await connect()
+            if byCaller {
+                let settled: Void? = try await withDeadline(deadline) { [self] in
+                    if try await self.handleLeaderRedirection() {
+                        try await self.connect()
+                    }
+                }
+                guard settled != nil else {
+                    throw IggyError(
+                        configuration.reconnection.enabled ? .transientNotAccepted : .disconnected,
+                        context: "the sign-in deadline passed while moving to the cluster leader")
+                }
+                try Task.checkCancellation()
+                if state == .shutdown { throw IggyError(.clientShutdown) }
+                if disconnectedByCaller { throw IggyError(.notConnected) }
+                if let refusal = lineageRefusal(started, code: code.rawValue) { throw refusal }
+                guard connection?.isOpen == true, session.isBound else {
+                    throw IggyError(.disconnected, context: "the connection closed before sign-in finished")
+                }
+                explicitSignInRequired = false
+                state = .authenticated
+                publish(.signedIn)
+                ensureHeartbeatRunning()
             }
-            if let refusal = lineageRefusal(started, code: code.rawValue) { throw refusal }
-            if byCaller { explicitSignInRequired = false }
             return IdentityInfo(userID: response.userID)
         } catch {
-            if byCaller, started == lineage {
+            if byCaller, started == lineage, state != .shutdown {
                 // Recovery started during this attempt must not restore its
                 // credentials after the caller has already seen it fail.
                 lineage += 1
@@ -1686,6 +2224,9 @@ actor ClientCore {
                 resetSession()
                 await abandoned?.close()
             }
+            if byCaller, let sessionLoss = error as? NonCredentialSignInError {
+                throw sessionLoss.error
+            }
             throw error
         }
     }
@@ -1696,18 +2237,23 @@ actor ClientCore {
     ) async throws -> Responses.LoginRegister {
         try await signInLock.lock()
         defer { signInLock.unlock() }
+        if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(started, code: code) { throw refusal }
         // The server binds a connection to one session and a re-login on a
         // bound connection is served as an idempotent replay of the old
         // identity, so switching users needs a logout first.
-        if state == .authenticated {
+        if state == .authenticated || (byCaller && state == .authenticating && session.isBound) {
             try await logout(lineage: started, deadline: deadline)
         }
+        if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(started, code: code) { throw refusal }
         // An explicit sign-in cannot replay an earlier register's identity,
         // even if its reply was superseded before the local session was bound.
         if byCaller || session.isBound {
             resetSession()
+        }
+        if connection != nil {
+            state = .authenticating
         }
         // The login body carries the bind secret of the session the frame
         // encoder registers, and both survive a retry on a new connection.
@@ -1719,9 +2265,13 @@ actor ClientCore {
             if started == lineage { resetSession() }
             throw error
         }
+        if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(started, code: code) {
             await disconnectTransport()
             throw refusal
+        }
+        if connection != nil {
+            state = .authenticating
         }
         let response: Responses.LoginRegister
         do {
@@ -1729,7 +2279,13 @@ actor ClientCore {
             try session.bind(response.session)
             let version = response.serverProtocolVersion.negotiated
             if version != .minimum {
-                try await negotiateBinding(clientID: session.clientID, bound: response.session, started: started, initial: version, deadline: deadline)
+                do {
+                    try await negotiateBinding(clientID: session.clientID, bound: response.session, started: started, initial: version, deadline: deadline)
+                } catch let error as IggyError where error.code == .unauthenticated && started == lineage {
+                    // Register already accepted the credentials. The session
+                    // ended before BindSession completed.
+                    throw NonCredentialSignInError(error: error)
+                }
             }
         } catch {
             if started == lineage { resetSession() }
@@ -1740,15 +2296,13 @@ actor ClientCore {
         logger.debug(
             "Authenticated against iggy server",
             metadata: ["server_version": "\(response.serverVersion)", "server_protocol_version": "\(response.serverProtocolVersion)"])
-        state = .authenticated
-        publish(.signedIn)
         return response
     }
 
     func logout(lineage captured: UInt64? = nil, deadline: ContinuousClock.Instant? = nil) async throws {
         if captured == nil { lineage += 1 }
         let started = captured ?? lineage
-        guard state == .authenticated else {
+        guard state == .authenticated || (captured != nil && state == .authenticating && session.isBound) else {
             // No connection carries the session to end it on the server, so
             // it is dropped here: no reconnect binds it or signs in again.
             rememberedSignIn = nil
@@ -1756,15 +2310,80 @@ actor ClientCore {
             resetSession()
             throw IggyError(.unauthenticated)
         }
-        _ = try await exchange(code: CommandCode.logoutUser.rawValue, payload: [], deadline: deadline, lineage: started)
+        let targetSession = session.session.map { (clientID: session.clientID, session: $0) }
+        let targetEpoch = connectionEpoch
+        loggingOutSession = targetSession
+        defer {
+            if let target = targetSession, loggingOutSession?.clientID == target.clientID, loggingOutSession?.session == target.session {
+                loggingOutSession = nil
+            }
+        }
+        let mayHaveWritten = NIOLockedValueBox(false)
+        do {
+            _ = try await exchange(
+                code: CommandCode.logoutUser.rawValue, payload: [], deadline: deadline, lineage: started, mayHaveWritten: mayHaveWritten)
+        } catch is LogoutConfirmedByServerError {
+            // The connection dropped after the server ended the session. The
+            // resume refusal confirmed the logout without opening a new session.
+        } catch {
+            // Once the logout frame may have been written and the exchange
+            // failed (such as a lost reply with timed-out or disabled
+            // reconnection), withdraw automatic sign-in so a later ping, call
+            // or connect cannot sign back in. A client-local refusal before
+            // the write, or a caller cancellation, keeps the credentials.
+            if !(error is CancellationError), mayHaveWritten.withLockedValue({ $0 }), started == lineage {
+                rememberedSignIn = nil
+                signInWithdrawn = true
+                let sameSession = targetSession.map { session.clientID == $0.clientID && session.session == $0.session } ?? false
+                if sameSession {
+                    endDeferredRequests(committing: false)
+                    resetSession(endDeferred: false)
+                    if state == .authenticated {
+                        if connection?.isOpen == true {
+                            state = .connected
+                        } else {
+                            dropConnection(epoch: connectionEpoch)
+                            if state != .shutdown {
+                                state = .disconnected
+                            }
+                        }
+                    }
+                }
+                publish(.signedOut)
+            }
+            throw error
+        }
         // The server dropped the reads that it held for the session on this
         // connection, and it answers only the committing ones.
         endDeferredRequests(committing: false)
+        let sameSession = targetSession.map { session.clientID == $0.clientID && session.session == $0.session } ?? false
+        let current = started == lineage
+        if sameSession {
+            resetSession(endDeferred: false)
+            if state == .authenticated && (connectionEpoch == targetEpoch || current) {
+                if connection?.isOpen == true {
+                    state = .connected
+                } else {
+                    dropConnection(epoch: connectionEpoch)
+                    if state != .shutdown {
+                        state = .disconnected
+                    }
+                }
+            }
+        }
         if let refusal = lineageRefusal(started, code: CommandCode.logoutUser.rawValue) { throw refusal }
         rememberedSignIn = nil
         signInWithdrawn = true
-        resetSession()
-        state = .connected
+        if !sameSession, state == .authenticated {
+            if connection?.isOpen == true {
+                state = .connected
+            } else {
+                dropConnection(epoch: connectionEpoch)
+                if state != .shutdown {
+                    state = .disconnected
+                }
+            }
+        }
         publish(.signedOut)
     }
 
@@ -1776,10 +2395,16 @@ actor ClientCore {
     /// Starts a new consensus session. What was synced or routed under the
     /// old one goes with it, and so do the writes with an unknown outcome,
     /// which only their own session can replay.
-    private func resetSession() {
+    private func resetSession(endDeferred: Bool = true) {
+        if endDeferred {
+            // Only end deferred requests on data connections of the replaced
+            // session. A new login can reuse the coordinator connection.
+            pollRouter.endDeferredRequests(committing: true)
+        }
         session.reset()
         negotiatedProtocol = .minimum
         retainedWrites.releaseAll()
+        sendBufferPool.clear()
         endSessionScope()
     }
 
@@ -1870,36 +2495,6 @@ actor ClientCore {
 
     // MARK: Cluster awareness
 
-    /// Reads the roster once, on the first sign-in a caller ran by hand: a
-    /// client with configured auto-login learns it from the connect flow's
-    /// leader check instead.
-    private func learnRosterOnce() async {
-        guard configuration.autoLogin == nil, state == .authenticated, !rosterLearned else {
-            return
-        }
-        rosterLearned = true
-        let endpoints =
-            (try? await withDeadline(ContinuousClock.now + Self.rosterReadTimeout) { [self] in
-                await self.readTransportEndpoints()
-            }) ?? []
-        if !endpoints.isEmpty {
-            logger.info("Learned \(endpoints.count) endpoint(s) to fail over to")
-            rosterEndpoints = endpoints
-        }
-    }
-
-    private func readTransportEndpoints() async -> [String] {
-        do {
-            let body = try await exchangeOnce(code: CommandCode.getClusterMetadata.rawValue, payload: [], context: .empty)
-            let metadata = try Responses.clusterMetadata(body[...])
-            pollRouter.learnRoster(metadata)
-            return Self.transportEndpoints(metadata) ?? []
-        } catch {
-            logger.debug("Failed to read the cluster roster: \(error)")
-            return []
-        }
-    }
-
     /// The endpoints to fail over to, nil when the roster names no node. A
     /// single node advertises its own view of its address, such as a bind
     /// address or a container name. As in the Rust SDK, a client of one node
@@ -1915,7 +2510,7 @@ actor ClientCore {
     /// Checks cluster metadata and moves off a non-leader node. Returns true
     /// when the client disconnected and the caller must reconnect.
     func handleLeaderRedirection() async throws -> Bool {
-        let check = await checkLeader()
+        let check = try await checkLeader()
         if let endpoints = check.endpoints {
             rosterEndpoints = endpoints
         }
@@ -1930,8 +2525,8 @@ actor ClientCore {
         redirects += 1
         logger.info("Current node is not the leader, redirecting to \(leader)")
         connectedAt = nil
-        await disconnectTransport()
         currentAddress = leader
+        await disconnectTransport()
         return true
     }
 
@@ -1940,18 +2535,46 @@ actor ClientCore {
         var endpoints: [String]?
     }
 
-    private func checkLeader() async -> LeaderCheck {
+    private func checkLeader() async throws -> LeaderCheck {
         let clock = ContinuousClock()
         let deadline = clock.now + Self.leaderlessWaitBudget
         while true {
+            if state == .shutdown {
+                throw IggyError(.clientShutdown)
+            }
+            if disconnectedByCaller {
+                throw IggyError(.notConnected, context: "the client was disconnected by its caller")
+            }
+            try Task.checkCancellation()
             let metadata: ClusterMetadata
             do {
                 let body = try await exchangeOnce(code: CommandCode.getClusterMetadata.rawValue, payload: [], context: .empty)
                 metadata = try Responses.clusterMetadata(body[...])
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as IggyError {
+                if state == .shutdown {
+                    throw IggyError(.clientShutdown)
+                }
+                if disconnectedByCaller {
+                    throw IggyError(.notConnected, context: "the client was disconnected by its caller")
+                }
+                if error.code == .clientShutdown || error.isConnectionLoss {
+                    throw error
+                }
+                logger.debug("Failed to get cluster metadata: \(error), continuing on \(currentAddress)")
+                return LeaderCheck(redirect: nil, endpoints: nil)
             } catch {
                 logger.debug("Failed to get cluster metadata: \(error), continuing on \(currentAddress)")
                 return LeaderCheck(redirect: nil, endpoints: nil)
             }
+            if state == .shutdown {
+                throw IggyError(.clientShutdown)
+            }
+            if disconnectedByCaller {
+                throw IggyError(.notConnected, context: "the client was disconnected by its caller")
+            }
+            try Task.checkCancellation()
             pollRouter.learnRoster(metadata)
             let endpoints = Self.transportEndpoints(metadata)
             if metadata.nodes.isEmpty || (metadata.nodes.count == 1 && !pollRouter.hasSeenCluster) {
@@ -1962,7 +2585,7 @@ actor ClientCore {
                     logger.warning("No active leader in the cluster roster, continuing on \(currentAddress)")
                     return LeaderCheck(redirect: nil, endpoints: endpoints)
                 }
-                try? await Task.sleep(for: Self.leaderlessPollInterval)
+                try await Task.sleep(for: Self.leaderlessPollInterval)
                 continue
             }
             let leaderAddress = leader.tcpAddress
@@ -1981,18 +2604,31 @@ actor ClientCore {
     private func settle(on next: String) async throws {
         logger.info("The request keeps being refused on \(currentAddress); trying the next cluster node at \(next)")
         connectedAt = nil
-        await disconnectTransport()
         currentAddress = next
+        await disconnectTransport()
     }
 
     // MARK: Heartbeat
+
+    nonisolated func setHeartbeatHandler(_ body: @escaping @Sendable () async -> Bool) {
+        heartbeatHandler.withLockedValue { $0 = body }
+    }
+
+    /// Starts the heartbeat using the registered handler if it is not already
+    /// running and the client has neither shut down nor been disconnected.
+    func ensureHeartbeatRunning() {
+        guard !disconnectedByCaller, let handler = heartbeatHandler.withLockedValue({ $0 }) else {
+            return
+        }
+        startHeartbeat(handler)
+    }
 
     /// Runs `body` every heartbeat interval until it returns false, which is
     /// how a client that was dropped without a shutdown ends its heartbeat.
     /// A heartbeat already running is kept, with its ping in flight.
     func startHeartbeat(_ body: @escaping @Sendable () async -> Bool) {
         let interval = configuration.heartbeatInterval
-        guard heartbeatTask == nil, interval > .zero, state != .shutdown else {
+        guard heartbeatTask == nil, interval > .zero, state != .shutdown, !disconnectedByCaller else {
             return
         }
         heartbeatTask = Task {
@@ -2021,7 +2657,15 @@ actor ClientCore {
 /// same request, on this node or the next, cannot establish that the earlier
 /// attempt did not commit, so it is reported as unknown too instead of as
 /// proof that re-issuing the request under a new session is safe.
-struct RetryOutcome {
+struct RetryOutcome: Sendable {
+    var beforeWrite: PreWriteFence?
+
+    /// The fence that still applies before a write goes out. Once an attempt
+    /// may have committed, replays keep going so the outcome can be proved.
+    var preWriteFence: PreWriteFence? {
+        isUncertain ? nil : beforeWrite
+    }
+
     private(set) var isUncertain = false
 
     /// Records an attempt that was written and lost with its connection.

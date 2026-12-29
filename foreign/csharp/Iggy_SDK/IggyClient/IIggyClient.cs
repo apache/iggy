@@ -16,6 +16,7 @@
 // under the License.
 
 using Apache.Iggy.Encryption;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
 
 namespace Apache.Iggy.IggyClient;
@@ -29,6 +30,16 @@ public interface IIggyClient : IIggyPublisher, IIggyStream, IIggyTopic, IIggyCon
     IIggySystem, IIggyPartition, IIggySegment, IIggyUsers, IIggyPersonalAccessToken, IDisposable
 {
     /// <summary>
+    ///     Gets the current connection state of the client.
+    /// </summary>
+    /// <remarks>
+    ///     Defaults to <see cref="ConnectionState.Authenticated" /> so existing implementations keep compiling.
+    ///     HTTP clients always report <see cref="ConnectionState.Authenticated" />, including before login and after
+    ///     logout.
+    /// </remarks>
+    ConnectionState State => ConnectionState.Authenticated;
+
+    /// <summary>
     ///     The message encryptor configured on this client, or null when encryption is disabled. When set, the client
     ///     encrypts on send and decrypts on poll for the whole connection. Defaults to null so existing
     ///     implementations keep compiling.
@@ -40,7 +51,9 @@ public interface IIggyClient : IIggyPublisher, IIggyStream, IIggyTopic, IIggyCon
     /// </summary>
     /// <remarks>
     ///     The callback will be invoked whenever the connection state changes (connected, disconnected, reconnecting, etc.).
-    ///     Multiple callbacks can be registered for the same event.
+    ///     Multiple callbacks can be registered for the same event. <see cref="State" /> is updated before the event is
+    ///     queued, and each subscriber receives events in order on its own queue so one slow subscriber cannot stall
+    ///     state transitions or other subscribers.
     /// </remarks>
     /// <param name="callback">The method to be invoked when a connection state change occurs.</param>
     void SubscribeConnectionEvents(Func<ConnectionStateChangedEventArgs, Task> callback);

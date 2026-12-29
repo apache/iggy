@@ -92,11 +92,11 @@ unused_results = "deny"
 warnings = "deny"
 
 [workspace.dependencies]
-actix-cors = "0.7.2"
-actix-files = "0.7.3"
+actix-cors = "0.7.5"
+actix-files = "0.7.11"
 # The benchmark dashboard does not use Actix cookies. Keep HTTP/2 disabled
 # to avoid h2 0.3.27 (RUSTSEC-2026-0258).
-actix-web = { version = "4.18.1", default-features = false, features = [
+actix-web = { version = "4.25.1", default-features = false, features = [
     "compat",
     "compress-brotli",
     "compress-gzip",
@@ -107,19 +107,19 @@ actix-web = { version = "4.18.1", default-features = false, features = [
 ] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 aes-gcm-siv = { version = "0.12.1", features = ["zeroize"] }
-ahash = { version = "0.8.12", features = ["serde"] }
+ahash = { version = "0.8.17", features = ["serde"] }
 aligned-vec = "0.6.4"
-anyhow = "1.0.104"
-apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
-arc-swap = "1.9.3"
+anyhow = "1.0.105"
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+arc-swap = "1.9.5"
 argon2 = "0.6.0"
 assert_cmd = "2.2.2"
 async-broadcast = "0.7.2"
 async-channel = "2.5.0"
 async-dropper = { version = "0.3.1", features = ["tokio", "simple"] }
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 async_zip = { version = "0.0.19", features = ["tokio", "lzma", "bzip2", "xz", "deflate", "zstd"] }
-aws-lc-rs = { version = "1.19.0", default-features = false, features = [
+aws-lc-rs = { version = "1.20.0", default-features = false, features = [
     "aws-lc-sys",
     "prebuilt-nasm",
 ] }
@@ -130,16 +130,16 @@ bench-dashboard-frontend = { path = "core/bench/dashboard/frontend" }
 bench-dashboard-shared = { path = "core/bench/dashboard/shared" }
 bench-report = { path = "core/bench/report" }
 bit-set = "0.11.1"
-blake3 = "1.8.7"
-bon = "3.10.3"
+blake3 = "1.8.9"
+bon = "3.11.0"
 byte-unit = { version = "5.2.6", default-features = false, features = ["serde", "byte", "std"] }
 bytemuck = { version = "1.25", features = ["derive", "min_const_generics"] }
-bytes = "1.12.1"
+bytes = "1.12.2"
 cfg_aliases = "0.2.2"
 charming = "0.6.0"
-chrono = { version = "0.4.45", features = ["serde"] }
-clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
-clap_complete = "4.6.11"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
+clap_complete = "4.6.12"
 clock = { path = "core/clock" }
 colored = "3.1.1"
 comfy-table = { version = "8.0.1", default-features = false }
@@ -154,17 +154,17 @@ compio = { version = "0.19.2", features = [
     "ws",
     "fs",
 ] }
-compio-buf = "0.8.3"
-compio-quic = { version = "0.8.2", default-features = false }
-compio-ws = "0.4.0"
+compio-buf = "0.8.4"
+compio-quic = { version = "0.8.3", default-features = false }
+compio-ws = "0.4.1"
 configs = { path = "core/configs", version = "0.1.0" }
 configs_derive = { path = "core/configs_derive", version = "0.1.0" }
 consensus = { path = "core/consensus" }
 cpu_allocation = { path = "core/cpu_allocation" }
 crc32c = "0.6.9"
 crossbeam = "0.8.5"
-crossfire = "3.1.22"
-ctor = "1.0.13"
+crossfire = "3.1.24"
+ctor = "1.0.15"
 ctrlc = { version = "3.5", features = ["termination"] }
 cyper = { version = "0.9.0", features = ["rustls", "stream"], default-features = false }
 cyper-axum = { version = "0.9.0" }
@@ -176,12 +176,12 @@ dioxus = { version = "0.7.10", features = ["router"] }
 dircpy = "0.3.21"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
-dtor = "1.0.6"
+dtor = "1.0.8"
 enumset = "1.1"
 err_trail = { version = "0.11.3", features = ["tracing"] }
 figlet-rs = "1.0.0"
-figment = { version = "0.10.19", features = ["toml", "env"] }
-flate2 = "1.1.10"
+figment = { version = "0.11.0", features = ["toml", "env"] }
+flate2 = "1.2.0"
 flume = "0.12.0"
 fs2 = "0.4.3"
 futures = "0.3.34"
@@ -190,23 +190,23 @@ futures-core = { version = "0.3.34", default-features = false }
 futures-rustls = "0.26.0"
 futures-util = "0.3.34"
 getrandom = { version = "0.4", features = ["wasm_js"] }
-git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22.0", default-features = false, features = ["vendored-libgit2"] }
 gloo = "0.13"
 gloo-net = { version = "0.8.0", default-features = false, features = ["http", "json"] }
-gloo-timers = { version = "0.4.0", features = ["futures"] }
+gloo-timers = { version = "0.4.1", features = ["futures"] }
 governor = "0.10.4"
 harness_derive = { path = "core/harness_derive" }
 hash32 = "1.0.0"
 hex = "0.4.3"
 hostname = "0.4.2"
-http = "1.5.0"
+http = "1.6.0"
 human-repr = "1.1.0"
 humantime = "2.4.0"
 hwlocality = "1.0.0-alpha.13"
-hyper = "1.12.0"
-hyper-util = { version = "0.1.21", features = ["server-auto", "service"] }
-iceoryx2 = { version = "=0.10.1", default-features = false, features = ["std", "tracing"] }
-iceoryx2-bb-elementary = { version = "=0.10.1", default-features = false, features = ["std"] }
+hyper = "1.13.1"
+hyper-util = { version = "0.1.22", features = ["server-auto", "service"] }
+iceoryx2 = { version = "=0.11.0", default-features = false, features = ["std", "tracing"] }
+iceoryx2-bb-elementary = { version = "=0.11.0", default-features = false, features = ["std"] }
 iggy = { path = "core/sdk", version = "0.12.1-edge.12" }
 iggy-cli = { path = "core/cli", version = "0.15.1-edge.7" }
 iggy-gateway-kafka = { path = "gateways/kafka" }
@@ -215,32 +215,34 @@ iggy_common = { path = "core/common", version = "0.12.1-edge.10" }
 iggy_ipc = { path = "core/ipc", version = "0.12.1-edge.6" }
 iggy_kafka_wire = { path = "core/kafka_wire" }
 iggy_object_store = { path = "core/object_store" }
-indexmap = "2.14.2"
-io-uring = "0.7.15"
-ipnet = "2.12.2"
+indexmap = "2.15.0"
+io-uring = "0.7.17"
+ipnet = "2.12.3"
 journal = { path = "core/journal" }
 js-sys = "0.3"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
-kafka-protocol = { version = "0.18.0", default-features = false, features = ["broker"] }
-keyring-core = "1.0.1"
+kafka-protocol = { version = "0.19.0", default-features = false, features = ["broker"] }
+keyring-core = "1.1.1"
 # Pinned exactly: `metadata::stm::stream`'s keyed stats evictions lean on
 # left-right draining the previous batch's `absorb_second` before the current
 # batch's `absorb_first`, which is an implementation detail of 0.11.8's
 # `write.rs`, not a documented contract.
 left-right = "=0.11.8"
-libc = "0.2.191"
+libc = "0.2.192"
 linux-raw-sys = "0.12.1"
 lz4 = "1.28.1"
-lz4_flex = "0.14.0"
+lz4_flex = "1.0.1"
 md5 = "0.8.1"
 message_bus = { path = "core/message_bus" }
 metadata = { path = "core/metadata" }
+# 3.7.3 overallocates 4 KiB-aligned buffers, so the journal charges
+# less than the allocator reserves. See the block size test in server.
 mimalloc = "0.1"
 mime_guess = "2.0"
 mockall = "0.15.0"
 nix = { version = "0.32.0", features = ["feature", "fs", "resource", "sched", "time"] }
 nonzero_lit = "0.1.2"
-notify = "9.0.0"
+notify = "9.0.1"
 opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", features = ["log"] }
 opentelemetry-otlp = { version = "0.33.1", features = [
@@ -265,11 +267,11 @@ passterm = "2.1.0"
 paste = "1.0"
 peer_link = { path = "core/peer_link" }
 percent-encoding = "2.3.2"
-pin-project-lite = "0.2.17"
+pin-project-lite = "0.2.19"
 predicates = "3.1.4"
 proc-macro2 = "1"
 prometheus-client = "0.26.0"
-quick-xml = { version = "0.42.0", features = ["overlapped-lists", "serialize"] }
+quick-xml = { version = "0.43.0", features = ["overlapped-lists", "serialize"] }
 quinn = { version = "0.11.12", default-features = false, features = [
     "log",
     "platform-verifier",
@@ -279,35 +281,36 @@ quinn = { version = "0.11.12", default-features = false, features = [
 ] }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 quote = "1"
-rand = "0.10.3"
-rand_xoshiro = "0.8.1"
+rand = "0.10.5"
+rand_xoshiro = "0.8.2"
 rayon = "1.12.0"
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
-regex = "1.13.1"
-regex-syntax = "0.8.11"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+regex = "1.13.2"
+regex-syntax = "0.8.12"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 reqwest-middleware = { version = "0.5.2", features = ["json", "query"] }
 reqwest-retry = "0.9.1"
 reqwest-tracing = "0.7.1"
 resvg = "0.51.0"
-rmcp = "3.10.0"
+rmcp = "3.17.1"
 rmp = "0.8.15"
 rmp-serde = "1.3.1"
 rolling-file = "0.2.0"
-roxmltree = "0.21.2"
-rust-embed = "8.13.0"
-rustix = { version = "1.1.6", features = ["event", "process"] }
-rustls = "0.23.46"
+roxmltree = "0.21.3"
+rust-embed = "8.14.0"
+rustix = { version = "1.1.7", features = ["event", "process"] }
+rustls = "0.23.49"
 rustls-pemfile = "2.2.0"
+same-file = "1.0.6"
 scopeguard = "1.2.0"
 sd-notify = "0.5"
 secrecy = { version = "0.10", features = ["serde"] }
 semver = { version = "1.0.28", features = ["serde"] }
 send_wrapper = "0.6.0"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
-serde_with = { version = "3.24.0", features = ["base64", "macros"] }
+serde_with = { version = "3.25.0", features = ["base64", "macros"] }
 serde_yaml_ng = "0.10.0"
 serial_test = "4.0.1"
 server = { path = "core/server", default-features = false }
@@ -315,11 +318,11 @@ server_common = { path = "core/server_common" }
 shard = { path = "core/shard" }
 smallvec = "1.16"
 snap = "1.1.2"
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 static-toml = "1.3.0"
 strum = { version = "0.28.0", features = ["derive"] }
 syn = { version = "3", features = ["full", "extra-traits"] }
-sysinfo = "0.40.1"
+sysinfo = "0.40.5"
 system_stats = { path = "core/system_stats" }
 tempfile = "3.27.0"
 terminal_size = { version = "0.4.4" }
@@ -329,17 +332,17 @@ testcontainers = { version = "0.29.2", default-features = false, features = [
     "http_wait_plain",
     "reusable-containers",
 ] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["full"] }
 tokio-rustls = "0.26.6"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
-toml = "1.1.8"
+toml = "1.2.3"
 tower-http = { version = "0.7.1", features = ["add-extension", "cors", "trace"] }
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
 tracing-opentelemetry = "0.34.0"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+tracing-subscriber = { version = "0.3.24", default-features = false, features = [
     "fmt",
     "env-filter",
     "ansi",
@@ -350,10 +353,10 @@ tungstenite = "0.30.0"
 twox-hash = { version = "2.1.5", features = ["xxhash32"] }
 ulid = "3.0.0"
 upgrade = { path = "core/upgrade" }
-url = "2.5.8"
-uuid = { version = "1.29.0", features = ["v4", "v7", "fast-rng", "serde", "zerocopy"] }
+url = "2.5.9"
+uuid = { version = "1.30.0", features = ["v4", "v7", "fast-rng", "serde", "zerocopy"] }
 vergen-git2 = { version = "10.0.1", features = ["build", "cargo", "rustc", "si"] }
-walkdir = "3.0.0"
+walkdir = "3.1.1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
@@ -367,18 +370,18 @@ web-sys = { version = "0.3", features = [
     "ResizeObserverEntry",
     "DomRect",
 ] }
-webpki-roots = "1.0.11"
-whichever = { version = "0.10.2", default-features = false }
+webpki-roots = "1.0.12"
+whichever = { version = "0.11.0", default-features = false }
 windows-native-keyring-store = "1.1.0"
 wiremock = "0.6"
 x509-parser = "0.18.1"
 xaes-256-gcm = "0.1.0"
 yew = { version = "0.23", features = ["csr"] }
 yew-router = "0.20"
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-async-io-crypto-rust"] }
-zeroize = "1.9.1"
-zip = { version = "9.3.0", default-features = false, features = ["deflate"] }
-zstd = "0.14.3"
+zbus-secret-service-keyring-store = { version = "2.1.0", features = ["crypto-rust"] }
+zeroize = "1.9.2"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+zstd = "0.14.6"
 
 [profile.release]
 lto = true

@@ -168,40 +168,40 @@ async fn given_a_lowered_shard_cap_when_sends_to_two_partitions_pass_it_should_a
 #[compio::test]
 async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_deny_them_and_commit_the_sends_of_another()
  {
-    const PIPELINE: u64 =
-        (consensus::PIPELINE_PREPARE_QUEUE_MAX + consensus::PIPELINE_REQUEST_QUEUE_MAX) as u64;
     let send_bytes = usize::try_from(FRESH_PARTITION_PENDING_BYTES_MAX / 2).unwrap() - 64 * 1024;
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(placing_owner(directory.path())).await;
     let other = place_other_partition(&owner);
     let stuck = place_stuck_partition(&owner);
-    let uploader = TestUploader::new();
-    owner.set_fresh_uploader(Some(uploader.clone()));
-    let has_room = |owner: &IoTestShard| {
-        owner
-            .plane
-            .partitions()
-            .get_by_ns(&stuck)
-            .unwrap()
-            .has_request_room()
-    };
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_fresh_upload_pace(Duration::ZERO, 1);
+    let partition = || owner.plane.partitions().get_by_ns(&stuck).unwrap();
 
     let waiting = pumped(&owner, async {
         let mut handed = Vec::new();
-        for request in 1..=PIPELINE {
-            handed.push(submit_send_to_when_room(&owner, stuck, request, 100).await);
+        while partition().has_request_room() {
+            let room = partition().consensus().with_pipeline(|pipeline| {
+                pipeline.request_queue_capacity() - pipeline.request_queue_len()
+            });
+            for _ in 0..room {
+                let request = handed.len() as u64 + 1;
+                handed.push(submit_send_to_when_room(&owner, stuck, request, 100).await);
+            }
+            until(&owner, |owner| {
+                let consensus = partition().consensus();
+                consensus.pipeline_len() + consensus.request_queue_len() == handed.len()
+                    && owner.metrics().fresh_load_value().3 == 0
+            })
+            .await;
         }
-        until(&owner, |owner| {
-            !has_room(owner) && owner.metrics().fresh_load_value().3 == 0
-        })
-        .await;
         assert!(handed.iter().all(|answer| answer.is_empty()));
         assert_eq!(owner.fresh_pending_bytes(stuck), (0, 0));
 
+        let filled = handed.len() as u64;
         let stored = owner.metrics().fresh_uploads_value().0;
         let waiting = [
-            submit_send_to_when_room(&owner, stuck, PIPELINE + 1, send_bytes).await,
-            submit_send_to_when_room(&owner, stuck, PIPELINE + 2, send_bytes).await,
+            submit_send_to_when_room(&owner, stuck, filled + 1, send_bytes).await,
+            submit_send_to_when_room(&owner, stuck, filled + 2, send_bytes).await,
         ];
         until(&owner, |owner| {
             owner.metrics().fresh_uploads_value().0 == stored + 2
@@ -209,18 +209,20 @@ async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_de
         .await;
         let (held, pending) = owner.fresh_pending_bytes(stuck);
         assert_eq!(held, pending);
+        assert_eq!(owner.metrics().fresh_load_value().3, 2);
         assert!(held <= FRESH_PARTITION_PENDING_BYTES_MAX);
 
-        let refused = submit_send_to(&owner, stuck, PIPELINE + 3, send_bytes);
+        let refused = submit_send_to(&owner, stuck, filled + 3, send_bytes);
         until(&owner, |_| !refused.is_empty()).await;
-        assert!(refused.try_recv().unwrap().is_some());
+        assert_eq!(status(&refused), IggyError::TransientNotAccepted.as_code());
         assert_eq!(owner.fresh_pending_bytes(stuck), (held, pending));
         assert_eq!(owner.metrics().fresh_cap_denials_value(), (1, 0));
 
-        let accepted = submit_send_to(&owner, other, PIPELINE + 4, send_bytes);
+        let accepted = submit_send_to(&owner, other, filled + 4, send_bytes);
         until(&owner, |owner| committed(owner, other) == 1).await;
         until(&owner, |_| !accepted.is_empty()).await;
-        assert!(accepted.try_recv().unwrap().is_some());
+        assert_eq!(status(&accepted), 0);
+        assert_eq!(committed(&owner, stuck), 0);
         assert_eq!(owner.fresh_pending_bytes(other), (0, pending));
         assert!(waiting.iter().all(|answer| answer.is_empty()));
 
@@ -236,11 +238,9 @@ async fn given_a_partition_without_room_when_its_sends_reach_its_share_should_de
     })
     .await;
 
-    assert!(
-        waiting
-            .iter()
-            .all(|answer| answer.try_recv().unwrap().is_some())
-    );
+    for answer in &waiting {
+        assert_eq!(status(answer), IggyError::TransientNotAccepted.as_code());
+    }
     let (_, denied, _, staged) = owner.metrics().fresh_load_value();
     assert_eq!((denied, staged), (3, 0));
     assert_eq!(owner.metrics().fresh_cap_denials_value(), (1, 0));

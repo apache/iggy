@@ -69,6 +69,7 @@ use compio::ws::tungstenite::{self, Message as WsMessage, protocol::WebSocketCon
 use compio::ws::{WebSocketStream, accept_async_with_config, client_async_with_config};
 use futures::FutureExt;
 use rustls::pki_types::ServerName;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -345,7 +346,7 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
         peer,
         ..
     } = ctx;
-    let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+    let mut shutdown_fut = pin!(shutdown.wait().fuse());
     let mut batch: Vec<BusMessage> = Vec::with_capacity(max_batch);
 
     loop {

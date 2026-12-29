@@ -273,7 +273,7 @@ impl ProofFloors {
     /// Whether it holds no floor and no partition that
     /// [`Self::retain_remote`] kept.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.local.is_empty() && self.remote.is_empty()
     }
 
@@ -732,7 +732,7 @@ impl FreshSweep {
 
     /// Objects kept across sweeps because their fresh index could not be read.
     #[must_use]
-    pub fn unreadable_count(&self) -> usize {
+    pub const fn unreadable_count(&self) -> usize {
         self.unreadable_warned.len()
     }
 
@@ -767,13 +767,13 @@ impl FreshSweep {
     /// Objects that nothing names and that are still in the store as far as
     /// the sweeps know.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.unnamed.len()
     }
 
     /// Whether the sweeps know of no such object.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.unnamed.is_empty()
     }
 }

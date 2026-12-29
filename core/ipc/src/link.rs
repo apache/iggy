@@ -54,10 +54,9 @@ pub const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// File descriptors that the server side of one link holds while its client
 /// is attached.
 ///
-/// iceoryx2 keeps the descriptor of each segment, file and socket of the
-/// link open. The server weights the link by this number in its cap on
-/// client connections. The test in `tests/link_fds.rs` measures it.
-pub const IPC_SERVER_FDS_PER_LINK: NonZeroUsize = NonZeroUsize::new(15).unwrap();
+/// iceoryx2 closes the descriptors of mapped segments and keeps only the
+/// wake socket open. `tests/link_fds.rs` measures this for the connection cap.
+pub const IPC_SERVER_FDS_PER_LINK: NonZeroUsize = NonZeroUsize::MIN;
 
 /// Samples of `up` that the server holds at one time. Its reader copies
 /// each chunk into a message buffer and then drops the sample.

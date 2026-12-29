@@ -22,10 +22,45 @@ import NIOPosix
 import NIOSSL
 import NIOTLS
 
-/// One complete consensus frame as read off the wire.
+/// Thrown when a caller was cancelled before its frame was written to the
+/// socket, so callers know nothing reached the server and no lane needs to
+/// retain the write.
+struct CancelledBeforeWriteError: Error {}
+
+/// One complete consensus frame as read off the wire, backed by a zero-copy
+/// `ByteBuffer` slice of the network read buffer.
 struct RawFrame: Sendable {
-    let header: [UInt8]
-    let body: [UInt8]
+    let buffer: ByteBuffer
+
+    init(buffer: ByteBuffer) {
+        self.buffer = buffer
+    }
+
+    init(header: [UInt8], body: [UInt8]) {
+        var buf = ByteBufferAllocator().buffer(capacity: header.count + body.count)
+        buf.writeBytes(header)
+        buf.writeBytes(body)
+        self.buffer = buf
+    }
+
+    var header: [UInt8] {
+        buffer.getBytes(at: buffer.readerIndex, length: min(VSRFrame.headerSize, buffer.readableBytes)) ?? []
+    }
+
+    var body: [UInt8] {
+        let headerLen = min(VSRFrame.headerSize, buffer.readableBytes)
+        return buffer.getBytes(at: buffer.readerIndex + headerLen, length: buffer.readableBytes - headerLen) ?? []
+    }
+}
+
+/// Checked on the connection's event loop right before a frame is written.
+/// Returning an error refuses the write locally without putting bytes on the
+/// wire.
+typealias PreWriteFence = @Sendable () -> IggyError?
+
+/// Thrown when a ``PreWriteFence`` refuses a frame before it is written.
+struct PreWriteRefusalError: Error {
+    let error: IggyError
 }
 
 /// A transport that carries consensus frames to one endpoint, as `MuxLink` in
@@ -69,6 +104,11 @@ protocol IggyConnection: AnyObject, Sendable {
     /// session of the connection before its reply. It also closes when the
     /// peer went silent, see ``ExchangeHandler``.
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame
+    func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame
+    func exchange(
+        _ frame: ByteBuffer, requestID: UInt64, hasSession: Bool, isLogout: Bool, timeout: Duration,
+        cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame
     /// Ends the deferred requests in flight as lost, because the session that
     /// they read for ended. The committing ones go on unless `committing` is
     /// set, as the server answers them once, and so do all other requests.
@@ -77,21 +117,51 @@ protocol IggyConnection: AnyObject, Sendable {
     /// stores an offset while the connection goes on with other requests, and
     /// no deferred request goes out on the connection after.
     func endDeferredRequests(committing: Bool)
+    func retire() async
     func close() async
 }
 
 /// The command 108 frame that cancels a deferred request.
 struct DeferredCancellation: Sendable {
-    let frame: [UInt8]
+    let frame: ByteBuffer
     /// A committing request answers its cancellation once: with
     /// `transientNotAccepted` when nothing was stored, or with its messages
     /// when its read committed first. Any other request is not answered.
     let isAnswered: Bool
+
+    init(frame: ByteBuffer, isAnswered: Bool) {
+        self.frame = frame
+        self.isAnswered = isAnswered
+    }
+
+    init(frame: [UInt8], isAnswered: Bool) {
+        var buf = ByteBufferAllocator().buffer(capacity: frame.count)
+        buf.writeBytes(frame)
+        self.frame = buf
+        self.isAnswered = isAnswered
+    }
 }
 
 extension IggyConnection {
+    func retire() async {
+        await close()
+    }
+
     func exchange(_ frame: [UInt8], timeout: Duration) async throws -> RawFrame {
         try await exchange(frame, timeout: timeout, cancellation: nil)
+    }
+
+    func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?) async throws -> RawFrame {
+        if let refusal = beforeWrite?() { throw PreWriteRefusalError(error: refusal) }
+        return try await exchange(frame, timeout: timeout, cancellation: cancellation)
+    }
+
+    func exchange(
+        _ frame: ByteBuffer, requestID: UInt64, hasSession: Bool, isLogout: Bool, timeout: Duration,
+        cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame {
+        let bytes = frame.getBytes(at: frame.readerIndex, length: frame.readableBytes) ?? []
+        return try await exchange(bytes, timeout: timeout, cancellation: cancellation, beforeWrite: beforeWrite)
     }
 }
 
@@ -144,7 +214,10 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
         }
     }
 
-    static func connect(to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool) async throws -> TCPConnection {
+    static func connect(
+        to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool,
+        configureChannel: @escaping @Sendable (Channel) throws -> Void = { _ in }
+    ) async throws -> TCPConnection {
         let sslContext: NIOSSLContext?
         if let tls {
             sslContext = try tls.makeContext()
@@ -157,11 +230,32 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
         // TCP_NODELAY lives at the TCP level; the socket-level shorthand would
         // set SO_DEBUG instead, which Linux refuses without CAP_NET_ADMIN.
         let noDelayValue: ChannelOptions.Types.SocketOption.Value = noDelay ? 1 : 0
+
+        struct DialState {
+            var channels: [Channel] = []
+            var continuation: CheckedContinuation<Channel, Error>?
+            var cancelled = false
+        }
+        let dialState = NIOLockedValueBox(DialState())
+
         let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .channelOption(.tcpOption(.tcp_nodelay), value: noDelayValue)
+            .channelOption(.recvAllocator, value: AdaptiveRecvByteBufferAllocator(minimum: 2048, initial: 65536, maximum: 2 * 1024 * 1024))
+            .channelOption(.writeBufferWaterMark, value: ChannelOptions.Types.WriteBufferWaterMark(low: 512 * 1024, high: 2 * 1024 * 1024))
             .connectTimeout(.nanoseconds(timeout.nanosecondsClamped))
             .channelInitializer { channel in
-                channel.eventLoop.makeCompletedFuture {
+                let alreadyCancelled = dialState.withLockedValue { state -> Bool in
+                    if state.cancelled {
+                        return true
+                    }
+                    state.channels.append(channel)
+                    return false
+                }
+                if alreadyCancelled {
+                    channel.close(promise: nil)
+                    return channel.eventLoop.makeFailedFuture(CancellationError())
+                }
+                return channel.eventLoop.makeCompletedFuture {
                     if let sslContext {
                         let serverHostname = tls?.serverName(for: endpoint)
                         let sslHandler = try NIOSSLClientHandler(context: sslContext, serverHostname: serverHostname)
@@ -169,13 +263,63 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
                     }
                     try channel.pipeline.syncOperations.addHandler(ByteToMessageHandler(FrameDecoder()))
                     try channel.pipeline.syncOperations.addHandler(handler)
+                    try configureChannel(channel)
                 }
             }
-        let channel: Channel
-        do {
-            channel = try await bootstrap.connect(host: endpoint.host, port: endpoint.port).get()
-        } catch {
-            throw IggyError(.cannotEstablishConnection, context: "\(endpoint): \(error)")
+        try Task.checkCancellation()
+        let channel: Channel = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Channel, Error>) in
+                let alreadyCancelled = dialState.withLockedValue { state -> Bool in
+                    if state.cancelled {
+                        return true
+                    }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                bootstrap.connect(host: endpoint.host, port: endpoint.port).whenComplete { result in
+                    let (taken, cancelled) = dialState.withLockedValue { state -> (CheckedContinuation<Channel, Error>?, Bool) in
+                        let cont = state.continuation
+                        state.continuation = nil
+                        return (cont, state.cancelled)
+                    }
+                    switch result {
+                    case .success(let ch):
+                        if let taken, !cancelled {
+                            taken.resume(returning: ch)
+                        } else {
+                            ch.close(promise: nil)
+                        }
+                    case .failure(let error):
+                        if let taken {
+                            taken.resume(
+                                throwing: cancelled
+                                    ? CancellationError()
+                                    : IggyError(.cannotEstablishConnection, context: "\(endpoint): \(error)"))
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            let (taken, channels) = dialState.withLockedValue { state -> (CheckedContinuation<Channel, Error>?, [Channel]) in
+                state.cancelled = true
+                let cont = state.continuation
+                state.continuation = nil
+                let channels = state.channels
+                state.channels.removeAll()
+                return (cont, channels)
+            }
+            for ch in channels {
+                ch.close(promise: nil)
+            }
+            taken?.resume(throwing: CancellationError())
+        }
+        if Task.isCancelled {
+            try? await channel.close().get()
+            throw CancellationError()
         }
         if sslContext != nil {
             // The handshake completes asynchronously after connect; waiting for
@@ -183,6 +327,9 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
             // than by the first request.
             do {
                 try await handler.handshakeDone(on: channel, within: deadline - ContinuousClock.now)
+            } catch is CancellationError {
+                try? await channel.close().get()
+                throw CancellationError()
             } catch {
                 try? await channel.close().get()
                 throw IggyError(.cannotEstablishConnection, context: "TLS handshake with \(endpoint) failed: \(error)")
@@ -192,20 +339,46 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     }
 
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame {
+        do {
+            return try await exchange(frame, timeout: timeout, cancellation: cancellation, beforeWrite: nil)
+        } catch is CancelledBeforeWriteError {
+            throw CancellationError()
+        }
+    }
+
+    func exchange(
+        _ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame {
+        var buf = channel.allocator.buffer(capacity: frame.count)
+        buf.writeBytes(frame)
+        let id = VSRFrame.readRequestID(frame[...]) ?? 0
+        let hasSession = VSRFrame.readRequestSession(frame[...]).map { $0 != 0 } ?? false
+        let isLogout = VSRFrame.readRequestOperation(frame[...]) == .logout
+        return try await exchange(
+            buf, requestID: id, hasSession: hasSession, isLogout: isLogout, timeout: timeout, cancellation: cancellation, beforeWrite: beforeWrite)
+    }
+
+    func exchange(
+        _ frame: ByteBuffer, requestID: UInt64, hasSession: Bool, isLogout: Bool, timeout: Duration,
+        cancellation: DeferredCancellation?, beforeWrite: PreWriteFence?
+    ) async throws -> RawFrame {
+        if Task.isCancelled {
+            throw CancelledBeforeWriteError()
+        }
         let deadline = ContinuousClock.now + timeout
         try await Self.take(capacity, until: deadline) { "\(Self.maxRequestsInFlight) requests waited on the connection for \(timeout)" }
         defer { capacity.release(1) }
         // The place goes back once the frame is written, not when its caller
         // leaves: a frame cannot be taken back from the socket.
         try await Self.take(queuedWrites, until: deadline) { "\(Self.maxQueuedWrites) frames waited to be written for \(timeout)" }
-        let request = PendingRequest(frame, cancellation: cancellation)
+        let request = PendingRequest(id: requestID, hasSession: hasSession, isLogout: isLogout, cancellation: cancellation)
         let channel = self.channel
         let handler = self.handler
         let queuedWrites = self.queuedWrites
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (caller: CheckedContinuation<RawFrame, Error>) in
                 channel.eventLoop.execute {
-                    handler.send(request, frame, timeout: deadline - .now, on: channel, replyTo: caller) {
+                    handler.send(request, frame, timeout: deadline - .now, on: channel, beforeWrite: beforeWrite, replyTo: caller) {
                         queuedWrites.release(1)
                     }
                 }
@@ -223,6 +396,12 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
         }
     }
 
+    func retire() async {
+        try? await channel.eventLoop.submit { [channel, handler] in
+            handler.retire(on: channel)
+        }.get()
+    }
+
     func close() async {
         channel.eventLoop.execute { [channel, handler] in
             handler.abort(with: IggyError(.disconnected, context: "the client closed the connection"), on: channel)
@@ -232,39 +411,58 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
 
     /// A client dropped without a shutdown must not leave its socket open.
     deinit {
-        channel.close(promise: nil)
+        if handler.isOpen { channel.close(promise: nil) }
     }
 
     /// Takes a permit of `semaphore`, waiting for it until `deadline`. A
     /// request that finds none by then was never written.
     private static func take(_ semaphore: AsyncSemaphore, until deadline: ContinuousClock.Instant, refusal: () -> String) async throws {
         if !semaphore.tryAcquire(1) {
-            guard try await semaphore.acquire(1, deadline: deadline) else {
-                throw IggyError(.notConnected, context: refusal())
+            do {
+                guard try await semaphore.acquire(1, deadline: deadline) else {
+                    throw IggyError(.notConnected, context: refusal())
+                }
+            } catch is CancellationError {
+                throw CancelledBeforeWriteError()
             }
         }
     }
 }
 
 /// Splits the byte stream into frames: a fixed 256-byte header whose size
-/// field says how many body bytes follow.
+/// field says how many body bytes follow. Caches the validated frame length
+/// across partial reads and pre-sizes the cumulation buffer once per frame so
+/// multi-MiB replies avoid repeated reallocations and copies.
 final class FrameDecoder: ByteToMessageDecoder {
     typealias InboundOut = RawFrame
 
+    private var expectedFrameSize = 0
+
     func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
-        guard let header = buffer.getBytes(at: buffer.readerIndex, length: VSRFrame.headerSize) else {
+        if expectedFrameSize == 0 {
+            guard buffer.readableBytes >= VSRFrame.headerSize else {
+                return .needMoreData
+            }
+            // Compared as `UInt32` so a hostile size never traps a 32-bit `Int`.
+            guard let size = buffer.getInteger(at: buffer.readerIndex + VSRFrame.ReplyOffset.size, endianness: .little, as: UInt32.self),
+                size >= UInt32(VSRFrame.headerSize), size <= UInt32(VSRFrame.maxFrameSize)
+            else {
+                throw IggyError(.invalidCommand, context: "reply declares an invalid frame size")
+            }
+            expectedFrameSize = Int(size)
+        }
+        if buffer.readableBytes < expectedFrameSize {
+            let needed = expectedFrameSize - buffer.readableBytes
+            if buffer.writableBytes < needed {
+                buffer.reserveCapacity(minimumWritableBytes: needed)
+            }
             return .needMoreData
         }
-        // Compared as `UInt32` so a hostile size never traps a 32-bit `Int`.
-        guard let size = VSRFrame.readSize(header[...]), size >= UInt32(VSRFrame.headerSize), size <= UInt32(VSRFrame.maxFrameSize) else {
-            throw IggyError(.invalidCommand, context: "reply declares an invalid frame size")
-        }
-        guard var frame = buffer.readSlice(length: Int(size)) else {
+        guard let slice = buffer.readSlice(length: expectedFrameSize) else {
             return .needMoreData
         }
-        frame.moveReaderIndex(forwardBy: VSRFrame.headerSize)
-        let body = frame.readBytes(length: frame.readableBytes) ?? []
-        context.fireChannelRead(wrapInboundOut(RawFrame(header: header, body: body)))
+        expectedFrameSize = 0
+        context.fireChannelRead(wrapInboundOut(RawFrame(buffer: slice)))
         return .continue
     }
 
@@ -290,6 +488,13 @@ final class PendingRequest: @unchecked Sendable {
     fileprivate var readsBefore: UInt64 = 0
     fileprivate var isCancelled = false
     fileprivate var isCancelledOnServer = false
+
+    init(id: UInt64, hasSession: Bool, isLogout: Bool, cancellation: DeferredCancellation?) {
+        self.id = id
+        self.hasSession = hasSession
+        self.isLogout = isLogout
+        self.cancellation = cancellation
+    }
 
     init(_ frame: [UInt8], cancellation: DeferredCancellation?) {
         id = VSRFrame.readRequestID(frame[...]) ?? 0
@@ -320,6 +525,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
 
     /// The requests that are written and not answered, by request id.
     private var waiting: [UInt64: PendingRequest] = [:]
+    private var retiring = false
     private var highestRequestID: UInt64 = 0
     /// Counts the requests written.
     private var writes: UInt64 = 0
@@ -330,6 +536,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
     private var handshake: CheckedContinuation<Void, Error>?
     private var handshakeDeadline: Scheduled<Void>?
     private var handshakeComplete = false
+    private var handshakeCancelled = false
     /// Set once the client ended the session of the deferred requests, so no
     /// other one is written.
     private var refusesDeferredRequests = false
@@ -342,7 +549,8 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
     /// Writes a request and arms the deadline of its reply. `written` runs
     /// once the frame left for the socket, or once it never will.
     func send(
-        _ request: PendingRequest, _ frame: [UInt8], timeout: Duration, on channel: Channel, replyTo caller: CheckedContinuation<RawFrame, Error>,
+        _ request: PendingRequest, _ frame: ByteBuffer, timeout: Duration, on channel: Channel, beforeWrite: PreWriteFence? = nil,
+        replyTo caller: CheckedContinuation<RawFrame, Error>,
         written: @escaping @Sendable () -> Void
     ) {
         func refuse(_ error: any Error) {
@@ -350,7 +558,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             caller.resume(throwing: error)
         }
         if request.isCancelled {
-            refuse(CancellationError())
+            refuse(CancelledBeforeWriteError())
             return
         }
         // Nothing of a request refused here was written, so it is safe to send
@@ -370,6 +578,10 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
         guard waiting[request.id] == nil else {
             // Two requests with one id could not tell their replies apart.
             refuse(IggyError(.invalidCommand, context: "request \(request.id) already waits for its reply on this connection"))
+            return
+        }
+        if let refusal = beforeWrite?() {
+            refuse(PreWriteRefusalError(error: refusal))
             return
         }
         writes += 1
@@ -423,6 +635,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             cancelOnServer(request, on: channel)
         }
         request.end(with: .failure(error))
+        closeIfDrained(on: channel)
     }
 
     /// Tells the server once that nobody waits for a deferred request.
@@ -432,6 +645,19 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
         }
         request.isCancelledOnServer = true
         write(cancellation.frame, on: channel)
+    }
+
+    func retire(on channel: Channel) {
+        guard isOpen else { return }
+        retiring = true
+        closeError.withLockedValue { $0 = IggyError(.disconnected, context: "the session ended") }
+        endDeferredRequests(committing: false, on: channel)
+    }
+
+    private func closeIfDrained(on channel: Channel) {
+        if retiring && waiting.isEmpty {
+            channel.close(promise: nil)
+        }
     }
 
     /// See ``IggyConnection/endDeferredRequests(committing:)``.
@@ -448,13 +674,13 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
                 request.end(with: .failure(IggyError(.disconnected, context: "the session of the deferred request ended")))
             }
         }
+        closeIfDrained(on: channel)
     }
 
-    /// Writes `frame`. `written` runs once it left for the socket or failed to.
-    private func write(_ frame: [UInt8], on channel: Channel, then written: (@Sendable () -> Void)? = nil) {
-        var buffer = channel.allocator.buffer(capacity: frame.count)
-        buffer.writeBytes(frame)
-        channel.writeAndFlush(buffer).whenComplete { [self] result in
+    /// Writes `frame` directly without copying into a second `ByteBuffer`.
+    /// `written` runs once it left for the socket or failed to.
+    private func write(_ frame: ByteBuffer, on channel: Channel, then written: (@Sendable () -> Void)? = nil) {
+        channel.writeAndFlush(frame).whenComplete { [self] result in
             written?()
             if case .failure(let error) = result {
                 abort(with: IggyError(.disconnected, context: "write failed: \(error)"), on: channel)
@@ -481,20 +707,35 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
 
     /// Waits for the TLS handshake for at most `timeout`. A peer that accepts
     /// the connection and never answers the ClientHello must not hold the
-    /// dial open.
+    /// dial open, and task cancellation ends the wait and closes the channel.
     func handshakeDone(on channel: Channel, within timeout: Duration) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            channel.eventLoop.execute { [self] in
-                if handshakeComplete {
-                    continuation.resume()
-                } else if let cause = closeError.withLockedValue({ $0 }) {
-                    continuation.resume(throwing: cause)
-                } else {
-                    handshake = continuation
-                    handshakeDeadline = channel.eventLoop.scheduleTask(in: .nanoseconds(timeout.nanosecondsClamped)) { [self] in
-                        abort(with: IggyError(.disconnected, context: "the handshake did not complete in time"), on: channel)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                channel.eventLoop.execute { [self] in
+                    if handshakeCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        channel.close(promise: nil)
+                    } else if handshakeComplete {
+                        continuation.resume()
+                    } else if let cause = closeError.withLockedValue({ $0 }) {
+                        continuation.resume(throwing: cause)
+                    } else if timeout <= .zero {
+                        let error = IggyError(.disconnected, context: "the handshake did not complete in time")
+                        continuation.resume(throwing: error)
+                        abort(with: error, on: channel)
+                    } else {
+                        handshake = continuation
+                        handshakeDeadline = channel.eventLoop.scheduleTask(in: .nanoseconds(timeout.nanosecondsClamped)) { [self] in
+                            abort(with: IggyError(.disconnected, context: "the handshake did not complete in time"), on: channel)
+                        }
                     }
                 }
+            }
+        } onCancel: {
+            channel.eventLoop.execute { [self] in
+                handshakeCancelled = true
+                endHandshake(with: .failure(CancellationError()))
+                channel.close(promise: nil)
             }
         }
     }
@@ -508,19 +749,20 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let frame = unwrapInboundIn(data)
-        let header = frame.header[...]
-        switch VSRFrame.peekCommand(header) {
+        let buffer = frame.buffer
+        switch VSRFrame.peekCommand(buffer) {
         case .reply:
-            let requestID = VSRFrame.readReplyRequestID(header) ?? .max
+            let requestID = VSRFrame.readReplyRequestID(buffer) ?? .max
             if let request = waiting.removeValue(forKey: requestID) {
                 request.end(with: .success(frame))
+                closeIfDrained(on: context.channel)
             } else if requestID > highestRequestID {
                 // Not the late reply of a request that ended without it.
                 abort(with: IggyError(.disconnected, context: "the peer answered request \(requestID), which was never sent"), on: context.channel)
             }
         case .eviction:
             // The server attaches the connection to no session any more.
-            let eviction = VSRFrame.readEviction(header)
+            let eviction = VSRFrame.readEviction(buffer)
             let reason = eviction.map { "\($0.error)" } ?? "no reason"
             let error = IggyError(.disconnected, context: "the server evicted the connection: \(reason)")
             let detaches = eviction.map { $0.error.code == .unauthenticated || $0.error.code == .staleClient } ?? false
