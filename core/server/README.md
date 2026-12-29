@@ -322,8 +322,11 @@ it as 57, and C# throws
 its outcome is unknown, and the write can still commit. The body `id` 57
 (`TransientNotCommitted`) or the body `code`, such as `produce_timeout`, names
 the cause. Read the state before writing again, because a resend is a new
-request that can apply twice. The Rust, C# and Java SDKs never resend such a
-write, and the Rust SDK reports it as 57.
+request that can apply twice. The Rust, C# and Java SDKs never resend such a write. The Rust SDK reports it
+as 57. For message sends, offset stores and offset deletes, the C# SDK throws
+`VsrRequestOutcomeUnknownException`. A C# metadata write can throw
+`IggyInvalidStatusCodeException` with status 57 (or -1 for a non-JSON 502 or
+504 proxy response).
 
 Metadata forwards and partition relays share a limit of
 128 concurrent forwards per node. New forwards at capacity return 503 `forward_busy` with
@@ -1429,8 +1432,8 @@ streams and topics of a retired peer. See
 The primary of each partition of a geo topic publishes a manifest of the
 partition's segments in its cluster's store, under
 `<prefix>/meta/<stream_id>/<topic_id>/<partition_id>/<created_revision>/manifest.bin`.
-A shadow partition serves the segments that the last manifest it committed
-lists, at the peer's offsets.
+A shadow partition serves the segments in its last applied manifest at
+the peer's offsets.
 
 Every `[geo] manifest_poll_interval` (5 seconds by default), shard 0 of each
 node lists `<prefix>/meta/<stream_id>/` of each peer stream that a shadow
@@ -1440,14 +1443,17 @@ manifest differs from the one that the shadow partition committed, the shard
 that owns the partition reads the manifest. The partition's primary checks the manifest
 against what the partition holds and commits it through the partition's
 consensus. A command lists only the segments that changed, and a large
-catch-up takes several commands. Every replica applies the same commands, so
-every replica serves the same range, and a restart does not go back.
+catch-up takes several commands. A replica records an advancing manifest
+floor in its partition superblock before exposing the new range. Pending
+advances can share a write. After a restart, the replica can refuse polls
+with `TransientNotAccepted` until replay restores the manifest covering
+the recorded offset.
 
 The manifests are all that a node reads of a peer's partitions, apart from
 the segments that polls read: it reads none of the peer's fresh objects. A
-message reaches a shadow topic once the peer's rewrite put it in a long-term
-segment and stored the manifest, and this cluster listed and committed that
-manifest, seconds after its commit: see the [delays](docs/GEO_TOPICS.md#delays).
+message reaches a shadow topic after the peer publishes its segment and
+this cluster commits the manifest and records the new offset. See the
+[delays](docs/GEO_TOPICS.md#delays).
 A shadow partition never serves an offset past the end of the last segment
 that the manifest it committed lists.
 
@@ -1877,10 +1883,10 @@ cargo test -p integration -- cluster::partition_state_transfer::disk_io
 
 Deterministic simulator evidence applies to its recorded head, seed, plane,
 fault settings and enabled oracles. A run that never exercises an acceptance
-condition does not prove that condition. In-memory simulator partitions do not
-serve file-based partition state transfer; that path requires separate storage
-and integration coverage. Simulator convergence alone does not establish
-production disk, network or performance behavior.
+condition does not prove that condition. A partition transfer run needs an
+observed nonempty install and verification of the recovered data. Simulator
+convergence alone does not establish production disk, network or performance
+behavior.
 
 ## Systemd integration
 

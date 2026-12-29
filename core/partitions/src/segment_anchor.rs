@@ -28,11 +28,15 @@
 //! the other order leaves a planted segment with no anchor, which the guard
 //! reads as damage on an intact chain.
 
-use crate::state_transfer::STAGING_SUFFIX;
-use compio::io::AsyncWriteAtExt;
-use consensus::state_artifact_checksum;
-use server_common::fatal::NoteDescriptorExhaustion;
 use std::io;
+use std::path::Path;
+
+use consensus::state_artifact_checksum;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use server_common::fatal::NoteDescriptorExhaustion;
+
+use crate::WalStorage;
+use crate::state_transfer::STAGING_SUFFIX;
 
 /// File extension for an anchor record, `{start_offset:020}.anchor` beside the
 /// `{start_offset:020}.log` it belongs to.
@@ -143,6 +147,14 @@ pub fn anchor_path(partition_dir: &str, start_offset: u64) -> String {
 /// Any I/O failure. The caller must NOT plant the segment: a planted segment
 /// whose anchor is missing reads as damage on the next boot.
 pub async fn write_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Result<()> {
+    write_anchor_with_storage(&WalStorage::default(), partition_dir, anchor).await
+}
+
+pub(crate) async fn write_anchor_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    anchor: SegmentAnchor,
+) -> io::Result<()> {
     // Temp, fsync, rename, fsync the dir, like the superblock in this same
     // directory. There is no second slot to fall back on, so a truncating
     // in-place write would leave a torn record where the guard needs either the
@@ -156,17 +168,16 @@ pub async fn write_anchor(partition_dir: &str, anchor: SegmentAnchor) -> io::Res
     // unlinks it unconditionally, boot included, so a torn write leaves nothing
     // a later guard can read.
     let tmp_path = format!("{path}{STAGING_SUFFIX}");
-    let mut file = compio::fs::File::create(&tmp_path)
+    let mut file = storage
+        .open(Path::new(&tmp_path), OpenMode::CreateWriteOnly)
         .await
         .note_descriptor_exhaustion(|| format!("creating {tmp_path}"))?;
-    let (result, _buf) = file
-        .write_all_at(anchor.to_bytes().to_vec(), 0)
-        .await
-        .into();
-    result?;
+    file.write(0, anchor.to_bytes().to_vec()).await?;
     file.sync_all().await?;
-    compio::fs::rename(&tmp_path, &path).await?;
-    crate::state_transfer::fsync_dir(partition_dir).await
+    storage
+        .rename(Path::new(&tmp_path), Path::new(&path))
+        .await?;
+    storage.sync_directory(Path::new(partition_dir)).await
 }
 
 /// Read the anchor beside the segment starting at `start_offset`.
@@ -188,17 +199,32 @@ pub async fn read_anchor(
     partition_dir: &str,
     start_offset: u64,
 ) -> io::Result<Option<SegmentAnchor>> {
+    read_anchor_with_storage(&WalStorage::default(), partition_dir, start_offset).await
+}
+
+/// Read a planted segment anchor from the filesystem holding its log.
+///
+/// # Errors
+/// As [`read_anchor`].
+pub async fn read_anchor_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    start_offset: u64,
+) -> io::Result<Option<SegmentAnchor>> {
     let path = anchor_path(partition_dir, start_offset);
-    let length = match compio::fs::metadata(&path).await {
-        Ok(metadata) => metadata.len(),
+    let path = Path::new(&path);
+    let length = match storage.metadata(path).await {
+        Ok(metadata) => metadata.length,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if length != ANCHOR_ENCODED_LEN as u64 {
         return Ok(None);
     }
-    match compio::fs::read(&path).await {
-        Ok(bytes) => Ok(SegmentAnchor::from_bytes(&bytes)),
+    match storage.open(path, OpenMode::Read).await {
+        Ok(file) => Ok(SegmentAnchor::from_bytes(
+            &file.read(0, ANCHOR_ENCODED_LEN).await?,
+        )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }

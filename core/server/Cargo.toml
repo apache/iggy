@@ -120,15 +120,13 @@ metadata = { workspace = true, features = ["simulator"] }
 # `extended` adds `MiMalloc::usable_size`, which the buffer test compares with
 # the journal charge. The resolver keeps it out of non-test targets.
 mimalloc = { workspace = true, features = ["extended"] }
+partitions = { workspace = true, features = ["test-fixtures"] }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 semver = { workspace = true }
-# Reconciler unit tests assert on `ShardMetrics` snapshots and
-# `IggyShard::parked_frame_count`, gated to test/simulator so they cannot grow
-# production callers. `shard`'s own `cfg(test)` is false when compiled as our
-# dependency, so the feature is how those accessors become visible. The resolver
-# keeps a dev-dependency's features out of non-test targets, so a production
-# build still links `shard` without `simulator`.
+# Reconciler tests need ShardMetrics snapshots and IggyShard::parked_frame_count.
+# A workspace build with --bin iggy-server can also enable this feature
+# through the simulator. The server still uses disk storage.
 shard = { workspace = true, features = ["simulator"] }
 syn = { workspace = true }
 tempfile = { workspace = true }

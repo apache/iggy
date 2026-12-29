@@ -19,8 +19,8 @@ use super::{PipelineEntry, Sequencer, Status, VsrAction, VsrConsensus};
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
     ControlActionLogEvent, DvcHeaderKind, MergedLog, Pipeline, PlaneKind, RepairEvidence,
-    ReplicaLogContext, SimEventKind, StoredDvc, dvc_header_kind, dvc_iter, emit_replica_event,
-    emit_sim_event,
+    ReplicaLogContext, SimEventKind, StoredDvc, ViewChangeReason, dvc_header_kind, dvc_iter,
+    emit_replica_event, emit_sim_event,
 };
 use iggy_binary_protocol::PrepareHeader;
 use message_bus::MessageBus;
@@ -166,14 +166,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// The journal proved it holds the installed view's log: clear the
-    /// unproven and untrusted marks, finish storage recovery when `Normal`,
-    /// and record the proven `log_view` of a partition.
+    /// unproven mark, clear the untrusted mark and finish storage recovery
+    /// when `Normal`, and record the proven `log_view` of a partition.
     pub fn settle_view_log_proof(&self) {
         self.view_log_unproven.set(false);
-        self.untrusted_log.set(false);
         // The journal holds every op of the view it is normal in again. A
-        // primary-elect waits until its view starts.
+        // primary-elect waits until its view starts, which clears both marks.
         if self.status.get() == Status::Normal {
+            self.untrusted_log.set(false);
             self.finish_storage_recovery(self.sequencer.current_sequence());
         }
         self.view_log_merged.set(self.is_primary_elect());
@@ -424,6 +424,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let Some(merged) = self.pending_view_log.borrow_mut().take() else {
             return Vec::new();
         };
+        if merged.op_head < self.commit_min() {
+            return self.forfeit_lagging_merge(plane, merged.op_head);
+        }
         if self.adopted_view.borrow_mut().take().is_some() {
             self.adopted_view_dirty.set(true);
         }
@@ -445,6 +448,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
+        self.probing_acknowledged_log.set(false);
         self.ceded_primaryship.set(false);
         // Merged from a trusted quorum or from every replica, so no surviving log
         // was left out, and repair filled the merged log before the view starts.
@@ -559,5 +563,25 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             });
         }
         actions
+    }
+
+    /// Give up a merged view whose head is below the applied commit point.
+    ///
+    /// A checkpoint installed while the merge waited for repair can carry the
+    /// commit point past the merged head. Starting there would stamp ops this
+    /// replica already applied, so it votes for the next view instead, as a
+    /// lagging `TigerBeetle` primary forfeits, and a replica with the newer
+    /// log leads.
+    fn forfeit_lagging_merge(&self, plane: PlaneKind, op_head: u64) -> Vec<VsrAction> {
+        tracing::warn!(
+            target: "consensus::impls",
+            replica = self.replica.get(),
+            namespace_raw = self.group,
+            view = self.view.get(),
+            op_head,
+            commit_min = self.commit_min(),
+            "forfeiting the view: the merged log ends below the applied commit point"
+        );
+        self.vote_for_next_view(plane, ViewChangeReason::MergedLogBelowCommit)
     }
 }

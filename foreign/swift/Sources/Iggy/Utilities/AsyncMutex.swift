@@ -36,6 +36,10 @@ final class AsyncMutex: Sendable {
     /// Waits for the lock. A caller cancelled while it waits leaves the queue
     /// with `CancellationError` and does not hold the lock.
     func lock() async throws {
+        try Task.checkCancellation()
+        if tryLock() {
+            return
+        }
         _ = try await wait(deadline: nil)
     }
 
@@ -133,9 +137,9 @@ final class AsyncMutex: Sendable {
 /// A cancelled caller leaves at once with `CancellationError`. The work is
 /// cancelled when its last caller has left, and callers that arrive while it
 /// unwinds start a new flight once it has ended.
-final class SingleFlight: Sendable {
-    typealias Work = @Sendable () async throws -> Void
-    private typealias Caller = CheckedContinuation<Void, Error>
+final class SingleFlight<Value: Sendable>: Sendable {
+    typealias Work = @Sendable () async throws -> Value
+    private typealias Caller = CheckedContinuation<Value, Error>
 
     private struct State {
         var flight: Task<Void, Never>?
@@ -148,16 +152,20 @@ final class SingleFlight: Sendable {
 
     private let state = NIOLockedValueBox(State())
 
+    var callerCount: Int {
+        state.withLockedValue { $0.callers.count }
+    }
+
     var isActive: Bool {
         state.withLockedValue { $0.flight != nil }
     }
 
-    func run(_ work: @escaping Work) async throws {
+    func run(_ work: @escaping Work) async throws -> Value {
         let id = state.withLockedValue { state -> UInt64 in
             state.nextID &+= 1
             return state.nextID
         }
-        try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (caller: Caller) in
                 let cancelled = state.withLockedValue { state -> Bool in
                     if Task.isCancelled {
@@ -183,10 +191,9 @@ final class SingleFlight: Sendable {
     }
 
     private func fly(_ work: Work) async {
-        let result: Result<Void, Error>
+        let result: Result<Value, Error>
         do {
-            try await work()
-            result = .success(())
+            result = .success(try await work())
         } catch {
             result = .failure(error)
         }

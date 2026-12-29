@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::durable_storage::{
+    DirectoryScan, DiskStorage, DurableFile, DurableStorage, FileMetadata, OpenMode, RegularFiles,
+    StorageEntry,
+};
 use compio::fs::File;
 use futures::future::LocalBoxFuture;
-use journal::durable_storage::{
-    DiskStorage, DurableFile, DurableStorage, OpenMode, RegularFiles, StorageEntry,
-};
-use server_common::disk_io::{DataFile, DiskIo};
+use server_common::disk_io::{DataFile, DiskIo, covering_extent};
 use server_common::iobuf::{Frozen, Owned};
 use std::io;
 use std::ops::Range;
@@ -35,6 +36,21 @@ pub enum WalStorage {
     Disk(DiskStorage),
     /// A storage injected behind [`InjectedStorage`].
     Injected(Rc<dyn InjectedStorage>),
+}
+
+impl std::fmt::Debug for WalStorage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disk(_) => formatter.write_str("WalStorage::Disk"),
+            Self::Injected(_) => formatter.write_str("WalStorage::Injected"),
+        }
+    }
+}
+
+impl From<DiskIo> for WalStorage {
+    fn from(mode: DiskIo) -> Self {
+        Self::new(mode)
+    }
 }
 
 impl WalStorage {
@@ -59,6 +75,48 @@ pub enum WalFile {
     Injected(Box<dyn InjectedFile>),
 }
 
+impl Clone for WalFile {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Disk(file) => Self::Disk(file.clone()),
+            Self::Injected(file) => Self::Injected(file.clone_file()),
+        }
+    }
+}
+
+impl std::fmt::Debug for WalFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disk(file) => file.fmt(formatter),
+            Self::Injected(_) => formatter.write_str("WalFile::Injected"),
+        }
+    }
+}
+
+impl WalFile {
+    /// Read exactly the requested range, including unaligned edges on direct handles.
+    ///
+    /// # Errors
+    /// Returns the read error or an unexpected EOF on a short read.
+    pub async fn read_range(&self, offset: u64, length: usize) -> io::Result<Frozen<4096>> {
+        match self {
+            Self::Disk(file) => file.read_range(offset, length).await,
+            Self::Injected(file) => {
+                let (start, skip, size) = if file.is_direct() {
+                    covering_extent(offset, length)?
+                } else {
+                    (offset, 0, length)
+                };
+                let bytes = file.read_aligned(start, size).await?;
+                if bytes.as_slice().len() < skip + length {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(Frozen::from(bytes).into_slice(skip..skip + length))
+            }
+        }
+    }
+}
+
 /// [`DurableStorage`] as a trait object.
 pub trait InjectedStorage {
     /// Buffered handles for a mode change on the same simulated filesystem.
@@ -80,6 +138,10 @@ pub trait InjectedStorage {
     ) -> LocalBoxFuture<'a, io::Result<Box<dyn InjectedFile>>>;
     /// [`DurableStorage::create_directories`], boxed.
     fn create_directories<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::create_directory`], boxed.
+    fn create_directory<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
+    /// [`DurableStorage::metadata`], boxed.
+    fn metadata<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<FileMetadata>>;
     /// [`DurableStorage::sync_directory`], boxed.
     fn sync_directory<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>>;
     /// [`DurableStorage::rename`], boxed.
@@ -103,6 +165,11 @@ pub trait InjectedStorage {
     -> LocalBoxFuture<'a, io::Result<bool>>;
     /// [`DurableStorage::entries`], boxed.
     fn entries<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<Vec<StorageEntry>>>;
+    /// [`DurableStorage::entries_with_links`], boxed.
+    fn entries_with_links<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> LocalBoxFuture<'a, io::Result<DirectoryScan<StorageEntry>>>;
     /// [`DurableStorage::regular_files`], boxed.
     fn regular_files<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<RegularFiles>>;
     /// [`DurableStorage::remove_tree`], boxed.
@@ -111,6 +178,10 @@ pub trait InjectedStorage {
 
 /// [`DurableFile`] as a trait object.
 pub trait InjectedFile {
+    /// Share the open file description, including its writeback error cursor.
+    fn clone_file(&self) -> Box<dyn InjectedFile>;
+    /// Flush metadata and data on this handle.
+    fn sync_all(&self) -> LocalBoxFuture<'_, io::Result<()>>;
     /// Whether this file requires aligned requests.
     fn is_direct(&self) -> bool;
     /// # Errors
@@ -200,6 +271,20 @@ impl DurableStorage for WalStorage {
         }
     }
 
+    async fn create_directory(&self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Disk(storage) => DurableStorage::create_directory(storage, path).await,
+            Self::Injected(storage) => storage.create_directory(path).await,
+        }
+    }
+
+    async fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
+        match self {
+            Self::Disk(storage) => DurableStorage::metadata(storage, path).await,
+            Self::Injected(storage) => storage.metadata(path).await,
+        }
+    }
+
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
         match self {
             Self::Disk(storage) => DurableStorage::create_directories(storage, path).await,
@@ -253,6 +338,13 @@ impl DurableStorage for WalStorage {
         match self {
             Self::Disk(storage) => DurableStorage::entries(storage, path).await,
             Self::Injected(storage) => storage.entries(path).await,
+        }
+    }
+
+    async fn entries_with_links(&self, path: &Path) -> io::Result<DirectoryScan<StorageEntry>> {
+        match self {
+            Self::Disk(storage) => DurableStorage::entries_with_links(storage, path).await,
+            Self::Injected(storage) => storage.entries_with_links(path).await,
         }
     }
 
@@ -398,11 +490,24 @@ impl DurableFile for WalFile {
         }
     }
 
+    async fn sync_all(&self) -> io::Result<()> {
+        match self {
+            Self::Disk(file) => DurableFile::sync_all(file).await,
+            Self::Injected(file) => file.sync_all().await,
+        }
+    }
+
     async fn sync(&self) -> io::Result<()> {
         match self {
             Self::Disk(file) => DurableFile::sync(file).await,
             Self::Injected(file) => file.sync().await,
         }
+    }
+}
+
+impl From<DataFile> for WalFile {
+    fn from(file: DataFile) -> Self {
+        Self::Disk(file)
     }
 }
 
@@ -426,7 +531,7 @@ impl TryFrom<WalFile> for File {
 impl<S> InjectedStorage for S
 where
     S: DurableStorage + 'static,
-    S::File: 'static,
+    S::File: Clone + 'static,
 {
     fn buffered_recovery(&self) -> Option<Rc<dyn InjectedStorage>> {
         DurableStorage::buffered_recovery(self)
@@ -461,6 +566,14 @@ where
 
     fn create_directories<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>> {
         Box::pin(DurableStorage::create_directories(self, path))
+    }
+
+    fn create_directory<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>> {
+        Box::pin(DurableStorage::create_directory(self, path))
+    }
+
+    fn metadata<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<FileMetadata>> {
+        Box::pin(DurableStorage::metadata(self, path))
     }
 
     fn sync_directory<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<()>> {
@@ -502,6 +615,13 @@ where
         Box::pin(DurableStorage::entries(self, path))
     }
 
+    fn entries_with_links<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> LocalBoxFuture<'a, io::Result<DirectoryScan<StorageEntry>>> {
+        Box::pin(DurableStorage::entries_with_links(self, path))
+    }
+
     fn regular_files<'a>(&'a self, path: &'a Path) -> LocalBoxFuture<'a, io::Result<RegularFiles>> {
         Box::pin(DurableStorage::regular_files(self, path))
     }
@@ -511,7 +631,15 @@ where
     }
 }
 
-impl<F: DurableFile> InjectedFile for F {
+impl<F: DurableFile + Clone + 'static> InjectedFile for F {
+    fn clone_file(&self) -> Box<dyn InjectedFile> {
+        Box::new(self.clone())
+    }
+
+    fn sync_all(&self) -> LocalBoxFuture<'_, io::Result<()>> {
+        Box::pin(DurableFile::sync_all(self))
+    }
+
     fn cached_pages(&self) -> io::Result<u64> {
         DurableFile::cached_pages(self)
     }

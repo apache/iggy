@@ -22,14 +22,48 @@ import Testing
 /// A port of the tests of `ConsumerGroupClientState` in `core/common`.
 @Suite("Consumer group state")
 struct ConsumerGroupStateTests {
+    @Test func aStaleTopicDropsItsAliasesAndKeepsUnrelatedCounts() {
+        let state = ConsumerGroupState()
+        let alias = ConsumerGroupState.TopicKey(stream: "stream", topic: "orders")
+        let unrelated = ConsumerGroupState.TopicKey(stream: 5, topic: 2)
+        let named = ConsumerGroupState.TopicKey(stream: "stream", topic: "returns")
+        state.setTopicPartitions(topic, partitions: Self.partitions(2))
+        state.setTopicPartitions(alias, partitions: Self.partitions(2))
+        state.setTopicPartitions(unrelated, partitions: Self.partitions(3))
+        state.setTopicPartitions(named, partitions: Self.partitions(2, firstIncarnation: 10))
+        state.invalidateTopic(topic)
+        #expect(state.partitionCount(topic) == nil)
+        #expect(state.partitionCount(alias) == nil)
+        #expect(state.partitionCount(unrelated) == 3)
+        // A second invalidation is a fast no-op and preserves unrelated topics.
+        state.invalidateTopic(topic)
+        #expect(state.partitionCount(unrelated) == 3)
+        #expect(state.partitionCount(named) == 2)
+        #expect(state.partitionContext(named, partitionID: 0)?.incarnation == 10)
+    }
+
+    @Test func cachedPartitionCountReportsStalenessAfterTTL() {
+        let state = ConsumerGroupState()
+        let now = ContinuousClock.now
+        state.setTopicPartitions(topic, partitions: Self.partitions(2), now: now)
+        let fresh = state.cachedPartitionCount(topic, now: now + .seconds(29))
+        #expect(fresh?.count == 2)
+        #expect(fresh?.isStale == false)
+        let stale = state.cachedPartitionCount(topic, now: now + .seconds(30))
+        #expect(stale?.count == 2)
+        #expect(stale?.isStale == true)
+        state.invalidateTopic(topic)
+        #expect(state.cachedPartitionCount(topic, now: now + .seconds(30)) == nil)
+    }
+
     private let group = ConsumerGroupState.GroupKey(stream: 1, topic: 2, group: 3)
     private let topic = ConsumerGroupState.TopicKey(stream: 1, topic: 2)
 
-    private static func partitions(_ count: UInt32) -> [Partition] {
+    private static func partitions(_ count: UInt32, firstIncarnation: UInt64 = 1) -> [Partition] {
         (0..<count).map { id in
             Partition(
                 id: id, createdAt: .zero, segmentsCount: 1, currentOffset: 0, sizeBytes: 0, messagesCount: 0,
-                context: PartitionContext(incarnation: UInt64(id) + 1, ownerGeneration: 0, metadataOp: 10))
+                context: PartitionContext(incarnation: UInt64(id) + firstIncarnation, ownerGeneration: 0, metadataOp: 10))
         }
     }
 
@@ -93,6 +127,60 @@ struct ConsumerGroupStateTests {
         #expect(state.isRegistered(group))
         state.deregisterGroup(group)
         #expect(!state.isRegistered(group))
+    }
+
+    @Test(arguments: [false, true])
+    func invalidationSeparatesInFlightReadsAndDiscardsOldReplies(all: Bool) async throws {
+        let state = ConsumerGroupState()
+        let key = topic
+        let old = try #require(state.beginBackgroundRefresh(key, lineage: 1))
+        #expect(state.beginBackgroundRefresh(key, lineage: 1) == nil)
+        let release = AsyncSemaphore(permits: 0)
+        defer { release.release(1) }
+        let stale = Task {
+            try await state.withTopicRefresh(old) {
+                _ = try await release.acquire(1, deadline: .now + .seconds(5))
+                state.setTopicPartitions(key, partitions: Self.partitions(2), generation: old.generation)
+                return 2
+            }
+        }
+        try #require(await eventually { release.hasWaiters })
+        if all {
+            state.invalidateTopicDiscovery()
+        } else {
+            state.invalidateTopic(key)
+        }
+        let fresh = try #require(state.beginBackgroundRefresh(key, lineage: 1))
+        state.endBackgroundRefresh(old)
+        #expect(state.beginBackgroundRefresh(key, lineage: 1) == nil)
+        defer { state.endBackgroundRefresh(fresh) }
+        let count = try await state.withTopicRefresh(fresh) {
+            state.setTopicPartitions(key, partitions: Self.partitions(3, firstIncarnation: 10), generation: fresh.generation)
+            return 3
+        }
+        #expect(count == 3)
+        #expect(release.hasWaiters)
+        release.release(1)
+        _ = try await stale.value
+        #expect(state.partitionCount(key) == 3)
+        #expect(state.partitionContext(key, partitionID: 0)?.incarnation == 10)
+    }
+
+    @Test func aSharedRefreshKeepsItsResultWhenDiscoveryIsInvalidated() async throws {
+        let state = ConsumerGroupState()
+        let key = topic
+        let now = ContinuousClock.now
+        state.setTopicPartitions(key, partitions: Self.partitions(2), now: now)
+        #expect(state.partitionCount(key, now: now + .seconds(29)) == 2)
+        #expect(state.partitionCount(key, now: now + .seconds(30)) == nil)
+        let count = try await state.withTopicRefresh(state.refreshKey(key, lineage: 1)) {
+            let partitions = Self.partitions(4)
+            state.setTopicPartitions(key, partitions: partitions)
+            state.invalidateTopicDiscovery()
+            return UInt32(partitions.count)
+        }
+        #expect(count == 4)
+        #expect(state.partitionCount(key) == nil)
     }
 
     @Test func aSessionResetDropsMembershipAndKeepsTopicState() {

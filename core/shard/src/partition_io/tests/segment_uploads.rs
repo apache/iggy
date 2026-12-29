@@ -93,10 +93,11 @@ impl SegmentUploader for RecordingUploader {
         &self,
         upload: SegmentUpload,
         scope: TierScopeToken,
+        storage: partitions::WalStorage,
     ) -> LocalBoxFuture<'static, UploadOutcome> {
         self.started.borrow_mut().push(upload.record.start_offset);
         match self.store.get() {
-            Store::Stores => self.uploader.upload(upload, scope),
+            Store::Stores => self.uploader.upload(upload, scope, storage),
             Store::Refuses => Box::pin(std::future::ready(Ok(Err(UploadError::Store(
                 ObjectStoreError::Unavailable("503".to_owned()),
             ))))),
