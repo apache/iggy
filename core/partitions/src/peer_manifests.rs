@@ -22,8 +22,8 @@
 //! the peer's segments from the manifests that the peer publishes. Its
 //! primary reads a changed manifest and commits it through the partition's
 //! consensus as one or more `PeerManifestDelta` commands. Every replica
-//! applies them in op order, so every replica serves the same range, and a
-//! restart replays them or restores them from a checkpoint.
+//! applies them in op order. A restart replays them or restores the
+//! manifest from a checkpoint.
 //!
 //! A command lists only the segments after the last one that stayed as the
 //! applied manifest listed it. A replica rebuilds the whole manifest from
@@ -61,6 +61,10 @@
 //! starts to follow its peer. A state transfer install retires every
 //! segment of the log, so the peer log then lists the installed manifest
 //! from its first segment on.
+//! The machine holds the last applied manifest whole. A replica with a
+//! superblock waits for it to cover the manifest's floor before making the
+//! range visible to polls. If several manifests commit while a write is
+//! pending, the peer log can skip intermediate ranges.
 
 use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -72,10 +76,10 @@ use server_common::Message;
 use crate::IggyPartition;
 use crate::iggy_partition::retention_end;
 use crate::long_term::{SEGMENT_PAYLOAD_SIZE, decode_segment, encode_segment};
-use crate::peer_log::{PeerLog, PeerManifestRefusal};
+use crate::peer_log::{self, PeerLog, PeerManifestRefusal};
 use crate::state_machine::{
     Applied, COMMAND_BYTES_MAX, CommandEncodeError, CommandKind, MachineCommand, MachineId,
-    MachineRestoreError, PartitionStateMachine, StateMachineSnapshot,
+    MachineRestoreError, PartitionStateMachine, StateMachineSnapshot, StateMachines,
 };
 
 /// The machine's id in snapshots, stable within a storage format.
@@ -622,12 +626,27 @@ impl PartitionStateMachine for PeerManifests {
                 reason: "a peer manifest snapshot lists more segments than the machine holds",
             });
         }
+        peer_log::check_shape(&manifest).map_err(|_| MachineRestoreError {
+            reason: "a peer manifest snapshot must list a contiguous log ending at its floor",
+        })?;
         self.applied = Some(manifest);
         Ok(())
     }
 
     fn reset(&mut self) {
         self.applied = None;
+    }
+}
+
+impl StateMachines {
+    /// The exclusive end of the committed peer log, even when the shadow's
+    /// superblock has yet to record the manifest's floor.
+    #[must_use]
+    pub fn peer_manifest_end(&self) -> Option<u64> {
+        self.machine::<PeerManifests>(PEER_MANIFEST_MACHINE)?
+            .applied()?
+            .floor
+            .map(|floor| floor.saturating_add(1))
     }
 }
 
@@ -839,12 +858,13 @@ where
     /// did, so it takes it, but for a committed rewind, which drops segments
     /// from its end.
     pub(crate) fn follow_committed_peer_manifest(&mut self) {
-        let Some(manifest) = self.committed_peer_manifest().cloned() else {
+        let Some(manifest) = self.committed_peer_manifest() else {
             return;
         };
-        if self.peer_log().is_none() {
+        if self.peer_log().is_none() || !self.peer_manifest_ready(manifest.floor) {
             return;
         }
+        let manifest = manifest.clone();
         let applied = self.apply_peer_manifest(&manifest).or_else(|refusal| {
             let rebased = self.rebase_peer_log(&manifest);
             if let Ok(rebased) = &rebased {

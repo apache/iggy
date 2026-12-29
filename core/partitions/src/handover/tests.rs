@@ -760,10 +760,10 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
 
     let holes = test_partition_on_shared_bus(3);
     assert!(
-        holes.commit_through_cut(2, cut_checksum),
-        "repair fills the holes from the source"
+        holes.commit_through_cut(u64::MAX, cut_checksum),
+        "an empty journal can repair from the source regardless of the gap"
     );
-    assert_eq!(holes.consensus().commit_max(), 2);
+    assert_eq!(holes.consensus().commit_max(), u64::MAX);
 
     let chained = test_partition_on_shared_bus(3);
     for (_, entry) in &canonical {
@@ -777,12 +777,16 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
     }
     assert!(!chained.commit_through_cut(2, cut_checksum ^ 1));
     assert!(
-        !chained.commit_through_cut(3, cut_checksum),
+        !chained.commit_through_cut(u64::MAX, cut_checksum),
         "an op journaled below a hole is unproven"
     );
     assert_eq!(chained.consensus().commit_max(), 0);
     assert!(chained.commit_through_cut(2, cut_checksum));
     assert_eq!(chained.consensus().commit_max(), 2);
+    assert!(
+        chained.commit_through_cut(u64::MAX, cut_checksum),
+        "already committed headers below the gap need no further proof"
+    );
 
     let forked = test_partition_on_shared_bus(3);
     for (_, entry) in [&divergent[0], &canonical[1]] {

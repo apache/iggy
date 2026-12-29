@@ -29,6 +29,7 @@ import (
 	"github.com/apache/iggy/foreign/go/contracts"
 	"github.com/apache/iggy/foreign/go/internal/batch"
 	"github.com/google/uuid"
+	"github.com/zeebo/xxh3"
 )
 
 func TestSerialize_TcpFetchMessagesRequest(t *testing.T) {
@@ -582,5 +583,133 @@ func TestSerialize_SendMessagesKeepsTheMintedIdForASecondSend(t *testing.T) {
 	}
 	if ids[0] != ids[1] || ids[0] == (iggcon.MessageID{}) {
 		t.Fatalf("the two sends carry the ids %x and %x", ids[0], ids[1])
+	}
+}
+
+func TestSendMessages_SinglePassEncodingMatchesChecksumsAndLayout(t *testing.T) {
+	streamId, err := iggcon.NewIdentifier(uint32(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	topicId, err := iggcon.NewIdentifier(uint32(11))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, count := range []int{1, 16, 122, 123, 260} {
+		for _, withHeaders := range []bool{false, true} {
+			name := strconv.Itoa(count)
+			if withHeaders {
+				name += "_headers"
+			} else {
+				name += "_plain"
+			}
+			t.Run(name, func(t *testing.T) {
+				messages := make([]iggcon.IggyMessage, count)
+				for i := range messages {
+					payload := make([]byte, (i%37)+1)
+					for j := range payload {
+						payload[j] = byte(i + j)
+					}
+					msg := iggcon.IggyMessage{
+						Header: iggcon.MessageHeader{
+							OriginTimestamp: uint64(1000 + i),
+						},
+						Payload: payload,
+					}
+					if withHeaders && i%2 == 0 {
+						msg.UserHeaders = []byte{byte(i), byte(i >> 8), 1, 2, 3, 4}
+					}
+					messages[i] = msg
+				}
+
+				req := SendMessages{
+					StreamId:     streamId,
+					TopicId:      topicId,
+					Partitioning: iggcon.PartitionId(3),
+					Messages:     messages,
+				}
+				prefix := []byte("0123456789abcdef")
+				encoded, err := req.AppendBinary(append([]byte(nil), prefix...))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(encoded[:len(prefix)], prefix) {
+					t.Fatalf("prefix bytes changed")
+				}
+				body := encoded[len(prefix):]
+
+				if len(body) < 4 {
+					t.Fatalf("body too short: %d", len(body))
+				}
+				metaLen := 4 + int(binary.LittleEndian.Uint32(body[0:4]))
+				if len(body) < metaLen+batch.HeaderSize {
+					t.Fatalf("body too short: %d", len(body))
+				}
+				if gotCount := binary.LittleEndian.Uint32(body[metaLen-4 : metaLen]); gotCount != uint32(count) {
+					t.Fatalf("messages count = %d, want %d", gotCount, count)
+				}
+				batchBytes := body[metaLen:]
+				batchHdr, err := batch.DecodeHeader(batchBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if batchHdr.BatchLength != uint64(len(batchBytes)) {
+					t.Fatalf("batch length = %d, want %d", batchHdr.BatchLength, len(batchBytes))
+				}
+				if batchHdr.MessageCount != uint32(count) {
+					t.Fatalf("batch message count = %d, want %d", batchHdr.MessageCount, count)
+				}
+
+				// Walk every frame independently and verify both frame and batch checksums.
+				seenIDs := make(map[iggcon.MessageID]struct{}, count)
+				var allChecksums []byte
+				pos := batch.HeaderSize
+				for i := range count {
+					mh := batchBytes[pos : pos+batch.MessageHeaderSize]
+					gotFrameChecksum := binary.LittleEndian.Uint64(mh[0:8])
+					var id iggcon.MessageID
+					copy(id[:], mh[8:24])
+					if id == (iggcon.MessageID{}) {
+						t.Fatalf("message %d has zero ID", i)
+					}
+					if _, dup := seenIDs[id]; dup {
+						t.Fatalf("duplicate minted message ID at %d", i)
+					}
+					seenIDs[id] = struct{}{}
+					if gotOffsetDelta := binary.LittleEndian.Uint32(mh[24:28]); gotOffsetDelta != uint32(i) {
+						t.Fatalf("message %d offset delta = %d, want %d", i, gotOffsetDelta, i)
+					}
+					uhLen := int(binary.LittleEndian.Uint32(mh[32:36]))
+					plLen := int(binary.LittleEndian.Uint32(mh[36:40]))
+					if plLen != len(messages[i].Payload) || uhLen != len(messages[i].UserHeaders) {
+						t.Fatalf("message %d lengths = (%d,%d), want (%d,%d)", i, plLen, uhLen, len(messages[i].Payload), len(messages[i].UserHeaders))
+					}
+					frameEnd := pos + batch.MessageHeaderSize + plLen + uhLen
+					wantFrameChecksum := xxh3.Hash(batchBytes[pos+8 : frameEnd])
+					if gotFrameChecksum != wantFrameChecksum {
+						t.Fatalf("message %d frame checksum = %#x, want %#x", i, gotFrameChecksum, wantFrameChecksum)
+					}
+					allChecksums = append(allChecksums, mh[0:8]...)
+					payload := batchBytes[pos+batch.MessageHeaderSize : pos+batch.MessageHeaderSize+plLen]
+					if !bytes.Equal(payload, messages[i].Payload) {
+						t.Fatalf("message %d payload mismatch", i)
+					}
+					if uhLen > 0 {
+						uh := batchBytes[pos+batch.MessageHeaderSize+plLen : frameEnd]
+						if !bytes.Equal(uh, messages[i].UserHeaders) {
+							t.Fatalf("message %d user headers mismatch", i)
+						}
+					}
+					pos = frameEnd
+				}
+				if pos != len(batchBytes) {
+					t.Fatalf("consumed %d of %d batch bytes", pos, len(batchBytes))
+				}
+				if wantBatchChecksum := batchHdr.Checksum(allChecksums); batchHdr.BatchChecksum != wantBatchChecksum {
+					t.Fatalf("batch checksum = %#x, want %#x", batchHdr.BatchChecksum, wantBatchChecksum)
+				}
+			})
+		}
 	}
 }

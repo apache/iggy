@@ -32,27 +32,31 @@
 //! cannot read its store waits for it before it requests the transfer of a
 //! tiered partition, and stays behind its group until then.
 
+use crate::WalStorage;
 pub use crate::free_space::TransferSlot;
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::{PartitionIoQuiescence, ReadWindow};
 use crate::journal::RepairTailLease;
 use crate::offset_storage::{discard_offset_replacement, stage_offset_replacement};
-use crate::partition_storage::{read_revision_record, write_revision_record};
+use crate::partition_storage::{
+    read_revision_record_with_storage, write_revision_record_with_storage,
+};
 #[cfg(test)]
 use crate::producer_state::{PRODUCER_BATCHES_RETAINED, ProducerBatch};
 use crate::producer_state::{PRODUCERS_MAX, ProducerEntry};
+use crate::read_runtime::yield_between_chunks;
 use crate::segment_anchor::ANCHOR_SUFFIX;
 use crate::segment_chain::{CHAIN_FILE, Chain, LiveChain, ObjectPrefix, SegmentRecord};
 use crate::state_machine::{
     SNAPSHOT_BYTES_MAX, SnapshotDecodeError, StateMachineError, StateMachineSnapshot,
 };
 use crate::types::OFFSETS_DIR;
-use compio::io::AsyncWriteAtExt;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
 use consensus::{
     ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
 };
+use futures::TryStreamExt;
 use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
@@ -66,13 +70,13 @@ use iggy_binary_protocol::{
     batch::BatchProducer, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::ConsumerKind;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use server_common::DISK_USAGE;
-use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo};
+use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::decode_batch_slice;
-use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -80,9 +84,6 @@ use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 mod retry_checkpoints;
 
@@ -217,10 +218,17 @@ impl PartitionTransferSession {
                 tables = tables.saturating_add(progress.entry.len);
             }
         }
-        // Installing also rebuilds indexes and checkpoints beside the staged files.
-        let disk = self.missing_len().saturating_mul(2);
-        self.slot
-            .reserve(disk, segment.saturating_add(tables), buffer_limit)
+        self.slot.reserve(
+            self.staging_bytes(),
+            segment.saturating_add(tables),
+            buffer_limit,
+        )
+    }
+
+    /// Installation rebuilds indexes and checkpoints beside the staged files.
+    #[must_use]
+    pub fn staging_bytes(&self) -> u64 {
+        self.missing_len().saturating_mul(2)
     }
 
     /// The bytes of the artifacts still to pull.
@@ -1030,7 +1038,7 @@ impl SegmentWalk {
             // seed read, the same yields let the pump run.
             if since_yield >= OFFER_HASH_CHUNK_LEN {
                 since_yield = 0;
-                yield_to_reactor().await;
+                yield_between_chunks().await;
             }
             if self.position == 0 {
                 self.placed = self.long_term && placement::is_placed(bytes);
@@ -1312,7 +1320,7 @@ pub enum PartitionTransferUnavailable {
     /// The repair tail that the requester needs after the offer is no longer
     /// retained.
     RepairTailExpired,
-    /// In-memory / simulated partition: nothing on disk to serve.
+    /// No partition directory is attached to this copy.
     NoPartitionDir,
     /// This replica runs a repair of its own.
     RepairInProgress,
@@ -1750,6 +1758,7 @@ pub const STAGING_SUFFIX: &str = ".staging";
 /// staging name. It ends in `STAGING_SUFFIX`, so the staging sweeps and the
 /// boot sweep remove a scratch name that a crash or a failed unlink left.
 const LINK_SCRATCH_EXTENSION: &str = "link.staging";
+const SPILL_SCRATCH_EXTENSION: &str = "spill.staging";
 
 /// Staging-file names inside the partition directory.
 fn staging_paths(partition_dir: &str, start_offset: u64) -> (PathBuf, PathBuf) {
@@ -1763,17 +1772,41 @@ fn staging_paths(partition_dir: &str, start_offset: u64) -> (PathBuf, PathBuf) {
     )
 }
 
+const fn is_injected(storage: &WalStorage) -> bool {
+    #[cfg(feature = "simulator")]
+    {
+        matches!(storage, WalStorage::Injected(_))
+    }
+    #[cfg(not(feature = "simulator"))]
+    {
+        let _ = storage;
+        false
+    }
+}
+
 /// Every entry of one partition directory, as paths.
 ///
 /// Boot recovery must refuse an incomplete listing before changing segments.
-pub(crate) async fn segment_dir_entries(partition_dir: &str) -> std::io::Result<Vec<PathBuf>> {
-    let partition_dir = partition_dir.to_owned();
-    server_common::fs_utils::run_blocking("iggy-segment-scan", move || {
-        std::fs::read_dir(partition_dir)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect()
-    })
-    .await
+pub(crate) async fn segment_dir_entries(
+    storage: &WalStorage,
+    partition_dir: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    if !is_injected(storage) {
+        let partition_dir = partition_dir.to_owned();
+        return run_blocking("iggy-segment-scan", move || {
+            std::fs::read_dir(partition_dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect()
+        })
+        .await;
+    }
+    let directory = Path::new(partition_dir);
+    storage
+        .entries_with_links(directory)
+        .await?
+        .map_ok(|entry| directory.join(entry.name))
+        .try_collect()
+        .await
 }
 
 const SEGMENT_SWEEP_ENTRIES_PER_BATCH: usize = 64;
@@ -1796,6 +1829,23 @@ impl InstallSidecarSweep {
         }
     }
 
+    fn unlink_failed(
+        &mut self,
+        path: &Path,
+        targets: &[u64],
+        error: std::io::Error,
+    ) -> std::io::Result<()> {
+        let start = canonical_segment_stem(path);
+        if !is_segment_sidecar(path)
+            || start.is_some_and(|start| targets.binary_search(&start).is_ok())
+        {
+            return Err(error);
+        }
+        self.note_failure(start);
+        tracing::warn!(path = %path.display(), %error, "cannot sweep an orphan segment sidecar");
+        Ok(())
+    }
+
     pub(crate) fn needs_retry(&self, start: u64) -> bool {
         self.0
             .iter()
@@ -1807,11 +1857,30 @@ impl InstallSidecarSweep {
 /// install will reuse. A stale anchor at one of those names can vouch for
 /// the wrong history at boot.
 pub(crate) async fn remove_public_segment_files(
+    storage: &WalStorage,
     partition_dir: &str,
     untracked_logs: bool,
     sidecar_targets: Vec<u64>,
     mut sidecars: InstallSidecarSweep,
 ) -> std::io::Result<InstallSidecarSweep> {
+    if is_injected(storage) {
+        let directory = Path::new(partition_dir);
+        let mut entries = storage.entries_with_links(directory).await?;
+        loop {
+            for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
+                let Some(entry) = entries.try_next().await? else {
+                    return Ok(sidecars);
+                };
+                let name = directory.join(entry.name);
+                if sweep_candidate(&name, untracked_logs, || Ok(entry.directory))?
+                    && let Err(error) = remove_if_present(storage, &name).await
+                {
+                    sidecars.unlink_failed(&name, &sidecar_targets, error)?;
+                }
+            }
+            yield_between_chunks().await;
+        }
+    }
     let mut entries = None;
     let mut targets = sidecar_targets;
     loop {
@@ -1828,7 +1897,7 @@ pub(crate) async fn remove_public_segment_files(
         }
         // Keep the cursor, but let other shard work take the filesystem permit
         // before we submit another batch.
-        yield_to_reactor().await;
+        yield_between_chunks().await;
     }
 }
 
@@ -1843,34 +1912,30 @@ fn sweep_public_segment_batch(
             return Ok(None);
         };
         let name = entry.path();
-        let sidecar = is_segment_sidecar(&name);
-        if !(sidecar
-            || (untracked_logs
-                && name.extension().is_some_and(|extension| extension == "log")
-                && !entry.file_type()?.is_dir()))
-        {
-            continue;
-        }
-        if name
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_none_or(|stem| stem.parse::<u64>().is_err())
-        {
-            continue;
-        }
-        if let Err(error) = std::fs::remove_file(&name)
+        if sweep_candidate(&name, untracked_logs, || Ok(entry.file_type()?.is_dir()))?
+            && let Err(error) = std::fs::remove_file(&name)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            let start = canonical_segment_stem(&name);
-            if !sidecar || start.is_some_and(|start| sidecar_targets.binary_search(&start).is_ok())
-            {
-                return Err(error);
-            }
-            sidecars.note_failure(start);
-            tracing::warn!(path = %name.display(), %error, "cannot sweep an orphan segment sidecar");
+            sidecars.unlink_failed(&name, sidecar_targets, error)?;
         }
     }
     Ok(Some(entries))
+}
+
+fn sweep_candidate(
+    path: &Path,
+    untracked_logs: bool,
+    is_directory: impl FnOnce() -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    let candidate = is_segment_sidecar(path)
+        || (untracked_logs
+            && path.extension().is_some_and(|extension| extension == "log")
+            && !is_directory()?);
+    Ok(candidate
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.parse::<u64>().is_ok()))
 }
 
 pub(crate) fn is_segment_sidecar(path: &Path) -> bool {
@@ -1898,7 +1963,15 @@ const MATERIALIZATION_MISSING: &str = "materialization.missing";
 /// # Errors
 /// Returns an error if the recovery fence cannot be published durably.
 pub async fn mark_materialization_missing(directory: &str, revision: u64) -> std::io::Result<()> {
-    write_revision_record(directory, MATERIALIZATION_MISSING, revision).await
+    mark_missing_with_storage(&WalStorage::default(), directory, revision).await
+}
+
+pub(crate) async fn mark_missing_with_storage(
+    storage: &WalStorage,
+    directory: &str,
+    revision: u64,
+) -> std::io::Result<()> {
+    write_revision_record_with_storage(storage, directory, MATERIALIZATION_MISSING, revision).await
 }
 
 /// Whether a state transfer still has to replace the files in `directory`.
@@ -1910,7 +1983,15 @@ pub async fn mark_materialization_missing(directory: &str, revision: u64) -> std
 /// # Errors
 /// Returns an error if the recovery fence cannot be read.
 pub async fn materialization_is_missing(directory: &str, revision: u64) -> std::io::Result<bool> {
-    match read_revision_record(directory, MATERIALIZATION_MISSING).await {
+    missing_with_storage(&WalStorage::default(), directory, revision).await
+}
+
+pub(crate) async fn missing_with_storage(
+    storage: &WalStorage,
+    directory: &str,
+    revision: u64,
+) -> std::io::Result<bool> {
+    match read_revision_record_with_storage(storage, directory, MATERIALIZATION_MISSING).await {
         Ok(record) => Ok(record.is_some_and(|record| record.revision == revision)),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             tracing::error!(
@@ -1929,11 +2010,40 @@ pub async fn materialization_is_missing(directory: &str, revision: u64) -> std::
 /// # Errors
 /// Returns the removal or directory sync error when clearing the fence.
 pub async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
-    match compio::fs::remove_file(Path::new(directory).join(MATERIALIZATION_MISSING)).await {
-        Ok(()) => fsync_dir(directory).await,
+    clear_missing_with_storage(&WalStorage::default(), directory).await
+}
+
+/// Clear the recovery fence on the partition's filesystem.
+///
+/// # Errors
+/// Returns the unlink or directory sync error.
+pub async fn clear_missing_with_storage(
+    storage: &WalStorage,
+    directory: &str,
+) -> std::io::Result<()> {
+    match storage
+        .remove_file(&Path::new(directory).join(MATERIALIZATION_MISSING))
+        .await
+    {
+        Ok(()) => storage.sync_directory(Path::new(directory)).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// After draining every WAL and offset writer, quarantine the divergent
+/// history and offsets together so they cannot reject the canonical copy.
+pub(crate) async fn quarantine_materialization(
+    storage: &WalStorage,
+    directory: &str,
+    wal_revision: Option<u64>,
+) -> std::io::Result<String> {
+    if let Some(revision) = wal_revision {
+        mark_missing_with_storage(storage, directory, revision).await?;
+    }
+    let fenced = quarantine_with_storage(storage, directory, wal_revision).await?;
+    quarantine_offsets_with_storage(storage, directory, &fenced).await?;
+    Ok(fenced)
 }
 
 /// Move every segment file in `partition_dir` aside into `<dir>.fenced.<n>/`,
@@ -1964,14 +2074,18 @@ pub async fn quarantine_partition_files(
     partition_dir: &str,
     wal_revision: Option<u64>,
 ) -> std::io::Result<String> {
-    // `create_dir`, not stat-then-create: one syscall per attempt instead of
-    // two, and race-free. Deliberately NOT `create_dir_all`, which succeeds on
-    // an existing directory and would silently merge this fence into an earlier
-    // copy.
+    quarantine_with_storage(&WalStorage::default(), partition_dir, wal_revision).await
+}
+
+async fn quarantine_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    wal_revision: Option<u64>,
+) -> std::io::Result<String> {
     let mut target = None;
     for attempt in 0..1000 {
         let candidate = format!("{partition_dir}.fenced.{attempt}");
-        match compio::fs::create_dir(&candidate).await {
+        match storage.create_directory(Path::new(&candidate)).await {
             Ok(()) => {
                 target = Some(candidate);
                 break;
@@ -1987,29 +2101,24 @@ pub async fn quarantine_partition_files(
             "a thousand fenced copies of this partition already exist",
         ));
     };
-    let source = partition_dir.to_owned();
-    let target = run_blocking("iggy-segment-quarantine", move || {
-        for entry in std::fs::read_dir(source)? {
-            let path = entry?.path();
-            let quarantined = path.to_str().is_some_and(|path| {
-                [".log", ".index", STAGING_SUFFIX, ANCHOR_SUFFIX, CHAIN_FILE]
-                    .iter()
-                    .any(|suffix| path.ends_with(suffix))
-            });
-            if quarantined && let Some(name) = path.file_name() {
-                std::fs::rename(&path, Path::new(&target).join(name))?;
-            }
+    let source = Path::new(partition_dir);
+    let mut entries = storage.entries_with_links(source).await?;
+    while let Some(entry) = entries.try_next().await? {
+        let path = source.join(&entry.name);
+        if is_partition_artifact(&path) {
+            storage
+                .rename(&path, &Path::new(&target).join(&entry.name))
+                .await?;
         }
-        Ok(target)
-    })
-    .await?;
+    }
     if let Some(revision) = wal_revision {
         let name = format!("prepares-{revision}");
-        match compio::fs::rename(
-            &Path::new(partition_dir).join(&name),
-            &Path::new(&target).join(&name),
-        )
-        .await
+        match storage
+            .rename(
+                &Path::new(partition_dir).join(&name),
+                &Path::new(&target).join(&name),
+            )
+            .await
         {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2021,10 +2130,10 @@ pub async fn quarantine_partition_files(
     // new dirent there). Without the target-side syncs a crash can leave the
     // moved files linked in neither directory -- only forensics are at stake,
     // but forensics are the whole point of the copies.
-    fsync_dir(&target).await?;
-    fsync_dir(partition_dir).await?;
+    storage.sync_directory(Path::new(&target)).await?;
+    storage.sync_directory(Path::new(partition_dir)).await?;
     if let Some(parent) = Path::new(partition_dir).parent().and_then(Path::to_str) {
-        fsync_dir(parent).await?;
+        storage.sync_directory(Path::new(parent)).await?;
     }
     Ok(target)
 }
@@ -2037,18 +2146,27 @@ pub async fn quarantine_partition_files(
 /// The underlying `std::io::Error`, with the same operator-facing semantics as
 /// [`quarantine_partition_files`].
 pub async fn quarantine_offsets(partition_dir: &str, fenced: &str) -> std::io::Result<()> {
-    match compio::fs::rename(
-        &Path::new(partition_dir).join(OFFSETS_DIR),
-        &Path::new(fenced).join(OFFSETS_DIR),
-    )
-    .await
+    quarantine_offsets_with_storage(&WalStorage::default(), partition_dir, fenced).await
+}
+
+async fn quarantine_offsets_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    fenced: &str,
+) -> std::io::Result<()> {
+    match storage
+        .rename(
+            &Path::new(partition_dir).join(OFFSETS_DIR),
+            &Path::new(fenced).join(OFFSETS_DIR),
+        )
+        .await
     {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
-    fsync_dir(fenced).await?;
-    fsync_dir(partition_dir).await
+    storage.sync_directory(Path::new(fenced)).await?;
+    storage.sync_directory(Path::new(partition_dir)).await
 }
 
 /// Unlink every staging file in `partition_dir` except `keep`.
@@ -2063,22 +2181,33 @@ pub async fn quarantine_offsets(partition_dir: &str, fenced: &str) -> std::io::R
 /// wider filter would unlink every live `.log` and `.index` on the partition --
 /// worst at the reuse scan, which runs at descriptor-accept on a serving
 /// partition.
-pub(crate) async fn sweep_staging_except(partition_dir: &str, keep: HashSet<PathBuf>) {
-    let partition_dir = partition_dir.to_owned();
-    let _: Option<()> = run_blocking("iggy-staging-sweep", move || {
-        for entry in std::fs::read_dir(partition_dir)? {
-            let path = entry?.path();
-            let is_staging = path
-                .to_str()
-                .is_some_and(|path| path.ends_with(STAGING_SUFFIX));
-            if is_staging && !keep.contains(&path) {
-                let _: Option<()> = std::fs::remove_file(path).ok();
-            }
+pub(crate) async fn sweep_staging_except(
+    storage: &WalStorage,
+    partition_dir: &str,
+    keep: HashSet<PathBuf>,
+) {
+    let directory = Path::new(partition_dir);
+    let Ok(mut entries) = storage.entries_with_links(directory).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.try_next().await {
+        let path = directory.join(entry.name);
+        if path
+            .to_str()
+            .is_some_and(|path| path.ends_with(STAGING_SUFFIX))
+            && !keep.contains(&path)
+        {
+            let _: Option<()> = storage.remove_file(&path).await.ok();
         }
-        Ok(())
+    }
+}
+
+pub(crate) fn is_partition_artifact(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        [".log", ".index", STAGING_SUFFIX, ANCHOR_SUFFIX, CHAIN_FILE]
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
     })
-    .await
-    .ok();
 }
 
 fn final_paths(partition_dir: &str, start_offset: u64) -> (String, String) {
@@ -2099,6 +2228,7 @@ const OFFSET_IO_ATTEMPTS: usize = 3;
 const OFFSET_IO_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_millis(10);
 
 pub(crate) async fn retry_offset_mutation<T, E: fmt::Debug, F: Future<Output = Result<T, E>>>(
+    runtime: &dyn crate::ReadRuntime,
     mut operation: impl FnMut() -> F,
 ) -> Result<T, E> {
     for attempt in 1..OFFSET_IO_ATTEMPTS {
@@ -2110,7 +2240,9 @@ pub(crate) async fn retry_offset_mutation<T, E: fmt::Debug, F: Future<Output = R
                     ?error,
                     "offset mutation failed, retrying after backoff"
                 );
-                compio::time::sleep(OFFSET_IO_BACKOFF_BASE * (1 << (attempt - 1))).await;
+                runtime
+                    .sleep(OFFSET_IO_BACKOFF_BASE * (1 << (attempt - 1)))
+                    .await;
             }
         }
     }
@@ -2159,7 +2291,7 @@ pub(crate) struct PendingInstall {
     sweep_untracked_logs: bool,
     drain: Option<crate::PersistenceDrain>,
     synced_files: BTreeSet<PathBuf>,
-    directory_handle: Option<compio::fs::File>,
+    directory_handle: Option<crate::WalFile>,
     offset_dirs_changed: [bool; ConsumerKind::COUNT],
     /// Published with the offsets, replacing the local receipt table.
     retry_table: Option<ClientTable>,
@@ -2255,18 +2387,23 @@ enum InstallFilePhase {
 }
 
 pub(crate) async fn stage_offset_writes(
+    storage: &WalStorage,
+    runtime: &dyn crate::ReadRuntime,
     planned: &[PlannedOffsetWrite],
 ) -> Result<(), PartitionInstallError> {
     for batch in planned.chunks(OFFSET_PERSIST_CONCURRENCY) {
         let writes = batch.iter().map(|write| async move {
             (
                 &write.path,
-                retry_offset_mutation(|| stage_offset_replacement(&write.path, write.value)).await,
+                retry_offset_mutation(runtime, || {
+                    stage_offset_replacement(storage, &write.path, write.value)
+                })
+                .await,
             )
         });
         for (path, result) in futures::future::join_all(writes).await {
             if let Err(source) = result {
-                discard_offset_writes(planned).await;
+                discard_offset_writes(storage, planned).await;
                 return Err(PartitionInstallError::OffsetPersistence {
                     path: path.clone(),
                     source,
@@ -2277,21 +2414,10 @@ pub(crate) async fn stage_offset_writes(
     Ok(())
 }
 
-pub(crate) async fn discard_offset_writes(planned: &[PlannedOffsetWrite]) {
+pub(crate) async fn discard_offset_writes(storage: &WalStorage, planned: &[PlannedOffsetWrite]) {
     for write in planned {
-        discard_offset_replacement(&write.path).await;
+        discard_offset_replacement(storage, &write.path).await;
     }
-}
-
-/// fsync the partition directory so a rename made durable stays durable.
-/// Async so the wait parks the task instead of the whole shard reactor;
-/// every other future on the pump keeps running through it.
-pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
-    compio::fs::File::open(partition_dir)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening directory {partition_dir}"))?
-        .sync_all()
-        .await
 }
 
 /// The requester a donor serves: a voter by its member index, or a learner,
@@ -2406,8 +2532,7 @@ const OFFER_HASH_BUDGET_PER_ROUND_BYTES: u64 = 256 * 1024 * 1024;
 const PREFIX_READ_PIECE_LEN: u64 = 16 * OFFER_HASH_CHUNK_LEN as u64;
 
 /// Feed bytes `[from, to)` of `path` into `hasher`, read in
-/// [`OFFER_HASH_CHUNK_LEN`] chunks with one reactor yield per chunk, appending
-/// each chunk to `sink` when one is given.
+/// [`OFFER_HASH_CHUNK_LEN`] chunks, appending each to `sink` when one is given.
 ///
 /// The single chunked reader for both passes over a segment file: the offer
 /// build's checksum extension (no sink) and the serving side's load + re-verify
@@ -2419,12 +2544,15 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
     to: u64,
     hasher: &mut H,
     mut sink: Option<&mut Vec<u8>>,
-    disk_io: DiskIo,
+    storage: impl Into<WalStorage>,
 ) -> std::io::Result<()> {
     if from >= to {
         return Ok(());
     }
-    let file = DataFile::open(path, disk_io).await?;
+    let file = storage
+        .into()
+        .open_data(Path::new(path), OpenMode::Read)
+        .await?;
     let mut position = from;
     let mut window = ReadWindow::default();
     while position < to {
@@ -2432,7 +2560,7 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
             .unwrap_or(usize::MAX)
             .min(OFFER_HASH_CHUNK_LEN);
         window
-            .read(&file, position, want)
+            .read_segment(&file, position, want)
             .await
             .inspect_err(|error| {
                 tracing::debug!(path, position, to, %error, "reading segment bytes failed");
@@ -2443,13 +2571,17 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
             sink.extend_from_slice(bytes);
         }
         position += want as u64;
+        // The simulated disk can complete every read in the same poll.
+        #[cfg(feature = "simulator")]
+        if position < to && matches!(file, crate::WalFile::Injected(_)) {
+            yield_between_chunks().await;
+        }
     }
     Ok(())
 }
 
 /// Read the first `entry.len` bytes of a served segment file and re-verify them
-/// against the manifest entry, chunked through `hash_segment_range` with one
-/// reactor yield per chunk.
+/// against the manifest entry, chunked through `hash_segment_range`.
 ///
 /// The serving side caches only artifacts that fit one chunk. Larger files
 /// use bounded range reads and are verified by the receiver before install.
@@ -2464,7 +2596,7 @@ pub(crate) async fn hash_segment_range<H: ChunkHasher + ?Sized>(
 pub async fn load_verified_segment_artifact(
     log_path: &str,
     entry: &consensus::StateArtifact,
-    disk_io: DiskIo,
+    storage: impl Into<WalStorage>,
 ) -> Result<Vec<u8>, SegmentLoadError> {
     let mut hasher = StateArtifactHasher::new();
     #[expect(
@@ -2479,7 +2611,7 @@ pub async fn load_verified_segment_artifact(
         entry.len,
         &mut hasher,
         Some(&mut bytes),
-        disk_io,
+        storage,
     )
     .await
     .map_err(SegmentLoadError::classify)?;
@@ -2500,12 +2632,14 @@ pub async fn load_segment_chunk(
     log_path: &str,
     offset: u64,
     len: usize,
-    disk_io: DiskIo,
+    storage: impl Into<WalStorage>,
 ) -> Result<Vec<u8>, SegmentLoadError> {
-    let file = DataFile::open(log_path, disk_io)
+    let file = storage
+        .into()
+        .open_data(Path::new(log_path), OpenMode::Read)
         .await
         .map_err(SegmentLoadError::classify)?;
-    file.read_vec(offset, len)
+    file.read(offset, len)
         .await
         .map_err(SegmentLoadError::classify)
 }
@@ -2520,8 +2654,9 @@ pub(crate) async fn read_segment_prefix(
     len: u64,
     placed: bool,
     cancelled: &Cell<bool>,
-    disk_io: DiskIo,
+    storage: impl Into<WalStorage>,
 ) -> std::io::Result<(Vec<u8>, SeededPrefix)> {
+    let storage = storage.into();
     let capacity = usize::try_from(entry.len).map_err(std::io::Error::other)?;
     let mut bytes = Vec::with_capacity(capacity);
     let mut hasher = Box::<StateArtifactHasher>::default();
@@ -2537,13 +2672,15 @@ pub(crate) async fn read_segment_prefix(
             break;
         }
         let end = len.min(position.saturating_add(PREFIX_READ_PIECE_LEN));
+        #[cfg(feature = "simulator")]
+        let storage = storage.clone();
         hash_segment_range(
             log_path,
             position,
             end,
             &mut hasher,
             Some(&mut bytes),
-            disk_io,
+            storage,
         )
         .await?;
         position = end;
@@ -2594,6 +2731,7 @@ const fn segment_spill_stopped() -> Result<SpilledSegment, SpillError> {
 }
 
 struct SegmentSpillJob {
+    storage: WalStorage,
     disk_io: DiskIo,
     /// Whether the segment may hold placed batches, see [`SegmentWalk`].
     placed: bool,
@@ -2609,6 +2747,7 @@ impl SegmentSpillJob {
             return Err(SpillError::Cancelled);
         }
         let Self {
+            storage,
             disk_io,
             placed,
             partition_dir,
@@ -2651,7 +2790,7 @@ impl SegmentSpillJob {
         let index_size = index_bytes.len() as u64;
         // Two writes, not a loop: each moves its buffer into compio's
         // owned-buffer API, so a segment-sized payload is never copied.
-        write_staging_file(&log_staging, bytes, disk_io)
+        write_staging_file(&storage, &log_staging, bytes, disk_io)
             .await
             .map_err(|source| SpillError::StagingIo {
                 path: log_staging.clone(),
@@ -2660,13 +2799,14 @@ impl SegmentSpillJob {
         if cancelled.get() {
             return Err(SpillError::Cancelled);
         }
-        write_staging_file(&index_staging, index_bytes, DiskIo::Buffered)
+        write_staging_file(&storage, &index_staging, index_bytes, DiskIo::Buffered)
             .await
             .map_err(|source| SpillError::StagingIo {
                 path: index_staging.clone(),
                 source,
             })?;
-        fsync_dir(&partition_dir)
+        storage
+            .sync_directory(Path::new(&partition_dir))
             .await
             .map_err(|source| SpillError::StagingIo {
                 path: PathBuf::from(&partition_dir),
@@ -2695,7 +2835,7 @@ impl SegmentSpillJob {
 /// A reuse scan that a detached task runs. It holds no partition state, so
 /// the pump runs while it does.
 struct ReuseScanJob {
-    disk_io: DiskIo,
+    storage: WalStorage,
     /// Whether the segments may hold placed batches, see [`SegmentWalk`].
     placed: bool,
     partition_dir: String,
@@ -2724,12 +2864,12 @@ impl ReuseScanJob {
                 .filter(|meta| (meta.size, meta.checksum) == (entry.len, entry.checksum));
             let meta = if let Some(meta) = memoized
                 && matches!(
-                    compio::fs::metadata(&meta.log_staging).await,
-                    Ok(metadata) if metadata.len() == meta.size
+                    self.storage.metadata(&meta.log_staging).await,
+                    Ok(metadata) if metadata.length == meta.size
                 )
                 && matches!(
-                    compio::fs::metadata(&meta.index_staging).await,
-                    Ok(metadata) if metadata.len() == meta.index_size
+                    self.storage.metadata(&meta.index_staging).await,
+                    Ok(metadata) if metadata.length == meta.index_size
                 ) {
                 Some(meta)
             } else {
@@ -2747,7 +2887,13 @@ impl ReuseScanJob {
         // the per-adopt filter above no longer sees a durability failure, and
         // an undurable sidecar handed to the install is a missing rename
         // source after a crash.
-        if !reused.is_empty() && fsync_dir(&self.partition_dir).await.is_err() {
+        if !reused.is_empty()
+            && self
+                .storage
+                .sync_directory(Path::new(&self.partition_dir))
+                .await
+                .is_err()
+        {
             reused.clear();
             matched_paths.clear();
         }
@@ -2755,7 +2901,12 @@ impl ReuseScanJob {
         // that it did not reach.
         if complete {
             // Sweep strays: anything staged that no adopted meta claims.
-            sweep_staging_except(&self.partition_dir, matched_paths.into_iter().collect()).await;
+            sweep_staging_except(
+                &self.storage,
+                &self.partition_dir,
+                matched_paths.into_iter().collect(),
+            )
+            .await;
             self.memoized.clear();
         }
         ReuseScanned {
@@ -2778,17 +2929,23 @@ impl ReuseScanJob {
                     entry,
                     self.namespace_raw,
                     self.placed,
-                    self.disk_io,
+                    &self.storage,
                 )
                 .await
         {
             return Some(meta);
         }
         let (log_staging, _) = staging_paths(&self.partition_dir, entry.frontier);
-        let bytes = read_reusable_segment(&log_staging, entry, self.disk_io).await?;
-        adopt_staged_segment(&self.partition_dir, entry, &bytes, self.placed)
-            .await
-            .ok()
+        let bytes = read_reusable_segment(&log_staging, entry, &self.storage).await?;
+        adopt_staged_segment(
+            &self.storage,
+            &self.partition_dir,
+            entry,
+            &bytes,
+            self.placed,
+        )
+        .await
+        .ok()
     }
 }
 
@@ -2811,13 +2968,16 @@ impl HeldSegment {
         entry: &consensus::StateArtifact,
         namespace_raw: u64,
         placed: bool,
-        disk_io: DiskIo,
+        storage: &WalStorage,
     ) -> Option<StagedSegmentMeta> {
-        let log_metadata = compio::fs::metadata(&self.log_path).await.ok()?;
-        let bytes = read_reusable_segment(Path::new(&self.log_path), entry, disk_io).await?;
+        let log_metadata = storage.metadata(Path::new(&self.log_path)).await.ok()?;
+        let bytes = read_reusable_segment(Path::new(&self.log_path), entry, storage).await?;
         let (log_staging, _) = staging_paths(partition_dir, entry.frontier);
-        if !names_file_of(&log_metadata, &log_staging).await
-            && let Err(error) = link_durably(Path::new(&self.log_path), &log_staging).await
+        if !storage
+            .metadata(&log_staging)
+            .await
+            .is_ok_and(|staged| log_metadata.same_file(&staged))
+            && let Err(error) = link_durably(storage, Path::new(&self.log_path), &log_staging).await
         {
             tracing::warn!(
                 %error,
@@ -2827,7 +2987,7 @@ impl HeldSegment {
             );
             return None;
         }
-        let mut meta = adopt_staged_segment(partition_dir, entry, &bytes, placed)
+        let mut meta = adopt_staged_segment(storage, partition_dir, entry, &bytes, placed)
             .await
             .ok()?;
         meta.linked = true;
@@ -2847,6 +3007,7 @@ impl HeldSegment {
 /// No directory fsync here: every sidecar lands in the same directory, so
 /// the caller fsyncs ONCE after its loop instead of once per adoption.
 async fn adopt_staged_segment(
+    storage: &WalStorage,
     partition_dir: &str,
     entry: &consensus::StateArtifact,
     bytes: &[u8],
@@ -2857,7 +3018,7 @@ async fn adopt_staged_segment(
         .map_err(SpillError::Walk)?;
     let (log_staging, index_staging) = staging_paths(partition_dir, entry.frontier);
     let index_size = index_bytes.len() as u64;
-    write_staging_file(&index_staging, index_bytes, DiskIo::Buffered)
+    write_staging_file(storage, &index_staging, index_bytes, DiskIo::Buffered)
         .await
         .map_err(|source| SpillError::StagingIo {
             path: index_staging.clone(),
@@ -2945,9 +3106,9 @@ impl std::error::Error for SegmentLoadError {}
 async fn read_reusable_segment(
     path: &Path,
     entry: &consensus::StateArtifact,
-    disk_io: DiskIo,
+    storage: &WalStorage,
 ) -> Option<Frozen<BLOCK_SIZE>> {
-    let file = DataFile::open(path, disk_io).await.ok()?;
+    let file = storage.open_data(path, OpenMode::Read).await.ok()?;
     if file.length().await.ok()? != entry.len {
         return None;
     }
@@ -2990,7 +3151,7 @@ pub(crate) async fn hash_yielding<'a, H: ChunkHasher + ?Sized>(
             bytes = rest;
             remaining -= chunk.len();
             if remaining == 0 {
-                yield_to_reactor().await;
+                yield_between_chunks().await;
                 remaining = OFFER_HASH_CHUNK_LEN;
             }
         }
@@ -3050,28 +3211,49 @@ fn retry_checkpoint_bytes(
     bytes
 }
 
-/// Write `payload` to a new file at `path`. A staging name can be a hard link
-/// to a live segment that the reuse scan linked. Writing through that name in
-/// place changes the live segment, so the old name goes first.
-async fn write_staging_file(path: &Path, payload: Vec<u8>, disk_io: DiskIo) -> std::io::Result<()> {
-    let len = payload.len() as u64;
-    remove_if_present(path).await?;
-    let mut file = compio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await
-        .note_descriptor_exhaustion(|| format!("creating {}", path.display()))?;
-    let charge = DISK_USAGE.charge(len);
-    let (result, _) = file.write_all_at(payload, 0).await.into();
-    drop(charge);
-    result?;
-    file.sync_data().await?;
-    disk_io.drop_cached(&file).await
+/// A retry can read the entire payload from the page cache after a failed
+/// sync. Publish only synced files and never write through a staged hard link.
+async fn write_staging_file(
+    storage: &WalStorage,
+    path: &Path,
+    payload: Vec<u8>,
+    disk_io: DiskIo,
+) -> std::io::Result<()> {
+    let scratch = path.with_extension(SPILL_SCRATCH_EXTENSION);
+    write_scratch_file(storage, &scratch, payload, disk_io).await?;
+    storage.rename(&scratch, path).await
 }
 
-async fn remove_if_present(path: &Path) -> std::io::Result<()> {
-    match compio::fs::remove_file(path).await {
+async fn write_scratch_file(
+    storage: &WalStorage,
+    scratch: &Path,
+    payload: Vec<u8>,
+    disk_io: DiskIo,
+) -> std::io::Result<()> {
+    remove_if_present(storage, scratch).await?;
+    let mut file = storage.open(scratch, OpenMode::CreateNewWriteOnly).await?;
+    let charge = DISK_USAGE.charge(payload.len() as u64);
+    file.write(0, payload).await?;
+    drop(charge);
+    file.sync().await?;
+    if disk_io == DiskIo::Direct {
+        file.evict_after_sync().await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn remove_if_present(storage: &WalStorage, path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    let result = if !is_injected(storage)
+        && let Some(unlink) = path.to_str().and_then(crate::io::test_file_op::held_unlink)
+    {
+        unlink.await
+    } else {
+        storage.remove_file(path).await
+    };
+    #[cfg(not(test))]
+    let result = storage.remove_file(path).await;
+    match result {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -3082,41 +3264,25 @@ async fn remove_if_present(path: &Path) -> std::io::Result<()> {
 /// the staged copy that `staged` held. A rename does nothing when both names
 /// are links to one file, so the caller must not link a file that `staged`
 /// already names.
-async fn link_durably(live: &Path, staged: &Path) -> std::io::Result<()> {
+async fn link_durably(storage: &WalStorage, live: &Path, staged: &Path) -> std::io::Result<()> {
     let scratch = staged.with_extension(LINK_SCRATCH_EXTENSION);
     let linked = async {
-        remove_if_present(&scratch).await?;
-        compio::fs::hard_link(live, &scratch).await?;
-        compio::fs::File::open(&scratch)
+        remove_if_present(storage, &scratch).await?;
+        storage.hard_link(live, &scratch).await?;
+        storage
+            .open(&scratch, OpenMode::Read)
             .await
             .note_descriptor_exhaustion(|| format!("opening {}", scratch.display()))?
-            .sync_data()
+            .sync()
             .await?;
-        compio::fs::rename(&scratch, staged).await
+        storage.rename(&scratch, staged).await
     }
     .await;
     if linked.is_err() {
         // A later sweep of the staging names removes a name that this cannot.
-        let _: Option<()> = compio::fs::remove_file(&scratch).await.ok();
+        let _: Option<()> = storage.remove_file(&scratch).await.ok();
     }
     linked
-}
-
-/// Whether `staged` names the file that `live` describes. A link takes its
-/// staging name only once its data is durable, so a scan that finds one
-/// there keeps it without another link or sync.
-#[cfg(unix)]
-async fn names_file_of(live: &compio::fs::Metadata, staged: &Path) -> bool {
-    compio::fs::metadata(staged)
-        .await
-        .is_ok_and(|staged| staged.dev() == live.dev() && staged.ino() == live.ino())
-}
-
-/// Without inode numbers no scan can prove an earlier link, so each one
-/// links again.
-#[cfg(not(unix))]
-async fn names_file_of(_live: &compio::fs::Metadata, _staged: &Path) -> bool {
-    false
 }
 
 #[cfg(test)]

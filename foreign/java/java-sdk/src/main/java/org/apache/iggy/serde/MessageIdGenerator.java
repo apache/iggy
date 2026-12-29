@@ -19,9 +19,13 @@
 
 package org.apache.iggy.serde;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.util.internal.PlatformDependent;
+
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 
@@ -37,25 +41,61 @@ import java.security.SecureRandom;
  */
 final class MessageIdGenerator {
 
-    /** Constant plaintext encrypted to read a block of keystream; never mutated. */
-    private static final byte[] PLAINTEXT = new byte[16];
+    private static final int ID_BYTES = 16;
+    private static final byte[] PLAINTEXT = new byte[256 * ID_BYTES];
 
     /** Draws each thread's key and IV once, from a cryptographic source. */
     private static final SecureRandom SEEDER = new SecureRandom();
 
-    private static final ThreadLocal<Cipher> KEYSTREAM = ThreadLocal.withInitial(MessageIdGenerator::newKeystream);
+    private static final ThreadLocal<MessageIdGenerator> GENERATOR = ThreadLocal.withInitial(MessageIdGenerator::new);
+
+    private final Cipher keystream = newKeystream();
+    private final byte[] ids = new byte[PLAINTEXT.length];
+    private int next = ids.length;
 
     private MessageIdGenerator() {}
 
-    /** Returns a fresh 16-byte id from the calling thread's keystream. */
-    static byte[] mint() {
-        byte[] minted = new byte[16];
-        try {
-            KEYSTREAM.get().update(PLAINTEXT, 0, 16, minted);
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("failed to mint a message id", e);
+    static MessageIdGenerator current() {
+        return GENERATOR.get();
+    }
+
+    static void writeTo(ByteBuf out) {
+        GENERATOR.get().writeNext(out);
+    }
+
+    void writeNext(ByteBuf out) {
+        if (next == ids.length) {
+            refill();
         }
-        return minted;
+        out.writeBytes(ids, next, ID_BYTES);
+        next += ID_BYTES;
+    }
+
+    void writeNext(ByteBuffer out) {
+        if (next == ids.length) {
+            refill();
+        }
+        out.put(ids, next, ID_BYTES);
+        next += ID_BYTES;
+    }
+
+    void writeNext(long address) {
+        if (next == ids.length) {
+            refill();
+        }
+        PlatformDependent.copyMemory(ids, next, address, ID_BYTES);
+        next += ID_BYTES;
+    }
+
+    private void refill() {
+        try {
+            if (keystream.update(PLAINTEXT, 0, PLAINTEXT.length, ids) != ids.length) {
+                throw new IllegalStateException("incomplete message ids");
+            }
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("failed to mint message ids", e);
+        }
+        next = 0;
     }
 
     private static Cipher newKeystream() {

@@ -93,3 +93,18 @@ extension IggyClient {
         return try await sendMessages(streamID: streamID, topicID: topicID, partitioning: partitioning, messages: &batch)
     }
 }
+
+func signedInClient(_ server: FakeVSRServer, logger: Logger = testLogger, requestTimeout: Duration = .seconds(10)) async throws -> IggyClient {
+    var configuration = ClientConfiguration(address: server.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
+    configuration.reconnection = ReconnectionOptions(maxRetries: nil, interval: .milliseconds(20), reestablishAfter: .zero)
+    configuration.requestTimeout = requestTimeout
+    configuration.connectTimeout = .seconds(2)
+    configuration.heartbeatInterval = .seconds(60)
+    let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: logger)
+    try await client.connect()
+    return client
+}
+
+func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
+    await server.requests.filter { $0.code == code.rawValue }
+}

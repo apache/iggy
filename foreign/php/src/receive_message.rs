@@ -129,9 +129,12 @@ impl ReceiveMessage {
     /// of its partition.
     ///
     /// It keeps the partition incarnation and owner that delivered the message, so a commit
-    /// after the partition was recreated or changed owner is refused instead of landing on
-    /// the newer partition. Only the reader or the consumer that delivered the message accepts
-    /// it in `commit()`.
+    /// after the partition was recreated is refused instead of landing on the newer partition.
+    /// If the consumer group owner changed while the partition stayed assigned, `commit()` checks
+    /// the server's stored offset against this reader or consumer's own progress and retries under
+    /// the installed owner only when the offset is consistent; conflicting progress ends the
+    /// assignment and fails with `ConsumerGroupPartitionNotOwned` (5009). Only the reader or the
+    /// consumer that delivered the message accepts it in `commit()`.
     pub fn checkpoint(&self) -> Checkpoint {
         self.checkpoint.into()
     }

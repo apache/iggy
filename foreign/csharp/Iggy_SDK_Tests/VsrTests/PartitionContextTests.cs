@@ -404,6 +404,56 @@ public sealed class PartitionContextTests
     }
 
     [Fact]
+    public async Task given_an_open_write_when_topic_recreated_should_refresh_route_and_succeed()
+    {
+        const ulong DeleteCommit = 50;
+        var incarnation = 17ul;
+        var sentIncarnation = 0ul;
+        using var node = new MockNode();
+        node.Serve(request =>
+        {
+            if (request.Operation == (byte)VsrOperation.DeleteTopic)
+            {
+                Volatile.Write(ref incarnation, 29ul);
+                var reply = Reply(request.Operation, new byte[4]);
+                BinaryPrimitives.WriteUInt64LittleEndian(reply.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), DeleteCommit);
+                return reply;
+            }
+            if (request.Code == CommandCodes.GET_PARTITION_ROUTE_CODE)
+            {
+                var inc = Volatile.Read(ref incarnation);
+                var op = inc == 17ul ? 1ul : DeleteCommit + 1;
+                return RouteReply(request, new PartitionContext(inc, 0, op), 0);
+            }
+            if (request.Operation == (byte)VsrOperation.SendMessages)
+            {
+                if (Volatile.Read(ref incarnation) == 17ul)
+                {
+                    return Reply(request.Operation, [], VsrError.TRANSIENT_NOT_COMMITTED);
+                }
+                Volatile.Write(ref sentIncarnation, request.Context.Incarnation);
+                return Reply(request.Operation, new byte[4]);
+            }
+            return Standalone(node, request);
+        });
+        using var client = new TcpMessageStream(Configuration(node), NullLoggerFactory.Instance);
+        await SignInAsync(client);
+
+        using var shortSend = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() =>
+            client.SendMessagesAsync(Identifier.Numeric(1), Identifier.Numeric(2), Partitioning.PartitionId(0),
+                new Message(Guid.NewGuid(), "first"u8.ToArray()), shortSend.Token));
+
+        await client.DeleteTopicAsync(Identifier.Numeric(1), Identifier.Numeric(2),
+            TestContext.Current.CancellationToken);
+
+        var routesBeforeSecondSend = node.Requests(CommandCodes.GET_PARTITION_ROUTE_CODE);
+        await SendAsync(client, 0);
+        Assert.Equal(29ul, Volatile.Read(ref sentIncarnation));
+        Assert.Equal(routesBeforeSecondSend + 1, node.Requests(CommandCodes.GET_PARTITION_ROUTE_CODE));
+    }
+
+    [Fact]
     public async Task given_repeated_history_refusals_when_sending_should_refresh_only_once()
     {
         using var node = new MockNode();
