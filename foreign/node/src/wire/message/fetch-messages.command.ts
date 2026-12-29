@@ -22,7 +22,6 @@ import { wrapCommand } from '../command.utils.js';
 import { DeserializeError, responseError } from '../error.utils.js';
 import type { ResponseError } from '../error.utils.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
-import { uint8ToBuf } from '../number.utils.js';
 import type { Consumer } from '../offset/offset.utils.js';
 import {
   EMPTY_PARTITION_CONTEXT, PARTITION_CONTEXT_SIZE, deserializePartitionContext, type PartitionContext
@@ -181,34 +180,42 @@ export const FETCH_MESSAGES = {
         new Set(targets.map(({ partitionId }) => partitionId)).size !== targets.length ||
         targets.some(({ pollingStrategy }) => !FETCH_STRATEGY_KINDS.has(pollingStrategy.kind)))
       throw responseError(command, INVALID_COMMAND);
-    const fields = Buffer.allocUnsafe(FETCH_MESSAGES_FIELDS_SIZE);
-    fields.writeBigUInt64LE(BigInt(maxWait) * US_PER_MS, FETCH_MESSAGES_FIELD.wait);
-    fields.writeBigUInt64LE(BigInt(requestTimeout) * US_PER_MS, FETCH_MESSAGES_FIELD.requestTimeout);
-    fields.writeUInt32LE(minCount, FETCH_MESSAGES_FIELD.minCount);
-    fields.writeUInt32LE(count, FETCH_MESSAGES_FIELD.count);
-    fields.writeUInt32LE(maxBytes, FETCH_MESSAGES_FIELD.maxBytes);
-    fields.writeUInt8(autocommit ? 1 : 0, FETCH_MESSAGES_FIELD.autoCommit);
-    fields.writeUInt32LE(targets.length, FETCH_MESSAGES_FIELD.targetsCount);
-    const body = Buffer.allocUnsafe(targets.length * FETCH_TARGET_SIZE);
-    targets.forEach(({ partitionId, pollingStrategy, context = EMPTY_PARTITION_CONTEXT }, index) => {
-      const position = index * FETCH_TARGET_SIZE;
-      body.writeUInt32LE(partitionId, position + FETCH_TARGET_FIELD.partitionId);
-      body.writeUInt8(pollingStrategy.kind, position + FETCH_TARGET_FIELD.kind);
-      body.writeBigUInt64LE(pollingStrategy.value, position + FETCH_TARGET_FIELD.value);
+    const consumerId = serializeIdentifier(consumer.id);
+    const stream = serializeIdentifier(streamId);
+    const topic = serializeIdentifier(topicId);
+    const totalSize = 1 + consumerId.length + stream.length + topic.length +
+      FETCH_MESSAGES_FIELDS_SIZE + targets.length * FETCH_TARGET_SIZE;
+    const out = Buffer.allocUnsafe(totalSize);
+    let pos = 0;
+    out.writeUInt8(consumer.kind, pos);
+    pos += 1;
+    consumerId.copy(out, pos);
+    pos += consumerId.length;
+    stream.copy(out, pos);
+    pos += stream.length;
+    topic.copy(out, pos);
+    pos += topic.length;
+    out.writeBigUInt64LE(BigInt(maxWait) * US_PER_MS, pos + FETCH_MESSAGES_FIELD.wait);
+    out.writeBigUInt64LE(BigInt(requestTimeout) * US_PER_MS, pos + FETCH_MESSAGES_FIELD.requestTimeout);
+    out.writeUInt32LE(minCount, pos + FETCH_MESSAGES_FIELD.minCount);
+    out.writeUInt32LE(count, pos + FETCH_MESSAGES_FIELD.count);
+    out.writeUInt32LE(maxBytes, pos + FETCH_MESSAGES_FIELD.maxBytes);
+    out.writeUInt8(autocommit ? 1 : 0, pos + FETCH_MESSAGES_FIELD.autoCommit);
+    out.writeUInt32LE(targets.length, pos + FETCH_MESSAGES_FIELD.targetsCount);
+    pos += FETCH_MESSAGES_FIELDS_SIZE;
+    for (let index = 0; index < targets.length; index += 1) {
+      const { partitionId, pollingStrategy, context = EMPTY_PARTITION_CONTEXT } = targets[index];
+      const targetPos = pos + index * FETCH_TARGET_SIZE;
+      out.writeUInt32LE(partitionId, targetPos + FETCH_TARGET_FIELD.partitionId);
+      out.writeUInt8(pollingStrategy.kind, targetPos + FETCH_TARGET_FIELD.kind);
+      out.writeBigUInt64LE(pollingStrategy.value, targetPos + FETCH_TARGET_FIELD.value);
       // The server serves a partition only the bytes that it knows the
       // partition holds, so a smaller limit would only split its batches.
-      body.writeUInt32LE(maxBytes, position + FETCH_TARGET_FIELD.maxBytes);
-      body.writeBigUInt64LE(context.incarnation, position + FETCH_TARGET_FIELD.incarnation);
-      body.writeBigUInt64LE(context.ownerGeneration, position + FETCH_TARGET_FIELD.ownerGeneration);
-    });
-    return Buffer.concat([
-      uint8ToBuf(consumer.kind),
-      serializeIdentifier(consumer.id),
-      serializeIdentifier(streamId),
-      serializeIdentifier(topicId),
-      fields,
-      body
-    ]);
+      out.writeUInt32LE(maxBytes, targetPos + FETCH_TARGET_FIELD.maxBytes);
+      out.writeBigUInt64LE(context.incarnation, targetPos + FETCH_TARGET_FIELD.incarnation);
+      out.writeBigUInt64LE(context.ownerGeneration, targetPos + FETCH_TARGET_FIELD.ownerGeneration);
+    }
+    return out;
   },
 
   deserialize: ({ data, fetchProgress }: CommandResponse): FetchMessagesSection[] => {
@@ -260,7 +267,7 @@ export const fetchSectionError = ({ partitionId, status, progressError }: FetchM
 export const decodeFetchSection = (section: FetchMessagesSection): PollMessagesResponse => {
   if (section.status !== STATUS_OK)
     throw fetchSectionError(section);
-  const messages = deserializeMessages(section.records);
+  const messages = deserializeMessages(section.records, 0, section.messagesCount);
   if (messages.length !== section.messagesCount)
     throw new DeserializeError('fetch section count does not match its messages', { record: section.records });
   return {

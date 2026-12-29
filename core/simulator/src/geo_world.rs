@@ -42,7 +42,7 @@ use server_common::sharding::IggyNamespace;
 use crate::Simulator;
 use crate::bucket::{BucketFaults, ClusterId, SimBucket};
 use crate::client::SimClient;
-use crate::geo::SimGeo;
+use crate::geo::{PositionsPace, SimGeo};
 use crate::packet::PacketSimulatorOptions;
 
 /// The origin names of the clusters, by cluster index.
@@ -78,6 +78,9 @@ pub struct GeoWorldOptions {
     /// `deleted_at` with its own clock, so a skew moves when it retires a
     /// shadow.
     pub clock_skews_micros: [i64; 2],
+    /// How the nodes exchange the positions of consumers, `None` when they
+    /// exchange none.
+    pub positions: Option<PositionsPace>,
     /// The network of each cluster, by cluster index. The world fills in the
     /// node count, the client count and the seed.
     pub networks: [PacketSimulatorOptions; 2],
@@ -99,6 +102,7 @@ impl GeoWorldOptions {
                 .tombstone_grace
                 .get_duration(),
             clock_skews_micros: [0, 0],
+            positions: None,
             networks: [
                 PacketSimulatorOptions::default(),
                 PacketSimulatorOptions::default(),
@@ -193,6 +197,9 @@ impl GeoWorld {
                     if peer != index {
                         geo = geo.with_peer(ORIGINS[peer], bucket.clone());
                     }
+                }
+                if let Some(pace) = options.positions {
+                    geo = geo.with_positions(pace);
                 }
                 sim.set_clock_skew_micros(options.clock_skews_micros[index]);
                 sim.enable_geo(geo);

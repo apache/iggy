@@ -71,7 +71,7 @@ const EDGE_12_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_e
 const EDGE_13_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
 const EDGE_14_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_14_wire_20_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
 const EDGE_15_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_16_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks";
+const EDGE_16_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks";
 /// The test that restarts one stopped history through revision 17 on the candidate.
 pub const CANDIDATE_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_through_revision_17_when_restarting_on_the_candidate_should_keep_every_record";
 const EDGE_4_CANDIDATE_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_19_wire_29_should_reopen_all_three_disks";
@@ -185,6 +185,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         migrating(EDGE_16_SERVER_RELEASE, 23, v0_12_7, 29, 30, 12),
         migrating(EDGE_16_SERVER_RELEASE, 26, v0_12_7, 29, 30, 12),
         migrating(EDGE_17_SERVER_RELEASE, 27, v0_12_7, 29, 30, 12),
+        migrating(EDGE_17_SERVER_RELEASE, 28, v0_12_7, 29, 30, 12),
     ]
     .into_iter()
     .collect()
@@ -295,7 +296,7 @@ fn migration_restarts() -> Result<Vec<MigrationStep>, MatrixError> {
     }
     steps.push(coordinated_restart(
         ReleaseKey::parse(EDGE_16_SERVER_RELEASE, 22)?,
-        ReleaseKey::parse(EDGE_17_SERVER_RELEASE, 27)?,
+        ReleaseKey::parse(EDGE_17_SERVER_RELEASE, 28)?,
         1,
         &[EDGE_16_RESTART_EVIDENCE],
     ));

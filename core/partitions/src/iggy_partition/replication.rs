@@ -1078,6 +1078,7 @@ where
             mutation,
             auto_commit,
             owner_generation,
+            geo_effects,
         } = pending;
         let write_lock = self.write_lock.clone();
         let _guard = write_lock.lock().await;
@@ -1112,6 +1113,7 @@ where
         };
         if let Some(staged) = self.pending_consumer_offset_commits.get_mut(&header.op) {
             staged.owner_generation = owner_generation;
+            staged.geo_effects = geo_effects;
         }
 
         debug!(

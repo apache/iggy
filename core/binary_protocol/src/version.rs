@@ -303,6 +303,10 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// stamps on local sends. Earlier replicas write a zero body seal for message
 /// batches and cannot replay the new sealed entries.
 ///
+/// Revision 28 marks `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS` with bit 15 of the row count. Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is full. New notes preserve peer resets on first bind and support `GeoNote::Forget`. New adoptions refuse new holders at capacity. Replicas prefix offset prepares with `0xff` so only new stores clear stale bases and only new deletes reset adopted positions at commit. Unmarked operations replay under their original rules.
+///
+/// Forgotten records use `GeoPositions` snapshot version 3, `IGGYPOS3` objects and `GetGeoPositions` kinds 3 and 4. Origin recovery plans with positions use `IGGYRPL2`.
+///
 /// Revision 29 lets a `FOLLOW_PEER_MANIFEST` command (kind 7) of a shadow
 /// partition name the cluster that wrote the peer manifest it leads to, in
 /// flag bit 3 and 16 bytes after its header, and drop segments from the end

@@ -52,8 +52,8 @@ if [[ "$partition" != storage ]]; then
   revision_edge_14=787383138138317c2b5e7537185d75ca6f46a849
   revision_edge_15=9d555553255a02dcf71cb7871c9f54550afb1eba
   revision_edge_16=00424b3f0cfe1ebfa627d75fc170325dfc63a8ee
-  # Edge.17 has no release tag yet; pin the master build that introduced wire 27.
-  revision_edge_17=022582c37611bdb035d335f9d05d6f7a67cf325d
+  # Edge.17 has no release tag yet; pin the master build that introduced wire 28.
+  revision_edge_17=8b65ad304f91b8b042f989be73288abc284fdd7e
   for edge in 11 12 13 14 15 16; do
     tag="refs/tags/server-0.10.1-edge.$edge"
     pin="revision_edge_$edge"
@@ -456,7 +456,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 21 "$revision_edge_15" edge15
   build_historical 22 "$revision_edge_16" edge16
   build_historical 23 "$revision_23"
-  build_historical 27 "$revision_edge_17" edge17
+  build_historical 28 "$revision_edge_17" edge17
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -669,8 +669,8 @@ candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 
 use_pair edge10 candidate
 candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 select_build OLD edge16 22
-select_build NEW edge17 27
-candidate_case 'Edge.16 wire 22 to edge.17 wire 27 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
+select_build NEW edge17 28
+candidate_case 'Edge.16 wire 22 to edge.17 wire 28 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
 # The regular Rust CI runs SAME_BUILD_RESTART_EVIDENCE through the upgrade supervisor.
 use_pair candidate candidate-copy
 candidate_case 'Candidate preflight and restart of its own stopped voters' "$stopped_voters" ignored evidence
@@ -687,4 +687,4 @@ if [[ $evidence_cases != 29 ]]; then
   echo "Incomplete upgrade evidence: $evidence_cases of 29 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, nine on the wire 29 candidate, published edge.16 on wire 27 and separate release chains to wire 23 and the candidate).'
+report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, nine on the wire 29 candidate, published edge.16 on wire 28 and separate release chains to wire 23 and the candidate).'
