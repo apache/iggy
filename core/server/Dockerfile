@@ -46,9 +46,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=web-ui-cargo-registry
     NO_DOWNLOADS=1 ./scripts/build-web-ui.sh
 
 # ── from-source path ─────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS rust-alpine
 WORKDIR /app
-RUN apk add --no-cache musl-dev pkgconfig
+
+FROM --platform=$BUILDPLATFORM rust-alpine AS chef
+RUN apk add --no-cache musl-dev pkgconfig && \
+    cargo install cargo-chef --version '=0.1.79' --locked
 
 FROM --platform=$BUILDPLATFORM chef AS planner
 COPY . .
@@ -145,7 +148,7 @@ RUN chmod +x /out/iggy-server /out/iggy
 # reflects what is statically linked into the image. iggy-server embeds
 # the compiled web UI (see core/server/build.rs), so the manifest must
 # also enumerate the web UI crates.
-FROM --platform=$BUILDPLATFORM chef AS license-gen
+FROM --platform=$BUILDPLATFORM rust-alpine AS license-gen
 RUN apk add --no-cache bash curl tar
 COPY . .
 RUN TARGET="$(uname -m)-unknown-linux-musl" && \
