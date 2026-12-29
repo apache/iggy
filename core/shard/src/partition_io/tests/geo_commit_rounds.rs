@@ -18,13 +18,15 @@
 //! The rounds that answer the offset stores of a geo topic, on a node that
 //! keeps its partitions off shard 0.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::geo_commits::{GROUP, STORED_OFFSET, group_store};
 use super::object_deletes::layout;
 use super::segment_uploads::{namespace, pumped};
 use super::*;
 use crate::geo_commits::COMMIT_HOLD_TIMEOUT;
 use crate::geo_link_positions::LinkPositions;
-use crate::geo_positions::GeoPositionSettings;
+use crate::geo_positions::{GeoPositionSettings, GeoPositionsReport};
 use crate::shards_table::PartitionShards;
 use crate::{ShardMesh, shard_mesh_channels};
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
@@ -32,7 +34,8 @@ use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest
 use iggy_binary_protocol::{AckLevel, ConsumerGroupOwner, WireConsumer, WireIdentifier};
 use iggy_common::{ConsumerKind, GeoMode, TopicType};
 use iggy_object_store::{
-    InlineTierExecutor, MemoryStore, ObjectStore, PositionHolder, PositionValue, PositionsObject,
+    GeoLog, GeoPosition, InlineTierExecutor, MemoryStore, ObjectStore, PositionHolder,
+    PositionValue, PositionsKey, PositionsObject,
 };
 use metadata::stm::consumer_group::ConsumerGroup;
 use partitions::{ExecutorTopicObjects, TopicObjects};
@@ -340,6 +343,66 @@ async fn stored_position(stored: &StoredPositions) -> Option<PositionValue> {
         .map(|position| position.value)
 }
 
+/// Shard 0 of the node of [`three_shard_node`], built on the inboxes that
+/// the mesh kept for it.
+fn shard_zero_of(
+    (senders, inboxes, reply_inboxes): &mut ShardMesh,
+    stored: &Rc<StoredPositions>,
+) -> IoTestShard {
+    node_shard(
+        0,
+        false,
+        senders,
+        inboxes[0].take().expect("shard 0 inbox"),
+        reply_inboxes[0].take().expect("shard 0 reply inbox"),
+        stored,
+    )
+}
+
+/// The object of `replica` for the log of [`namespace`], as shard 0 lists it
+/// in the bucket after a restart.
+fn own_object(replica: u8) -> PositionsObject {
+    PositionsObject {
+        key: PositionsKey {
+            log: GeoLog {
+                origin: "dc-a".to_owned(),
+                stream_id: 0,
+                topic_id: 0,
+                created_revision: CREATED_REVISION,
+            },
+            replica,
+        },
+        published_at: 0,
+        partitions: BTreeMap::from([(
+            0,
+            BTreeMap::from([(
+                PositionHolder::Group("billing".to_owned()),
+                GeoPosition {
+                    reset: 0,
+                    value: PositionValue::Offset(STORED_OFFSET),
+                },
+            )]),
+        )]),
+        forgotten: BTreeMap::new(),
+    }
+}
+
+/// The report of `shard` to `round` that names `crowded` and nothing else.
+fn crowded_report(round: u64, shard: u16, crowded: Vec<IggyNamespace>) -> GeoPositionsReport {
+    GeoPositionsReport {
+        round,
+        shard,
+        partitions: Vec::new(),
+        followed: Vec::new(),
+        carries_held_commits: false,
+        linked: Vec::new(),
+        linked_followed: Vec::new(),
+        crowded,
+        followed_markers: Vec::new(),
+        read_links: BTreeSet::new(),
+    }
+}
+
 #[compio::test]
 async fn given_a_node_that_keeps_partitions_off_shard_0_when_shard_0_stalls_should_answer_the_held_store_of_another_shard()
  {
@@ -437,5 +500,77 @@ async fn given_shard_0_when_partitions_skip_shard_0_should_start_no_geo_position
     assert!(
         shard_zero.inbox.try_recv().is_err(),
         "shard 0 must not enqueue round frames to itself"
+    );
+}
+
+#[compio::test]
+async fn given_rounds_off_shard_0_when_shard_0_lists_the_own_objects_should_seed_the_round_shard_once()
+ {
+    let (round_shard, _partition_shard, stored, mut mesh) = three_shard_node();
+    let shard_zero = shard_zero_of(&mut mesh, &stored);
+    let object = own_object(shard_zero.partition_consensus.self_replica_id);
+
+    shard_zero.seed_own_positions(std::iter::once(("etag-1", &object)));
+    shard_zero.seed_own_positions(std::iter::once(("etag-1", &object)));
+
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::OwnGeoPositionsListed(listed))) =
+        round_shard.inbox.try_recv()
+    else {
+        panic!("shard 0 hands the round shard the own objects it listed");
+    };
+    assert!(
+        round_shard.inbox.try_recv().is_err(),
+        "an object that shard 0 handed already is not handed again"
+    );
+    assert_eq!(listed.len(), 1);
+    round_shard.on_own_geo_positions_listed(&listed);
+
+    round_shard.start_geo_positions_round(IggyTimestamp::now());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions(request))) =
+        round_shard.inbox.try_recv()
+    else {
+        panic!("the round shard asks itself for its positions");
+    };
+    assert_eq!(
+        request.followed_epoch, 1,
+        "the shards report the partitions they follow again against the seeded objects"
+    );
+}
+
+#[compio::test]
+async fn given_rounds_off_shard_0_when_a_round_finds_a_crowded_partition_should_hand_it_to_shard_0()
+{
+    let (round_shard, _partition_shard, stored, mut mesh) = three_shard_node();
+    let shard_zero = shard_zero_of(&mut mesh, &stored);
+
+    round_shard.start_geo_positions_round(IggyTimestamp::now());
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions(request))) =
+        round_shard.inbox.try_recv()
+    else {
+        panic!("the round shard asks itself for its positions");
+    };
+    round_shard.on_geo_positions_reported(crowded_report(request.round, ROUND_SHARD, Vec::new()));
+    round_shard.on_geo_positions_reported(crowded_report(
+        request.round,
+        PARTITION_SHARD,
+        vec![namespace()],
+    ));
+
+    let crowded = std::iter::from_fn(|| shard_zero.inbox.try_recv().ok())
+        .find_map(|frame| {
+            if let ShardFrame::Lifecycle(LifecycleFrame::GeoCrowdedPartitions(crowded)) = frame {
+                Some(crowded)
+            } else {
+                None
+            }
+        })
+        .expect("the round shard hands shard 0 the crowded partitions");
+    assert_eq!(crowded, BTreeSet::from([namespace()]));
+    assert!(shard_zero.crowded_geo_partitions().is_empty());
+    shard_zero.on_geo_crowded_partitions(crowded);
+    assert_eq!(
+        *shard_zero.crowded_geo_partitions(),
+        BTreeSet::from([namespace()]),
+        "shard 0 hands out the peers' positions with the partitions that the round found crowded"
     );
 }

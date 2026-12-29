@@ -1927,6 +1927,13 @@ pub enum LifecycleFrame {
     /// What the store took of a round's objects, sent to the round shard by
     /// the task that stored them.
     GeoPositionsStored(Box<geo_positions::FinishedPositionsStore>),
+    /// Shard 0 hands the round shard, when that is another shard, the
+    /// node's own objects that it listed in the bucket, with their etags, see
+    /// [`IggyShard::seed_own_positions`].
+    OwnGeoPositionsListed(Vec<(String, iggy_object_store::PositionsObject)>),
+    /// The round shard, when that is not shard 0, hands shard 0 the crowded
+    /// partitions of the node, see [`IggyShard::crowded_geo_partitions`].
+    GeoCrowdedPartitions(std::collections::BTreeSet<IggyNamespace>),
     /// Shard 0 hands the shard the positions that a geo peer publishes for
     /// the partitions it owns. The primaries here commit those that win.
     PeerPositionsListed(Box<geo_positions::PeerPositions>),

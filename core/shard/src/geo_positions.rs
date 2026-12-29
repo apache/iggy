@@ -72,7 +72,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::{ConsumerKind, IggyError, IggyTimestamp, calculate_32, is_link_group_name};
 use iggy_object_store::{
-    GeoLog, GeoPosition, PositionHolder, PositionValue, PositionsKey, PositionsObject, TierScope,
+    GeoLog, GeoPosition, PositionHolder, PositionValue, PositionsKey, TierScope,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -170,8 +170,8 @@ pub struct GeoReportRequest {
     pub round: u64,
     /// The topics to report, by stream and topic id. `None` reports every log.
     pub scope: Option<Vec<(usize, usize)>>,
-    /// Monotonic epoch bumped when shard 0 seeds pre-restart objects so
-    /// shards report followed partitions once against them.
+    /// Monotonic epoch bumped when the round shard seeds pre-restart objects
+    /// so shards report followed partitions once against them.
     pub followed_epoch: u64,
 }
 
@@ -364,7 +364,14 @@ pub struct ShardGeoPositions {
     /// Last `(followed_epoch, refresh_epoch)` reported per partition so
     /// followed partitions avoid cloning on forward-only offset advances.
     last_reported_followed: RefCell<BTreeMap<IggyNamespace, (u64, u64)>>,
+    /// See [`IggyShard::crowded_geo_partitions`].
     crowded_partitions: RefCell<Rc<BTreeSet<IggyNamespace>>>,
+    /// On a round shard other than shard 0, the crowded partitions that
+    /// shard 0 took last.
+    crowded_relayed: RefCell<Rc<BTreeSet<IggyNamespace>>>,
+    /// On shard 0 of a node whose rounds run on another shard, the keys of
+    /// the node's own objects that it handed the round shard.
+    own_handed: RefCell<BTreeSet<PositionsKey>>,
     /// Per-holder slot reservations held across admission and folding so
     /// concurrent new readers cannot both claim the last geo slot.
     slot_reservations: Arc<Mutex<SlotReservationMap>>,
@@ -620,19 +627,6 @@ where
     #[must_use]
     pub fn geo_settings(&self) -> Option<Rc<GeoPositionSettings>> {
         self.geo_positions.settings.borrow().clone()
-    }
-
-    /// The shard that runs the node's rounds, the lowest one that owns
-    /// partitions. Only it and the shards above it report to the rounds. On
-    /// a node that keeps its partitions off shard 0, the round that an offset
-    /// store waits for so does not wait for the metadata plane there.
-    /// The round shard owns partitions, so a round puts its objects in a job
-    /// class of its own, [`iggy_object_store::TierJobClass::PositionsUpload`],
-    /// and a round of many logs does not delay the fresh uploads of its
-    /// producers.
-    #[must_use]
-    pub const fn geo_round_shard(&self) -> u16 {
-        self.partition_shards.first_owner()
     }
 
     /// The longest wait of group polls for the peers' positions: `node`, or a
@@ -930,45 +924,6 @@ where
         drop(gate);
         if let Ok(mut reservations) = self.geo_positions.slot_reservations.lock() {
             reservations.retain(|(held, _, _), _| *held != namespace);
-        }
-    }
-
-    /// Crowded partitions reported by all shards on this node.
-    #[must_use]
-    pub fn crowded_geo_partitions(&self) -> Rc<BTreeSet<IggyNamespace>> {
-        Rc::clone(&self.geo_positions.crowded_partitions.borrow())
-    }
-
-    /// Seed `publisher.stored` on shard 0 with this node's own objects found
-    /// in the bucket after a restart, so a former leader refreshes stale
-    /// partitions it now follows.
-    pub fn seed_own_positions<'a>(
-        &self,
-        objects: impl Iterator<Item = (&'a str, &'a PositionsObject)>,
-    ) {
-        if self.id != 0 {
-            return;
-        }
-        let replica = self.partition_consensus.self_replica_id;
-        let mut publisher = self.geo_positions.publisher.borrow_mut();
-        let mut seeded_any = false;
-        for (etag, object) in objects {
-            if object.key.replica != replica || publisher.stored.contains_key(&object.key) {
-                continue;
-            }
-            seeded_any = true;
-            let _: bool = publisher.seen.insert(object.key.log.clone());
-            let _: Option<StoredPositions> = publisher.stored.insert(
-                object.key.clone(),
-                StoredPositions {
-                    etag: (!etag.is_empty()).then(|| etag.to_owned()),
-                    partitions: object.partitions.clone(),
-                    forgotten: object.forgotten.clone(),
-                },
-            );
-        }
-        if seeded_any {
-            publisher.followed_epoch = publisher.followed_epoch.saturating_add(1);
         }
     }
 
@@ -2555,6 +2510,7 @@ where
         } else if !crowded.is_empty() {
             Rc::make_mut(&mut self.geo_positions.crowded_partitions.borrow_mut()).extend(crowded);
         }
+        self.relay_crowded_partitions();
         let replica = self.partition_consensus.self_replica_id;
         let replica_count = self.partition_consensus.replica_count;
         let settings = self.geo_settings();
@@ -3031,6 +2987,7 @@ fn micros(duration: Duration) -> u64 {
 
 mod publish;
 mod round_reads;
+mod round_shard;
 
 #[cfg(test)]
 mod tests;

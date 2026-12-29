@@ -1605,6 +1605,12 @@ where
             LifecycleFrame::GeoPositionsStored(finished) => {
                 self.on_positions_stored(*finished);
             }
+            LifecycleFrame::OwnGeoPositionsListed(objects) => {
+                self.on_own_geo_positions_listed(&objects);
+            }
+            LifecycleFrame::GeoCrowdedPartitions(crowded) => {
+                self.on_geo_crowded_partitions(crowded);
+            }
             LifecycleFrame::PeerPositionsListed(positions) => {
                 self.on_peer_positions_listed(*positions).await;
             }
