@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
@@ -188,6 +189,87 @@ class PartitionReaderPacingTest {
                     .containsExactly(0L);
         } finally {
             closeGroupReader(reader, transport);
+        }
+    }
+
+    @Test
+    void shouldStartANewRefusalCountAfterSignIn() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = PartitionReader.builder(transport)
+                .partitions(List.of(1L))
+                .options(MANUAL)
+                .retryInterval(SHORT_RETRY)
+                .build()
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            for (int attempt = 0; attempt < REFUSALS_BEFORE_THE_LOSS; attempt++) {
+                transport.nextRead().answer(refused(1, IggyErrorCode.UNAUTHENTICATED.getCode()));
+            }
+            transport.nextRead().answer(refused(1, IggyErrorCode.UNAUTHORIZED.getCode()));
+            transport.nextRead().answer(section(1, 0));
+            assertThat(offsets(next(reader))).containsExactly(0L);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldKeepOnlyOneUnreadSignInErrorWhileCheckingTheLastOffset() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = PartitionReader.builder(transport)
+                .partitions(List.of(1L))
+                .start(PollingStrategy.last())
+                .options(MANUAL)
+                .retryInterval(SHORT_RETRY)
+                .build()
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            for (int attempt = 0; attempt < 12; attempt++) {
+                transport
+                        .nextRead()
+                        .reply()
+                        .completeExceptionally(IggyServerException.fromTcpResponse(
+                                IggyErrorCode.UNAUTHENTICATED.getCode(), new byte[0]));
+            }
+            Read check = transport.nextRead();
+            assertThatThrownBy(() -> next(reader)).hasCauseInstanceOf(ReadException.class);
+            check.answer(section(1, 5));
+            transport.nextRead().answer(section(1, 5));
+            assertThat(offsets(next(reader))).containsExactly(5L);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    @Test
+    void shouldResumeReadingWithoutSeekAfterSixUnauthenticatedRefusals() throws Exception {
+        FakeTransport transport = new FakeTransport(false);
+        PartitionReader reader = PartitionReader.builder(transport)
+                .partitions(List.of(1L))
+                .options(MANUAL)
+                .retryInterval(SHORT_RETRY)
+                .build()
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        try {
+            int unauthenticated = IggyErrorCode.UNAUTHENTICATED.getCode();
+            Read read = transport.nextRead();
+            for (int refusal = 1; refusal <= 6; refusal++) {
+                read.reply().completeExceptionally(IggyServerException.fromTcpResponse(unauthenticated, new byte[0]));
+                if (refusal < 6) {
+                    read = transport.nextRead();
+                }
+            }
+            assertThatThrownBy(() -> next(reader))
+                    .hasCauseInstanceOf(ReadException.class)
+                    .satisfies(error -> assertThat(((ReadException) error.getCause()).errorCode())
+                            .hasValue(unauthenticated));
+
+            // After signing in again, the reader must keep polling at the flat interval and deliver without seek().
+            Read resumed = transport.nextRead();
+            resumed.answer(section(1, 0, 1));
+            assertThat(offsets(next(reader))).containsExactly(0L, 1L);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }
     }
 

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import NIOCore
+
 /// Response body decoders, one per reply shape, mirroring
 /// `core/binary_protocol/src/responses` and the domain conversions of
 /// `core/common/src/wire_conversions.rs`. Every decoder takes the body that
@@ -521,6 +523,7 @@ enum Responses {
         /// The context a request routed by the reply carries.
         let context: PartitionContext
         let view: UInt32
+        let partitionsCount: UInt32
         /// The configured replica id of the partition primary, as
         /// `GetClusterMetadata` reports it, never a roster position.
         let primaryReplica: UInt8
@@ -541,8 +544,9 @@ enum Responses {
             let epoch = byEpoch ? try reader.readUInt64() : 0
             let context = PartitionContext(incarnation: incarnation, ownerGeneration: 0, metadataOp: try reader.readUInt64())
             let view = try reader.readUInt32()
-            try reader.skip(MemoryLayout<UInt32>.size)
-            return PartitionRoute(context: context, view: view, primaryReplica: try reader.readUInt8(), configurationEpoch: epoch)
+            let partitionsCount = try reader.readUInt32()
+            return PartitionRoute(
+                context: context, view: view, partitionsCount: partitionsCount, primaryReplica: try reader.readUInt8(), configurationEpoch: epoch)
         }
     }
 
@@ -593,6 +597,58 @@ enum Responses {
     /// then the records of every section in table order. As
     /// `FetchMessagesResponse::decode` checks, a section with an error holds
     /// no records, and the records fill the body exactly.
+    static func fetchSections(_ body: ByteBuffer) throws -> [FetchSection] {
+        let totalBytes = body.readableBytes
+        guard totalBytes >= 4,
+            let count = body.getInteger(at: body.readerIndex, endianness: .little, as: UInt32.self)
+        else {
+            throw WireError.truncated(offset: 0, need: 4, have: totalBytes).iggyError
+        }
+        guard count <= UInt32(Requests.maxPartitionsPerRequest), fetchHeadSize(Int(count)) <= totalBytes else {
+            throw WireError.validation("a fetch reply of \(totalBytes) bytes cannot hold \(count) sections").iggyError
+        }
+        var sections: [FetchSection] = []
+        var lengths: [UInt32] = []
+        sections.reserveCapacity(Int(count))
+        lengths.reserveCapacity(Int(count))
+        var cursor = body.readerIndex + 4
+        for _ in 0..<count {
+            let partitionID = body.getInteger(at: cursor, endianness: .little, as: UInt32.self)!
+            let status = body.getInteger(at: cursor + 4, endianness: .little, as: UInt32.self)!
+            let currentOffset = body.getInteger(at: cursor + 8, endianness: .little, as: UInt64.self)!
+            let messagesCount = body.getInteger(at: cursor + 16, endianness: .little, as: UInt32.self)!
+            let incarnation = body.getInteger(at: cursor + 20, endianness: .little, as: UInt64.self)!
+            let ownerGen = body.getInteger(at: cursor + 28, endianness: .little, as: UInt64.self)!
+            let metadataOp = body.getInteger(at: cursor + 36, endianness: .little, as: UInt64.self)!
+            let nextOffset = body.getInteger(at: cursor + 44, endianness: .little, as: UInt64.self)!
+            let recordsLen = body.getInteger(at: cursor + 52, endianness: .little, as: UInt32.self)!
+            cursor += fetchSectionHeaderSize
+            sections.append(
+                FetchSection(
+                    partitionID: partitionID, status: status, currentOffset: currentOffset, messagesCount: messagesCount,
+                    context: PartitionContext(incarnation: incarnation, ownerGeneration: ownerGen, metadataOp: metadataOp),
+                    nextOffset: nextOffset, records: []))
+            lengths.append(recordsLen)
+        }
+        let end = body.readerIndex + totalBytes
+        for index in sections.indices {
+            guard sections[index].status == 0 || lengths[index] == 0 else {
+                throw WireError.validation("the section of partition \(sections[index].partitionID) has an error and records").iggyError
+            }
+            guard let length = Int(exactly: lengths[index]), length <= end - cursor else {
+                throw WireError.validation("the records of partition \(sections[index].partitionID) run past the fetch reply").iggyError
+            }
+            if length > 0 {
+                sections[index].recordsBuffer = body.getSlice(at: cursor, length: length)
+                cursor += length
+            }
+        }
+        guard cursor == end else {
+            throw WireError.validation("a fetch reply has \(end - cursor) bytes after its records").iggyError
+        }
+        return sections
+    }
+
     static func fetchSections(_ body: ArraySlice<UInt8>) throws -> [FetchSection] {
         try decode(body) { reader in
             let count = try reader.readUInt32()
@@ -626,6 +682,29 @@ enum Responses {
             }
             return sections
         }
+    }
+
+    static func polledMessages(_ body: ByteBuffer, verifyChecksums: Bool = false) throws -> PolledMessages {
+        let totalBytes = body.readableBytes
+        guard totalBytes >= 40 else {
+            throw WireError.truncated(offset: 0, need: 40, have: totalBytes).iggyError
+        }
+        let base = body.readerIndex
+        let partitionID = body.getInteger(at: base, endianness: .little, as: UInt32.self)!
+        let currentOffset = body.getInteger(at: base + 4, endianness: .little, as: UInt64.self)!
+        let count = body.getInteger(at: base + 12, endianness: .little, as: UInt32.self)!
+        let incarnation = body.getInteger(at: base + 16, endianness: .little, as: UInt64.self)!
+        let ownerGen = body.getInteger(at: base + 24, endianness: .little, as: UInt64.self)!
+        let metadataOp = body.getInteger(at: base + 32, endianness: .little, as: UInt64.self)!
+        let context = PartitionContext(incarnation: incarnation, ownerGeneration: ownerGen, metadataOp: metadataOp)
+        let records = body.getSlice(at: base + 40, length: totalBytes - 40) ?? ByteBuffer()
+        let messages: [IggyMessage]
+        do {
+            messages = try Batch.decodeMessages(records, expectedCount: count, verifyChecksums: verifyChecksums)
+        } catch let error as WireError {
+            throw error.iggyError
+        }
+        return PolledMessages(partitionID: partitionID, currentOffset: currentOffset, count: count, messages: messages, context: context)
     }
 
     static func polledMessages(_ body: ArraySlice<UInt8>, verifyChecksums: Bool = false) throws -> PolledMessages {

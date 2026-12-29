@@ -301,13 +301,12 @@ where
     /// server builder. Disk polls must not derive this from live writers:
     /// sealed segments drop their writer at rotation, so a writer-derived
     /// path transiently disappears and silently hides the disk tier.
-    /// `None` only for in-memory (simulated) partitions.
+    /// Unset until the storage is attached.
     pub(crate) partition_dir: Option<String>,
     segment_names_dirty: Cell<bool>,
     /// This topic's runtime knobs, resolved at topic admission and carried
     /// here by the builder. Every `None` field falls back to the shard-wide
-    /// `PartitionsConfig` value (simulator and tests build partitions with
-    /// no resolved options at all).
+    /// `PartitionsConfig` value.
     pub(crate) runtime_options: TopicRuntimeOptions,
     /// The at-rest encryptor of this partition's stream incarnation, `None`
     /// for a plaintext stream. Set before the partition becomes servable and
@@ -446,7 +445,7 @@ where
     /// Identity shared with pending polls and replaced when their history retires.
     poll_history: PollHistoryId,
     incarnation: crate::PartitionIncarnation,
-    workerless_offset_files: Rc<crate::offset_storage::RetainedOffsetFiles<compio::fs::File>>,
+    workerless_offset_files: Rc<crate::offset_storage::RetainedOffsetFiles<crate::WalFile>>,
     poll_notifier: Option<Rc<dyn Fn()>>,
     /// The node's reserve on the data disk. `None` never refuses.
     free_space_reserve: Option<Arc<crate::FreeSpaceReserve>>,
@@ -489,12 +488,10 @@ where
     retirement_debt: Cell<u64>,
     /// Durable superblock for this partition's consensus group, recording
     /// `(view, log_view)` across a crash so this replica can never
-    /// re-participate in a view older than one it advertised. `None` for
-    /// in-memory / simulated partitions, where the persist gate is a no-op
-    /// and views stay process-lifetime only. Behind `Rc` because the boot
-    /// path opens the store once and hands the same instance here:
-    /// re-opening would fork the ping-pong sequence counter. The attachment
-    /// is boxed to keep the install callback off the idle partition.
+    /// re-participate in a view older than one it advertised. Boot shares
+    /// the same store between readers and writers because
+    /// re-opening would fork the ping-pong sequence counter.
+    /// Box the install callback with the store to keep idle partitions small.
     superblock: Option<Box<PartitionSuperblock<SB>>>,
     /// Serializes this partition's superblock writes so at most one is in
     /// flight: `PingPongSuperblock::write` picks its slot before it awaits,
@@ -1266,6 +1263,21 @@ impl PendingConsumerOffsetCommit {
         }
     }
 
+    /// The offset a store bounds the consumer barrier by once it applies,
+    /// `None` for a delete and for a group managed outside the server.
+    pub(crate) const fn barrier_offset(&self) -> Option<u64> {
+        match self.mutation {
+            PendingConsumerOffsetMutation::Upsert(offset)
+                if !matches!(self.kind, ConsumerKind::ExternalGroup) =>
+            {
+                Some(offset)
+            }
+            PendingConsumerOffsetMutation::Upsert(_) | PendingConsumerOffsetMutation::Delete => {
+                None
+            }
+        }
+    }
+
     /// An explicit client mutation: a store for `Some(offset)`, a delete for
     /// `None`.
     const fn explicit(kind: ConsumerKind, consumer_id: u32, offset: Option<u64>) -> Self {
@@ -1810,6 +1822,10 @@ struct ObjectDeletes {
     /// segment again, so a delete that keeps failing does not hold back the
     /// objects the sweep did not read yet.
     sweep_before_retry: bool,
+    /// The delete jobs that finished since the last sweep started. Once
+    /// [`crate::object_delete::DELETES_PER_SWEEP_TURN`] did, a sweep with
+    /// work goes next as after a failure.
+    deletes_since_sweep: u32,
     /// The job in flight: its number, what it does, and the scope whose end
     /// stops it. Boxed, since a partition holds one only while it runs and an
     /// idle partition fits one allocation size class.
@@ -1820,6 +1836,18 @@ impl ObjectDeletes {
     /// Whether the objects of the incarnation were listed in this tenure.
     fn swept(&self) -> bool {
         self.tenure.is_some_and(|tenure| tenure.swept)
+    }
+
+    /// Whether a job can have work: the tenure has not listed the objects
+    /// yet, or segments are kept or queued.
+    fn may_have_work(&self) -> bool {
+        !self.swept() || !self.kept.is_empty() || !self.retired.is_empty()
+    }
+
+    /// Whether a sweep with work goes before the deletes that are due.
+    const fn sweep_goes_first(&self) -> bool {
+        self.sweep_before_retry
+            || self.deletes_since_sweep >= crate::object_delete::DELETES_PER_SWEEP_TURN
     }
 }
 

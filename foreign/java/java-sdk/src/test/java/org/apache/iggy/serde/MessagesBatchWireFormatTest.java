@@ -19,20 +19,27 @@
 
 package org.apache.iggy.serde;
 
+import com.dynatrace.hash4j.hashing.Hashing;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.message.BigIntegerMessageId;
+import org.apache.iggy.message.BytesMessageId;
 import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
+import org.apache.iggy.message.MessageId;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -95,21 +102,17 @@ class MessagesBatchWireFormatTest {
 
     @Test
     void shouldEncodeGoldenProduceBatch() {
-        var messages = List.of(
-                new BytesSerializer.RawMessage(
-                        idBytes(7),
-                        BigInteger.valueOf(1000),
-                        "first-payload".getBytes(StandardCharsets.UTF_8),
-                        new byte[0]),
-                new BytesSerializer.RawMessage(
-                        idBytes(8),
-                        BigInteger.valueOf(1050),
-                        "second-payload".getBytes(StandardCharsets.UTF_8),
-                        "user-header-bytes".getBytes(StandardCharsets.UTF_8)));
-
-        var batch = BytesSerializer.encodeBatch(messages);
-
-        assertThat(ByteBufUtil.hexDump(batch)).isEqualTo(PRODUCE_BATCH_ONLY);
+        var messages =
+                new Message[] {message(7, 1000, "first-payload", Map.of()), message(8, 1050, "second-payload", Map.of())
+                };
+        var headers = new byte[][] {new byte[0], "user-header-bytes".getBytes(StandardCharsets.UTF_8)};
+        var batch = Unpooled.buffer();
+        try {
+            BytesSerializer.encodeBatchInto(batch, messages, headers);
+            assertThat(ByteBufUtil.hexDump(batch)).isEqualTo(PRODUCE_BATCH_ONLY);
+        } finally {
+            batch.release();
+        }
     }
 
     /**
@@ -156,8 +159,9 @@ class MessagesBatchWireFormatTest {
         var output = Unpooled.buffer(4);
         try {
             output.writeIntLE(0x12345678);
-            var message = new BytesSerializer.RawMessage(idBytes(1), BigInteger.ZERO, new byte[1 << 20], new byte[0]);
-            assertThatThrownBy(() -> BytesSerializer.encodeBatchInto(output, Collections.nCopies(2048, message)))
+            var message = message(1, BigInteger.ZERO, new byte[1 << 20], Map.of());
+            assertThatThrownBy(
+                            () -> BytesSerializer.encodeMessagesBatchInto(output, Collections.nCopies(2048, message)))
                     .isInstanceOf(IggyInvalidArgumentException.class);
             assertThat(output.capacity()).isEqualTo(4);
             assertThat(output.writerIndex()).isEqualTo(4);
@@ -173,8 +177,8 @@ class MessagesBatchWireFormatTest {
             var output = Unpooled.buffer();
             try {
                 output.writeByte(42);
-                var messages = List.of(new BytesSerializer.RawMessage(idBytes(1), timestamp, new byte[0], new byte[0]));
-                assertThatThrownBy(() -> BytesSerializer.encodeBatchInto(output, messages))
+                var messages = List.of(message(1, timestamp, new byte[0], Map.of()));
+                assertThatThrownBy(() -> BytesSerializer.encodeMessagesBatchInto(output, messages))
                         .isInstanceOf(IggyInvalidArgumentException.class);
                 assertThat(output.writerIndex()).isEqualTo(1);
                 assertThat(output.getByte(0)).isEqualTo((byte) 42);
@@ -187,15 +191,14 @@ class MessagesBatchWireFormatTest {
     @Test
     void shouldEncodeUnsignedTimestampBoundaryIntoHeapAndDirectBuffers() {
         var timestamp = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
-        var messages =
-                List.of(new BytesSerializer.RawMessage(idBytes(1), timestamp, new byte[] {1, 2, 3}, new byte[0]));
+        var messages = List.of(message(1, timestamp, new byte[] {1, 2, 3}, Map.of()));
         var heap = Unpooled.buffer();
         var direct = Unpooled.directBuffer();
         try {
             heap.writeByte(42);
             direct.writeByte(42);
-            BytesSerializer.encodeBatchInto(heap, messages);
-            BytesSerializer.encodeBatchInto(direct, messages);
+            BytesSerializer.encodeMessagesBatchInto(heap, messages);
+            BytesSerializer.encodeMessagesBatchInto(direct, messages);
             assertThat(heap.getLongLE(1 + 24)).isEqualTo(-1L);
             assertThat(ByteBufUtil.hexDump(direct)).isEqualTo(ByteBufUtil.hexDump(heap));
         } finally {
@@ -283,8 +286,8 @@ class MessagesBatchWireFormatTest {
                         BigInteger.valueOf(0x1_FFFF_FFEFL)),
                 List.of(limit.subtract(BigInteger.TEN), limit.subtract(BigInteger.ONE)));
         for (var timestamps : batches) {
-            var batch = BytesSerializer.encodeBatch(timestamps.stream()
-                    .map(timestamp -> new BytesSerializer.RawMessage(idBytes(1), timestamp, new byte[0], new byte[0]))
+            var batch = BytesSerializer.toMessagesBatch(timestamps.stream()
+                    .map(timestamp -> message(1, timestamp, new byte[0], Map.of()))
                     .toList());
 
             var polled = BytesDeserializer.readPolledMessages(pollBody(1, 0, timestamps.size(), batch));
@@ -354,6 +357,186 @@ class MessagesBatchWireFormatTest {
     }
 
     @Test
+    void shouldHashAllFramesAcrossIdRefills() {
+        int count = 257;
+        var messages = Collections.nCopies(count, Message.of("payload"));
+        var batch = BytesSerializer.toMessagesBatch(messages);
+        try {
+            var input = ByteBuffer.allocate(44 + count * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            input.put(batch.array(), batch.arrayOffset(), 40).putInt(count);
+            int start = BytesSerializer.BATCH_HEADER_SIZE;
+            int frameSize = MessageHeader.SIZE + messages.get(0).payload().length;
+            for (int index = 0; index < count; index++) {
+                long checksum = Hashing.xxh3_64()
+                        .hashBytesToLong(
+                                batch.array(), batch.arrayOffset() + start + Long.BYTES, frameSize - Long.BYTES);
+                assertThat(batch.getLongLE(start)).isEqualTo(checksum);
+                input.putLong(checksum);
+                start += frameSize;
+            }
+            assertThat(batch.getLongLE(40)).isEqualTo(Hashing.xxh3_64().hashBytesToLong(input.array()));
+            assertThat(BytesDeserializer.readMessages(batch, count))
+                    .extracting(message -> message.header().id().toBigInteger())
+                    .doesNotContain(BigInteger.ZERO)
+                    .doesNotHaveDuplicates();
+        } finally {
+            batch.release();
+        }
+    }
+
+    @Test
+    void shouldMatchHeapAndDirectChecksumsForLargeFramesAfterAPrefix() {
+        var messages = List.of(
+                message(1, BigInteger.ONE, new byte[65536], Map.of()),
+                message(
+                        2,
+                        BigInteger.TWO,
+                        new byte[1024],
+                        Map.of(HeaderKey.fromString("k"), HeaderValue.fromBool(true))));
+        var heap = BytesSerializer.toMessagesBatch(messages);
+        var direct = Unpooled.directBuffer().writeByte(42);
+        try {
+            BytesSerializer.encodeMessagesBatchInto(direct, messages);
+            assertThat(direct.readByte()).isEqualTo((byte) 42);
+            assertThat(ByteBufUtil.equals(direct, heap)).isTrue();
+        } finally {
+            direct.release();
+            heap.release();
+        }
+    }
+
+    @Test
+    void shouldDecodeDeltasAcrossTheSignedLongBoundary() {
+        var highestSigned = BigInteger.valueOf(Long.MAX_VALUE);
+        var batch = BytesSerializer.toMessagesBatch(List.of(
+                message(1, highestSigned, new byte[0], Map.of()),
+                message(2, highestSigned.add(BigInteger.ONE), new byte[0], Map.of())));
+        try {
+            batch.setLongLE(8, Long.MAX_VALUE);
+            batch.setLongLE(16, -1L);
+            var messages = BytesDeserializer.readMessages(batch, 2);
+            var second = messages.get(1).header();
+            assertThat(second.offset()).isEqualTo(BigInteger.ONE.shiftLeft(63));
+            assertThat(second.originTimestamp()).isEqualTo(BigInteger.ONE.shiftLeft(63));
+            assertThat(second.timestamp())
+                    .isEqualTo(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE));
+        } finally {
+            batch.release();
+        }
+    }
+
+    @Test
+    void shouldKeepTheUndecodedSuffixWhenADirectBufferStartsAfterAPrefix() {
+        var batch = BytesSerializer.toMessagesBatch(List.of(
+                message(1, 1, "good", Map.of(HeaderKey.fromString("k"), HeaderValue.fromBool(true))),
+                message(2, 2, "bad", Map.of())));
+        var records = Unpooled.directBuffer().writeByte(42);
+        try {
+            records.writeBytes(batch);
+            records.skipBytes(1);
+            int second = records.writerIndex() - MessageHeader.SIZE - 3;
+            records.setIntLE(second + 36, -1);
+            var expected = ByteBufUtil.getBytes(records, second, records.writerIndex() - second);
+            var messages = new ArrayList<Message>();
+            var failure = BytesDeserializer.readMessagesUntilMalformed(records, messages)
+                    .orElseThrow();
+            assertThat(messages).hasSize(1);
+            assertThat(messages.get(0)
+                            .userHeaders()
+                            .get(HeaderKey.fromString("k"))
+                            .asBool())
+                    .isTrue();
+            assertThat(failure.error()).isInstanceOf(IggyMalformedResponseException.class);
+            assertThat(failure.record()).isEqualTo(expected);
+        } finally {
+            records.release();
+            batch.release();
+        }
+    }
+
+    @Test
+    void shouldReportUnsignedDeltasAndBatchLengthsAboveLongMax() {
+        var max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+        var messages = List.of(message(1, max, new byte[0], Map.of()), message(2, 0, "oldest", Map.of()));
+        assertThatThrownBy(() -> BytesSerializer.toMessagesBatch(messages))
+                .isInstanceOf(IggyInvalidArgumentException.class)
+                .hasMessageContaining("Message 0")
+                .hasMessageContaining(max.toString());
+
+        var batch = Unpooled.buffer().writeZero(BytesSerializer.BATCH_HEADER_SIZE);
+        try {
+            batch.setLongLE(32, -1L);
+            assertThatThrownBy(() -> BytesDeserializer.readMessages(batch, 1))
+                    .isInstanceOf(IggyMalformedResponseException.class)
+                    .hasMessageContaining(max.toString());
+        } finally {
+            batch.release();
+        }
+    }
+
+    @Test
+    void shouldRejectAnImpossibleCountWithoutReservingIt() {
+        assertThatThrownBy(() -> BytesDeserializer.readMessages(Unpooled.EMPTY_BUFFER, 0xFFFF_FFFFL))
+                .isInstanceOf(IggyMalformedResponseException.class)
+                .hasMessageContaining("count");
+    }
+
+    @Test
+    void shouldRoundTripDecodedMessageIdAcrossDirectBuffersAndLargeUnsignedValues() {
+        BigInteger largeId = BigInteger.ONE.shiftLeft(127).add(BigInteger.valueOf(42));
+        byte[] expectedBigEndian = new byte[16];
+        expectedBigEndian[0] = (byte) 0x80;
+        expectedBigEndian[15] = 42;
+        var original = List.of(
+                new Message(
+                        new MessageHeader(
+                                BigInteger.ZERO,
+                                MessageId.from(largeId),
+                                BigInteger.ZERO,
+                                BigInteger.ZERO,
+                                BigInteger.valueOf(1_700_000_000_000_000L),
+                                0L,
+                                5L,
+                                BigInteger.ZERO),
+                        "hello".getBytes(StandardCharsets.UTF_8),
+                        Map.of()),
+                message(
+                        1,
+                        BigInteger.valueOf(1_700_000_000_000_000L),
+                        "world".getBytes(StandardCharsets.UTF_8),
+                        Map.of(HeaderKey.fromString("h"), HeaderValue.fromString("v"))));
+        var direct = Unpooled.directBuffer();
+        var reencoded = Unpooled.directBuffer();
+        try {
+            BytesSerializer.encodeMessagesBatchInto(direct, original);
+            var decoded = BytesDeserializer.readMessages(direct.duplicate(), 2);
+            var firstId = decoded.get(0).header().id();
+            assertThat(firstId.toBigInteger()).isEqualTo(largeId);
+            assertThat(firstId.toString()).isEqualTo(Arrays.toString(expectedBigEndian));
+            assertThat(decoded.get(0).userHeaders()).isEmpty();
+            assertThat(decoded.get(1)
+                            .userHeaders()
+                            .get(HeaderKey.fromString("h"))
+                            .asString())
+                    .isEqualTo("v");
+            var idBytes = firstId.toBytes();
+            var referenceBytes = new BytesMessageId(expectedBigEndian).toBytes();
+            try {
+                assertThat(ByteBufUtil.equals(idBytes, referenceBytes)).isTrue();
+            } finally {
+                idBytes.release();
+                referenceBytes.release();
+            }
+
+            BytesSerializer.encodeMessagesBatchInto(reencoded, decoded);
+            assertThat(ByteBufUtil.equals(direct, reencoded)).isTrue();
+        } finally {
+            direct.release();
+            reencoded.release();
+        }
+    }
+
+    @Test
     void shouldRejectEmptyBatch() {
         assertThatThrownBy(() -> BytesSerializer.toMessagesBatch(List.of()))
                 .isInstanceOf(IggyInvalidArgumentException.class);
@@ -405,19 +588,19 @@ class MessagesBatchWireFormatTest {
                 .isInstanceOf(IggyMalformedResponseException.class);
     }
 
-    private static byte[] idBytes(long id) {
-        return ByteBufUtil.getBytes(BytesSerializer.toBytesAsU128(BigInteger.valueOf(id)));
+    private static Message message(
+            long id, long originTimestamp, String payload, Map<HeaderKey, HeaderValue> userHeaders) {
+        return message(id, BigInteger.valueOf(originTimestamp), payload.getBytes(StandardCharsets.UTF_8), userHeaders);
     }
 
     private static Message message(
-            long id, long originTimestamp, String payload, Map<HeaderKey, HeaderValue> userHeaders) {
-        var payloadBytes = payload.getBytes(StandardCharsets.UTF_8);
+            long id, BigInteger originTimestamp, byte[] payloadBytes, Map<HeaderKey, HeaderValue> userHeaders) {
         var header = new MessageHeader(
                 BigInteger.ZERO,
                 new BigIntegerMessageId(BigInteger.valueOf(id)),
                 BigInteger.ZERO,
                 BigInteger.ZERO,
-                BigInteger.valueOf(originTimestamp),
+                originTimestamp,
                 0L,
                 (long) payloadBytes.length,
                 BigInteger.ZERO);

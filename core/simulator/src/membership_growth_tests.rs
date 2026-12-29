@@ -194,6 +194,75 @@ fn given_a_lost_entry_record_when_a_target_voter_restarts_should_rejoin_at_the_v
     });
 }
 
+/// Node 1 runs no transition driver, so it holds the cut in epoch 0 while
+/// the others promote learner 3. Node 2 is then lost, and node 1 restarts
+/// with `--lost-voter 2`. When its driver enters epoch 1, its recovery probe
+/// must still ask to retire node 2, or it waits for node 2 forever.
+#[test]
+fn given_a_lost_voter_request_when_the_restarted_voter_enters_a_configuration_should_bind_and_commit()
+ {
+    const LAGGING: u8 = 1;
+    const LOST: u8 = 2;
+    const LEARNER: u8 = 3;
+    let (mut sim, client) = undriven_voters(24602);
+    for node in [0, LOST] {
+        drive_membership(&sim, node);
+    }
+    let _admission = admit_and_bind(&mut sim, &client, LEARNER);
+    sim.start_replica(1, None, false);
+    drive_membership(&sim, LEARNER);
+    let cut = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: 0,
+        }),
+    );
+    wait(&mut sim, |sim| {
+        [0, LEARNER].iter().all(|&node| {
+            sim.metadata_consensus(usize::from(node))
+                .is_some_and(|group| group.configuration_epoch() == 1)
+        }) && sim
+            .metadata_consensus(usize::from(LAGGING))
+            .is_some_and(|group| group.configuration_epoch() == 0 && group.commit_min() >= cut)
+    });
+
+    sim.replica_crash(LOST);
+    sim.replica_crash(LAGGING);
+    sim.replica_restart_retiring(LAGGING, &[LOST]);
+    drive_membership(&sim, LAGGING);
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(LAGGING))
+            .is_some_and(|group| group.configuration_epoch() == 1)
+    });
+    assert_eq!(
+        sim.metadata_consensus(usize::from(LAGGING))
+            .map(consensus::VsrConsensus::retirement_requests),
+        Some(1 << LOST),
+        "the probe of epoch 1 no longer asks to retire node {LOST}"
+    );
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(LAGGING))
+            .is_some_and(|group| !group.awaits_recovery_view() && group.is_normal())
+    });
+    sim.replica_crash(LEARNER);
+    let leader = (0..10_000)
+        .find_map(|_| {
+            sim.step();
+            sim.metadata_leader()
+        })
+        .expect("nodes 0 and 1 never elected");
+    let committed = commit_write(
+        &mut sim,
+        client.client_id(),
+        leader,
+        client.create_stream("after-the-retirement"),
+    );
+    assert!(committed > cut);
+}
+
 pub fn streams(sim: &Simulator, node: usize) -> &Streams {
     sim.replicas[node].shards[0]
         .plane

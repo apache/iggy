@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.tcp.vsr;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.iggy.exception.IggyAuthenticationException;
 import org.apache.iggy.exception.IggyConnectionException;
@@ -747,6 +748,46 @@ class VsrResponseHandlerTest {
         } finally {
             linkChannel.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void shouldKeepChannelOpenWhenWritableWaiterTimesOutOnSlowLiveLinkAndCloseWhenStalled() {
+        channel.config().setWriteBufferWaterMark(new WriteBufferWaterMark(64, 128));
+        // Queue bytes without flushing so the channel stays unwritable.
+        channel.write(Unpooled.wrappedBuffer(new byte[256]));
+        assertThat(channel.isWritable()).isFalse();
+
+        CompletableFuture<ByteBuf> sibling = new CompletableFuture<>();
+        ByteBuf siblingRequest = requestFrame(VsrOperation.NON_REPLICATED, 42);
+        try {
+            handler.registerRequest(
+                    channel, siblingRequest, sibling, System.nanoTime() + TimeUnit.MINUTES.toNanos(1), 1);
+        } finally {
+            siblingRequest.release();
+        }
+
+        // Slow but live link: write progress advances before waiter 1 expires, so only waiter 1 times out.
+        CompletableFuture<Void> slowWaiter = handler.awaitWritable(
+                channel, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10), SEND_MESSAGES_CODE);
+        handler.noteWriteProgress();
+        channel.advanceTimeBy(20, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+
+        assertThatThrownBy(slowWaiter::join).hasCauseInstanceOf(IggyTimeoutException.class);
+        assertThat(channel.isOpen()).isTrue();
+        assertThat(sibling).isNotDone();
+
+        // Stalled link: no write progress before waiter 2 expires, so the channel closes and fails siblings.
+        CompletableFuture<Void> stalledWaiter = handler.awaitWritable(
+                channel, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10), SEND_MESSAGES_CODE);
+        channel.advanceTimeBy(20, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+
+        assertThatThrownBy(stalledWaiter::join)
+                .hasCauseInstanceOf(IggyConnectionException.class)
+                .hasRootCauseInstanceOf(IggyTimeoutException.class);
+        assertThat(channel.isOpen()).isFalse();
+        assertThatThrownBy(sibling::join).hasCauseInstanceOf(IggyConnectionException.class);
     }
 
     /**

@@ -20,7 +20,7 @@ use super::topology::TcpTopology;
 use crate::partition_helpers::{
     GroupPlacement, ResolvedGroup, StorageDates, decode_partition_superblock,
     history_record_pending, keeps_chain, partition_initialization_path, partition_retirement_fence,
-    prepare_history_missing, read_anchors, validate_recorded_group,
+    prepare_history_missing, read_anchors, segment_files, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -29,6 +29,7 @@ use crate::tiered_storage;
 use configs::server::ServerConfig;
 use configs::tiered_storage::TieredStorageBackend;
 use consensus::VsrState;
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_common::{IggyByteSize, TopicRuntimeOptions};
 use iggy_object_store::{FsStore, KeyLayout};
 use journal::durable_storage::DurableStorage;
@@ -39,9 +40,9 @@ use metadata::ReplicaIdentity;
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
-    OffsetsInspection, builtin_state_machines, inspect_offsets, inspect_retry_checkpoint,
+    OffsetsInspection, builtin_state_machines, inspect_offsets, inspect_retired_consumer_groups,
     install_backup_path, prepared_data_end, recovered_import_end, recovered_tiered_floor,
-    unowned_commands, verify_remote_segments,
+    staged_offset_floor, unowned_commands, verify_remote_segments,
 };
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
@@ -49,8 +50,8 @@ use partitions::state_machine::StateMachines;
 use partitions::state_transfer::materialization_is_missing;
 use partitions::{
     CREATED_REVISION_FILE, ChainLoss, LocalFront, PartitionPathLayout, PartitionPersistence,
-    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentFiles,
-    SegmentInspection, SegmentInspectionError, StoreViewRequest, chain_loss, inspect_segments,
+    PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentInspection,
+    SegmentInspectionError, StoreViewRequest, WalStorage, chain_loss, inspect_segments,
     install_backup, object_prefix, read_revision_record, read_store_view, rebuild_front,
 };
 use server_common::PartitionRuntimeOptions;
@@ -175,8 +176,15 @@ struct WalFacts {
     proven_commit: u64,
     tiered_floor: Option<u64>,
     import_end: Option<u64>,
+    peer_end: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
+    /// The consumer group retirement catalog that boot restores from the
+    /// receipt checkpoint.
+    owner_retirement: Option<RetireConsumerGroupOwnersRequest>,
+    /// The lowest offset that the consumer offset stores past the checkpoint
+    /// name, which boot counts in the consumer barrier of a lost chain.
+    staged_offset_floor: Option<u64>,
 }
 
 struct OwnedCopy {
@@ -186,6 +194,26 @@ struct OwnedCopy {
     linked: bool,
     movement: Option<MoveRecord>,
     release_floor: Option<PartitionReleaseFloor>,
+}
+
+impl OwnedCopy {
+    /// Refuse a sole copy whose superblock `commit_max` lies above the
+    /// recovered WAL `head` while both of its policies persist, and warn
+    /// about it otherwise.
+    fn check_sole_commits(&self, commit_max: u64, head: u64) -> Result<(), RefusalReason> {
+        let topic = &self.runtime.topic;
+        if self.metadata.configuration_epoch == 0
+            && topic.durability.is_persisted()
+            && topic.consumer_offset_durability.is_persisted()
+        {
+            return Err(RefusalReason::MissingCommits { commit_max, head });
+        }
+        eprintln!(
+            "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
+            PartitionCopy(self.namespace)
+        );
+        Ok(())
+    }
 }
 
 /// What the inspection of every copy shares.
@@ -536,7 +564,7 @@ impl Preflight<'_> {
             });
         }
         let checkpoint_op = persistence.checkpoint_op();
-        let _: bool = inspect_retry_checkpoint(
+        let owner_retirement = inspect_retired_consumer_groups(
             &located.storage,
             wal_directory,
             namespace.inner(),
@@ -579,16 +607,7 @@ impl Preflight<'_> {
         let commit_max = recorded.state.as_ref().map_or(0, |state| state.commit_max);
         let head = persistence.head();
         if placement.replica_count() == 1 && commit_max > head {
-            if metadata.configuration_epoch == 0
-                && runtime.topic.durability.is_persisted()
-                && runtime.topic.consumer_offset_durability.is_persisted()
-            {
-                return Err(RefusalReason::MissingCommits { commit_max, head });
-            }
-            eprintln!(
-                "Warning: {} has superblock commit_max {commit_max} above the recovered WAL head {head}. Check earlier group membership and durability before restarting.",
-                PartitionCopy(*namespace)
-            );
+            copy.check_sole_commits(commit_max, head)?;
         }
         let proven_commit = persistence.replay_commit(&prepares, placement.replica_count());
         Ok(WalFacts {
@@ -596,8 +615,11 @@ impl Preflight<'_> {
             proven_commit: proven_commit.max(commit_max),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
             import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
+            peer_end: machines.peer_manifest_end(),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
+            owner_retirement,
+            staged_offset_floor: staged_offset_floor(&prepares, checkpoint_op),
         })
     }
 
@@ -617,26 +639,24 @@ impl Preflight<'_> {
         } = copy;
         let runtime = &runtime.topic;
         let partitions_config = self.partitions_config(runtime);
-        let files = if runtime.keeps_long_term_log() {
-            SegmentFiles::EitherShape
-        } else if keeps_chain(*runtime) {
-            SegmentFiles::TieredLogs
-        } else {
-            SegmentFiles::Logs
-        };
         let mut segments = inspect_segments(
             &partitions_config,
             *namespace,
             &located.effective.to_string_lossy(),
             runtime.durability.is_persisted(),
             wal.segment_checkpoint,
-            files,
+            segment_files(*runtime),
             &located.storage,
         )
         .await
         .map_err(RefusalReason::Segments)?;
         located.check_verified_logs(&segments).await?;
-        let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace)
+        let retired = |group_id| {
+            wal.owner_retirement
+                .as_ref()
+                .is_some_and(|catalog| catalog.retires(group_id))
+        };
+        let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace, retired)
             .await
             .map_err(RefusalReason::Offsets)?;
         let frontier = [
@@ -656,6 +676,7 @@ impl Preflight<'_> {
                 .map(|checkpoint| checkpoint.next_offset),
             wal.data_end,
             wal.import_end,
+            wal.peer_end,
         ]
         .into_iter()
         .flatten()
@@ -762,7 +783,9 @@ impl Preflight<'_> {
         segments: &mut SegmentInspection,
         replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
-        let barrier = offsets.consumer_barrier();
+        let barrier = offsets
+            .consumer_barrier()
+            .lowered_by(wal.staged_offset_floor);
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
@@ -781,9 +804,10 @@ impl Preflight<'_> {
             ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
+        let least_skipped = barrier.skipped_before(local.first_kept());
         let Some((store, layout)) = &self.store else {
             return Err(RefusalReason::StoreUnverified {
-                skipped: barrier.skipped_before(local.first_kept()),
+                skipped: least_skipped,
             });
         };
         let front = local.front.ok_or(RefusalReason::MissingChain)?;
@@ -803,8 +827,12 @@ impl Preflight<'_> {
         };
         let view = read_store_view(store, layout, request)
             .await
-            .map_err(RefusalReason::StoreRead)?;
+            .map_err(|source| RefusalReason::StoreRead {
+                source,
+                skipped: least_skipped,
+            })?;
         let anchors = read_anchors(
+            &WalStorage::new(self.config.partition.disk_io),
             &located.effective.to_string_lossy(),
             &segments.stems_without_log,
             front,
@@ -824,9 +852,11 @@ impl Preflight<'_> {
         )
         .map_err(|error| match error {
             RebuildFailure::Lost(lost) => RefusalReason::ChainLost(lost.into()),
-            RebuildFailure::Unread { start, error } => {
-                RefusalReason::SegmentUnread { start, error }
-            }
+            RebuildFailure::Unread { start, error } => RefusalReason::SegmentUnread {
+                start,
+                error,
+                skipped: least_skipped,
+            },
         })?;
         for record in rebuilt.records {
             if let ChainRecord::Remote(segment) = record {
@@ -1027,7 +1057,7 @@ fn classify_history(
     let reason = match result {
         Err(
             reason @ (RefusalReason::StoreUnverified { .. }
-            | RefusalReason::StoreRead(_)
+            | RefusalReason::StoreRead { .. }
             | RefusalReason::SegmentUnread { .. }),
         ) => return Ok(Verdict::ChainUnverified(reason)),
         Err(reason) if replicated => reason,
@@ -1094,7 +1124,8 @@ mod tests {
     };
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::tests::barrier_chains::{
-        BARRIER, consumer_offset_path, evict_the_kept_segments,
+        BARRIER, CONSUMER, PASSED, consumer_offset_path, evict_the_kept_segments,
+        store_offset_past_the_checkpoint,
     };
     use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{
@@ -1109,6 +1140,7 @@ mod tests {
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
     use iggy_common::{Durability, IggyTimestamp, TopicRuntimeOptions};
+    use iggy_object_store::{FsStore, KeyLayout};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
     use message_bus::IggyMessageBus;
@@ -1979,6 +2011,7 @@ mod tests {
                 RefusalReason::SegmentUnread {
                     start: 5,
                     error: "timeout".into(),
+                    skipped: None,
                 },
             ] {
                 assert!(matches!(
@@ -2087,6 +2120,30 @@ mod tests {
         );
     }
 
+    /// As above, with the offset file of the consumer at 5 and a store past
+    /// the checkpoint of the WAL that rewinds it to 1, which boot replays.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_the_skipped_offsets()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, PASSED)).await;
+        Box::pin(store_offset_past_the_checkpoint(&config, CONSUMER, BARRIER)).await;
+
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 5)).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("skips the offsets 2 to 5")),
+            "{changes:?}"
+        );
+    }
+
     /// Boot would rebuild the chain of the sole copy from offset 4 or later,
     /// and preflight reads no store. The offset file of another consumer is
     /// damaged, and the consumer at 1 still skips at least the offsets 2 and
@@ -2112,6 +2169,41 @@ mod tests {
         );
     }
 
+    /// As above, with a filesystem store whose root is missing, so that its
+    /// listing fails.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_store_listing_fails_when_a_consumer_needs_evicted_offsets_should_name_the_least_it_skips()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+        let store = (
+            FsStore::foreign(root.path().join("missing-store")),
+            KeyLayout::new("iggy").unwrap(),
+        );
+
+        let reason = match Box::pin(inspect_tiered_copy_with_store(
+            &config,
+            runtime,
+            3,
+            Some(store),
+        ))
+        .await
+        {
+            Ok(Verdict::ChainUnverified(reason)) => reason,
+            Ok(_) => panic!("the copy was counted verified"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            matches!(reason, RefusalReason::StoreRead { .. }),
+            "{reason}"
+        );
+        assert!(
+            reason.to_string().contains("skips the offsets 2 to 3"),
+            "{reason}"
+        );
+    }
+
     /// Inspect the sole copy of a tiered topic with `runtime` under `config`
     /// as preflight does without a store, under the truncation `watermark`.
     async fn inspect_sole_tiered_copy(
@@ -2119,13 +2211,24 @@ mod tests {
         runtime: TopicRuntimeOptions,
         watermark: u64,
     ) -> Result<Verdict, RefusalReason> {
+        inspect_tiered_copy_with_store(config, runtime, watermark, None).await
+    }
+
+    /// As [`inspect_sole_tiered_copy`], with `store` as the store preflight
+    /// reads.
+    async fn inspect_tiered_copy_with_store(
+        config: &ServerConfig,
+        runtime: TopicRuntimeOptions,
+        watermark: u64,
+        store: Option<(FsStore, KeyLayout)>,
+    ) -> Result<Verdict, RefusalReason> {
         let mut topology = resolve_tcp_topology(config, None, None).unwrap();
         topology.cluster_id = CLUSTER;
         let preflight = Preflight {
             config,
             topology: &topology,
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
-            store: None,
+            store,
         };
         let namespace = IggyNamespace::new(1, 1, 0);
         let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);

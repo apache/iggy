@@ -16,7 +16,10 @@
 // under the License.
 
 use super::eviction::{KEEP_NOTHING, confirm, evict};
-use super::object_delete::{after, grace, pass, past_the_grace_period};
+use super::object_delete::{
+    after, deleter as faulty_deleter, grace, pass, past_the_grace_period, store as faulty_store,
+    upload_wider_segment,
+};
 use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
@@ -414,6 +417,51 @@ async fn given_a_delete_that_waits_to_run_when_a_consumer_rewinds_should_keep_th
     Box::pin(commit_store(&mut partition, watermark)).await;
     let _: Option<_> = pass(&mut partition, &deleter, due, watermark).await;
     assert_eq!(store.keys(), Vec::<String>::new());
+}
+
+/// Another replica stored the `.log` of the first segment with an end that
+/// covers the second segment too, and the second segment left this
+/// replica's disk later, so its objects wait longer. The delete of the
+/// first segment alone then removes offsets 2 and 3, which a consumer that
+/// stores offset 1 while the job waits to run still reads.
+#[compio::test]
+async fn given_a_delete_of_a_wider_stored_log_when_a_consumer_stores_an_offset_below_its_bound_should_keep_the_objects()
+ {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    lead(&mut partition);
+    let deleter = faulty_deleter();
+    let store = faulty_store(&deleter);
+    let watermark = Box::pin(upload_wider_segment(&records, store)).await;
+    assert_eq!(watermark, SEALED[1].1);
+    let (first_start, first_end) = SEALED[0];
+    Box::pin(enforce(&mut partition, first_end)).await;
+    let _: Option<_> = pass(&mut partition, &deleter, IggyTimestamp::now(), first_end).await;
+    Box::pin(enforce(&mut partition, watermark)).await;
+    let later = after(IggyTimestamp::now(), grace());
+    partition
+        .object_deletes
+        .retired
+        .retire(SEALED[1].0, SEALED[1].1, later);
+    let due = past_the_grace_period();
+    let (job, scope) = partition
+        .begin_object_delete(due, Some(watermark))
+        .expect("the delete of the first segment starts");
+    assert_eq!(
+        job.work,
+        ObjectDeleteWork::Delete {
+            start_offsets: vec![first_start],
+            retry_etags: BTreeMap::new(),
+            bound: watermark,
+        }
+    );
+
+    Box::pin(commit_store(&mut partition, first_end)).await;
+    let id = job.id;
+    let outcome = deleter.run(job, scope).await;
+    partition.finish_object_delete(id, outcome, due);
+
+    assert!(holds(&store.inner, first_start));
 }
 
 /// Boot could not load the offset file of the consumer, so the primary does

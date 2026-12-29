@@ -28,7 +28,17 @@ public class InvalidCertificatePathException : Exception
     /// <param name="tlsCertificatePath">Certificate path</param>
     public InvalidCertificatePathException(string tlsCertificatePath) : base(
         $"Invalid TLS certificate path: {tlsCertificatePath}")
+    {
+    }
 
+    /// <summary>
+    ///     Initializes a new instance of the <see cref="InvalidCertificatePathException" /> class with details.
+    /// </summary>
+    /// <param name="tlsCertificatePath">Certificate path</param>
+    /// <param name="detail">Failure detail</param>
+    /// <param name="innerException">Underlying cryptographic exception, if any</param>
+    public InvalidCertificatePathException(string tlsCertificatePath, string detail, Exception? innerException = null)
+        : base($"Invalid TLS certificate path '{tlsCertificatePath}': {detail}", innerException)
     {
     }
 }

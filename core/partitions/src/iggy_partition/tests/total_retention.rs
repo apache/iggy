@@ -18,6 +18,7 @@
 use super::eviction::{
     KEEP_NOTHING, chain_records, confirm, evict, reboot, tiered_partition_on_disk,
 };
+use super::retention::{CONSUMER_ID, seed_consumer_offset};
 use super::segment_chain::tiered_partition;
 use super::*;
 use crate::iggy_partition::retention_end;
@@ -77,13 +78,6 @@ fn starts(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
 
 fn sealed_size(partition: &IggyPartition<IggyMessageBus>, slot: usize) -> u64 {
     partition.log.segments()[slot].size.as_bytes_u64()
-}
-
-fn commit_consumer_offset(partition: &IggyPartition<IggyMessageBus>, offset: u64) {
-    partition.consumer_offsets.borrow_mut().insert(
-        7,
-        ConsumerOffset::new(ConsumerKind::Consumer, 7, offset, String::new()),
-    );
 }
 
 fn file(directory: &Path, start_offset: u64, extension: &str) -> PathBuf {
@@ -204,10 +198,16 @@ async fn given_a_committed_consumer_offset_when_the_primary_decides_should_stop_
     let (_directory, partition) = Box::pin(partition_with_remote_segments()).await;
     let decide = || partition.total_retention_end(an_hour_from_now(), one_second(), Some(0));
 
-    commit_consumer_offset(&partition, SEALED[1].1 - 1);
+    seed_consumer_offset(&partition, CONSUMER_ID, SEALED[1].1 - 1);
     assert_eq!(decide(), Some(SEALED[0].1));
 
-    commit_consumer_offset(&partition, SEALED[0].1 - 1);
+    let group = ConsumerKind::ConsumerGroup;
+    partition.seed_recovered_consumer_offset(group, CONSUMER_ID, 0, 0);
+    partition.apply_local_poll_offset(group, CONSUMER_ID, SEALED[1].1);
+    assert_eq!(decide(), None);
+    partition.forget_recovered_consumer_offset(group, CONSUMER_ID);
+
+    seed_consumer_offset(&partition, CONSUMER_ID, SEALED[0].1 - 1);
     assert_eq!(decide(), None);
 }
 
@@ -345,7 +345,7 @@ async fn given_a_removed_segment_whose_files_came_back_when_the_partition_boots_
     rebooted.dirty_offset.store(last_offset, Ordering::Relaxed);
     rebooted.set_offset_space_used(true);
     // A consumer that stored an offset in the trimmed range to rewind.
-    commit_consumer_offset(&rebooted, first_start);
+    seed_consumer_offset(&rebooted, CONSUMER_ID, first_start);
 
     for strategy in [
         PollingStrategy::offset(first_start),
@@ -398,7 +398,7 @@ async fn given_two_removed_segments_whose_files_came_back_when_polling_by_timest
     rebooted.offset.store(last_offset, Ordering::Release);
     rebooted.dirty_offset.store(last_offset, Ordering::Relaxed);
     rebooted.set_offset_space_used(true);
-    commit_consumer_offset(&rebooted, SEALED[0].0);
+    seed_consumer_offset(&rebooted, CONSUMER_ID, SEALED[0].0);
 
     let args = PollingArgs::new(PollingStrategy::timestamp(IggyTimestamp::from(0)), 1, false);
     let result = rebooted
@@ -487,9 +487,9 @@ async fn given_a_link_position_when_the_primary_decides_should_hold_retention_un
     // The lowest of two holders holds, and a consumer below both holds more.
     partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1, 1, 1);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[0].1));
-    commit_consumer_offset(&partition, 0);
+    seed_consumer_offset(&partition, CONSUMER_ID, 0);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), None);
-    partition.consumer_offsets.borrow_mut().clear();
+    partition.forget_recovered_consumer_offset(ConsumerKind::Consumer, CONSUMER_ID);
 
     // Deleting the group of a holder deletes its offset, which releases it.
     partition.forget_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1);

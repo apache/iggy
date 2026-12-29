@@ -338,7 +338,7 @@ async fn upload_sealed(partition: &mut IggyPartition<IggyMessageBus>, store: &Fa
 }
 
 /// Upload the same records with a wider segment boundary on the other replica.
-async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
+pub(super) async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
     let (_directory, other) = Box::pin(wider_partition(records)).await;
     let upload = other.next_segment_upload().unwrap();
     upload_segment(store, &layout(), &upload).await.unwrap();
@@ -578,7 +578,11 @@ async fn given_a_recovered_trim_with_its_log_when_retiring_after_the_sweep_shoul
     let (start, end) = SEALED[0];
     // Crash after the trim reached disk but before the log was unlinked.
     let job = partition.capture_segment_removal().unwrap();
-    job.trim.unwrap().execute().await.unwrap();
+    job.trim
+        .unwrap()
+        .execute(&partition.storage())
+        .await
+        .unwrap();
     drop(partition);
 
     let mut partition = Box::pin(reboot(&config)).await;

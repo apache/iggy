@@ -22,7 +22,7 @@ use crate::install_backup::BACKUP;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
 use crate::offset_recovery::{
     load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
-    load_group_offsets_with_storage,
+    load_group_offsets_with_storage, reclaim_retired_group_files,
 };
 use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_storage};
 use crate::segment_chain::SegmentRecord;
@@ -44,7 +44,7 @@ use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-pub use crate::state_transfer::inspect_retry_checkpoint;
+pub use crate::state_transfer::{inspect_retired_consumer_groups, inspect_retry_checkpoint};
 
 /// The offsets a partition copy stores, as boot loads them.
 #[derive(Debug, Default)]
@@ -54,9 +54,13 @@ pub struct OffsetsInspection {
     pub positions: Vec<StoredPosition>,
     /// Positions of groups managed outside the server, which boot never bounds.
     pub external_groups: usize,
-    /// Consumers and consumer groups whose offset file did not load, so
-    /// that boot does not know their positions.
-    pub unloaded_positions: usize,
+    /// Consumers whose offset file did not load, so that boot does not know
+    /// their positions.
+    pub unloaded_consumers: usize,
+    /// Consumer groups whose offset file did not load, so that boot does not
+    /// know their positions. Boot removes the files of the groups that the
+    /// checkpoint retires, so they are not among them.
+    pub unloaded_groups: Vec<u32>,
     /// The op the emptied-table marker names, `0` without one.
     pub emptied_op: u64,
 }
@@ -67,11 +71,28 @@ impl OffsetsInspection {
     #[must_use]
     pub fn consumer_barrier(&self) -> ConsumerBarrier {
         let lowest_loaded = self.positions.iter().map(|position| position.offset).min();
-        if self.unloaded_positions > 0 {
+        if self.unloaded_consumers > 0 || !self.unloaded_groups.is_empty() {
             return ConsumerBarrier::Unknown { lowest_loaded };
         }
         lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
     }
+}
+
+/// The lowest offset that the consumer offset stores in `prepares` past
+/// `checkpoint_op` name.
+///
+/// Boot replays them before it settles a lost chain and counts them in its
+/// consumer barrier, see `IggyPartition::recovered_offset_barrier`.
+#[must_use]
+pub fn staged_offset_floor(prepares: &[Message<PrepareHeader>], checkpoint_op: u64) -> Option<u64> {
+    prepares
+        .iter()
+        .filter(|prepare| prepare.header().op > checkpoint_op)
+        .filter_map(|prepare| match ReplicatedOperation::try_from(prepare) {
+            Ok(ReplicatedOperation::Offset(pending)) => pending.barrier_offset(),
+            Ok(ReplicatedOperation::Append | ReplicatedOperation::Send) | Err(_) => None,
+        })
+        .min()
 }
 
 /// A position a consumer or a consumer group stored.
@@ -306,7 +327,12 @@ pub async fn verify_remote_segments<S: ObjectStore>(
 }
 
 /// Load the stored offsets of the partition `namespace` through `storage` as
-/// boot does. A directory boot has not created yet holds none.
+/// boot does.
+///
+/// Boot removes the offset files that did not load of the consumer groups
+/// that `retired` retires. It reads that catalog from the receipt
+/// checkpoint, see [`inspect_retired_consumer_groups`]. A directory boot has
+/// not created yet holds none.
 ///
 /// # Errors
 /// Returns the loader's error for a directory or a record that cannot be read.
@@ -314,6 +340,7 @@ pub async fn inspect_offsets(
     storage: &ReadOnlyStorage,
     config: &PartitionsConfig,
     namespace: IggyNamespace,
+    retired: impl Fn(u64) -> bool,
 ) -> Result<OffsetsInspection, IggyError> {
     let (stream_id, topic_id, partition_id) = (
         namespace.stream_id(),
@@ -326,7 +353,7 @@ pub async fn inspect_offsets(
     if present(storage, &consumers).await? {
         let recovered = load_consumer_offsets_with_storage(storage, &consumers).await?;
         has_stranded |= !recovered.stranded_ids.is_empty();
-        inspection.unloaded_positions += recovered.stranded_ids.len();
+        inspection.unloaded_consumers = recovered.stranded_ids.len();
         inspection
             .positions
             .extend(recovered.entries.iter().map(|offset| StoredPosition {
@@ -337,10 +364,13 @@ pub async fn inspect_offsets(
     }
     let groups = config.get_consumer_group_offsets_path(stream_id, topic_id, partition_id);
     if present(storage, &groups).await? {
-        let recovered =
+        let mut recovered =
             load_group_offsets_with_storage(storage, &groups, ConsumerKind::ConsumerGroup).await?;
+        reclaim_retired_group_files(storage, &groups, &mut recovered, retired).await;
         has_stranded |= !recovered.stranded_ids.is_empty();
-        inspection.unloaded_positions += recovered.stranded_ids.len();
+        inspection
+            .unloaded_groups
+            .clone_from(&recovered.stranded_ids);
         inspection
             .positions
             .extend(recovered.entries.iter().map(|(_, offset)| StoredPosition {

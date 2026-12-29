@@ -358,6 +358,7 @@ where
             return;
         };
         let record = upload.record;
+        let storage = partition.storage();
         let undelivered = Rc::clone(&self.undelivered_segment_uploads);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
@@ -367,7 +368,7 @@ where
                 created_revision,
                 attempt,
                 record,
-                outcome: uploader.upload(upload, scope).await,
+                outcome: uploader.upload(upload, scope, storage).await,
             });
             let frame =
                 ShardFrame::lifecycle(LifecycleFrame::SegmentUploadFinished(finished_upload));

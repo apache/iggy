@@ -441,6 +441,12 @@ impl VsrState {
             .is_some_and(|adopted| adopted.op_head > head)
     }
 
+    /// Views are ordered only within the configuration epoch that recorded them.
+    #[must_use]
+    pub fn durable_view_for_epoch(&self, resolved_epoch: ConfigurationEpoch) -> Option<(u32, u32)> {
+        (self.configuration_epoch() == resolved_epoch).then_some((self.view, self.log_view))
+    }
+
     /// METADATA plane: the history certificate this record carries, `None` for a
     /// record written before certificates existed.
     ///
