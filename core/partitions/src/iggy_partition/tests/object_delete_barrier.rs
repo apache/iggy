@@ -86,10 +86,10 @@ async fn replicas() -> Replicas {
         upload_segment(&*store, &layout(), &next).await.unwrap();
         backup.note_segment_uploaded(&next.record);
     }
+    attach(&mut backup, Rc::new(SharedStore(Rc::clone(&store))));
     confirm(&mut backup, &[SEALED[0].0]);
     Box::pin(evict(&mut backup, SEALED[0].1, KEEP_NOTHING)).await;
     assert_eq!(backup.log.segments()[0].location, SegmentLocation::Remote);
-    attach(&mut backup, Rc::new(SharedStore(Rc::clone(&store))));
     backup.consensus.set_view(1);
     assert!(!backup.consensus.is_primary());
     Replicas {

@@ -159,6 +159,10 @@ impl DurableConsumerOffsets {
         }
     }
 
+    pub(crate) const fn membership_epoch(&self) -> u64 {
+        self.membership_epoch.get()
+    }
+
     fn bump_membership_epoch(&self) {
         self.membership_epoch
             .set(self.membership_epoch.get().wrapping_add(1));

@@ -108,6 +108,13 @@ where
         self.durable_consumer_offsets.count(kind)
     }
 
+    /// The consumer or group ids of `kind` currently in the durable offset table.
+    #[must_use]
+    pub fn durable_consumer_offset_ids(&self, kind: ConsumerKind) -> Vec<u32> {
+        self.durable_consumer_offsets
+            .with_entries(kind, |entries| entries.keys().copied().collect())
+    }
+
     /// The number of `kind` keys that count against its capacity: the durable
     /// keys plus every pending, provisional or stranded key they do not hold.
     #[must_use]

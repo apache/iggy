@@ -544,6 +544,37 @@ pub async fn clamp_consumer_offsets<B: MessageBus, SB: SuperblockStore>(
     clamp_consumer_offsets_with_storage(&partition.storage(), partition, namespace).await
 }
 
+/// Check a shadow's stored positions against the manifest its committed WAL
+/// will expose, even when the shard hasn't replayed it yet.
+///
+/// # Errors
+/// As [`clamp_consumer_offsets`].
+pub async fn clamp_peer_consumer_offsets<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    peer_end: u64,
+) -> Result<(), PartitionRecoveryError> {
+    clamp_peer_consumer_offsets_with_storage(&partition.storage(), partition, namespace, peer_end)
+        .await
+}
+
+/// Clamp a shadow to its committed peer frontier on the filesystem that supplied its offsets.
+///
+/// # Errors
+/// As [`clamp_peer_consumer_offsets`].
+pub async fn clamp_peer_consumer_offsets_with_storage<
+    S: DurableStorage,
+    B: MessageBus,
+    SB: SuperblockStore,
+>(
+    storage: &S,
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    peer_end: u64,
+) -> Result<(), PartitionRecoveryError> {
+    clamp_offsets(storage, partition, namespace, Some(peer_end)).await
+}
+
 /// Clamp recovered offsets on the filesystem that supplied them, after WAL replay.
 ///
 /// # Errors
@@ -556,6 +587,15 @@ pub async fn clamp_consumer_offsets_with_storage<
     storage: &S,
     partition: &IggyPartition<B, SB>,
     namespace: IggyNamespace,
+) -> Result<(), PartitionRecoveryError> {
+    clamp_offsets(storage, partition, namespace, None).await
+}
+
+async fn clamp_offsets<S: DurableStorage, B: MessageBus, SB: SuperblockStore>(
+    storage: &S,
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    peer_end: Option<u64>,
 ) -> Result<(), PartitionRecoveryError> {
     // Its counters skipped the WAL replay, and its stored offsets guard the
     // install. See `clamp_consumer_offsets`.
@@ -572,14 +612,17 @@ pub async fn clamp_consumer_offsets_with_storage<
     // "past the log" the way a torn offset file is. Bounding it by the data head
     // instead walks a committed consumer position BACKWARD across the restart,
     // which is the silent re-read the reservation exists to prevent.
-    // Each frontier is exclusive. A zero bound rules out even a stored zero.
-    let import_frontier = partition
-        .import_fence()
-        .map_or(0, |fence| fence.target.next_offset);
-    let offset_frontier = partition
-        .offset_frontier_with_peer_manifest()
-        .max(import_frontier);
-    let offset_space_end = offset_frontier.max(partition.mint_frontier());
+    // Both frontiers are one past an offset and read 0 while the partition has
+    // minted nothing, which leaves no valid stored offset, 0 included.
+    let offset_frontier = peer_end.unwrap_or_else(|| {
+        partition.offset_frontier_with_peer_manifest().max(
+            partition
+                .import_fence()
+                .map_or(0, |fence| fence.target.next_offset),
+        )
+    });
+    let offset_space_end =
+        peer_end.unwrap_or_else(|| offset_frontier.max(partition.mint_frontier()));
     // The target is the committed frontier, which boot restores at the WAL
     // checkpoint, not the replayed tail above it: a view change can still cut
     // that tail, and an offset left above the log makes its consumer skip.

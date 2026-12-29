@@ -83,6 +83,7 @@ const LISTING_SLOT: usize = 0;
 #[derive(Debug, Clone, Copy)]
 pub struct OffsetWrite<'a> {
     pub(crate) topic: &'a TopicTarget,
+    pub(crate) geo: bool,
     pub(crate) partition: u32,
     /// Deletes the stored offset when negative.
     pub(crate) offset: i64,
@@ -100,6 +101,7 @@ impl<'a> OffsetWrite<'a> {
             partition,
             offset,
             context: PartitionContext::default(),
+            geo: false,
         }
     }
 }
@@ -156,10 +158,7 @@ impl IggyBridge {
     /// Stores each offset of `commits` as a committed offset of Kafka group `group`. One result per
     /// commit, in order.
     ///
-    /// A negative offset deletes the key instead. Kafka consumers read any negative offset as
-    /// none, and Iggy cannot store one. A key or a group that is not there counts as deleted. A
-    /// store that finds no Iggy group for the offsets creates it. A replay that Iggy already
-    /// applied counts as done.
+    /// A negative offset deletes the key. If a geo or shadow topic holds an adopted offset, a negative `OffsetCommit` or `OffsetDelete` can create the local Iggy group to reset it. The group remains after the reset. A missing offset counts as deleted. A store creates the group if needed. A replay that Iggy already applied counts as done.
     ///
     /// Commits on one slot start one at a time, in the order given. A stored offset adds `group`
     /// to [`Self::offset_groups`] at once. Each topic that a commit stored to, or may have, counts
@@ -181,10 +180,7 @@ impl IggyBridge {
             Ok(names) => Arc::new(names),
             Err(error) => return refused_all(commits.len(), &error),
         };
-        let storing = commits
-            .iter()
-            .any(|commit| commit.offset >= 0)
-            .then(|| Arc::new(self.group_index.storing(group)));
+        let storing = Arc::new(self.group_index.storing(group));
         // `join_all` polls each call once, in order, before any again, so calls on one slot
         // queue for it in order.
         let results = join_all(commits.iter().map(|&commit| {
@@ -194,22 +190,22 @@ impl IggyBridge {
                 partition,
                 offset,
                 context,
+                geo,
                 ..
             } = commit;
-            let storing = if offset >= 0 { storing.clone() } else { None };
-            let held = storing.clone();
+            let storing = Arc::clone(&storing);
+            let held = (offset >= 0).then(|| Arc::clone(&storing));
             let run = move |client: Arc<IggyClient>| async move {
                 let write = OffsetWrite {
                     topic: &topic,
+                    geo,
                     partition,
                     offset,
                     context,
                 };
                 let mut created = None;
                 let written = commit_on(&client, &names, write, |id| created = Some(id)).await;
-                if let Some(storing) = storing
-                    && may_have_stored(&written, created)
-                {
+                if created.is_some() || (offset >= 0 && may_have_stored(&written, geo)) {
                     storing.stored(&topic, created);
                 }
                 written
@@ -1333,18 +1329,52 @@ async fn commit_on(
     let (stream_id, topic_id) = (&write.topic.stream_id, &write.topic.topic_id);
     let Ok(offset) = u64::try_from(write.offset) else {
         // A deletion takes the partition of the position, and no offset.
-        let position = Checkpoint::new(write.partition, 0, write.context);
-        return match write_with_recovery(client, stop.into_std(), || {
-            stopped_by(
-                stop,
-                client.delete_consumer_position(consumer, stream_id, topic_id, &position),
-            )
-        })
-        .await
-        {
-            Err(
-                IggyError::ConsumerOffsetNotFound(_) | IggyError::ConsumerGroupNameNotFound(..),
-            ) => Ok(()),
+        let delete = async |context: PartitionContext| {
+            let position = Checkpoint::new(write.partition, 0, context);
+            write_with_recovery(client, stop.into_std(), || {
+                stopped_by(
+                    stop,
+                    client.delete_consumer_position(consumer, stream_id, topic_id, &position),
+                )
+            })
+            .await
+        };
+        return match delete(write.context).await {
+            Err(IggyError::ConsumerOffsetNotFound(_)) => Ok(()),
+            Err(IggyError::ConsumerGroupNameNotFound(..)) => {
+                // On a geo or shadow topic, another datacenter can hold an
+                // adopted offset for the group name without a local Iggy group.
+                let read = stopped_by(
+                    stop,
+                    client.get_consumer_offset(
+                        consumer,
+                        stream_id,
+                        topic_id,
+                        Some(write.partition),
+                    ),
+                );
+                let adopted = match with_request_timeout(read).await {
+                    Ok(found) => found,
+                    Err(BridgeError::Iggy(IggyError::ConsumerGroupNameNotFound(..))) => None,
+                    Err(error) => return Err(error),
+                };
+                if adopted.is_none() {
+                    return Ok(());
+                }
+                if let Some(id) =
+                    create_offset_group(client, write.topic, &names.group, stop).await?
+                {
+                    created(id);
+                }
+                let context = context_with_group(client, write, stop).await?;
+                match delete(context).await {
+                    Err(
+                        IggyError::ConsumerOffsetNotFound(_)
+                        | IggyError::ConsumerGroupNameNotFound(..),
+                    ) => Ok(()),
+                    deleted => landed(deleted),
+                }
+            }
             deleted => landed(deleted),
         };
     };
@@ -1408,15 +1438,16 @@ async fn context_with_group(
     })
 }
 
-/// Whether a commit that ended with `written` can have stored an offset, or created the Iggy
-/// group: it did, it ended in doubt, or `created` holds the id of the group it created. Only such
-/// a commit counts for `DeleteGroups`, so a commit that Iggy refused costs no memory there.
-const fn may_have_stored(written: &Result<(), BridgeError>, created: Option<u32>) -> bool {
-    created.is_some()
-        || matches!(
+/// A geo or shadow partition can refuse an upload after committing locally.
+const fn may_have_stored(written: &Result<(), BridgeError>, geo: bool) -> bool {
+    matches!(
+        written,
+        Ok(()) | Err(BridgeError::Iggy(IggyError::OperationUncertain(_)))
+    ) || (geo
+        && matches!(
             written,
-            Ok(()) | Err(BridgeError::Iggy(IggyError::OperationUncertain(_)))
-        )
+            Err(BridgeError::Iggy(IggyError::TooManyConsumerOffsets))
+        ))
 }
 
 /// A write whose replay Iggy refuses because the first try landed is done.
@@ -1900,22 +1931,19 @@ mod tests {
         assert_eq!(most_partitions(None, None), None);
     }
 
-    /// Only a commit that can have stored an offset counts for `DeleteGroups`, so commits that
-    /// Iggy refuses cannot fill the gateway's memory.
     #[test]
-    fn given_a_commit_iggy_refused_should_count_only_if_it_created_the_group() {
+    fn given_a_geo_limit_refusal_when_tracking_commits_should_keep_the_topic_for_delete_groups() {
         let refused = Err(BridgeError::Iggy(IggyError::Unauthorized));
         let in_doubt = Err(BridgeError::Iggy(IggyError::OperationUncertain(7)));
         let blocked = Err(BridgeError::Iggy(IggyError::OperationNotRetained(7)));
-
-        assert!(may_have_stored(&Ok(()), None));
-        assert!(may_have_stored(&in_doubt, None));
-        assert!(!may_have_stored(&refused, None));
-        assert!(!may_have_stored(&blocked, None));
-        assert!(
-            may_have_stored(&refused, Some(3)),
-            "the group it created is there"
-        );
+        let full = Err(BridgeError::Iggy(IggyError::TooManyConsumerOffsets));
+        for geo in [true, false] {
+            assert!(may_have_stored(&Ok(()), geo));
+            assert!(may_have_stored(&in_doubt, geo));
+            assert!(!may_have_stored(&refused, geo));
+            assert!(!may_have_stored(&blocked, geo));
+            assert_eq!(may_have_stored(&full, geo), geo);
+        }
     }
 
     /// A commit that Iggy refuses stores nothing, so it adds no topic to delete on.

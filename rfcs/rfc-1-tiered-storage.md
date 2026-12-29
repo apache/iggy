@@ -84,8 +84,8 @@ directories at one path, or a MinIO on each node's `localhost`, look identical. 
 store identity object carrying its `cluster_uid` (see [Object layout](#object-layout)) under its
 prefix, and a node uploads, evicts or deletes objects only after reading that object back through
 its own backend since it booted. Enabling tiering on a topic is refused while any node cannot. A
-store that becomes unreachable later is an outage, during which eviction of floored segments
-continues, while an identity found missing or different stops the node's uploads, eviction and
+store outage can prevent a replica from confirming a floored segment. It keeps the local log
+until it can confirm the remote copy. A missing or different identity stops uploads, eviction and
 deletions. Remote reads of the node's own store are not gated by the identity. A node booted
 during an outage evicts nothing until the store returns. A node that finds tiered segments on disk with no
 backend configured refuses to boot.
@@ -108,8 +108,8 @@ that turns it off is refused with `OptionNotUpdatable`.
 Each node exports read cache and fetch counters, the store identity and reachability gauges, the
 shard's oldest segment upload lag, and the anomalies the verify pass and the orphan sweep find. A store outage affects neither producers
 nor consumers of warm data while the disk has room: uploads retry, the floor stops, and cold reads
-have their own admission cap. Segments uploaded before the outage keep being evicted, so local disk
-passes the local envelope only once data written during the outage fills it. An outage that
+have their own admission cap. Local disk usage can grow beyond the envelope as segments awaiting
+remote confirmation stay on disk. An outage that
 outlasts the disk meets the node's [free-space reserve](#free-space-reserve), and producers get the
 retryable `TransientNotAccepted` (58) instead of a full disk.
 
@@ -245,9 +245,11 @@ Boot rules:
 - Tiered segments are always a prefix of the chain, below the WAL checkpoint-cursor segment.
   Contiguity uses marker bounds, a missing middle `.log` with no marker is still a hole, and an
   `.anchor` gap is admitted whichever side is tiered.
-- The first segment must start at or below the trim point plus one, or boot refuses the partition.
-  The check is local on purpose: metadata at boot can trail the last truncation this replica
-  enforced, so comparing with `deleted_up_to_offset` would refuse healthy replicas.
+- A crash can leave local files behind a durable trim. Boot checks the chain's partition
+  identity and verifies that the trim covers each retired log completely. It checks the WAL
+  checkpoint and the retained chain before reclaiming those files. The first live segment
+  must start at or below the trim point plus one. Metadata at boot can trail the last
+  truncation the replica enforced.
 - A missing chain file is not a refusal by itself, since boot cannot tell it from a crash between
   the enable and the file's creation. A replica whose local log starts where nothing can be missing
   starts a new chain. Otherwise it rebuilds its markers from the store, only below its first local
@@ -267,15 +269,19 @@ the segment list, so resolving a poll's start by offset or timestamp is unchange
 
 ### Roles
 
-Every replica can check the uploaded bytes against its own copy before evicting, without re-reading
-the segment on the eviction path. A mismatch never evicts and never advances the floor. To that end
-each replica of a tiered topic hashes every segment on its commit path, so the hash describes the
-bytes consensus agreed on rather than what a disk returns later. A segment not fully hashed that
-way, because it sealed or was active before the replica applied the enable, or arrived by state
-transfer, is hashed once from disk, a weaker guarantee named as such. Hashes are durable from the
-moment they exist: a replica keeps each segment's hash, each applied advance's hash until its check
-has run, and the check's result, and state transfer carries them, so no restart, snapshot or
-install loses a hash or a pending check.
+Each replica checks the uploaded segment against its commit-path hash when checking a floor
+advance. A mismatch blocks the floor advance and eviction. The hash describes the bytes consensus
+agreed on rather than what a disk returns later. A segment not fully hashed that way, because it
+sealed or was active before the replica applied the enable, or arrived by state transfer, is
+hashed once from disk, a weaker guarantee named as such. Hashes are durable from the moment
+they exist: a replica keeps each segment's hash, each applied advance's hash until its check has
+run, and the check's result. State transfer carries them, so no restart, snapshot or install
+loses a hash or a pending check.
+
+Before evicting an indexed segment, a replica also checks that the remote index points to the
+right batch boundaries. With a matching provider CRC32C and a readable local copy, this check
+scans the local log and samples the remote body. If the local scan cannot verify the log, the
+replica verifies the remote log and index using range reads.
 
 #### Primary: upload and floor advancement
 
@@ -302,9 +308,9 @@ entry's position, offset and timestamp to a batch in that same log traversal. If
 the log PUT early, the uploader finishes the traversal before writing the hint. An index can start
 at a later batch or repeat an identical entry. A lookup before its first entry starts at byte zero.
 The hint size is bounded by the maximum number of batch headers in the largest legal segment,
-times the index entry size. An existing whole index within that bound can be reused when its
-segment metadata matches the log record. A legacy or stale whole index is replaced with the uploader's index using
-the observed index ETag. A concurrent change forces a retry from the log. The uploader rechecks the
+times the index entry size. To reuse a whole index under a start-offset key, the uploader checks
+the size bound and segment metadata, then verifies its entries against the batches in the stored
+log. It replaces an unbound or stale hint using the observed index ETag. A concurrent change forces a retry from the log. The uploader rechecks the
 log before reporting success. If retention retired the segment during upload, its objects are
 scheduled for deletion and no advance covers it. The watermark alone never deletes an object.
 
@@ -320,9 +326,10 @@ so a command a former primary prepared can only repeat a true statement.
 
 #### Every replica: local eviction
 
-Eviction follows the retention pattern: a pass on the pump picks the segments and the partition's
-I/O lane runs one eviction job per segment, so eviction never holds the lane ahead of
-materialization and never reads or hashes a segment. A pass is staged when the floor rises, as
+A pass on the pump picks the segments. Before unlinking a local log, the replica verifies the
+remote log and index outside the partition I/O lane. If the remote index is missing, it verifies
+that the recorded log can rebuild it. The lane runs one local eviction job per confirmed segment.
+A pass is staged when the floor rises, as
 truncation enforcement is today, and by the cleaner's timer for segments that age out of the local
 envelope with no floor change. Each pass replaces the queued cutoff so a wider local envelope can
 keep logs whose eviction has not started.
@@ -492,7 +499,8 @@ ranges come from one object version and verifies batch checksums and offsets. It
 completed index through the same staging file and rename as a normal fetch. A cold read of legacy
 data can therefore cost one scan per local index rebuild. If retention retires the segment while
 the fetch is reading it, waiting polls receive a retryable result. The fetch stops after the
-outstanding request.
+outstanding request. Long-term segments key the log and index by both offsets. A reader fetches
+the index for that exact range.
 
 #### Latency, timeouts and errors
 
@@ -617,9 +625,11 @@ shard loses primacy or whose incarnation retires is cancelled for good.
 
 - **State transfer.** The chain file travels as one artifact rather than one entry per segment,
   since the transfer manifest's entry count is capped. The receiver installs it, trim point
-  included, with the machines' snapshot, and fetches indexes lazily. No segment bytes cross between
-  replicas for data the store holds, including a stored segment the sender still keeps on disk once
-  the store confirms it.
+  included, with the machines' snapshot, and fetches indexes lazily. Only the contiguous stored
+  prefix travels as chain records alone. At the first unconfirmed local segment the sender
+  includes its log bytes and those of the remaining local suffix. Before retiring a local
+  backup in favor of remote records, the receiver verifies the replacements and rechecks
+  their object versions.
 - **Delete.** The history fence of a two-phase delete is an op of the same sequence, so no floor
   command commits after it, and the next incarnation starts with an empty floor. When metadata
   completes the delete, the reconciler removes the directory, and the metadata primary queues its
@@ -866,17 +876,11 @@ every other count:
   bounded in time once the age roll lands. Uploading at the envelope's edge leaves the whole local
   window, hours or days of data, with no copy outside the cluster, and the bucket can serve as an
   archive and restore source only if it is close to complete.
-- **Eviction stays local.** By the time a segment leaves the envelope it was uploaded long ago, so
-  freeing its space is a local file operation gated on an offset that is already replicated. The
-  alternative puts a PUT and a floor commit between "over budget" and "space freed", on the path
-  that runs exactly when the disk is filling up.
-- **A buffer during a store outage.** Segments uploaded before an outage keep being evicted during
-  it, so local disk first exceeds the envelope only once data written during the outage fills it.
-  With uploads at the envelope's edge, eviction stops the moment the store does.
+- **Upload precedes eviction.** Once the segment leaves the envelope, the upload and floor
+  commit can already be complete. The replica confirms the stored copy before freeing local space.
 - **Smoother load.** Uploads follow the write rate, one segment per seal. With uploads at the
   envelope's edge, lowering a local retention option turns much of the envelope into an upload
-  burst. With uploads at seal it turns into eviction, which is local and fast, and changing local
-  retention never creates network work.
+  burst. With uploads at seal the cleaner can verify copies already present in the store.
 - **One loop.** The upload loop needs only "sealed and above the floor", not a second evaluation of
   local retention on the primary that must agree with every replica's own.
 
@@ -885,10 +889,9 @@ segment once it rolls, independently of local retention.
 
 ### Why a replicated floor rather than per-replica knowledge
 
-Alternatives: every replica uploads (triples PUT traffic and egress), or each replica HEADs an
-object before evicting it (puts an object store round trip on a backup's housekeeping path and makes
-a store outage stall eviction cluster-wide). A replicated offset is one command per uploaded
-segment, applied on every replica by the same machinery.
+One primary uploads each sealed segment and commits its floor advance. Every replica applies the
+same advance and checks the segment hash. Before local eviction it also confirms that the stored
+copy is still readable.
 
 ### Why the state machine holds one offset, not a manifest
 

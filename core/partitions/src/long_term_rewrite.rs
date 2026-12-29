@@ -76,7 +76,7 @@ use crate::poll_plan::DiskFault;
 use crate::remote_segments::{ReadPolicy, RemoteRange, RemoteSegments};
 use crate::rewrite_share::{RewriteBudget, RewriteShare};
 use crate::segment_chain::{HashSource, SegmentHasher, SegmentRecord};
-use crate::segment_upload::{LogPut, UploadError, memory_body, store_segment};
+use crate::segment_upload::{IndexKeyKind, LogPut, UploadError, memory_body, store_segment};
 use crate::state_machine::CommandKind;
 use crate::state_transfer::ChunkHasher;
 
@@ -362,6 +362,7 @@ impl SegmentRewrite {
                 &record,
                 LogPut {
                     key: key(SegmentObject::Log),
+                    key_kind: IndexKeyKind::StartAndEnd,
                     body: future::ready(Ok(memory_body(&log))),
                     // The one put of a large object that no producer waits for,
                     // where the round trips of an upload in parts pay off.

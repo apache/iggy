@@ -17,6 +17,7 @@
 
 import {
   HEADER_SIZE,
+  REPLY_OFFSET,
   readSize
 } from '../wire/vsr/header.js';
 
@@ -32,12 +33,10 @@ export type ExtractedFrames = {
   remainder: Buffer
 };
 
-const declaredFrameSize = (
-  header: Buffer,
+const validateDeclaredSize = (
+  declaredSize: number,
   maximumFrameSize: number
 ): number => {
-  const declaredSize = readSize(header);
-
   if (declaredSize < HEADER_SIZE)
     throw new ProtocolFrameError(
       `declared frame size ${declaredSize} is below header size`
@@ -49,6 +48,11 @@ const declaredFrameSize = (
     );
   return declaredSize;
 };
+
+const declaredFrameSize = (
+  header: Buffer,
+  maximumFrameSize: number
+): number => validateDeclaredSize(readSize(header), maximumFrameSize);
 
 export const extractResponseFrames = (
   buffer: Buffer,
@@ -122,10 +126,12 @@ export class ResponseFrameDecoder {
       if (this.expectedFrameSize === undefined) {
         if (this.bufferedLength < HEADER_SIZE)
           break;
-        this.expectedFrameSize = declaredFrameSize(
-          this.peek(HEADER_SIZE),
-          this.maximumFrameSize
-        );
+        const first = this.chunks[this.chunkIndex];
+        const sizeEnd = this.chunkOffset + REPLY_OFFSET.size + 4;
+        const declared = sizeEnd <= first.length
+          ? first.readUInt32LE(this.chunkOffset + REPLY_OFFSET.size)
+          : readSize(this.peek(HEADER_SIZE));
+        this.expectedFrameSize = validateDeclaredSize(declared, this.maximumFrameSize);
       }
       if (this.bufferedLength < this.expectedFrameSize)
         break;
@@ -199,7 +205,7 @@ export class ResponseFrameDecoder {
     if (this.chunkIndex === 0)
       return;
     if (this.chunkIndex === this.chunks.length) {
-      this.chunks = [];
+      this.chunks.length = 0;
       this.chunkIndex = 0;
       return;
     }
