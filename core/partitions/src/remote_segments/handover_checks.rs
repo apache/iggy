@@ -23,10 +23,33 @@ use futures::{StreamExt, TryStreamExt, stream};
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use iggy_object_store::ObjectPrefix;
 
-use super::{HandoverVersions, RemoteSegments, STORED_SEGMENT_CHECKS, SegmentVerification};
+use super::{
+    HandoverVersions, RemoteSegments, STORED_SEGMENT_CHECKS, STORED_SEGMENT_HEAD_TIMEOUT,
+    SegmentVerification, version_pass_budget,
+};
 use crate::handover::HandoverCutError;
 use crate::poll_plan::DiskFault;
 use crate::segment_chain::SegmentRecord;
+
+impl HandoverVersions {
+    pub(crate) fn recheck_budget(&self, records: &[SegmentRecord]) -> Duration {
+        // The ordered buffer can start each batch once the previous batches
+        // finish. A missing index can cost a second, serial log HEAD.
+        let io_budget =
+            records
+                .chunks(STORED_SEGMENT_CHECKS)
+                .fold(Duration::ZERO, |budget, batch| {
+                    let needs_log_head = batch.iter().any(|record| {
+                        self.segments
+                            .get(&record.start_offset)
+                            .is_some_and(|(_, version)| version.index.is_none())
+                    });
+                    let windows = if needs_log_head { 2 } else { 1 };
+                    budget + STORED_SEGMENT_HEAD_TIMEOUT * windows
+                });
+        version_pass_budget(io_budget, records.len())
+    }
+}
 
 impl RemoteSegments {
     pub(super) fn scans_log_locally(&self) -> bool {

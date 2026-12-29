@@ -268,7 +268,8 @@ async fn upload_segment_at<S: ObjectStore>(
 ///
 /// An object that is there already counts as stored when it is the same one:
 /// the log must match the record and a bound index must point to its batch
-/// headers. A checked upload replaces legacy hints and hints bound to an older log.
+/// headers. A checked upload can replace a stale start-key hint after verifying
+/// the remote log independently.
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -379,16 +380,16 @@ pub async fn store_segment<S: ObjectStore>(
 async fn store_with_index<S: ObjectStore>(
     store: &S,
     record: &SegmentRecord,
-    log: LogPut<impl Future<Output = Result<PutBody, ObjectStoreError>>>,
+    upload: LogPut<impl Future<Output = Result<PutBody, ObjectStoreError>>>,
     index_key: &str,
     index: impl Future<Output = Result<(PutBody, u32), UploadError>>,
 ) -> Result<(), UploadError> {
     let LogPut {
         key: log_key,
         key_kind,
-        body: log,
+        body: log_body,
         parts: log_parts,
-    } = log;
+    } = upload;
     let fault = |reason| UploadError::MediaFault {
         start_offset: record.start_offset,
         reason,
@@ -403,79 +404,102 @@ async fn store_with_index<S: ObjectStore>(
     let log_stored = store
         .put(
             &log_key,
-            log.await.map_err(UploadError::Store)?,
+            log_body.await.map_err(UploadError::Store)?,
             &log_options,
         )
         .await;
-    match log_stored {
-        Ok(_) => {}
+    let existing_log = match log_stored {
+        Ok(_) => None,
         Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            confirm_log(store, &log_key, record).await?;
+            Some(confirm_log(store, &log_key, record).await?)
         }
         // The bytes changed after they were checked.
         Err(ObjectStoreError::ChecksumMismatch { .. }) => {
             return Err(fault("its bytes changed while they were sent"));
         }
         Err(error) => return Err(UploadError::Store(error)),
-    }
+    };
 
     // Indexes predate the log binding. Even a correctly sized legacy index
     // may name different batches after this start offset is reused.
-    let mode = match store.head(index_key).await {
+    let repair = match store.head(index_key).await {
         Ok(held) if !is_whole_index(&held) => {
             return Err(UploadError::Diverged {
                 key: index_key.to_owned(),
             });
         }
-        Ok(held)
+        Ok(held) => {
+            let log = match existing_log {
+                Some(log) => log,
+                None => confirm_log(store, &log_key, record).await?,
+            };
             if key_kind == IndexKeyKind::StartAndEnd
                 || (held.size <= MAX_SPARSE_INDEX_BYTES
-                    && SegmentMetadata::try_from(&held.metadata) == Ok(segment)) =>
-        {
-            verify_existing_index(store, record, &log_key, index_key, key_kind).await?;
-            None
+                    && SegmentMetadata::try_from(&held.metadata) == Ok(segment))
+            {
+                match verify_existing_index(store, record, (&log_key, &log), (index_key, &held))
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(ObjectStoreError::IndexMismatch { key })
+                        if key_kind == IndexKeyKind::Start && key == index_key => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if held.etag.is_empty() {
+                return Err(missing_version(index_key).into());
+            }
+            Some((log, held))
         }
-        Ok(held) => Some(PutMode::IfMatch(held.etag)),
         // S3 can hide a missing key behind 403 without ListBucket permission.
         // Conditional creation still protects an existing, unreadable index.
-        Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::Auth(_)) => {
-            Some(PutMode::IfAbsent)
-        }
+        Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::Auth(_)) => None,
         Err(error) => return Err(UploadError::Store(error)),
     };
-    if let Some(mode) = mode {
-        let (body, index_crc32c) = index.await?;
-        let options = PutOptions {
-            mode,
-            metadata: UserMetadata::from(&segment),
-            crc32c: Some(index_crc32c),
-            ..PutOptions::default()
-        };
-        match store.put(index_key, body, &options).await {
-            Ok(_) => {}
-            Err(ObjectStoreError::PreconditionFailed { .. }) => {
-                // Restart from the log. The winner may be an upload for a
-                // different segment, even if both indexes have the same size.
-                return Err(UploadError::Store(ObjectStoreError::Contended {
-                    key: index_key.to_owned(),
-                }));
-            }
-            Err(error) => return Err(UploadError::Store(error)),
+    let (body, index_crc32c) = index.await?;
+    let mode = match &repair {
+        Some((log, held)) => {
+            same_version(index_key, held, &store.head(index_key).await?)?;
+            verify_repair_log(store, &log_key, log, record).await?;
+            PutMode::IfMatch(held.etag.clone())
         }
+        None => PutMode::IfAbsent,
+    };
+    let options = PutOptions {
+        mode,
+        metadata: UserMetadata::from(&segment),
+        crc32c: Some(index_crc32c),
+        ..PutOptions::default()
+    };
+    match store.put(index_key, body, &options).await {
+        Ok(_) => {}
+        Err(ObjectStoreError::PreconditionFailed { .. }) => {
+            // Restart from the log. The winner may be an upload for a
+            // different segment, even if both indexes have the same size.
+            return Err(ObjectStoreError::Contended {
+                key: index_key.to_owned(),
+            }
+            .into());
+        }
+        Err(error) => return Err(UploadError::Store(error)),
     }
 
     // A delayed index put can commit after retention deleted its log. It
     // leaves a hint that a later uploader can replace, but earns no advance.
-    confirm_log(store, &log_key, record).await
+    let current_log = confirm_log(store, &log_key, record).await?;
+    if let Some((log, _)) = repair {
+        same_version(&log_key, &log, &current_log)?;
+    }
+    Ok(())
 }
 
 async fn confirm_log<S: ObjectStore>(
     store: &S,
     key: &str,
     record: &SegmentRecord,
-) -> Result<(), UploadError> {
+) -> Result<ObjectMeta, UploadError> {
     match store.head(key).await {
-        Ok(held) if log_divergence(&held, record).is_none() => Ok(()),
+        Ok(held) if log_divergence(&held, record).is_none() => Ok(held),
         Ok(_) => Err(UploadError::Diverged {
             key: key.to_owned(),
         }),
@@ -491,15 +515,21 @@ async fn confirm_log<S: ObjectStore>(
 async fn verify_existing_index<S: ObjectStore>(
     store: &S,
     record: &SegmentRecord,
-    log_key: &str,
-    index_key: &str,
-    key_kind: IndexKeyKind,
-) -> Result<(), UploadError> {
+    (log_key, log): (&str, &ObjectMeta),
+    (index_key, index): (&str, &ObjectMeta),
+) -> Result<(), ObjectStoreError> {
     let check = SegmentIndexCheck::from(record);
-    let heads = || futures::future::try_join(store.head(log_key), store.head(index_key));
-    let scans_locally = !store.verification_read_budget(1).is_zero();
-    let (log, index) = if scans_locally {
-        store
+    let verify_ranges = || {
+        verify_indexed_ranges(
+            (log_key, log),
+            (index_key, index),
+            &check,
+            record.crc32c,
+            async |key, range| store.get_range(key, range).await,
+        )
+    };
+    if !store.verification_read_budget(1).is_zero() {
+        return match store
             .head_verified_indexed(
                 log_key,
                 index_key,
@@ -507,56 +537,87 @@ async fn verify_existing_index<S: ObjectStore>(
                 &check,
                 &VerificationProgress::default(),
             )
-            .await?
-            .ok_or_else(|| {
-                ObjectStoreError::Unsupported("filesystem log and index verification".to_owned())
-            })?
-    } else {
-        heads().await?
-    };
-    if log_divergence(&log, record).is_some() {
-        return Err(UploadError::Diverged {
-            key: log_key.to_owned(),
-        });
+            .await
+        {
+            Ok(Some((current_log, current_index))) => {
+                same_version(log_key, log, &current_log)?;
+                same_version(index_key, index, &current_index)
+            }
+            Ok(None) => Err(ObjectStoreError::Unsupported(
+                "filesystem log and index verification".to_owned(),
+            )),
+            Err(ObjectStoreError::IndexMismatch { .. }) => {
+                // A failed filesystem scan does not return the versions it checked.
+                verify_ranges().await?;
+                Err(ObjectStoreError::Contended {
+                    key: index_key.to_owned(),
+                })
+            }
+            Err(error) => Err(error),
+        };
     }
-    if key_kind == IndexKeyKind::Start
-        && SegmentMetadata::try_from(&index.metadata) != Ok(SegmentMetadata::from(record))
-    {
-        return Err(ObjectStoreError::Contended {
-            key: index_key.to_owned(),
-        }
-        .into());
+    verify_ranges().await?;
+    let (current_log, current_index) =
+        futures::future::try_join(store.head(log_key), store.head(index_key)).await?;
+    same_version(log_key, log, &current_log)?;
+    same_version(index_key, index, &current_index)
+}
+
+async fn verify_repair_log<S: ObjectStore>(
+    store: &S,
+    key: &str,
+    log: &ObjectMeta,
+    record: &SegmentRecord,
+) -> Result<(), UploadError> {
+    if log.etag.is_empty() {
+        return Err(missing_version(key).into());
     }
-    if !is_whole_index(&index) {
-        return Err(UploadError::Diverged {
-            key: index_key.to_owned(),
-        });
-    }
-    // The filesystem scan checks both names again with the original files open.
-    if scans_locally {
-        return Ok(());
-    }
-    verify_indexed_ranges(
-        (log_key, &log),
-        (index_key, &index),
-        &check,
-        record.crc32c,
-        async |key, range| store.get_range(key, range).await,
-    )
-    .await?;
-    let (current_log, current_index) = heads().await?;
-    for (key, initial, current) in [
-        (log_key, log, current_log),
-        (index_key, index, current_index),
-    ] {
-        if initial != current {
+    // An index mismatch can stop the pair walk before it checks the log body.
+    let mut hasher = SegmentHasher::default();
+    let mut offset = 0;
+    while offset < record.size {
+        let end = offset + piece_len(record.size - offset) as u64;
+        let range = store.get_range(key, offset..end).await?;
+        if range.etag != log.etag || range.size != log.size {
             return Err(ObjectStoreError::Contended {
                 key: key.to_owned(),
             }
             .into());
         }
+        if range.bytes.len() as u64 != end - offset {
+            return Err(
+                ObjectStoreError::Malformed(format!("{key:?}: unexpected range length")).into(),
+            );
+        }
+        hasher.update(&range.bytes);
+        offset = end;
     }
+    let digest = hasher.finalize();
+    if (digest.blake3, digest.crc32c) != (record.hash, record.crc32c) {
+        return Err(UploadError::Diverged {
+            key: key.to_owned(),
+        });
+    }
+    same_version(key, log, &store.head(key).await?)?;
     Ok(())
+}
+
+fn same_version(
+    key: &str,
+    initial: &ObjectMeta,
+    current: &ObjectMeta,
+) -> Result<(), ObjectStoreError> {
+    if initial == current {
+        Ok(())
+    } else {
+        Err(ObjectStoreError::Contended {
+            key: key.to_owned(),
+        })
+    }
+}
+
+fn missing_version(key: &str) -> ObjectStoreError {
+    ObjectStoreError::Malformed(format!("{key:?}: missing object version"))
 }
 
 /// Whether `held`, the object under a segment's `.log` key, is the one

@@ -199,6 +199,91 @@ async fn given_local_retention_with_an_empty_header_when_enabling_tiering_should
     Box::pin(recover_after_local_retention(true)).await;
 }
 
+#[compio::test]
+async fn given_an_expired_underfilled_checkpoint_when_enabling_tiering_should_require_the_exact_expiry()
+ {
+    let fixture = fixture_at(&[]);
+    let namespace = IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID);
+    let first = encoded_batch(0, 1);
+    let successor = encoded_batch(1, 1);
+    let mut journal = PartitionPrepareJournal::open(
+        &fixture.wal_directory(),
+        namespace.inner(),
+        PREFIX.created_revision,
+    )
+    .await
+    .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), 2 * first.len() as u64, None)
+        .await
+        .unwrap();
+    let prepare = send_prepare(namespace, 1, 0, &first);
+    let parent = prepare.header().checksum;
+    journal.append(prepare.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    assert!(!journal.segment_checkpoint_is_full());
+    let roll = control_prepare(namespace, 2, parent, 1);
+    let parent = roll.header().checksum;
+    journal.append(roll.into_frozen()).await.unwrap();
+    journal
+        .append(send_prepare(namespace, 3, parent, &successor).into_frozen())
+        .await
+        .unwrap();
+    drop(journal);
+
+    fixture.unlink_log(0);
+    fixture.write_chain(&[]).await;
+    let missing_checkpoint = |result| {
+        assert!(matches!(
+            result,
+            Err(SegmentInspectionError::Recovery(
+                PartitionRecoveryError::Refused {
+                    reason: PartitionRecoveryRefusal::CheckpointSizeMismatch {
+                        start_offset: 0,
+                        validated_bytes: 0,
+                        ..
+                    },
+                    ..
+                }
+            ))
+        ));
+    };
+    missing_checkpoint(fixture.inspect_wal_with_replicas(true, 1).await);
+
+    let mut expiry = LocalExpiry {
+        group: namespace.inner(),
+        incarnation: PREFIX.created_revision,
+        through: 1,
+    };
+    expiry.replace(&fixture.directory).await.unwrap();
+    missing_checkpoint(fixture.inspect_wal_with_replicas(true, 1).await);
+
+    expiry.through = 0;
+    expiry.replace(&fixture.directory).await.unwrap();
+    missing_checkpoint(fixture.inspect_wal_with_replicas(true, 3).await);
+    for _ in 0..2 {
+        let inspection = fixture.inspect_wal_with_replicas(true, 1).await.unwrap();
+        assert_eq!((inspection.first_start, inspection.messages), (Some(1), 0));
+        let (evidence, mut wal, _) = fixture
+            .open_wal(namespace, crate::WalStorage::new(fixture.config.disk_io))
+            .await;
+        let recovered = Box::pin(load_wal_segments(
+            &fixture.config,
+            namespace,
+            fixture.runtime(true),
+            &PartitionStats::default(),
+            Rc::get_mut(&mut wal).unwrap(),
+            evidence,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(recovered.first_start, Some(1));
+        assert_eq!(fs::read(fixture.messages_path(1)).unwrap(), successor);
+        assert!(!Path::new(&fixture.messages_path(0)).exists());
+    }
+}
+
 async fn recover_after_local_retention(header: bool) {
     let mut fixture = fixture_at(&[]);
     let first = encoded_batch(0, 1);

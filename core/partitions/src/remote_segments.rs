@@ -1492,15 +1492,7 @@ impl RemoteSegments {
                 }
                 Some(version)
             }
-            Err(ObjectStoreError::NotFound { key })
-                if key == index_key
-                    && matches!(
-                        verification,
-                        SegmentVerification::Transfer
-                            | SegmentVerification::Offer
-                            | SegmentVerification::Eviction(_)
-                    ) =>
-            {
+            Err(ObjectStoreError::NotFound { key }) if key == index_key => {
                 self.check_rebuildable_log(prefix, record, &log_key, &scope, verification)
                     .await
             }
@@ -1557,8 +1549,11 @@ impl RemoteSegments {
             log,
             index: None,
         };
-        if matches!(verification, SegmentVerification::Offer) {
-            // The offer or handover cut rechecks this proof before publication.
+        if matches!(
+            verification,
+            SegmentVerification::Offer | SegmentVerification::Replacement
+        ) {
+            // Offers recheck before publication and installs before retiring the backup.
             return Some(version);
         }
         self.check_segment_version(prefix, &version, true)

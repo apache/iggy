@@ -112,6 +112,8 @@ Little-endian, no header, no padding. To serve a poll, the server binary-searche
 
 For an evicted segment keyed by its start offset alone, the first poll that needs a missing local index checks the remote hint. If the hint is missing or belongs to an earlier log at that offset, the server scans the remote log to rebuild the index on disk. For long-term segments keyed by both offsets, the server fetches the index named by that range. Concurrent polls share the fetch or rebuild. If the index fetch observes a change of object version, it returns a retryable error.
 
+A state transfer may install an evicted segment whose remote index is missing if the full log matches its sealed record. The receiver checks the log version again before discarding a local backup.
+
 There is no index caching configuration: the in-memory index cache is an internal per-segment structure the server manages itself.
 
 ## Write pipeline

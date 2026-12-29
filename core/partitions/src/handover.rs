@@ -25,7 +25,6 @@
 //! target configuration.
 
 pub use crate::remote_segments::HandoverVersions;
-use crate::remote_segments::version_pass_budget;
 use crate::segment_chain::SegmentRecord;
 use crate::state_machine::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, MachineRestoreError,
@@ -100,10 +99,6 @@ impl HandoverStoreProbe {
         !self.records.as_ref().is_ok_and(Vec::is_empty)
     }
 
-    fn version_budget(records: usize) -> Duration {
-        version_pass_budget(Duration::from_secs(5), records)
-    }
-
     /// A check for a different source or record set cannot authorize the cut.
     #[must_use]
     pub fn same_history(&self, current: &Self) -> bool {
@@ -173,7 +168,7 @@ impl HandoverStoreProbe {
         }
         // A large history needs more metadata I/O. The write drain still
         // gets at most its own one second, after this pass finishes.
-        let budget = Self::version_budget(records.len());
+        let budget = versions.recheck_budget(records);
         remote
             .recheck_handover(prefix, records, versions, budget)
             .await?;

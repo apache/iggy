@@ -31,8 +31,8 @@ use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
-    FsStore, InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-    PutOutcome, RecordingStore, SegmentKey, SegmentMetadata, SegmentObject, StoreCall,
+    FsStore, InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutMode,
+    PutOptions, PutOutcome, RecordingStore, SegmentKey, SegmentMetadata, SegmentObject, StoreCall,
     TierJobCancelled,
 };
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported};
@@ -479,23 +479,113 @@ async fn given_a_fresh_upload_when_storing_both_objects_should_confirm_the_log_a
 }
 
 #[compio::test]
-async fn given_an_existing_sparse_index_when_uploading_should_advance_only_for_matching_batches() {
+async fn given_a_stale_bound_index_when_uploading_should_replace_it_and_advance_the_floor() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let uploader = uploader(RecordingStore::new(MemoryStore::new()));
+    let store = uploader.executor().store();
+    let (next, scope, attempt) = partition.begin_segment_upload().unwrap();
+    upload_segment(store, &layout(), &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let log = store.head(&log_key).await.unwrap();
+    let stale = store_stale_bound_index(store, &next).await;
+    let before = store.calls().all().len();
+
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
+    assert!(matches!(&outcome, Ok(Ok(()))), "{outcome:?}");
+    let advance = partition
+        .finish_segment_upload(attempt, &next.record, &outcome)
+        .unwrap();
+    assert_eq!((advance.start, advance.up_to), (0, 1));
+    Box::pin(apply(&mut partition, 100, advance)).await;
+    assert_eq!(partition.tiered_floor(), Some(1));
+
+    let calls = store.calls().all();
+    let calls = &calls[before..];
+    let repair = calls
+        .iter()
+        .position(|call| {
+            matches!(call, StoreCall::Put { key, mode: PutMode::IfMatch(etag) }
+            if key == &index_key && etag == &stale.etag)
+        })
+        .expect("missing conditional index repair");
+    let pair_read = calls[..repair]
+        .iter()
+        .position(|call| matches!(call, StoreCall::GetRange { key, .. } if key == &index_key))
+        .expect("missing stale index read");
+    assert!(
+        calls[pair_read + 1..repair].iter().any(|call| {
+            matches!(call, StoreCall::GetRange { key, range }
+            if key == &log_key && *range == (0..next.record.size))
+        }),
+        "missing independent full log read: {calls:?}"
+    );
+    assert!(
+        calls[repair + 1..]
+            .iter()
+            .any(|call| { matches!(call, StoreCall::Head { key } if key == &log_key) }),
+        "missing log confirmation after the repair: {calls:?}"
+    );
+    assert_eq!(store.head(&log_key).await.unwrap(), log);
+    let expected = std::fs::read(&next.index_path).unwrap();
+    assert_eq!(
+        store
+            .get_range(&index_key, 0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes
+            .as_ref(),
+        expected
+    );
+}
+
+async fn store_stale_bound_index(
+    store: &impl ObjectStore,
+    upload: &SegmentUpload,
+) -> iggy_object_store::ObjectMeta {
+    let log = std::fs::read(&upload.log_path).unwrap();
+    let position = BatchHeader::decode(&log).unwrap().total_size();
+    let second = BatchHeader::decode(&log[position..]).unwrap();
+    let stale = IggyIndexCache::serialize(&IggyIndex::new(
+        second.base_offset,
+        second.base_timestamp ^ 1,
+        position as u64,
+    ));
+    let index_key = key(upload.record.start_offset, SegmentObject::Index);
+    let _put = store
+        .put(
+            &index_key,
+            PutBody::from_bytes(stale),
+            &PutOptions {
+                metadata: iggy_object_store::UserMetadata::from(&SegmentMetadata::from(
+                    &upload.record,
+                )),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    store.head(&index_key).await.unwrap()
+}
+
+#[compio::test]
+async fn given_a_matching_sparse_index_when_uploading_should_accept_it_without_replacing_it() {
     let (_directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let (next, scope, attempt) = partition.begin_segment_upload().unwrap();
     let log = std::fs::read(&next.log_path).unwrap();
     let position = BatchHeader::decode(&log).unwrap().total_size();
     let second = BatchHeader::decode(&log[position..]).unwrap();
-    let index_at = |timestamp| {
-        IggyIndexCache::serialize(&IggyIndex::new(
-            second.base_offset,
-            timestamp,
-            position as u64,
-        ))
-    };
     let log_key = key(next.record.start_offset, SegmentObject::Log);
     let index_key = key(next.record.start_offset, SegmentObject::Index);
-    let sparse = index_at(second.base_timestamp);
+    let sparse = IggyIndexCache::serialize(&IggyIndex::new(
+        second.base_offset,
+        second.base_timestamp,
+        position as u64,
+    ));
     assert_ne!(sparse, std::fs::read(&next.index_path).unwrap());
 
     let uploader = uploader(RecordingStore::new(MemoryStore::new()));
@@ -504,35 +594,16 @@ async fn given_an_existing_sparse_index_when_uploading_should_advance_only_for_m
         metadata: iggy_object_store::UserMetadata::from(&SegmentMetadata::from(&next.record)),
         ..PutOptions::default()
     };
-    store
-        .put(
-            &index_key,
-            PutBody::from_bytes(index_at(second.base_timestamp ^ 1)),
-            &binding,
-        )
+    upload_segment(store, &layout(), &next).await.unwrap();
+    let _put = store
+        .put(&index_key, PutBody::from_bytes(sparse.clone()), &binding)
         .await
         .unwrap();
     let outcome = uploader
         .upload(next.clone(), scope, partition.storage())
         .await;
-
-    assert!(matches!(&outcome, Ok(Err(_))), "{outcome:?}");
-    assert_eq!(
-        partition.finish_segment_upload(attempt, &next.record, &outcome),
-        None
-    );
-    assert_eq!(local_starts(&partition), [0, 2]);
-
-    store
-        .put(&index_key, PutBody::from_bytes(sparse.clone()), &binding)
-        .await
-        .unwrap();
-    let (retry, scope, attempt) = partition.begin_segment_upload().unwrap();
-    let outcome = uploader
-        .upload(retry.clone(), scope, partition.storage())
-        .await;
     let advance = partition
-        .finish_segment_upload(attempt, &retry.record, &outcome)
+        .finish_segment_upload(attempt, &next.record, &outcome)
         .unwrap();
     assert_eq!((advance.start, advance.up_to), (0, 1));
 
@@ -543,14 +614,12 @@ async fn given_an_existing_sparse_index_when_uploading_should_advance_only_for_m
         .unwrap();
     assert!(matches!(verification, [
         StoreCall::Head { key: initial_log }, StoreCall::Head { key: binding_index },
-        StoreCall::Head { key: first_log }, StoreCall::Head { key: first_index },
         StoreCall::GetRange { key: read_log, range: log_range },
         StoreCall::GetRange { key: read_index, range: index_range },
         StoreCall::Head { key: final_log }, StoreCall::Head { key: final_index },
-        StoreCall::Head { key: confirmed_log }
-    ] if [initial_log, first_log, read_log, final_log, confirmed_log] == [&log_key; 5]
-        && [binding_index, first_index, read_index, final_index] == [&index_key; 4]
-        && *log_range == (0..retry.record.size) && *index_range == (0..sparse.len() as u64)));
+    ] if [initial_log, read_log, final_log] == [&log_key; 3]
+        && [binding_index, read_index, final_index] == [&index_key; 3]
+        && *log_range == (0..next.record.size) && *index_range == (0..sparse.len() as u64)));
     assert_eq!(
         store
             .get_range(&index_key, 0..sparse.len() as u64)
@@ -587,6 +656,61 @@ async fn given_a_damaged_filesystem_log_when_retrying_an_upload_should_refuse_th
             .all()
             .iter()
             .any(|call| matches!(call, StoreCall::GetRange { .. }))
+    );
+}
+
+#[compio::test]
+async fn given_a_stale_hint_and_a_damaged_remote_log_when_uploading_should_keep_the_hint() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(FsStore::new(bucket.path()));
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let stale = store_stale_bound_index(&store, &next).await;
+    flip_last_byte(bucket.path().join(&log_key).to_str().unwrap());
+    let before = store.calls().mutations().len();
+
+    assert!(matches!(
+        upload_segment(&store, &layout(), &next).await,
+        Err(UploadError::Diverged { key }) if key == log_key
+    ));
+    assert_eq!(store.head(&index_key).await.unwrap(), stale);
+    assert_eq!(
+        store.calls().mutations()[before..],
+        [StoreCall::Put {
+            key: log_key,
+            mode: PutMode::IfAbsent,
+        }]
+    );
+}
+
+#[compio::test]
+async fn given_a_stale_bound_index_in_a_filesystem_store_when_uploading_should_replace_it() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(FsStore::new(bucket.path()));
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let stale = store_stale_bound_index(&store, &next).await;
+
+    upload_segment(&store, &layout(), &next).await.unwrap();
+
+    assert_eq!(
+        store.calls().mutations().last(),
+        Some(&StoreCall::Put {
+            key: index_key.clone(),
+            mode: PutMode::IfMatch(stale.etag),
+        })
+    );
+    let repaired = store.get_range(&index_key, 0..u64::MAX).await.unwrap();
+    assert_eq!(
+        repaired.bytes.as_ref(),
+        std::fs::read(&next.index_path).unwrap()
     );
 }
 

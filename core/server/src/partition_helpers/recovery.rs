@@ -252,7 +252,8 @@ impl LocalPartitionBoot<'_> {
             partition.committed_peer_manifest(),
             wal,
             &recovered.persistence.1,
-            self.placement.replica_count(),
+            partition.consensus().replica_count(),
+            recovered_state,
         )
         .map_err(|source| {
             prepare_wal_error(

@@ -56,7 +56,9 @@ pub async fn verify_indexed_ranges(
             });
         }
         if object.bytes.len() as u64 != len {
-            return Err(invalid_pair(key));
+            return Err(ObjectStoreError::Malformed(format!(
+                "{key:?}: unexpected range length"
+            )));
         }
         Ok(object.bytes)
     };
@@ -199,11 +201,11 @@ impl<'a> IndexWalk<'a> {
             let position = self
                 .check
                 .position(previous, entry)
-                .ok_or_else(|| invalid_pair(self.key))?;
+                .ok_or_else(|| index_mismatch(self.key))?;
             // Walk from the preceding batch boundary. A header-sized slice
             // inside a payload cannot establish the position of a batch.
             if position < self.batch_position || position > self.log_size - header_len as u64 {
-                return Err(invalid_pair(self.key));
+                return Err(index_mismatch(self.key));
             }
             // The pending entry is within the last possible header start,
             // and the next batch boundary is at or before that entry.
@@ -230,13 +232,24 @@ impl<'a> IndexWalk<'a> {
                 &log[header_end - header_len..header_end]
             };
             let indexed = self.batch_position == position;
+            let valid_len =
+                |len: &u64| (header_len as u64..=self.log_size - self.batch_position).contains(len);
             let len = self
                 .check
                 .batch_len(header, indexed.then_some(entry))
-                .filter(|len| {
-                    (header_len as u64..=self.log_size - self.batch_position).contains(len)
-                })
-                .ok_or_else(|| invalid_pair(self.key))?;
+                .filter(valid_len)
+                .ok_or_else(|| {
+                    if indexed
+                        && self
+                            .check
+                            .batch_len(header, None)
+                            .is_some_and(|len| valid_len(&len))
+                    {
+                        index_mismatch(self.key)
+                    } else {
+                        invalid_pair(self.key)
+                    }
+                })?;
             if indexed {
                 self.previous.clear();
                 self.previous.extend_from_slice(entry);
@@ -253,6 +266,12 @@ impl<'a> IndexWalk<'a> {
 
 fn invalid_pair(key: &str) -> ObjectStoreError {
     ObjectStoreError::Malformed(format!("{key:?}: index does not describe its log"))
+}
+
+fn index_mismatch(key: &str) -> ObjectStoreError {
+    ObjectStoreError::IndexMismatch {
+        key: key.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -341,7 +360,10 @@ mod tests {
                             }
                             result.unwrap();
                         } else {
-                            assert!(matches!(result, Err(ObjectStoreError::Malformed(_))));
+                            assert!(matches!(
+                                result,
+                                Err(ObjectStoreError::IndexMismatch { key }) if key == "index"
+                            ));
                         }
                         assert_eq!(reads.into_inner(), expected);
                     }
@@ -375,6 +397,56 @@ mod tests {
                 )
                 .await;
                 assert!(matches!(result, Err(ObjectStoreError::Malformed(_))));
+            }
+        });
+    }
+
+    #[test]
+    fn given_a_failed_or_short_index_read_when_verifying_should_report_the_read_error() {
+        shard_runtime().block_on(async {
+            let store = MemoryStore::new();
+            let header = size_of::<u64>();
+            let _log_put = store
+                .put(
+                    "log",
+                    PutBody::from_bytes((header as u64).to_le_bytes().to_vec()),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let _index_put = store
+                .put(
+                    "index",
+                    PutBody::from_bytes(vec![0; header]),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let log = store.head("log").await.unwrap();
+            let index = store.head("index").await.unwrap();
+            for short_read in [true, false] {
+                let result = verify_indexed_ranges(
+                    ("log", &log),
+                    ("index", &index),
+                    &Positions,
+                    log.crc32c.unwrap(),
+                    async |key, range| {
+                        if key == "index" && !short_read {
+                            return Err(ObjectStoreError::Transport("read interrupted".to_owned()));
+                        }
+                        let mut object = store.get_range(key, range).await?;
+                        if key == "index" {
+                            object.bytes.truncate(1);
+                        }
+                        Ok(object)
+                    },
+                )
+                .await;
+                if short_read {
+                    assert!(matches!(result, Err(ObjectStoreError::Malformed(_))));
+                } else {
+                    assert!(matches!(result, Err(ObjectStoreError::Transport(_))));
+                }
             }
         });
     }

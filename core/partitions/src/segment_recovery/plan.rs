@@ -286,18 +286,25 @@ async fn verify_tiered_checkpoint<S: DurableStorage>(
     // Local retention could only remove a prefix. A surviving predecessor or
     // a chain that already recorded tiering rules out the pre-enable history.
     if local_starts.is_empty()
-        && let Some(wal) = wal.filter(|wal| wal.segment_checkpoint_is_full())
+        && let Some(wal) =
+            wal.filter(|wal| wal.segment_checkpoint_is_full() || replicated_prepares.is_none())
         && wal
             .recovered_segment_tail()
             .is_some_and(|tail| tail.next_offset >= evidence.committed_frontier)
     {
+        let full = wal.segment_checkpoint_is_full();
         let expiry = evidence.local_expiry_through(load.identity).await?;
-        // An exact expiry authorizes this front even if nothing after the
-        // cursor committed. A later expiry cannot authorize replay from here.
-        if expiry.is_some() && expiry == cursor.next_offset.checked_sub(1) {
+        let expired = cursor
+            .next_offset
+            .checked_sub(1)
+            .is_some_and(|end| expiry == Some(end));
+        if full && expired {
             return Ok(Some(cursor.next_offset));
         }
-        if expiry.is_none_or(|through| through < cursor.next_offset)
+        // A singleton can roll before filling the log. Require both the
+        // exact expiry and a committed successor before replaying that roll.
+        if (full || expired)
+            && expiry.is_none_or(|through| through < cursor.next_offset)
             && first_replay_start == Some(cursor.next_offset)
         {
             let commit = replicated_prepares

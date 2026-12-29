@@ -485,6 +485,7 @@ impl GcsStore {
             | ObjectStoreError::BucketNotFound(_)
             | ObjectStoreError::Archived { .. }
             | ObjectStoreError::Malformed(_)
+            | ObjectStoreError::IndexMismatch { .. }
             | ObjectStoreError::InvalidRange { .. }
             | ObjectStoreError::InvalidKey { .. }
             | ObjectStoreError::InvalidRequest(_)
@@ -633,6 +634,7 @@ impl GcsStore {
             | ObjectStoreError::BucketNotFound(_)
             | ObjectStoreError::Archived { .. }
             | ObjectStoreError::Malformed(_)
+            | ObjectStoreError::IndexMismatch { .. }
             | ObjectStoreError::InvalidRange { .. }
             | ObjectStoreError::InvalidKey { .. }
             | ObjectStoreError::InvalidRequest(_)
@@ -2635,6 +2637,7 @@ mod tests {
                 | ObjectStoreError::BucketNotFound(_)
                 | ObjectStoreError::Archived { .. }
                 | ObjectStoreError::Malformed(_)
+                | ObjectStoreError::IndexMismatch { .. }
                 | ObjectStoreError::InvalidRange { .. }
                 | ObjectStoreError::InvalidRequest(_)
                 | ObjectStoreError::Unsupported(_)

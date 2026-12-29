@@ -488,7 +488,6 @@ impl Preflight<'_> {
         let namespace = copy.namespace;
         let runtime = copy.runtime;
         let created_revision = copy.metadata.created_revision;
-        let wal_directory = &located.wal_directory;
         let effective = located.effective.to_string_lossy();
         let evidence = WalRecoveryEvidence::read(
             &effective,
@@ -500,7 +499,7 @@ impl Preflight<'_> {
         .await
         .map_err(|error| RefusalReason::Segments(SegmentInspectionError::Recovery(error)))?;
         let (mut persistence, prepares) = PartitionPersistence::open_with_recovery_chain(
-            wal_directory,
+            &located.wal_directory,
             namespace.inner(),
             created_revision,
             located.storage.clone(),
@@ -533,6 +532,7 @@ impl Preflight<'_> {
             &persistence,
             &prepares,
             replicas,
+            recovered,
         )
         .map_err(RefusalReason::PrepareWal)?;
         let empty_reanchor = if copy.reanchors_empty_log(replicas, data_end) {
@@ -1181,6 +1181,7 @@ pub async fn inspect_fixture_wal(
     let mut topology = super::topology::resolve_tcp_topology(load.config, None, None).unwrap();
     topology.cluster_id = load.cluster_id;
     topology.replica_count = replicas;
+    topology.self_replica_id = load.self_replica_id;
     let preflight = Preflight {
         config: load.config,
         topology: &topology,

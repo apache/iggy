@@ -475,7 +475,7 @@ async fn given_a_refused_peer_command_when_reopening_an_ordinary_partition_shoul
         (wal.checkpoint_op(), wal.replay_commit(&prepares, 1)),
         (0, 1)
     );
-    let end = recovered_peer_end(None, None, &wal, &prepares, 1).unwrap();
+    let end = recovered_peer_end(None, None, &wal, &prepares, 1, None).unwrap();
     assert_eq!(end, None);
     drop(wal);
     let metadata = Partition::new(0, ns.inner(), IggyTimestamp::now(), 0, 0);
@@ -562,6 +562,81 @@ async fn given_only_a_peer_prepare_when_reopening_a_replica_should_leave_it_unap
     assert_eq!(copy.consensus().commit_max(), 0);
     assert!(copy.committed_peer_manifest().is_none());
     assert_eq!(copy.offset_frontier(), 0);
+}
+
+#[compio::test]
+async fn given_a_durable_peer_floor_ahead_of_the_wal_commit_hint_should_keep_its_consumer_position()
+{
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let paths = solo_partitions_config(&config);
+    let mut source = Box::new(Box::pin(build_incarnation(&config, 0, 0)).await);
+    source.follow_peer_log("dc-a", PEER).unwrap();
+    let request = source
+        .peer_manifest_requests(&trimmed_manifest(29), 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let prepare = control_prepare(
+        &config,
+        1,
+        Operation::StateMachineCommand,
+        0,
+        request.body(),
+    );
+    drop(source);
+
+    let ns = IggyNamespace::new(1, 1, 0);
+    let dir = config.get_partition_path(1, 1, 0);
+    let wal = Path::new(&dir).join("prepares-0");
+    let mut journal = PartitionPrepareJournal::open(&wal, ns.inner(), 0)
+        .await
+        .unwrap();
+    journal.append(prepare.into_frozen()).await.unwrap();
+    drop(journal);
+    let (store, _) = open_partition_superblock(&dir, test_identity(), 0)
+        .await
+        .unwrap();
+    store
+        .write(
+            &VsrState {
+                commit_max: 1,
+                offset_frontier: 30,
+                ..recorded_state(0, 0)
+            }
+            .to_bytes(),
+        )
+        .await
+        .unwrap();
+    drop(store);
+    let position = format!("{}/7", paths.get_consumer_offsets_path(1, 1, 0));
+    partitions::offset_storage::persist_offset(&position, 29, true)
+        .await
+        .unwrap();
+    let before = std::fs::read(&position).unwrap();
+
+    let metadata = Partition::new(0, ns.inner(), IggyTimestamp::now(), 0, 0);
+    let mut load = ordinary_load(&config, &metadata, REPLICA).await;
+    load.peer_prefix = Some(PEER);
+    assert_eq!(
+        Box::pin(inspect_fixture_wal(&load, REPLICAS, false))
+            .await
+            .unwrap()
+            .1,
+        Some(30)
+    );
+    let copy = Box::pin(load_partition(
+        load,
+        &paths,
+        ReplicaSet::all(REPLICAS),
+        Rc::new(IggyMessageBus::new(0)),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(copy.consensus().commit_max(), 0);
+    assert!(copy.committed_peer_manifest().is_none());
+    assert_eq!(std::fs::read(position).unwrap(), before);
 }
 
 #[test]

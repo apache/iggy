@@ -1252,25 +1252,28 @@ async fn load_partition(
     Ok(partition)
 }
 
-/// The position limit for a shadow after the WAL's proven commit prefix.
-/// Local partitions have no peer position limit.
+/// The position limit for a shadow, including the peer floor recorded before
+/// it became visible. The floor can be ahead of the commit hints in the WAL
+/// and protects consumer positions while the manifest waits for replay.
 ///
 /// # Errors
-/// The committed manifest names a different incarnation than the metadata.
+/// The committed manifest does not match the partition incarnation.
 pub fn recovered_peer_end<S: DurableStorage>(
     prefix: Option<ObjectPrefix>,
     checkpoint: Option<&iggy_object_store::PartitionManifest>,
     wal: &PartitionPersistence<S>,
     prepares: &[server_common::Message<iggy_binary_protocol::PrepareHeader>],
     replicas: u8,
+    recovered: Option<&VsrState>,
 ) -> std::io::Result<Option<u64>> {
-    partitions::peer_manifests::PeerManifests::recovered_end(
+    let replayed = partitions::peer_manifests::PeerManifests::recovered_end(
         checkpoint,
         prefix,
         prepares,
         wal.checkpoint_op(),
         wal.replay_commit(prepares, replicas),
-    )
+    )?;
+    Ok(replayed.map(|end| end.max(recovered.map_or(0, |state| state.offset_frontier))))
 }
 
 fn reanchor_load_error(error: PartitionRecoveryError) -> ServerError {

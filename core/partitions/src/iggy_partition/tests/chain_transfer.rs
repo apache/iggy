@@ -274,6 +274,31 @@ async fn given_a_stored_segment_on_the_senders_disk_when_installed_should_be_rem
 }
 
 #[compio::test]
+async fn given_only_the_index_is_missing_when_installing_should_replace_overlapping_local_bytes() {
+    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    assert_eq!(locations(&origin)[2], SegmentLocation::Local);
+    lose(&store, 4, SegmentObject::Index).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert_eq!(offered(&offer), [6]);
+
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(receiver_on_disk(root.path())).await;
+    Box::pin(commit_records(&mut receiver, 1, &segment_records(5))).await;
+    let log = config.get_messages_path(1, 1, 0, 0);
+    assert_eq!(receiver.log.active_segment().end_offset, 4);
+    assert!(Path::new(&log).exists());
+    attach(&mut receiver, store);
+
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+
+    assert!(!Path::new(&log).exists());
+    assert_eq!(locations(&receiver)[2], SegmentLocation::Remote);
+    assert_eq!(extents(&receiver), extents(&origin));
+    let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(4), 1)).await;
+    assert_eq!((poll.0, poll.1), (Some(4), 1));
+}
+
+#[compio::test]
 async fn given_an_evicted_segment_lost_from_the_store_when_installing_should_keep_overlapping_local_bytes()
  {
     let records = segment_records(ORIGIN_OPS);
