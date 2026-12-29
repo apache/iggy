@@ -657,8 +657,9 @@ where
                         | Operation::ShadowTopic
                 )
         })?;
-        // An imported topic reserves partitions under ManageClusterResolved. Other
-        // cluster changes still block placement until the roster is committed.
+        // An imported topic reserves partitions under ManageClusterResolved, and
+        // a retention start reserves none. Other cluster changes still block
+        // placement until the roster is committed.
         if headers
             .iter()
             .any(|header| changes_membership(header) && !self.placement.borrow().contains(header))

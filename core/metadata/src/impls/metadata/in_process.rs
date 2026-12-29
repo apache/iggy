@@ -1098,6 +1098,14 @@ where
             build_prepare_message(consensus, &header, operation, body),
             consensus.retry_capacity(&self.client_table.borrow()),
         );
+        // A retention start takes an empty placement reservation, so the
+        // creates admitted while it waits are placed. A body of this node's
+        // own encoding always decodes.
+        let _: Option<Option<u64>> = self
+            .placement
+            .borrow_mut()
+            .remember(&prepare, consensus.replica_count())
+            .ok();
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)

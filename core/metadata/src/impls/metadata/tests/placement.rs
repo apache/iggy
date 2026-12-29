@@ -23,7 +23,8 @@ use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
 use iggy_binary_protocol::primitives::cluster::WireReachability;
 use iggy_binary_protocol::requests::cluster::{
-    WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
+    ReportClusterTransitionRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+    WireImportTopic,
 };
 use message_bus::{IggyMessageBus, MessageBusConfig};
 
@@ -310,6 +311,40 @@ fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_re
         import(2, "second", 1),
         Err(IggyError::TransientNotAccepted)
     ));
+}
+
+/// A retention start changes no member of the cluster, so a create admitted
+/// while one waits in the pipeline is placed at once. The deletion floor
+/// still waits for it, since the report can retract a start the floor reads.
+#[test]
+fn given_a_pending_retention_start_when_admitting_a_create_should_place_it() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let report = ReportClusterTransitionRequest::RetentionStart {
+        namespace: 1,
+        incarnation: 1,
+        configuration_epoch: 0,
+        node: 1,
+        start_offset: 20,
+    };
+
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never(),
+        None,
+        "the report waits for its commit"
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
+
+    assert!(
+        metadata
+            .prepare_request(placement_request(1, "created", 1))
+            .is_ok()
+    );
+    assert!(metadata.placement_change_pending());
 }
 
 #[test]
