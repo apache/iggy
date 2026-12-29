@@ -328,6 +328,7 @@ fn given_a_pending_retention_start_when_admitting_a_create_should_place_it() {
         configuration_epoch: 0,
         node: 1,
         start_offset: 20,
+        metadata_op: 0,
     };
 
     assert_eq!(
@@ -363,6 +364,7 @@ fn given_a_pending_retention_start_when_admitting_a_move_should_not_wait_for_it(
         configuration_epoch: 0,
         node: 1,
         start_offset: 20,
+        metadata_op: 0,
     };
     assert_eq!(
         metadata

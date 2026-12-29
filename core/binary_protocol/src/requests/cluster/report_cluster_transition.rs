@@ -55,7 +55,7 @@ use std::borrow::Cow;
 /// ReleasedDiskRecorded: [node:1][incarnation:16]
 /// StoreReleaseDropped:  [node:1][incarnation:16]
 /// RetentionStart: [namespace:8][incarnation:8][configuration_epoch:8]
-///                 [node:1][start_offset:8]
+///                 [node:1][start_offset:8][metadata_op:8]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
@@ -350,9 +350,16 @@ pub enum ReportClusterTransitionRequest {
         /// Voter reporting its own retained start.
         node: u8,
         /// First offset the voter still retains locally. A voter sends 0
-        /// after each state transfer. Zero, or any start up to the first
-        /// offset that the committed floor keeps, retracts the report.
+        /// before each state transfer installs its history. Zero, or any
+        /// start up to the first offset that the committed floor keeps,
+        /// retracts the report.
         start_offset: u64,
+        /// Metadata op the voter had applied when it read `start_offset`.
+        /// The metadata primary counts the report as a repeat of a floor only
+        /// when the voter had applied the op that opened the floor's
+        /// candidate, so a report sent before the voter's history changed
+        /// confirms no floor that opened after the change.
+        metadata_op: u64,
     },
 }
 
@@ -493,7 +500,7 @@ const MIGRATION_SEALED_SIZE: usize = 8 * 7 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
 const CLEANUP_SIZE: usize = 8;
 const DISK_CLEANUP_SIZE: usize = 1 + 16;
-const RETENTION_START_SIZE: usize = 8 * 3 + 1 + 8;
+const RETENTION_START_SIZE: usize = 8 * 3 + 1 + 8 * 2;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -557,8 +564,8 @@ impl ReportClusterTransitionRequest {
                     | ACTIVATION_CROSSED_SIZE
                     | MIGRATION_PRODUCER_STATE_SIZE
                     | MIGRATION_SEALED_SIZE
+                    // Also `RETENTION_START_SIZE`, which has the same length.
                     | MIGRATION_UNSEALED_SIZE
-                    | RETENTION_START_SIZE
             )
         )
     }
@@ -968,12 +975,14 @@ impl WireEncode for ReportClusterTransitionRequest {
                 configuration_epoch,
                 node,
                 start_offset,
+                metadata_op,
             } => {
                 buf.put_u64_le(namespace);
                 buf.put_u64_le(incarnation);
                 buf.put_u64_le(configuration_epoch);
                 buf.put_u8(node);
                 buf.put_u64_le(start_offset);
+                buf.put_u64_le(metadata_op);
             }
         }
     }
@@ -1224,6 +1233,7 @@ impl WireDecode for ReportClusterTransitionRequest {
                 configuration_epoch: read_u64_le(buf, at + 16)?,
                 node: check_node_id(read_u8(buf, at + 24)?, at + 24)?,
                 start_offset: read_u64_le(buf, at + 25)?,
+                metadata_op: read_u64_le(buf, at + 33)?,
             },
         };
         if let Self::MigrationSealed {
@@ -1455,6 +1465,7 @@ mod tests {
                 configuration_epoch: 7,
                 node: 2,
                 start_offset: 20,
+                metadata_op: 11,
             },
         ]
     }
@@ -1503,13 +1514,14 @@ mod tests {
         ));
 
         let start = retention_start.to_bytes();
-        assert_eq!(start.len(), 34);
+        assert_eq!(start.len(), 42);
         assert_eq!(start[0], 39);
         assert_eq!(&start[1..9], &[4, 3, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&start[9..17], &6u64.to_le_bytes());
         assert_eq!(&start[17..25], &7u64.to_le_bytes());
         assert_eq!(start[25], 2);
         assert_eq!(&start[26..34], &20u64.to_le_bytes());
+        assert_eq!(&start[34..42], &11u64.to_le_bytes());
         assert!(ReportClusterTransitionRequest::is_encoded_size(start.len()));
         let mut bad_node = start.to_vec();
         bad_node[25] = 32;

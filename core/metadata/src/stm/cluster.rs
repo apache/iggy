@@ -2644,6 +2644,7 @@ impl StateHandler for ReportClusterTransitionRequest {
                 configuration_epoch,
                 node,
                 start_offset,
+                ..
             } => state.record_retention_start(
                 namespace,
                 incarnation,

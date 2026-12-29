@@ -35,6 +35,12 @@
 //! metadata failover or a restore rebuilds it. A replica restored from a
 //! snapshot can therefore lack a record that others hold, so the metadata
 //! primary proposes a floor only after every voter repeated its start.
+//!
+//! Each record keeps the metadata op at which its start appeared or fell, so
+//! the metadata primary counts only repeats that a voter sent after it had
+//! applied that op. A report sent before a voter's history changed can
+//! arrive after the retraction that followed and record its old start again,
+//! and it must confirm no floor.
 
 use ahash::AHashMap;
 use consensus::ReplicaSet;
@@ -68,6 +74,10 @@ pub struct RetentionFloor {
     pub members: ReplicaSet,
     /// The offset below the lowest reported start.
     pub up_to_offset: u64,
+    /// The latest metadata op at which the start of one of `members`
+    /// appeared or fell. A repeat confirms the floor only when its voter
+    /// sent it after it had applied this op.
+    pub starts_since: u64,
 }
 
 /// One bounded part of a walk over the reported incarnations.
@@ -78,42 +88,62 @@ pub struct RetentionFloorWalk {
     /// The first `(namespace, incarnation)` the walk did not visit, where
     /// the next part starts. `None` when this part reached the end.
     pub next: Option<(u64, u64)>,
+    /// The migration gate refuses a truncation, so the walk visited nothing
+    /// and stays where it was.
+    pub frozen: bool,
 }
 
 /// The reports of one partition incarnation under its configuration epoch.
 #[derive(Debug, Clone)]
 struct ReportedStarts {
     configuration_epoch: u64,
-    starts: AHashMap<u8, u64>,
+    starts: AHashMap<u8, ReportedStart>,
+}
+
+/// One voter's recorded start, and the metadata op at which it appeared or
+/// last fell. A start that only rises keeps its op, so a floor of a topic
+/// that goes on trimming still finds every voter's repeat.
+#[derive(Debug, Clone, Copy)]
+struct ReportedStart {
+    start_offset: u64,
+    since: u64,
 }
 
 impl RetentionStarts {
-    /// Record `node`'s first retained `start_offset` for an incarnation. A
-    /// report under a newer configuration epoch replaces the earlier set,
-    /// because a reconfigured group's members no longer share the old starts.
-    /// A report from an older epoch is ignored.
+    /// Record `node`'s first retained `start_offset` for an incarnation,
+    /// applied at `metadata_op`. A report under a newer configuration epoch
+    /// replaces the earlier set, because a reconfigured group's members no
+    /// longer share the old starts. A report from an older epoch is ignored.
     pub fn record(
         &mut self,
-        namespace: u64,
-        incarnation: u64,
+        key: (u64, u64),
         configuration_epoch: u64,
         node: u8,
         start_offset: u64,
+        metadata_op: u64,
     ) {
-        let reported = self
-            .groups
-            .entry((namespace, incarnation))
-            .or_insert_with(|| ReportedStarts {
-                configuration_epoch,
-                starts: AHashMap::new(),
-            });
+        let reported = self.groups.entry(key).or_insert_with(|| ReportedStarts {
+            configuration_epoch,
+            starts: AHashMap::new(),
+        });
         if configuration_epoch > reported.configuration_epoch {
             reported.configuration_epoch = configuration_epoch;
             reported.starts.clear();
         } else if configuration_epoch < reported.configuration_epoch {
             return;
         }
-        let _: Option<u64> = reported.starts.insert(node, start_offset);
+        let since = reported
+            .starts
+            .get(&node)
+            .filter(|recorded| recorded.start_offset <= start_offset)
+            .map_or(metadata_op, |recorded| recorded.since);
+        let _: Option<ReportedStart> = reported.starts.insert(
+            node,
+            ReportedStart {
+                start_offset,
+                since,
+            },
+        );
     }
 
     /// Drop `node`'s start for an incarnation, whose copy no longer shows the
@@ -134,7 +164,7 @@ impl RetentionStarts {
         if configuration_epoch > reported.configuration_epoch {
             reported.starts.clear();
         } else if configuration_epoch == reported.configuration_epoch {
-            let _: Option<u64> = reported.starts.remove(&node);
+            let _: Option<ReportedStart> = reported.starts.remove(&node);
         }
         if reported.starts.is_empty() {
             let _: Option<ReportedStarts> = self.groups.remove(&key);
@@ -153,7 +183,8 @@ impl RetentionStarts {
         self.groups
             .get(&(namespace, incarnation))
             .filter(|reported| reported.configuration_epoch == configuration_epoch)
-            .and_then(|reported| reported.starts.get(&node).copied())
+            .and_then(|reported| reported.starts.get(&node))
+            .map(|recorded| recorded.start_offset)
     }
 
     /// The delete watermark to commit for an incarnation whose every `members`
@@ -184,10 +215,27 @@ impl RetentionStarts {
             .filter(|reported| reported.configuration_epoch == configuration_epoch)?;
         let mut lowest_start = u64::MAX;
         for &node in members {
-            lowest_start = lowest_start.min(*reported.starts.get(&node)?);
+            lowest_start = lowest_start.min(reported.starts.get(&node)?.start_offset);
         }
         let watermark = lowest_start.checked_sub(1)?;
         (Some(watermark) > delete_watermark).then_some(watermark)
+    }
+
+    /// The latest metadata op at which the recorded start of one of
+    /// `members` appeared or fell, for an incarnation under
+    /// `configuration_epoch`.
+    fn starts_since(&self, key: (u64, u64), configuration_epoch: u64, members: &[u8]) -> u64 {
+        self.groups
+            .get(&key)
+            .filter(|reported| reported.configuration_epoch == configuration_epoch)
+            .and_then(|reported| {
+                members
+                    .iter()
+                    .filter_map(|node| reported.starts.get(node))
+                    .map(|recorded| recorded.since)
+                    .max()
+            })
+            .unwrap_or_default()
     }
 
     /// Drop the reports of an incarnation, after its floor moved, its
@@ -218,11 +266,11 @@ impl StreamsInner {
             .ok_or(ReportClusterTransitionResult::TransitionMismatch)?;
         if start_offset > floor_start {
             self.retention_starts.record(
-                namespace,
-                incarnation,
+                (namespace, incarnation),
                 configuration_epoch,
                 node,
                 start_offset,
+                self.apply_context.metadata_op,
             );
         } else {
             self.retention_starts
@@ -271,6 +319,7 @@ impl StreamsInner {
             configuration_epoch,
             node,
             start_offset,
+            ..
         } = *report
         else {
             return true;
@@ -301,8 +350,9 @@ impl StreamsInner {
     /// [`RetentionFloorWalk::next`] on its next tick instead of reading every
     /// reported partition at once.
     ///
-    /// Empty while the migration gate refuses a truncation, since the export
-    /// checks coverage against the floor it captured. A partition with a
+    /// Empty and [`RetentionFloorWalk::frozen`] while the migration gate
+    /// refuses a truncation, since the export checks coverage against the
+    /// floor it captured. A partition with a
     /// pending delete is skipped, since its truncation commits as
     /// `LifecycleBusy`.
     #[must_use]
@@ -315,7 +365,8 @@ impl StreamsInner {
         if self.cluster.migration.refuses(Operation::TruncatePartition) {
             return RetentionFloorWalk {
                 floors: Vec::new(),
-                next: None,
+                next: Some(from),
+                frozen: true,
             };
         }
         let mut keys = self
@@ -333,6 +384,7 @@ impl StreamsInner {
         RetentionFloorWalk {
             floors,
             next: keys.next(),
+            frozen: false,
         }
     }
 
@@ -374,12 +426,18 @@ impl StreamsInner {
             members.nodes(),
             partition.delete_watermark(),
         )?;
+        let starts_since = self.retention_starts.starts_since(
+            (namespace.inner(), incarnation),
+            partition.configuration_epoch,
+            members.nodes(),
+        );
         Some(RetentionFloor {
             namespace,
             created_revision: incarnation,
             configuration_epoch: partition.configuration_epoch,
             members,
             up_to_offset,
+            starts_since,
         })
     }
 }

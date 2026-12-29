@@ -65,6 +65,11 @@ pub(crate) struct RetentionStartQueue {
     view: Option<u32>,
     /// Per `(namespace, incarnation)`, the floor that waits for repeats.
     candidates: BTreeMap<(u64, u64), FloorCandidate>,
+    /// The applied metadata op at which the migration gate last froze the
+    /// floors. A candidate opened at or before it confirms nothing, so the
+    /// freeze drops every confirmation at once, and each walk after it
+    /// replaces or removes only the candidates it visits.
+    frozen_at: Option<u64>,
 }
 
 /// The starts each voter of a ready floor reported since the floor became
@@ -82,6 +87,9 @@ struct FloorCandidate {
     /// have installed the history between the two from a peer since, and its
     /// retraction can be lost. A higher floor waits for a new candidate.
     up_to_offset: u64,
+    /// The applied metadata op at which the candidate opened. Only a report
+    /// that its voter sent after it had applied this op is a repeat.
+    opened_at: u64,
     repeated: BTreeMap<u8, u64>,
 }
 
@@ -241,7 +249,9 @@ where
         let incarnation = partition.created_revision();
         let configuration_epoch = consensus.configuration_epoch();
         let node = consensus.node_id();
-        let reports = self.plane.metadata().mux_stm.streams().read(|inner| {
+        let metadata = self.plane.metadata();
+        let metadata_op = metadata.applied_frontier().get();
+        let reports = metadata.mux_stm.streams().read(|inner| {
             if inner.cluster.migration.gate() == MigrationGate::ImportClosed {
                 return false;
             }
@@ -263,6 +273,7 @@ where
             configuration_epoch,
             node,
             start_offset,
+            metadata_op,
         })
     }
 }
@@ -297,6 +308,7 @@ where
                 configuration_epoch: consensus.configuration_epoch(),
                 node: consensus.node_id(),
                 start_offset: 0,
+                metadata_op: self.plane.metadata().applied_frontier().get(),
             },
         ));
     }
@@ -307,20 +319,25 @@ impl RetentionStartQueue {
     /// voter repeated a start above the floor since it became ready, and
     /// whose partition has no report queued or being submitted. Each floor
     /// goes no higher than the lowest one read since its candidate opened.
-    /// Opens a candidate for each other ready floor, and drops the candidates
-    /// of the walked keys whose floor is no longer ready. Only the walked
-    /// range is visited, so the work stays bounded by the walk. A new
-    /// metadata `view` drops every candidate: a repeat that an earlier view
-    /// counted can predate a voter's restart.
+    /// Opens a candidate at `applied_op` for each other ready floor, and
+    /// drops the candidates of the walked keys whose floor is no longer
+    /// ready. Only the walked range is visited, so the work stays bounded by
+    /// the walk. A new metadata `view` drops every candidate: a repeat that an
+    /// earlier view counted can predate a voter's restart. A frozen walk
+    /// confirms nothing and visits no candidate.
     pub(crate) fn confirmed_floors(
         &mut self,
-        view: u32,
+        (view, applied_op): (u32, u64),
         from: (u64, u64),
         walk: RetentionFloorWalk,
     ) -> Vec<RetentionFloor> {
         if self.view != Some(view) {
             self.view = Some(view);
             self.candidates.clear();
+        }
+        if walk.frozen {
+            self.frozen_at = Some(applied_op);
+            return Vec::new();
         }
         let ready: BTreeSet<(u64, u64)> = walk.floors.iter().map(floor_key).collect();
         let dropped: Vec<(u64, u64)> = self
@@ -335,7 +352,7 @@ impl RetentionStartQueue {
         walk.floors
             .into_iter()
             .filter_map(|floor| {
-                let floor = self.open(&floor);
+                let floor = self.open(&floor, applied_op);
                 (self.confirms(&floor) && !self.waits_on(floor_key(&floor))).then_some(floor)
             })
             .collect()
@@ -399,6 +416,10 @@ impl RetentionStartQueue {
             || self.submitted.range(voters).next().is_some()
     }
 
+    /// Count `report` as its voter's repeat for the candidate of its
+    /// partition, when its voter sent it after it had applied the op that
+    /// opened the candidate. A report sent earlier can predate a change of
+    /// the voter's history, even when it arrives after the candidate opened.
     fn note(&mut self, report: &ReportClusterTransitionRequest) {
         let ReportClusterTransitionRequest::RetentionStart {
             namespace,
@@ -406,32 +427,37 @@ impl RetentionStartQueue {
             configuration_epoch,
             node,
             start_offset,
+            metadata_op,
         } = *report
         else {
             return;
         };
         if let Some(candidate) = self.candidates.get_mut(&(namespace, incarnation))
             && candidate.configuration_epoch == configuration_epoch
+            && metadata_op >= candidate.opened_at
         {
             let _: Option<u64> = candidate.repeated.insert(node, start_offset);
         }
     }
 
-    /// Open the candidate of `floor`, or open it again when its partition
-    /// was reconfigured. Returns `floor` lowered to the lowest floor read
-    /// since the candidate opened, which the candidate keeps.
-    fn open(&mut self, floor: &RetentionFloor) -> RetentionFloor {
+    /// Open the candidate of `floor` at `applied_op`, or open it again when
+    /// it no longer serves the floor. Returns `floor` lowered to the lowest
+    /// floor read since the candidate opened, which the candidate keeps.
+    fn open(&mut self, floor: &RetentionFloor, applied_op: u64) -> RetentionFloor {
+        let frozen_at = self.frozen_at;
         let candidate = self
             .candidates
             .entry(floor_key(floor))
             .or_insert_with(|| FloorCandidate {
                 configuration_epoch: floor.configuration_epoch,
                 up_to_offset: floor.up_to_offset,
+                opened_at: applied_op,
                 repeated: BTreeMap::new(),
             });
-        if candidate.configuration_epoch != floor.configuration_epoch {
+        if !candidate.serves(floor, frozen_at) {
             candidate.configuration_epoch = floor.configuration_epoch;
             candidate.up_to_offset = floor.up_to_offset;
+            candidate.opened_at = applied_op;
             candidate.repeated.clear();
         }
         candidate.up_to_offset = candidate.up_to_offset.min(floor.up_to_offset);
@@ -446,7 +472,7 @@ impl RetentionStartQueue {
     fn capped(&self, floor: &RetentionFloor) -> Option<RetentionFloor> {
         self.candidates
             .get(&floor_key(floor))
-            .filter(|candidate| candidate.configuration_epoch == floor.configuration_epoch)
+            .filter(|candidate| candidate.serves(floor, self.frozen_at))
             .map(|candidate| RetentionFloor {
                 up_to_offset: candidate.up_to_offset.min(floor.up_to_offset),
                 ..*floor
@@ -458,7 +484,7 @@ impl RetentionStartQueue {
     fn confirms(&self, floor: &RetentionFloor) -> bool {
         self.candidates
             .get(&floor_key(floor))
-            .filter(|candidate| candidate.configuration_epoch == floor.configuration_epoch)
+            .filter(|candidate| candidate.serves(floor, self.frozen_at))
             .is_some_and(|candidate| {
                 floor.members.nodes().iter().all(|node| {
                     candidate
@@ -467,6 +493,19 @@ impl RetentionStartQueue {
                         .is_some_and(|&start| start > floor.up_to_offset)
                 })
             })
+    }
+}
+
+impl FloorCandidate {
+    /// Whether the repeats of this candidate can confirm `floor`: it opened
+    /// under the floor's configuration, after the latest op at which a start
+    /// of the floor appeared or fell, and after the migration gate last froze
+    /// the floors at `frozen_at`.
+    fn serves(&self, floor: &RetentionFloor, frozen_at: Option<u64>) -> bool {
+        let opened_after_starts = self.opened_at >= floor.starts_since;
+        self.configuration_epoch == floor.configuration_epoch
+            && opened_after_starts
+            && frozen_at.is_none_or(|frozen_at| self.opened_at > frozen_at)
     }
 }
 
@@ -508,12 +547,23 @@ mod tests {
     const VIEW: u32 = 3;
 
     fn start(namespace: u64, node: u8, start_offset: u64) -> ReportClusterTransitionRequest {
+        sent_at(namespace, node, start_offset, 0)
+    }
+
+    /// [`start`] from a voter that had applied `metadata_op`.
+    fn sent_at(
+        namespace: u64,
+        node: u8,
+        start_offset: u64,
+        metadata_op: u64,
+    ) -> ReportClusterTransitionRequest {
         ReportClusterTransitionRequest::RetentionStart {
             namespace,
             incarnation: 7,
             configuration_epoch: 0,
             node,
             start_offset,
+            metadata_op,
         }
     }
 
@@ -526,6 +576,7 @@ mod tests {
             configuration_epoch: 0,
             members: ReplicaSet::all(3),
             up_to_offset: 19,
+            starts_since: 0,
         }
     }
 
@@ -539,7 +590,11 @@ mod tests {
 
     /// A walk over every reported incarnation that found `floors` ready.
     fn walk(floors: Vec<RetentionFloor>) -> RetentionFloorWalk {
-        RetentionFloorWalk { floors, next: None }
+        RetentionFloorWalk {
+            floors,
+            next: None,
+            frozen: false,
+        }
     }
 
     #[test]
@@ -616,7 +671,7 @@ mod tests {
             queue.note(&start(1, node, 20));
         }
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1)])),
             [],
             "a start noted before the floor opened is no repeat"
         );
@@ -626,19 +681,19 @@ mod tests {
         }
         queue.note(&start(1, 2, 19));
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1)])),
             [],
             "a repeat at the floor does not confirm it"
         );
 
         queue.note(&start(1, 2, 25));
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1)])),
             [floor(1)]
         );
         let _: bool = queue.queue(start(1, 0, 0));
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1)])),
             [],
             "a queued report of the partition holds its floor"
         );
@@ -647,13 +702,14 @@ mod tests {
     #[test]
     fn given_a_new_view_when_walking_should_drop_the_repeats_counted_before() {
         let mut queue = RetentionStartQueue::default();
-        let _: Vec<RetentionFloor> = queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)]));
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1)]));
         for node in 0..3 {
             queue.note(&start(1, node, 20));
         }
 
         assert_eq!(
-            queue.confirmed_floors(VIEW + 1, (0, 0), walk(vec![floor(1)])),
+            queue.confirmed_floors((VIEW + 1, 0), (0, 0), walk(vec![floor(1)])),
             []
         );
     }
@@ -662,7 +718,7 @@ mod tests {
     fn given_a_floor_no_longer_ready_when_its_key_is_walked_should_drop_its_repeats() {
         let mut queue = RetentionStartQueue::default();
         let _: Vec<RetentionFloor> =
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)]));
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1), floor(5)]));
         for namespace in [1, 5] {
             for node in 0..3 {
                 queue.note(&start(namespace, node, 20));
@@ -672,11 +728,12 @@ mod tests {
         let part = RetentionFloorWalk {
             floors: Vec::new(),
             next: Some((4, 0)),
+            frozen: false,
         };
-        assert_eq!(queue.confirmed_floors(VIEW, (0, 0), part), []);
+        assert_eq!(queue.confirmed_floors((VIEW, 0), (0, 0), part), []);
 
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1), floor(5)])),
             [floor(5)],
             "only the walked key lost its repeats"
         );
@@ -687,17 +744,20 @@ mod tests {
      {
         let mut queue = RetentionStartQueue::default();
         let _: Vec<RetentionFloor> =
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)]));
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1), floor(5)]));
         for namespace in [1, 5] {
             for node in 0..3 {
                 queue.note(&start(namespace, node, 20));
             }
         }
 
-        assert_eq!(queue.confirmed_floors(VIEW, (4, 0), walk(Vec::new())), []);
+        assert_eq!(
+            queue.confirmed_floors((VIEW, 0), (4, 0), walk(Vec::new())),
+            []
+        );
 
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1), floor(5)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1), floor(5)])),
             [floor(1)],
             "only the keys from where the walk resumed lost their repeats"
         );
@@ -711,13 +771,14 @@ mod tests {
     fn given_a_floor_that_rose_after_its_candidate_opened_when_walking_should_confirm_only_the_floor_it_opened_at()
      {
         let mut queue = RetentionStartQueue::default();
-        let _: Vec<RetentionFloor> = queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor(1)]));
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor(1)]));
         for node in 0..3 {
             queue.note(&start(1, node, 50));
         }
 
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 49)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor_at(1, 49)])),
             [floor(1)]
         );
     }
@@ -727,21 +788,117 @@ mod tests {
      {
         let mut queue = RetentionStartQueue::default();
         let _: Vec<RetentionFloor> =
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 49)]));
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor_at(1, 49)]));
         for node in 0..3 {
             queue.note(&start(1, node, 50));
         }
         queue.note(&start(1, 0, 30));
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 29)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor_at(1, 29)])),
             [floor_at(1, 29)]
         );
 
         queue.note(&start(1, 0, 50));
         assert_eq!(
-            queue.confirmed_floors(VIEW, (0, 0), walk(vec![floor_at(1, 49)])),
+            queue.confirmed_floors((VIEW, 0), (0, 0), walk(vec![floor_at(1, 49)])),
             [floor_at(1, 29)],
             "a higher floor waits for a new candidate"
+        );
+    }
+
+    /// A voter can send a start, install earlier history and retract the
+    /// start, and its first report can still arrive after the retraction and
+    /// after a candidate opened. Only a report sent once its voter applied the
+    /// op that opened the candidate counts as a repeat.
+    #[test]
+    fn given_a_report_sent_before_the_candidate_opened_when_it_arrives_after_should_not_confirm_the_floor()
+     {
+        const OPENED_AT: u64 = 10;
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors((VIEW, OPENED_AT), (0, 0), walk(vec![floor(1)]));
+        for node in 0..2 {
+            queue.note(&sent_at(1, node, 20, OPENED_AT));
+        }
+
+        queue.note(&sent_at(1, 2, 20, OPENED_AT - 1));
+        assert_eq!(
+            queue.confirmed_floors((VIEW, OPENED_AT), (0, 0), walk(vec![floor(1)])),
+            []
+        );
+
+        queue.note(&sent_at(1, 2, 20, OPENED_AT));
+        assert_eq!(
+            queue.confirmed_floors((VIEW, OPENED_AT), (0, 0), walk(vec![floor(1)])),
+            [floor(1)]
+        );
+    }
+
+    /// A start that appeared or fell after the candidate opened, such as the
+    /// old start of a voter that a late report recorded again after its
+    /// retraction, makes the candidate open again. The repeats counted before
+    /// prove nothing about it.
+    #[test]
+    fn given_a_start_that_appeared_after_the_candidate_opened_when_walking_should_wait_for_new_repeats()
+     {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors((VIEW, 10), (0, 0), walk(vec![floor(1)]));
+        for node in 0..3 {
+            queue.note(&sent_at(1, node, 20, 10));
+        }
+        let recorded_again = RetentionFloor {
+            starts_since: 12,
+            ..floor(1)
+        };
+
+        assert_eq!(
+            queue.confirmed_floors((VIEW, 12), (0, 0), walk(vec![recorded_again])),
+            []
+        );
+
+        for node in 0..3 {
+            queue.note(&sent_at(1, node, 20, 12));
+        }
+        assert_eq!(
+            queue.confirmed_floors((VIEW, 12), (0, 0), walk(vec![recorded_again])),
+            [recorded_again]
+        );
+    }
+
+    /// The export freezes the floors. The freeze drops every confirmation at
+    /// once without visiting the candidates, and a floor confirmed before it
+    /// waits for new repeats once the gate opens.
+    #[test]
+    fn given_a_frozen_walk_when_the_gate_opens_again_should_wait_for_new_repeats_without_visiting_the_candidates()
+     {
+        let mut queue = RetentionStartQueue::default();
+        let _: Vec<RetentionFloor> =
+            queue.confirmed_floors((VIEW, 10), (0, 0), walk(vec![floor(1), floor(5)]));
+        for namespace in [1, 5] {
+            for node in 0..3 {
+                queue.note(&sent_at(namespace, node, 20, 10));
+            }
+        }
+        let frozen = RetentionFloorWalk {
+            floors: Vec::new(),
+            next: Some((0, 0)),
+            frozen: true,
+        };
+
+        assert_eq!(queue.confirmed_floors((VIEW, 11), (0, 0), frozen), []);
+        assert_eq!(queue.candidates.len(), 2, "the freeze visits no candidate");
+
+        assert_eq!(
+            queue.confirmed_floors((VIEW, 13), (0, 0), walk(vec![floor(1), floor(5)])),
+            []
+        );
+        for node in 0..3 {
+            queue.note(&sent_at(1, node, 20, 13));
+        }
+        assert_eq!(
+            queue.confirmed_floors((VIEW, 13), (0, 0), walk(vec![floor(1), floor(5)])),
+            [floor(1)]
         );
     }
 }

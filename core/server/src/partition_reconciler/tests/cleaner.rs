@@ -741,6 +741,7 @@ fn seed_retracted_start(shard: &TestShard, namespace: IggyNamespace, op: u64) {
                 configuration_epoch,
                 node,
                 start_offset: 20,
+                metadata_op: 0,
             },
             op,
         );

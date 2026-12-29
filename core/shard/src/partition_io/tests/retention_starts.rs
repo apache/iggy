@@ -283,6 +283,7 @@ fn reported_starts(owner: &IoTestShard) -> Vec<u64> {
             configuration_epoch,
             node,
             start_offset,
+            ..
         } = report
         else {
             panic!("only a retention start is reported");
@@ -308,6 +309,7 @@ fn start_report(start_offset: u64) -> ReportClusterTransitionRequest {
         configuration_epoch: 0,
         node: 0,
         start_offset,
+        metadata_op: 0,
     }
 }
 

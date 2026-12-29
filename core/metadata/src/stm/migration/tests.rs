@@ -820,6 +820,7 @@ fn given_a_capturing_export_when_reading_ready_retention_floors_should_hold_ever
             configuration_epoch,
             node,
             start_offset: 20,
+            metadata_op: 0,
         };
         assert_eq!(report(&mut inner, start, op + u64::from(node)).code, 0);
     }
@@ -836,7 +837,8 @@ fn given_a_capturing_export_when_reading_ready_retention_floors_should_hold_ever
         inner.ready_retention_floors(3, (0, 0), usize::MAX),
         RetentionFloorWalk {
             floors: Vec::new(),
-            next: None,
+            next: Some((0, 0)),
+            frozen: true,
         }
     );
 }

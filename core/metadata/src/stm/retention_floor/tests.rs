@@ -38,7 +38,7 @@ fn given_every_voter_trimmed_the_same_prefix_when_reading_should_raise_the_floor
 {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 0, node, 20);
+        starts.record((NAMESPACE, INCARNATION), 0, node, 20, 1);
     }
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 0, &MEMBERS, None),
@@ -49,7 +49,7 @@ fn given_every_voter_trimmed_the_same_prefix_when_reading_should_raise_the_floor
 #[test]
 fn given_one_voter_trimmed_when_reading_should_not_raise_the_floor() {
     let mut starts = RetentionStarts::default();
-    starts.record(NAMESPACE, INCARNATION, 0, 0, 20);
+    starts.record((NAMESPACE, INCARNATION), 0, 0, 20, 1);
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 0, &MEMBERS, None),
         None
@@ -59,9 +59,9 @@ fn given_one_voter_trimmed_when_reading_should_not_raise_the_floor() {
 #[test]
 fn given_voters_trimmed_unequally_when_reading_should_use_the_lowest_reported_start() {
     let mut starts = RetentionStarts::default();
-    starts.record(NAMESPACE, INCARNATION, 0, 0, 20);
-    starts.record(NAMESPACE, INCARNATION, 0, 1, 10);
-    starts.record(NAMESPACE, INCARNATION, 0, 2, 20);
+    starts.record((NAMESPACE, INCARNATION), 0, 0, 20, 1);
+    starts.record((NAMESPACE, INCARNATION), 0, 1, 10, 1);
+    starts.record((NAMESPACE, INCARNATION), 0, 2, 20, 1);
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 0, &MEMBERS, None),
         Some(9)
@@ -72,7 +72,7 @@ fn given_voters_trimmed_unequally_when_reading_should_use_the_lowest_reported_st
 fn given_the_floor_already_at_the_lowest_start_when_reading_should_not_raise_again() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 0, node, 20);
+        starts.record((NAMESPACE, INCARNATION), 0, node, 20, 1);
     }
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 0, &MEMBERS, Some(19)),
@@ -84,7 +84,7 @@ fn given_the_floor_already_at_the_lowest_start_when_reading_should_not_raise_aga
 fn given_an_untrimmed_source_when_reading_should_not_raise_the_floor() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 0, node, 0);
+        starts.record((NAMESPACE, INCARNATION), 0, node, 0, 1);
     }
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 0, &MEMBERS, None),
@@ -96,7 +96,7 @@ fn given_an_untrimmed_source_when_reading_should_not_raise_the_floor() {
 fn given_every_voter_dropped_only_offset_zero_when_reading_should_commit_watermark_zero_once() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 0, node, 1);
+        starts.record((NAMESPACE, INCARNATION), 0, node, 1, 1);
     }
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 0, &MEMBERS, None),
@@ -112,11 +112,11 @@ fn given_every_voter_dropped_only_offset_zero_when_reading_should_commit_waterma
 fn given_a_newer_configuration_epoch_when_recording_should_discard_the_earlier_starts() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 0, node, 20);
+        starts.record((NAMESPACE, INCARNATION), 0, node, 20, 1);
     }
     // A single voter reports under a reconfigured epoch, so the completed
     // set is cleared and the floor is not raised until the new voters report.
-    starts.record(NAMESPACE, INCARNATION, 1, 0, 30);
+    starts.record((NAMESPACE, INCARNATION), 1, 0, 30, 1);
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 1, &MEMBERS, None),
         None
@@ -127,7 +127,7 @@ fn given_a_newer_configuration_epoch_when_recording_should_discard_the_earlier_s
 fn given_a_retraction_when_recording_should_drop_only_that_voter_of_its_epoch() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 1, node, 20);
+        starts.record((NAMESPACE, INCARNATION), 1, node, 20, 1);
     }
     starts.retract(NAMESPACE, INCARNATION, 0, 1);
     assert_eq!(starts.recorded(NAMESPACE, INCARNATION, 1, 1), Some(20));
@@ -148,7 +148,7 @@ fn given_a_retraction_when_recording_should_drop_only_that_voter_of_its_epoch() 
 fn given_reports_of_another_epoch_when_reading_should_not_raise_the_floor() {
     let mut starts = RetentionStarts::default();
     for node in MEMBERS {
-        starts.record(NAMESPACE, INCARNATION, 0, node, 20);
+        starts.record((NAMESPACE, INCARNATION), 0, node, 20, 1);
     }
     assert_eq!(
         starts.ready_watermark(NAMESPACE, INCARNATION, 1, &MEMBERS, None),
@@ -170,6 +170,7 @@ fn given_every_voter_reported_when_the_floor_commits_should_raise_it_and_forget_
         configuration_epoch: 0,
         members: ReplicaSet::all(NODES),
         up_to_offset: 19,
+        starts_since: 30,
     };
     assert_eq!(ready_floors(&inner, NODES), vec![floor]);
 
@@ -179,6 +180,52 @@ fn given_every_voter_reported_when_the_floor_commits_should_raise_it_and_forget_
     assert_eq!(partition(&inner, 0).migration_start_offset(), 20);
     assert!(inner.retention_starts.groups.is_empty());
     assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
+}
+
+/// A start that rises keeps the op at which it appeared, so a floor of a
+/// topic that goes on trimming still finds the repeats it waits for. A start
+/// that falls, or appears again after its retraction, moves the floor's op to
+/// the apply, and only repeats sent after it count.
+#[test]
+fn given_recorded_starts_when_one_rises_falls_or_returns_should_move_the_floor_op_only_when_it_falls_or_returns()
+ {
+    let mut inner = learner_fixture();
+    let incarnation = partition(&inner, 0).created_revision;
+    for node in 0..NODES {
+        assert_eq!(
+            report(&mut inner, start_report(incarnation, 0, node, 20), 30).code,
+            0
+        );
+    }
+    let since = |streams: &StreamsInner| ready_floors(streams, NODES)[0].starts_since;
+    assert_eq!(since(&inner), 30);
+
+    assert_eq!(
+        report(&mut inner, start_report(incarnation, 0, 1, 25), 31).code,
+        0
+    );
+    assert_eq!(since(&inner), 30, "a start that rose keeps its op");
+
+    assert_eq!(
+        report(&mut inner, start_report(incarnation, 0, 1, 22), 32).code,
+        0
+    );
+    assert_eq!(since(&inner), 32, "a start that fell moves the op");
+
+    assert_eq!(
+        report(&mut inner, start_report(incarnation, 0, 2, 0), 33).code,
+        0
+    );
+    assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
+    assert_eq!(
+        report(&mut inner, start_report(incarnation, 0, 2, 20), 34).code,
+        0
+    );
+    assert_eq!(
+        since(&inner),
+        34,
+        "a start recorded again after its retraction moves the op"
+    );
 }
 
 /// The metadata primary reads a bounded part of the reported partitions on
@@ -278,6 +325,7 @@ fn given_a_stale_or_foreign_report_when_applying_should_refuse_it_and_record_not
                 configuration_epoch: 0,
                 node: 0,
                 start_offset: 20,
+                metadata_op: 0,
             },
         ),
     ] {
@@ -454,6 +502,7 @@ fn start_report(
         configuration_epoch,
         node,
         start_offset,
+        metadata_op: 0,
     }
 }
 

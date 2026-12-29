@@ -1337,6 +1337,7 @@ async fn given_more_retention_starts_than_the_pipeline_holds_when_they_arrive_to
                     configuration_epoch: 0,
                     node: PRIMARY,
                     start_offset: 20,
+                    metadata_op: 0,
                 },
             ),
             &Rc::default(),
@@ -1463,6 +1464,7 @@ async fn given_a_floor_its_voters_did_not_repeat_when_shard_zero_is_asked_to_pro
                 configuration_epoch: 0,
                 node,
                 start_offset: 20,
+                metadata_op: 0,
             },
             op,
         );
@@ -1496,6 +1498,7 @@ fn retention_start(
         configuration_epoch: 0,
         node: PRIMARY,
         start_offset,
+        metadata_op: 0,
     }
 }
 
@@ -1995,6 +1998,7 @@ fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refu
         configuration_epoch: 0,
         node,
         start_offset: 20,
+        metadata_op: 0,
     };
     assert!(reports_for_itself(&retention_start(BACKUP), BACKUP));
     assert!(!reports_for_itself(&retention_start(2), BACKUP));

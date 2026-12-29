@@ -327,11 +327,18 @@ where
                 .mux_stm
                 .streams()
                 .read(|inner| inner.ready_retention_floors(nodes, from, RETENTION_FLOOR_WALK));
-            let next = walk.next;
-            let confirmed =
-                self.retention_starts
-                    .borrow_mut()
-                    .confirmed_floors(consensus.view(), from, walk);
+            let (next, frozen) = (walk.next, walk.frozen);
+            let applied_op = metadata.applied_frontier().get();
+            let confirmed = self.retention_starts.borrow_mut().confirmed_floors(
+                (consensus.view(), applied_op),
+                from,
+                walk,
+            );
+            // The walk visited nothing, so it stays where it was and leaves
+            // the proposals of the keys it did not visit alone.
+            if frozen {
+                return;
+            }
             proposals.due(confirmed, (from, next), now, slots)
         };
         for floor in floors {
@@ -933,6 +940,7 @@ mod tests {
             configuration_epoch: 0,
             node: 1,
             start_offset: 0,
+            metadata_op: 40,
         };
         let streams = shard.plane.metadata().mux_stm.streams();
         streams.seed_cluster_report(retraction, 40);
@@ -980,14 +988,17 @@ mod tests {
 
         let streams = shard.plane.metadata().mux_stm.streams();
         for node in 0..REPLICAS {
+            let op = 20 + u64::from(node);
             let report = ReportClusterTransitionRequest::RetentionStart {
                 namespace: namespace.inner(),
                 incarnation,
                 configuration_epoch: 0,
                 node,
                 start_offset: 50,
+                metadata_op: op,
             };
-            streams.seed_cluster_report(report, 20 + u64::from(node));
+            streams.seed_cluster_report(report, op);
+            shard.plane.metadata().advance_applied_frontier(op);
             shard.note_retention_start(&report);
         }
 
@@ -1030,10 +1041,9 @@ mod tests {
         streams.seed_namespace(namespace, namespace.inner(), 0);
         let incarnation = streams.created_revision_for_namespace(namespace).unwrap();
         for node in nodes {
-            streams.seed_cluster_report(
-                start_report(namespace, incarnation, node),
-                10 + u64::from(node),
-            );
+            let op = 10 + u64::from(node);
+            streams.seed_cluster_report(start_report(namespace, incarnation, node, op), op);
+            shard.plane.metadata().advance_applied_frontier(op);
         }
         incarnation
     }
@@ -1046,8 +1056,9 @@ mod tests {
         incarnation: u64,
         nodes: std::ops::Range<u8>,
     ) {
+        let applied = shard.plane.metadata().applied_frontier().get();
         for node in nodes {
-            shard.note_retention_start(&start_report(namespace, incarnation, node));
+            shard.note_retention_start(&start_report(namespace, incarnation, node, applied));
         }
     }
 
@@ -1067,10 +1078,12 @@ mod tests {
         shard.tick_retention_floor_commit();
     }
 
+    /// The start of 20 that `node` reports once it applied `metadata_op`.
     fn start_report(
         namespace: IggyNamespace,
         incarnation: u64,
         node: u8,
+        metadata_op: u64,
     ) -> ReportClusterTransitionRequest {
         ReportClusterTransitionRequest::RetentionStart {
             namespace: namespace.inner(),
@@ -1078,6 +1091,7 @@ mod tests {
             configuration_epoch: 0,
             node,
             start_offset: 20,
+            metadata_op,
         }
     }
 
