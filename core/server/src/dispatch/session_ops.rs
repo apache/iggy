@@ -1731,6 +1731,7 @@ mod tests {
     use shard::{PartitionConsensusConfig, ReplicaTopology, ShardIdentity};
     use std::future::Future;
     use std::mem::size_of;
+    use std::pin::pin;
     use std::sync::Arc;
 
     #[test]
@@ -2089,7 +2090,7 @@ mod tests {
         // Every production NotCaughtUp logout was submitted exactly here.
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
-        let mut driver = Box::pin(md.on_ack(ack));
+        let mut driver = pin!(md.on_ack(ack));
         assert!(
             driver.as_mut().poll(&mut cx).is_pending(),
             "driver must park mid-commit at the journal read"
