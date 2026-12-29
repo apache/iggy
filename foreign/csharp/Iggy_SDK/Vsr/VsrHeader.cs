@@ -29,6 +29,7 @@ internal static class VsrHeader
 {
     internal const int HEADER_SIZE = 256;
 
+    internal const int CLUSTER_OFFSET = 32;
     internal const int SIZE_OFFSET = 48;
     internal const int COMMAND_OFFSET = 60;
 

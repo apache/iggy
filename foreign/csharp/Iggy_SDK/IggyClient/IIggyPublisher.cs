@@ -16,6 +16,7 @@
 // under the License.
 
 using Apache.Iggy.Contracts;
+using Apache.Iggy.Exceptions;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Messages;
 
@@ -50,6 +51,14 @@ public interface IIggyPublisher
     /// <returns>
     ///     Commit confirmations carrying the partition each batch landed in and its base offset.
     /// </returns>
+    /// <exception cref="VsrRequestOutcomeUnknownException">
+    ///     Thrown when the send may have committed on the server (for example on a lost reply, HTTP 500/502/504,
+    ///     in-flight cancellation, or an unreadable 2xx confirmation).
+    /// </exception>
+    /// <exception cref="IggyInvalidStatusCodeException">
+    ///     Thrown on a server refusal or when the 30-second send deadline expires before dispatch (reporting the last
+    ///     refusal or status 58).
+    /// </exception>
     Task<SendMessagesResponse> SendMessagesAsync(Identifier streamId, Identifier topicId, Partitioning partitioning,
         IList<Message> messages, CancellationToken token = default);
 

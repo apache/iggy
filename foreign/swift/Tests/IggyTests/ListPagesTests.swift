@@ -170,8 +170,8 @@ struct ListPagesTests {
     static let topicID: Identifier = 2
     /// Each page of the timeout test answers after 0.6 of the request
     /// timeout, so one page fits a timeout and two pages do not.
-    static let requestTimeout: Duration = .seconds(2)
-    static let pageDelay: Duration = .milliseconds(1200)
+    static let requestTimeout: Duration = .seconds(5)
+    static let pageDelay: Duration = requestTimeout * 3 / 5
     /// One item of each whole list, as the Rust encoders wrote it. Each item
     /// starts with its id.
     static let itemVectors: [CommandCode: String] = [
