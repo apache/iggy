@@ -18,8 +18,8 @@
 """The steps of swarm-review that need no model.
 
 plan  Cut the diff into slices, and write one task file for each finder and each reviewer.
-gate  Drop candidates whose quote is not in the code, merge the rest by place,
-      and write the numbered claims for the judge.
+gate  Drop candidates that state no problem or whose quote is not in the code, merge the rest
+      by place, and write the numbered claims for the judge.
 
 Run both from the root of the reviewed checkout.
 """
@@ -46,6 +46,7 @@ QUESTIONS_AT_LEVEL = {"easy": 3, "medium": 4, "hard": 5}
 CONTEXT_LINES = 12
 BODY_CHARS = 3_000
 MERGE_LINES = 3
+# A shorter quote is in too many lines, so it counts only at the cited line.
 SHORTEST_QUOTE = 8
 
 # Neighbors share a finder when a large change needs more than one lens for each finder.
@@ -76,7 +77,7 @@ class Slice:
         if path not in self.paths:
             self.paths.append(path)
         self.kinds.add(kind_of(path))
-        self.size += len(part)
+        self.size += size_of(part)
 
     def lenses(self):
         wanted = set().union(*(LENSES_FOR_KIND[kind] for kind in self.kinds))
@@ -93,7 +94,8 @@ class Candidate:
     problem: str
     when: str
     checked: str
-    side: str = "head"
+    side: str
+    complete: bool
 
 
 def main():
@@ -120,8 +122,7 @@ def plan(options):
     if not changes:
         sys.exit("The change is empty.")
     slices, skipped = cut(changes, options)
-    pairs = sum(len(piece.lenses()) for piece in slices)
-    lenses_each = min(-(-pairs // options.max_finders), len(LENSES))
+    lenses_each = lenses_for_each_finder(slices, options.max_finders)
 
     tasks = options.dir / "tasks"
     tasks.mkdir(parents=True, exist_ok=True)
@@ -130,9 +131,7 @@ def plan(options):
     change = describe_change(options)
     names = []
     for number, piece in enumerate(slices, 1):
-        lenses = piece.lenses()
-        for first in range(0, len(lenses), lenses_each):
-            group = lenses[first : first + lenses_each]
+        for group in in_groups(piece.lenses(), lenses_each):
             name = f"s{number:02}-{'-'.join(group)}"
             text = [
                 fill(rules, name, options),
@@ -156,7 +155,7 @@ def plan(options):
     if skipped:
         some = ", ".join(skipped[:40])
         print(f"no slice for {len(skipped)} file(s) that are deleted, generated, binary or only renamed: {some}")
-    print(f"{len(names)} finders, {lenses_each} lens(es) each. Task files: {tasks}/<name>.md")
+    print(f"{len(names)} finders, up to {lenses_each} lens(es) each. Task files: {tasks}/<name>.md")
     for question in questions:
         print(f"reviewer-{question}: {QUESTIONS[question]}")
     for number, group in enumerate(in_groups(names, NAMES_PER_STARTER), 1):
@@ -173,7 +172,7 @@ def cut(changes, options):
             skipped.append(path)
             continue
         for part in split_to_fit(path, hunks, options.slice_bytes):
-            if slices[-1].text and slices[-1].size + len(part) > options.slice_bytes:
+            if slices[-1].text and slices[-1].size + size_of(part) > options.slice_bytes:
                 slices.append(Slice())
             slices[-1].add(path, part)
     return [piece for piece in slices if piece.text], skipped
@@ -214,20 +213,48 @@ def numbered_hunks(paths, start, head):
 
 def split_to_fit(path, hunks, limit):
     title = f"=== {path}"
-    part, size = [title], len(title)
-    for line in (line for hunk in hunks for line in hunk):
-        if size + len(line) > limit:
+    next_title = f"{title} (continued)"
+    room = limit - size_of(next_title)
+    part, size = [title], size_of(title)
+    for line in (piece for hunk in hunks for line in hunk for piece in cut_line(line, room)):
+        if size + size_of(line) > limit:
             yield "\n".join(part)
-            part, size = [f"{title} (continued)"], len(title)
+            part, size = [next_title], size_of(next_title)
         part.append(line)
-        size += len(line) + 1
+        size += size_of(line)
     yield "\n".join(part)
+
+
+def cut_line(line, room):
+    """Cut a line that is too long for one slice. Each piece starts with the number of the line."""
+    if size_of(line) <= room:
+        return [line]
+    number, _, text = line.partition("|")
+    # A character takes at most 4 bytes, so each piece fits. Small pieces leave no gap at the end of a slice.
+    width = max(room // 40, 1)
+    return [f"{number}|{text[first : first + width]}" for first in range(0, len(text), width)]
+
+
+def size_of(line):
+    """Count the bytes of a line and its line break."""
+    return len(line.encode()) + 1
 
 
 def kind_of(path):
     if DOCS.search(path):
         return "docs"
     return "test" if TESTS.search(path) else "code"
+
+
+def lenses_for_each_finder(slices, limit):
+    """Find the smallest number of lenses for each finder that keeps the finders within the limit."""
+    for lenses in range(1, len(LENSES) + 1):
+        if sum(len(in_groups(piece.lenses(), lenses)) for piece in slices) <= limit:
+            return lenses
+    sys.exit(
+        f"The change is too large: it has {len(slices)} slices, each slice needs a finder, and the limit is {limit}. "
+        "Review it in parts, as ref ranges, or raise --max-finders."
+    )
 
 
 def read_rules(file, title, names):
@@ -277,18 +304,19 @@ def gate(options):
         file = options.dir / "candidates" / f"{worker}.txt"
         text = file.read_text(encoding="utf-8").strip() if file.exists() else ""
         candidates = list(parse(worker, text))
-        if not candidates and text.strip("`. ").lower() != "none":
+        written = candidates or text.strip("`. ").lower() == "none"
+        if not written or not all(candidate.complete for candidate in candidates):
             incomplete.append(worker)
         for candidate in candidates:
-            (kept if code.locate(candidate) else dropped).append(candidate)
+            (kept if candidate.problem and code.locate(candidate) else dropped).append(candidate)
 
     lines = [f"{c.finder} {c.path}:{c.line} `{c.quote}` {c.problem}" for c in dropped]
     write(options.dir / "dropped.md", "\n".join(lines))
     reviewers = sum(worker.startswith("reviewer-") for worker in workers)
     print(f"{len(kept) + len(dropped)} candidates from {len(workers) - reviewers} finders and {reviewers} reviewers")
-    print(f"{len(dropped)} dropped, because their quote is not in the code: {options.dir}/dropped.md")
+    print(f"{len(dropped)} dropped, with no problem or with a quote that is not in the code: {options.dir}/dropped.md")
     if incomplete:
-        print("no usable file from: " + " ".join(incomplete))
+        print("no complete file from: " + " ".join(incomplete))
 
     places = merge(kept)
     counts = Counter(group[0].severity for group in places)
@@ -316,52 +344,69 @@ def parse(finder, text):
     for block in re.split(r"^#{2,4} +(?=\S+:\d+)", text, flags=re.M)[1:]:
         title, *body = block.splitlines()
         place = re.match(r"`?([^\s`]+?):(\d+)", title)
-        values, key = {}, None
+        found, key = [{}], None
         for line in body:
             entry = re.match(r"[-* ]*\**(severity|quote|problem|when|checked)\**:\**\s*(.*)", line, re.I)
             if entry:
                 key = entry[1].lower()
-                values[key] = entry[2].strip()
+                if key in found[-1]:
+                    # The finder forgot the heading of its next candidate. The quote finds the line in the same file.
+                    found.append({})
+                found[-1][key] = entry[2].strip()
             elif key and line.strip():
-                values[key] += " " + line.strip()
-        severity = values.get("severity", "").strip("[]` ").lower()
-        yield Candidate(
-            finder=finder,
-            path=place[1].removeprefix(f"{Path.cwd()}/").removeprefix("./"),
-            line=int(place[2]),
-            severity=severity if severity in SEVERITIES else "nit",
-            quote=values.get("quote", "").strip("`").strip(),
-            problem=values.get("problem", ""),
-            when=values.get("when", ""),
-            checked=values.get("checked", ""),
-        )
+                found[-1][key] += " " + line.strip()
+        for values in found:
+            severity = values.get("severity", "").strip("[]` ").lower()
+            quote = values.get("quote", "").strip("`").strip()
+            problem, when = values.get("problem", ""), values.get("when", "")
+            yield Candidate(
+                finder=finder,
+                path=place[1].removeprefix(f"{Path.cwd()}/").removeprefix("./"),
+                line=int(place[2]),
+                severity=severity if severity in SEVERITIES else "nit",
+                quote=quote,
+                problem=problem,
+                when=when,
+                checked=values.get("checked", ""),
+                side="start" if "removed" in title[place.end() :].lower() else "head",
+                complete=bool(severity in SEVERITIES and quote and problem and when),
+            )
 
 
 class Code:
-    """Both versions of the tree, for the check that a quote exists."""
+    """The lines that a quote can come from: the files at the head, and the lines that the change removed."""
 
     def __init__(self, start, head):
         self.commits = {"head": head, "start": start}
         self.trees = {
             side: git("ls-tree", "-r", "--name-only", "-z", commit).split("\0") for side, commit in self.commits.items()
         }
+        self.changed = {path: paths for _, paths in changed_files(start, head) for path in paths}
         self.files = {}
 
     def locate(self, candidate):
         """Move the candidate to the line that holds its quote. A wrong line number alone is no reason to drop it."""
         wanted = squeeze(candidate.quote)
-        if len(wanted) < SHORTEST_QUOTE:
-            return False
-        for side in self.commits:
+        places = []
+        for side in self.commits if wanted else ():
             path = self.resolve(side, candidate.path)
-            hits = [n for n, line in enumerate(self.lines(side, path), 1) if wanted in line] if path else []
-            if hits:
-                candidate.path, candidate.side = path, side
-                candidate.line = min(hits, key=lambda n: abs(n - candidate.line))
-                return True
-        return False
+            lines = self.lines(side, path) if path else {}
+            places += [(side, path, number) for number, line in lines.items() if wanted in line]
+
+        def distance(place):
+            # The cited line comes first on both sides, because another function can hold the same text.
+            side, _, number = place
+            return number != candidate.line, side != candidate.side, abs(number - candidate.line)
+
+        nearest = min(places, key=distance, default=None)
+        if not nearest or (nearest[2] != candidate.line and len(wanted) < SHORTEST_QUOTE):
+            return False
+        candidate.side, candidate.path, candidate.line = nearest
+        return True
 
     def resolve(self, side, path):
+        # A renamed file has the old path at the start and the new path at the head.
+        path = self.changed.get(path, [path])[0 if side == "start" else -1]
         if path in self.trees[side]:
             return path
         tail = PurePosixPath(path).parts
@@ -370,8 +415,13 @@ class Code:
 
     def lines(self, side, path):
         if (side, path) not in self.files:
-            text = git("show", f"{self.commits[side]}:{path}")
-            self.files[side, path] = [squeeze(line) for line in text.split("\n")]
+            if side == "head":
+                numbered = enumerate(git("show", f"{self.commits[side]}:{path}").split("\n"), 1)
+            else:
+                paths = self.changed.get(path)
+                hunks = numbered_hunks(paths, self.commits["start"], self.commits["head"]) if paths else []
+                numbered = (line[1:].split("|", 1) for hunk in hunks for line in hunk if line[0] == "-")
+            self.files[side, path] = {int(number): squeeze(line) for number, line in numbered}
         return self.files[side, path]
 
 

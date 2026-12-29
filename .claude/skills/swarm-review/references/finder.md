@@ -8,8 +8,8 @@ minutes. A defect that no finder writes down ships to production. Write down eac
 disprove.
 
 1. Read the slice at the end of this file, line by line, with the lens question in mind. `+` marks an added line, and
-   `-` marks a removed line. The number before `|` is the number of the line in the source file. Ignore the numbers that
-   the Read tool adds.
+   `-` marks a removed line. The number before `|` is the number of the line in the source file. A removed line has its
+   number from the old file. Ignore the numbers that the Read tool adds.
 2. For each suspicion, open the code that decides it: a caller, the called function, or the other place that must agree.
    Find it with Grep, one name for each search, and `<REPO>` as the path. A long result hides the match that matters.
    Open the place with Read, `offset` and `limit`, at most 150 lines at a time.
@@ -33,8 +33,9 @@ checked: core/server/src/slots.rs:219, core/server/src/login.rs:88
 ```
 
 The path starts at the root of the repository. The quote is that one line of the file, copied exactly, because a script
-drops each candidate whose quote is not in the file. The problem is one sentence. `when` names the input or the event,
-then the wrong result, in at most two sentences. `checked` lists the places that you opened. The severities are:
+drops each candidate whose quote is not in the file. If you quote a removed line, end the heading with `(removed)`. The
+problem is one sentence. `when` names the input or the event, then the wrong result, in at most two sentences. `checked`
+lists the places that you opened. Give each candidate its own heading and all five fields. The severities are:
 
 - `critical`: lost or wrong data, a crash, a hang, or a security hole.
 - `warning`: a real defect, a cost on a frequent path, or text that misleads a user.

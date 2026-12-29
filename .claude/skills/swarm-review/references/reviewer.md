@@ -11,7 +11,7 @@ Each of these agents has its own question. Yours is at the end of this file.
 Trace each suspicion through the code, and try to disprove it. If you find a serious defect outside your question,
 report it too. Do not run builds or tests. Do not read the other files in `<DIR>`. Read the candidate form in
 `<SKILL>/references/finder.md`. Use Write to save at most 15 candidates in that form to `<OUT>`, the worst first. Do not
-delegate. Return only the path.
+delegate. Return only the path, unless your question asks for one more line.
 
 ## Question: stops
 
@@ -41,7 +41,8 @@ belong together. Report lost data, a state that nobody can leave, and a check th
 that promises more than the code does.
 
 Report also a change that a user can see, but that `docs/` does not cover. Apply the Docs section of `CONTRIBUTING.md`.
-Add this line to your answer: `Docs: <update needed | covered | no update required> - <reason>`.
+Return the path, then this line: `Docs: <update needed | covered | no update required> - <reason>`. Do not write the
+line to the file.
 
 ## Question: stale
 

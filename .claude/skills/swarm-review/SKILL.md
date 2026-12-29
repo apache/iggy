@@ -54,7 +54,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/swarm.py" plan --level <LEVEL> <DIR> <START
 ```
 
 It writes one task file for each finder and each reviewer. It prints the reviewers with their models, and the names of
-the finders in groups. If the change is large, each finder gets more than one question.
+the finders in groups. If the change is large, each finder gets more than one question. If the change needs more
+finders than the limit, the script stops. Report its message to the user, and do not raise the limit yourself.
 
 ## Step 2: Find
 
@@ -91,9 +92,10 @@ When all workers of step 2 are done, run:
 python3 "${CLAUDE_SKILL_DIR}/scripts/swarm.py" gate <DIR> <START> <HEAD>
 ```
 
-It drops each candidate whose quote is not in the code. It puts the claims about one place together, gives each place an
-ID `C<N>`, and writes one `<DIR>/claims-<n>.md` for each judge. If it names workers without a usable file, start those
-workers once more and run it again. Name each worker that fails twice in the report.
+It drops each candidate that states no problem, or whose quote is not in the code. It puts the claims about one place
+together, gives each place an ID `C<N>`, and writes one `<DIR>/claims-<n>.md` for each judge. If it names workers with a
+missing or incomplete file, start those workers once more and run it again. Name each worker that fails twice in the
+report.
 
 ## Step 4: Judge
 
