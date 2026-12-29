@@ -1403,7 +1403,7 @@ mod tests {
     #[test]
     fn given_only_the_primary_of_an_older_peer_refusing_while_it_holds_an_uncommitted_batch_when_probing_should_give_no_answer()
      {
-        // An earlier build of revision 29 refuses with 58 instead.
+        // An earlier build of revision 30 refuses with 58 instead.
         let replies = [
             (
                 SocketAddr::from(([127, 0, 0, 1], 1)),
