@@ -519,6 +519,10 @@ impl ProducerDispatcher {
                 Ok(permit) => permit,
                 Err(_) => match &self.config.failure_mode {
                     BackpressureMode::FailImmediately => {
+                        // A refusal usually returns without yielding. On a single runtime
+                        // thread, a caller that retries at once would starve the worker that
+                        // frees the buffer. This yields once the task's budget is used up.
+                        tokio::task::coop::consume_budget().await;
                         return Err(IggyError::BackgroundSendBufferOverflow);
                     }
                     BackpressureMode::Block => self
@@ -734,6 +738,52 @@ mod tests {
             result,
             Err(IggyError::BackgroundSendBufferOverflow)
         ));
+    }
+
+    #[tokio::test]
+    async fn given_a_full_buffer_on_one_thread_when_retrying_in_a_tight_loop_should_let_the_worker_free_it()
+     {
+        const MAX_ATTEMPTS: usize = 10_000;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sends);
+        let mut mock = MockProducerCoreBackend::sequential();
+        mock.expect_send_internal().returning(move |_, _, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(no_confirmations()) })
+        });
+        let batch = ShardMessage {
+            stream: dummy_identifier(),
+            topic: dummy_identifier(),
+            messages: vec![dummy_message(5)],
+            partitioning: None,
+        };
+        let config = BackgroundConfig::builder()
+            .max_buffer_size(batch.get_size_bytes())
+            .failure_mode(BackpressureMode::FailImmediately)
+            .num_shards(1)
+            .batch_length(1)
+            .build();
+        let dispatcher = ProducerDispatcher::new(Arc::new(mock), config);
+        let dispatch = || {
+            dispatcher.dispatch(
+                vec![dummy_message(5)],
+                dummy_identifier(),
+                dummy_identifier(),
+                None,
+            )
+        };
+        dispatch().await.unwrap();
+
+        let mut refusals = 0;
+        while let Err(error) = dispatch().await {
+            assert_eq!(error, IggyError::BackgroundSendBufferOverflow);
+            refusals += 1;
+            assert!(refusals < MAX_ATTEMPTS, "the worker never ran");
+        }
+
+        assert!(refusals > 0, "the buffer must be full at first");
+        dispatcher.shutdown().await;
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
