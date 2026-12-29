@@ -79,7 +79,7 @@ use crate::resource_options::{
     topic_read_cache,
 };
 use crate::send_message::{SendMessagesResponse as PySendMessagesResponse, extract_messages};
-use crate::shutdown::GroupOpens;
+use crate::shutdown::{GroupOpen, GroupOpens};
 use crate::snapshot::{
     SnapshotCompression as PySnapshotCompression, SystemSnapshotType as PySystemSnapshotType,
 };
@@ -2864,6 +2864,8 @@ impl IggyClient {
     ///
     /// This method only registers the current client as a group member. To consume messages
     /// as a group, use `consumer_group()`, which enables auto-join by default.
+    /// This call waits for an open of the same group on this client to finish, including
+    /// initialization retries and cleanup after cancellation.
     ///
     /// Args:
     ///     `stream_id`: Stream identifier as `str | int`.
@@ -2889,7 +2891,7 @@ impl IggyClient {
         let group_id = Identifier::try_from(group_id)?;
         let group = self
             .groups
-            .group(&self.inner, stream_id, topic_id, group_id)?;
+            .group(&self.inner, stream_id, topic_id, group_id);
         future_into_py(
             py,
             async move { group.join().await.map_err(to_runtime_error) },
@@ -2897,6 +2899,9 @@ impl IggyClient {
     }
 
     /// Leave a consumer group for a stream and topic.
+    ///
+    /// This call waits for an open of the same group on this client to finish, including
+    /// initialization retries and cleanup after cancellation.
     ///
     /// Args:
     ///     `stream_id`: Stream identifier as `str | int`.
@@ -2927,7 +2932,7 @@ impl IggyClient {
         let group_id = Identifier::try_from(group_id)?;
         let group = self
             .groups
-            .group(&self.inner, stream_id, topic_id, group_id)?;
+            .group(&self.inner, stream_id, topic_id, group_id);
         future_into_py(
             py,
             async move { group.leave().await.map_err(to_runtime_error) },
@@ -3347,6 +3352,20 @@ impl IggyClient {
         let consumer = RustConsumer::try_from(consumer)?;
         let stream = Identifier::try_from(stream)?;
         let topic = Identifier::try_from(topic)?;
+        if consumer.kind == iggy::prelude::ConsumerKind::ConsumerGroup {
+            if partitions.is_some() {
+                return Err(to_runtime_error(IggyError::InvalidCommand));
+            }
+            if let Some(options) = &options {
+                options.inner.validate().map_err(to_runtime_error)?;
+            }
+            if start
+                .as_ref()
+                .is_some_and(|start| start.inner.partition_id().is_some())
+            {
+                return Err(to_runtime_error(IggyError::InvalidCommand));
+            }
+        }
         let mut builder = self.inner.reader(&stream, &topic, &consumer);
         if let Some(partitions) = partitions {
             builder = builder.partitions(partitions);
@@ -3366,7 +3385,7 @@ impl IggyClient {
 
         let group = match consumer.kind {
             iggy::prelude::ConsumerKind::ConsumerGroup => {
-                Some(self.groups.group(&self.inner, stream, topic, consumer.id)?)
+                Some(self.groups.group(&self.inner, stream, topic, consumer.id))
             }
             iggy::prelude::ConsumerKind::Consumer | iggy::prelude::ConsumerKind::ExternalGroup => {
                 None
@@ -3456,7 +3475,7 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let builder = self.group_builder(
+        let (builder, group) = self.group_builder(
             name,
             &stream,
             &topic,
@@ -3473,12 +3492,6 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
-        let group = self.groups.group(
-            &self.inner,
-            stream.to_name_or_id().map_err(to_runtime_error)?,
-            topic.to_name_or_id().map_err(to_runtime_error)?,
-            Identifier::named(name).map_err(to_runtime_error)?,
-        )?;
         opened_consumer(py, settings.apply(builder)?, Some(group))
     }
 
@@ -3489,8 +3502,9 @@ impl IggyClient {
     /// `sources` says which of these topics it reads, `GeoSources.Both` by default, and
     /// `discovery_interval` how often it looks for shadow topics that appeared or went away,
     /// five seconds by default. The other arguments are those of `consumer_group()` and apply to
-    /// the consumer of each topic. The call waits for the group of the topic in this cluster and
-    /// not for those of the shadow topics: each is read from the moment its consumer joins. It
+    /// the consumer of each topic. The call waits for the group of the topic in this cluster
+    /// if selected. The first read starts shadow discovery. The consumer reads each shadow
+    /// topic as soon as it joins its group. It
     /// always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
     /// decides about the one on the topic in this cluster.
     /// Call `shutdown()` before dropping the consumer.
@@ -3555,7 +3569,7 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let builder = self.group_builder(
+        let (builder, group) = self.group_builder(
             name,
             &stream,
             &topic,
@@ -3572,17 +3586,22 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
+        let sources = sources.unwrap_or(GeoSources::Both);
         let mut builder = settings
             .apply(builder)?
             .with_shadows()
-            .sources(sources.unwrap_or(GeoSources::Both).into());
+            .sources(sources.into());
         if let Some(discovery_interval) = discovery_interval {
             builder = builder.discovery_interval(reject_zero(
                 py_delta_to_iggy_duration(&discovery_interval)?,
                 "discovery_interval",
             )?);
         }
-        opened_geo_consumer(py, builder)
+        opened_geo_consumer(
+            py,
+            builder,
+            (sources != GeoSources::ShadowsOnly).then_some(group),
+        )
     }
 
     /// Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it
@@ -3746,7 +3765,7 @@ impl IggyClient {
         topic: &PyIdentifier,
         create_consumer_group_if_not_exists: bool,
         offset_drain_timeout: Option<&Py<PyDelta>>,
-    ) -> PyResult<IggyConsumerBuilder> {
+    ) -> PyResult<(IggyConsumerBuilder, GroupOpen)> {
         let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
         let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
         // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
@@ -3755,8 +3774,8 @@ impl IggyClient {
             .inner
             .consumer_group(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
-            .stream(stream)
-            .topic(topic)
+            .stream(stream.clone())
+            .topic(topic.clone())
             .without_encryptor();
         builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -3767,7 +3786,13 @@ impl IggyClient {
             builder =
                 builder.offset_drain_timeout(py_delta_to_iggy_duration(offset_drain_timeout)?);
         }
-        Ok(builder)
+        let group = self.groups.group(
+            &self.inner,
+            stream,
+            topic,
+            Identifier::named(name).map_err(to_runtime_error)?,
+        );
+        Ok((builder, group))
     }
 }
 

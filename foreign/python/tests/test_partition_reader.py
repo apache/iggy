@@ -212,6 +212,8 @@ class TestPartitionReader:
             partitions=[PARTITION_ID],
         )
         messages: list[ReceiveMessage] = []
+        entry = asyncio.ensure_future(reader.__aenter__())
+        assert entry.done() and entry.result() is reader
         async with reader as entered:
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 async for batch in entered:
@@ -554,7 +556,18 @@ class TestPartitionReader:
             failing_reader.close(),
             return_exceptions=True,
         )
-        assert all(isinstance(result, IggyError) for result in results), results
+        with pytest.raises(IggyError) as later:
+            await failing_reader.close()
+        for result in results:
+            assert isinstance(result, IggyError)
+            assert result.code == later.value.code
+
+    @pytest.mark.asyncio
+    async def test_group_reader_rejects_partitions_before_network_access(self):
+        client = IggyClient()
+        with pytest.raises(IggyError) as refused:
+            await client.reader("s", "t", consumer=Consumer.Group("g"), partitions=[0])
+        assert refused.value.code == INVALID_COMMAND
 
     @pytest.mark.asyncio
     async def test_reader_refuses_an_invalid_configuration(

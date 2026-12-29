@@ -591,8 +591,8 @@ impl IggyProducer {
     /// Sends one message to the producer's bound stream and topic.
     /// It has the same mode-dependent completion semantics as `send()`.
     #[gen_stub(override_return_type(type_repr = "collections.abc.Awaitable[SendMessagesResponse]", imports=("collections.abc")))]
-    fn send_one<'py>(&self, py: Python<'py>, message: SendMessage) -> PyResult<Bound<'py, PyAny>> {
-        self.send_batch(py, vec![message.inner], None, None)
+    fn send_one<'py>(&self, py: Python<'py>, message: &SendMessage) -> PyResult<Bound<'py, PyAny>> {
+        self.send_batch(py, vec![message.to_rust()], None, None)
     }
 
     /// Sends a batch with an optional per-call partitioning override.
@@ -1080,7 +1080,7 @@ mod tests {
             .extract::<Vec<Py<SendMessage>>>()
             .unwrap();
         assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].get().inner.payload.as_ref(), b"failed");
+        assert_eq!(failed[0].get().to_rust().payload.as_ref(), b"failed");
         assert_eq!(
             error
                 .value(py)

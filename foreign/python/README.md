@@ -559,10 +559,9 @@ encryption.
 
 ### Background Mode
 
-A successful background send means the dispatcher accepted the messages. The
-worker writes them later, so all four send methods return a
-`SendMessagesResponse` with an empty `confirmations` list. It does not mean the
-server has committed the messages.
+A successful background send means the dispatcher accepted the messages. The worker writes them later, so all four send methods return a `SendMessagesResponse` with an empty `confirmations` list. Cancelling the wait leaves accepted messages in the queue.
+
+When the queue has room, a send can complete immediately. A loop that awaits each send periodically yields to asyncio so timers, cancellation and shutdown can run even if the queue never fills.
 
 ```python
 from datetime import timedelta
@@ -632,7 +631,7 @@ See the complete runnable
 [`background_producer.py`](../../examples/python/high-level/background_producer.py)
 example for all background configuration fields and deterministic shutdown.
 
-Prefer `async with` or call `await producer.shutdown()` in a `finally` block. Shutdown waits for active sends, drains background queues and waits for workers to finish their write attempts. A successful shutdown does not guarantee delivery. A worker can discard a failed write. Dropping a background producer without shutdown can lose buffered messages.
+Prefer `async with` or call `await producer.shutdown()` in a `finally` block. Shutdown wakes workers to flush pending batches before it waits for active sends. It then drains the queues and waits for workers to finish their write attempts. A successful shutdown does not guarantee delivery. A worker can discard a failed write. Dropping a background producer without shutdown can lose buffered messages.
 
 If a caller cancels or times out, shutdown continues. Await `producer.shutdown()` again to wait for the same result. Later sends raise `RuntimeError`.
 
@@ -676,20 +675,17 @@ A continuation keeps the partition history of its batch. If the partition was de
 
 A lost reply blocks `Next` polls, polls that commit offsets and offset writes until a definitive late binary reply or `abandon_operation()` releases the block. Reads from an explicit offset without auto-commit still work. Only a reader or consumer can count messages for `CommitPolicy.Auto`, so `poll_messages()` refuses it.
 
-`reader()`, `consumer_group()` and `consumer()` return coroutines. Each starts when awaited and can be awaited once. If you cancel an open in progress, it finishes in the background. After a successful open, the SDK attempts to leave any group it joined for that call. It preserves an existing membership. A lost join reply can leave the outcome unknown. In that case the call raises its error and the member can remain until the session ends.
+`reader()`, `consumer_group()`, `geo_consumer_group()` and `consumer()` return coroutines that start on the first await and can be awaited once. A geo consumer starts shadow discovery on the first read.
+
+If you cancel an open in progress, it finishes in the background. The SDK attempts to leave any group it joined for that call and preserves an existing membership. A lost join reply can leave the outcome unknown. In that case the call raises its error and the member can remain until the session ends.
 
 A `PartitionReader` prefetches batches and tracks the position of each partition. A `Consumer.Single` reads the `partitions` that you pass. A `Consumer.Group` reads the partitions that the server assigns to it. `next()` returns a nonempty batch from one partition. The default options wait up to five seconds per request, but `next()` has no time limit. Use `asyncio.wait_for()` to limit the wait. Cancelling `next()` leaves the batch in the reader.
 
-Use `async with` or call `close()` when you finish. `async for` reads batches until the reader closes. Concurrent and repeated calls to `close()` share the same result, including errors. If you cancel a call, the reader still closes in the background. `commit()` stores the offset of a checkpoint. `delete_consumer_position()` deletes the offset stored for its partition.
+Use `async with` or call `close()` when you finish. Every close waits for pending `next()` and `commit()` calls, including a pending `async for` step. Cancel them first because they can wait indefinitely. Read deadlines limit only the wait for outstanding `OnRead` replies. Offset writes and leaving the group can take longer.
 
-When the offset store of `commit()` gets `ConsumerGroupPartitionNotOwned` (5009)
-for a partition that the reader still has, `commit()` reads the owner of the
-partition again. The server can refuse that read for a short time, and
-`commit()` repeats it after each such refusal, with no time limit. To bound
-`commit()`, use `asyncio.wait_for()`. A cancelled `commit()` sends nothing more,
-but a write that it already sent can still take effect. `close()` waits for
-every pending call of the reader, so cancel a pending `commit()` before
-`close()`.
+Concurrent and repeated calls to `close()` share the same result, including errors. If you cancel a close, it continues in the background. `commit()` stores the offset of a checkpoint. `delete_consumer_position()` deletes the offset stored for its partition.
+
+When `commit()` gets `ConsumerGroupPartitionNotOwned` (5009) for a partition that the reader still has, it reads the owner of the partition again. The server can refuse that read for a short time. The reader retries after each refusal without a time limit. Use `asyncio.wait_for()` to bound the wait. Cancelling `commit()` stops further requests. A write already sent can still take effect.
 
 ```python
 from apache_iggy import Consumer, IggyClient, PollingStrategy
@@ -713,7 +709,9 @@ async def read_batches(client: IggyClient):
         await reader.close()
 ```
 
-`consumer_group()` returns an `IggyConsumer` that joins a group and yields one message at a time. A reader takes the same `commit` policy in `poll_options`. With the default `CommitPolicy.Manual()`, commit each checkpoint after processing. With `CommitPolicy.OnRead()`, the server stores the offset of each read. A crash or exit without `close()` or `shutdown()` can skip prefetched batches up to the effective budget, which holds at least 32 batches.
+`consumer_group()` returns an `IggyConsumer` that joins a group and yields one message at a time. Pass the commit policy as `options=PollOptions(commit=CommitPolicy.OnRead())` to `reader()` or as `poll_options=PollOptions(commit=CommitPolicy.OnRead())` to `consumer_group()`.
+
+With the default `CommitPolicy.Manual()`, commit each checkpoint after processing. With `CommitPolicy.OnRead()`, the server stores the offset of each read. A crash or exit without `close()` or `shutdown()` can skip prefetched batches up to the effective budget, which holds at least 32 batches.
 
 `CommitPolicy.Auto(AutoCommit(...))` stores the latest counted position at an interval, on a `CommitEvery` event and on shutdown. `AutoCommit.default()` stores every 10,000 messages or five seconds after processing. `CommitAfter.Delivery` counts messages on delivery and `CommitAfter.Marked` counts them when you call `mark(checkpoint)`.
 
@@ -725,9 +723,9 @@ Concurrent and repeated calls share the result, including errors. If a call is c
 
 A timeout before dispatch raises `TransientNotAccepted`. If a store may have committed, shutdown can raise `TransientNotCommitted` or, after the reader abandons an uncertain binary store, `PendingOperationError` with kind `uncertain`. Closing the reader and leaving the group still run after the wait expires.
 
-`shutdown()` ends a waiting `async for`. You can call `seek()` while another task waits for the next message from `iter_messages()` on an idle topic. During a `consume_messages()` run, `seek()` raises `RuntimeError`.
+`shutdown()` ends a waiting `async for`. You can call `seek()` while another task waits for the next message from `iter_messages()` on an idle topic. During a `consume_messages()` run, `seek()` raises `RuntimeError`. Once shutdown starts, a seek raises `InvalidConfiguration` (2). An `OnRead` store or delete already sent can still change the stored position.
 
-Plain and async callbacks inherit the active run. Inside a callback, calling `shutdown()`, seeking, starting another run or iterating the same consumer raises `RuntimeError`. Set the shutdown event or cancel the run instead. A task started inside the callback can call `shutdown()` once the run ends.
+A `consume_messages()` callback must return an awaitable. Use `async def` or return a coroutine from a plain function. A plain function runs on a worker thread, so call `shutdown_event.set()` in the coroutine. Both inherit the active run's context. Inside a callback, calling `shutdown()`, seeking, starting another run or iterating the same consumer raises `RuntimeError`. Set the shutdown event or cancel the run instead. A task started inside the callback can call `shutdown()` once the run ends.
 
 ```python
 from apache_iggy import IggyClient
@@ -780,7 +778,7 @@ The SDK registers an `atexit` handler on first import. Once it runs, SDK threads
 
 Python runs `atexit` handlers in reverse order of registration. Import `apache_iggy` before registering cleanup handlers or shut down the SDK before interpreter exit.
 
-The extension starts its Tokio runtime on demand. A child created by `os.fork()` inherits the parent's file descriptors without its runtime threads. After the parent starts the runtime, operations that need it raise `RuntimeError` in the child. Use the `"spawn"` or `"forkserver"` start method with `multiprocessing`, or fork before the parent starts the runtime.
+The extension starts its Tokio runtime on demand. A child created by `os.fork()` inherits the parent's file descriptors without its runtime threads. After the parent starts the runtime, calls that need it raise `RuntimeError` in the child. This check covers calls only. Destroying inherited SDK objects can still block on locks held at the fork. Use the `"spawn"` or `"forkserver"` start method with `multiprocessing`, or fork before the parent starts the runtime.
 
 ## Examples
 

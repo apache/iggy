@@ -25,6 +25,7 @@ import logging
 import threading
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from typing import Literal
 
 import pytest
 
@@ -2365,6 +2366,50 @@ class TestConsumerGroup:
             await client.disconnect()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("already_joined", [True, False])
+    async def test_stopped_open_loop_does_not_block_another_join(
+        self, iggy_client: IggyClient, unique_name, already_joined: bool
+    ):
+        stream = await iggy_client.create_stream(unique_name())
+        topic = await iggy_client.create_topic(stream.id, unique_name())
+        group = await iggy_client.create_consumer_group(
+            stream.id, topic.id, unique_name()
+        )
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+            if already_joined:
+                await client.join_consumer_group(stream.id, topic.id, group.id)
+            loop = asyncio.new_event_loop()
+
+            async def begin():
+                pending = asyncio.ensure_future(
+                    client.consumer_group(group.name, stream.name, topic.name)
+                )
+                await asyncio.sleep(0)
+                return pending
+
+            relay.hold_replies()
+            pending = await asyncio.to_thread(loop.run_until_complete, begin())
+            try:
+                await relay.wait_until_reply_held()
+                relay.release_replies()
+                joining = (
+                    client.join_consumer_group(stream.name, topic.name, group.name)
+                    if already_joined
+                    else client.join_consumer_group(stream.id, topic.id, group.id)
+                )
+                await asyncio.wait_for(joining, 5)
+                assert not pending.done()
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.to_thread(loop.run_until_complete, pending)
+                await client.leave_consumer_group(stream.id, topic.id, group.id)
+            finally:
+                relay.release_replies()
+                loop.close()
+                await client.disconnect()
+
+    @pytest.mark.asyncio
     async def test_negative_offset_drain_timeout_fails(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2696,8 +2741,9 @@ class TestConsumerGroup:
         assert received == ["first", "first"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True])
     async def test_stopped_run_behind_idle_iterator_releases_seek(
-        self, iggy_client: IggyClient, unique_name
+        self, iggy_client: IggyClient, unique_name, cancel: bool
     ):
         stream, topic = unique_name(), unique_name()
         await iggy_client.create_stream(stream)
@@ -2712,23 +2758,92 @@ class TestConsumerGroup:
             ),
         )
 
-        async def take(_message: ReceiveMessage) -> None:
-            pytest.fail("the stopped run must not receive the message")
+        received: list[int] = []
+
+        async def take(message: ReceiveMessage) -> None:
+            received.append(message.offset())
 
         parked = asyncio.ensure_future(anext(consumer.iter_messages()))
         try:
             await asyncio.sleep(0)
             stop = asyncio.Event()
-            running = consumer.consume_messages(take, stop)
-            stop.set()
-            await asyncio.wait_for(running, 3)
-            await asyncio.wait_for(consumer.seek(0, PollingStrategy.Next()), 3)
+            running = asyncio.ensure_future(consumer.consume_messages(take, stop))
+            if cancel:
+                running.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
+            else:
+                stop.set()
+                await asyncio.wait_for(running, 3)
+            async with asyncio.timeout(3):
+                while True:
+                    try:
+                        await consumer.seek(0, PollingStrategy.Next())
+                        break
+                    except RuntimeError as error:
+                        assert "while consume_messages() runs" in str(error)
+                        await asyncio.sleep(0)
             await iggy_client.send_messages(stream, topic, 0, [Message("after seek")])
             assert (await asyncio.wait_for(parked, 3)).payload() == b"after seek"
+            assert received == []
         finally:
             parked.cancel()
             await asyncio.gather(parked, return_exceptions=True)
             await consumer.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_on_read_iteration_pauses_until_seek_reply(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        stream, topic, name = unique_name(), unique_name(), unique_name()
+        await iggy_client.create_stream(stream)
+        await iggy_client.create_topic(stream, topic)
+        await iggy_client.send_messages(stream, topic, 0, [Message("before")])
+        async with HoldableTcpRelay() as relay:
+            client = await relay.connect_client()
+            consumer = await client.consumer_group(
+                name,
+                stream,
+                topic,
+                poll_options=PollOptions(
+                    count=1,
+                    max_wait=timedelta(milliseconds=50),
+                    commit=CommitPolicy.OnRead(),
+                ),
+            )
+            iterator = consumer.iter_messages()
+            assert (await asyncio.wait_for(anext(iterator), 3)).offset() == 0
+            parked = asyncio.ensure_future(anext(iterator))
+            try:
+                await asyncio.sleep(0)
+
+                async def rewound() -> bool:
+                    offset = await iggy_client.get_consumer_offset(
+                        stream, topic, consumer=Consumer.Group(name), partition_id=0
+                    )
+                    return offset is None
+
+                relay.hold_replies_when(rewound)
+                seeking = asyncio.ensure_future(
+                    consumer.seek(0, PollingStrategy.First())
+                )
+                await relay.wait_until_reply_held()
+                await iggy_client.send_messages(stream, topic, 0, [Message("during")])
+                await asyncio.sleep(0.15)
+                assert not parked.done() and not seeking.done()
+                assert await rewound()
+                relay.release_replies()
+                await asyncio.wait_for(seeking, 3)
+                assert (await asyncio.wait_for(parked, 3)).payload() == b"before"
+                assert (
+                    await asyncio.wait_for(anext(iterator), 3)
+                ).payload() == b"during"
+            finally:
+                relay.release_replies()
+                parked.cancel()
+                await asyncio.gather(parked, return_exceptions=True)
+                await consumer.shutdown()
+                await client.disconnect()
 
     @pytest.mark.asyncio
     async def test_seek_right_after_consume_messages_raises_instead_of_waiting(
@@ -2927,6 +3042,26 @@ class TestConsumerGroup:
             if message.offset() == 2:
                 shutdown_event.set()
 
+        loop = asyncio.get_running_loop()
+        refusals: list[str] = []
+
+        async def shutdown_in_handler() -> None:
+            await consumer.shutdown()
+
+        class Handler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if "callback raised" in record.getMessage():
+                    result = asyncio.run_coroutine_threadsafe(
+                        shutdown_in_handler(), loop
+                    )
+                    try:
+                        result.result(timeout=2)
+                    except RuntimeError as error:
+                        refusals.append(str(error))
+
+        logger = logging.getLogger("apache_iggy")
+        handler = Handler()
+        logger.addHandler(handler)
         with caplog.at_level(logging.ERROR, logger="apache_iggy"):
             try:
                 await asyncio.wait_for(
@@ -2934,8 +3069,10 @@ class TestConsumerGroup:
                     timeout=RUN_TIMEOUT_SECONDS,
                 )
             finally:
+                logger.removeHandler(handler)
                 await consumer.shutdown()
 
+        assert refusals == ["shutdown() cannot run in a consume_messages() callback"]
         assert handled == [0, 2]
         assert any(
             record.exc_info is not None
@@ -2977,15 +3114,17 @@ class TestConsumerGroup:
 
         async def cancel_wait_task() -> None:
             await asyncio.wait_for(in_callback.wait(), timeout=RUN_TIMEOUT_SECONDS)
+            cancelled = 0
             for task in asyncio.all_tasks():
                 coro = task.get_coro()
                 if getattr(coro, "__qualname__", "") != "Event.wait":
                     continue
                 frame = getattr(coro, "cr_frame", None)
                 if frame is not None and frame.f_locals.get("self") is shutdown_event:
-                    task.cancel()
+                    cancelled += int(task.cancel())
             await asyncio.sleep(0.05)
             release.set()
+            assert cancelled == 1
 
         driver = asyncio.create_task(cancel_wait_task())
         try:
@@ -3072,9 +3211,12 @@ class TestConsumerGroup:
             poll_options=POLL_OPTIONS,
         )
 
+        pending = anext(consumer.iter_messages())
+
         async def take(_: ReceiveMessage) -> None:
             calls = [
                 consumer.shutdown,
+                lambda: asyncio.wait_for(pending, timeout=1),
                 lambda: anext(consumer.iter_messages()),
                 lambda: consumer.consume_messages(take, None),
             ]
@@ -3095,6 +3237,7 @@ class TestConsumerGroup:
 
         assert refusals == [
             "shutdown() cannot run in a consume_messages() callback",
+            "Iterating the consumer cannot run in a consume_messages() callback",
             "Iterating the consumer cannot run in a consume_messages() callback",
             "consume_messages() cannot run in a consume_messages() callback",
         ]
@@ -3349,12 +3492,26 @@ class TestConsumerGroup:
         async def take(_: ReceiveMessage) -> None:
             taken.set()
 
-        run = asyncio.ensure_future(consumer.consume_messages(take, asyncio.Event()))
+        waiting, finished = asyncio.Event(), asyncio.Event()
+
+        class Stop(asyncio.Event):
+            async def wait(self) -> Literal[True]:
+                waiting.set()
+                try:
+                    return await super().wait()
+                finally:
+                    finished.set()
+
+        stop = Stop()
+        run = asyncio.ensure_future(consumer.consume_messages(take, stop))
         await asyncio.wait_for(taken.wait(), timeout=RUN_TIMEOUT_SECONDS)
+        await asyncio.wait_for(waiting.wait(), timeout=RUN_TIMEOUT_SECONDS)
         run.cancel()
 
         # The run holds the consumer, so the shutdown waits for the cancel to end it.
         await asyncio.wait_for(consumer.shutdown(), timeout=RUN_TIMEOUT_SECONDS)
+        await asyncio.wait_for(finished.wait(), timeout=2)
+        assert not stop.is_set()
 
     @pytest.mark.asyncio
     async def test_async_with_shuts_the_consumer_down_on_exit(
@@ -3379,6 +3536,8 @@ class TestConsumerGroup:
             polling_strategy=PollingStrategy.First(),
             poll_options=POLL_OPTIONS,
         )
+        entry = asyncio.ensure_future(consumer.__aenter__())
+        assert entry.done() and entry.result() is consumer
         async with consumer as entered:
             iterator = entered.iter_messages()
             message = await asyncio.wait_for(anext(iterator), timeout=5)

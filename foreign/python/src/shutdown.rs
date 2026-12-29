@@ -17,16 +17,18 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
-use std::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::Shared;
-use iggy::prelude::{ConsumerGroupClient, Identifier, IggyClient, IggyError};
+use iggy::prelude::{
+    ConsumerGroupClient, IdKind, Identifier, IggyClient, IggyError, StreamClient, TopicClient,
+};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3_async_runtimes::tokio::{get_current_loop, get_runtime};
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{Mutex, oneshot};
 
 use crate::client::to_runtime_error;
 use crate::event_loop::{ensure_open, on_event_loop, spawn_if_same_process};
@@ -38,29 +40,16 @@ enum CloseError {
     Task(String),
 }
 
-impl CloseError {
-    fn into_py_err(self) -> PyErr {
-        match self {
-            Self::Iggy(error) => to_runtime_error(error),
-            Self::Task(message) => PyRuntimeError::new_err(message),
+impl From<CloseError> for PyErr {
+    fn from(error: CloseError) -> Self {
+        match error {
+            CloseError::Iggy(error) => to_runtime_error(error),
+            CloseError::Task(message) => PyRuntimeError::new_err(message),
         }
     }
 }
 
 type SharedClose = Shared<Pin<Box<dyn Future<Output = Result<(), CloseError>> + Send>>>;
-
-/// Awaits the shared close or shutdown task and converts its error on the calling path.
-pub struct ShutdownFuture(SharedClose);
-
-impl Future for ShutdownFuture {
-    type Output = PyResult<()>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0)
-            .poll(cx)
-            .map(|result| result.map_err(CloseError::into_py_err))
-    }
-}
 
 /// Runs an object's terminal close or shutdown once on the Tokio runtime and shares its
 /// completion and error across every concurrent, sequential, or retried caller.
@@ -73,8 +62,13 @@ impl ShutdownTask {
     /// Starts the close task on the first call, or attaches to the existing one.
     ///
     /// Cancelling a caller drops its wait handle. The Tokio task still runs to completion.
-    pub fn run<F>(&self, py: Python<'_>, start: impl FnOnce() -> F) -> PyResult<ShutdownFuture>
+    pub fn run<F, S>(
+        &self,
+        py: Python<'_>,
+        start: S,
+    ) -> PyResult<impl Future<Output = PyResult<()>> + Send + use<F, S>>
     where
+        S: FnOnce() -> F,
         F: Future<Output = Result<(), IggyError>> + Send + 'static,
     {
         ensure_open()?;
@@ -94,14 +88,22 @@ impl ShutdownTask {
             })
             .clone()
         };
-        Ok(ShutdownFuture(shared))
+        Ok(async move { shared.await.map_err(PyErr::from) })
     }
 }
 
 type GroupKey = (Identifier, Identifier, Identifier);
 
+type Turn = Mutex<Weak<AtomicBool>>;
+
 #[derive(Default)]
-pub struct GroupOpens(StdMutex<HashMap<GroupKey, Weak<Mutex<()>>>>);
+struct Turns {
+    groups: HashMap<GroupKey, Weak<Turn>>,
+    until_sweep: usize,
+}
+
+#[derive(Default)]
+pub struct GroupOpens(Arc<StdMutex<Turns>>);
 
 impl GroupOpens {
     pub(crate) fn group(
@@ -110,53 +112,96 @@ impl GroupOpens {
         stream: Identifier,
         topic: Identifier,
         group: Identifier,
-    ) -> PyResult<GroupOpen> {
-        ensure_open()?;
-        let key = (stream, topic, group);
-        let turn = {
-            let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            turns.retain(|_, turn| turn.strong_count() != 0);
-            turns.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-                let turn = Arc::default();
-                let _: Option<_> = turns.insert(key.clone(), Arc::downgrade(&turn));
-                turn
-            })
-        };
-        Ok(GroupOpen {
+    ) -> GroupOpen {
+        GroupOpen {
             client: Arc::clone(client),
-            key,
-            turn,
-        })
+            key: (stream, topic, group),
+            turns: Arc::clone(&self.0),
+        }
     }
 }
 
 pub struct GroupOpen {
     client: Arc<IggyClient>,
     key: GroupKey,
-    turn: Arc<Mutex<()>>,
+    turns: Arc<StdMutex<Turns>>,
 }
 
 impl GroupOpen {
     pub(crate) async fn join(self) -> Result<(), IggyError> {
-        let _turn = self.turn.lock().await;
+        let turn = self.turn().await?;
+        let mut pending = turn.lock().await;
         let (stream, topic, group) = &self.key;
-        self.client.join_consumer_group(stream, topic, group).await
+        self.client
+            .join_consumer_group(stream, topic, group)
+            .await?;
+        *pending = Weak::new();
+        drop(pending);
+        Ok(())
     }
 
     pub(crate) async fn leave(self) -> Result<(), IggyError> {
-        let _turn = self.turn.lock().await;
+        let turn = self.turn().await?;
+        let mut pending = turn.lock().await;
         let (stream, topic, group) = &self.key;
-        self.client.leave_consumer_group(stream, topic, group).await
+        self.client
+            .leave_consumer_group(stream, topic, group)
+            .await?;
+        *pending = Weak::new();
+        drop(pending);
+        Ok(())
     }
 
-    async fn acquire(self) -> Result<(OwnedMutexGuard<()>, bool), IggyError> {
-        let turn = self.turn.lock_owned().await;
+    async fn turn(&self) -> Result<Arc<Turn>, IggyError> {
         let (stream, topic, group) = &self.key;
-        let existing = self
-            .client
-            .sync_consumer_group(stream, topic, group)
-            .await?;
-        Ok((turn, existing.is_none()))
+        let mut key = self.key.clone();
+        if stream.kind == IdKind::Numeric
+            && let Some(found) = self.client.get_stream(stream).await?
+        {
+            key.0 = Identifier::named(&found.name)?;
+        }
+        if topic.kind == IdKind::Numeric
+            && let Some(found) = self.client.get_topic(stream, topic).await?
+        {
+            key.1 = Identifier::named(&found.name)?;
+        }
+        if group.kind == IdKind::Numeric
+            && let Some(found) = self.client.get_consumer_group(stream, topic, group).await?
+        {
+            key.2 = Identifier::named(&found.name)?;
+        }
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        if turns.until_sweep == 0 {
+            turns.groups.retain(|_, turn| turn.strong_count() != 0);
+            turns.until_sweep = turns.groups.capacity().max(16);
+        }
+        turns.until_sweep -= 1;
+        let slot = turns.groups.entry(key).or_default();
+        let turn = slot.upgrade().unwrap_or_else(|| {
+            let turn = Arc::default();
+            *slot = Arc::downgrade(&turn);
+            turn
+        });
+        drop(turns);
+        Ok(turn)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct GroupTurn(Option<Arc<Turn>>);
+
+impl GroupTurn {
+    pub(crate) async fn close(
+        &self,
+        close: impl Future<Output = Result<(), IggyError>>,
+    ) -> Result<(), IggyError> {
+        let Some(turn) = &self.0 else {
+            return close.await;
+        };
+        let mut pending = turn.lock().await;
+        let result = close.await;
+        *pending = Weak::new();
+        result
     }
 }
 
@@ -176,22 +221,41 @@ where
         let (tx, rx) = oneshot::channel();
         drop(get_runtime().spawn(async move {
             let opened = async {
-                let (turn, cleanup) = match group {
-                    Some(group) => {
-                        let (turn, needs_join) = group.acquire().await?;
-                        (Some(turn), needs_join.then_some(cleanup))
+                let (value, turn, claim, cleanup) = if let Some(group) = group {
+                    let turn = group.turn().await?;
+                    let mut pending = turn.lock().await;
+                    let (stream, topic, id) = &group.key;
+                    let existing = group.client.sync_consumer_group(stream, topic, id).await?;
+                    let value = open.await?;
+                    if existing.is_none() && tx.is_closed() {
+                        cleanup(value).await;
+                        drop(pending);
+                        return Ok(None);
                     }
-                    None => (None, Some(cleanup)),
+                    let claim = if existing.is_none() {
+                        let claim = Arc::new(AtomicBool::new(false));
+                        *pending = Arc::downgrade(&claim);
+                        Some(claim)
+                    } else {
+                        pending.upgrade()
+                    };
+                    drop(pending);
+                    let cleanup = claim.is_some().then_some(cleanup);
+                    (value, GroupTurn(Some(turn)), claim, cleanup)
+                } else {
+                    (open.await?, GroupTurn::default(), None, Some(cleanup))
                 };
-                let value = open.await?;
-                Ok(CleanupOnDrop {
+                Ok(Some(CleanupOnDrop {
                     value: Some(value),
                     cleanup,
                     turn,
-                })
+                    claim,
+                }))
             }
             .await;
-            drop(tx.send(opened));
+            if let Some(result) = opened.transpose() {
+                drop(tx.send(result));
+            }
         }));
         rx.await
             .map_err(|_| PyRuntimeError::new_err("open task ended without a result"))?
@@ -209,7 +273,8 @@ where
 {
     value: Option<T>,
     cleanup: Option<C>,
-    turn: Option<OwnedMutexGuard<()>>,
+    turn: GroupTurn,
+    claim: Option<Arc<AtomicBool>>,
 }
 
 impl<T, C, CF> CleanupOnDrop<T, C, CF>
@@ -224,11 +289,15 @@ where
             .ok_or_else(|| PyRuntimeError::new_err("resource was already handed over"))
     }
 
-    pub fn into_inner(mut self) -> PyResult<T> {
-        drop(self.cleanup.take());
-        self.value
+    pub(crate) fn into_inner(mut self) -> PyResult<(T, GroupTurn)> {
+        let value = self
+            .value
             .take()
-            .ok_or_else(|| PyRuntimeError::new_err("resource was already handed over"))
+            .ok_or_else(|| PyRuntimeError::new_err("resource was already handed over"))?;
+        if let Some(claim) = &self.claim {
+            claim.store(true, Ordering::Release);
+        }
+        Ok((value, std::mem::take(&mut self.turn)))
     }
 }
 
@@ -240,10 +309,20 @@ where
 {
     fn drop(&mut self) {
         if let (Some(value), Some(cleanup)) = (self.value.take(), self.cleanup.take()) {
-            let turn = self.turn.take();
+            let turn = self.turn.0.take();
+            let claim = self.claim.take();
             spawn_if_same_process(async move {
-                cleanup(value).await;
-                drop(turn);
+                if let (Some(turn), Some(claim)) = (turn, claim) {
+                    let pending = turn.lock().await;
+                    if pending.ptr_eq(&Arc::downgrade(&claim))
+                        && let Some(adopted) = Arc::into_inner(claim)
+                        && !adopted.into_inner()
+                    {
+                        cleanup(value).await;
+                    }
+                } else {
+                    cleanup(value).await;
+                }
             });
         }
     }

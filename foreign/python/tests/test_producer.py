@@ -1225,6 +1225,87 @@ class TestProducerLifecycle:
         assert await poll_payloads(iggy_client, stream_name, topic_name) == expected
 
     @pytest.mark.asyncio
+    async def test_shutdown_flushes_lingering_sends_before_waiting_for_space(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        stream = unique_name(min_bytes=12, max_bytes=12)
+        topic = unique_name(min_bytes=12, max_bytes=12)
+        producer = await iggy_client.producer(
+            stream,
+            topic,
+            partitioning=Partitioning.partition_id(0),
+            mode=BackgroundProducerConfig(
+                linger_time=timedelta(minutes=1),
+                batch_size=0,
+                batch_length=0,
+                max_buffer_size=250,
+                failure_mode=BackpressureMode.block(),
+            ),
+        )
+        expected = ["a" * 128, "b" * 128, "c" * 128]
+        await producer.send_one(SendMessage(expected[0]))
+        sends = [producer.send_one(SendMessage(text)) for text in expected[1:]]
+        async with asyncio.timeout(5):
+            await asyncio.gather(producer.shutdown(), *sends)
+        assert await poll_payloads(iggy_client, stream, topic) == expected
+
+    @pytest.mark.asyncio
+    async def test_immediate_background_sends_yield_to_callbacks_and_timers(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        async with await iggy_client.producer(
+            unique_name(),
+            unique_name(),
+            mode=BackgroundProducerConfig(
+                linger_time=timedelta(minutes=1), batch_size=0, batch_length=0
+            ),
+        ) as producer:
+            loop = asyncio.get_running_loop()
+            batch = SendMessage.batch(["one", "two"])
+            for timer in (False, True):
+                ready = asyncio.Event()
+                if timer:
+                    loop.call_later(0, ready.set)
+                else:
+                    loop.call_soon(ready.set)
+                for _ in range(128):
+                    await producer.send(batch)
+                    if ready.is_set():
+                        break
+                assert ready.is_set()
+
+    @pytest.mark.asyncio
+    async def test_cancelling_a_scheduled_send_preserves_accepted_messages(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        stream, topic = unique_name(), unique_name()
+        async with await iggy_client.producer(
+            stream, topic, mode=BackgroundProducerConfig()
+        ) as producer:
+            expected = []
+            for index in range(128):
+                payload = f"accepted {index}".encode()
+                expected.append(payload)
+                pending = asyncio.ensure_future(producer.send_one(SendMessage(payload)))
+                if pending.cancel():
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    break
+                response = await pending
+                assert await pending is response
+            else:
+                pytest.fail("no send yielded to the event loop")
+        polled = await iggy_client.poll_messages(
+            stream,
+            topic,
+            consumer=Consumer.Single(1),
+            partition_id=0,
+            polling_strategy=PollingStrategy.First(),
+            options=PollOptions(count=128),
+        )
+        assert [item.payload() for item in polled.messages] == expected
+
+    @pytest.mark.asyncio
     async def test_cancelled_background_shutdown_behind_waiting_send_still_closes(
         self, iggy_client: IggyClient, unique_name
     ):

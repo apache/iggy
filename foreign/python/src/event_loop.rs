@@ -16,21 +16,23 @@
 // under the License.
 
 use std::any::TypeId;
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
-use pyo3_async_runtimes::TaskLocals;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyCFunction, PyDict};
 use pyo3_async_runtimes::generic::{self, ContextExt, Runtime};
 use pyo3_async_runtimes::tokio::{get_current_locals, get_current_loop, get_runtime, scope};
+use pyo3_async_runtimes::{TaskLocals, get_running_loop};
 use tokio::task::{JoinError, JoinHandle};
 
 /// How long Python waits at exit for the threads inside the exit gate. A thread holds its pass
@@ -108,9 +110,12 @@ where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'py> IntoPyObject<'py> + Send + 'static,
 {
-    start_call()?;
-    let event_loop = get_current_loop(py)?;
     if background {
+        ensure_buffered_read()?;
+    } else {
+        start_call()?;
+    }
+    if background && let Ok(event_loop) = get_running_loop(py) {
         let mut pending = Box::pin(future);
         let immediate = {
             let _runtime = get_runtime().enter();
@@ -119,11 +124,23 @@ where
                 .poll(&mut Context::from_waker(Waker::noop()))
         };
         if let Poll::Ready(result) = immediate {
+            static FINISH: PyOnceLock<Py<PyCFunction>> = PyOnceLock::new();
             let done = event_loop.call_method0(intern!(py, "create_future"))?;
-            let _: Bound<'_, PyAny> = match result {
-                Ok(response) => done.call_method1(intern!(py, "set_result"), (response,))?,
-                Err(error) => done.call_method1(intern!(py, "set_exception"), (error,))?,
+            let (value, failed) = match result {
+                Ok(response) if can_finish_inline() => {
+                    let _: Bound<'_, PyAny> =
+                        done.call_method1(intern!(py, "set_result"), (response,))?;
+                    return Ok(done);
+                }
+                Ok(response) => (response.into_bound_py_any(py)?, false),
+                Err(error) => (error.into_bound_py_any(py)?, true),
             };
+            let finish = FINISH
+                .get_or_try_init(py, || wrap_pyfunction!(finish_send, py).map(Bound::unbind))?;
+            let _: Bound<'_, PyAny> = event_loop.call_method1(
+                intern!(py, "call_soon"),
+                (finish.bind(py), &done, value, failed),
+            )?;
             return Ok(done);
         }
         return generic::future_into_py_with_locals::<GatedTokio, _, _>(
@@ -132,7 +149,55 @@ where
             pending,
         );
     }
-    generic::future_into_py_with_locals::<GatedTokio, _, _>(py, TaskLocals::new(event_loop), future)
+    generic::future_into_py_with_locals::<GatedTokio, _, _>(
+        py,
+        TaskLocals::new(get_current_loop(py)?),
+        future,
+    )
+}
+
+// A done future never yields. Bound both the work and the time between yields across
+// all producers on the loop thread so switching producers cannot starve the loop.
+fn can_finish_inline() -> bool {
+    const MAX_SENDS: u8 = 128;
+    const MAX_TIME: Duration = Duration::from_micros(250);
+    thread_local! {
+        static BURST: Cell<Option<(Instant, u8)>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    if let Some((start, remaining)) = BURST.get()
+        && remaining > 0
+        && now.duration_since(start) < MAX_TIME
+    {
+        BURST.set(Some((start, remaining - 1)));
+        return true;
+    }
+    BURST.set(Some((now, MAX_SENDS - 1)));
+    false
+}
+
+#[pyfunction]
+fn finish_send(future: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>, failed: bool) -> PyResult<()> {
+    let py = future.py();
+    if !future.call_method0(intern!(py, "done"))?.is_truthy()? {
+        let setter = if failed {
+            intern!(py, "set_exception")
+        } else {
+            intern!(py, "set_result")
+        };
+        let _: Bound<'_, PyAny> = future.call_method1(setter, (value,))?;
+    }
+    Ok(())
+}
+
+pub fn completed_future<T: pyo3::PyClass>(
+    py: Python<'_>,
+    value: Py<T>,
+) -> PyResult<Bound<'_, PyAny>> {
+    ensure_open()?;
+    let future = get_current_loop(py)?.call_method0(intern!(py, "create_future"))?;
+    let _: Bound<'_, PyAny> = future.call_method1(intern!(py, "set_result"), (value,))?;
+    Ok(future)
 }
 
 /// Runs an SDK future in the coroutine of an `async fn` pymethod, which pyo3 polls on the thread

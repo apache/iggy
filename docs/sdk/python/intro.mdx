@@ -128,15 +128,28 @@ asyncio.run(main())
 
 ## Batches and cleanup in the source build
 
-The source build adds `SendMessage.batch([b"first", "second"])`. It returns a list of messages that share one payload allocation and one origin timestamp. Each send captures the list when you call it. You can reuse the list before you await the result.
+The source build adds `SendMessage.batch([b"first", "second"])`. It returns a list of messages that share one payload allocation and one origin timestamp. Keeping one message retains the whole allocation. A send captures the list when you call it and copies the selected payloads if you send only part of the batch. You can reuse the list before you await the result.
 
 Use `async with` or await `shutdown()` on a producer, consumer or geo consumer. Use `close()` for a partition reader. If you cancel the wait, cleanup continues. A second call waits for the same result, including any error. Background sends acknowledge queue acceptance. Shutdown waits for the workers to finish their write attempts, but a failed write can still be discarded.
 
-The coroutines from `reader()`, `consumer()` and `consumer_group()` start when awaited. If you cancel an open in progress, the SDK finishes it in the background and attempts to leave any group it joined for that call. A lost join reply can leave a member until the session ends.
+The coroutines from `reader()`, `consumer()`, `consumer_group()` and `geo_consumer_group()` start when awaited. If you cancel an open in progress, the SDK finishes it in the background and attempts to leave any group it joined for that call. A lost join reply can leave a member until the session ends.
 
-You can seek while another task waits for a message from `iter_messages()`. During `consume_messages()`, a seek raises `RuntimeError`. To stop a run from a callback, set the shutdown event. Under `CommitAfter.Processing`, a callback exception stops the run and reaches the caller. Other policies log it to `apache_iggy` and continue.
+You can seek while another task waits for a message from `iter_messages()`. During `consume_messages()`, a seek raises `RuntimeError`. Callbacks must return an awaitable. A plain function runs on a worker thread, so set the shutdown event in the coroutine it returns or use an async callback. Under `CommitAfter.Processing`, a callback exception stops the run and reaches the caller. Other policies log it to `apache_iggy` and continue.
 
-Fork before you start the SDK runtime or use the `spawn` or `forkserver` start method. Operations that need the runtime raise `RuntimeError` in a child forked after startup and on every thread after the SDK exit handler runs.
+```python
+import asyncio
+
+async def consume_one(consumer):
+    stop = asyncio.Event()
+
+    async def handle(message):
+        print(message.payload())
+        stop.set()
+
+    await consumer.consume_messages(handle, stop)
+```
+
+Fork before you start the SDK runtime or use the `spawn` or `forkserver` start method. Operations that need the runtime raise `RuntimeError` in a child forked after startup and on every thread after the SDK exit handler runs. The fork check covers calls only. Destroying inherited SDK objects can still block in a child.
 
 ## Beyond the basics
 
@@ -188,7 +201,7 @@ async with await client.geo_consumer_group(
 | `sources` | `GeoSources.Both` | Read the topic in this cluster, its shadow topics, or both |
 | `discovery_interval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
 
-The other arguments are those of `consumer_group(...)` and apply to the consumer of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the one on the topic in this cluster. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones.
+The other arguments are those of `consumer_group(...)` and apply to the consumer of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The first read starts shadow discovery. The consumer always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the one on the topic in this cluster. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones.
 
 A `GeoReadError` of one topic names its origin and its stream. Both are `None` when the search for shadow topics fails. Pass its origin to `seek(origin, partition_id, start)` to move a stopped partition. When it reads the topic in this cluster, the call refuses a topic that is not a geo topic and a shadow stream. It always refuses an HTTP client. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use iggy::prelude::{
     IggyMessage as RustIggyMessage, IggyMessageHeader, IggyTimestamp, MAX_PAYLOAD_SIZE,
@@ -29,54 +31,122 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use crate::user_headers::py_user_headers_to_rust;
 
 /// A Python class representing a message to be sent.
-#[pyclass(frozen, from_py_object)]
+#[pyclass(frozen)]
 #[gen_stub_pyclass]
 pub struct SendMessage {
-    pub(crate) inner: RustIggyMessage,
+    inner: Message,
 }
 
-impl Clone for SendMessage {
-    fn clone(&self) -> Self {
-        Self::clone_from_rust(&self.inner)
-    }
+struct Batch {
+    payloads: Bytes,
+    timestamp: u64,
+}
+
+enum Message {
+    Plain {
+        payload: Bytes,
+        id: u128,
+        length: u32,
+        timestamp: u64,
+    },
+    Batch {
+        batch: Arc<Batch>,
+        offset: usize,
+        length: u32,
+    },
+    Prepared(Box<RustIggyMessage>),
 }
 
 impl SendMessage {
-    fn plain(payload: Bytes, payload_length: u32, id: u128, origin_timestamp: u64) -> Self {
-        Self {
-            inner: RustIggyMessage {
-                header: IggyMessageHeader {
-                    id,
-                    origin_timestamp,
-                    payload_length,
-                    ..IggyMessageHeader::default()
-                },
-                payload,
-                user_headers: None,
-            },
-        }
-    }
-
     pub(crate) fn clone_from_rust(message: &RustIggyMessage) -> Self {
+        let mut inner = clone_rust_message(message);
+        inner.payload = Bytes::copy_from_slice(&message.payload);
         Self {
-            inner: clone_rust_message(message),
+            inner: Message::Prepared(Box::new(inner)),
         }
     }
 
     pub(crate) fn to_rust(&self) -> RustIggyMessage {
-        clone_rust_message(&self.inner)
+        match &self.inner {
+            Message::Plain {
+                payload,
+                id,
+                length,
+                timestamp,
+            } => plain(payload.clone(), *length, *id, *timestamp),
+            Message::Batch {
+                batch,
+                offset,
+                length,
+            } => {
+                let payload = if batch.payloads.len() == *length as usize {
+                    batch.payloads.clone()
+                } else {
+                    Bytes::copy_from_slice(&batch.payloads[*offset..*offset + *length as usize])
+                };
+                plain(payload, *length, 0, batch.timestamp)
+            }
+            Message::Prepared(message) => clone_rust_message(message),
+        }
     }
 }
 
-/// Extracts a Python list of `SendMessage` instances into a single pre-sized Rust vector without
-/// intermediate wrapper copies, Python refcount churn, or runtime borrow flags.
+fn plain(payload: Bytes, payload_length: u32, id: u128, origin_timestamp: u64) -> RustIggyMessage {
+    RustIggyMessage {
+        header: IggyMessageHeader {
+            id,
+            origin_timestamp,
+            payload_length,
+            ..IggyMessageHeader::default()
+        },
+        payload,
+        user_headers: None,
+    }
+}
+
+/// Captures a send without retaining uncharged bytes from a larger batch.
 pub fn extract_messages(messages: &Bound<'_, PyList>) -> PyResult<Vec<RustIggyMessage>> {
     let mut out = Vec::with_capacity(messages.len());
+    let mut current = None;
+    let mut start = 0;
+    let mut bytes = 0;
     for item in messages.iter() {
-        let message = item.cast::<SendMessage>()?;
-        out.push(message.get().to_rust());
+        let message = item.cast::<SendMessage>()?.get();
+        if let Message::Batch {
+            batch,
+            offset,
+            length,
+        } = &message.inner
+        {
+            if current
+                .as_ref()
+                .is_none_or(|active| !Arc::ptr_eq(active, batch))
+            {
+                detach_partial(&mut out[start..], current.as_deref(), bytes);
+                current = Some(Arc::clone(batch));
+                start = out.len();
+                bytes = 0;
+            }
+            bytes += *length as usize;
+            let payload = batch.payloads.slice(*offset..*offset + *length as usize);
+            out.push(plain(payload, *length, 0, batch.timestamp));
+        } else {
+            if current.is_some() {
+                detach_partial(&mut out[start..], current.take().as_deref(), bytes);
+            }
+            out.push(message.to_rust());
+        }
     }
+    detach_partial(&mut out[start..], current.as_deref(), bytes);
     Ok(out)
+}
+
+fn detach_partial(messages: &mut [RustIggyMessage], batch: Option<&Batch>, bytes: usize) {
+    if batch.is_some_and(|batch| bytes < batch.payloads.len()) {
+        for message in messages {
+            message.payload = Bytes::copy_from_slice(&message.payload);
+        }
+    }
 }
 
 fn clone_rust_message(message: &RustIggyMessage) -> RustIggyMessage {
@@ -127,12 +197,14 @@ impl SendMessage {
 
         let Some(headers) = user_headers else {
             let length = payload_length(data)?;
-            return Ok(Self::plain(
-                Bytes::copy_from_slice(data),
-                length,
-                id.unwrap_or(0),
-                IggyTimestamp::now().as_micros(),
-            ));
+            return Ok(Self {
+                inner: Message::Plain {
+                    payload: Bytes::copy_from_slice(data),
+                    length,
+                    id: id.unwrap_or(0),
+                    timestamp: IggyTimestamp::now().as_micros(),
+                },
+            });
         };
         let inner = RustIggyMessage::builder()
             .maybe_id(id)
@@ -140,11 +212,15 @@ impl SendMessage {
             .user_headers(py_user_headers_to_rust(py, headers)?)
             .build()
             .map_err(to_value_error)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Message::Prepared(Box::new(inner)),
+        })
     }
 
     /// Constructs a list of `SendMessage` instances from a sequence of `bytes` or `str`
     /// payloads in a single call, sharing one contiguous backing allocation and one timestamp.
+    /// Keeping one message keeps the entire batch allocation alive. Sending only part of the
+    /// batch copies the selected payloads so the queue retains only the bytes it counts.
     #[staticmethod]
     #[gen_stub(override_return_type(type_repr = "list[SendMessage]"))]
     pub fn batch<'py>(
@@ -192,15 +268,19 @@ impl SendMessage {
         for (bytes, _) in &slices {
             backing.extend_from_slice(bytes);
         }
-        let mut frozen = Bytes::from(backing);
-        let origin_timestamp = IggyTimestamp::now().as_micros();
-        let messages = slices.into_iter().map(|(bytes, payload_length)| {
-            Self::plain(
-                frozen.split_to(bytes.len()),
-                payload_length,
-                0,
-                origin_timestamp,
-            )
+        let batch = Arc::new(Batch {
+            payloads: Bytes::from(backing),
+            timestamp: IggyTimestamp::now().as_micros(),
+        });
+        let mut offset = 0;
+        let messages = slices.into_iter().map(|(bytes, length)| {
+            let inner = Message::Batch {
+                batch: Arc::clone(&batch),
+                offset,
+                length,
+            };
+            offset += bytes.len();
+            Self { inner }
         });
         PyList::new(py, messages)
     }
@@ -303,5 +383,42 @@ impl SendMessagesResponse {
             .iter()
             .map(SendMessagesConfirmation::from)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_shared_batch_when_sending_part_should_release_the_other_payloads() {
+        Python::initialize();
+        Python::attach(|py| {
+            let input = PyList::new(py, ["small", "much larger", "last"]).unwrap();
+            let batch = SendMessage::batch(py, input.as_sequence()).unwrap();
+            let all = extract_messages(&batch).unwrap();
+            let first = &all[0].payload;
+            let single = batch.get_item(0).unwrap();
+            let message = single.cast::<SendMessage>().unwrap().get();
+            let Message::Batch { batch: backing, .. } = &message.inner else {
+                unreachable!()
+            };
+            assert_eq!(first.as_ptr(), backing.payloads.as_ptr());
+            assert_eq!(
+                all[1].payload.as_ptr(),
+                backing.payloads[first.len()..].as_ptr()
+            );
+            let one = message.to_rust();
+            assert_eq!(one.payload, *first);
+            assert_ne!(one.payload.as_ptr(), first.as_ptr());
+            let subset = extract_messages(&batch.get_slice(1, 3)).unwrap();
+            for (sent, original) in subset.iter().zip(&all[1..]) {
+                assert_eq!(sent, original);
+                assert_ne!(sent.payload.as_ptr(), original.payload.as_ptr());
+            }
+            let retry = SendMessage::clone_from_rust(&all[0]).to_rust();
+            assert_eq!(retry, all[0]);
+            assert_ne!(retry.payload.as_ptr(), first.as_ptr());
+        });
     }
 }

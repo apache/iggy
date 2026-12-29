@@ -20,6 +20,7 @@ Tests SDK behavior across os.fork() before and after the first SDK call.
 """
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -62,6 +63,11 @@ def wait_for_child(pid: int, read_fd: int) -> tuple[int, float, str]:
 
 
 def run_control_fork_before_call(address: str) -> None:
+    client = IggyClient(address)
+    unopened = client.consumer_group("group", "stream", "topic")
+    with contextlib.suppress(RuntimeError):
+        _ = client.consumer_group("group", "stream", "topic", init_retries=1)
+    del unopened
     read_fd, write_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
