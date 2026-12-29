@@ -35,11 +35,7 @@
 //! offset, and the group gets the code of the log. The Java admin client then asks the new
 //! coordinator.
 //!
-//! A group with no members here exists while it holds offsets. Unless the last scan of the groups
-//! that hold offsets found it (`IggyBridge::offset_groups`), the gateway asks each requested topic
-//! whether it holds the group. That also finds a group that another gateway committed for since
-//! the scan. Only a group that no requested topic holds waits for a scan, which tells whether it
-//! holds offsets on another topic.
+//! A group with no members here exists while it holds offsets. The gateway checks the requested partitions for adopted offsets on geo and shadow topics. Both `OffsetDelete` and a negative `OffsetCommit` can create the local Iggy group to reset an adopted offset. The group remains empty after its last offset is deleted. If the requested topics hold no offsets, the group listing covers the other topics.
 //!
 //! While the deletion runs, the group takes no join and no commit: both get 14, which clients
 //! retry. So no member subscribes to a topic between the check and the deletions, and a commit
@@ -167,7 +163,7 @@ async fn delete_offsets(
     let subscribed = match subscribed {
         Some(subscribed) => subscribed,
         // No members here, so the group exists only while it holds offsets.
-        None if logged || holds_offsets(bridge, group, &topics, &calls).await? => {
+        None if logged || holds_offsets(bridge, group, request, &topics, &calls).await? => {
             Subscribed::Topics(HashSet::new())
         }
         None => return Err(ERROR_GROUP_ID_NOT_FOUND),
@@ -306,8 +302,9 @@ fn append_deletions(bridge: &IggyBridge, group: &str, topics: &[OffsetDeleteResp
 
 /// Whether `group`, which has no members here, holds offsets in Iggy. The last scan answers when
 /// it found the group. Otherwise each requested topic of `topics` is asked, which also finds
-/// offsets that another gateway committed since that scan. A group that none of them holds waits
-/// for a scan, which tells whether it holds offsets on another topic.
+/// offsets that another gateway committed since that scan, and each requested partition is read by
+/// name to catch geo offsets adopted without a local Iggy group. A group that none of them holds
+/// waits for a scan, which tells whether it holds offsets on another topic.
 ///
 /// # Errors
 ///
@@ -316,6 +313,7 @@ fn append_deletions(bridge: &IggyBridge, group: &str, topics: &[OffsetDeleteResp
 async fn holds_offsets(
     bridge: &Arc<IggyBridge>,
     group: &str,
+    request: &OffsetDeleteRequest,
     topics: &HashMap<&str, core::result::Result<(TopicTarget, u32), i16>>,
     calls: &OffsetCalls,
 ) -> core::result::Result<bool, i16> {
@@ -339,6 +337,36 @@ async fn holds_offsets(
             Ok(false) => {}
             Err(error) => {
                 unanswered |= error.to_offset_error_code() == ERROR_COORDINATOR_LOAD_IN_PROGRESS;
+            }
+        }
+    }
+    // Geo and shadow topics can hold an adopted offset for `group` before any local Iggy group
+    // exists on the topic. Read the requested partitions by name so `OffsetDelete` finds it.
+    let reads: Vec<(&TopicTarget, u32)> = request
+        .topics
+        .iter()
+        .filter_map(|topic| {
+            let (target, count) = topics.get(topic.name.0.as_str())?.as_ref().ok()?;
+            Some((target, *count, &topic.partitions))
+        })
+        .flat_map(|(target, count, partitions)| {
+            partitions.iter().filter_map(move |partition| {
+                u32::try_from(partition.partition_index)
+                    .ok()
+                    .filter(|&index| index < count)
+                    .map(|index| (target, index))
+            })
+        })
+        .collect();
+    if !reads.is_empty() {
+        for read in bridge.fetch_group_offsets(group, &reads, calls).await {
+            match read {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => {}
+                Err(error) => {
+                    unanswered |=
+                        error.to_offset_error_code() == ERROR_COORDINATOR_LOAD_IN_PROGRESS;
+                }
             }
         }
     }

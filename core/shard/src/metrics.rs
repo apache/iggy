@@ -930,15 +930,19 @@ pub struct ShardMetrics {
     geo_positions_stored_total: Counter,
     /// The ones of those that the store refused.
     geo_positions_store_failures_total: Counter,
-    /// Offset stores of consumer groups on geo and shadow partitions that
-    /// were answered once the node's store held their positions.
+    /// Successful explicit offset stores, including replies without an upload when the group disappears or a shadow detaches.
     geo_positions_commits_confirmed_total: Counter,
     /// The ones answered `TransientNotCommitted` instead, as their positions
     /// were not stored in time or their partitions stopped being led here.
     geo_positions_commits_uncertain_total: Counter,
+    /// Stores refused with 3024 for lack of geo position slots, including reservation failures before a reply is held.
+    geo_positions_commits_refused_total: Counter,
     /// 1 while the group polls of geo and shadow partitions on this shard
     /// wait for the first positions of every geo peer since the node started.
     geo_positions_resume_waiting: Gauge,
+    /// Times a crowded geo partition stopped waiting for missing peer views
+    /// after `positions_resume_timeout` and folded unknown holders anyway.
+    geo_positions_crowded_wait_timeouts_total: Counter,
 }
 
 impl ShardMetrics {
@@ -1195,7 +1199,9 @@ impl ShardMetrics {
             geo_positions_store_failures_total: Counter::default(),
             geo_positions_commits_confirmed_total: Counter::default(),
             geo_positions_commits_uncertain_total: Counter::default(),
+            geo_positions_commits_refused_total: Counter::default(),
             geo_positions_resume_waiting: Gauge::default(),
+            geo_positions_crowded_wait_timeouts_total: Counter::default(),
         }
     }
 }

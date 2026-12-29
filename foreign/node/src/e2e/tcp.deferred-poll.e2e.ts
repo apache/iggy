@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { once } from 'node:events';
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -215,7 +216,9 @@ describe('e2e -> deferred-poll', async () => {
       assert.equal(received[0].response.count, 1);
       assert.ok(received[0].at - sentAt < PROMPT_MS / 2, `delivered after ${received[0].at - sentAt} ms`);
     } finally {
+      const closed = once(stream, 'close');
       stream.destroy();
+      await closed;
     }
   });
 });

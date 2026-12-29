@@ -303,23 +303,27 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// stamps on local sends. Earlier replicas write a zero body seal for message
 /// batches and cannot replay the new sealed entries.
 ///
-/// Revision 30 adds transition kind 39, `RetentionStart`, by which a voter
-/// tells the metadata primary the first offset it still retains after local
-/// retention trimmed its prefix. The metadata primary raises the partition's
-/// deletion floor to the offset below the lowest start every voter reports, so
-/// a source that retention trimmed equally on all voters covers its promised
-/// range. A start at or below the first offset that the committed floor keeps
-/// retracts the voter's report, which a voter sends when its first retained
-/// offset fell back, as after a state transfer installed earlier segments. An
-/// earlier build cannot decode the report. It carries no snapshot state, so
-/// metadata and partition transfer formats are unchanged. Revisions 27 and 30
-/// refuse replica links in both directions. Revision 30 also adds
-/// `ManageCluster` action kind 28, `BeginUntrimmedMigration`, which the
-/// metadata primary commits for a new `BeginMigration`. It refuses to begin an
-/// export whose catalog holds a topic with a finite message expiry or size
-/// limit, which an earlier build freezes. A `BeginMigration` already in the
-/// journal replays with its original result.
-pub const REPLICA_WIRE_REVISION: u32 = 30;
+/// Revision 28 marks `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS` with bit 15 of the row count. Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is full. New notes preserve peer resets on first bind and support `GeoNote::Forget`. New adoptions refuse new holders at capacity. Replicas prefix offset prepares with `0xff` so only new stores clear stale bases and only new deletes reset adopted positions at commit. Unmarked operations replay under their original rules.
+///
+/// Forgotten records use `GeoPositions` snapshot version 3, `IGGYPOS3` objects and `GetGeoPositions` kinds 3 and 4. Origin recovery plans with positions use `IGGYRPL2`.
+///
+/// Revision 31 branches from revision 28. It adds transition kind 39,
+/// `RetentionStart`, by which a voter tells the metadata primary the first
+/// offset it still retains after local retention trimmed its prefix. The
+/// metadata primary raises the partition's deletion floor to the offset below
+/// the lowest start every voter reports, so a source that retention trimmed
+/// equally on all voters covers its promised range. A start at or below the
+/// first offset that the committed floor keeps retracts the voter's report,
+/// which a voter sends when its first retained offset fell back, as after a
+/// state transfer installed earlier segments. An earlier build cannot decode
+/// the report. It carries no snapshot state, so metadata and partition
+/// transfer formats are unchanged. Revisions 28 and 31 refuse replica links in
+/// both directions. Revision 31 also adds `ManageCluster` action kind 28,
+/// `BeginUntrimmedMigration`, which the metadata primary commits for a new
+/// `BeginMigration`. It refuses to begin an export whose catalog holds a topic
+/// with a finite message expiry or size limit, which an earlier build freezes.
+/// A `BeginMigration` already in the journal replays with its original result.
+pub const REPLICA_WIRE_REVISION: u32 = 31;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
