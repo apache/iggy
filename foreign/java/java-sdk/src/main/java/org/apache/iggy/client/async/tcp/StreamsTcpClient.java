@@ -69,7 +69,7 @@ public class StreamsTcpClient implements StreamsClient {
     public CompletableFuture<StreamDetails> createStream(String name, Map<String, HeaderValue> options) {
         var payload = BytesSerializer.toCreateStream(name, options);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.Stream.CREATE.getValue(), payload), response -> {
                     StreamDetails details = readStreamDetails(response);
                     response.release();
@@ -81,7 +81,7 @@ public class StreamsTcpClient implements StreamsClient {
     public CompletableFuture<Optional<StreamDetails>> getStream(StreamId streamId) {
         var payload = toBytes(streamId);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.Stream.GET.getValue(), payload), response -> {
                     Optional<StreamDetails> result;
                     if (response.isReadable()) {
@@ -116,7 +116,7 @@ public class StreamsTcpClient implements StreamsClient {
     public CompletableFuture<Void> deleteStream(StreamId streamId) {
         var payload = toBytes(streamId);
 
-        return AsyncTcpConnection.mapResponse(connection().send(CommandCode.Stream.DELETE, payload), response -> {
+        return TcpConnectionSupport.mapResponse(connection().send(CommandCode.Stream.DELETE, payload), response -> {
             response.release();
             topologyChanged.run();
             return null;

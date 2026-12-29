@@ -184,7 +184,7 @@ impl From<IggyError> for ToolError {
             IggyError::FetchProgressUncertain(operation_id) => (
                 Outcome::Uncertain,
                 Some(format!(
-                    "The poll may or may not have stored the consumer offset past messages you did not receive. Call abandon_operation with operation_id {operation_id}, then call store_consumer_offset with the offset of the last message you processed from this partition before polling it again. If you processed none, store the stored_offset that get_consumer_offset returned before this poll, or call delete_consumer_offset to replay the partition from its first message. The abandon does not stop the old poll on the server, so it can still store its offset after yours. Call get_consumer_offset before the next poll, and store your offset again if it changed."
+                    "The poll may have stored an offset past messages you did not receive. The block affects next polls, polls with auto_commit=true and offset writes. Explicit offset reads with auto_commit=false still work. A definitive late binary reply releases the block. If still blocked, call abandon_operation with operation_id {operation_id}. If the reply arrived first, abandonment returns operation_not_retained. Before polling again, call store_consumer_offset with the last offset you processed. If you processed none, restore the previous stored_offset or call delete_consumer_offset to replay from the first message. Abandonment does not stop the old poll. Check get_consumer_offset before the next poll and restore your offset again if it changed."
                 )),
             ),
             // TransientNotCommitted and RequestTooOld mean the server may have applied the request.
@@ -315,7 +315,7 @@ mod tests {
                 IggyError::FetchProgressUncertain(u64::MAX),
                 "uncertain",
                 Some(
-                    "abandon_operation with operation_id 18446744073709551615, then call store_consumer_offset",
+                    "abandon_operation with operation_id 18446744073709551615. If the reply arrived first, abandonment returns operation_not_retained.",
                 ),
             ),
             (

@@ -18,7 +18,9 @@
 use crate::clients::producer::ProducerCoreBackend;
 use crate::clients::producer_config::{BackgroundConfig, BackpressureMode};
 use crate::clients::producer_error_callback::{ErrorCallback, ErrorCtx};
-use crate::clients::producer_sharding::{Destination, Shard, ShardMessage, ShardMessageWithPermit};
+use crate::clients::producer_sharding::{
+    BatchOrder, Destination, Shard, ShardMessage, ShardMessageWithPermit,
+};
 use futures::FutureExt;
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
 use std::any::Any;
@@ -469,15 +471,21 @@ impl ProducerDispatcher {
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<(), IggyError> {
         let topic_order = Arc::new(Destination::new(Arc::clone(&stream), Arc::clone(&topic)));
-        self.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
-            .await
+        self.dispatch_in_order_of(
+            Arc::new(BatchOrder::new(topic_order)),
+            messages,
+            stream,
+            topic,
+            partitioning,
+        )
+        .await
     }
 
     /// [`dispatch()`](Self::dispatch) for a batch that keeps its order with the batches of
     /// `topic_order`, which can name the topic in another way.
     pub(crate) async fn dispatch_in_order_of(
         &self,
-        topic_order: Arc<Destination>,
+        topic_order: Arc<BatchOrder>,
         messages: Vec<IggyMessage>,
         stream: Arc<Identifier>,
         topic: Arc<Identifier>,
@@ -539,8 +547,8 @@ impl ProducerDispatcher {
         let shard_ix = self.config.sharding.pick_shard(
             self.shards.len(),
             &shard_message.messages,
-            &topic_order.stream,
-            &topic_order.topic,
+            &topic_order.key.stream,
+            &topic_order.key.topic,
         );
 
         debug_assert!(shard_ix < self.shards.len());
@@ -561,9 +569,9 @@ impl ProducerDispatcher {
             .map_err(|_| IggyError::BackgroundSendBufferOverflow)
     }
 
-    /// Flushes each shard's buffer and stops its worker. Dropping the
-    /// dispatcher instead of calling this silently discards any buffered,
-    /// not-yet-sent messages.
+    /// Flushes each shard's buffer and waits for every worker to stop.
+    /// Dropping the dispatcher instead of awaiting this still routes each
+    /// shard's buffer before its worker stops, without waiting for completion.
     pub async fn shutdown(mut self) {
         if self.closed.swap(true, Ordering::Relaxed) {
             return;

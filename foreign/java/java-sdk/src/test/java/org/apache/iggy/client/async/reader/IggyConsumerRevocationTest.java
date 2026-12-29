@@ -328,6 +328,51 @@ class IggyConsumerRevocationTest {
         }
     }
 
+    @ParameterizedTest
+    @MethodSource("commitModes")
+    void shouldStillStoreOffsetWhenRebalanceRacesWithHandover(PollOptions options) throws Exception {
+        int deliveredDuringRace = 0;
+        for (int round = 0; round < 150; round++) {
+            FakeTransport transport = new FakeTransport(true);
+            IggyConsumer consumer = member(transport, options);
+            try {
+                assignment(transport, 1L);
+                transport.nextRead().answer(section(1, 0, 1));
+                ReceivedMessage first = consumer.next().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                if (options.autoCommit().isPresent()) {
+                    await(() -> Long.valueOf(0L).equals(transport.offsets.get(1L)));
+                } else {
+                    consumer.commit(first.checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                }
+                CompletableFuture<Optional<ConsumerGroupAssignment>> revoke =
+                        transport.assignments.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                assertThat(revoke).isNotNull();
+
+                CompletableFuture<Void> revoking = CompletableFuture.runAsync(
+                        () -> revoke.complete(Optional.of(new ConsumerGroupAssignment(2, List.of(2L)))));
+                Optional<ReceivedMessage> second = consumer.poll();
+                revoking.join();
+
+                if (second.isPresent()) {
+                    deliveredDuringRace++;
+                    assertThat(second.get().checkpoint().offset()).isEqualTo(BigInteger.ONE);
+                    if (options.autoCommit().isPresent()) {
+                        await(() -> Long.valueOf(1L).equals(transport.offsets.get(1L)));
+                        assertThat(transport.offsets.get(1L)).isEqualTo(1L);
+                    } else {
+                        consumer.commit(second.get().checkpoint()).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+                        assertThat(transport.offsets.get(1L)).isEqualTo(1L);
+                    }
+                }
+            } finally {
+                consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            }
+        }
+        assertThat(deliveredDuringRace)
+                .as("at least one round must deliver the message while revocation races")
+                .isPositive();
+    }
+
     private static IggyConsumer member(FakeTransport transport, PollOptions options) throws Exception {
         return member(transport, PollingStrategy.next(), options);
     }

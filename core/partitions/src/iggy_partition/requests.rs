@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::replication::PrepareSource;
 use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
     committed_reply_body, segment_holding,
@@ -340,7 +341,9 @@ where
         };
 
         match disposition {
-            Disposition::Replicate(prepare) => self.on_replicate(prepare).await,
+            Disposition::Replicate(prepare) => {
+                self.replicate(prepare, PrepareSource::Projected).await;
+            }
             Disposition::NoAck {
                 request_header,
                 kind,
@@ -1682,7 +1685,7 @@ where
             }
             let prepare = self.pipeline_local_request(request.message, reply_sender, order);
             promoted += 1;
-            self.on_replicate(prepare).await;
+            self.replicate(prepare, PrepareSource::Projected).await;
             self.release_send_space();
             drop(context);
         }

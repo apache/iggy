@@ -192,7 +192,7 @@ fn rootless_cluster(
     seed: u64,
     data_dir_root: Option<&std::path::Path>,
 ) -> Simulator {
-    Simulator::build_inner(BuildParams {
+    Simulator::build(BuildParams {
         replica_count: 3,
         shards_per_replica,
         clients: std::iter::once(1),
@@ -205,10 +205,40 @@ fn rootless_cluster(
         shell: true,
         data_dir_root,
         seed_root: false,
-        repair_ring_bytes_max: None,
-        disk_io: DiskIo::Buffered,
+        file_backed: FileBackedConfig::default(),
+        cluster_mode: ClusterMode::Default,
         fenced_bootstrap: false,
     })
+}
+
+/// Make the current metadata primary lose its heartbeats to the other
+/// replicas until replica 0 leads.
+fn rotate_metadata_leadership_to_replica_0(sim: &mut Simulator) {
+    const ROTATION_STEPS: usize = 5_000;
+    for _ in 0..sim.replica_count {
+        let leader = (0..ROTATION_STEPS)
+            .find_map(|_| {
+                sim.step();
+                sim.metadata_leader()
+            })
+            .expect("the group never elected a metadata primary");
+        if leader == 0 {
+            return;
+        }
+        for peer in (0..sim.replica_count).filter(|&peer| peer != leader) {
+            sim.network
+                .link_filter_mut(ProcessId::Replica(leader), ProcessId::Replica(peer))
+                .remove(Command::Commit);
+        }
+        let moved = (0..ROTATION_STEPS).any(|_| {
+            sim.step();
+            sim.metadata_leader()
+                .is_some_and(|primary| primary != leader)
+        });
+        assert!(moved, "replica {leader} kept leading");
+        sim.network.heal();
+    }
+    panic!("leadership never reached replica 0");
 }
 
 fn has_no_users(node: &SimReplica) -> bool {
@@ -282,9 +312,66 @@ fn step_until_initialized(
     }
 }
 
+/// Replica 0 journals the root prepare alone and dies with it in its WAL. It
+/// restarts with its recovery barrier at op 1, and the group starts a view
+/// without the op. That view commits nothing, so once replica 0 leads again
+/// the barrier must not keep it from admitting the root user.
+#[test]
+fn given_a_recovery_barrier_when_an_empty_view_is_adopted_and_the_replica_leads_again_should_initialize_root()
+ {
+    let mut sim = rootless_cluster(1, 9_140, None);
+    let led = (0..5_000).any(|_| {
+        sim.step();
+        sim.metadata_leader() == Some(0)
+    });
+    assert!(led, "replica 0 never led the fresh cluster");
+    withhold_root_quorum(&mut sim, false);
+    let _lost = start_root_initialization(&mut sim, 0, true);
+    step_until_root_journaled(&mut sim, false);
+    assert_eq!(sim.replicas[0].metadata_journal.last_op(), Some(1));
+    sim.replica_kill(0);
+    release_root_quorum(&mut sim, false);
+    sim.replica_restart(0);
+    assert_eq!(
+        sim.metadata_consensus(0)
+            .map(consensus::VsrConsensus::recovery_barrier),
+        Some(1),
+        "the restart must arm the barrier at the recovered op"
+    );
+    // A group that committed nothing waits for its whole roster. The two
+    // replicas that never got op 1 outvote the copy of replica 0.
+    let empty_view = (0..5_000).any(|_| {
+        sim.step();
+        (0..3).all(|replica| {
+            sim.metadata_consensus(replica).is_some_and(|consensus| {
+                consensus.status() == Status::Normal
+                    && consensus.sequencer().current_sequence() == 0
+            })
+        })
+    });
+    assert!(
+        empty_view,
+        "the group never started a view without op 1: {:?}",
+        [0, 1, 2].map(|replica| sim.metadata_consensus(replica).map(|consensus| (
+            consensus.status(),
+            consensus.view(),
+            consensus.sequencer().current_sequence()
+        )))
+    );
+    rotate_metadata_leadership_to_replica_0(&mut sim);
+    let restarted = start_root_initialization(&mut sim, 0, true);
+    step_until_initialized(&mut sim, 5_000, std::slice::from_ref(&restarted));
+    assert!(
+        matches!(*restarted.result.borrow(), Some(Ok(()))),
+        "the primary never admitted the root user, recovery barrier {:?}",
+        sim.metadata_consensus(0)
+            .map(consensus::VsrConsensus::recovery_barrier)
+    );
+}
+
 #[test]
 fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_without_waiting() {
-    let mut sim = Simulator::build_inner(BuildParams {
+    let mut sim = Simulator::build(BuildParams {
         replica_count: 1,
         shards_per_replica: 1,
         clients: std::iter::empty(),
@@ -292,8 +379,8 @@ fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_w
         shell: true,
         data_dir_root: None,
         seed_root: false,
-        repair_ring_bytes_max: None,
-        disk_io: DiskIo::Buffered,
+        file_backed: FileBackedConfig::default(),
+        cluster_mode: ClusterMode::Default,
         fenced_bootstrap: false,
     });
     let initialization = start_root_initialization(&mut sim, 0, false);
@@ -310,7 +397,7 @@ fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_w
 #[test]
 fn given_root_initialization_when_shutdown_before_commit_should_exit_cleanly() {
     for with_credentials in [false, true] {
-        let mut sim = Simulator::build_inner(BuildParams {
+        let mut sim = Simulator::build(BuildParams {
             replica_count: 3,
             shards_per_replica: 1,
             clients: std::iter::empty(),
@@ -321,8 +408,8 @@ fn given_root_initialization_when_shutdown_before_commit_should_exit_cleanly() {
             shell: true,
             data_dir_root: None,
             seed_root: false,
-            repair_ring_bytes_max: None,
-            disk_io: DiskIo::Buffered,
+            file_backed: FileBackedConfig::default(),
+            cluster_mode: ClusterMode::Default,
             fenced_bootstrap: false,
         });
         for backup in [1, 2] {
@@ -387,16 +474,26 @@ fn given_journaled_root_when_a_fresh_replica_needs_state_transfer_should_recover
             shard.set_repair_chunk_max(chunk);
         }
         let rejoined = start_root_initialization(&mut sim, 2, false);
+        let checkpoint = sim.replicas[2].shards[0]
+            .plane
+            .metadata()
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .snapshot_path();
         for _ in 0..8_000 {
             sim.step();
-            let checkpoint = directory.path().join("replica-2/metadata/snapshot.bin");
-            if checkpoint.exists() {
+            let storage = sim.replicas[2].metadata_storage.for_lifecycle();
+            if block_on(storage.exists(&checkpoint)).unwrap() {
                 assert!(
-                    metadata::impls::metadata::IggySnapshot::load(&checkpoint)
-                        .unwrap()
-                        .0
-                        .snapshot()
-                        .sequence_number
+                    block_on(metadata::impls::metadata::IggySnapshot::load_with_storage(
+                        &checkpoint,
+                        &storage
+                    ))
+                    .unwrap()
+                    .0
+                    .snapshot()
+                    .sequence_number
                         > 0
                 );
             }
@@ -448,7 +545,14 @@ fn given_admission_mode_when_reply_is_originless_should_only_allow_consensus_mod
             client_count: 1,
             ..packet::PacketSimulatorOptions::default()
         };
-        let mut sim = Simulator::build(1, 1, std::iter::once(CLIENT), options, shell);
+        let mut sim = Simulator::with_file_backed_partitions(
+            1,
+            1,
+            std::iter::once(CLIENT),
+            options,
+            shell,
+            FileBackedConfig::default(),
+        );
         let client = SimClient::new(CLIENT);
         if shell {
             sim.shell_login(&client);
@@ -538,14 +642,13 @@ fn given_checkpoint_root_when_simulator_stops_should_retain_its_system_directory
     let sim = Simulator::with_checkpoints(1, std::iter::empty(), options, true, root.path());
     let system_path = root.path().join("replica-0");
     assert_eq!(sim.replicas[0].system_path, system_path);
-    assert_eq!(sim.replicas[0].data_dir.as_ref(), Some(&system_path));
-    assert!(
-        sim.replicas[0].shards[0]
-            .plane
-            .metadata()
-            .coordinator
-            .is_some()
-    );
+    let coordinator = sim.replicas[0].shards[0]
+        .plane
+        .metadata()
+        .coordinator
+        .as_ref()
+        .unwrap();
+    assert!(!coordinator.snapshot_path().starts_with(&system_path));
     drop(sim);
     assert!(system_path.exists());
 }

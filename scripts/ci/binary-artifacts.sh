@@ -116,7 +116,7 @@ for file in "${CHANGED_FILES[@]}"; do
 
   file_type=$(file -b "$file" 2>/dev/null) || continue
 
-  if echo "$file_type" | grep -qE "$BINARY_PATTERN"; then
+  if grep -qE "$BINARY_PATTERN" <<<"$file_type"; then
     BINARY_FILES+=("$file")
   fi
 done
