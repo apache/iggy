@@ -126,8 +126,18 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
             &snapshot[..8],
             geo_positions[0],
+            crate::peer_manifests::REWOUND_SNAPSHOT_MAGIC,
         ),
-        (29, *b"ICO1", 8, 9, 12, b"IGGYSMS1".as_slice(), 2)
+        (
+            29,
+            *b"ICO1",
+            8,
+            9,
+            12,
+            b"IGGYSMS1".as_slice(),
+            2,
+            *b"IGGYPMR1"
+        )
     );
 }
 

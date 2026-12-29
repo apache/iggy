@@ -523,8 +523,8 @@ fn seed_recovered_offset<B: MessageBus, SB: SuperblockStore>(
 /// A partition that awaits a state transfer keeps every offset. Its boot skipped the WAL
 /// replay, so its counters read below the data it holds. The install replaces the offset
 /// table, and until then a stored offset refuses an offer that holds nothing. A shadow
-/// partition that committed a peer manifest keeps every offset too, since a rewind of its
-/// peer log lowers its counters below offsets that its consumers committed.
+/// partition keeps the offsets below the end of its committed peer manifest, or below the
+/// end before a rewind lowered it, since its consumers committed those on every replica.
 ///
 /// # Errors
 /// Returns [`PartitionRecoveryError::ConsumerOffsetClamp`] if an offset file cannot be
@@ -553,15 +553,7 @@ pub async fn clamp_consumer_offsets_with_storage<
     // install. See `clamp_consumer_offsets`.
     // A closed import can already hold positions from an empty retained log.
     // The durable fence establishes their exclusive end before clients resume.
-    // A shadow partition's offset space is its committed peer manifest's. A
-    // rewind of that manifest to an origin recovery's successor lowers it on
-    // every replica, and the offsets its consumers committed above the new end
-    // stay there on each, so lowering them here would replay on this replica
-    // what the others skip.
-    if partition.requires_state_transfer()
-        || partition.imports_open()
-        || partition.committed_peer_manifest().is_some()
-    {
+    if partition.requires_state_transfer() || partition.imports_open() {
         return Ok(());
     }
     // The bound is the offset space this replica could have MINTED, not the data
@@ -576,8 +568,11 @@ pub async fn clamp_consumer_offsets_with_storage<
     let import_frontier = partition
         .import_fence()
         .map_or(0, |fence| fence.target.next_offset);
+    // A rewind of a shadow's peer log to an origin recovery's successor lowers
+    // its end on every replica and keeps the offsets committed above it on
+    // each, so they stay up to the end before the rewind.
     let offset_frontier = partition
-        .offset_frontier_with_peer_manifest()
+        .offset_space_with_peer_manifest()
         .max(import_frontier);
     let offset_space_end = offset_frontier.max(partition.mint_frontier());
     // The target is the committed frontier, which boot restores at the WAL

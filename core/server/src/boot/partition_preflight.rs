@@ -138,6 +138,8 @@ struct WalFacts {
     proven_commit: u64,
     tiered_floor: Option<u64>,
     import_end: Option<u64>,
+    /// The end of the offsets that a shadow's consumers can have committed,
+    /// as boot clamps them.
     peer_end: Option<u64>,
     segment_checkpoint: Option<SegmentPosition>,
     data_end: Option<u64>,
@@ -560,7 +562,7 @@ impl Preflight<'_> {
             proven_commit: proven_commit.max(commit_max),
             tiered_floor: recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit),
             import_end: recovered_import_end(machines, &prepares, checkpoint_op, proven_commit),
-            peer_end: machines.peer_manifest_end(),
+            peer_end: machines.peer_offset_space_end(),
             segment_checkpoint: persistence.segment_checkpoint(),
             data_end,
         })

@@ -129,7 +129,7 @@ Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates
 
 Revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revisions 13 through 23 and revision 26 reject partition write-ahead logs (WALs) that contain these sealed batches. To roll back, [restore the coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
 
-Revision 29 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 27 refuses both commands. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
+Revision 29 records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 27 refuses both commands and cannot read the checkpoint of a shadow partition that dropped segments. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-29).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 

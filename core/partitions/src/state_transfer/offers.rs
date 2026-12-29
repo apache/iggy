@@ -200,12 +200,17 @@ where
             .as_ref()
             .and_then(ImportFence::from_snapshot)
             .and_then(ImportFence::next_offset);
-        let frontier = next_offset.max(fence.unwrap_or(0));
-        let imports_open = self.migration_import && fence.is_none();
         // A rewind of a shadow partition's peer log lowers its frontier and
         // keeps the offsets its consumers committed above it, on every
         // replica that applies it, so the transfer keeps them too.
-        let follows_peer = self.peer_log().is_some();
+        let peer_end = offsets_wire
+            .machines
+            .as_ref()
+            .and_then(crate::peer_manifests::PeerManifests::offset_space_end_of);
+        let frontier = next_offset
+            .max(fence.unwrap_or(0))
+            .max(peer_end.unwrap_or(0));
+        let imports_open = self.migration_import && fence.is_none();
         let sections = offsets_wire.offset_sections();
         let mut planned =
             Vec::with_capacity(sections.iter().map(|entries| entries.len()).sum::<usize>());
@@ -214,7 +219,7 @@ where
                 .consumer_offsets_dir(kind)
                 .ok_or(PartitionInstallError::NoOffsetDir { kind })?;
             // An external group's value belongs to the external system, so it is never clamped.
-            let clamp = !imports_open && !follows_peer && kind != ConsumerKind::ExternalGroup;
+            let clamp = !imports_open && kind != ConsumerKind::ExternalGroup;
             planned.extend(offsets.iter().filter_map(|&(id, offset)| {
                 let value = if clamp {
                     offset.min(frontier.checked_sub(1)?)

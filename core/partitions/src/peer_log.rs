@@ -367,6 +367,16 @@ impl PeerLog {
         self.segments.clear();
     }
 
+    /// Whether `manifest` ends below the last manifest that the log applied
+    /// and [`IggyPartition::rebase_peer_log`] can bring the log to it, as a
+    /// committed rewind does. The machine commits a manifest that ends lower
+    /// only for a rewind, see [`crate::peer_manifests`].
+    pub(crate) fn is_rewound_to(&self, manifest: &PartitionManifest) -> bool {
+        self.applied
+            .is_some_and(|applied| manifest.floor < applied.floor)
+            && self.check_rebase(manifest).is_ok()
+    }
+
     /// Whether the log can be brought to `manifest` by
     /// [`IggyPartition::rebase_peer_log`]: of the same incarnation, a run of
     /// offsets, and trimmed no less than the log, since the segments that
@@ -767,9 +777,7 @@ where
     /// an incremental manifest update would keep. The peer identity stays.
     pub(crate) fn forget_peer_segments(&mut self) {
         if let Some(peer) = self.peer_log.as_deref_mut() {
-            peer.segments.clear();
-            peer.applied = None;
-            peer.keyed_by_both_offsets = false;
+            peer.forget_segments();
             // The new poll history counts the restored prefix again.
             self.committed_bytes = 0;
         }

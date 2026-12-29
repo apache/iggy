@@ -1286,35 +1286,7 @@ where
             }
             crate::PartitionIoContinuation::Tiering => self.accept_tiering(result),
             crate::PartitionIoContinuation::Checkpoint => self.accept_checkpoint_io(result),
-            crate::PartitionIoContinuation::Superblock => {
-                let Some((intent, backoff)) = self.superblock_running.take() else {
-                    return Err(IggyError::CannotWriteToFile);
-                };
-                let crate::PartitionIoResult::Superblock(result) = result else {
-                    return Err(IggyError::CannotWriteToFile);
-                };
-                let succeeded = self.accept_superblock(result, backoff);
-                self.superblock_completed.set(Some((intent, succeeded)));
-                if succeeded
-                    && !self.io_active.is_retiring()
-                    && self.peer_log().is_some_and(|peer| {
-                        peer.applied().and_then(|applied| applied.floor)
-                            < self
-                                .committed_peer_manifest()
-                                .and_then(|manifest| manifest.floor)
-                    })
-                {
-                    self.follow_committed_peer_manifest();
-                }
-                if !succeeded
-                    && matches!(intent, SuperblockIntent::Advance { .. })
-                    && !self.io_active.is_retiring()
-                    && self.superblock_intent.get().is_none()
-                {
-                    self.superblock_intent.set(Some(intent));
-                }
-                Ok(())
-            }
+            crate::PartitionIoContinuation::Superblock => self.accept_superblock_io(result),
         };
         if let Err(error) = &outcome {
             self.fail_io_work(
@@ -1324,6 +1296,51 @@ where
         }
         self.notify_io();
         outcome
+    }
+
+    /// Accepts a superblock write and follows the peer log that waited for it.
+    fn accept_superblock_io(&mut self, result: crate::PartitionIoResult) -> Result<(), IggyError> {
+        let Some((intent, backoff)) = self.superblock_running.take() else {
+            return Err(IggyError::CannotWriteToFile);
+        };
+        let crate::PartitionIoResult::Superblock(result) = result else {
+            return Err(IggyError::CannotWriteToFile);
+        };
+        let succeeded = self.accept_superblock(result, backoff);
+        self.superblock_completed.set(Some((intent, succeeded)));
+        // An advance and the collapse of a committed rewind both leave the peer
+        // log on another floor than the committed manifest until they are
+        // written. A restart can queue the collapse of a rewind that a replayed
+        // manifest overtakes before it lands, which leaves the log above the
+        // record until the follow advances it again.
+        let peer_log_waits = !self.io_active.is_retiring()
+            && self.peer_log().is_some_and(|peer| {
+                let applied = peer.applied().and_then(|applied| applied.floor);
+                applied
+                    != self
+                        .committed_peer_manifest()
+                        .and_then(|manifest| manifest.floor)
+                    || applied.map_or(0, |floor| floor.saturating_add(1))
+                        > self.durable_offset_frontier.get()
+            });
+        if succeeded && peer_log_waits {
+            self.follow_committed_peer_manifest();
+        }
+        if !succeeded && !self.io_active.is_retiring() && self.superblock_intent.get().is_none() {
+            match intent {
+                SuperblockIntent::Advance { .. } => {
+                    self.superblock_intent.set(Some(intent));
+                }
+                // The follow queues the collapse of a waiting rewind again.
+                SuperblockIntent::Collapse { .. } if peer_log_waits => {
+                    self.follow_committed_peer_manifest();
+                }
+                SuperblockIntent::Collapse { .. }
+                | SuperblockIntent::Install(_)
+                | SuperblockIntent::Quarantine(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Fails or drops the work of `continuation` when its file job could not

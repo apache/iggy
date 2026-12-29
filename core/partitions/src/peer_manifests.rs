@@ -61,10 +61,21 @@
 //! starts to follow its peer. A state transfer install retires every
 //! segment of the log, so the peer log then lists the installed manifest
 //! from its first segment on.
-//! The machine holds the last applied manifest whole. A replica with a
-//! superblock waits for it to cover the manifest's floor before making the
-//! range visible to polls. If several manifests commit while a write is
-//! pending, the peer log can skip intermediate ranges.
+//!
+//! A replica with a superblock waits for it to cover the manifest's floor
+//! before making the range visible to polls. If several manifests commit
+//! while a write is pending, the peer log can skip intermediate ranges. A
+//! committed rewind instead first takes the durable frontier down to the
+//! rewound floor, so a restart replays the rewind instead of refusing a
+//! manifest below the frontier it recorded. A replica that installs a
+//! transfer showing a rewind it missed takes the durable frontier down the
+//! same way once the install is in place.
+//!
+//! The machine also keeps the end of the committed log before a rewind
+//! lowered it, until a later manifest reaches that end, and its snapshot
+//! carries it. The consumers committed offsets up to it, so boot and an
+//! install keep those, and a restart that lost the peer log tells from it a
+//! rewind whose collapse the superblock has yet to record.
 
 use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -108,6 +119,13 @@ pub const DELTA_SEGMENTS_MAX: usize = (COMMAND_BYTES_MAX
 /// The most segments a committed manifest lists, which bounds the machine's
 /// snapshot well below what a partition's machines may write together.
 pub const PEER_MANIFEST_SEGMENTS_MAX: usize = 65_536;
+
+/// Leads the machine's snapshot while a rewind keeps offsets committed above
+/// the end of the committed manifest: `magic | end before the rewind u64`,
+/// little-endian, then the manifest. Any other snapshot is the manifest
+/// alone, as a peer publishes it.
+pub(crate) const REWOUND_SNAPSHOT_MAGIC: [u8; 8] = *b"IGGYPMR1";
+const REWOUND_SNAPSHOT_HEADER_LEN: usize = REWOUND_SNAPSHOT_MAGIC.len() + size_of::<u64>();
 
 const HAS_FLOOR: u64 = 1;
 const HAS_TRIM_POINT: u64 = 1 << 1;
@@ -537,6 +555,9 @@ pub struct PeerRewind {
 #[derive(Debug, Default)]
 pub struct PeerManifests {
     applied: Option<PartitionManifest>,
+    /// The exclusive end of the committed log before the last rewind that
+    /// lowered it, while it stays above the end of the applied manifest.
+    rewound_end: Option<u64>,
 }
 
 impl PeerManifests {
@@ -544,6 +565,42 @@ impl PeerManifests {
     #[must_use]
     pub const fn applied(&self) -> Option<&PartitionManifest> {
         self.applied.as_ref()
+    }
+
+    /// The exclusive end of the committed log before a rewind lowered it,
+    /// while no manifest committed since reaches it. The consumers of the
+    /// partition committed offsets up to it, which every replica keeps.
+    #[must_use]
+    pub const fn rewound_end(&self) -> Option<u64> {
+        self.rewound_end
+    }
+
+    /// The machine that `snapshot` holds, `None` without a committed
+    /// manifest or with a state that the machine refuses.
+    fn of_snapshot(snapshot: &StateMachineSnapshot) -> Option<Self> {
+        let (_, state) = snapshot
+            .machines()
+            .find(|(id, _)| *id == PEER_MANIFEST_MACHINE)?;
+        let mut machine = Self::default();
+        machine.restore(state).ok()?;
+        Some(machine)
+    }
+
+    /// [`StateMachines::peer_offset_space_end`] of the machine that
+    /// `snapshot` holds.
+    pub(crate) fn offset_space_end_of(snapshot: &StateMachineSnapshot) -> Option<u64> {
+        Self::of_snapshot(snapshot)?.offset_space_end()
+    }
+
+    fn applied_end(&self) -> Option<u64> {
+        self.applied
+            .as_ref()?
+            .floor
+            .map(|floor| floor.saturating_add(1))
+    }
+
+    fn offset_space_end(&self) -> Option<u64> {
+        self.applied_end().max(self.rewound_end)
     }
 
     /// The manifest of `delta` over the applied one, when the peer log takes
@@ -592,23 +649,41 @@ impl PartitionStateMachine for PeerManifests {
     /// A delta committed twice rebuilds the same manifest the second time,
     /// since it keeps the same segments of the manifest it made.
     fn apply(&mut self, _: u64, command: MachineCommand<'_>) -> Applied {
-        let Some(manifest) =
-            PeerManifestDelta::decode(command.payload).and_then(|delta| self.accepts(&delta))
-        else {
+        let Some(delta) = PeerManifestDelta::decode(command.payload) else {
             return Applied::Refused;
         };
+        let Some(manifest) = self.accepts(&delta) else {
+            return Applied::Refused;
+        };
+        let previous_end = self.applied_end();
+        let end = manifest_end(&manifest);
         self.applied = Some(manifest);
+        let highest = if delta.rewinds {
+            self.rewound_end.max(previous_end)
+        } else {
+            self.rewound_end
+        };
+        self.rewound_end = highest.filter(|&rewound| rewound > end);
         Applied::Changed
     }
 
     fn snapshot_size(&self) -> usize {
-        self.applied
-            .as_ref()
-            .map_or(0, PartitionManifest::encoded_size)
+        self.applied.as_ref().map_or(0, |applied| {
+            let header = if self.rewound_end.is_some() {
+                REWOUND_SNAPSHOT_HEADER_LEN
+            } else {
+                0
+            };
+            header + applied.encoded_size()
+        })
     }
 
     fn snapshot_into(&self, out: &mut Vec<u8>) {
         if let Some(applied) = &self.applied {
+            if let Some(rewound_end) = self.rewound_end {
+                out.extend_from_slice(&REWOUND_SNAPSHOT_MAGIC);
+                out.extend_from_slice(&rewound_end.to_le_bytes());
+            }
             out.extend_from_slice(&applied.encode());
         }
     }
@@ -618,9 +693,24 @@ impl PartitionStateMachine for PeerManifests {
     }
 
     fn restore(&mut self, snapshot: &[u8]) -> Result<(), MachineRestoreError> {
+        let (rewound_end, snapshot) = match snapshot.split_first_chunk::<8>() {
+            Some((magic, rest)) if *magic == REWOUND_SNAPSHOT_MAGIC => {
+                let (end, manifest) = rest.split_first_chunk::<8>().ok_or(MachineRestoreError {
+                    reason: "a rewound peer manifest snapshot names the end before the rewind",
+                })?;
+                (Some(u64::from_le_bytes(*end)), manifest)
+            }
+            _ => (None, snapshot),
+        };
         let manifest = PartitionManifest::decode(snapshot).map_err(|_| MachineRestoreError {
             reason: "a peer manifest snapshot is one manifest as a peer publishes it",
         })?;
+        if rewound_end.is_some_and(|rewound| rewound <= manifest_end(&manifest)) {
+            return Err(MachineRestoreError {
+                reason: "a peer manifest snapshot names an end before a rewind that is not above \
+                         the manifest's end",
+            });
+        }
         if manifest.segments.len() > PEER_MANIFEST_SEGMENTS_MAX {
             return Err(MachineRestoreError {
                 reason: "a peer manifest snapshot lists more segments than the machine holds",
@@ -630,12 +720,19 @@ impl PartitionStateMachine for PeerManifests {
             reason: "a peer manifest snapshot must list a contiguous log ending at its floor",
         })?;
         self.applied = Some(manifest);
+        self.rewound_end = rewound_end;
         Ok(())
     }
 
     fn reset(&mut self) {
         self.applied = None;
+        self.rewound_end = None;
     }
+}
+
+/// One past the last offset that `manifest` lists, `0` while it lists none.
+fn manifest_end(manifest: &PartitionManifest) -> u64 {
+    manifest.floor.map_or(0, |floor| floor.saturating_add(1))
 }
 
 impl StateMachines {
@@ -644,9 +741,23 @@ impl StateMachines {
     #[must_use]
     pub fn peer_manifest_end(&self) -> Option<u64> {
         self.machine::<PeerManifests>(PEER_MANIFEST_MACHINE)?
-            .applied()?
-            .floor
-            .map(|floor| floor.saturating_add(1))
+            .applied_end()
+    }
+
+    /// See [`PeerManifests::rewound_end`].
+    #[must_use]
+    pub fn peer_rewound_end(&self) -> Option<u64> {
+        self.machine::<PeerManifests>(PEER_MANIFEST_MACHINE)?
+            .rewound_end()
+    }
+
+    /// The exclusive end of the offsets that the consumers of a shadow
+    /// partition can have committed: [`Self::peer_manifest_end`], or the end
+    /// before a rewind that lowered it, see [`PeerManifests::rewound_end`].
+    #[must_use]
+    pub fn peer_offset_space_end(&self) -> Option<u64> {
+        self.machine::<PeerManifests>(PEER_MANIFEST_MACHINE)?
+            .offset_space_end()
     }
 }
 
@@ -856,12 +967,24 @@ where
     /// after the manifest changes, and a partition that starts to follow its
     /// peer runs it once. The peer log checked the manifest as the machine
     /// did, so it takes it, but for a committed rewind, which drops segments
-    /// from its end.
+    /// from its end. The superblock records the manifest's floor first, see
+    /// [`Self::peer_manifest_ready`], and a rewind lowers it first, see
+    /// [`Self::peer_rewind_ready`], also once a restart lost the log that the
+    /// rewind dropped segments of, see [`Self::frontier_awaits_peer_rewind`].
     pub(crate) fn follow_committed_peer_manifest(&mut self) {
         let Some(manifest) = self.committed_peer_manifest() else {
             return;
         };
-        if self.peer_log().is_none() || !self.peer_manifest_ready(manifest.floor) {
+        let Some(peer) = self.peer_log() else {
+            return;
+        };
+        let ready =
+            if peer.is_rewound_to(manifest) || self.frontier_awaits_peer_rewind(manifest.floor) {
+                self.peer_rewind_ready(manifest.floor)
+            } else {
+                self.peer_manifest_ready(manifest.floor)
+            };
+        if !ready {
             return;
         }
         let manifest = manifest.clone();
@@ -897,9 +1020,7 @@ where
     /// among them: the peer log lists the committed manifest from its first
     /// segment on, whatever it listed before the install.
     pub(crate) fn follow_installed_peer_manifest(&mut self) {
-        if let Some(peer) = self.peer_log.as_deref_mut() {
-            peer.forget_segments();
-        }
+        self.forget_peer_segments();
         self.follow_committed_peer_manifest();
     }
 
@@ -927,12 +1048,8 @@ where
             return false;
         }
         let Some(transferred) = machines
-            .and_then(|snapshot| {
-                snapshot
-                    .machines()
-                    .find(|(id, _)| *id == PEER_MANIFEST_MACHINE)
-            })
-            .and_then(|(_, state)| PartitionManifest::decode(state).ok())
+            .and_then(PeerManifests::of_snapshot)
+            .and_then(|machine| machine.applied)
         else {
             return false;
         };

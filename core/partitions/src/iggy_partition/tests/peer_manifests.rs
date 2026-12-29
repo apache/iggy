@@ -20,7 +20,9 @@
 //! to, and the peer log that follows the machine.
 
 use super::offsets::persisted_offset;
-use super::peer_log::{ORIGIN_ROOT, follower, listed, log_shape, manifest_of, unattached};
+use super::peer_log::{
+    ORIGIN_ROOT, follower, listed, log_shape, manifest_of, unattached, unattached_with_superblock,
+};
 use super::segment_chain::PREFIX;
 use super::*;
 use crate::inspection::{builtin_state_machines, inspect_offsets, inspect_retry_checkpoint};
@@ -874,8 +876,8 @@ fn successor_manifest() -> PartitionManifest {
 
 /// Commit every request of `requests` on `partition`, as each replica
 /// applies them in op order, from `op` on.
-fn commit_requests(
-    partition: &mut IggyPartition<IggyMessageBus>,
+fn commit_requests<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
     op: u64,
     requests: &[Message<RoutedRequestHeader>],
 ) {
@@ -944,6 +946,248 @@ async fn given_a_shadow_that_committed_a_retired_writer_past_the_cutover_when_th
         35,
         "the dropped segment's messages leave the count"
     );
+}
+
+/// A shadow with a superblock records the rewound frontier before its peer
+/// log drops the retired tail, and lowers the reservation with it. A
+/// restart from that record follows the successor's log without a write,
+/// and one that replays the rewind from a checkpoint before it takes the
+/// retired log back up to the rewind and then rewinds again.
+#[compio::test]
+async fn given_a_committed_rewind_when_restarting_should_keep_the_lower_frontier() {
+    let config = repair_config();
+    let store = Rc::new(RecordingSuperblock::default());
+    let mut before = shadow_with_store(solo_recording_partition(), &store, None);
+    before.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    let retired = retired_past_the_cutover();
+    let steps = deltas(None, &retired).unwrap();
+    for (op, delta) in (1..).zip(&steps) {
+        commit(&mut before, op, delta);
+    }
+    settle_partition_io(&mut before, &config).await;
+    let retired_op = u64::try_from(steps.len()).unwrap();
+    assert_eq!(last_recorded_frontier(&store), 30);
+    assert_eq!(before.offset_frontier(), 30);
+    let retired_snapshot = before.machines_snapshot_at(retired_op).unwrap();
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = before
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    let rewind_op = retired_op + 1;
+    commit_requests(&mut before, rewind_op, &rewind.requests);
+    assert_eq!(before.committed_peer_manifest(), Some(&taken));
+    assert_eq!(
+        before.peer_log().unwrap().applied().unwrap().floor,
+        Some(29),
+        "the peer log waits for the lower frontier"
+    );
+
+    settle_partition_io(&mut before, &config).await;
+    assert_eq!(last_recorded_frontier(&store), PUBLISHED_END);
+    assert_eq!(last_recorded_reservation(&store), PUBLISHED_END);
+    assert_eq!(before.offset_frontier(), PUBLISHED_END);
+    assert_eq!(
+        before.peer_log().unwrap().applied().unwrap().floor,
+        Some(19)
+    );
+    let rewound_snapshot = before.machines_snapshot_at(rewind_op).unwrap();
+    let rewound_shape = log_shape(&before);
+    let attempts = store.attempts.get();
+    drop(before);
+
+    let recovered =
+        consensus::VsrState::try_from(store.writes.borrow()[..].last().unwrap().as_slice())
+            .unwrap();
+    let mut restarted = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
+    restarted
+        .restore_machines(rewound_snapshot.as_ref(), rewind_op)
+        .unwrap();
+    restarted
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    settle_partition_io(&mut restarted, &config).await;
+    assert_eq!(
+        store.attempts.get(),
+        attempts,
+        "the record already holds it"
+    );
+    assert_eq!(restarted.offset_frontier(), PUBLISHED_END);
+    assert_eq!(log_shape(&restarted), rewound_shape);
+    drop(restarted);
+
+    let mut replayed = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
+    replayed
+        .restore_machines(retired_snapshot.as_ref(), retired_op)
+        .unwrap();
+    replayed
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    settle_partition_io(&mut replayed, &config).await;
+    assert_eq!(
+        replayed.peer_log().unwrap().applied().unwrap().floor,
+        Some(29)
+    );
+    commit_requests(&mut replayed, rewind_op, &rewind.requests);
+    settle_partition_io(&mut replayed, &config).await;
+    assert_eq!(last_recorded_frontier(&store), PUBLISHED_END);
+    assert_eq!(replayed.offset_frontier(), PUBLISHED_END);
+    assert_eq!(log_shape(&replayed), rewound_shape);
+}
+
+/// A crash between the commit of a rewind and the write of its collapse
+/// leaves the superblock above the rewound manifest, and a checkpoint at the
+/// rewind restores no log to compare the manifest with. The end before the
+/// rewind, which the checkpoint carries, tells the restart that the lower
+/// manifest is a rewind, so it lowers the frontier and follows the manifest
+/// instead of refusing it until the successor passes 30.
+#[compio::test]
+async fn given_a_crash_before_the_collapse_of_a_rewind_when_restarting_should_follow_the_rewound_manifest()
+ {
+    let config = repair_config();
+    let store = Rc::new(RecordingSuperblock::default());
+    let mut before = shadow_with_store(solo_recording_partition(), &store, None);
+    before.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    let steps = deltas(None, &retired_past_the_cutover()).unwrap();
+    for (op, delta) in (1..).zip(&steps) {
+        commit(&mut before, op, delta);
+    }
+    settle_partition_io(&mut before, &config).await;
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = before
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    let rewind_op = u64::try_from(steps.len()).unwrap() + 1;
+    commit_requests(&mut before, rewind_op, &rewind.requests);
+    let rewound_snapshot = before.machines_snapshot_at(rewind_op).unwrap();
+    let attempts = store.attempts.get();
+    drop(before);
+    let recovered =
+        consensus::VsrState::try_from(store.writes.borrow().last().unwrap().as_slice()).unwrap();
+    assert_eq!(recovered.offset_frontier, 30, "the collapse never landed");
+
+    let mut restarted = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
+    restarted
+        .restore_machines(rewound_snapshot.as_ref(), rewind_op)
+        .unwrap();
+    restarted
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    assert_eq!(restarted.peer_log().unwrap().applied(), None);
+    settle_partition_io(&mut restarted, &config).await;
+
+    assert_eq!(store.attempts.get(), attempts + 1);
+    assert_eq!(last_recorded_frontier(&store), PUBLISHED_END);
+    assert_eq!(last_recorded_reservation(&store), PUBLISHED_END);
+    assert_eq!(restarted.offset_frontier(), PUBLISHED_END);
+    assert_eq!(
+        restarted.peer_log().unwrap().applied().unwrap().floor,
+        Some(19)
+    );
+    assert_eq!(restarted.poll_visibility().1.offset, Some(19));
+}
+
+/// A checkpoint at a rewind, before a manifest of the successor that the
+/// superblock recorded, restarts below the record and above the rewound
+/// end, so the restart takes the durable frontier down to the rewound end.
+/// The replay of the successor's manifest can commit before that write
+/// lands, and the log follows it at once. The frontier then goes back up to
+/// the manifest, since a restart must not find the log past the record.
+#[compio::test]
+async fn given_a_replayed_manifest_past_a_restarted_rewind_when_the_collapse_lands_should_record_the_manifest()
+ {
+    let config = repair_config();
+    let store = Rc::new(RecordingSuperblock::default());
+    let mut before = shadow_with_store(solo_recording_partition(), &store, None);
+    before.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    let steps = deltas(None, &retired_past_the_cutover()).unwrap();
+    for (op, delta) in (1..).zip(&steps) {
+        commit(&mut before, op, delta);
+    }
+    settle_partition_io(&mut before, &config).await;
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = before
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    let rewind_op = u64::try_from(steps.len()).unwrap() + 1;
+    commit_requests(&mut before, rewind_op, &rewind.requests);
+    settle_partition_io(&mut before, &config).await;
+    let rewound_snapshot = before.machines_snapshot_at(rewind_op).unwrap();
+    let successor = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(None, &[(0, 9), (10, 19), (20, 24)]),
+    );
+    let next = deltas(before.committed_peer_manifest(), &successor).unwrap();
+    assert_eq!(next.len(), 1);
+    commit(&mut before, rewind_op + 1, &next[0]);
+    settle_partition_io(&mut before, &config).await;
+    assert_eq!(last_recorded_frontier(&store), 25);
+    drop(before);
+    let recovered =
+        consensus::VsrState::try_from(store.writes.borrow().last().unwrap().as_slice()).unwrap();
+
+    let mut restarted = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
+    restarted
+        .restore_machines(rewound_snapshot.as_ref(), rewind_op)
+        .unwrap();
+    restarted
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    commit(&mut restarted, rewind_op + 1, &next[0]);
+    assert_eq!(
+        restarted.peer_log().unwrap().applied().unwrap().floor,
+        Some(24)
+    );
+    settle_partition_io(&mut restarted, &config).await;
+
+    assert_eq!(last_recorded_frontier(&store), 25);
+    assert_eq!(restarted.offset_frontier(), 25);
+    assert_eq!(
+        restarted.peer_log().unwrap().applied().unwrap().floor,
+        Some(24)
+    );
+}
+
+/// A replay that commits a manifest below the recorded frontier without a
+/// rewind before it, as a checkpoint before several committed manifests
+/// replays them, keeps the frontier and waits for the manifest that reaches
+/// it, see `given_a_crash_after_the_peer_floor_write_when_replaying_should_withhold_the_partial_prefix`.
+#[compio::test]
+async fn given_a_lower_manifest_without_a_rewind_when_restarting_should_keep_the_recorded_frontier()
+{
+    let config = repair_config();
+    let store = Rc::new(RecordingSuperblock::default());
+    let mut before = shadow_with_store(solo_recording_partition(), &store, None);
+    before.follow_peer_log(ORIGIN_ROOT, PREFIX).unwrap();
+    let first = run_of(None, 0, 1);
+    commit(&mut before, 1, &deltas(None, &first).unwrap()[0]);
+    let first_snapshot = before.machines_snapshot_at(1).unwrap();
+    commit(
+        &mut before,
+        2,
+        &deltas(Some(&first), &run_of(None, 0, 3)).unwrap()[0],
+    );
+    settle_partition_io(&mut before, &config).await;
+    drop(before);
+    let recovered =
+        consensus::VsrState::try_from(store.writes.borrow().last().unwrap().as_slice()).unwrap();
+    assert_eq!(recovered.offset_frontier, 30);
+    let attempts = store.attempts.get();
+
+    let mut restarted = shadow_with_store(solo_recording_partition(), &store, Some(&recovered));
+    restarted
+        .restore_machines(first_snapshot.as_ref(), 1)
+        .unwrap();
+    restarted
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    settle_partition_io(&mut restarted, &config).await;
+
+    assert_eq!(store.attempts.get(), attempts);
+    assert_eq!(restarted.offset_frontier(), 30);
+    assert_eq!(restarted.peer_log().unwrap().applied(), None);
 }
 
 /// The successor has stored nothing past the segments it took yet, so its
@@ -1314,6 +1558,73 @@ fn given_rewinds_the_machine_refuses_when_applied_should_keep_the_successor_log(
     );
 }
 
+/// A rewind keeps the end that the committed log reached before it, which
+/// the snapshot carries ahead of the manifest until a manifest reaches that
+/// end again. A snapshot without it is the manifest alone, as before.
+#[test]
+fn given_a_committed_rewind_when_snapshotted_should_keep_the_end_before_it() {
+    let mut machine = PeerManifests::default();
+    commit_all(&mut machine, &retired_past_the_cutover());
+    let rewind = PeerManifestDelta {
+        prefix: PREFIX,
+        published_at: 1,
+        floor: Some(19),
+        trim_point: None,
+        segments_keyed_by_both_offsets: false,
+        kept: 2,
+        segments: Vec::new(),
+        writer_cluster_uid: SUCCESSOR_WRITER,
+        rewinds: true,
+    };
+    assert_eq!(machine.rewound_end(), None);
+    assert_eq!(apply(&mut machine, 10, &rewind), Applied::Changed);
+    assert_eq!(machine.rewound_end(), Some(30));
+    let mut snapshot = Vec::new();
+    machine.snapshot_into(&mut snapshot);
+    assert_eq!(snapshot.len(), machine.snapshot_size());
+    assert_eq!(
+        (
+            iggy_binary_protocol::REPLICA_WIRE_REVISION,
+            &snapshot[..8],
+            &snapshot[8..16],
+            &snapshot[16..24],
+        ),
+        (
+            29,
+            b"IGGYPMR1".as_slice(),
+            30_u64.to_le_bytes().as_slice(),
+            b"IGGYMAN2".as_slice()
+        )
+    );
+
+    let mut restored = PeerManifests::default();
+    restored.restore(&snapshot).unwrap();
+    assert_eq!(restored.applied(), machine.applied());
+    assert_eq!(restored.rewound_end(), Some(30));
+    assert!(restored.restore(&snapshot[..12]).is_err());
+    let mut not_above = snapshot.clone();
+    not_above[8..16].copy_from_slice(&20_u64.to_le_bytes());
+    assert!(PeerManifests::default().restore(&not_above).is_err());
+
+    let successor = written_by(
+        SUCCESSOR_WRITER,
+        manifest_of(None, &[(0, 9), (10, 19), (20, 24)]),
+    );
+    let short = &deltas(machine.applied(), &successor).unwrap()[0];
+    assert_eq!(apply(&mut machine, 11, short), Applied::Changed);
+    assert_eq!(machine.rewound_end(), Some(30), "25 is still below 30");
+    let past = &deltas(machine.applied(), &successor_manifest()).unwrap()[0];
+    assert_eq!(apply(&mut machine, 12, past), Applied::Changed);
+    assert_eq!(machine.rewound_end(), None, "35 reaches past 30");
+    let mut plain = Vec::new();
+    machine.snapshot_into(&mut plain);
+    assert_eq!(plain, machine.applied().unwrap().encode());
+    restored.restore(&plain).unwrap();
+    assert_eq!(restored.rewound_end(), None);
+    restored.reset();
+    assert_eq!((restored.applied(), restored.rewound_end()), (None, None));
+}
+
 /// The bytes, messages and segments that `partition` counts.
 fn counts(partition: &IggyPartition<IggyMessageBus>) -> (u64, u64, u32) {
     (
@@ -1339,8 +1650,8 @@ fn transfer_of(
 
 /// Install `transfer` at `commit_op` on `receiver`, whose offset files go
 /// under `directory`.
-async fn install(
-    receiver: &mut IggyPartition<IggyMessageBus>,
+async fn install<SB: SuperblockStore>(
+    receiver: &mut IggyPartition<IggyMessageBus, SB>,
     directory: &tempfile::TempDir,
     commit_op: u64,
     transfer: &crate::state_transfer::ConsumerOffsetsWire,
@@ -1439,6 +1750,54 @@ async fn given_a_replica_that_missed_a_rewind_when_the_transfer_shows_it_should_
     assert_eq!(lagging.offset_frontier(), 20);
 }
 
+/// A replica with a superblock that missed a rewind records the frontier
+/// and reservation of the install in the last superblock write of the
+/// install, which the earlier writes of an install never lower. A restart
+/// from that record follows the installed manifest without another write.
+#[compio::test]
+async fn given_a_superblock_that_missed_a_rewind_when_installing_should_record_the_lower_frontier()
+{
+    let store = Rc::new(RecordingSuperblock::default());
+    let (directory, mut lagging) = unattached_with_superblock(&store, &recorded_state(30, 30));
+    lagging
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    for (op, delta) in (1..).zip(&deltas(None, &retired_past_the_cutover()).unwrap()) {
+        commit(&mut lagging, op, delta);
+    }
+    assert_eq!((lagging.offset_frontier(), store.attempts.get()), (30, 0));
+    let (_source_directory, mut source) = committed_follower(&retired_past_the_cutover());
+    let taken = written_by(SUCCESSOR_WRITER, manifest_of(None, &[(0, 9), (10, 19)]));
+    let rewind = source
+        .peer_rewind_requests(&taken, PUBLISHED_END, 1)
+        .unwrap()
+        .unwrap();
+    commit_requests(&mut source, 10, &rewind.requests);
+
+    install(&mut lagging, &directory, 10, &transfer_of(&source, 10))
+        .await
+        .unwrap();
+
+    assert_eq!(last_recorded_frontier(&store), PUBLISHED_END);
+    assert_eq!(last_recorded_reservation(&store), PUBLISHED_END);
+    assert_eq!(lagging.offset_frontier(), PUBLISHED_END);
+    assert_eq!(log_shape(&lagging), log_shape(&source));
+    let installed = lagging.machines_snapshot_at(10).unwrap();
+    let attempts = store.attempts.get();
+    drop(lagging);
+
+    let recovered =
+        consensus::VsrState::try_from(store.writes.borrow().last().unwrap().as_slice()).unwrap();
+    let (_restarted_directory, mut restarted) = unattached_with_superblock(&store, &recovered);
+    restarted.restore_machines(installed.as_ref(), 10).unwrap();
+    restarted
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+    assert_eq!(store.attempts.get(), attempts);
+    assert_eq!(restarted.offset_frontier(), PUBLISHED_END);
+    assert_eq!(log_shape(&restarted), log_shape(&source));
+}
+
 /// A lower frontier stays refused when the transfer does not show a rewind:
 /// one no newer than what the replica's machines applied, and one whose
 /// frontier is not where its peer manifest ends.
@@ -1487,7 +1846,7 @@ async fn given_a_lower_frontier_that_no_rewind_explains_when_installed_should_re
 /// The offsets that consumers committed while the retired writer's log
 /// reached 29 stay above the frontier of 20 that the rewind left, on every
 /// replica that applied it. A replica that installs the transfer keeps them
-/// too, so it skips what the others skip.
+/// too, so it skips what the others skip, and clamps one past 29 to 29.
 #[compio::test]
 async fn given_offsets_past_a_rewound_frontier_when_installed_should_keep_them() {
     let (directory, mut receiver) = committed_follower(&manifest_of(None, &[(0, 9)]));
@@ -1499,7 +1858,7 @@ async fn given_offsets_past_a_rewound_frontier_when_installed_should_keep_them()
         .unwrap();
     commit_requests(&mut source, 10, &rewind.requests);
     let transfer = crate::state_transfer::ConsumerOffsetsWire {
-        consumers: vec![(1, 29), (2, 15)],
+        consumers: vec![(1, 29), (2, 15), (4, 31)],
         groups: vec![(3, 29)],
         ..transfer_of(&source, 10)
     };
@@ -1515,7 +1874,10 @@ async fn given_offsets_past_a_rewound_frontier_when_installed_should_keep_them()
             .get(&id)
             .map(|offset| offset.offset.load(Ordering::Relaxed))
     };
-    assert_eq!((committed(1), committed(2)), (Some(29), Some(15)));
+    assert_eq!(
+        (committed(1), committed(2), committed(4)),
+        (Some(29), Some(15), Some(29))
+    );
     assert_eq!(
         receiver
             .consumer_group_offsets
@@ -1530,7 +1892,8 @@ async fn given_offsets_past_a_rewound_frontier_when_installed_should_keep_them()
 /// the WAL is replayed. A shadow that committed a rewind from 29 to the
 /// successor's 19 holds offsets that its consumers committed up to 29, as
 /// every replica that applied the rewind does, so a restart keeps them
-/// rather than lower them below what the other replicas skip.
+/// rather than lower them below what the other replicas skip. One past 29,
+/// which no consumer could have committed, still comes down to 29.
 #[compio::test]
 async fn given_offsets_past_a_rewound_frontier_when_a_restart_clamps_the_offsets_should_keep_them()
 {
@@ -1543,10 +1906,11 @@ async fn given_offsets_past_a_rewound_frontier_when_a_restart_clamps_the_offsets
     commit_requests(&mut shadow, 10, &rewind.requests);
     assert_eq!(shadow.offset_frontier(), PUBLISHED_END);
     let mut files = Vec::new();
-    for (kind, name, id, offset) in [
-        (ConsumerKind::Consumer, "consumers", 1_u32, 29),
-        (ConsumerKind::Consumer, "consumers", 2, 15),
-        (ConsumerKind::ConsumerGroup, "groups", 3, 29),
+    for (kind, name, id, offset, kept) in [
+        (ConsumerKind::Consumer, "consumers", 1_u32, 29, 29),
+        (ConsumerKind::Consumer, "consumers", 2, 15, 15),
+        (ConsumerKind::ConsumerGroup, "groups", 3, 29, 29),
+        (ConsumerKind::Consumer, "consumers", 4, 31, 29),
     ] {
         let dir = directory.path().join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1564,7 +1928,7 @@ async fn given_offsets_past_a_rewound_frontier_when_a_restart_clamps_the_offsets
                 .insert(ConsumerGroupId(key), stored)
         };
         assert!(replaced.is_none());
-        files.push((path, offset));
+        files.push((path, kept));
     }
 
     crate::partition_storage::clamp_consumer_offsets(&shadow, shadow.namespace())
@@ -1578,7 +1942,10 @@ async fn given_offsets_past_a_rewound_frontier_when_a_restart_clamps_the_offsets
             .get(&id)
             .map(|offset| offset.offset.load(Ordering::Relaxed))
     };
-    assert_eq!((consumer(1), consumer(2)), (Some(29), Some(15)));
+    assert_eq!(
+        (consumer(1), consumer(2), consumer(4)),
+        (Some(29), Some(15), Some(29))
+    );
     assert_eq!(
         shadow
             .consumer_group_offsets

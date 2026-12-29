@@ -2303,6 +2303,10 @@ pub(crate) struct PendingInstall {
     established: InstallFrontier,
     /// The original rollback snapshot exists until its retirement is accepted.
     backup_ready: bool,
+    /// Whether the offer ends below this replica's frontier, as a rewind of
+    /// the peer log that the replica missed leaves it. The final frontier
+    /// write then lowers the durable frontier to the installed one.
+    rewinds_peer: bool,
 }
 
 #[derive(Clone, Copy, Default)]

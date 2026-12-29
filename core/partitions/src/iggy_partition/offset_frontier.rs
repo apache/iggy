@@ -147,6 +147,50 @@ where
         false
     }
 
+    /// [`Self::peer_manifest_ready`] for a committed rewind of the peer log,
+    /// whose floor is below what this replica published. The durable
+    /// frontier comes down to the rewound one before the log does: a
+    /// restart then replays the rewind above the durable frontier instead of
+    /// refusing it, and a reservation above it would seed the counter past
+    /// offsets that the successor's segments take again.
+    pub(crate) fn peer_rewind_ready(&self, floor: Option<u64>) -> bool {
+        let frontier = floor.map_or(0, |offset| offset.saturating_add(1));
+        if self.superblock.is_none() || self.durable_offset_frontier.get() == frontier {
+            return true;
+        }
+        // As for an advance, a committed command has no caller to retry it.
+        self.queue_superblock_intent(Self::peer_rewind_intent(frontier));
+        false
+    }
+
+    /// Whether this replica's frontier stands above the end of a peer
+    /// manifest with `floor` that a committed rewind lowered, as a restart
+    /// between the commit of the rewind and the write of its collapse leaves
+    /// it, and the restart after that write until the log follows. The peer
+    /// log then holds nothing to compare the manifest with, and the machine's
+    /// end before the rewind tells the rewind from an older manifest that a
+    /// replay commits again, which [`Self::peer_manifest_ready`] refuses.
+    pub(crate) fn frontier_awaits_peer_rewind(&self, floor: Option<u64>) -> bool {
+        let frontier = floor.map_or(0, |offset| offset.saturating_add(1));
+        let local = self
+            .offset_frontier()
+            .max(self.durable_offset_frontier.get());
+        local > frontier
+            && self
+                .state_machines
+                .peer_rewound_end()
+                .is_some_and(|rewound| local <= rewound)
+    }
+
+    /// The superblock write that takes the durable frontier and reservation
+    /// to `frontier`, the end of a rewound peer log.
+    pub(crate) const fn peer_rewind_intent(frontier: u64) -> SuperblockIntent {
+        SuperblockIntent::Collapse {
+            frontier,
+            reserved: frontier,
+        }
+    }
+
     fn queue_superblock_intent(&self, intent: SuperblockIntent) {
         if self
             .superblock_running
@@ -197,7 +241,7 @@ where
 
     pub(crate) fn capture_isolated_install_frontier(
         &self,
-        frontier: u64,
+        intent: SuperblockIntent,
     ) -> Result<Option<crate::state_transfer::InlineInstallJob>, ()> {
         let Some(superblock) = self.superblock.as_ref() else {
             return Ok(None);
@@ -211,7 +255,7 @@ where
         Ok(Some((superblock.start_install)(
             Rc::clone(&superblock.store),
             Rc::clone(&self.superblock_lock),
-            self.superblock_state(SuperblockIntent::Install(frontier)),
+            self.superblock_state(intent),
         )))
     }
 
@@ -577,6 +621,15 @@ where
     pub(crate) fn offset_frontier_with_peer_manifest(&self) -> u64 {
         self.offset_frontier()
             .max(self.state_machines.peer_manifest_end().unwrap_or(0))
+    }
+
+    /// [`Self::offset_frontier_with_peer_manifest`], or the end of a shadow's
+    /// peer log before a rewind lowered it, which bounds the offsets that its
+    /// consumers committed, see
+    /// [`crate::state_machine::StateMachines::peer_offset_space_end`].
+    pub(crate) fn offset_space_with_peer_manifest(&self) -> u64 {
+        self.offset_frontier()
+            .max(self.state_machines.peer_offset_space_end().unwrap_or(0))
     }
 
     /// [`Self::offset_frontier`] as it stood once every op below `op` was
