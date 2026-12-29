@@ -232,6 +232,7 @@ fn given_a_retained_voter_whose_wal_certifies_a_source_view_above_the_target_whe
         "node {retained} must rejoin the first view of the target under node {designated}"
     );
 
+    await_normal_metadata(&mut moving);
     // Without the designated primary, the target needs the restarted voter.
     moving.sim.replica_crash(designated);
     moving.send_until_acked();
@@ -253,6 +254,21 @@ fn given_a_retained_voter_whose_wal_certifies_a_source_view_above_the_target_whe
     for node in [retained, incoming] {
         assert_serves_every_ack(&mut moving, node);
     }
+}
+
+/// Step until the metadata of every node runs normally. A restarted node
+/// that led metadata recovers only from the view that the other nodes elect
+/// meanwhile, and a crash before that election ends leaves metadata no
+/// view-change quorum.
+fn await_normal_metadata(moving: &mut Moving) {
+    step_until(moving, "metadata never elected a primary", |moving| {
+        (0..moving.sim.replica_count).all(|node| {
+            moving
+                .sim
+                .metadata_consensus(usize::from(node))
+                .is_some_and(|consensus| consensus.status() == Status::Normal)
+        })
+    });
 }
 
 /// A move from three source copies to the first two of them and an idle
@@ -382,13 +398,11 @@ fn source_links_except(source: &[u8], open: &[(u8, u8)]) -> Vec<(u8, u8)> {
 fn durable_certificate(moving: &Moving, node: u8) -> Option<u32> {
     let replica = &moving.sim.replicas[usize::from(node)];
     let incarnation = replica.partition_superblocks.borrow()[&moving.namespace].0;
-    let group = moving.namespace.inner();
-    let path = PathBuf::from(format!(
-        "/partition-{group}-{incarnation}/prepares-{incarnation}"
-    ));
+    let path = PathBuf::from(replica.partition_path(moving.namespace))
+        .join(format!("prepares-{incarnation}"));
     let (wal, _) = block_on(PartitionPersistence::open_with_storage(
         &path,
-        group,
+        moving.namespace.inner(),
         incarnation,
         replica.partition_storage.fork(),
     ))
