@@ -392,8 +392,6 @@ where
             Some(state) if state.grant == grant => state,
             slot => slot.insert(Box::new(FloorRepair::new(grant))),
         };
-        // A job starts only once none of them waits for its record.
-        state.raises.clear();
         let scope = TierScope::new();
         let token = scope.token();
         state.running = Some(RunningRepair {
@@ -494,15 +492,11 @@ where
                 }
             }
         }
-        if let Some(state) = chain.floor_repair.as_deref_mut() {
-            if refused {
-                state.back_off();
-            }
-            state.raises.extend(
-                raised
-                    .iter()
-                    .map(|(record, max_timestamp)| (record.start_offset, *max_timestamp)),
-            );
+        if refused && let Some(state) = chain.floor_repair.as_deref_mut() {
+            state.back_off();
+        }
+        for (record, max_timestamp) in &raised {
+            chain.note_stored_max_timestamp(record, *max_timestamp);
         }
         if let Some(Unanswered {
             start_offset,
@@ -617,10 +611,6 @@ pub struct FloorRepair {
     /// by each such job at the same floor up to
     /// [`FLOOR_REPAIR_RETRY_PASSES_MAX`].
     backoff: u32,
-    /// The segments the store holds as recorded but with a larger largest
-    /// timestamp, by start offset, each with the store's. The chain records
-    /// it before the next job asks the store again.
-    raises: BTreeMap<u64, u64>,
     /// The start offset of the last segment the last job asked the store
     /// about: the last one it picked, or the one whose HEAD went unanswered
     /// and stopped it. The next job starts after it and wraps around to the
@@ -660,17 +650,8 @@ impl FloorRepair {
             refused: BTreeMap::new(),
             passes: 0,
             backoff: FLOOR_REPAIR_RETRY_PASSES_MIN,
-            raises: BTreeMap::new(),
             resume_after: None,
         }
-    }
-
-    /// The start offset and the larger largest timestamp of each segment
-    /// whose record waits to take the store's, in offset order.
-    pub(crate) fn raises(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.raises
-            .iter()
-            .map(|(start_offset, max_timestamp)| (*start_offset, *max_timestamp))
     }
 
     /// Whether the store refused the segment starting at `start_offset` at

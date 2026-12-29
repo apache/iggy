@@ -1009,7 +1009,7 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
             created_revision: created_revision + 1,
             attempt,
             record,
-            outcome: Ok(Ok(())),
+            outcome: Ok(Ok(partitions::StoredSegment::default())),
         })
         .await;
     assert_eq!(locations(&owner), [SegmentLocation::Local; 3]);
@@ -1021,7 +1021,7 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
             created_revision,
             attempt,
             record,
-            outcome: Ok(Ok(())),
+            outcome: Ok(Ok(partitions::StoredSegment::default())),
         })
         .await;
     assert_eq!(locations(&owner)[0], SegmentLocation::Uploaded);
@@ -1082,7 +1082,7 @@ async fn given_an_undelivered_result_when_a_timed_pass_settles_it_should_send_it
                 created_revision: partition.created_revision(),
                 attempt: partition.segment_upload_attempt().unwrap(),
                 record: partition.sealed_segment_record(0).unwrap(),
-                outcome: Ok(Ok(())),
+                outcome: Ok(Ok(partitions::StoredSegment::default())),
             });
 
         owner.request_upload_segments(namespace());

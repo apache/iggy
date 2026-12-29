@@ -155,7 +155,8 @@ mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
     ExecutorUploader, MEMORY_PIECE_LEN, SegmentUpload, SegmentUploadAttempt, SegmentUploader,
-    StartedSegmentUpload, UploadError, UploadOutcome, UploadPace, memory_body, upload_segment,
+    StartedSegmentUpload, StoredSegment, UploadError, UploadOutcome, UploadPace, memory_body,
+    upload_segment,
 };
 mod segment_verify;
 pub use segment_verify::{

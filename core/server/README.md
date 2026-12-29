@@ -841,7 +841,10 @@ leaves the disk as the topic's local retention says. Only the largest timestamp
 in the metadata may differ. When the store's is the larger one, the replica
 first records it in its chain and on the segment, and a later job checks the
 segment again when its turn comes, so the segment never leaves the disk with
-a largest timestamp below its newest message's. A segment that the store lacks, or holds
+a largest timestamp below its newest message's. A primary whose upload finds
+the segment already in the store with a larger largest timestamp records it
+the same way before it sends the floor advance, so its own record carries it
+before the advance lets the segment leave the disk. A segment that the store lacks, or holds
 otherwise, is logged as a warning and stays on disk. No node uploads a
 segment at or below the floor again, so for it to leave the disk an operator
 has to put back its `.log` with the segment metadata it was uploaded with,

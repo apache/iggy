@@ -874,6 +874,28 @@ pub(crate) struct SegmentChain {
     /// that wait for a proof, see [`Self::unconfirmed_through`]. `None` until
     /// its first job.
     pub(crate) floor_repair: Option<Box<FloorRepair>>,
+    /// The larger largest timestamp the store holds a sealed segment with, by
+    /// start offset, until a record of the segment carries it. Boot can
+    /// recover a smaller one for the same bytes, and a segment that leaves
+    /// the disk keeps only its record, so the record takes the store's first.
+    raises: BTreeMap<u64, StoredMaxTimestamp>,
+}
+
+/// The largest timestamp the store holds the bytes of a sealed segment with,
+/// see [`SegmentChain::note_stored_max_timestamp`].
+#[derive(Debug, Clone, Copy)]
+struct StoredMaxTimestamp {
+    /// The hash of the bytes the store holds, which the record must carry.
+    hash: [u8; SEGMENT_HASH_SIZE],
+    max_timestamp: u64,
+}
+
+impl StoredMaxTimestamp {
+    /// Whether `record` describes the stored bytes with a smaller largest
+    /// timestamp.
+    fn raises(&self, record: &SegmentRecord) -> bool {
+        record.hash == self.hash && record.max_timestamp < self.max_timestamp
+    }
 }
 
 /// A record the rotation job appends before it creates the next segment, so the
@@ -1134,6 +1156,7 @@ impl SegmentChain {
             trim_point: chain.trim_point,
             digest,
             floor_repair: None,
+            raises: BTreeMap::new(),
         };
         let mut diverged = Vec::new();
         for (up_to, hash) in advances {
@@ -1423,34 +1446,57 @@ impl SegmentChain {
                 .is_none()
     }
 
+    /// Have the record of the sealed segment in `record` take
+    /// `max_timestamp`, the largest timestamp the store holds its bytes with,
+    /// when it is larger than the recorded one. [`Self::pending_raise`]
+    /// offers the new record until it is durable, as long as the latest
+    /// record still describes those bytes.
+    pub(crate) fn note_stored_max_timestamp(&mut self, record: &SegmentRecord, max_timestamp: u64) {
+        let stored = StoredMaxTimestamp {
+            hash: record.hash,
+            max_timestamp,
+        };
+        let raise = self.raises.entry(record.start_offset).or_insert(stored);
+        if raise.hash != stored.hash || raise.max_timestamp < stored.max_timestamp {
+            *raise = stored;
+        }
+    }
+
+    /// The next record that gives a sealed segment the larger largest
+    /// timestamp the store holds it with, see
+    /// [`Self::note_stored_max_timestamp`].
+    pub(crate) fn pending_raise(&self) -> Option<ChainAppend> {
+        self.raises
+            .iter()
+            .find_map(|(start_offset, raise)| self.raise_max_timestamp(*start_offset, raise))
+    }
+
+    /// Whether the record of the sealed segment starting at `start_offset`
+    /// waits to take a larger largest timestamp from the store.
+    pub(crate) fn awaits_raise(&self, start_offset: u64) -> bool {
+        self.raises
+            .get(&start_offset)
+            .is_some_and(|raise| self.raise_max_timestamp(start_offset, raise).is_some())
+    }
+
     /// The record that gives the sealed segment starting at `start_offset`
-    /// the larger `max_timestamp` the store holds it with, `None` when its
-    /// latest record holds one at least as large, or it left the disk.
-    pub(crate) fn raise_max_timestamp(
+    /// the larger largest timestamp `raise` holds, `None` when its latest
+    /// record holds one at least as large or other bytes, or it left the
+    /// disk.
+    fn raise_max_timestamp(
         &self,
         start_offset: u64,
-        max_timestamp: u64,
+        raise: &StoredMaxTimestamp,
     ) -> Option<ChainAppend> {
         let record = self
             .sealed
             .get(&start_offset)
-            .filter(|record| record.max_timestamp < max_timestamp)
+            .filter(|record| raise.raises(record))
             .filter(|_| !self.remote.contains(&start_offset))?;
         Some(self.append(ChainRecord::Sealed(SegmentRecord {
-            max_timestamp,
+            max_timestamp: raise.max_timestamp,
             ..*record
         })))
-    }
-
-    /// The next record the floor repair waits for before it asks the store
-    /// again, see [`FloorRepair::raises`].
-    pub(crate) fn pending_raise(&self) -> Option<ChainAppend> {
-        self.floor_repair
-            .as_deref()?
-            .raises()
-            .find_map(|(start_offset, max_timestamp)| {
-                self.raise_max_timestamp(start_offset, max_timestamp)
-            })
     }
 
     /// The sealed segments from `start_offset` on whose hash a floor advance
@@ -1586,12 +1632,20 @@ impl SegmentChain {
                 if !self.confirmed.contains(&start_offset) && !self.remote.contains(&start_offset) {
                     let _: bool = self.unconfirmed.insert(start_offset);
                 }
+                if self
+                    .raises
+                    .get(&start_offset)
+                    .is_some_and(|raise| !raise.raises(segment))
+                {
+                    let _: Option<StoredMaxTimestamp> = self.raises.remove(&start_offset);
+                }
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Remote(segment) => {
                 let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
                 let _: bool = self.remote.insert(segment.start_offset);
                 let _: bool = self.unconfirmed.remove(&segment.start_offset);
+                let _: Option<StoredMaxTimestamp> = self.raises.remove(&segment.start_offset);
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Advanced(advance) => {
@@ -1619,6 +1673,7 @@ impl SegmentChain {
             remote,
             confirmed,
             unconfirmed,
+            raises,
             advances,
             ..
         } = self;
@@ -1628,6 +1683,7 @@ impl SegmentChain {
                 let _: bool = remote.remove(start_offset);
                 let _: bool = confirmed.remove(start_offset);
                 let _: bool = unconfirmed.remove(start_offset);
+                let _: Option<StoredMaxTimestamp> = raises.remove(start_offset);
             }
             kept
         });

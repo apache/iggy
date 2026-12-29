@@ -666,7 +666,11 @@ async fn given_a_gap_front_left_without_a_trim_point_when_its_segment_is_stored_
 /// The advance a primary sends once the store holds its next segment.
 fn stored_advance(partition: &mut IggyPartition<IggyMessageBus>) -> Option<AdvanceTieredFloor> {
     let (upload, _scope, attempt) = partition.begin_segment_upload()?;
-    partition.finish_segment_upload(attempt, &upload.record, &Ok(Ok(())))
+    partition.finish_segment_upload(
+        attempt,
+        &upload.record,
+        &Ok(Ok(crate::StoredSegment::default())),
+    )
 }
 
 #[compio::test]

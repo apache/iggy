@@ -392,7 +392,11 @@ async fn given_an_uncommitted_trim_point_when_the_primary_would_upload_should_wa
     assert_eq!(upload.record, waiting);
 
     let advance = partition
-        .finish_segment_upload(attempt, &upload.record, &Ok(Ok(())))
+        .finish_segment_upload(
+            attempt,
+            &upload.record,
+            &Ok(Ok(crate::StoredSegment::default())),
+        )
         .unwrap();
     assert_eq!(
         advance,
@@ -461,7 +465,11 @@ async fn given_a_floor_past_the_trim_point_when_the_primary_would_upload_should_
     assert_eq!(partition.trim_point_to_commit(None), None);
     let (upload, _scope, attempt) = partition.begin_segment_upload().unwrap();
     let advance = partition
-        .finish_segment_upload(attempt, &upload.record, &Ok(Ok(())))
+        .finish_segment_upload(
+            attempt,
+            &upload.record,
+            &Ok(Ok(crate::StoredSegment::default())),
+        )
         .unwrap();
     assert_eq!(advance.start, stored.end_offset + 1);
 }

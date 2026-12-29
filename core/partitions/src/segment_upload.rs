@@ -142,7 +142,28 @@ impl UploadError {
 
 /// What an upload ended as: the job's own result, or a cancellation before it
 /// finished.
-pub type UploadOutcome = Result<Result<(), UploadError>, TierJobCancelled>;
+pub type UploadOutcome = Result<Result<StoredSegment, UploadError>, TierJobCancelled>;
+
+/// What an upload that stored its segment learned of the store's copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredSegment {
+    /// The largest timestamp the store held the `.log` with already, when it
+    /// is larger than the one the record holds. Two replicas can recover
+    /// other ones for the same bytes, and the larger one is the newest
+    /// message's.
+    pub larger_max_timestamp: Option<u64>,
+}
+
+impl StoredSegment {
+    /// What the `.log` the store holds with `held` tells about the segment
+    /// of `record`.
+    fn of(held: &SegmentMetadata, record: &SegmentRecord) -> Self {
+        Self {
+            larger_max_timestamp: (held.max_timestamp > record.max_timestamp)
+                .then_some(held.max_timestamp),
+        }
+    }
+}
 
 /// Runs the uploads of a shard, behind a pointer, so the shard does not carry
 /// the executor's type.
@@ -227,7 +248,7 @@ pub async fn upload_segment<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     upload: &SegmentUpload,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     upload_segment_at(
         store,
         &WalStorage::new(upload.disk_io),
@@ -244,7 +265,7 @@ async fn upload_segment_at<S: ObjectStore>(
     layout: &KeyLayout,
     upload: &SegmentUpload,
     pace: Option<Rc<dyn UploadPace>>,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     let key = |object| {
         layout.segment_key(&SegmentKey {
             prefix: upload.prefix,
@@ -271,7 +292,9 @@ async fn upload_segment_at<S: ObjectStore>(
 /// which two replicas can recover otherwise for the same bytes. Sparse
 /// indexes may differ between replicas, so a whole index may be reused when
 /// its metadata identifies that same log. A legacy or stale index is replaced
-/// by a checked one that carries the metadata of the stored log.
+/// by a checked one that carries the metadata of the stored log. A stored
+/// log with a larger largest timestamp than the record's is reported in the
+/// returned [`StoredSegment`].
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -284,7 +307,7 @@ pub async fn upload_segment_under<S: ObjectStore>(
     log_key: String,
     index_key: &str,
     pace: Option<Rc<dyn UploadPace>>,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     let record = &upload.record;
     let index = storage
         .open(Path::new(&upload.index_path), OpenMode::Read)
@@ -365,6 +388,7 @@ pub async fn store_segment<S: ObjectStore>(
         Ok((index.await.map_err(UploadError::Store)?, index_crc32c))
     })
     .await
+    .map(drop)
 }
 
 async fn store_with_index<S: ObjectStore>(
@@ -373,7 +397,7 @@ async fn store_with_index<S: ObjectStore>(
     log: LogPut<impl Future<Output = Result<PutBody, ObjectStoreError>>>,
     index_key: &str,
     index: impl Future<Output = Result<(PutBody, u32), UploadError>>,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     let LogPut {
         key: log_key,
         body: log,
@@ -466,7 +490,8 @@ async fn store_with_index<S: ObjectStore>(
 
     // A delayed index put can commit after retention deleted its log. It
     // leaves a hint that a later uploader can replace, but earns no advance.
-    confirm_log(store, &log_key, record).await.map(drop)
+    let held = confirm_log(store, &log_key, record).await?;
+    Ok(StoredSegment::of(&held, record))
 }
 
 /// The metadata of the `.log` under `key`, when it is the object `record`

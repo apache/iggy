@@ -153,6 +153,12 @@ where
     /// replica is still the primary that started the upload, with every
     /// command committed before its view started applied.
     ///
+    /// A store that held the segment already with a larger largest timestamp
+    /// holds the newest message's. Every replica evicts the segment once the
+    /// advance applies, and keeps only its record, so the advance waits until
+    /// this replica's chain and segment carry the store's value:
+    /// [`Self::pending_floor_advance`] offers it from then on.
+    ///
     /// The result of an attempt other than the one in flight changes nothing.
     /// A failure leaves the segment local, so a later scan offers it again. A
     /// failure that no retry changes is reported: the segment and everything
@@ -187,8 +193,13 @@ where
             return None;
         }
         match outcome {
-            Ok(Ok(())) if self.state_machines_current() => self.note_segment_uploaded(record),
-            Ok(Ok(())) | Err(_) => None,
+            Ok(Ok(stored)) if self.state_machines_current() => {
+                if let Some(max_timestamp) = stored.larger_max_timestamp {
+                    self.record_stored_max_timestamp(record, max_timestamp);
+                }
+                self.note_segment_uploaded(record)
+            }
+            Ok(Ok(_)) | Err(_) => None,
             Ok(Err(failure)) => {
                 if failure.is_transient() {
                     warn!(
@@ -209,6 +220,24 @@ where
                 }
                 None
             }
+        }
+    }
+
+    /// Have the tiering lane record `max_timestamp`, the larger largest
+    /// timestamp the store holds the segment of `record` with, which holds
+    /// back its advance until then.
+    fn record_stored_max_timestamp(
+        &mut self,
+        record: &crate::segment_chain::SegmentRecord,
+        max_timestamp: u64,
+    ) {
+        let Some(chain) = self.segment_chain.as_mut() else {
+            return;
+        };
+        chain.note_stored_max_timestamp(record, max_timestamp);
+        if let Some(prefix) = self.object_prefix() {
+            self.request_tiering(prefix);
+            self.notify_io();
         }
     }
 
@@ -670,7 +699,8 @@ where
     /// the advance that tells every replica the store holds it.
     ///
     /// `None` when `floor_advance_over` builds none: an older segment above
-    /// the floor still owes its advance, or the advance would reach over
+    /// the floor still owes its advance, the record waits to take a larger
+    /// largest timestamp from the store, or the advance would reach over
     /// offsets that this replica removed and nothing committed as deleted.
     /// The segment counts as uploaded either way, and
     /// [`Self::pending_floor_advance`] offers its advance once it can be sent.
@@ -755,6 +785,9 @@ where
     /// `None` unless `record` is the oldest sealed segment above the floor
     /// that holds messages. The advance carries the hash of that one segment,
     /// so one that also covered an earlier segment would leave it unconfirmed.
+    /// `None` too while the chain waits to record a larger largest timestamp
+    /// that the store holds the segment with: once the advance applies, every
+    /// replica may evict the segment and keep only its record.
     ///
     /// The offsets it covers below the segment hold no message on this
     /// replica. The store holds none below this replica's first
@@ -775,6 +808,10 @@ where
         if self
             .oldest_sealed_segment_above_floor()
             .is_none_or(|segment| segment.start_offset != record.start_offset)
+            || self
+                .segment_chain
+                .as_ref()
+                .is_some_and(|chain| chain.awaits_raise(record.start_offset))
         {
             return None;
         }

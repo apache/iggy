@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, reboot, reboot_with, tiered_partition_on_disk};
+use super::eviction::{
+    KEEP_NOTHING, chain_records, evict, reboot, reboot_with, tiered_partition_on_disk,
+};
 use super::floor_eviction::apply;
 use super::linked_append::hand_over;
 use super::migration_import::{client_send, commit_all, fence_import, import_partition};
@@ -27,7 +29,7 @@ use crate::state_transfer::ChunkHasher;
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
 use crate::{
     Divergence, ExecutorUploader, LinkedGap, LocalEnvelope, SegmentLocation, SegmentUpload,
-    SegmentUploader, UploadDemand, UploadError, UploadPace, upload_segment,
+    SegmentUploader, StoredSegment, UploadDemand, UploadError, UploadPace, upload_segment,
 };
 use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
@@ -65,7 +67,7 @@ async fn put(store: &MemoryStore, key: &str, bytes: Vec<u8>) {
         .unwrap();
 }
 
-async fn upload(store: &MemoryStore, upload: &SegmentUpload) -> Result<(), UploadError> {
+async fn upload(store: &MemoryStore, upload: &SegmentUpload) -> Result<StoredSegment, UploadError> {
     upload_segment(store, &layout(), upload).await
 }
 
@@ -683,7 +685,12 @@ async fn given_a_primary_when_uploads_run_should_keep_one_in_flight_and_yield_ea
     let outcome = uploader
         .upload(first.clone(), scope, partition.storage())
         .await;
-    assert!(matches!(outcome, Ok(Ok(()))));
+    assert!(matches!(
+        outcome,
+        Ok(Ok(StoredSegment {
+            larger_max_timestamp: None
+        }))
+    ));
 
     let advance = partition
         .finish_segment_upload(attempt, &first.record, &outcome)
@@ -736,7 +743,7 @@ async fn given_a_cancelled_upload_when_its_result_arrives_should_not_advance() {
 
     assert!(scope.is_cancelled());
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
@@ -765,7 +772,7 @@ async fn given_a_replica_that_lost_primacy_when_scanned_should_cancel_its_upload
         "the scan stops the demoted replica's job"
     );
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
@@ -781,7 +788,7 @@ async fn given_an_upload_that_ends_after_primacy_moved_when_it_finishes_should_n
 
     // No scan ran in between, so the result is still the awaited one.
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
@@ -904,7 +911,7 @@ async fn given_a_primary_behind_its_view_start_when_its_upload_finishes_should_n
     .await;
 
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
@@ -921,7 +928,7 @@ async fn given_a_stored_upload_when_its_primary_leads_again_behind_the_view_star
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     let (first, _scope, attempt) = partition.begin_segment_upload().unwrap();
     let lost = partition
-        .finish_segment_upload(attempt, &first.record, &Ok(Ok(())))
+        .finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default())))
         .unwrap();
     Box::pin(lead_behind_view_start(&mut partition, lost)).await;
 
@@ -958,7 +965,7 @@ async fn given_a_replaced_upload_when_the_cancelled_one_finishes_should_leave_th
     assert_ne!(replacement, cancelled);
     assert!(cancelled_scope.is_cancelled());
 
-    for late in [Err(TierJobCancelled), Ok(Ok(()))] {
+    for late in [Err(TierJobCancelled), Ok(Ok(StoredSegment::default()))] {
         assert_eq!(
             partition.finish_segment_upload(cancelled, &first.record, &late),
             None
@@ -969,7 +976,11 @@ async fn given_a_replaced_upload_when_the_cancelled_one_finishes_should_leave_th
     }
 
     let advance = partition
-        .finish_segment_upload(replacement, &again.record, &Ok(Ok(())))
+        .finish_segment_upload(
+            replacement,
+            &again.record,
+            &Ok(Ok(StoredSegment::default())),
+        )
         .unwrap();
     assert_eq!((advance.start, advance.up_to), (0, 1));
 }
@@ -1219,7 +1230,12 @@ async fn given_an_upload_when_submitted_should_name_the_upload_class_and_the_seg
 
     let outcome = uploader.upload(first, scope, partition.storage()).await;
 
-    assert!(matches!(outcome, Ok(Ok(()))));
+    assert!(matches!(
+        outcome,
+        Ok(Ok(StoredSegment {
+            larger_max_timestamp: None
+        }))
+    ));
     assert_eq!(
         uploader.executor().requests.take(),
         [(iggy_object_store::TierJobClass::Upload, size)]
@@ -1268,7 +1284,15 @@ async fn given_a_pace_when_uploading_should_ask_it_for_each_byte_of_the_log_once
         .upload(next.clone(), scope, partition.storage())
         .await;
 
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(StoredSegment {
+                larger_max_timestamp: None
+            }))
+        ),
+        "{outcome:?}"
+    );
     let asked = pace.asked.take();
     assert!(asked.len() > 1, "the log takes several reads");
     assert_eq!(asked.iter().sum::<u64>(), next.record.size);
@@ -1299,7 +1323,15 @@ async fn given_direct_io_and_a_pace_when_uploading_should_pace_each_read_and_cac
         .upload(next.clone(), scope, partition.storage())
         .await;
 
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(StoredSegment {
+                larger_max_timestamp: None
+            }))
+        ),
+        "{outcome:?}"
+    );
     let asked = pace.asked.take();
     assert!(asked.len() > 1, "the log takes several reads");
     assert_eq!(asked.iter().sum::<u64>(), next.record.size);
@@ -1705,7 +1737,12 @@ async fn upload_every_segment(
             .upload(next.clone(), scope, partition.storage())
             .await;
         assert!(
-            matches!(outcome, Ok(Ok(()))),
+            matches!(
+                outcome,
+                Ok(Ok(StoredSegment {
+                    larger_max_timestamp: None
+                }))
+            ),
             "the upload of segment {} failed: {outcome:?}",
             next.record.start_offset
         );
@@ -1949,4 +1986,91 @@ async fn given_an_import_from_a_clock_behind_when_a_rebooted_replica_repeats_the
     assert_eq!(repeated.record, stored.record);
 
     upload(&store, &repeated).await.unwrap();
+}
+
+/// A replica that rebooted can record a smaller largest timestamp for bytes
+/// that another primary stored with the newest message's. Every replica
+/// evicts the segment once its advance applies and keeps only its record, so
+/// the primary records the store's value before it sends the advance, or
+/// after a restart retention could expire the segment early and a poll from
+/// a timestamp could skip its newest messages.
+#[compio::test]
+async fn given_a_stored_log_with_a_larger_largest_timestamp_when_the_upload_finishes_should_record_it_before_the_advance()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let (next, scope, attempt) = partition.begin_segment_upload().unwrap();
+    let record = next.record;
+    let stored = SegmentMetadata {
+        max_timestamp: record.max_timestamp + 1,
+        ..SegmentMetadata::from(&record)
+    };
+    let store = MemoryStore::new();
+    let log = std::fs::read(&next.log_path).unwrap();
+    store
+        .put(
+            &key(record.start_offset, SegmentObject::Log),
+            PutBody::from_bytes(log[..usize::try_from(record.size).unwrap()].to_vec()),
+            &PutOptions {
+                metadata: UserMetadata::from(&stored),
+                crc32c: Some(record.crc32c),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let outcome = uploader(store)
+        .upload(next, scope, partition.storage())
+        .await;
+
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(StoredSegment {
+                larger_max_timestamp: Some(larger),
+            })) if larger == stored.max_timestamp
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        partition.finish_segment_upload(attempt, &record, &outcome),
+        None,
+        "the advance waits for the store's largest timestamp"
+    );
+    assert_eq!(partition.pending_floor_advance(), None);
+
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    let raised = crate::segment_chain::SegmentRecord {
+        max_timestamp: stored.max_timestamp,
+        ..record
+    };
+    assert_eq!(
+        partition.sealed_segment_record(record.start_offset),
+        Some(raised)
+    );
+    assert_eq!(
+        partition.log.segments()[0].max_timestamp,
+        stored.max_timestamp
+    );
+    let advance = partition.pending_floor_advance().unwrap();
+    assert_eq!(
+        (advance.up_to, advance.hash),
+        (record.end_offset, record.hash)
+    );
+    Box::pin(apply(&mut partition, 100, advance)).await;
+    Box::pin(evict(&mut partition, record.end_offset, KEEP_NOTHING)).await;
+    assert_eq!(
+        partition.log.segments()[0].location,
+        SegmentLocation::Remote
+    );
+    drop(partition);
+
+    let rebooted = Box::pin(reboot(&config)).await;
+    let front = &rebooted.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (SegmentLocation::Remote, stored.max_timestamp)
+    );
 }
