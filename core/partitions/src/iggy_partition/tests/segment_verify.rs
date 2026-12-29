@@ -432,7 +432,7 @@ async fn given_a_missing_remote_log_when_inspecting_should_stop_before_the_next_
             ..record
         })
         .collect();
-    let store = RecordingStore::new(MemoryStore::new());
+    let store = Rc::new(RecordingStore::new(MemoryStore::new()));
     let result = verify_remote_segments(&store, &layout(), PREFIX, &records).await;
     assert!(matches!(
         result,

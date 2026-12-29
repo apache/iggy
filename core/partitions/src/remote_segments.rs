@@ -100,10 +100,18 @@ const STORED_SEGMENT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// time.
 const STORED_SEGMENT_CHECKS: usize = 4;
 
-/// Allow a healthy metadata lane to finish even if it admits one log/index
-/// pair at a time. Each pair still has its own stall timeout.
-pub fn version_pass_budget(base: Duration, pairs: usize) -> Duration {
-    base + Duration::from_millis(100) * u32::try_from(pairs).unwrap_or(u32::MAX)
+fn version_pass_budget(missing_indexes: impl ExactSizeIterator<Item = bool>) -> Duration {
+    let pairs = missing_indexes.len();
+    let batches = pairs.div_ceil(STORED_SEGMENT_CHECKS);
+    // Each batch can take a full HEAD window. A missing hint needs another
+    // window for the log alone. Count at most one fallback window per batch.
+    let fallback_batches = missing_indexes
+        .filter(|missing| *missing)
+        .count()
+        .min(batches);
+    let windows = (batches + fallback_batches).max(1);
+    STORED_SEGMENT_HEAD_TIMEOUT * u32::try_from(windows).unwrap_or(u32::MAX)
+        + Duration::from_millis(100) * u32::try_from(pairs).unwrap_or(u32::MAX)
 }
 
 #[derive(Clone, Copy)]
@@ -1266,6 +1274,22 @@ impl RemoteSegments {
             .is_some()
     }
 
+    /// Verify the sealed log and recheck its version and the index's absence.
+    ///
+    /// # Errors
+    /// The log is unreadable, differs from its record, or either object changed.
+    pub(crate) async fn verify_indexless_segment(
+        &self,
+        prefix: ObjectPrefix,
+        record: &SegmentRecord,
+    ) -> Result<(), DiskFault> {
+        let version = self.check_rebuildable_log(prefix, record).await?;
+        self.check_segment_version(prefix, &version, true)
+            .await?
+            .then_some(())
+            .ok_or(DiskFault::Retryable)
+    }
+
     /// Validate the bodies under individual I/O deadlines. The versions
     /// must still be rechecked before the local backup is retired.
     pub(crate) async fn validate_replacements<'a>(
@@ -1292,7 +1316,7 @@ impl RemoteSegments {
         first_offset: u64,
         versions: Vec<ReplacementVersion>,
     ) -> Result<Instant, u64> {
-        let budget = version_pass_budget(Duration::from_secs(30), versions.len());
+        let budget = version_pass_budget(versions.iter().map(|version| version.index.is_none()));
         let started = self.runtime().now();
         let recheck = stream::iter(versions)
             .map(|version| async move {
@@ -1493,8 +1517,18 @@ impl RemoteSegments {
                 Some(version)
             }
             Err(ObjectStoreError::NotFound { key }) if key == index_key => {
-                self.check_rebuildable_log(prefix, record, &log_key, &scope, verification)
-                    .await
+                let version = self.check_rebuildable_log(prefix, record).await.ok()?;
+                if matches!(
+                    verification,
+                    SegmentVerification::Eviction(_) | SegmentVerification::Transfer
+                ) {
+                    return self
+                        .check_segment_version(prefix, &version, true)
+                        .await
+                        .ok()?
+                        .then_some(version);
+                }
+                Some(version)
             }
             other => {
                 let reason = other.err().map_or_else(
@@ -1508,24 +1542,23 @@ impl RemoteSegments {
         }
     }
 
-    /// A lost hint need not hold up transfer of a readable segment. Validate
-    /// the exact log a cold reader would use to reconstruct its sparse index.
+    /// Validate the exact log a cold reader would use to rebuild a missing
+    /// index. Offers and installs defer the version check to publication.
     async fn check_rebuildable_log(
         &self,
         prefix: ObjectPrefix,
         record: &SegmentRecord,
-        key: &str,
-        scope: &TierScope,
-        verification: SegmentVerification<'_>,
-    ) -> Option<ReplacementVersion> {
+    ) -> Result<ReplacementVersion, DiskFault> {
+        let scope = TierScope::new();
+        let (log_key, _) = self.segment_keys(prefix, record.start_offset);
         let log = self
             .timed_store_read(STORED_SEGMENT_HEAD_TIMEOUT, || {
-                self.objects.log_version(key, scope.token())
+                self.objects.log_version(&log_key, scope.token())
             })
             .await
-            .ok()?;
+            .map_err(|error| fault(&log_key, &error))?;
         if log.etag.is_empty() || !is_recorded_log(&log, record) {
-            return None;
+            return Err(DiskFault::Tiered);
         }
         let source = RemoteRange {
             key: SegmentKey {
@@ -1539,27 +1572,18 @@ impl RemoteSegments {
         let _index = self
             .scan_log(
                 &source,
-                IndexRead::Verify { record, scope },
+                IndexRead::Verify {
+                    record,
+                    scope: &scope,
+                },
                 Some((log.etag.clone(), log.size)),
             )
-            .await
-            .ok()?;
-        let version = ReplacementVersion {
+            .await?;
+        Ok(ReplacementVersion {
             start_offset: record.start_offset,
             log,
             index: None,
-        };
-        if matches!(
-            verification,
-            SegmentVerification::Offer | SegmentVerification::Replacement
-        ) {
-            // Offers recheck before publication and installs before retiring the backup.
-            return Some(version);
-        }
-        self.check_segment_version(prefix, &version, true)
-            .await
-            .ok()?
-            .then_some(version)
+        })
     }
 
     /// Fetch the `.index` object next to the `.log` in `log` and put it at

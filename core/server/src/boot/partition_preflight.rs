@@ -170,7 +170,7 @@ struct Preflight<'a> {
     config: &'a ServerConfig,
     topology: &'a TcpTopology,
     dates: StorageDates,
-    store: Option<(FsStore, KeyLayout)>,
+    store: Option<(Rc<FsStore>, KeyLayout)>,
 }
 
 /// Inspect every partition copy metadata assigns to the local replica, as boot
@@ -190,7 +190,7 @@ pub(super) async fn inspect_partition_copies(
     refuse_unreadable_topics(streams)?;
     let store = match config.tiered_storage.backend {
         TieredStorageBackend::Fs => Some((
-            FsStore::foreign(PathBuf::from(&config.tiered_storage.path)),
+            Rc::new(FsStore::foreign(PathBuf::from(&config.tiered_storage.path))),
             tiered_storage::layout(&config.tiered_storage)?,
         )),
         TieredStorageBackend::None
@@ -751,7 +751,7 @@ impl Preflight<'_> {
                 .map(|(start, _)| *start)
                 .collect(),
         };
-        let view = read_store_view(store, layout, request)
+        let view = read_store_view(&**store, layout, request)
             .await
             .map_err(RefusalReason::StoreRead)?;
         let anchors = read_anchors(

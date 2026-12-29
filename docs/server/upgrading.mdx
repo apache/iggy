@@ -178,7 +178,7 @@ For a sole copy, compare any reported superblock `commit_max` above the recovere
 
 A missing sole copy, a foreign group record or unreadable data can still stop the upgrade. Preserve the originals and resolve each refusal before restarting. Inspect the reported namespace and path, including the matching `partition-initialization/<namespace>` record. The streams root, stream directories and topic directories can link to other volumes. Preflight accepts hard links between log files. It refuses symbolic links and special files inside partition directories.
 
-Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store.
+Preflight scans segments, indexes, checkpoints, message checksums and offsets. It checks remote segments in the configured filesystem store. If a remote sparse index is missing, preflight verifies that the complete log matches the chain and can rebuild the index. It checks the log version again after the scan. This check is read-only.
 
 A missing tiered chain goes under `Chain rebuild unverified` if preflight cannot read the remote objects needed to rebuild it. Verify the objects before restarting, especially for a sole copy that boot could leave offline. Verify other external stores and the stream encryption keys separately. A successful check alone cannot establish that the target can decrypt every stream.
 

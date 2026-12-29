@@ -275,9 +275,19 @@ async fn given_a_stored_segment_on_the_senders_disk_when_installed_should_be_rem
 
 #[compio::test]
 async fn given_only_the_index_is_missing_when_installing_should_replace_overlapping_local_bytes() {
-    let (_directory, mut origin, store) = Box::pin(tiered_origin_with_store()).await;
+    let (_directory, mut origin, memory) = Box::pin(tiered_origin_with_store()).await;
     assert_eq!(locations(&origin)[2], SegmentLocation::Local);
-    lose(&store, 4, SegmentObject::Index).await;
+    let bucket = tempfile::tempdir().unwrap();
+    let store = Rc::new(Box::pin(copy_store_to_filesystem(&memory, bucket.path())).await);
+    let index_key = object_key(4, SegmentObject::Index);
+    assert!(
+        store
+            .delete(std::slice::from_ref(&index_key))
+            .await
+            .unwrap()
+            .is_complete()
+    );
+    attach(&mut origin, store.clone());
     let offer = Box::pin(serve_offer(&mut origin)).await;
     assert_eq!(offered(&offer), [6]);
 
@@ -287,7 +297,7 @@ async fn given_only_the_index_is_missing_when_installing_should_replace_overlapp
     let log = config.get_messages_path(1, 1, 0, 0);
     assert_eq!(receiver.log.active_segment().end_offset, 4);
     assert!(Path::new(&log).exists());
-    attach(&mut receiver, store);
+    attach(&mut receiver, store.clone());
 
     Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
 
@@ -296,6 +306,30 @@ async fn given_only_the_index_is_missing_when_installing_should_replace_overlapp
     assert_eq!(extents(&receiver), extents(&origin));
     let poll = Box::pin(polled(&mut receiver, PollingStrategy::offset(4), 1)).await;
     assert_eq!((poll.0, poll.1), (Some(4), 1));
+
+    let records = [receiver.sealed_segment_record(4).unwrap()];
+    let layout = layout();
+    let inspection_store = Rc::new(iggy_object_store::FsStore::foreign(bucket.path()));
+    let check =
+        || crate::inspection::verify_remote_segments(&inspection_store, &layout, PREFIX, &records);
+    let index_path = bucket.path().join(&index_key);
+    let log_path = bucket.path().join(object_key(4, SegmentObject::Log));
+    let before = std::fs::read(&log_path).unwrap();
+    assert_eq!(check().await.unwrap(), 1);
+    assert!(!index_path.exists());
+    assert_eq!(std::fs::read(&log_path).unwrap(), before);
+
+    let mut damaged = before;
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&log_path, damaged).unwrap();
+    assert!(matches!(
+        check().await,
+        Err(crate::inspection::RemoteMismatch::IndexRebuild {
+            start_offset: 4,
+            ..
+        })
+    ));
+    assert!(!index_path.exists());
 }
 
 #[compio::test]

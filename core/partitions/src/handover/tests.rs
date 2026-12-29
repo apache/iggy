@@ -149,8 +149,15 @@ impl RemoteObjects for SlowCutStore {
     }
 }
 
-#[compio::test]
-async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_to_finish() {
+async fn store_for_version_pass(
+    count: u64,
+    indexed: u64,
+) -> (
+    Rc<RemoteSegments>,
+    Rc<SlowCutStore>,
+    ObjectPrefix,
+    Vec<SegmentRecord>,
+) {
     let clock = Rc::new(CutClock {
         now: Cell::new(Instant::now()),
         timers: RefCell::default(),
@@ -169,7 +176,7 @@ async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_t
     };
     let namespace = IggyNamespace::new(1, 2, 3);
     let mut records = Vec::new();
-    for start_offset in 0..5 {
+    for start_offset in 0..count {
         let log = build_segment_record(namespace, start_offset);
         records.push(record_for_cut(start_offset, &log));
         let key = |object| {
@@ -188,8 +195,7 @@ async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_t
             )
             .await
             .unwrap();
-        // The last pair needs a second, log-only HEAD after its missing index.
-        if start_offset < 4 {
+        if start_offset < indexed {
             let index: Vec<u8> = [start_offset, 0, 0]
                 .into_iter()
                 .flat_map(u64::to_le_bytes)
@@ -205,7 +211,14 @@ async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_t
                 .unwrap();
         }
     }
-    let remote = Rc::new(RemoteSegments::new(store.clone(), layout).with_runtime(clock.clone()));
+    let remote = Rc::new(RemoteSegments::new(store.clone(), layout).with_runtime(clock));
+    (remote, store, prefix, records)
+}
+
+#[compio::test]
+async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_to_finish() {
+    let (remote, store, prefix, records) = store_for_version_pass(5, 4).await;
+    let clock = &store.clock;
     let probe = HandoverStoreProbe {
         remote: Some(Rc::clone(&remote)),
         prefix: Some(prefix),
@@ -257,6 +270,29 @@ async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_t
     assert_eq!(
         futures::poll!(cut.as_mut()),
         Poll::Ready(Err(HandoverCutError::Retry))
+    );
+}
+
+#[compio::test]
+async fn given_twenty_indexless_segments_when_rechecking_replacements_should_allow_all_heads() {
+    let (remote, store, prefix, records) = store_for_version_pass(20, 0).await;
+    let versions = remote
+        .validate_replacements(prefix, records.iter())
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 20);
+    let delay = Duration::from_secs(4);
+    store.head_delay.set(delay);
+    let clock = &store.clock;
+    let started = clock.now();
+    let mut recheck = pin!(remote.recheck_replacements(prefix, 0, versions));
+    for _ in 0..10 {
+        assert_eq!(futures::poll!(recheck.as_mut()), Poll::Pending);
+        clock.advance(delay);
+    }
+    assert_eq!(
+        futures::poll!(recheck.as_mut()),
+        Poll::Ready(Ok(started + Duration::from_secs(40)))
     );
 }
 
