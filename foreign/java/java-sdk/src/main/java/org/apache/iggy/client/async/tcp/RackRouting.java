@@ -157,6 +157,21 @@ final class RackRouting {
     }
 
     /**
+     * Whether the fetch whose body is {@code payload} reads {@code partitions} on a replica in the rack of the client, as
+     * {@link #replicaFor} tells from the caches before the fetch refreshes them. The routes of such a fetch serve it also
+     * once idle. The fetch never goes to their primaries, so those never answer it, and each route would otherwise go
+     * idle after {@link RouteWatch#ROUTE_IDLE_MAX_NANOS} and cost a lookup of its partition every few seconds. The
+     * replica checks the route that the read names, and a partition that it refuses reads from its primary, whose
+     * NOT_PRIMARY marks the route stale. A route that went stale, that a new session or newer metadata made invalid, or
+     * that the cache dropped is still looked up again. Mirrors usable_for_replica in core/sdk/src/driver/route_cache.rs.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    boolean readsInRack(ByteBuf payload, byte[] topic, List<Long> partitions) {
+        return hasRack() && FetchMessages.readsOnReplicas(payload) && replicaFor(topic, partitions) >= 0;
+    }
+
+    /**
      * The {@link RackCache#destinationsGeneration} of the topic, which a reader compares with the one of its last
      * grouping. Constant without a rack, whose reads always go to the primaries.
      *

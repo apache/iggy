@@ -67,6 +67,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -255,6 +256,52 @@ class AsyncIggyTcpClientRackAwareTest {
             assertThat(cluster.replicaFetches).hasSize(2);
             assertThat(cluster.primaryFetches).hasSize(1);
             assertThat(cluster.routeLookups).containsExactlyInAnyOrder(1, 2);
+        }
+    }
+
+    /**
+     * A read that the replica in the rack serves never reaches the primary, so the primary never answers for the route,
+     * which goes idle. The read and a grouping keep the idle route rather than looking it up again, while a route that
+     * went stale is still looked up again.
+     */
+    @Test
+    void shouldKeepAnIdleRouteForAReadOnTheReplicaInTheRack() throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
+            cluster.replica = request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request));
+            AsyncIggyTcpClient client = cluster.signedIn(RACK);
+            AtomicLong clock = routeClock(client);
+            fetch(client, offsetsOf(1L), false);
+
+            clock.addAndGet(RouteWatch.ROUTE_IDLE_MAX_NANOS + 1);
+            fetch(client, offsetsOf(1L), false);
+            messages(client).readinessGroups(STREAM, TOPIC, List.of(1L)).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+            assertThat(cluster.routeLookups).containsExactly(1);
+            assertThat(cluster.replicaFetches).hasSize(2);
+            assertThat(cluster.primaryFetches).isEmpty();
+            pollRouter(client).mayHaveMoved(encodedTopic(), List.of(1L));
+            fetch(client, offsetsOf(1L), false);
+            assertThat(cluster.routeLookups).containsExactly(1, 1);
+            assertThat(cluster.replicaFetches).hasSize(3);
+        }
+    }
+
+    /** A read that goes to the primary looks the route up again once the primary has answered nothing for too long. */
+    @ParameterizedTest
+    @EnumSource(PrimaryRead.class)
+    void shouldLookUpAnIdleRouteAgainForAReadOnThePrimary(PrimaryRead read) throws Exception {
+        try (Cluster cluster = new Cluster(Map.of(1, List.of(0, 1, 2)))) {
+            cluster.replica = request -> Response.success(OPERATION_NON_REPLICATED, emptySections(request));
+            AsyncIggyTcpClient client = cluster.signedIn(read.rack);
+            AtomicLong clock = routeClock(client);
+            fetch(client, offsetsOf(1L), read.commits);
+
+            clock.addAndGet(RouteWatch.ROUTE_IDLE_MAX_NANOS + 1);
+            fetch(client, offsetsOf(1L), read.commits);
+
+            assertThat(cluster.routeLookups).containsExactly(1, 1);
+            assertThat(cluster.primaryFetches).hasSize(2);
+            assertThat(cluster.replicaFetches).isEmpty();
         }
     }
 
@@ -676,11 +723,29 @@ class AsyncIggyTcpClientRackAwareTest {
 
     /** The rack cache of {@code client}, which a test fills as a rack lookup does. */
     private static RackCache rackCache(AsyncIggyTcpClient client) throws ReflectiveOperationException {
-        Field router = AsyncIggyTcpClient.class.getDeclaredField("pollRouter");
-        router.setAccessible(true);
         Field cache = RackRouting.class.getDeclaredField("cache");
         cache.setAccessible(true);
-        return (RackCache) cache.get(((PollRouter) router.get(client)).racks());
+        return (RackCache) cache.get(pollRouter(client).racks());
+    }
+
+    private static PollRouter pollRouter(AsyncIggyTcpClient client) throws ReflectiveOperationException {
+        Field router = AsyncIggyTcpClient.class.getDeclaredField("pollRouter");
+        router.setAccessible(true);
+        return (PollRouter) router.get(client);
+    }
+
+    /**
+     * A clock that only the test moves for the idle check of the routes of {@code client}, which keeps the default
+     * limits. Set before the first lookup, as a lookup stamps its route with this clock.
+     */
+    private static AtomicLong routeClock(AsyncIggyTcpClient client) throws ReflectiveOperationException {
+        AtomicLong clock = new AtomicLong();
+        pollRouter(client)
+                .configureRouteWatch(
+                        Duration.ofNanos(RouteWatch.ROUTE_IDLE_MAX_NANOS),
+                        Duration.ofNanos(RouteWatch.ROUTE_PROGRESS_INTERVAL_NANOS),
+                        clock::get);
+        return clock;
     }
 
     /** Whether a fetch in {@code fetches} from index {@code from} on read exactly {@code partitions}, in order. */
@@ -799,6 +864,24 @@ class AsyncIggyTcpClientRackAwareTest {
                 .writeIntLE(view)
                 .writeIntLE(4)
                 .writeByte(primary);
+    }
+
+    /** A read that goes to the primary of its partition. */
+    private enum PrimaryRead {
+        /** Of a client without a rack. */
+        NO_RACK(null, false),
+        /** Of a client in a rack that no node has. */
+        OTHER_RACK("zone-d", false),
+        /** Of a client in the rack of the replica, storing the offset that it reads, which only the primary holds. */
+        COMMITTING(RACK, true);
+
+        private final String rack;
+        private final boolean commits;
+
+        PrimaryRead(String rack, boolean commits) {
+            this.rack = rack;
+            this.commits = commits;
+        }
     }
 
     /** Three mock nodes and what each of them got. */

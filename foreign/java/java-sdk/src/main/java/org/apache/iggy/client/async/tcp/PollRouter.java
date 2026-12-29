@@ -434,42 +434,39 @@ final class PollRouter {
      * The partitions grouped by their primary and split to fit one fetch each, each group in the
      * order of {@code partitions}. A partition without a current route costs a route lookup, and at most {@value
      * #MAX_ROUTE_LOOKUPS_IN_FLIGHT} of them run at once. Once the returned future ends, also by a cancel, no lookup of
-     * it runs on. Mirrors readiness_groups in core/sdk/src/driver.rs.
+     * it runs on. A client in a rack groups by primary only to size and place fetches that read in its rack where they
+     * can, so an idle route serves, see {@link #routeIsCurrentForReplica}. Mirrors readiness_groups in
+     * core/sdk/src/driver.rs.
      *
      * @param topic the encoded stream and topic identifiers
      */
     CompletableFuture<List<List<Long>>> readinessGroups(
             byte[] topic, List<Long> partitions, long deadline, AsyncTcpConnection.TransientFailoverState state) {
-        return withRoutes(topic, partitions, deadline, state, known -> PollPayloads.groupByPrimary(partitions, known));
+        boolean inRack = racks.hasRack();
+        return withRoutes(
+                topic, partitions, deadline, state, inRack, known -> PollPayloads.groupByPrimary(partitions, known));
     }
 
     /**
-     * The context of the current route of each of {@code partitions}, which a fetch stamps on a target whose strategy
-     * has none. Routes are looked up as {@link #readinessGroups} looks them up.
+     * Applies {@code answer} to the route of each of {@code partitions}, looked up as {@link #readinessGroups} looks
+     * them up. With {@code acceptIdle}, a cached route that only went idle serves, see {@link #routeIsCurrentForReplica}.
      *
      * @param topic the encoded stream and topic identifiers
      */
-    CompletableFuture<Map<Long, PartitionContext>> routeContexts(
-            byte[] topic, List<Long> partitions, long deadline, AsyncTcpConnection.TransientFailoverState state) {
-        return withRoutes(topic, partitions, deadline, state, known -> {
-            Map<Long, PartitionContext> contexts = new HashMap<>();
-            known.forEach((partition, route) -> contexts.put(partition, route.context));
-            return contexts;
-        });
-    }
-
-    private <T> CompletableFuture<T> withRoutes(
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    <T> CompletableFuture<T> withRoutes(
             byte[] topic,
             List<Long> partitions,
             long deadline,
             AsyncTcpConnection.TransientFailoverState state,
+            boolean acceptIdle,
             Function<Map<Long, Route>, T> answer) {
         Map<Long, Route> known = new ConcurrentHashMap<>();
         List<Long> unknown = new ArrayList<>();
         synchronized (this) {
             for (long partition : partitions) {
                 Route route = routes.get(TargetKey.of(PollPayloads.target(topic, partition)));
-                if (route != null && routeIsCurrent(route)) {
+                if (route != null && (acceptIdle ? routeIsCurrentForReplica(route) : routeIsCurrent(route))) {
                     known.put(partition, route);
                 } else {
                     unknown.add(partition);
@@ -1605,8 +1602,16 @@ final class PollRouter {
                         metadataPrimary, LeaderAwareness.reachedNode(parent, coordinatorEndpoint.get()));
     }
 
-    @SuppressWarnings("checkstyle:CyclomaticComplexity")
     private synchronized boolean routeIsCurrent(Route route) {
+        return routeIsCurrentForReplica(route)
+                && (!clustered || connectData == null || routeWatch.isFresh(route.endpoint, route.refreshedAtNanos));
+    }
+
+    /**
+     * {@link #routeIsCurrent} without the idle check of {@link RouteWatch}, for a fetch that reads on a replica in the
+     * rack of the client, see {@link RackRouting#readsInRack}, and for the grouping of a client in a rack.
+     */
+    private synchronized boolean routeIsCurrentForReplica(Route route) {
         AsyncTcpConnection parent = coordinator.get();
         return !route.stale
                 && (connectData == null
@@ -1615,8 +1620,7 @@ final class PollRouter {
                                 && Objects.equals(route.endpoint, replicas.get(route.primaryReplica))))
                 && route.parent.sessionOwner() == parent.sessionOwner()
                 && route.generation == parent.sessionOwner().generation()
-                && Long.compareUnsigned(route.attachment.watermark, parent.metadataWatermark()) >= 0
-                && (!clustered || connectData == null || routeWatch.isFresh(route.endpoint, route.refreshedAtNanos));
+                && Long.compareUnsigned(route.attachment.watermark, parent.metadataWatermark()) >= 0;
     }
 
     private CompletableFuture<ByteBuf> enqueue(Route route, RoutedPoll poll) {

@@ -47,6 +47,7 @@ import org.apache.iggy.serde.CommandCode;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -71,7 +72,9 @@ import java.util.function.Supplier;
  * replica refuses makes that partition read from its primary for a while, and leaves its route. A failed read there, a
  * read that it never answered, or a link to the replica that is not open, sends the fetch to the primary within the
  * same deadline, and makes the replica read from the primaries for a while unless the session failed the read or it
- * began too close to the deadline. A refusal of the topic or of the user pauses only the partitions of the fetch.
+ * began too close to the deadline. A refusal of the topic or of the user pauses only the partitions of the fetch. Such
+ * a fetch gives a target without a context the context of its route also once the route went idle, see {@link
+ * RackRouting#readsInRack}.
  */
 final class FetchMessages {
     static final int MAX_PARTITIONS_PER_REQUEST = 1000;
@@ -480,7 +483,9 @@ final class FetchMessages {
             return sendResolved(router, payload, topic, partitions, deadline, state, fromReplica);
         }
         CompletableFuture<ByteBuf> result = new CompletableFuture<>();
-        CompletableFuture<Map<Long, PartitionContext>> routed = router.routeContexts(topic, unfenced, deadline, state);
+        boolean inRack = router.racks().readsInRack(payload, topic, partitions);
+        CompletableFuture<Map<Long, PartitionContext>> routed =
+                router.withRoutes(topic, unfenced, deadline, state, inRack, FetchMessages::contexts);
         AtomicReference<CompletableFuture<?>> step = new AtomicReference<>(routed);
         result.whenComplete((body, error) -> {
             if (result.isCancelled()) {
@@ -579,6 +584,13 @@ final class FetchMessages {
                 }
             }
         }
+    }
+
+    /** The context of each of {@code routes}, which a fetch stamps on a target whose strategy has none. */
+    private static Map<Long, PartitionContext> contexts(Map<Long, PollRouter.Route> routes) {
+        Map<Long, PartitionContext> contexts = new HashMap<>();
+        routes.forEach((partition, route) -> contexts.put(partition, route.context()));
+        return contexts;
     }
 
     /**
