@@ -17,12 +17,14 @@
 
 //! The client of the upgrade schedules pings every voter and joins its
 //! group again after it binds a new session, as an SDK does. A group member
-//! that stays silent loses its session and its partitions. A new client
-//! pings before login, as the SDK does, and every voter answers it.
+//! that stays silent or crashes loses its session and its partitions. A new
+//! client pings before login, as the SDK does, and every voter answers it.
 
 use std::collections::BTreeSet;
 
-use iggy_binary_protocol::KIND_CONSUMER_GROUP;
+use iggy_binary_protocol::{AckLevel, KIND_CONSUMER_GROUP, ReplyHeader, RoutedRequestHeader};
+use iggy_common::IggyError;
+use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 use super::{
@@ -31,14 +33,18 @@ use super::{
 };
 use crate::Simulator;
 use crate::client::SimClient;
-use crate::packet::PacketSimulatorOptions;
+use crate::packet::{PacketSimulatorOptions, ProcessId};
 
 /// Steps between the pings of a shell client: the SDK pings every 5 s, and a
 /// step is 10 ms.
 pub(super) const HEARTBEAT_STEPS: u64 = 500;
+/// The most times one group store is sent. A repeat needs a session that ended
+/// while the store was in flight.
+const GROUP_STORE_ATTEMPTS: usize = 8;
 
 const PINGING_SEED: u64 = 0x5EED_097B;
 const SILENT_SEED: u64 = 0x5EED_097C;
+const CRASHED_SEED: u64 = 0x5EED_097F;
 const REJOIN_SEED: u64 = 0x5EED_097D;
 /// Steps of silence past the 36 s session timeout, the 30 s period of the
 /// heartbeat verifier and the deadlines of the group liveness reports.
@@ -96,7 +102,7 @@ fn given_a_new_client_when_it_pings_every_voter_before_login_should_get_an_answe
 #[test]
 fn given_a_pinging_group_member_when_it_idles_past_the_session_timeout_should_keep_its_partitions()
 {
-    let (mut cluster, group_id, session) = idle_group_member(PINGING_SEED, true);
+    let (mut cluster, group_id, session) = idle_group_member(PINGING_SEED, Idle::Pinging);
     let namespaces = cluster.persisted_namespaces();
     assert!(
         owned_by(&cluster.sim, &namespaces, group_id, session),
@@ -119,14 +125,22 @@ fn given_a_pinging_group_member_when_it_idles_past_the_session_timeout_should_ke
 
 #[test]
 fn given_a_silent_group_member_when_it_idles_past_the_session_timeout_should_lose_its_partitions() {
-    let (cluster, group_id, session) = idle_group_member(SILENT_SEED, false);
+    let (cluster, group_id, session) = idle_group_member(SILENT_SEED, Idle::Silent);
+    let namespaces = cluster.persisted_namespaces();
+    assert_released(&cluster, &namespaces, group_id, session);
+}
+
+#[test]
+fn given_a_crashed_group_member_when_it_idles_past_the_session_timeout_should_lose_its_partitions()
+{
+    let (cluster, group_id, session) = idle_group_member(CRASHED_SEED, Idle::Crashed);
     let namespaces = cluster.persisted_namespaces();
     assert_released(&cluster, &namespaces, group_id, session);
 }
 
 #[test]
 fn given_an_ended_session_when_storing_a_group_offset_should_join_again_and_store() {
-    let (mut cluster, group_id, session) = idle_group_member(REJOIN_SEED, false);
+    let (mut cluster, group_id, session) = idle_group_member(REJOIN_SEED, Idle::Silent);
     let namespaces = cluster.persisted_namespaces();
     assert_released(&cluster, &namespaces, group_id, session);
     // An evicted SDK logs in again before its next request.
@@ -151,13 +165,27 @@ fn given_an_ended_session_when_storing_a_group_offset_should_join_again_and_stor
         .unwrap_or_else(|violation| cluster.fail(&violation));
 }
 
+/// What a group member that sends no request still does.
+#[derive(Debug, Clone, Copy)]
+enum Idle {
+    Pinging,
+    Silent,
+    /// Its process is down, but nothing stopped its pings in the simulator.
+    Crashed,
+}
+
 /// A shell cluster whose client joined the group and then sent no request
-/// for [`IDLE_STEPS`], with or without its pings. Returns the cluster, the
-/// group and the session that joined it.
-fn idle_group_member(seed: u64, pinging: bool) -> (Cluster, u64, u64) {
+/// for [`IDLE_STEPS`]. Returns the cluster, the group and the session that
+/// joined it.
+fn idle_group_member(seed: u64, idle: Idle) -> (Cluster, u64, u64) {
     let mut cluster = Cluster::build(seed, Patience::Settle, Topology::Shell);
-    if !pinging {
-        cluster.sim.stop_client_heartbeats(CLIENT);
+    match idle {
+        Idle::Pinging => {}
+        Idle::Silent => cluster.sim.stop_client_heartbeats(CLIENT),
+        Idle::Crashed => cluster
+            .sim
+            .network
+            .process_disable(ProcessId::Client(CLIENT)),
     }
     let group_id = cluster
         .ledger
@@ -171,7 +199,7 @@ fn idle_group_member(seed: u64, pinging: bool) -> (Cluster, u64, u64) {
     for _ in 0..IDLE_STEPS {
         cluster.sim.step();
     }
-    cluster.trace(format!("idle for {IDLE_STEPS} steps, pinging {pinging}"));
+    cluster.trace(format!("idle for {IDLE_STEPS} steps: {idle:?}"));
     (cluster, group_id, session)
 }
 
@@ -231,6 +259,48 @@ impl Cluster {
         self.counts.group_rejoins += 1;
         self.trace(format!("joined the group again in session {session}"));
         self.note_owners()
+    }
+
+    /// Send one explicit store of `offset` for `consumer`. Returns the request
+    /// and its reply.
+    ///
+    /// A session that changes while a group store is in flight owns no
+    /// partition yet, so the store joins the group again and repeats. The last
+    /// of [`GROUP_STORE_ATTEMPTS`] returns the refusal.
+    pub(super) fn submit_store(
+        &mut self,
+        namespace: IggyNamespace,
+        kind: u8,
+        consumer: u32,
+        offset: u64,
+    ) -> Result<(Message<RoutedRequestHeader>, Message<ReplyHeader>), Violation> {
+        let not_owned = IggyError::ConsumerGroupPartitionNotOwned(0, 0).as_code();
+        let mut attempt = 1;
+        loop {
+            if kind == KIND_CONSUMER_GROUP && self.group_rejoin_due {
+                self.rejoin_group()?;
+            }
+            self.sim.discover_partition_contexts(&self.client);
+            if kind == KIND_CONSUMER_GROUP {
+                self.stamp_owner_generation(namespace);
+            }
+            let request = self.client.store_consumer_offset(
+                namespace,
+                kind,
+                consumer,
+                offset,
+                AckLevel::Quorum,
+            );
+            self.sim.discover_partition_contexts(&self.client);
+            let reply = self.submit(Some(namespace), &request, "offset store")?;
+            let rejoin = kind == KIND_CONSUMER_GROUP
+                && self.group_rejoin_due
+                && reply.header().status == not_owned;
+            if !rejoin || attempt == GROUP_STORE_ATTEMPTS {
+                return Ok((request, reply));
+            }
+            attempt += 1;
+        }
     }
 }
 

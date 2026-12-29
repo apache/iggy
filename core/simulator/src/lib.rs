@@ -1476,12 +1476,15 @@ impl Simulator {
     }
 
     /// Ping every voter from `client` every `period` network ticks, as an SDK
-    /// pings each of its connections.
+    /// pings each of its connections. No ping leaves while the client is down.
     ///
-    /// The server counts any frame as liveness of a connection. A group member
-    /// that sends nothing for 1.2 heartbeat intervals loses its session, and
-    /// its group revokes its partitions. Call this again after the client binds
-    /// a new session, so that the ping carries it.
+    /// The server counts any frame as liveness of a connection. Its session
+    /// timeout is 1.2 times `heartbeat.interval`, 36 s at the default 30 s. A
+    /// connection that is silent for that long stops renewing its session, and
+    /// the server evicts it if it belongs to a group. The session itself ends
+    /// about 2.4 intervals after the last frame, and its groups revoke its
+    /// partitions. Call this again after the client binds a new session, so
+    /// that the ping carries it.
     ///
     /// # Panics
     /// If the simulator runs without the dispatch shell, or `period` is zero.
@@ -1511,16 +1514,16 @@ impl Simulator {
     fn send_client_heartbeats(&mut self) {
         let now = self.network.current_tick();
         for heartbeat in &mut self.client_heartbeats {
-            if now < heartbeat.next {
+            let client = ProcessId::Client(heartbeat.client_id);
+            // The pings that a client sent before it went down still arrive.
+            if now < heartbeat.next || !self.network.is_process_up(client) {
                 continue;
             }
             heartbeat.next = now + heartbeat.period;
             for replica in 0..self.replica_count {
-                self.network.submit(
-                    ProcessId::Client(heartbeat.client_id),
-                    ProcessId::Replica(replica),
-                    heartbeat.ping.deep_copy(),
-                );
+                let voter = ProcessId::Replica(replica);
+                self.network
+                    .submit(client, voter, heartbeat.ping.deep_copy());
             }
         }
     }

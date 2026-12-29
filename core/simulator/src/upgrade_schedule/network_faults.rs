@@ -260,7 +260,7 @@ fn given_a_clogged_client_path_when_opening_a_window_should_open_it_once() {
 }
 
 #[test]
-fn given_a_clogged_replica_path_during_a_stop_assessment_when_it_clears_should_finish_the_roll() {
+fn given_a_clogged_replica_path_when_assessing_a_stop_should_refuse_until_it_clears() {
     let mut cluster = Cluster::checkpointing(CLOGGED_REPLICA_SEED, Patience::Settle);
     cluster.force_checkpoint();
     let primary = metadata_primary(&cluster.sim).expect("a metadata primary");
@@ -269,42 +269,39 @@ fn given_a_clogged_replica_path_during_a_stop_assessment_when_it_clears_should_f
     let to = ProcessId::Replica(target);
 
     cluster.sim.network.clog(from, to);
+    let stale = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
+        !heard_by_primary(sim, target)
+    });
+    assert!(
+        stale,
+        "the primary kept fresh evidence of node {target}: {}",
+        cluster.describe()
+    );
     cluster.trace(format!("path between nodes {primary} and {target} clogged"));
+
+    // The metadata primary asks the target to give its partition away over the
+    // clogged path, so the target still leads it and the stop stays unsafe.
+    cluster.patience = Patience::Refusal;
     let window = cluster
         .open_window(target)
         .unwrap_or_else(|violation| cluster.fail(&violation));
-    cluster.patience = Patience::Refusal;
     let clogged = cluster.await_safe_stop(target, window);
+    assert!(
+        refused_stop(&clogged, target),
+        "{clogged:?}: {}",
+        cluster.describe()
+    );
+    assert_eq!(cluster.counts.planned_stops, 0, "{}", cluster.describe());
     cluster.patience = Patience::Settle;
-    cluster.trace(format!("assessment under the clog: {clogged:?}"));
 
-    if clogged.is_ok() {
-        // A stop that the server allowed under the clog must lose nothing.
-        cluster
-            .stop(target)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-        cluster.sim.network.unclog(from, to);
-        cluster
-            .work_while_down(target)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-        cluster
-            .restart(target)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-        cluster
-            .await_rejoined(target)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-        cluster
-            .close_window(window)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-    } else {
-        cluster.sim.network.unclog(from, to);
-        cluster
-            .await_safe_stop(target, window)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-        cluster
-            .finish_planned_stop(target, window)
-            .unwrap_or_else(|violation| cluster.fail(&violation));
-    }
+    cluster.sim.network.unclog(from, to);
+    cluster.trace(format!("path between nodes {primary} and {target} cleared"));
+    cluster
+        .await_safe_stop(target, window)
+        .unwrap_or_else(|violation| cluster.fail(&violation));
+    cluster
+        .finish_planned_stop(target, window)
+        .unwrap_or_else(|violation| cluster.fail(&violation));
     cluster.roll_the_rest(&[target]);
 }
 

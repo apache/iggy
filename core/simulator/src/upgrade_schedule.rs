@@ -33,7 +33,7 @@ use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::WireNodeStop;
 use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessagesResponse};
 use iggy_binary_protocol::{
-    AckLevel, Command, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
+    Command, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
     Operation, PartitionContext, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
     WireIdentifier, WireName, WirePollingStrategy, result_code,
 };
@@ -2030,32 +2030,11 @@ impl Cluster {
                 .and_then(|receipts| receipts.last())
                 .map_or(0, |receipt| receipt.offset)
         });
-        if kind == KIND_CONSUMER_GROUP && self.group_rejoin_due {
-            self.rejoin_group()?;
-        }
         let consumer = match (kind, self.ledger.group_id) {
             (KIND_CONSUMER, _) | (_, None) => CONSUMER_ID,
             (_, Some(group_id)) => u32::try_from(group_id).expect("a group id fits the wire"),
         };
-        self.sim.discover_partition_contexts(&self.client);
-        if kind == KIND_CONSUMER_GROUP {
-            self.stamp_owner_generation(namespace);
-        }
-        let request =
-            self.client
-                .store_consumer_offset(namespace, kind, consumer, offset, AckLevel::Quorum);
-        self.sim.discover_partition_contexts(&self.client);
-        let reply = self.submit(Some(namespace), &request, "offset store")?;
-        let not_owned = IggyError::ConsumerGroupPartitionNotOwned(0, 0).as_code();
-        if kind == KIND_CONSUMER_GROUP
-            && self.group_rejoin_due
-            && reply.header().status == not_owned
-        {
-            // The session changed while the store was in flight, and the new
-            // session owns no partition yet. Join again and store once more.
-            self.rejoin_group()?;
-            return self.store_offset(namespace, kind, Some(offset));
-        }
+        let (request, reply) = self.submit_store(namespace, kind, consumer, offset)?;
         if reply.header().status != 0 {
             return Err(Violation::Refused {
                 what: format!("store of kind {kind}"),

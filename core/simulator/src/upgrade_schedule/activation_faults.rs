@@ -19,19 +19,18 @@
 //! after their receipts, view changes while barriers are open, and a voter
 //! that rejoins after the level is published. A watch reads every running
 //! replica after each step of the simulator and fails the run when
-//! activation state moves backwards. Once the level is published, every
-//! participant must still hold the durable barrier of its group.
+//! activation state moves backwards or the frozen inventory changes. Once the
+//! level is published, every participant must still hold the durable barrier
+//! of its group.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{MetadataHandle, PartitionsHandle, VsrState};
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::activation::{
-    ActivationBarrier, ActivationGroup, ActivationGroupKey, ActivationOperation, ActivationPhase,
-    ActivationState, SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL,
+    ActivationBarrier, ActivationBinding, ActivationGroup, ActivationGroupKey, ActivationOperation,
+    ActivationPhase, ActivationState, SOURCE_RELEASE_LEVEL, TARGET_RELEASE_LEVEL,
 };
 use partitions::release_activation::DurableReleaseActivationBarrier;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
@@ -69,7 +68,7 @@ fn given_a_participant_losing_power_before_its_receipts_when_it_returns_should_c
 fn given_a_participant_losing_power_after_its_metadata_receipt_when_it_returns_should_complete_activation()
  {
     let mut cluster = Cluster::checkpointing(AFTER_RECEIPT_SEED, Patience::Settle);
-    let watch = cluster.begin_activation();
+    cluster.begin_activation();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     let participant = (coordinator + 1) % NODES;
     let reported = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
@@ -84,6 +83,20 @@ fn given_a_participant_losing_power_after_its_metadata_receipt_when_it_returns_s
         "node {participant} never reported its metadata receipt: {}",
         cluster.describe()
     );
+    // The peers repair a node that sent its receipt before its checkpoint was
+    // durable, so the restart below cannot show that fault.
+    let barrier = with_latest(&cluster.sim, |operation| {
+        operation.metadata_group().and_then(|group| group.barrier)
+    })
+    .flatten()
+    .expect("a metadata receipt names its barrier");
+    let checkpoint = persisted_checkpoint_op(&cluster.sim, participant);
+    assert!(
+        checkpoint >= barrier.op,
+        "node {participant} reported the metadata barrier at op {}, but its checkpoint covers op {checkpoint}: {}",
+        barrier.op,
+        cluster.describe()
+    );
     Fault::PowerLoss.stop(&mut cluster.sim, participant);
     cluster.disconnect(participant);
     cluster.trace(format!(
@@ -92,14 +105,14 @@ fn given_a_participant_losing_power_after_its_metadata_receipt_when_it_returns_s
     step_until(&mut cluster.sim, DOWN_STEPS, |_| false);
     cluster.sim.replica_restart(participant);
     cluster.trace(format!("node {participant} restarted"));
-    cluster.finish_activation(&watch);
+    cluster.finish_activation();
 }
 
 #[test]
 fn given_the_coordinator_stopping_after_dispatch_when_a_new_primary_resumes_should_complete_one_activation()
  {
     let mut cluster = Cluster::checkpointing(COORDINATOR_SEED, Patience::Settle);
-    let watch = cluster.begin_activation();
+    cluster.begin_activation();
     cluster.await_dispatch();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     cluster.sim.replica_kill(coordinator);
@@ -120,7 +133,7 @@ fn given_the_coordinator_stopping_after_dispatch_when_a_new_primary_resumes_shou
     );
     cluster.sim.replica_restart(coordinator);
     cluster.trace(format!("node {coordinator} restarted"));
-    cluster.finish_activation(&watch);
+    cluster.finish_activation();
 }
 
 #[test]
@@ -128,7 +141,7 @@ fn given_a_partition_primary_stopping_while_its_barrier_is_open_when_a_new_prima
  {
     let mut cluster = Cluster::checkpointing(PARTITION_VIEW_SEED, Patience::Settle);
     let namespaces = cluster.namespaces.clone();
-    let watch = cluster.begin_activation();
+    cluster.begin_activation();
     let open = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
         open_partition_barrier(sim, &namespaces).is_some()
     });
@@ -155,14 +168,14 @@ fn given_a_partition_primary_stopping_while_its_barrier_is_open_when_a_new_prima
     );
     cluster.sim.replica_restart(primary);
     cluster.trace(format!("node {primary} restarted"));
-    cluster.finish_activation(&watch);
+    cluster.finish_activation();
 }
 
 #[test]
 fn given_a_voter_stopped_after_its_receipts_when_it_rejoins_behind_the_published_level_should_catch_up_at_level_two()
  {
     let mut cluster = Cluster::checkpointing(LAGGING_SEED, Patience::Settle);
-    let watch = cluster.begin_activation();
+    cluster.begin_activation();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     let lagging = (coordinator + 1) % NODES;
     let reported = step_until(&mut cluster.sim, SETTLE_STEPS, |sim| {
@@ -208,34 +221,35 @@ fn given_a_voter_stopped_after_its_receipts_when_it_rejoins_behind_the_published
     cluster.trace(format!(
         "node {lagging} restarted {LAG_STREAMS} metadata writes behind"
     ));
-    cluster.finish_activation(&watch);
+    cluster.finish_activation();
 }
 
 /// Stop a participant once dispatch is authorized and before any of its
 /// receipts commits, then bring it back and finish.
 fn stopped_before_receipts(seed: u64, fault: Fault) {
     let mut cluster = Cluster::checkpointing(seed, Patience::Settle);
-    let watch = cluster.begin_activation();
+    cluster.begin_activation();
     cluster.await_dispatch();
     let coordinator = metadata_primary(&cluster.sim).expect("an activation coordinator");
     let participant = (coordinator + 1) % NODES;
-    let pending = with_latest(&cluster.sim, |operation| {
+    let reported = with_latest(&cluster.sim, |operation| {
         operation
             .groups
-            .values()
-            .filter(|group| !crossed(group, participant))
-            .count()
+            .iter()
+            .filter(|(_, group)| crossed(group, participant))
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>()
     })
     .expect("an active operation");
     assert!(
-        pending > 0,
-        "node {participant} reported every receipt before the fault: {}",
+        reported.is_empty(),
+        "node {participant} reported {reported:?} before the fault: {}",
         cluster.describe()
     );
     fault.stop(&mut cluster.sim, participant);
     cluster.disconnect(participant);
     cluster.trace(format!(
-        "node {participant} stopped by {fault:?} with {pending} receipts pending"
+        "node {participant} stopped by {fault:?} before its first receipt"
     ));
 
     // A frozen disk that has not reported holds the operation open.
@@ -247,18 +261,17 @@ fn stopped_before_receipts(seed: u64, fault: Fault) {
     );
     cluster.sim.replica_restart(participant);
     cluster.trace(format!("node {participant} restarted"));
-    cluster.finish_activation(&watch);
+    cluster.finish_activation();
 }
 
 impl Cluster {
     /// Start the activation watch on every step, then ask for the target
     /// release level once every voter bound its disk, as an operator does
     /// after a coordinated restart.
-    fn begin_activation(&mut self) -> Rc<RefCell<ActivationWatch>> {
-        let watch = Rc::new(RefCell::new(ActivationWatch::new()));
-        let observer = Rc::clone(&watch);
+    fn begin_activation(&mut self) {
+        let mut watch = ActivationWatch::new();
         self.sim.observe_steps(move |sim| {
-            if let Err(broken) = observer.borrow_mut().observe(sim) {
+            if let Err(broken) = watch.observe(sim) {
                 panic!("the activation watch failed: {broken}");
             }
         });
@@ -283,7 +296,27 @@ impl Cluster {
         )
         .unwrap_or_else(|violation| self.fail(&violation));
         self.trace("release activation requested".to_owned());
-        watch
+        // The watch holds every replica to the first inventory it reads, so
+        // that one must cover every group.
+        let frozen = with_latest(&self.sim, |operation| {
+            operation
+                .groups
+                .keys()
+                .map(|key| key.namespace)
+                .collect::<BTreeSet<_>>()
+        });
+        let groups = self
+            .namespaces
+            .iter()
+            .map(IggyNamespace::inner)
+            .chain([METADATA_GROUP])
+            .collect();
+        assert_eq!(
+            frozen,
+            Some(groups),
+            "the activation does not cover every group: {}",
+            self.describe()
+        );
     }
 
     fn await_dispatch(&mut self) {
@@ -301,7 +334,7 @@ impl Cluster {
 
     /// Step until every voter publishes the target level and runs it, then
     /// compare every node with the ledger.
-    fn finish_activation(&mut self, watch: &Rc<RefCell<ActivationWatch>>) {
+    fn finish_activation(&mut self) {
         let published = step_until(&mut self.sim, SETTLE_STEPS, |sim| {
             (0..NODES).all(|node| !sim.is_crashed(node) && level(sim, node) == TARGET_RELEASE_LEVEL)
         });
@@ -331,11 +364,6 @@ impl Cluster {
             barrier_mismatches(&self.sim),
             self.describe()
         );
-        assert!(
-            watch.borrow().observations > 0,
-            "the watch never ran: {}",
-            self.describe()
-        );
     }
 
     fn describe_activation(&self) -> String {
@@ -355,7 +383,8 @@ struct ActivationWatch {
     seen: Vec<Option<Seen>>,
     /// The operation every replica must show, once one did.
     generation: Option<u64>,
-    observations: usize,
+    /// The groups and participants that operation froze.
+    inventory: Option<BTreeMap<ActivationGroupKey, Vec<ActivationBinding>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -373,12 +402,11 @@ impl ActivationWatch {
             barriers: BTreeMap::new(),
             seen: vec![None; usize::from(NODES)],
             generation: None,
-            observations: 0,
+            inventory: None,
         }
     }
 
     fn observe(&mut self, sim: &Simulator) -> Result<(), String> {
-        self.observations += 1;
         for node in 0..NODES {
             let index = usize::from(node);
             if sim.is_crashed(node) {
@@ -447,6 +475,23 @@ impl ActivationWatch {
         }
         if operation.phase == ActivationPhase::Cancelled {
             return Err(format!("node {node} cancelled the activation"));
+        }
+        // A group that vanishes before its first barrier leaves no other trace.
+        let shown = operation
+            .groups
+            .iter()
+            .map(|(key, group)| (key, &group.participants));
+        let frozen = self.inventory.get_or_insert_with(|| {
+            shown
+                .clone()
+                .map(|(key, participants)| (*key, participants.clone()))
+                .collect()
+        });
+        if !shown.eq(frozen.iter()) {
+            return Err(format!(
+                "node {node} changed the inventory from {frozen:?} to {:?}",
+                operation.groups
+            ));
         }
         if operation.phase == ActivationPhase::Complete
             && !operation.groups.values().all(ActivationGroup::all_crossed)
@@ -613,6 +658,19 @@ fn barrier_mismatches(sim: &Simulator) -> Vec<String> {
             .collect()
     })
     .unwrap_or_else(|| vec!["no activation".to_owned()])
+}
+
+/// The op of the metadata checkpoint that the superblock of `node` names on
+/// disk, or zero without a superblock record.
+fn persisted_checkpoint_op(sim: &Simulator, node: u8) -> u64 {
+    sim.replicas[usize::from(node)]
+        .superblock
+        .read_latest_sync()
+        .map_or(0, |record| {
+            VsrState::try_from(record.as_slice())
+                .expect("a superblock record decodes")
+                .checkpoint_op
+        })
 }
 
 /// The barrier that partition `namespace` on `node` holds once a durable

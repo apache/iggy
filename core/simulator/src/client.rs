@@ -1228,7 +1228,9 @@ impl SimClient {
     /// The server answers it without consensus and counts it as liveness of
     /// the connection. Before login it carries session 0 and request 0, as the
     /// SDK sends it, and the server answers it without auth. With a session,
-    /// its request id is one no request uses, so its reply never matches a
+    /// the SDK spends its next request id on a ping and waits for the reply.
+    /// The simulator repeats one frame and waits for nothing, so this ping
+    /// carries an id that no request uses, and its reply never matches a
     /// request that waits for an answer.
     ///
     /// # Panics

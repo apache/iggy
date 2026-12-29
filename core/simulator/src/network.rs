@@ -117,6 +117,12 @@ impl Network {
         self.simulator.process_enable(process);
     }
 
+    /// Whether a process is currently running. See [`PacketSimulator::is_process_up`].
+    #[must_use]
+    pub fn is_process_up(&self, process: ProcessId) -> bool {
+        self.simulator.is_process_up(process)
+    }
+
     /// Set the enabled/disabled state of a specific link.
     /// Maps `enabled = true` to [`ALLOW_ALL`] and `enabled = false` to [`BLOCK_ALL`].
     pub fn set_link_filter(&mut self, from: ProcessId, to: ProcessId, enabled: bool) {
