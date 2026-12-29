@@ -38,6 +38,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IggySinkWriterTest {
 
     @Test
+    void bufferedRecordsKeepTheirBytesWhenFlinkReusesTheInput() throws Exception {
+        FakeIggy iggy = new FakeIggy();
+        iggy.createTopic("orders", "payments", 1);
+        try (var writer = new IggySinkWriter<byte[]>(
+                iggy.blockingClient(),
+                "orders",
+                "payments",
+                bytes -> bytes,
+                3,
+                Duration.ofHours(1),
+                IggySinkWriter.PartitioningStrategy.BALANCED)) {
+            byte[] input = new byte[1];
+            for (byte value : "ABC".getBytes(StandardCharsets.UTF_8)) {
+                input[0] = value;
+                writer.write(input, null);
+            }
+            assertThat(iggy.messages("orders", "payments", 0)).containsExactly("A", "B", "C");
+        }
+    }
+
+    @Test
     void aBalancedWriterNeverAsksForAPartitionKey() throws Exception {
         FakeIggy iggy = new FakeIggy();
         iggy.createTopic("orders", "payments", 1);

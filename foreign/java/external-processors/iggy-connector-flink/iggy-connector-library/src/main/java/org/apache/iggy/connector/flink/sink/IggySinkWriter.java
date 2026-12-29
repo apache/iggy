@@ -132,7 +132,8 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
     @Override
     public void write(T element, Context context) throws IOException {
         log.debug("IggySinkWriter.write() called - element: {}, buffer size: {}", element, bufferedRecords);
-        byte[] payload = serializer.serialize(element);
+        // Flink or the serializer may reuse the same array before the batch is flushed.
+        byte[] payload = serializer.serialize(element).clone();
         Optional<Integer> partitionKey = partitioningStrategy == PartitioningStrategy.BALANCED
                 ? Optional.empty()
                 : serializer.extractPartitionKey(element);
