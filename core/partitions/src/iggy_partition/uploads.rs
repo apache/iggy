@@ -479,7 +479,7 @@ where
     /// stopped reading above the bound, the job lists again and reads on
     /// from there, once nothing is kept or the bound reached that point.
     /// After a delete that failed on a segment, and after
-    /// [`crate::object_delete::DELETES_PER_SWEEP_TURN`] deletes in a row,
+    /// `DELETES_PER_SWEEP_TURN` deletes in a row,
     /// that sweep goes first.
     ///
     /// A replica that is not the primary drops what it queued and cancels
