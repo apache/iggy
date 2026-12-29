@@ -65,7 +65,7 @@ pub enum ClusterAction {
     ///  iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090
     #[clap(verbatim_doc_comment, visible_alias = "a")]
     Admit(ClusterAdmitArgs),
-    /// Cancel a cluster operation that has not taken effect yet
+    /// Request to cancel a cluster operation that has not taken effect yet
     ///
     /// A cancelled admission loses its grant. A cancelled evacuation,
     /// redistribution or replacement starts no more moves, the moves it
@@ -73,6 +73,10 @@ pub enum ClusterAction {
     /// A partition move or a change of the metadata voters can be cancelled
     /// until it cuts over, and a release activation until its dispatch is
     /// authorised.
+    /// The server refuses to cancel a move that holds copies retained from an
+    /// earlier move. A move can also still cut over after the server accepts
+    /// its cancellation. Follow it with iggy cluster operation --operation-id
+    /// until its state is final.
     /// Prints the request id before it sends the request. Repeat a lost
     /// request with the same request id.
     ///

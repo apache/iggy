@@ -2018,13 +2018,18 @@ handshake_grace = "10 s"
 # A geo topic can set its own with the topic option of the same name.
 #positions_publish_interval = "1 s"
 # The shortest time between two stores of positions for the offsets that
-# consumers and groups store themselves (StoreConsumerOffset). Such a store is
-# answered only once this node's bucket holds its position, so a consumer that
-# fails over reads none of it again. A store that finds no put running is
-# stored at once, and the stores that arrive during a put or within the
-# interval share the next one. Each put rewrites the node's whole object of
-# the log. "disabled" answers them at the local commit and leaves them to
-# positions_publish_interval. Up to 1 s.
+# consumers and groups store themselves (StoreConsumerOffset). With a positive
+# interval, a store with a Quorum ack, on a topic that publishes its positions
+# through the bucket, is answered only once this node's bucket holds its
+# position. A store with NoAck, or on a geo_link topic, does not wait for the
+# bucket. Before a consumer resumes in another datacenter, wait until that
+# datacenter has adopted the stored offset. A consumer that resumes sooner can
+# read messages again.
+# A store that waits and finds no put running is stored at once, and the
+# stores that arrive during a put or within the interval share the next one.
+# Each put rewrites the node's whole object of the log. "disabled" answers
+# every store at the local commit and leaves it to positions_publish_interval.
+# Up to 1 s.
 # A geo topic can set its own with the topic option of the same name.
 #consumer_offset_upload_interval = "50 ms"
 # How often a node lists the consumer group positions that each peer stores,

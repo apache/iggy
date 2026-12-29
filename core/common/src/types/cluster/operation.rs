@@ -116,12 +116,13 @@ pub struct AdmitClusterNode {
     pub expires_at: IggyTimestamp,
 }
 
-/// Cancel a cluster operation that has not taken effect yet.
+/// Request the cancellation of a cluster operation that has not taken effect yet.
 ///
 /// That is a pending or expired admission, whose grant is revoked, a placement
 /// operation that still runs, a partition move or metadata voter change that
 /// has not cut over, or a release activation whose dispatch is not authorised
-/// yet.
+/// yet. A partition move can still cut over after the server accepts its
+/// cancellation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelClusterOperation {
     /// Identity of the request, kept across its retries.
