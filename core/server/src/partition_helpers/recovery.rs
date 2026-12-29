@@ -302,6 +302,7 @@ impl LocalPartitionBoot<'_> {
                 floor: None,
                 stems_without_log: &[],
                 replica_count: self.placement.replica_count(),
+                front_gap_start: None,
             };
             if let ChainLoss::Refuse(lost) = chain_loss(&local) {
                 return Err(refused_copy(directory, self.namespace, lost));

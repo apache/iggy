@@ -70,8 +70,8 @@ use partitions::{
     SegmentFiles, StoreView, StoreViewRequest, WalStorage, chain_loss, clamp_consumer_offsets,
     copy_has_prior_life, create_partition_file_hierarchy, ensure_initial_segment,
     ensure_initial_segment_with_storage, hydrate_partition_log_with_storage, load_segments,
-    read_gap_start_with_storage, rebuild_front, recover_consumer_offsets,
-    recover_consumer_offsets_with_storage, untrimmed_front,
+    rebuild_front, recover_consumer_offsets, recover_consumer_offsets_with_storage,
+    untrimmed_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
@@ -1533,6 +1533,7 @@ async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
             namespace,
             prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
             replica_count: partition.consensus().replica_count(),
+            front_gap_start: recovered.front_gap_start,
         });
     hydrate_partition_log_with_storage(
         boot.storage,
@@ -1621,6 +1622,9 @@ struct LostChain {
     namespace: IggyNamespace,
     prefix: ObjectPrefix,
     replica_count: u8,
+    /// Where the gap before the first `.log` starts, as its first batch
+    /// records it.
+    front_gap_start: Option<u64>,
 }
 
 impl LostChain {
@@ -1631,6 +1635,7 @@ impl LostChain {
             floor,
             stems_without_log: &self.stems_without_log,
             replica_count: self.replica_count,
+            front_gap_start: self.front_gap_start,
         }
     }
 
@@ -1686,7 +1691,6 @@ async fn rebuild_lost_chain<B: MessageBus, SB: SuperblockStore>(
     };
     let storage = partition.storage();
     let anchors = read_anchors(&storage, partition_dir, &lost.stems_without_log, front).await?;
-    let front_gap_start = read_front_gap_start(partition, partition_dir).await?;
     let rebuilt = match rebuild_front(
         view,
         &RebuildInput {
@@ -1695,7 +1699,6 @@ async fn rebuild_lost_chain<B: MessageBus, SB: SuperblockStore>(
             anchors: &anchors,
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
-            front_gap_start,
         },
     ) {
         Ok(rebuilt) => rebuilt,
@@ -1773,32 +1776,6 @@ pub async fn read_anchors(
         anchors.extend(anchor.map(|anchor| (start, anchor)));
     }
     Ok(anchors)
-}
-
-/// Where the gap before the first local segment of `partition` starts, as
-/// its first batch records it, when recovery found the segment marked.
-async fn read_front_gap_start<B: MessageBus, SB: SuperblockStore>(
-    partition: &IggyPartition<B, SB>,
-    partition_dir: &str,
-) -> Result<Option<u64>, ServerError> {
-    let (Some(segment), Some(storage)) = (
-        partition.log.segments().first(),
-        partition.log.storages().first(),
-    ) else {
-        return Ok(None);
-    };
-    let (Some(messages_path), _) = storage.segment_and_index_paths() else {
-        return Ok(None);
-    };
-    if !segment.starts_after_gap {
-        return Ok(None);
-    }
-    read_gap_start_with_storage(&partition.storage(), &messages_path, segment)
-        .await
-        .map_err(|source| ServerError::PartitionChainRebuildIo {
-            dir: PathBuf::from(partition_dir),
-            source,
-        })
 }
 
 /// The refusal of the copy in `partition_dir` for the reason in `refusal`.

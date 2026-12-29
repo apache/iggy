@@ -732,6 +732,7 @@ impl Preflight<'_> {
             floor: wal.tiered_floor,
             stems_without_log: &segments.stems_without_log,
             replica_count,
+            front_gap_start: segments.first_gap_start,
         };
         match chain_loss(&local) {
             ChainLoss::Fresh => return Ok(None),
@@ -775,7 +776,6 @@ impl Preflight<'_> {
                 anchors: &anchors,
                 local_sealed: &segments.local_sealed,
                 checkpoint_start: wal.segment_checkpoint.map(|position| position.start_offset),
-                front_gap_start: segments.first_gap_start,
             },
         )
         .map_err(|error| match error {

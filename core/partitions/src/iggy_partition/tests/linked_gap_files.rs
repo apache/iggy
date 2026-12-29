@@ -638,6 +638,30 @@ async fn given_a_first_segment_above_a_gap_when_the_partition_boots_should_retur
     );
 }
 
+/// A linked log that starts above a gap has no chain until its topic tiers
+/// and the tiering lane writes one, so a replica that restarts in between
+/// finds a front above zero and no chain. Where boot says the gap starts
+/// tells that front from one that lost segments, so the copy is not refused
+/// for a state transfer that no other replica could serve either.
+#[compio::test]
+async fn given_a_first_segment_above_a_gap_and_no_chain_when_its_loss_is_decided_should_open_a_fresh_chain()
+ {
+    let batches = [origin_batch(40, 2), origin_batch(42, 1)];
+
+    let booted = Box::pin(boot_after(&batches, |_| {})).await.unwrap();
+
+    assert_eq!(booted.front, Some(40));
+    let local = crate::LocalFront {
+        front: booted.front,
+        watermark: None,
+        floor: None,
+        stems_without_log: &booted.stems_without_log,
+        replica_count: 3,
+        front_gap_start: booted.front_gap_start,
+    };
+    assert_eq!(crate::chain_loss(&local), crate::ChainLoss::Fresh);
+}
+
 /// The mark above a gap names where the gap starts, so a boot that lost the
 /// segment between two gaps does not take the gaps for one.
 #[compio::test]

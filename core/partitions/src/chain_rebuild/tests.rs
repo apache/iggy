@@ -177,12 +177,12 @@ impl Local {
                 floor: self.floor,
                 stems_without_log: &self.stems,
                 replica_count: REPLICAS,
+                front_gap_start: self.front_gap_start,
             },
             created_revision: PREFIX.created_revision,
             anchors: &self.anchors,
             local_sealed: &self.sealed,
             checkpoint_start: self.checkpoint_start,
-            front_gap_start: self.front_gap_start,
         }
     }
 
@@ -215,6 +215,7 @@ fn copy_front(
         floor,
         stems_without_log: stems,
         replica_count,
+        front_gap_start: None,
     })
 }
 
@@ -275,6 +276,34 @@ fn given_a_copy_with_peers_and_a_front_above_the_trim_with_no_trace_of_an_evicti
     assert_eq!(
         local_front(Some(50), 20, None, &[10, 20]),
         ChainLoss::Refuse(lost(21, 49, unconfirmed))
+    );
+}
+
+/// A linked log can start after a gap, and a replica that restarts after
+/// its topic turns tiering on but before its first chain write finds that
+/// front with no chain beside it. Every replica of a `geo_link` partition
+/// can be in that state, so refusing them would leave no donor. A gap from
+/// the first kept offset or lower accounts for the front, and one that
+/// starts above it leaves the offsets between them unaccounted for.
+#[test]
+fn given_a_copy_with_peers_whose_front_starts_after_a_gap_when_deciding_should_refuse_only_a_gap_above_the_first_kept_offset()
+ {
+    let decide = |watermark: u64, front_gap_start| {
+        chain_loss(&LocalFront {
+            front: Some(50),
+            watermark: (watermark > 0).then_some(watermark),
+            floor: None,
+            stems_without_log: &[],
+            replica_count: REPLICAS,
+            front_gap_start,
+        })
+    };
+    assert_eq!(decide(0, Some(0)), ChainLoss::Fresh);
+    assert_eq!(decide(20, Some(21)), ChainLoss::Fresh);
+    assert_eq!(decide(20, Some(10)), ChainLoss::Fresh);
+    assert_eq!(
+        decide(20, Some(22)),
+        ChainLoss::Refuse(lost(21, 49, ChainLostReason::AboveFloor { floor: None }))
     );
 }
 

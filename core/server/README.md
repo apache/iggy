@@ -700,7 +700,11 @@ what is left on disk:
   front, and so does a front that left the disk with the chain. A partition
   with one replica starts a new chain that records that front. A replicated
   one is refused and rejoins by state transfer, since a truncation up to that
-  front would reach every replica.
+  front would reach every replica. A first `.log` whose first batch marks a
+  gap that starts at or below the first offset that retention kept is the
+  exception: a linked log can start after a gap, and a restart before its
+  first chain write finds no chain beside it. Such a partition starts a new
+  chain however many replicas it has.
 - Otherwise the node rebuilds the chain from the store before the partition
   serves. It lists the partition's objects, reads the metadata of each segment
   from the first offset retention kept up to the first local `.log`, and

@@ -74,6 +74,10 @@ pub struct LocalFront<'a> {
     pub stems_without_log: &'a [u64],
     /// The replicas of the partition's consensus group.
     pub replica_count: u8,
+    /// Where the gap before the first local segment starts, when its first
+    /// batch says that the log holds no offset between the segment before
+    /// it and the front.
+    pub front_gap_start: Option<u64>,
 }
 
 impl LocalFront<'_> {
@@ -90,6 +94,13 @@ const fn first_kept(watermark: Option<u64>) -> u64 {
         Some(last_removed) => last_removed.saturating_add(1),
         None => 0,
     }
+}
+
+/// Whether a log never held the offsets from `first_kept` up to its front:
+/// its first batch marks a gap that starts at or below `first_kept`, as a
+/// linked log that starts after a gap does.
+const fn never_held(front_gap_start: Option<u64>, first_kept: u64) -> bool {
+    matches!(front_gap_start, Some(gap_start) if gap_start <= first_kept)
 }
 
 /// What a partition whose chain is gone does about it.
@@ -290,7 +301,10 @@ impl fmt::Display for ChainLostReason {
 /// chain. A sole copy recovers as it would untiered, and its new chain
 /// records that front. A copy with peers is refused for a state transfer:
 /// its primary would commit the trim point of that front as a truncation
-/// of every replica.
+/// of every replica. A front whose first batch marks a gap that starts at
+/// or below the first offset retention kept lost nothing: a linked log can
+/// start after a gap, and a restart before the first chain write finds no
+/// chain beside it, see [`untrimmed_front`].
 ///
 /// A new chain under an existing floor holds no advance for the segments at
 /// or below it. The floor repair, see
@@ -312,7 +326,7 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     if local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from) {
         return ChainLoss::Rebuild;
     }
-    if local.replica_count > 1 {
+    if local.replica_count > 1 && !never_held(local.front_gap_start, from) {
         return ChainLoss::Refuse(ChainLost {
             from,
             to: front.saturating_sub(1),
@@ -344,9 +358,12 @@ pub const fn untrimmed_front(
     replica_count: u8,
 ) -> Option<PartitionRecoveryRefusal> {
     let first_kept = first_kept(watermark);
-    let never_held = matches!(front_gap_start, Some(gap_start) if gap_start <= first_kept);
     match front {
-        Some(first_start) if first_start > first_kept && replica_count > 1 && !never_held => {
+        Some(first_start)
+            if first_start > first_kept
+                && replica_count > 1
+                && !never_held(front_gap_start, first_kept) =>
+        {
             Some(PartitionRecoveryRefusal::FrontWithoutTrimPoint {
                 first_start,
                 first_kept,
@@ -446,10 +463,6 @@ pub struct RebuildInput<'a> {
     /// The first offset of the segment the WAL checkpoint names, which
     /// recovery keeps on disk.
     pub checkpoint_start: Option<u64>,
-    /// Where the gap before the first local segment starts, when its first
-    /// batch says that the log holds no offset between the segment before
-    /// it and the front.
-    pub front_gap_start: Option<u64>,
 }
 
 /// Why a rebuild wrote no chain.
@@ -531,7 +544,7 @@ pub fn rebuild_front(
         front,
         floor: local.floor,
         checkpoint_start: input.checkpoint_start,
-        front_gap_start: input.front_gap_start,
+        front_gap_start: local.front_gap_start,
     };
     let mut walked = walk.objects(from)?;
     walk.cross_check(&mut walked, from)?;
