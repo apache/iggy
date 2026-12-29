@@ -669,12 +669,15 @@ only up to the lowest offset a consumer or a consumer group stored on the
 primary. While the offset file of one of them did not load at boot, the
 primary deletes no object, since a peer may keep a segment for that offset.
 Boot keeps such a file, torn or corrupt ones included, until a store or a
-delete of its consumer replaces it. On a partition with peers, a primary that
+delete of its consumer replaces it, or until the partition retires its
+consumer group. On a partition with peers, a primary that
 holds such a file refuses a delete of that offset, since it has no entry for
 it, so the consumer stores an offset first, or a primary that loaded the file
 accepts the delete. The gauge `partition_consumer_offsets_stranded` counts
 such files. The file of a consumer group that metadata deleted holds nothing
-back once the partition retires that group, and it stays on disk.
+back once the partition retires that group, and the next boot after a
+checkpoint that holds the retirement removes it. The files of groups managed
+outside the server hold nothing back either.
 
 The manifest names the primary that wrote it: the `cluster_uid` of the
 cluster and the view of the partition's consensus group. A primary replaces
