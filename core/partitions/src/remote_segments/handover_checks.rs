@@ -21,7 +21,7 @@ use std::time::Duration;
 use futures::future;
 use futures::{StreamExt, TryStreamExt, stream};
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
-use iggy_object_store::ObjectPrefix;
+use iggy_object_store::{ObjectPrefix, TierJobClass};
 
 use super::{
     HandoverVersions, RemoteSegments, STORED_SEGMENT_CHECKS, SegmentVerification,
@@ -32,6 +32,27 @@ use crate::poll_plan::DiskFault;
 use crate::segment_chain::SegmentRecord;
 
 impl HandoverVersions {
+    /// Share equal results after both passes have independently checked them.
+    /// The caches still invalidate and refresh their entries independently.
+    pub fn share_verified_versions(&mut self, other: &Self) {
+        let (Some((store, layout, prefix)), Some((other_store, other_layout, other_prefix))) =
+            (&self.source, &other.source)
+        else {
+            return;
+        };
+        if !Weak::ptr_eq(store, other_store) || layout != other_layout || prefix != other_prefix {
+            return;
+        }
+        for (offset, (record, version)) in &mut self.segments {
+            if let Some((other_record, other_version)) = other.segments.get(offset)
+                && record == other_record
+                && *version == *other_version
+            {
+                *version = Rc::clone(other_version);
+            }
+        }
+    }
+
     pub(crate) fn recheck_budget(&self, records: &[SegmentRecord]) -> Duration {
         version_pass_budget(records.iter().map(|record| {
             self.segments
@@ -65,7 +86,7 @@ impl RemoteSegments {
         }
         versions.source = Some(source);
         let verification = if for_cut {
-            SegmentVerification::Offer
+            SegmentVerification::Offer(None)
         } else {
             SegmentVerification::Transfer
         };
@@ -114,7 +135,7 @@ impl RemoteSegments {
             {
                 let _old = versions
                     .segments
-                    .insert(record.start_offset, (*record, version));
+                    .insert(record.start_offset, (*record, Rc::new(version)));
                 verified += 1;
             }
         }
@@ -182,13 +203,15 @@ impl RemoteSegments {
         }
     }
 
-    pub(super) fn concurrent_segment_checks(&self) -> usize {
+    pub(super) fn concurrent_segment_checks(&self, class: TierJobClass) -> usize {
         // A filesystem check can occupy a verification slot for a full log
         // scan. Start the next one's deadline only after that check finishes.
         if self.scans_log_locally() {
             1
         } else {
-            STORED_SEGMENT_CHECKS
+            self.objects
+                .job_capacity(class)
+                .clamp(1, STORED_SEGMENT_CHECKS)
         }
     }
 }

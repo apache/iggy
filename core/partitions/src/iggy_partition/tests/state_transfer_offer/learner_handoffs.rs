@@ -236,6 +236,70 @@ async fn given_cancelled_singleton_expiry_when_cleanup_recovers_should_transfer_
 }
 
 #[compio::test]
+async fn given_expired_singleton_when_reanchored_should_offer_both_expiries_without_install() {
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let mut donor = Box::new(test_partition_on_shared_bus(1));
+    Box::pin(open_disk_partition(&mut donor, &config)).await;
+    donor.set_offset_reservation_lease(test_lease(99));
+    Box::pin(append_one(&mut donor, &config, 1)).await;
+    Box::pin(rotate_checkpoint_and_expire(&mut donor, &config, 1)).await;
+
+    let directory = config.get_partition_path(1, 1, 0);
+    let prefix = LocalExpiry {
+        group: donor.namespace().inner(),
+        incarnation: donor.created_revision(),
+        start: 0,
+        through: 0,
+    };
+    assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(prefix));
+    let journal::superblock::SuperblockContents::Present(bytes) =
+        PingPongSuperblock::inspect(Path::new(&directory))
+            .await
+            .unwrap()
+    else {
+        panic!("missing persisted append reservation");
+    };
+    let state = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert_eq!(state.offset_reserved, 100);
+    donor.restore_offset_frontier(Some(&state));
+    Box::pin(donor.reanchor_to_offset_frontier(&config))
+        .await
+        .unwrap();
+    assert_eq!((donor.offset_frontier(), donor.mint_frontier()), (1, 100));
+
+    Box::pin(append_one(&mut donor, &config, 2)).await;
+    assert_eq!(donor.offset_frontier(), 101);
+    Box::pin(rotate_checkpoint_and_expire(&mut donor, &config, 101)).await;
+
+    let expiry = LocalExpiry {
+        through: 100,
+        ..prefix
+    };
+    assert_eq!(LocalExpiry::read(&directory).await.unwrap(), Some(expiry));
+    let offer = Box::pin(donor.state_transfer_offer(&config)).await.unwrap();
+    assert!(offer.segments.is_empty());
+    let offsets = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    assert_eq!(*offer.offsets.1, offsets.encode_with_expiry(expiry));
+}
+
+async fn rotate_checkpoint_and_expire(
+    donor: &mut IggyPartition<Rc<IggyMessageBus>>,
+    config: &PartitionsConfig,
+    next: u64,
+) {
+    Box::pin(donor.rotate_segment_at(config, next))
+        .await
+        .unwrap();
+    let wal = Rc::clone(donor.persistence.as_ref().unwrap());
+    wal.request_checkpoint();
+    Box::pin(donor.checkpoint_persistence(config)).await;
+    wal.drain_with_timeout(compio::time::sleep).await.unwrap();
+    let removed = Box::pin(donor.remove_sealed_segments_up_to(next - 1)).await;
+    assert_eq!((removed.segments, removed.messages), (1, 1));
+}
+
+#[compio::test]
 async fn given_expiry_cleanup_pending_at_restart_should_finish_the_old_sidecars_before_opening() {
     let root = tempfile::tempdir().unwrap();
     let config = offsets_config(&root);

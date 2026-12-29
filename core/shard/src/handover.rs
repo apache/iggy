@@ -359,10 +359,8 @@ impl Handovers {
         }) {
             return None;
         }
-        let readiness_finished = self
-            .store_checks
-            .get(&operation)
-            .is_some_and(|check| check.result.borrow().is_some());
+        let readiness_result = self.store_checks.get(&operation).map(|check| &check.result);
+        let readiness_finished = readiness_result.is_some_and(|result| result.borrow().is_some());
         // A refresh can take several passes. Do not snapshot its whole
         // evicted prefix on each pass while waiting to start the cut check.
         if previous.is_none() && !readiness_finished && partition.handover_scans_evicted_files() {
@@ -431,10 +429,16 @@ impl Handovers {
                 _scope: scope,
             },
         );
+        let readiness_result = readiness_result.cloned();
         let bus = consensus.message_bus().clone();
         consensus.message_bus().spawn(async move {
             let check = current.check_for_cut(&mut versions, || bus.monotonic_now());
             if let Ok(ready) = token.run_until_cancelled(check).await {
+                if let Some(readiness_result) = readiness_result
+                    && let Some((_, _, checked)) = readiness_result.borrow().as_ref()
+                {
+                    versions.share_verified_versions(checked);
+                }
                 let _reply = result.replace(Some((bus.monotonic_now(), ready, versions)));
             }
         });

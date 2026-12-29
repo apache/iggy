@@ -118,14 +118,16 @@ async fn with_damaged_filesystem_log(
 async fn given_a_damaged_filesystem_log_when_offering_should_end_the_stored_front_before_it() {
     let classes = Rc::default();
     let (_directory, remote, records) = with_damaged_filesystem_log(&classes).await;
+    let first_offset = records[0].start_offset;
+    let checks: Vec<_> = records.into_iter().map(|record| (record, None)).collect();
     assert_eq!(
         remote
-            .stored_front(log().key.prefix, &records)
+            .stored_front(log().key.prefix, &checks, &WalStorage::default())
             .await
             .into_iter()
             .map(|version| version.start_offset)
             .collect::<Vec<_>>(),
-        [records[0].start_offset]
+        [first_offset]
     );
     assert_eq!(*classes.borrow(), [TierJobClass::SegmentVerification; 2]);
 }
@@ -439,6 +441,162 @@ async fn given_filesystem_replacements_when_validating_should_match_split_header
     );
 }
 
+#[derive(Default)]
+struct PendingHeads {
+    classes: RefCell<Vec<TierJobClass>>,
+}
+
+impl RemoteObjects for PendingHeads {
+    fn job_capacity(&self, class: TierJobClass) -> usize {
+        if class == TierJobClass::Delete {
+            2
+        } else {
+            assert_eq!(class, TierJobClass::SegmentVerification);
+            1
+        }
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        _key: &'a str,
+        _range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        panic!("the first HEAD pair has not completed");
+    }
+
+    fn eviction_heads<'a>(
+        &'a self,
+        _log_key: &'a str,
+        _index_key: &'a str,
+        _size: u64,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.classes.borrow_mut().push(TierJobClass::Delete);
+        future::pending().boxed_local()
+    }
+
+    fn transfer_heads<'a>(
+        &'a self,
+        _log_key: &'a str,
+        _index_key: &'a str,
+        _size: u64,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.classes
+            .borrow_mut()
+            .push(TierJobClass::SegmentVerification);
+        future::pending().boxed_local()
+    }
+}
+
+#[compio::test]
+async fn given_queued_head_pairs_when_checking_a_batch_should_start_only_configured_capacity() {
+    let layout = KeyLayout::new("iggy").unwrap();
+    let store = MemoryStore::new();
+    let (record, _) = store_segment(&store, &layout, START_OFFSET).await;
+    let records = [record; 3];
+    let objects = Rc::new(PendingHeads::default());
+    let remote = RemoteSegments::new(objects.clone(), layout);
+    let prefix = log().key.prefix;
+
+    let mut replacements = Box::pin(remote.validate_replacements(prefix, records.iter()));
+    assert!(futures::poll!(replacements.as_mut()).is_pending());
+    assert_eq!(*objects.classes.borrow(), [TierJobClass::Delete; 2]);
+    drop(replacements);
+
+    objects.classes.borrow_mut().clear();
+    let segments = records.map(|record| (record, None));
+    let storage = WalStorage::default();
+    let mut offer = Box::pin(remote.stored_front(prefix, &segments, &storage));
+    assert!(futures::poll!(offer.as_mut()).is_pending());
+    assert_eq!(
+        *objects.classes.borrow(),
+        [TierJobClass::SegmentVerification]
+    );
+}
+
+#[compio::test]
+async fn given_a_local_offer_log_should_sample_remote_and_fall_back_if_local_changes() {
+    let store = Rc::new(RecordingStore::new(MemoryStore::new()));
+    let calls = store.calls();
+    let layout = KeyLayout::new("iggy").unwrap();
+    let (record, [log_key, _]) = store_segment(&*store, &layout, START_OFFSET).await;
+    let local = tempfile::NamedTempFile::new().unwrap();
+    let body = ObjectStore::get_range(&*store, &log_key, 0..record.size)
+        .await
+        .unwrap()
+        .bytes;
+    std::fs::write(local.path(), body).unwrap();
+
+    let prefix = log().key.prefix;
+    let remote = RemoteSegments::new(store, layout);
+    let storage = WalStorage::default();
+    let segments = [(record, Some(local.path().to_str().unwrap().to_owned()))];
+    for expected in [0..1, 0..record.size] {
+        let before = calls.all().len();
+        let checked = remote.stored_front(prefix, &segments, &storage).await;
+        assert_eq!(checked.len(), 1);
+        let all = calls.all();
+        let log_reads: Vec<_> = all[before..]
+            .iter()
+            .filter_map(|call| {
+                if let StoreCall::GetRange { key, range } = call
+                    && key == &log_key
+                {
+                    Some(range.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(log_reads, [expected]);
+        std::fs::write(local.path(), vec![0; usize::try_from(record.size).unwrap()]).unwrap();
+    }
+}
+
+#[compio::test]
+async fn given_independent_handover_checks_should_share_only_equal_versions() {
+    let store = Rc::new(MemoryStore::new());
+    let layout = KeyLayout::new("iggy").unwrap();
+    let (record, _) = store_segment(&*store, &layout, START_OFFSET).await;
+    let remote = RemoteSegments::new(store, layout);
+    let prefix = log().key.prefix;
+    let mut readiness = HandoverVersions::default();
+    let mut cut = HandoverVersions::default();
+    assert_eq!(
+        remote
+            .check_handover(prefix, &[record], &mut readiness, false)
+            .await,
+        None
+    );
+    assert_eq!(
+        remote
+            .check_handover(prefix, &[record], &mut cut, true)
+            .await,
+        None
+    );
+    let original = &readiness.segments[&START_OFFSET].1;
+    assert!(!Rc::ptr_eq(&cut.segments[&START_OFFSET].1, original));
+    cut.share_verified_versions(&readiness);
+    assert!(Rc::ptr_eq(&cut.segments[&START_OFFSET].1, original));
+
+    let (checked, version) = cut.segments.get_mut(&START_OFFSET).unwrap();
+    let mut changed_log = version.log.clone();
+    assert!(
+        changed_log
+            .metadata
+            .insert("extra".to_owned(), "changed".to_owned())
+            .is_none()
+    );
+    *version = Rc::new(ReplacementVersion {
+        start_offset: checked.start_offset,
+        log: changed_log,
+        index: version.index.clone(),
+    });
+    cut.share_verified_versions(&readiness);
+    assert!(!Rc::ptr_eq(&cut.segments[&START_OFFSET].1, original));
+}
+
 #[compio::test]
 async fn given_a_verified_remote_pair_when_probing_again_should_only_recheck_its_versions() {
     let store = RecordingStore::new(MemoryStore::new());
@@ -669,12 +827,12 @@ async fn given_a_failed_range_when_verifying_a_segment_should_identify_the_faile
     for (verification, failed_key, expected_stage) in [
         (eviction, &log_key, "reading the remote log sample"),
         (
-            SegmentVerification::Offer,
+            SegmentVerification::Offer(None),
             &log_key,
             "reading the remote log range",
         ),
         (
-            SegmentVerification::Offer,
+            SegmentVerification::Offer(None),
             &index_key,
             "reading the remote index range",
         ),
@@ -752,7 +910,14 @@ async fn given_an_index_inside_a_payload_when_confirming_a_remote_pair_should_re
                 )
                 .await
         );
-        assert!(remote.stored_front(prefix, &[record]).await.is_empty());
+        let offered = remote
+            .stored_front(
+                prefix,
+                &[(record, Some(local.path().to_str().unwrap().to_owned()))],
+                &WalStorage::default(),
+            )
+            .await;
+        assert_eq!(offered.len(), 0);
         assert_eq!(
             remote
                 .check_handover(prefix, &[record], &mut HandoverVersions::default(), true)

@@ -21,6 +21,7 @@ use super::{
 };
 use crate::persistence::PartitionPersistence;
 use crate::segment_chain::EmptyFrontTrim;
+use crate::state_transfer::{ExpiryReservation, LocalExpiry};
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
 use crate::{PartitionRecoveryError, PartitionRecoveryRefusal, PartitionsConfig};
 use consensus::{
@@ -184,6 +185,7 @@ where
             );
             return Err(IggyError::CannotSyncFile.into());
         }
+        self.persist_expiry_reservation(frontier).await?;
         self.plant_at_offset_frontier(config, frontier, namespace)
             .await?;
         if let Some(persistence) = persistence
@@ -222,6 +224,58 @@ where
             return Err(IggyError::CannotSyncFile);
         }
         Ok(())
+    }
+
+    async fn persist_expiry_reservation(&self, frontier: u64) -> Result<(), IggyError> {
+        if frontier != self.durable_offset_reserved.get()
+            || frontier <= self.offset_frontier()
+            || self.consensus.is_learner()
+            || self.linked
+            || self.requires_state_transfer()
+            || self
+                .log
+                .segments()
+                .iter()
+                .any(|segment| segment.size.as_bytes_u64() != 0)
+        {
+            return Ok(());
+        }
+        let (Some(expected), Some(directory)) = (
+            self.expiry_frontier(self.offset_frontier()),
+            self.partition_dir.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let storage = self.storage();
+        let expiry = LocalExpiry::read_with_storage(&storage, directory)
+            .await
+            .map_err(|error| {
+                warn!(directory, %error, "cannot read local expiry during boot re-anchor");
+                IggyError::CannotReadFile
+            })?;
+        let Some(prefix) = expiry.filter(|proof| proof.same_frontier(expected)) else {
+            return Ok(());
+        };
+
+        // No sealed predecessor survives to anchor this gap. Publish the
+        // exact expired range and resumed lease boundary before opening the tail.
+        ExpiryReservation {
+            prefix,
+            start: frontier,
+        }
+        .replace_with_storage(&storage, directory)
+        .await
+        .map_err(|error| {
+            warn!(directory, %error, "cannot persist local expiry reservation");
+            IggyError::CannotWriteToFile
+        })?;
+        storage
+            .sync_directory(Path::new(directory))
+            .await
+            .map_err(|error| {
+                warn!(directory, %error, "cannot sync local expiry reservation");
+                IggyError::CannotSyncFile
+            })
     }
 
     /// A reservation does not make the new front recoverable on its own:

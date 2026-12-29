@@ -40,7 +40,8 @@ impl RemoteSegments {
         read: impl AsyncFn(&str, Range<u64>) -> Result<ObjectRange, ObjectStoreError>,
     ) -> Result<(), (&'static str, ObjectStoreError)> {
         let check = SegmentIndexCheck::from(record);
-        if let SegmentVerification::Eviction(Some((path, storage))) = verification
+        if let SegmentVerification::Eviction(Some((path, storage)))
+        | SegmentVerification::Offer(Some((path, storage))) = verification
             && log.crc32c == Some(record.crc32c)
         {
             let _window = self.local_eviction_reads.acquire(HASH_STEP_LEN).await;

@@ -264,15 +264,19 @@ the segment list, so resolving a poll's start by offset or timestamp is unchange
 
 ### Roles
 
-Every replica can check the uploaded bytes against its own copy before evicting, without re-reading
-the segment on the eviction path. A mismatch never evicts and never advances the floor. To that end
-each replica of a tiered topic hashes every segment on its commit path, so the hash describes the
-bytes consensus agreed on rather than what a disk returns later. A segment not fully hashed that
-way, because it sealed or was active before the replica applied the enable, or arrived by state
-transfer, is hashed once from disk, a weaker guarantee named as such. Hashes are durable from the
-moment they exist: a replica keeps each segment's hash, each applied advance's hash until its check
-has run, and the check's result, and state transfer carries them, so no restart, snapshot or
-install loses a hash or a pending check.
+Each replica checks the uploaded segment against its commit-path hash when checking a floor
+advance. A mismatch blocks the floor advance and eviction. The hash describes the bytes consensus
+agreed on rather than what a disk returns later. A segment not fully hashed that way, because it
+sealed or was active before the replica applied the enable, or arrived by state transfer, is
+hashed once from disk, a weaker guarantee named as such. Hashes are durable from the moment
+they exist: a replica keeps each segment's hash, each applied advance's hash until its check has
+run, and the check's result. State transfer carries them, so no restart, snapshot or install
+loses a hash or a pending check.
+
+Before evicting an indexed segment, a replica also checks that the remote index points to the
+right batch boundaries. With a matching provider CRC32C and a readable local copy, this check
+scans the local log and samples the remote body. If the local scan cannot verify the log, the
+replica verifies the remote log and index using range reads.
 
 #### Primary: upload and floor advancement
 

@@ -275,6 +275,10 @@ where
 {
     type Store = TierStore<S, B>;
 
+    fn job_capacity(&self, class: TierJobClass) -> usize {
+        self.inner.classes.borrow()[slot(class)].limits.jobs
+    }
+
     fn verification_read_budget(&self, size: u64) -> Duration {
         self.store().verification_read_budget(size)
     }

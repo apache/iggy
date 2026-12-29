@@ -116,7 +116,7 @@ fn version_pass_budget(missing_indexes: impl ExactSizeIterator<Item = bool>) -> 
 
 #[derive(Clone, Copy)]
 enum SegmentVerification<'a> {
-    Offer,
+    Offer(Option<(&'a str, &'a WalStorage)>),
     Transfer,
     Eviction(Option<(&'a str, &'a WalStorage)>),
     Replacement,
@@ -127,6 +127,11 @@ type SegmentRead = Result<Frozen<4096>, DiskFault>;
 /// The reads of an [`ObjectStore`], behind a pointer, so a partition does not
 /// carry the provider's type.
 pub trait RemoteObjects {
+    /// The configured capacity for checks that start on this job class.
+    fn job_capacity(&self, _class: TierJobClass) -> usize {
+        usize::MAX
+    }
+
     /// See [`ObjectStore::get_range`].
     fn get_range<'a>(
         &'a self,
@@ -325,6 +330,10 @@ impl<E> ExecutorObjects<E> {
 }
 
 impl<E: TierExecutor> RemoteObjects for ExecutorObjects<E> {
+    fn job_capacity(&self, class: TierJobClass) -> usize {
+        self.executor.job_capacity(class)
+    }
+
     fn get_range<'a>(
         &'a self,
         key: &'a str,
@@ -1252,11 +1261,15 @@ impl RemoteSegments {
     pub(crate) async fn stored_front(
         &self,
         prefix: ObjectPrefix,
-        segments: &[SegmentRecord],
+        segments: &[(SegmentRecord, Option<String>)],
+        storage: &WalStorage,
     ) -> Vec<ReplacementVersion> {
         stream::iter(segments)
-            .map(|record| self.checked_segment_objects(prefix, record, SegmentVerification::Offer))
-            .buffered(self.concurrent_segment_checks())
+            .map(|(record, path)| {
+                let local = path.as_deref().map(|path| (path, storage));
+                self.checked_segment_objects(prefix, record, SegmentVerification::Offer(local))
+            })
+            .buffered(self.concurrent_segment_checks(TierJobClass::SegmentVerification))
             .take_while(|version| future::ready(version.is_some()))
             .filter_map(future::ready)
             .collect()
@@ -1303,7 +1316,7 @@ impl RemoteSegments {
                     .await
                     .ok_or(record.start_offset)
             })
-            .buffered(self.concurrent_segment_checks())
+            .buffered(self.concurrent_segment_checks(TierJobClass::Delete))
             .try_collect()
             .await
     }
@@ -1459,7 +1472,7 @@ impl RemoteSegments {
                 .await
         } else {
             self.timed_store_read(STORED_SEGMENT_HEAD_TIMEOUT, || match verification {
-                SegmentVerification::Offer | SegmentVerification::Transfer => self
+                SegmentVerification::Offer(_) | SegmentVerification::Transfer => self
                     .objects
                     .transfer_heads(&log_key, &index_key, record.size, scope.token()),
                 SegmentVerification::Eviction(_) | SegmentVerification::Replacement => self
@@ -1822,11 +1835,11 @@ impl RemoteSegments {
 #[derive(Debug, Default)]
 pub struct HandoverVersions {
     source: Option<(Weak<dyn RemoteObjects>, KeyLayout, ObjectPrefix)>,
-    segments: HashMap<u64, (SegmentRecord, ReplacementVersion)>,
+    segments: HashMap<u64, (SegmentRecord, Rc<ReplacementVersion>)>,
 }
 
 /// The versions of a validated replacement's log and index.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ReplacementVersion {
     start_offset: u64,
     log: ObjectMeta,

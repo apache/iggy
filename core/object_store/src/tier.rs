@@ -331,6 +331,11 @@ pub trait TierExecutor {
         Duration::ZERO
     }
 
+    /// The configured number of jobs that can run in this class.
+    fn job_capacity(&self, _class: TierJobClass) -> usize {
+        usize::MAX
+    }
+
     /// Submits `job` under the class and scope of `request`.
     ///
     /// The job runs once its class admits it, unless its scope is cancelled

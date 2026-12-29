@@ -30,7 +30,7 @@ use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
 use crate::state_transfer::{LocalExpiry, TransferPeer};
 use crate::types::PartitionsConfig;
-use crate::{IggyPartition, RemoteSegments};
+use crate::{IggyPartition, RemoteSegments, WalStorage};
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
@@ -386,7 +386,7 @@ where
     }
 
     /// The frontier and identity an expiry record must match for an empty offer.
-    pub(super) fn expiry_frontier(&self, next_offset: u64) -> Option<LocalExpiry> {
+    pub(crate) fn expiry_frontier(&self, next_offset: u64) -> Option<LocalExpiry> {
         let through = next_offset.checked_sub(1)?;
         self.uses_local_expiry().then_some(LocalExpiry {
             group: self.namespace().inner(),
@@ -862,9 +862,10 @@ where
         if let Some((remote, prefix)) = check.source.clone() {
             let front = Rc::clone(&check.front);
             let scope = check.scope.token();
+            let storage = self.storage();
             self.consensus().message_bus().spawn(async move {
                 if let Ok(checked) = scope
-                    .run_until_cancelled(remote.check_offer_front(prefix, on_disk))
+                    .run_until_cancelled(remote.check_offer_front(prefix, &on_disk, &storage))
                     .await
                 {
                     *front.borrow_mut() = Some(checked);
@@ -937,15 +938,24 @@ where
 
     /// The records of the segments of the stored front whose `.log` is still
     /// on this disk, in offset order.
-    fn stored_front_on_disk(&self) -> Vec<SegmentRecord> {
+    fn stored_front_on_disk(&self) -> Vec<(SegmentRecord, Option<String>)> {
         self.log
             .segments()
             .iter()
-            .take_while(|segment| {
+            .zip(self.log.storages())
+            .take_while(|(segment, _)| {
                 segment.location == SegmentLocation::Remote || self.stores_segment(segment)
             })
-            .filter(|segment| segment.location != SegmentLocation::Remote)
-            .filter_map(|segment| self.sealed_segment_record(segment.start_offset))
+            .filter(|(segment, _)| segment.location != SegmentLocation::Remote)
+            .filter_map(|(segment, files)| {
+                self.sealed_segment_record(segment.start_offset)
+                    .map(|record| {
+                        (
+                            record,
+                            files.messages_reader.as_ref().map(|reader| reader.path()),
+                        )
+                    })
+            })
             .collect()
     }
 
@@ -1279,27 +1289,27 @@ impl RemoteSegments {
     async fn check_offer_front(
         &self,
         prefix: ObjectPrefix,
-        mut records: Vec<SegmentRecord>,
+        segments: &[(SegmentRecord, Option<String>)],
+        storage: &WalStorage,
     ) -> StoredFront {
-        // Yield between batches while preserving the input as the final record vector.
+        // Yield between batches so a long stored front cannot stall the shard.
         const BATCH: usize = 64;
         let mut versions = Vec::new();
-        for batch in records.chunks(BATCH) {
-            let checked = self.stored_front(prefix, batch).await;
+        for batch in segments.chunks(BATCH) {
+            let checked = self.stored_front(prefix, batch, storage).await;
             let complete = checked.len() == batch.len();
             versions.extend(checked);
             if !complete {
                 break;
             }
-            if versions.len() < records.len() {
+            if versions.len() < segments.len() {
                 yield_between_chunks().await;
             }
         }
-        records.truncate(versions.len());
-        if records.len() < records.capacity() / 2 {
-            records.shrink_to_fit();
-            versions.shrink_to_fit();
-        }
+        let records = segments[..versions.len()]
+            .iter()
+            .map(|(record, _)| *record)
+            .collect();
         StoredFront {
             records,
             versions: Some(versions),

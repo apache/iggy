@@ -536,7 +536,7 @@ The keys below bound and retry the calls that each shard sends to the store. A c
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `request_timeout` | `"30 s"` | Time limit for one attempt at a head, read, listing or delete, from 1 s to 1 h. On the `fs` backend, verified heads get a scan allowance of 1 s per 64 MiB, rounded up (16 s for a 1 GiB log). A combined check counts both log and index bytes. The caller starts a separate window of 5 s plus the scan allowance when it submits the check. Queue time counts toward that window, so the caller can time out before the store attempt starts. Verified log progress renews the window. |
+| `request_timeout` | `"30 s"` | Time limit for one attempt at a head, read, listing or delete, from 1 s to 1 h. The filesystem verification checks below add a scan allowance. |
 | `progress_timeout` | `"30 s"` | A put that streams from a file fails when the store takes no piece of its body, or gives no answer after the last piece, for this long. It has no total deadline. Each attempt at an overwrite held in memory, such as a manifest, waits the same. From 1 s to 1 h. |
 | `max_attempts` | `3` | Attempts at a call that keeps failing for a transient reason, the first one included: heads, reads, listings, deletes and the create-only puts whose body the node holds in memory. Every request of a put counts, a second attempt too. An overwrite is sent again only when its request never left the node. |
 | `retry_delay` | `"200 ms"` | Wait before the first retry, doubled for each retry after it. From 1 ms to 1 h. |
@@ -552,6 +552,13 @@ The keys below bound and retry the calls that each shard sends to the store. A c
 | `jobs.parts_in_flight` | `8` | Parts of uploads in parts that run at once on one shard, and the part copies of the merged segments that the node builds from its copy of a geo peer with `keep_copy`. An upload or a build with no part in flight sends one even when they are all taken. At least 1. |
 | `jobs.peer_copies` | `8` | Jobs of the copies of geo peers with `keep_copy` that run at once in each tier service of a shard: its service of this cluster's store and its service of each peer's store have this many each. In this cluster's store a job is one copy inside the store, a GCS rewrite or an S3 `CopyObject`, or the build of one merged segment from the copy, whose part copies also count in `jobs.parts_in_flight`. It holds no byte of the node and keeps its slot until the store answers, so these slots are their own and never wait behind segment uploads. In a peer's store a job is one object that streams through the node, with all the reads of it, and its put also takes a slot of `jobs.uploads`. The setting caps jobs, not requests: the small reads and the manifest writes of the copies have a few slots of their own, and a slow manifest write can send a second request that counts in `jobs.second_attempts`. At least 1. |
 | `abandoned_upload_grace` | `"1 h"` | How old an upload in parts that never completed must be before shard 0 of the metadata primary removes it, every hour or every grace when that is shorter, while the store identity check passes. An upload in parts gives up at half the grace, so the sweep never meets a live one. `"disabled"` turns the sweep off and leaves uploads in parts without a deadline. Otherwise at least 30 min, so the half that covers clock skew takes the 15 minutes that S3 accepts. On S3 the sweep needs `s3:ListBucketMultipartUploads` on the bucket (`arn:aws:s3:::<bucket>`) and `s3:AbortMultipartUpload` on its objects (`arn:aws:s3:::<bucket>/*`). Without them it removes nothing, and S3 keeps charging for the parts of every abandoned upload unless a bucket lifecycle rule aborts incomplete multipart uploads. |
+
+The filesystem backend adds one second per 64 MiB, rounded up, for verified reads.
+A 1 GiB log gets 16 seconds of scan allowance on its own. The combined log and index check
+uses the maximum supported index size and gets 18 seconds for the same log.
+The store attempt gets `request_timeout` plus the allowance. The caller separately gets
+5 seconds plus the allowance starting at submission. Queue time counts toward the caller's
+window. Verified log progress renews the windows.
 
 The keys below control each shard's reads from its own object store, its geo peers' stores and local segments in direct mode.
 
