@@ -338,7 +338,7 @@ async fn upload_sealed(partition: &mut IggyPartition<IggyMessageBus>, store: &Fa
 }
 
 /// Upload the same records with a wider segment boundary on the other replica.
-async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
+pub(super) async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
     let (_directory, other) = Box::pin(wider_partition(records)).await;
     let upload = other.next_segment_upload().unwrap();
     upload_segment(store, &layout(), &upload).await.unwrap();

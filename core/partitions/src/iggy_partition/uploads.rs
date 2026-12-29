@@ -710,14 +710,17 @@ where
     }
 
     /// Cancel the delete in flight when a consumer offset committed at
-    /// `committed_offset` still needs a segment it deletes. Its segments
-    /// stay queued, and a later pass takes up those the bound passes then.
+    /// `committed_offset` lies below the bound the job deletes up to. Its
+    /// segments stay queued, and a later pass takes up those the bound
+    /// passes then.
+    ///
+    /// The bound and not the queued ends decide: the job deletes a `.log`
+    /// object whose recorded end reaches up to the bound, and a log stored
+    /// by another replica can end past the local segment it was queued as.
     pub(super) fn stop_object_deletes_needed_after(&self, committed_offset: u64) {
         if let Some(running) = &self.object_deletes.running
-            && let RunningObjectDelete::Delete { sent, .. } = &running.1
-            && sent
-                .iter()
-                .any(|(_, segment)| segment.end_offset > committed_offset)
+            && let RunningObjectDelete::Delete { bound, .. } = &running.1
+            && *bound > committed_offset
         {
             // The job sends no request after this, but one it already sent
             // still lands.
