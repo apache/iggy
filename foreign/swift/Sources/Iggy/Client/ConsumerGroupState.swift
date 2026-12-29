@@ -28,6 +28,10 @@ import NIOConcurrencyHelpers
 /// the client. The coordinator fences a stale selection after a rebalance,
 /// which makes the client sync again and restart the cursor.
 final class ConsumerGroupState: Sendable {
+    /// How long a cached topic partition count stays fresh before balanced and
+    /// keyed sends refresh it once via a shared metadata read.
+    static let partitionCountTTL: Duration = .seconds(30)
+
     struct TopicKey: Hashable, Sendable {
         let stream: Identifier
         let topic: Identifier
@@ -39,6 +43,17 @@ final class ConsumerGroupState: Sendable {
         let group: Identifier
     }
 
+    struct RefreshKey: Hashable, Sendable {
+        let topic: TopicKey
+        let lineage: UInt64
+        let generation: UInt64
+    }
+
+    private struct RefreshEntry {
+        let flight = SingleFlight<UInt32>()
+        var users = 0
+    }
+
     private struct Assignment {
         var partitions: [UInt32] = []
         var generation: UInt64 = 0
@@ -46,20 +61,36 @@ final class ConsumerGroupState: Sendable {
     }
 
     private struct TopicPartitions {
+        var generation: UInt64 = 0
         var count: UInt32?
+        var countUpdatedAt: ContinuousClock.Instant?
         var contexts: [UInt32: PartitionContext] = [:]
         var cursor: UInt = 0
+
+        mutating func invalidate() {
+            generation &+= 1
+            count = nil
+            countUpdatedAt = nil
+            contexts.removeAll()
+        }
     }
 
     private struct Storage {
         var assignments: [GroupKey: Assignment] = [:]
         var topics: [TopicKey: TopicPartitions] = [:]
+        var discoveryGeneration: UInt64 = 0
+        var refreshes: [RefreshKey: RefreshEntry] = [:]
+        var backgroundRefreshes: Set<RefreshKey> = []
         /// The groups the last sync found this client a member of, so the
         /// heartbeat can sync them again.
         var joinedGroups: Set<GroupKey> = []
         /// Moves on with every session that ends, so a sync answered under a
         /// replaced session is told apart.
         var sessionScope: UInt64 = 0
+
+        func refreshKey(_ key: TopicKey, lineage: UInt64) -> RefreshKey {
+            RefreshKey(topic: key, lineage: lineage, generation: topics[key]?.generation ?? discoveryGeneration)
+        }
     }
 
     private let storage = NIOLockedValueBox(Storage())
@@ -155,7 +186,7 @@ final class ConsumerGroupState: Sendable {
             return 0
         }
         return storage.withLockedValue { storage in
-            var topic = storage.topics[key] ?? TopicPartitions()
+            var topic = storage.topics[key] ?? TopicPartitions(generation: storage.discoveryGeneration)
             let partition = UInt32(topic.cursor % UInt(partitionCount))
             topic.cursor &+= 1
             storage.topics[key] = topic
@@ -163,20 +194,85 @@ final class ConsumerGroupState: Sendable {
         }
     }
 
-    func partitionCount(_ key: TopicKey) -> UInt32? {
-        storage.withLockedValue { $0.topics[key]?.count }
+    func partitionCount(_ key: TopicKey, now: ContinuousClock.Instant = .now) -> UInt32? {
+        storage.withLockedValue { storage in
+            guard let topic = storage.topics[key], let count = topic.count, let updatedAt = topic.countUpdatedAt,
+                now - updatedAt < Self.partitionCountTTL
+            else {
+                return nil
+            }
+            return count
+        }
+    }
+
+    /// Returns the cached partition count along with whether its TTL has
+    /// expired. Returns nil when missing or explicitly invalidated.
+    func cachedPartitionCount(_ key: TopicKey, now: ContinuousClock.Instant = .now) -> (count: UInt32, isStale: Bool)? {
+        storage.withLockedValue { storage in
+            guard let topic = storage.topics[key], let count = topic.count, let updatedAt = topic.countUpdatedAt else {
+                return nil
+            }
+            return (count, now - updatedAt >= Self.partitionCountTTL)
+        }
+    }
+
+    func refreshKey(_ key: TopicKey, lineage: UInt64) -> RefreshKey {
+        storage.withLockedValue { $0.refreshKey(key, lineage: lineage) }
+    }
+
+    /// Claims the one background refresh slot for `(key, lineage)` when a
+    /// stale entry expires, so concurrent sends do not spawn duplicate tasks.
+    func beginBackgroundRefresh(_ key: TopicKey, lineage: UInt64) -> RefreshKey? {
+        storage.withLockedValue { storage in
+            let refresh = storage.refreshKey(key, lineage: lineage)
+            return storage.backgroundRefreshes.insert(refresh).inserted ? refresh : nil
+        }
+    }
+
+    func endBackgroundRefresh(_ refreshKey: RefreshKey) {
+        storage.withLockedValue { storage in
+            _ = storage.backgroundRefreshes.remove(refreshKey)
+        }
+    }
+
+    /// Coalesces concurrent topic metadata refreshes for the same topic and
+    /// lineage so only one metadata read runs when a count is missing or expired.
+    func withTopicRefresh(
+        _ refreshKey: RefreshKey, _ refresh: @escaping SingleFlight<UInt32>.Work
+    ) async throws -> UInt32 {
+        let flight = storage.withLockedValue { storage -> SingleFlight<UInt32> in
+            var entry = storage.refreshes[refreshKey] ?? RefreshEntry()
+            entry.users += 1
+            storage.refreshes[refreshKey] = entry
+            return entry.flight
+        }
+        defer {
+            storage.withLockedValue { storage in
+                guard var entry = storage.refreshes[refreshKey] else { return }
+                entry.users -= 1
+                if entry.users == 0 {
+                    storage.refreshes.removeValue(forKey: refreshKey)
+                } else {
+                    storage.refreshes[refreshKey] = entry
+                }
+            }
+        }
+        return try await flight.run(refresh)
     }
 
     /// Caches what a topic read reported: the partition count, and each
     /// partition's context for the sends that follow.
-    func setTopicPartitions(_ key: TopicKey, partitions: [Partition]) {
+    func setTopicPartitions(_ key: TopicKey, partitions: [Partition], generation: UInt64? = nil, now: ContinuousClock.Instant = .now) {
         guard let count = UInt32(exactly: partitions.count) else {
             return
         }
+        let contexts = Dictionary(partitions.lazy.map { ($0.id, $0.context) }, uniquingKeysWith: { _, last in last })
         storage.withLockedValue { storage in
-            var topic = storage.topics[key] ?? TopicPartitions()
+            var topic = storage.topics[key] ?? TopicPartitions(generation: storage.discoveryGeneration)
+            guard generation == nil || generation == topic.generation else { return }
             topic.count = count
-            topic.contexts = Dictionary(partitions.map { ($0.id, $0.context) }, uniquingKeysWith: { _, last in last })
+            topic.countUpdatedAt = now
+            topic.contexts = contexts
             storage.topics[key] = topic
         }
     }
@@ -187,7 +283,7 @@ final class ConsumerGroupState: Sendable {
 
     func setPartitionContext(_ key: TopicKey, partitionID: UInt32, _ context: PartitionContext) {
         storage.withLockedValue { storage in
-            var topic = storage.topics[key] ?? TopicPartitions()
+            var topic = storage.topics[key] ?? TopicPartitions(generation: storage.discoveryGeneration)
             topic.contexts[partitionID] = context
             storage.topics[key] = topic
         }
@@ -197,8 +293,21 @@ final class ConsumerGroupState: Sendable {
     /// they are stale. The cursor stays.
     func invalidateTopic(_ key: TopicKey) {
         storage.withLockedValue { storage in
-            storage.topics[key]?.count = nil
-            storage.topics[key]?.contexts.removeAll()
+            let contexts = storage.topics[key]?.contexts ?? [:]
+            var matching: [TopicKey] = [key]
+            if !contexts.isEmpty {
+                for (candidate, cached) in storage.topics where candidate != key && (cached.count != nil || !cached.contexts.isEmpty) {
+                    if let stream = key.stream.numericValue, let other = candidate.stream.numericValue, stream != other { continue }
+                    if cached.contexts.contains(where: { id, context in
+                        context.incarnation != 0 && contexts[id]?.incarnation == context.incarnation
+                    }) {
+                        matching.append(candidate)
+                    }
+                }
+            }
+            for matched in matching {
+                storage.topics[matched, default: TopicPartitions(generation: storage.discoveryGeneration)].invalidate()
+            }
         }
     }
 
@@ -207,9 +316,10 @@ final class ConsumerGroupState: Sendable {
     /// topic under two keys, so no single key can be dropped instead.
     func invalidateTopicDiscovery() {
         storage.withLockedValue { storage in
-            for key in storage.topics.keys {
-                storage.topics[key]?.count = nil
-                storage.topics[key]?.contexts.removeAll()
+            storage.discoveryGeneration &+= 1
+            let keys = Array(storage.topics.keys)
+            for key in keys {
+                storage.topics[key]?.invalidate()
             }
         }
     }

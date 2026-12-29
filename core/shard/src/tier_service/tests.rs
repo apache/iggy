@@ -25,7 +25,7 @@
 )]
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,11 +34,11 @@ use futures::StreamExt;
 use futures::channel::oneshot;
 use iggy_object_store::{
     CopySource, ErrorClass, FsStore, GeoLog, KeyLayout, ListRequest, ObjectStoreError,
-    PositionsKey, PutBody, PutMode, PutOptions, TierScope,
+    PositionsKey, PositionsObject, PutBody, PutMode, PutOptions, TierScope,
 };
 use message_bus::IggyMessageBus;
 use metadata::AppliedFrontier;
-use partitions::{ExecutorTopicObjects, TopicObjects};
+use partitions::{ExecutorTopicObjects, PositionsPut, TopicObjects};
 
 use super::test_store::TestStore;
 use super::*;
@@ -425,7 +425,14 @@ async fn given_position_puts_at_their_cap_when_a_fresh_upload_comes_should_start
                 },
                 replica: 0,
             };
-            objects.put_positions(key, b"positions".to_vec(), scope.token())
+            let object = PositionsObject {
+                key,
+                published_at: 0,
+                partitions: BTreeMap::new(),
+                forgotten: BTreeMap::new(),
+            };
+            let put = PositionsPut::new(object, None).unwrap();
+            objects.put_positions(put, scope.token())
         })
         .collect();
     until(|| service.store().provider().puts.get() == 1).await;

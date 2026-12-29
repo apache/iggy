@@ -16,6 +16,7 @@
 // under the License.
 
 import Foundation
+import NIOCore
 
 /// A message: what a producer sends and what a consumer receives.
 ///
@@ -221,12 +222,43 @@ struct FetchSection: Sendable, Hashable {
     /// read, or, with nothing read, where this fetch started, past messages
     /// that retention removed.
     var nextOffset: UInt64
+    private var storedRecords: ArraySlice<UInt8>
     /// The undecoded batch records, as a poll reply carries them after its
-    /// header. They share the buffer of the whole reply.
-    var records: ArraySlice<UInt8>
+    /// header. On the hot receive path `recordsBuffer` backs this lazily so
+    /// decoding avoids copying the section blob into a heap array.
+    var records: ArraySlice<UInt8> {
+        get {
+            if let recordsBuffer {
+                return (recordsBuffer.getBytes(at: recordsBuffer.readerIndex, length: recordsBuffer.readableBytes) ?? [])[...]
+            }
+            return storedRecords
+        }
+        set {
+            storedRecords = newValue
+            recordsBuffer = nil
+        }
+    }
+    /// Zero-copy `ByteBuffer` slice backing the section's batch records on the
+    /// hot receive path, avoiding copying the section blob into a heap array.
+    var recordsBuffer: ByteBuffer? = nil
     /// ``IggyErrorCode/fetchProgressUncertain`` naming the fetch, for a
     /// committing section whose error leaves the outcome unknown.
     var uncertainty: IggyError? = nil
+
+    init(
+        partitionID: UInt32, status: UInt32, currentOffset: UInt64, messagesCount: UInt32, context: PartitionContext, nextOffset: UInt64,
+        records: ArraySlice<UInt8>, recordsBuffer: ByteBuffer? = nil, uncertainty: IggyError? = nil
+    ) {
+        self.partitionID = partitionID
+        self.status = status
+        self.currentOffset = currentOffset
+        self.messagesCount = messagesCount
+        self.context = context
+        self.nextOffset = nextOffset
+        self.storedRecords = records
+        self.recordsBuffer = recordsBuffer
+        self.uncertainty = uncertainty
+    }
 
     /// The error of the partition, nil for one that was read.
     var error: IggyError? {
@@ -238,8 +270,24 @@ struct FetchSection: Sendable, Hashable {
         if let error {
             throw error
         }
-        let messages = try Responses.decode(records) { reader in try Batch.decodeMessages(reader.rest, expectedCount: messagesCount) }
+        let messages: [IggyMessage]
+        if let recordsBuffer {
+            do {
+                messages = try Batch.decodeMessages(recordsBuffer, expectedCount: messagesCount)
+            } catch let error as WireError {
+                throw error.iggyError
+            }
+        } else {
+            messages = try Responses.decode(storedRecords) { reader in try Batch.decodeMessages(reader.rest, expectedCount: messagesCount) }
+        }
         return PolledMessages(partitionID: partitionID, currentOffset: currentOffset, count: messagesCount, messages: messages, context: context)
+    }
+
+    func decodePrefixMessages() -> [IggyMessage] {
+        if let recordsBuffer {
+            return Batch.decodePrefixMessages(recordsBuffer)
+        }
+        return Batch.decodePrefixMessages(storedRecords)
     }
 
     /// The offset of the first message, read from the table alone. Nil

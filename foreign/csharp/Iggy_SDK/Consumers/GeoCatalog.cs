@@ -221,14 +221,16 @@ internal sealed class ClientGeoCatalog(
         {
             _logger.LogWarning(error, "The geo consumer could not log out its client.");
         }
-
-        try
+        finally
         {
-            client.Dispose();
-        }
-        catch (Exception error)
-        {
-            _logger.LogWarning(error, "The geo consumer could not dispose its client.");
+            try
+            {
+                client.Dispose();
+            }
+            catch (Exception error)
+            {
+                _logger.LogWarning(error, "The geo consumer could not dispose its client.");
+            }
         }
     }
 

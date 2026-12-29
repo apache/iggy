@@ -167,7 +167,7 @@ describe('VSR consumer-group polling', () => {
     const poll = pollMessages(async () => client);
 
     assert.equal((await poll(groupRequest)).partitionId, 4);
-    emitter.emit('sessionReset');
+    emitter.emit('session', { state: 'lost', signedIn: true });
     assert.equal((await poll(groupRequest)).partitionId, 7);
     assert.deepEqual(
       commands.map(({ command }) => command),
@@ -283,7 +283,7 @@ describe('VSR consumer-group polling', () => {
       (command, emitter) => {
         if (command === COMMAND_CODE.PollMessages && resetPending) {
           resetPending = false;
-          emitter.emit('sessionReset', true);
+          emitter.emit('session', { state: 'lost', signedIn: true });
         }
       }
     );
@@ -312,7 +312,7 @@ describe('VSR consumer-group polling', () => {
       // The sign-in that the first command waits for resets a session that was not signed in.
       if (resetPending) {
         resetPending = false;
-        emitter.emit('sessionReset', false);
+        emitter.emit('session', { state: 'lost', signedIn: false });
       }
     });
     client.isAuthenticated = false;
@@ -335,11 +335,11 @@ describe('VSR consumer-group polling', () => {
       (command, emitter) => {
         if (!client.isAuthenticated) {
           // The sign-in that the first command waits for resets a session that was not signed in.
-          emitter.emit('sessionReset', false);
+          emitter.emit('session', { state: 'lost', signedIn: false });
           client.isAuthenticated = true;
         } else if (command === COMMAND_CODE.PollMessages && !sessionEnded) {
           sessionEnded = true;
-          emitter.emit('sessionReset', true);
+          emitter.emit('session', { state: 'lost', signedIn: true });
         }
       }
     );
@@ -360,7 +360,7 @@ describe('VSR consumer-group polling', () => {
     const deadline = Date.now() + OPERATION_TIMEOUT_MS;
     const refusal = () => new ResponseError(COMMAND_CODE.SyncGroup, UNAUTHENTICATED);
     const { client, commands } = stubClient(Array.from({ length: sessionEnds }, refusal), (_command, emitter) => {
-      if (commands.length <= sessionEnds) emitter.emit('sessionReset', true);
+      if (commands.length <= sessionEnds) emitter.emit('session', { state: 'lost', signedIn: true });
       context.mock.timers.tick(OPERATION_TIMEOUT_MS / attempts);
     });
 
@@ -376,7 +376,7 @@ describe('VSR consumer-group polling', () => {
       new ResponseError(COMMAND_CODE.PollMessages, 57)
     ], (command, emitter) => {
       if (command === COMMAND_CODE.PollMessages)
-        emitter.emit('sessionReset', true);
+        emitter.emit('session', { state: 'lost', signedIn: true });
     });
     await assert.rejects(pollMessages(async () => client)({ ...groupRequest, autocommit: true }),
       (error: unknown) => error instanceof ResponseError && error.errorCode === 57);

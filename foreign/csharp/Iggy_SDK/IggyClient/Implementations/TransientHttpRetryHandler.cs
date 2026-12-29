@@ -36,6 +36,21 @@ namespace Apache.Iggy.IggyClient.Implementations;
 internal sealed class TransientHttpRetryHandler : DelegatingHandler
 {
     /// <summary>
+    ///     Tracks whether a write request is currently on the wire (as opposed to waiting before a retry after a clear
+    ///     refusal). Set before each transport dispatch and cleared before sleeping on a retryable refusal.
+    /// </summary>
+    internal sealed class WriteDispatchState
+    {
+        internal bool Dispatched;
+    }
+
+    /// <summary>
+    ///     Carries a <see cref="WriteDispatchState" /> so callers can tell whether a cancellation interrupted a write
+    ///     on the wire or a backoff wait after a clear refusal.
+    /// </summary>
+    internal static readonly HttpRequestOptionsKey<WriteDispatchState> DispatchState = new(nameof(DispatchState));
+
+    /// <summary>
     ///     Marks a request whose caller sends it again itself. A deferred poll does: each attempt asks for what is
     ///     left of its wait, so a copy of an earlier attempt would wait past the request timeout.
     /// </summary>
@@ -63,8 +78,14 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
+        request.Options.TryGetValue(DispatchState, out var dispatch);
         if (request.Options.TryGetValue(SingleAttempt, out var single) && single)
         {
+            if (dispatch is not null)
+            {
+                dispatch.Dispatched = true;
+            }
+
             return await base.SendAsync(request, cancellationToken);
         }
 
@@ -77,6 +98,11 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
 
         while (true)
         {
+            if (dispatch is not null)
+            {
+                dispatch.Dispatched = true;
+            }
+
             HttpResponseMessage response = await base.SendAsync(CloneRequest(request, bufferedContent),
                 cancellationToken);
             if (!IsRetryable(request, response.StatusCode)
@@ -84,6 +110,11 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
                     && !await IsFreeSpaceRefusalAsync(request, response, deadline, cancellationToken)))
             {
                 return response;
+            }
+
+            if (dispatch is not null)
+            {
+                dispatch.Dispatched = false;
             }
 
             var delay = response.Headers.RetryAfter?.Delta ?? RetryInterval;
@@ -115,9 +146,9 @@ internal sealed class TransientHttpRetryHandler : DelegatingHandler
     }
 
     /// <summary>The <see cref="Deadline" /> of a call whose first request starts now.</summary>
-    internal static long NewDeadline()
+    internal static long NewDeadline(TimeSpan? budget = null)
     {
-        return Environment.TickCount64 + (long)RetryDeadline.TotalMilliseconds;
+        return Environment.TickCount64 + (long)(budget ?? RetryDeadline).TotalMilliseconds;
     }
 
     /// <summary>

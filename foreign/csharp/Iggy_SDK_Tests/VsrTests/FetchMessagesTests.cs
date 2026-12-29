@@ -815,8 +815,17 @@ public sealed class FetchMessagesTests
         await node.AnswerParkedAsync(request, Reply(request.Operation, partial
             ? FetchBody(EmptySection(1, 0, Served), EmptySection(3, 0, default, VsrError.TRANSIENT_NOT_COMMITTED))
             : FetchBody(EmptySection(1, 0, Served), EmptySection(3, 0, Served))));
-        var ended = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => pending);
-        Assert.Equal(VsrError.UNAUTHENTICATED, ended.StatusCode);
+        ulong? uncertainOp = null;
+        if (partial)
+        {
+            var uncertain = await Assert.ThrowsAsync<VsrFetchProgressUncertainException>(() => pending);
+            uncertainOp = Assert.IsType<ulong>(uncertain.OperationId);
+        }
+        else
+        {
+            var ended = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => pending);
+            Assert.Equal(VsrError.UNAUTHENTICATED, ended.StatusCode);
+        }
         await node.AnswerParkedAsync(logoutRequest, Answer(logoutRequest));
         await signingOut;
         await client.LoginUserAsync("user", "secret", token);
@@ -828,6 +837,7 @@ public sealed class FetchMessagesTests
             Assert.Equal(3u, blocked.PartitionId);
             Assert.Equal(14009, blocked.StatusCode);
             Assert.True(blocked.RequiresExplicitRecovery);
+            Assert.Equal(uncertainOp, blocked.OperationId);
             await client.AbandonOperationAsync(blocked.OperationId);
         }
         await client.StoreOffsetAsync(Consumer.New(4), Stream, Topic, 0, 3, token);

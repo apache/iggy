@@ -36,9 +36,9 @@ use consensus::Consensus;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_object_store::{
-    KeyLayout, ListRequest, MAX_TOPIC_OBJECT_LEN, ObjectPrefix, ObjectStore, ObjectStoreError,
-    PositionsKey, PositionsObject, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest,
-    TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
+    KeyLayout, ListRequest, MAX_POSITIONS_OBJECT_LEN, MAX_TOPIC_OBJECT_LEN, ObjectPrefix,
+    ObjectStore, ObjectStoreError, PositionsKey, PositionsObject, TierExecutor, TierJobCancelled,
+    TierJobClass, TierJobRequest, TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -47,6 +47,7 @@ use tracing::{debug, warn};
 use crate::IggyPartition;
 use crate::link_recovery::{StoredRecoveryPlan, TailPage};
 use crate::object_delete::{delete_incarnation, delete_objects};
+use crate::positions_publish::{PositionsPut, StoredPositions};
 
 /// How long the primary of a geo topic's partition waits after a read that
 /// did not find the object of a live topic before it reads again.
@@ -114,14 +115,13 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<Bytes>>;
 
-    /// Store `body`, an encoded [`iggy_object_store::PositionsObject`], under
-    /// `key`, over any object there.
+    /// Store a node's object of positions over the one it stored last, see
+    /// [`PositionsPut::store`].
     fn put_positions(
         &self,
-        key: PositionsKey,
-        body: Vec<u8>,
+        put: PositionsPut,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>>;
 
     /// Delete the positions object under `key`.
     fn delete_positions(
@@ -129,6 +129,32 @@ pub trait TopicObjects {
         key: PositionsKey,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// Delete the positions object under `key` only while its `ETag` still
+    /// matches `etag`.
+    fn delete_positions_if_match(
+        &self,
+        key: PositionsKey,
+        etag: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// List every positions object in this cluster's own store, returning
+    /// `(object_key, etag, parsed_key)` for each entry under the positions
+    /// prefix.
+    fn list_positions(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(String, String, PositionsKey)>>>;
+
+    /// Read and decode one positions object from this cluster's own store,
+    /// returning `(etag, object)`.
+    fn read_positions(
+        &self,
+        key: String,
+        expected: PositionsKey,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<(String, PositionsObject)>>;
 }
 
 /// The jobs on topic objects, through a tier executor.
@@ -261,16 +287,15 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
     /// class it would delay the producers of the shard.
     fn put_positions(
         &self,
-        key: PositionsKey,
-        body: Vec<u8>,
+        put: PositionsPut,
         scope: TierScopeToken,
-    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>> {
         let layout = self.layout.clone();
-        let request =
-            TierJobRequest::new(TierJobClass::PositionsUpload, scope).with_bytes(body.len() as u64);
+        let request = TierJobRequest::new(TierJobClass::PositionsUpload, scope)
+            .with_bytes(put.body_len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                PositionsObject::put_encoded(&*store, &layout, &key, body).await
+                put.store(&*store, &layout).await
             })
             .boxed_local()
     }
@@ -290,6 +315,78 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
                     None => Ok(()),
                     Some(failure) => Err(failure.error),
                 }
+            })
+            .boxed_local()
+    }
+
+    fn delete_positions_if_match(
+        &self,
+        key: PositionsKey,
+        etag: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Delete, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let key = layout.positions_key(&key);
+                store.delete_if_match(&key, &etag).await
+            })
+            .boxed_local()
+    }
+
+    fn list_positions(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(String, String, PositionsKey)>>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let prefix = layout.positions_prefix();
+                let mut keys = Vec::new();
+                let mut continuation: Option<String> = None;
+                loop {
+                    let list_request = ListRequest::new(&prefix);
+                    let list_request = continuation
+                        .as_deref()
+                        .map_or(list_request, |continuation| {
+                            list_request.after(continuation)
+                        });
+                    let page = store.list(&list_request).await?;
+                    keys.extend(page.objects.into_iter().filter_map(|listed| {
+                        let expected = layout.parse_positions_key(&listed.key)?;
+                        Some((listed.key, listed.etag, expected))
+                    }));
+                    continuation = page.next;
+                    if continuation.is_none() {
+                        return Ok(keys);
+                    }
+                }
+            })
+            .boxed_local()
+    }
+
+    fn read_positions(
+        &self,
+        key: String,
+        expected: PositionsKey,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<(String, PositionsObject)>> {
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                let max_len = MAX_POSITIONS_OBJECT_LEN as u64;
+                let range = store.get_range(&key, 0..max_len + 1).await?;
+                if range.size > max_len {
+                    return Err(ObjectStoreError::Malformed(format!(
+                        "the positions object is {} bytes, more than {MAX_POSITIONS_OBJECT_LEN}",
+                        range.size
+                    )));
+                }
+                let object = PositionsObject::decode_under(&expected, &range.bytes)
+                    .map_err(|error| ObjectStoreError::Malformed(error.to_string()))?;
+                Ok((range.etag, object))
             })
             .boxed_local()
     }

@@ -59,9 +59,10 @@ use peer_link::LinkError;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::geo_link_positions::{
-    LinkLocalLog, LinkLog, LinkPositions, from_wire, link_logs, topic_link_log,
+    LinkLocalLog, LinkLog, LinkLogSnapshot, LinkPositions, from_wire_snapshot, link_logs,
+    topic_link_log,
 };
-use shard::geo_positions::{LogPositions, PeerPositions};
+use shard::geo_positions::{LogPositions, PeerPositions, PeerPositionsSource};
 use shard::peer_links::{LinkUnusable, VerifiedLink};
 use shard::shards_table::PartitionShards;
 use tracing::{debug, info, warn};
@@ -101,8 +102,8 @@ struct State {
 const LOWEST_ADDRESS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
 /// What each node of a peer last answered of a log: the answer's marker and
-/// the positions it held.
-pub type NodeAnswers = BTreeMap<(LinkLog, SocketAddr), (u64, LogPositions)>;
+/// the active and recently forgotten positions it held.
+pub type NodeAnswers = BTreeMap<(LinkLog, SocketAddr), (u64, LinkLogSnapshot)>;
 
 /// What a pass read of one peer.
 #[derive(Debug, Default)]
@@ -110,8 +111,12 @@ pub struct PeerPass {
     /// The last answer of each node of the peer, for the next pass.
     pub answers: NodeAnswers,
     /// The logs that every node of the peer answered for, now or in an
-    /// earlier pass, with the highest position of each holder across them.
-    pub covered: BTreeMap<LinkLog, LogPositions>,
+    /// earlier pass, with the highest active and forgotten position of each
+    /// holder across them.
+    pub covered: BTreeMap<LinkLog, LinkLogSnapshot>,
+    /// The logs for which every node of the peer answered in this pass
+    /// without an error or marker mismatch, so their cleanup views are fresh.
+    pub fresh: BTreeSet<LinkLog>,
     /// The requests that a node answered and those that failed.
     pub answered: usize,
     pub failed: usize,
@@ -352,6 +357,7 @@ pub async fn read_peer(
             }
         };
         let mut covered = true;
+        let mut fresh = !replies.is_empty();
         for (address, reply) in replies {
             let key = (link.clone(), address);
             match reply {
@@ -360,26 +366,30 @@ pub async fn read_peer(
                     marker, partitions, ..
                 }) => {
                     pass.answered += 1;
-                    let _: Option<(u64, LogPositions)> =
-                        pass.answers.insert(key, (marker, from_wire(partitions)));
+                    let _: Option<(u64, LinkLogSnapshot)> = pass
+                        .answers
+                        .insert(key, (marker, from_wire_snapshot(partitions)));
                 }
                 Ok(GeoPositionsResponse::Unchanged { marker }) => match known.get(&key) {
                     Some(held) if held.0 == marker => {
                         pass.answered += 1;
-                        let _: Option<(u64, LogPositions)> = pass.answers.insert(key, held.clone());
+                        let _: Option<(u64, LinkLogSnapshot)> =
+                            pass.answers.insert(key, held.clone());
                     }
                     // Not the answer the request named: the next pass asks
                     // for all of it.
                     _ => {
                         pass.failed += 1;
                         covered = false;
+                        fresh = false;
                     }
                 },
                 Err(error) => {
                     pass.failed += 1;
+                    fresh = false;
                     match known.get(&key) {
                         Some(held) => {
-                            let _: Option<(u64, LogPositions)> =
+                            let _: Option<(u64, LinkLogSnapshot)> =
                                 pass.answers.insert(key, held.clone());
                         }
                         None => covered = false,
@@ -395,7 +405,10 @@ pub async fn read_peer(
         }
         if covered {
             let merged = merged(&pass.answers, link);
-            let _: Option<LogPositions> = pass.covered.insert(link.clone(), merged);
+            let _: Option<LinkLogSnapshot> = pass.covered.insert(link.clone(), merged);
+            if fresh {
+                let _: bool = pass.fresh.insert(link.clone());
+            }
         }
     }
     if pass.answered == 0
@@ -501,13 +514,23 @@ fn carry(answers: &mut NodeAnswers, known: &NodeAnswers, link: &LinkLog) {
     );
 }
 
-/// The highest position of each holder of `link` across the answers of the
-/// peer's nodes.
-fn merged(answers: &NodeAnswers, link: &LinkLog) -> LogPositions {
-    let mut merged = LogPositions::new();
-    for (_, (_, positions)) in answers_of(answers, link) {
-        for (partition_id, holders) in positions {
-            let partition = merged.entry(*partition_id).or_default();
+/// The highest active and forgotten position of each holder of `link` across
+/// the answers of the peer's nodes.
+fn merged(answers: &NodeAnswers, link: &LinkLog) -> LinkLogSnapshot {
+    let mut positions = LogPositions::new();
+    let mut forgotten = LogPositions::new();
+    for (_, (_, snapshot)) in answers_of(answers, link) {
+        for (partition_id, holders) in &snapshot.positions {
+            let partition = positions.entry(*partition_id).or_default();
+            for (holder, position) in holders {
+                let _: &mut GeoPosition = partition
+                    .entry(holder.clone())
+                    .and_modify(|held| *held = (*held).max(*position))
+                    .or_insert(*position);
+            }
+        }
+        for (partition_id, holders) in &snapshot.forgotten {
+            let partition = forgotten.entry(*partition_id).or_default();
             for (holder, position) in holders {
                 let _: &mut GeoPosition = partition
                     .entry(holder.clone())
@@ -516,7 +539,10 @@ fn merged(answers: &NodeAnswers, link: &LinkLog) -> LogPositions {
             }
         }
     }
-    merged
+    LinkLogSnapshot {
+        positions,
+        forgotten,
+    }
 }
 
 /// The answers of the peer's nodes for `link` alone, read as one range of
@@ -524,7 +550,7 @@ fn merged(answers: &NodeAnswers, link: &LinkLog) -> LogPositions {
 fn answers_of<'a>(
     answers: &'a NodeAnswers,
     link: &'a LinkLog,
-) -> impl Iterator<Item = (&'a SocketAddr, &'a (u64, LogPositions))> {
+) -> impl Iterator<Item = (&'a SocketAddr, &'a (u64, LinkLogSnapshot))> {
     answers
         .range((link.clone(), LOWEST_ADDRESS)..)
         .take_while(move |((held, _), _)| held == link)
@@ -677,6 +703,7 @@ impl State {
                 }
                 Err(error) => {
                     metrics.record_peer_position_request(&peer, "link", false);
+                    invalidate_all(shard, &peer, &logs, place.partition_shards);
                     debug!(
                         origin = peer,
                         %error,
@@ -729,6 +756,62 @@ impl State {
     }
 }
 
+/// Invalidate cached cleanup views for `origin` across every linked partition
+/// when a link pass fails before reading any log.
+fn invalidate_all<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    origin: &str,
+    logs: &[LinkLocalLog],
+    partition_shards: PartitionShards,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let mut invalid_by_shard: Vec<Vec<IggyNamespace>> =
+        vec![Vec::new(); usize::from(partition_shards.shard_count())];
+    for linked in logs {
+        for (_, namespace, _) in &linked.local.partitions {
+            let owner = partition_shards.shard_for(namespace);
+            if let Some(owned) = invalid_by_shard.get_mut(usize::from(owner)) {
+                owned.push(*namespace);
+            }
+        }
+    }
+    for (owner, invalidate_views) in invalid_by_shard.into_iter().enumerate() {
+        let Ok(owner) = u16::try_from(owner) else {
+            continue;
+        };
+        if invalidate_views.is_empty() {
+            continue;
+        }
+        shard.send_peer_positions(
+            owner,
+            PeerPositions {
+                origin: origin.to_owned(),
+                partitions: Vec::new(),
+                forgotten: BTreeMap::new(),
+                outdated: BTreeMap::new(),
+                complete: false,
+                source: PeerPositionsSource::PeerLink,
+                again: false,
+                invalidate_views,
+            },
+        );
+    }
+}
+
+/// Per-shard hand-out batch accumulated from one peer-link pass.
+#[derive(Default)]
+struct HandOutBatch {
+    partitions: Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>,
+    forgotten: BTreeMap<IggyNamespace, BTreeMap<PositionHolder, GeoPosition>>,
+    outdated: BTreeMap<IggyNamespace, BTreeMap<PositionHolder, GeoPosition>>,
+    invalidate_views: Vec<IggyNamespace>,
+}
+
 /// Hand every shard the positions of the peer `origin` for the partitions it
 /// owns of the logs that `pass` covered, see [`handed_positions`].
 fn hand_out<B, MJ, S, SB>(
@@ -744,35 +827,110 @@ fn hand_out<B, MJ, S, SB>(
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    type Owned = Vec<(IggyNamespace, u64, BTreeMap<PositionHolder, GeoPosition>)>;
-    let mut by_shard: Vec<Owned> = vec![Vec::new(); usize::from(partition_shards.shard_count())];
+    let shards = usize::from(partition_shards.shard_count());
+    let mut fresh: Vec<HandOutBatch> = (0..shards).map(|_| HandOutBatch::default()).collect();
+    let mut stale: Vec<HandOutBatch> = (0..shards).map(|_| HandOutBatch::default()).collect();
+    let crowded = shard.crowded_geo_partitions();
     for linked in logs {
-        let Some(positions) = pass.covered.get(&linked.link) else {
-            continue;
-        };
-        let held = peer_holds(&pass.answers, &linked.link);
-        for (partition_id, namespace, created_revision) in &linked.local.partitions {
-            let owner = partition_shards.shard_for(namespace);
-            if let Some(owned) = by_shard.get_mut(usize::from(owner))
-                && let Some(handed) = handed_positions(positions, held, *partition_id)
-            {
-                owned.push((*namespace, *created_revision, handed));
+        collect_linked_log(
+            linked,
+            pass,
+            partition_shards,
+            &crowded,
+            &mut fresh,
+            &mut stale,
+        );
+    }
+    send_batches(shard, origin, fresh, true);
+    send_batches(shard, origin, stale, false);
+}
+
+fn collect_linked_log(
+    linked: &LinkLocalLog,
+    pass: &PeerPass,
+    partition_shards: PartitionShards,
+    crowded: &BTreeSet<IggyNamespace>,
+    fresh: &mut [HandOutBatch],
+    stale: &mut [HandOutBatch],
+) {
+    let is_fresh = pass.fresh.contains(&linked.link);
+    let Some(snapshot) = pass.covered.get(&linked.link) else {
+        for (_, namespace, _) in &linked.local.partitions {
+            let owner = usize::from(partition_shards.shard_for(namespace));
+            if let Some(batch) = stale.get_mut(owner) {
+                batch.invalidate_views.push(*namespace);
             }
         }
+        return;
+    };
+    let held = peer_holds(&pass.answers, &linked.link);
+    let target = if is_fresh { fresh } else { stale };
+    for (partition_id, namespace, created_revision) in &linked.local.partitions {
+        let owner = usize::from(partition_shards.shard_for(namespace));
+        let Some(batch) = target.get_mut(owner) else {
+            continue;
+        };
+        let Some(positions) = handed_positions(&snapshot.positions, held, *partition_id) else {
+            // No node of the peer read the partition since it started, so a
+            // view kept from an earlier answer may miss what it holds.
+            batch.invalidate_views.push(*namespace);
+            continue;
+        };
+        batch
+            .partitions
+            .push((*namespace, *created_revision, positions));
+        if let Some(dropped) = snapshot.forgotten.get(partition_id)
+            && !dropped.is_empty()
+        {
+            let _: Option<BTreeMap<_, _>> = batch.forgotten.insert(*namespace, dropped.clone());
+        }
+        if is_fresh {
+            if crowded.contains(namespace) {
+                let answers = answers_of(&pass.answers, &linked.link).map(|(_, (_, answer))| {
+                    (
+                        answer.positions.get(partition_id),
+                        answer.forgotten.get(partition_id),
+                    )
+                });
+                let lowest = crate::peer_positions::outdated_partition(answers);
+                let _: Option<BTreeMap<_, _>> = batch.outdated.insert(*namespace, lowest);
+            }
+        } else {
+            batch.invalidate_views.push(*namespace);
+        }
     }
-    for (owner, partitions) in by_shard.into_iter().enumerate() {
+}
+
+fn send_batches<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    origin: &str,
+    batches: Vec<HandOutBatch>,
+    complete: bool,
+) where
+    B: ShellBus + Unpin,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    for (owner, batch) in batches.into_iter().enumerate() {
         let Ok(owner) = u16::try_from(owner) else {
             continue;
         };
-        if partitions.is_empty() {
+        if batch.partitions.is_empty() && batch.invalidate_views.is_empty() {
             continue;
         }
         shard.send_peer_positions(
             owner,
             PeerPositions {
                 origin: origin.to_owned(),
-                partitions,
-                linked: true,
+                partitions: batch.partitions,
+                forgotten: batch.forgotten,
+                outdated: batch.outdated,
+                complete,
+                source: PeerPositionsSource::PeerLink,
+                again: false,
+                invalidate_views: batch.invalidate_views,
             },
         );
     }
@@ -825,6 +983,7 @@ mod tests {
     use metadata::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopic};
     use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Partition, Stream, Topic};
+    use shard::geo_positions::LocalLog;
 
     use super::*;
 
@@ -945,10 +1104,13 @@ mod tests {
         }
     }
 
-    fn holding(offset: u64) -> (u64, LogPositions) {
+    fn holding(offset: u64) -> (u64, LinkLogSnapshot) {
         (
             offset,
-            LogPositions::from([(0, BTreeMap::from([(billing(), at(offset))]))]),
+            LinkLogSnapshot {
+                positions: LogPositions::from([(0, BTreeMap::from([(billing(), at(offset))]))]),
+                forgotten: LogPositions::new(),
+            },
         )
     }
 
@@ -972,7 +1134,7 @@ mod tests {
             known.insert((link.clone(), v6), holding(base + 2));
         }
 
-        assert_eq!(merged(&known, &logs[1])[&0][&billing()], at(13));
+        assert_eq!(merged(&known, &logs[1]).positions[&0][&billing()], at(13));
         let mut carried = NodeAnswers::new();
         carry(&mut carried, &known, &logs[1]);
         let expected: NodeAnswers = known
@@ -1138,7 +1300,10 @@ mod tests {
         let GeoPositionsResponse::Positions { partitions, .. } = response else {
             panic!("expected positions, got {response:?}");
         };
-        assert_eq!(from_wire(partitions)[&0][&billing()], at(4));
+        assert_eq!(
+            from_wire_snapshot(partitions).positions[&0][&billing()],
+            at(4)
+        );
     }
 
     #[test]
@@ -1274,7 +1439,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(pass.covered[&shadow_link()][&0][&billing()], at(9));
+        assert_eq!(
+            pass.covered[&shadow_link()].positions[&0][&billing()],
+            at(9)
+        );
         assert_eq!(pass.answered, 2);
         assert_eq!(pass.answers.len(), 2);
     }
@@ -1310,7 +1478,10 @@ mod tests {
             .map(|(address, request)| (*address, request.known_marker))
             .collect();
         assert_eq!(markers, [(node(1), 11), (node(2), 22)]);
-        assert_eq!(pass.covered[&shadow_link()][&0][&billing()], at(9));
+        assert_eq!(
+            pass.covered[&shadow_link()].positions[&0][&billing()],
+            at(9)
+        );
     }
 
     #[compio::test]
@@ -1337,14 +1508,17 @@ mod tests {
             (shadow_link(), node(2)),
             (
                 22,
-                BTreeMap::from([(0, BTreeMap::from([(billing(), at(9))]))]),
+                LinkLogSnapshot {
+                    positions: BTreeMap::from([(0, BTreeMap::from([(billing(), at(9))]))]),
+                    forgotten: LogPositions::new(),
+                },
             ),
         );
         let pass = read_peer(&peer, PEER, &[shadow_link()], &known_both)
             .await
             .unwrap();
         assert_eq!(
-            pass.covered[&shadow_link()][&0][&billing()],
+            pass.covered[&shadow_link()].positions[&0][&billing()],
             at(9),
             "a node that answered before keeps what it answered"
         );
@@ -1380,7 +1554,7 @@ mod tests {
             .await
             .unwrap();
 
-        let covered = &pass.covered[&shadow_link()];
+        let covered = &pass.covered[&shadow_link()].positions;
         assert_eq!(covered.keys().copied().collect::<Vec<_>>(), [0, 3, 7]);
         assert_eq!(covered[&7][&billing()], at(8));
         assert_eq!(pass.answers[&(shadow_link(), node(1))].0, 11);
@@ -1423,7 +1597,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(pass.covered[&shadow_link()], LogPositions::new());
+        assert_eq!(pass.covered[&shadow_link()], LinkLogSnapshot::default());
     }
 
     #[compio::test]
@@ -1442,7 +1616,7 @@ mod tests {
         let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
             .await
             .unwrap();
-        let covered = &pass.covered[&shadow_link()];
+        let covered = &pass.covered[&shadow_link()].positions;
         let held = peer_holds(&pass.answers, &shadow_link());
 
         assert_eq!(
@@ -1468,7 +1642,7 @@ mod tests {
         let held = peer_holds(&pass.answers, &shadow_link());
         assert!(held, "nodes answered Positions even with no led partitions");
         assert_eq!(
-            handed_positions(&pass.covered[&shadow_link()], held, 0),
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 0),
             None,
             "an empty Positions answer keeps the resume wait open"
         );
@@ -1496,12 +1670,12 @@ mod tests {
             .unwrap();
         let held = peer_holds(&pass.answers, &shadow_link());
         assert_eq!(
-            handed_positions(&pass.covered[&shadow_link()], held, 0),
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 0),
             Some(BTreeMap::new()),
             "a led partition with no positions closes its resume wait"
         );
         assert_eq!(
-            handed_positions(&pass.covered[&shadow_link()], held, 1),
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 1),
             None
         );
 
@@ -1512,10 +1686,58 @@ mod tests {
         let held = peer_holds(&pass.answers, &shadow_link());
         assert!(!held);
         assert_eq!(
-            handed_positions(&pass.covered[&shadow_link()], held, 1),
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 1),
             Some(BTreeMap::new()),
             "the peer holds no positions of the log"
         );
+    }
+
+    #[compio::test]
+    async fn given_a_partition_that_no_node_answered_for_when_collecting_a_hand_out_should_leave_it_out_and_drop_its_view()
+     {
+        let peer = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(positions(11, 5))
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        assert!(pass.fresh.contains(&shadow_link()));
+        let answered = IggyNamespace::new(1, 0, 0);
+        let unanswered = IggyNamespace::new(1, 0, 1);
+        let linked = LinkLocalLog {
+            link: shadow_link(),
+            local: LocalLog {
+                log: shadow_link().log,
+                stream_id: 1,
+                topic_id: 0,
+                partitions: vec![(0, answered, 3), (1, unanswered, 3)],
+            },
+        };
+        let mut fresh = vec![HandOutBatch::default()];
+
+        collect_linked_log(
+            &linked,
+            &pass,
+            PartitionShards::new(1, false),
+            &BTreeSet::new(),
+            &mut fresh,
+            &mut [HandOutBatch::default()],
+        );
+
+        assert_eq!(
+            fresh[0].partitions,
+            [(answered, 3, BTreeMap::from([(billing(), at(5))]))],
+            "a partition that no node read since it started keeps its resume wait"
+        );
+        assert_eq!(fresh[0].invalidate_views, [unanswered]);
     }
 
     #[compio::test]
@@ -1578,7 +1800,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            pass.covered[&shadow_link()],
+            pass.covered[&shadow_link()].positions,
             BTreeMap::from([(0, BTreeMap::from([(billing(), at(4))]))])
         );
     }
@@ -1614,5 +1836,31 @@ mod tests {
             pass,
             Err(LinkPassError::Link(LinkError::Unreachable))
         ));
+    }
+
+    #[compio::test]
+    async fn given_one_node_timing_out_with_cached_reply_when_reading_should_mark_log_not_fresh() {
+        let first_peer = FakePeer::new(|_, _| Ok(positions(11, 5)));
+        let first = read_peer(&first_peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        assert!(first.fresh.contains(&shadow_link()));
+
+        let timeout_peer = FakePeer::new(|address, _| {
+            if address == node(2) {
+                Err(LinkError::Timeout)
+            } else {
+                Ok(GeoPositionsResponse::Unchanged { marker: 11 })
+            }
+        });
+        let second = read_peer(&timeout_peer, PEER, &[shadow_link()], &first.answers)
+            .await
+            .unwrap();
+
+        assert!(second.covered.contains_key(&shadow_link()));
+        assert!(
+            !second.fresh.contains(&shadow_link()),
+            "a timed-out node falling back to its cached reply must invalidate cleanup approval"
+        );
     }
 }

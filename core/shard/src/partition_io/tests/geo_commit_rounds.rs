@@ -101,6 +101,13 @@ fn node_shard(
         if owns_partition {
             let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
             partition.set_created_revision(CREATED_REVISION);
+            // Only the offset stores of a partition that keeps the long-term
+            // log, as a geo topic outside the `geo_link` mode does, or that
+            // follows a peer's, wait for a round.
+            partition.set_runtime_options(TopicRuntimeOptions {
+                long_term_log: true,
+                ..Default::default()
+            });
             partition.register_builtin_state_machines().unwrap();
         } else {
             for partition_id in 0..TEST_PARTITIONS {

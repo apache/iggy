@@ -70,7 +70,7 @@ public class ConsumerGroupsTcpClient implements ConsumerGroupsClient {
 
         log.debug("Getting consumer group - Stream: {}, Topic: {}, Group: {}", streamId, topicId, groupId);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.ConsumerGroup.GET.getValue(), payload), response -> {
                     try {
                         if (response.isReadable()) {
@@ -117,7 +117,7 @@ public class ConsumerGroupsTcpClient implements ConsumerGroupsClient {
 
         log.debug("Creating consumer group - Stream: {}, Topic: {}, Name: {}", streamId, topicId, name);
 
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.ConsumerGroup.CREATE.getValue(), payload), response -> {
                     try {
                         return BytesDeserializer.readConsumerGroupDetails(response);
@@ -206,7 +206,7 @@ public class ConsumerGroupsTcpClient implements ConsumerGroupsClient {
         // An empty body means "not a member", which exchangeForOptional maps
         // to an empty Optional; a member owning zero partitions still gets a
         // non-empty body with a zero partition count.
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection().send(CommandCode.ConsumerGroup.SYNC.getValue(), payload, deadline, state), response -> {
                     try {
                         if (!response.isReadable()) {

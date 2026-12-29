@@ -108,7 +108,7 @@ PolledMessages::PolledMessages(ffi::PolledMessages batch)
 }
 
 ReadException::ReadException(const std::string &message, ffi::ReadErrorInfo &error)
-    : IggyException(message, error.error), lasting_refusal_(error.lasting_refusal) {
+    : IggyException(message, error.error), lasting_refusal_(error.lasting_refusal), revoked_(error.revoked) {
     if (error.has_partition_id) {
         partition_id_ = error.partition_id;
     }
@@ -117,6 +117,9 @@ ReadException::ReadException(const std::string &message, ffi::ReadErrorInfo &err
     }
     if (error.has_lost) {
         lost_.emplace(error.lost_first, error.lost_last);
+    }
+    if (error.has_first_missing) {
+        first_missing_ = error.first_missing;
     }
 }
 

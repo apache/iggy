@@ -18,10 +18,14 @@
 //! What a node answers its link peers for the positions of a `geo_link` log
 //! until a round read each of its replicas of the log.
 
+use std::collections::BTreeSet;
+
 use super::segment_uploads::namespace;
 use super::*;
 use crate::geo_link_positions::{LinkLog, LinkPositions, LinkPositionsNotReady};
-use crate::geo_positions::{GeoPositionSettings, GeoPositionsReport};
+use crate::geo_positions::{
+    FoldedPrimary, GeoPositionSettings, GeoPositionsReport, GeoReportRequest,
+};
 use consensus::{JoinMode, ReplicaSet, Sequencer};
 use iggy_binary_protocol::responses::consumer_offsets::GeoPositionsResponse;
 use iggy_common::GeoMode;
@@ -379,8 +383,8 @@ async fn scan_round(owner: &IoTestShard) -> Vec<GeoPositionsReport> {
     owner.start_geo_positions_round(IggyTimestamp::now());
     let mut reports = Vec::new();
     while let Ok(frame) = owner.inbox.try_recv() {
-        if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions { round, scope }) = frame {
-            owner.on_report_geo_positions(round, scope).await;
+        if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions(request)) = frame {
+            report_geo_positions(owner, request).await;
         } else if let ShardFrame::Lifecycle(LifecycleFrame::GeoPositionsReported(report)) = frame {
             reports.push(*report);
         }
@@ -397,20 +401,17 @@ async fn run_folding_round(owner: &IoTestShard, to_commit: &[IggyNamespace]) {
         let mut progressed = false;
         while let Ok(frame) = owner.inbox.try_recv() {
             progressed = true;
-            if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions { round, scope }) =
-                frame
-            {
-                owner.on_report_geo_positions(round, scope).await;
+            if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions(request)) = frame {
+                report_geo_positions(owner, request).await;
                 for target in to_commit {
                     commit_pending(owner, *target).await;
                 }
             } else if let ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositionsFolded {
-                round,
-                scope,
+                request,
                 folded,
             }) = frame
             {
-                owner.on_report_geo_positions_folded(round, scope.as_deref(), &folded);
+                report_folded_geo_positions(owner, &request, &folded);
             } else if let ShardFrame::Lifecycle(LifecycleFrame::GeoPositionsReported(report)) =
                 frame
             {
@@ -423,6 +424,27 @@ async fn run_folding_round(owner: &IoTestShard, to_commit: &[IggyNamespace]) {
         }
     }
     panic!("folding round did not finish");
+}
+
+/// Answer a round start as the shard's pump does.
+async fn report_geo_positions(owner: &IoTestShard, request: GeoReportRequest) {
+    owner
+        .on_report_geo_positions(request.round, request.scope, request.followed_epoch)
+        .await;
+}
+
+/// Answer a round once its folds ended, as the shard's pump does.
+fn report_folded_geo_positions(
+    owner: &IoTestShard,
+    request: &GeoReportRequest,
+    folded: &BTreeSet<FoldedPrimary>,
+) {
+    owner.on_report_geo_positions_folded(
+        request.round,
+        request.scope.as_deref(),
+        request.followed_epoch,
+        folded,
+    );
 }
 
 /// The partitions of [`link`] that `board` answers with.
@@ -651,12 +673,12 @@ async fn given_a_sibling_partition_becoming_primary_mid_round_when_it_has_unfold
     // Pass 1 folds partition 0 while partition 1 is still probing.
     compio::time::sleep(2 * PUBLISH_INTERVAL).await;
     owner.start_geo_positions_round(IggyTimestamp::now());
-    let Some(ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions { round, scope })) =
+    let Some(ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositions(request))) =
         owner.inbox.try_recv().ok()
     else {
         panic!("expected round start frame");
     };
-    owner.on_report_geo_positions(round, scope).await;
+    report_geo_positions(&owner, request).await;
     commit_pending(&owner, namespace()).await;
     // Partition 1 becomes primary with unfolded commits before pass 2 collects.
     owner
@@ -669,12 +691,11 @@ async fn given_a_sibling_partition_becoming_primary_mid_round_when_it_has_unfold
 
     for _ in 0..32 {
         if let Ok(ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositionsFolded {
-            round,
-            scope,
+            request,
             folded,
         })) = owner.inbox.try_recv()
         {
-            owner.on_report_geo_positions_folded(round, scope.as_deref(), &folded);
+            report_folded_geo_positions(&owner, &request, &folded);
             break;
         }
         compio::time::sleep(Duration::from_millis(1)).await;
