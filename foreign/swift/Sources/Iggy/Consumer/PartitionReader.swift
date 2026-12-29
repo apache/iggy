@@ -1223,6 +1223,7 @@ public actor PartitionReader: AsyncSequence {
         lastSeek += 1
         let seek = lastSeek
         seeksInFlight[partitionID, default: []].append(seek)
+        activeVerifies[partitionID]?.task.cancel()
         hold(partitionID)
         // Once a write goes out, the part beside the reads ends the seek.
         var holds = true
@@ -1793,7 +1794,7 @@ public actor PartitionReader: AsyncSequence {
                 hitCap = true
                 break
             }
-            guard activeVerifies[partition] == nil,
+            guard activeVerifies[partition] == nil, seeksInFlight[partition] == nil,
                 !configuration.options.commitsOnRead || activeReads[partition] == nil,
                 (pausedUntil[partition] ?? now) <= now, awaitingLookup[partition] == nil,
                 (hasPriorOwnershipState(partition) || partition == priorityPartition)
@@ -1839,7 +1840,7 @@ public actor PartitionReader: AsyncSequence {
         } catch is CancellationError {
             return
         } catch {
-            if !isClosed, generations[partition] == generation {
+            if !Task.isCancelled, !isClosed, generations[partition] == generation {
                 failed([partition], with: Self.iggyError(error), fromVerification: true)
             }
         }

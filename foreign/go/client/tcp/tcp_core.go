@@ -880,6 +880,9 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 		c.connectionAttempt = nil
 		close(attempt.done)
 		c.connectMu.Unlock()
+		c.links.mu.Lock()
+		c.links.retireBootstrapLocked()
+		c.links.mu.Unlock()
 		return err
 	}
 }

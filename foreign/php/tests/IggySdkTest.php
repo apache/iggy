@@ -1532,8 +1532,8 @@ PHP;
                     commit: CommitPolicy::auto(new AutoCommit(600_000_000, after: CommitAfter::Processing)),
                 ),
             );
-            assert_throws(
-                static fn () => $failedConsumer->consumeMessages(
+            try {
+                $failedConsumer->consumeMessages(
                     static function (ReceiveMessage $message): void {
                         if ($message->offset() === 2) {
                             throw new RuntimeException('stop on offset 2');
@@ -1541,10 +1541,14 @@ PHP;
                     },
                     5,
                     micros(self::DEADLINE_SECONDS),
-                ),
-                'stop on offset 2',
-            );
+                );
+                self::fail('Expected the callback to throw on offset 2');
+            } catch (RuntimeException $error) {
+                assert_same('stop on offset 2', $error->getMessage());
+            }
+            $reference = WeakReference::create($failedConsumer);
             unset($failedConsumer);
+            assert_null($reference->get(), 'The failed consumer must be destroyed before checking its offset');
 
             assert_same(
                 1,
