@@ -328,8 +328,12 @@ where
 
     /// The answer to a send that this partition holds already, committed or
     /// not, so that the node's upload path stores its messages only once.
-    /// `message` is in the admitted form, with its messages, and `batch` the
-    /// header of its batch, which the upload path decoded already.
+    /// Also the refusal of a send whose client has another request in flight
+    /// here, which the partition refuses before it looks for a copy: staged,
+    /// it would count in the offsets that the objects sealed until then
+    /// claim. `message` is in the admitted form, with its messages, and
+    /// `batch` the header of its batch, which the upload path decoded
+    /// already.
     ///
     /// `None` for a send that is new here, and while the partition would
     /// refuse the request before it looks for an earlier copy.
@@ -387,8 +391,8 @@ where
         Some(self.denial_of(header, &error))
     }
 
-    /// The answer to a send without a receipt here, when its request is in
-    /// flight or its batch came with another request.
+    /// The answer to a send without a receipt here, when a request of its
+    /// client is in flight or its batch came with another request.
     fn answer_to_uncommitted_copy(
         &self,
         message: &Message<RoutedRequestHeader>,
@@ -396,12 +400,27 @@ where
     ) -> Option<Message<ReplyHeader>> {
         let header = message.header();
         if !is_auto_commit_client(header.client)
-            && let Some(pending) = self.consensus.pending_request(header.client)
+            && let Some(error) = self.pending_request_refusal(header)
         {
-            return (pending == (header.session, header.request, header.operation))
-                .then(|| self.denial_of(header, &IggyError::TransientNotCommitted));
+            return Some(self.denial_of(header, &error));
         }
         self.answer_to_batch_copy(message, batch)
+    }
+
+    /// The error that [`Self::refuse_duplicate_request`] refuses a request
+    /// with while another request of its client is in flight here: one with
+    /// another number, or the same number in another session or for another
+    /// operation, or a retry of the request in flight. `None` while its
+    /// client has none in flight.
+    fn pending_request_refusal(&self, header: &RoutedRequestHeader) -> Option<IggyError> {
+        let (session, request, operation) = self.consensus.pending_request(header.client)?;
+        Some(if request != header.request {
+            IggyError::TransientNotAccepted
+        } else if session != header.session || operation != header.operation {
+            IggyError::InvalidCommand
+        } else {
+            IggyError::TransientNotCommitted
+        })
     }
 
     /// The answer to a batch of an idempotent producer that this partition
@@ -1284,18 +1303,7 @@ where
         let consensus = self.consensus();
         self.answer_dedup_status(message, reply, client_id, request)
             .await?;
-        if let Some((pending_session, pending_request, pending_operation)) =
-            consensus.pending_request(client_id)
-        {
-            let error = if pending_request != request {
-                IggyError::TransientNotAccepted
-            } else if pending_session != message.header().session
-                || pending_operation != message.header().operation
-            {
-                IggyError::InvalidCommand
-            } else {
-                IggyError::TransientNotCommitted
-            };
+        if let Some(error) = self.pending_request_refusal(message.header()) {
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),

@@ -61,7 +61,10 @@
 //! object holds them and shifts the claims of the batches behind them. A
 //! send known to be a copy goes into no object either: it is answered at
 //! once, as its partition answers a copy, or as not known to have committed
-//! while the first copy waits here.
+//! while the first copy waits here. Nor does a send whose client has an
+//! earlier request that is not answered, in the partition or here, which is
+//! refused at once, as the partition takes one request of a client at a
+//! time.
 //!
 //! An object describes itself: its index names the partition of each batch,
 //! and carries the proof rows of the batches that the partitions this shard
@@ -480,7 +483,8 @@ pub struct FreshWrites {
     /// needed.
     awaited: Rc<RefCell<BTreeMap<u128, usize>>>,
     /// The sends counted in [`Self::awaited`]. No two of them are copies of
-    /// one another, see [`IggyShard::answer_copied_send`].
+    /// one another or requests of one client, see
+    /// [`IggyShard::answer_copied_send`].
     unanswered: Rc<RefCell<UnansweredSends>>,
     /// Of each partition this shard sealed for, where that stands.
     cursors: RefCell<BTreeMap<IggyNamespace, SealCursor>>,
@@ -586,6 +590,55 @@ impl FreshWrites {
             .entry(namespace)
             .or_default()
             .push_back(send);
+    }
+
+    /// The error that the partition refuses a send of `namespace` with, of
+    /// the header `header` and the batch `batch`, once the unanswered sends
+    /// reach it: it takes one request of a client at a time, as
+    /// `refuse_duplicate_request` of the partition does, and answers a copy
+    /// of an unanswered send as not known to have committed. `None` for a
+    /// send that none of them stands in the way of.
+    fn refusal_behind_unanswered(
+        &self,
+        namespace: IggyNamespace,
+        header: &RoutedRequestHeader,
+        batch: &BatchHeader,
+    ) -> Option<IggyError> {
+        let unanswered = self.unanswered.borrow();
+        if !is_auto_commit_client(header.client) {
+            let request_of_client = |session, request| {
+                let client = header.client;
+                (
+                    namespace,
+                    SendIdentity::Request {
+                        client,
+                        session,
+                        request,
+                    },
+                )
+            };
+            let earlier = unanswered
+                .range(request_of_client(0, 0)..=request_of_client(u64::MAX, u64::MAX))
+                .next();
+            if let Some(&(
+                _,
+                SendIdentity::Request {
+                    session, request, ..
+                },
+            )) = earlier
+            {
+                return Some(if request != header.request {
+                    IggyError::TransientNotAccepted
+                } else if session != header.session {
+                    IggyError::InvalidCommand
+                } else {
+                    IggyError::TransientNotCommitted
+                });
+            }
+        }
+        SendIdentity::all_of(header, batch)
+            .any(|identity| unanswered.contains(&(namespace, identity)))
+            .then_some(IggyError::TransientNotCommitted)
     }
 
     /// Whether the sends of `namespace` that wait here arrived in `tenure`.
@@ -1131,10 +1184,12 @@ where
     /// Answer `admitted`, the send of `batch` to `namespace` in its admitted
     /// form, when it is a copy of an earlier one: as the partition that
     /// holds that one answers it, or as not known to have committed while it
-    /// waits here or its answer is on the way. Returns whether it did.
+    /// waits here or its answer is on the way. Also refuse it, as the
+    /// partition does, while an earlier request of its client is not
+    /// answered, there or here. Returns whether it did.
     ///
-    /// A copy takes no offset. In an object, it would shift the offsets that
-    /// every later batch sealed before its refusal claims.
+    /// Neither takes an offset. In an object, each would shift the offsets
+    /// that every later batch sealed before its refusal claims.
     fn answer_copied_send(
         &self,
         namespace: IggyNamespace,
@@ -1153,19 +1208,13 @@ where
             let _: Option<()> = reply.try_send(Some(answer.into_generic())).ok();
             return true;
         }
-        let waits = {
-            let unanswered = self.fresh_writes.unanswered.borrow();
-            SendIdentity::all_of(header, batch)
-                .any(|identity| unanswered.contains(&(namespace, identity)))
-        };
-        if waits {
-            let _: bool = Self::answer_partition_submit_deny(
-                header,
-                Some(reply.clone()),
-                &IggyError::TransientNotCommitted,
-            );
+        let refusal = self
+            .fresh_writes
+            .refusal_behind_unanswered(namespace, header, batch);
+        if let Some(error) = &refusal {
+            let _: bool = Self::answer_partition_submit_deny(header, Some(reply.clone()), error);
         }
-        waits
+        refusal.is_some()
     }
 
     /// A window numbered next, for a first send whose upload interval is

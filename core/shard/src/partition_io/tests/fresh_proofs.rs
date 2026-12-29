@@ -340,10 +340,10 @@ async fn given_a_committed_send_sent_again_when_the_partition_answers_it_from_it
 }
 
 /// A primary that commits nothing takes more sends than its prepares hold,
-/// so the last of them wait in its request queue, and it refuses another
-/// send of the client of one of those. Each object claims the offset its
-/// batch takes after the batches minted and queued before it, with the
-/// refused send left out.
+/// so the last of them wait in its request queue, and another send of the
+/// client of one of those comes. The partition refuses it while the first
+/// one waits, so it is refused before its upload. Each object claims the
+/// offset its batch takes after the batches minted and queued before it.
 #[compio::test]
 async fn given_sends_queued_in_the_partition_when_it_refuses_another_send_should_claim_the_offsets_the_later_batches_take()
  {
@@ -375,7 +375,7 @@ async fn given_sends_queued_in_the_partition_when_it_refuses_another_send_should
         until(&owner, |_| !refused.is_empty()).await;
         for request in PREPARES + QUEUED + 1..=PREPARES + QUEUED + AFTER {
             waiting.push(submit_send_to(&owner, stuck, request, 100));
-            until(&owner, |owner| handed(owner, request + 1)).await;
+            until(&owner, |owner| handed(owner, request)).await;
         }
         (waiting, refused)
     })
@@ -388,11 +388,77 @@ async fn given_sends_queued_in_the_partition_when_it_refuses_another_send_should
     );
     let objects = Box::pin(stored_objects(uploader.store())).await;
     let taken = PREPARES + QUEUED;
-    let expected: Vec<u64> = (0..taken)
-        .chain([taken])
-        .chain(taken..taken + AFTER)
-        .collect();
+    let expected: Vec<u64> = (0..taken + AFTER).collect();
     assert_eq!(claims(&objects, stuck), expected);
+}
+
+/// A client sends again while its first send is not answered: once while
+/// the first one is prepared in its partition, and once while it waits for
+/// its upload. The partition takes one request of a client at a time, so it
+/// would refuse the second send when it reaches it. The send of another
+/// client comes next, and its object is sealed before that. The second send
+/// is refused before its upload, so no object counts it, and the other
+/// send's object claims where its batch commits.
+#[compio::test]
+async fn given_a_client_with_an_unanswered_send_when_it_sends_again_should_refuse_the_second_before_its_upload()
+ {
+    for first_prepared in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Box::pin(placing_owner(directory.path())).await;
+        let stuck = place_stuck_partition(&owner);
+        let uploader = GatedUploader::new();
+        owner.set_fresh_uploader(Some(uploader.clone()));
+        owner.set_fresh_upload_pace(Duration::ZERO, 3);
+        let prepared = |owner: &IoTestShard| {
+            let partitions = owner.plane.partitions();
+            let partition = partitions.get_by_ns(&stuck).unwrap();
+            partition.consensus().sequencer().current_sequence()
+        };
+
+        let (second, other) = pumped(&owner, async {
+            let _first = submit_send_to(&owner, stuck, 1, 100);
+            until(&owner, |_| uploader.started() == 1).await;
+            if first_prepared {
+                uploader.settle(0, true);
+                until(&owner, |owner| prepared(owner) == 1).await;
+            }
+            let second_of_its_client = sized_send_request(stuck, 1, 100).transmute_header(
+                |old, header: &mut RoutedRequestHeader| {
+                    *header = old;
+                    header.request += 1;
+                },
+            );
+            let second = submit_request(&owner, second_of_its_client);
+            until(&owner, |_| uploader.started() == 2 || !second.is_empty()).await;
+            let before = uploader.started();
+            let other = submit_send_to(&owner, stuck, 3, 100);
+            until(&owner, |_| uploader.started() == before + 1).await;
+            for attempt in usize::from(first_prepared)..before + 1 {
+                uploader.settle(attempt, true);
+            }
+            until(&owner, |owner| {
+                prepared(owner) == 2 && owner.fresh_pending_bytes(stuck) == (0, 0)
+            })
+            .await;
+            acknowledge(&owner, stuck, 1..=2).await;
+            until(&owner, |_| !second.is_empty() && !other.is_empty()).await;
+            (second, other)
+        })
+        .await;
+
+        assert_eq!(
+            status(&second),
+            iggy_common::IggyError::TransientNotAccepted.as_code(),
+            "first prepared: {first_prepared}"
+        );
+        assert_eq!(base_offset(&other), 1, "first prepared: {first_prepared}");
+        let objects = Box::pin(stored_objects(uploader.store())).await;
+        assert_eq!(
+            claims(&objects, stuck),
+            [0, 1],
+            "first prepared: {first_prepared}"
+        );
+    }
 }
 
 /// A batch of an idempotent producer prepares, and one that skips the next
