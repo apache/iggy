@@ -28,9 +28,10 @@
 //! decode refuses the whole file: read as absent, it would drop a segment from
 //! the chain without a trace.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_set};
 use std::fmt;
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 
 use consensus::state_artifact_checksum;
@@ -1375,17 +1376,42 @@ impl SegmentChain {
     }
 
     /// The sealed segments ending at or below `floor` that wait for a proof
-    /// that the store holds them, in offset order, see
-    /// [`Self::lacks_confirmation`].
+    /// that the store holds them, see [`Self::lacks_confirmation`]: in offset
+    /// order from the first one after the segment starting at `after`, then
+    /// from the front up to that segment, so a caller that takes a few at a
+    /// time reaches every one.
     pub(crate) fn unconfirmed_through(
         &self,
         floor: u64,
+        after: Option<u64>,
     ) -> impl Iterator<Item = &SegmentRecord> + '_ {
-        self.unconfirmed
-            .iter()
+        let later = (
+            after.map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        );
+        let earlier = (
+            Bound::Unbounded,
+            after.map_or(Bound::Excluded(0), Bound::Included),
+        );
+        let (later, earlier) = (
+            self.unconfirmed.range(later),
+            self.unconfirmed.range(earlier),
+        );
+        self.sealed_through(later, floor)
+            .chain(self.sealed_through(earlier, floor))
+            .filter(move |segment| self.lacks_confirmation(segment))
+    }
+
+    /// The records of the sealed segments starting at `starts`, up to the
+    /// first one that ends above `floor`.
+    fn sealed_through<'a>(
+        &'a self,
+        starts: btree_set::Range<'a, u64>,
+        floor: u64,
+    ) -> impl Iterator<Item = &'a SegmentRecord> + 'a {
+        starts
             .filter_map(|start_offset| self.sealed.get(start_offset))
             .take_while(move |segment| segment.end_offset <= floor)
-            .filter(move |segment| self.lacks_confirmation(segment))
     }
 
     /// Whether `segment` is the latest record of a sealed segment whose hash

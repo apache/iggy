@@ -459,7 +459,7 @@ fn given_a_long_confirmed_history_when_asked_for_unconfirmed_segments_should_not
 
     let started = Instant::now();
     for _ in 0..PASSES {
-        assert_eq!(chain.unconfirmed_through(floor).next(), None);
+        assert_eq!(chain.unconfirmed_through(floor, None).next(), None);
     }
 
     let elapsed = started.elapsed();

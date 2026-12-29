@@ -893,6 +893,76 @@ async fn given_more_refused_segments_than_a_job_asks_for_when_the_store_holds_th
     assert_eq!(confirmed, 1, "the last segment was not asked for again");
 }
 
+/// More segments wait at the floor than one job asks for, and the store
+/// lacks every one but the first beyond what a job asks for. The floor moves
+/// on each pass, which asks for the refused segments again at once, so a job
+/// that started from the front each time would never reach that segment.
+#[compio::test]
+async fn given_more_missing_segments_than_a_job_asks_for_when_the_floor_moves_on_each_pass_should_reach_the_rest()
+ {
+    let sealed = SEGMENT_VERIFY_BATCH_MAX + 4;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk_with(
+        root.path(),
+        sealed as u64 * BATCHES_PER_SEGMENT + 1,
+    ))
+    .await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let held = partition.log.segments()[SEGMENT_VERIFY_BATCH_MAX].clone();
+    let advance = Box::pin(advance_over(
+        &directory,
+        (held.start_offset, held.end_offset),
+    ))
+    .await;
+    apply_to_floor(
+        &mut partition,
+        100,
+        AdvanceTieredFloor {
+            start: 0,
+            ..advance
+        },
+    );
+
+    let mut confirmed = 0;
+    for op in 101..104 {
+        let VerifyBegin::Job { id, job, .. } = partition.begin_floor_repair(0) else {
+            panic!("no floor repair job at op {op}");
+        };
+        let answered = job
+            .segments
+            .iter()
+            .map(|record| {
+                if record.start_offset == held.start_offset {
+                    stored_heads(*record, &SegmentMetadata::from(record))
+                } else {
+                    missing_heads(*record)
+                }
+            })
+            .collect();
+        let report = SegmentVerifyReport {
+            answered,
+            unanswered: None,
+        };
+        confirmed += partition.finish_floor_repair(id, &Ok(report)).unwrap();
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        let next = partition.tiered_floor().unwrap() + 1;
+        apply_to_floor(
+            &mut partition,
+            op,
+            AdvanceTieredFloor {
+                start: next,
+                up_to: next,
+                hash: [0; 32],
+            },
+        );
+    }
+
+    assert_eq!(
+        confirmed, 1,
+        "the segment past the first job was not asked for"
+    );
+}
+
 /// The answers of a store that lacks every segment of `records`.
 fn lacking(records: &[SegmentRecord]) -> SegmentVerifyReport {
     SegmentVerifyReport {

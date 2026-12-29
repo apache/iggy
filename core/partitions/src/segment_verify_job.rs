@@ -365,6 +365,7 @@ where
             .take(SEGMENT_VERIFY_BATCH_MAX)
             .copied()
             .collect();
+        let resume_after = segments.last().map(|segment| segment.start_offset);
         // Counted after the pick: a retry falls due between two passes, so
         // the shard sees the partition due and gives it a job slot first.
         if let Some(state) = self
@@ -393,6 +394,7 @@ where
         };
         // A job starts only once none of them waits for its record.
         state.raises.clear();
+        state.resume_after = resume_after;
         let scope = TierScope::new();
         let token = scope.token();
         state.running = Some(RunningRepair {
@@ -554,7 +556,8 @@ where
     }
 
     /// The segments the next floor repair job under the verifier `grant`
-    /// asks the store for, in offset order: none while a job runs, while an
+    /// asks the store for, from the first one after those the last job asked
+    /// for, wrapping around to the front: none while a job runs, while an
     /// applied advance waits for its record or while a step toward a complete
     /// chain waits for its retry.
     fn floor_repair_segments(&self, grant: u64) -> impl Iterator<Item = &SegmentRecord> + '_ {
@@ -572,13 +575,16 @@ where
                 .as_deref()
                 .is_none_or(|chain| chain.pending_raise().is_none());
         let chain = self.segment_chain.as_deref().filter(|_| ready);
+        let after = state.and_then(|state| state.resume_after);
         chain
             .zip(self.tiered_floor())
             .into_iter()
             .flat_map(move |(chain, floor)| {
-                chain.unconfirmed_through(floor).filter(move |record| {
-                    state.is_none_or(|state| !state.refused(floor, record.start_offset))
-                })
+                chain
+                    .unconfirmed_through(floor, after)
+                    .filter(move |record| {
+                        state.is_none_or(|state| !state.refused(floor, record.start_offset))
+                    })
             })
     }
 }
@@ -610,6 +616,12 @@ pub struct FloorRepair {
     /// timestamp, by start offset, each with the store's. The chain records
     /// it before the next job asks the store again.
     raises: BTreeMap<u64, u64>,
+    /// The start offset of the last segment the last job asked for. The next
+    /// job starts after it and wraps around to the front, so the first
+    /// segments of a long run cannot fill every job: a floor that moves on
+    /// each pass asks for refused ones again at once, and at a steady floor
+    /// enough of them fall due again on each pass.
+    resume_after: Option<u64>,
 }
 
 /// The passes of the segment cleaner that the floor repair waits after the
@@ -640,6 +652,7 @@ impl FloorRepair {
             passes: 0,
             backoff: FLOOR_REPAIR_RETRY_PASSES_MIN,
             raises: BTreeMap::new(),
+            resume_after: None,
         }
     }
 
