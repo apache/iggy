@@ -311,12 +311,18 @@ When an offset is stored, the response body is 20 bytes. When none is stored, a 
 [partition_id: u32][current_offset: u64][stored_offset: u64]
 ```
 
+On a geo or shadow partition, `GetConsumerOffset` returns `TransientNotAccepted` (58) while the partition waits for peers' positions after startup (up to `positions_resume_timeout`). Even after `positions_resume_timeout` expires, `GetConsumerOffset` can still return code 58 while an adopted position for that consumer or group is committing in flight or waiting to bind to the local reader.
+
 **Store consumer offset. Code: 121.**
 
 ```text
 [consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
 [partition_flag: u8][partition_id: u32][offset: u64][ack: u8]
 ```
+
+The server rejects a new key with `TooManyConsumerOffsets` (3024) before it commits locally if the partition reaches `[partition] consumer_offsets_max`. A quorum store waiting for upload on a geo or shadow partition also needs a slot in the fixed table of 4,096 positions per consumer kind. If it cannot reserve a slot, the server returns 3024 before admission. If the table fills after the local commit but before publication, the server returns 3024 and the local offset stands. `NoAck` stores and stores with uploads disabled can still commit locally when the geo table is full. Other datacenters cannot see the new position until a slot opens.
+
+During adoption or binding to the local reader, retry `TransientNotAccepted` (58) with the same request ID.
 
 **Delete consumer offset. Code: 122.**
 
@@ -325,11 +331,13 @@ When an offset is stored, the response body is 20 bytes. When none is stored, a 
 [partition_flag: u8][partition_id: u32][ack: u8]
 ```
 
+A missing local offset returns `ConsumerOffsetNotFound` (3021). On a geo or shadow partition, the command can reset an adopted offset even without a local offset key. For a named external group that is missing locally, `GetConsumerOffset` can return the adopted position while `DeleteConsumerOffset` returns `ConsumerGroupNameNotFound` (5003). Create the local group with that name, then delete its offset. Leave the group in place so the reset propagates. During adoption or binding, retry `TransientNotAccepted` (58) with the same request ID.
+
 The trailing `ack` byte is mandatory on both write commands. A payload without it fails to decode. Ack levels:
 
 | Value | Level | Meaning |
 | ------- | ------- | --------- |
-| 0 | `NoAck` | Local write on a single-replica partition. Replicated partitions use the same consensus path as `Quorum` |
+| 0 | `NoAck` | Local write on a single-replica partition, except that `DeleteConsumerOffset` (and a `StoreConsumerOffset` that clears a stale geo base) still goes through partition consensus whenever it changes `GeoPositions` state. Replicated partitions use the same consensus path as `Quorum` |
 | 1 | `Quorum` | Replicate through partition consensus. Respond after a quorum commit (default for explicit writes) |
 
 **Get geo positions. Code: 125.** A cluster sends it over a geo link to read the consumer positions of a `geo_link` topic from each node of a peer. It names the log as its origin names it, with the `cluster_uid` of the cluster that writes it, the marker of the last answer the caller holds of that node, zero for none, and the lowest partition id the answer holds, zero for the first page:
@@ -350,7 +358,7 @@ The node answers for the topic that holds the log there, the origin's own topic 
         [reset: u64][kind: u8][offset: u64]
 ```
 
-The positions are those of the partitions the node leads, and the last ones it held of the partitions it led before. Partitions come in ascending id, and the entries of a partition in ascending holder. `holder` is 0 for a consumer group, 1 for the external offsets of a consumer group and 2 for a plain consumer. `kind` is 0 for a deleted group, 1 for a deleted offset and 2 for an offset, and `offset` is zero unless `kind` is 2. A partition holds at most 12,288 entries. The marker is never zero. Groups whose names start with `__link_` belong to the link itself and are never listed.
+A node reports the partitions it leads. For partitions it still follows, it refreshes previously published positions when a reset advances or a holder disappears. It removes partitions it no longer hosts. Partitions come in ascending id, and the entries of a partition in ascending holder. `holder` is 0 for a consumer group, 1 for the external offsets of a consumer group and 2 for a plain consumer. `kind` is 0 for a deleted group, 1 for a deleted offset, 2 for an offset, 3 for a recently forgotten deleted group and 4 for a recently forgotten deleted offset. `offset` is zero for kinds 0, 1, 3 and 4. Only kind 2 carries an offset. A partition holds at most 13,824 entries (up to 4,096 active and 512 recently forgotten entries for each of the three holder kinds). The marker is never zero. Groups whose names start with `__link_` belong to the link itself and are never listed.
 
 State 2 carries one page: the partitions from `from_partition_id` on, up to 4 MiB of them after the first, so no answer exceeds the frame limit. `more` is 1 when partitions from `next_partition_id` on follow, and the caller asks again with that `from_partition_id`. On the last page `more` and `next_partition_id` are zero. Every page carries the marker of all the positions the node holds of the log, and the node answers state 1 to any page whose `known_marker` matches it, so a caller asks for the later pages with `known_marker` zero.
 

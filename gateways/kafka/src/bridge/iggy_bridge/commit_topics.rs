@@ -30,7 +30,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use iggy::prelude::{IggyClient, IggyError, PartitionContext, TopicClient, TopicDetails};
+use iggy::prelude::{
+    IggyClient, IggyError, PartitionContext, TopicClient, TopicCreateOptions, TopicDetails,
+};
 use tokio::time::{Instant, timeout_at};
 
 use super::change_log::TopicShape;
@@ -54,6 +56,7 @@ pub struct CommitTopic {
     /// See [`TopicShape::incarnation`]. `None` when the change log did not show the topic, because
     /// the bridge may not read it, or because no coordinator log waits for it.
     pub(crate) incarnation: Option<u64>,
+    pub(crate) geo: bool,
     partitions: Arc<[PartitionContext]>,
 }
 
@@ -143,6 +146,7 @@ impl KeptTopics {
 struct ReadTopic {
     /// See [`TopicShape::created_at`].
     created_at: u64,
+    geo: bool,
     partitions: Arc<[PartitionContext]>,
 }
 
@@ -160,6 +164,7 @@ impl From<TopicDetails> for ReadTopic {
         partitions.sort_unstable_by_key(|partition| partition.id);
         Self {
             created_at: details.created_at.as_micros(),
+            geo: TopicCreateOptions::from_resource_options(&details.options).is_geo(),
             partitions: partitions
                 .into_iter()
                 .map(|partition| partition.context)
@@ -180,6 +185,7 @@ impl IggyBridge {
             .map(|shape| shape.incarnation);
         (incarnation.is_some() || !self.follows_topics()).then_some(CommitTopic {
             incarnation,
+            geo: read.geo || self.is_shadow(kafka_topic),
             partitions: read.partitions,
         })
     }
@@ -224,6 +230,7 @@ impl IggyBridge {
         self.keep_commit_topic(kafka_topic, read.clone());
         Ok(Some(CommitTopic {
             incarnation,
+            geo: read.geo || self.is_shadow(kafka_topic),
             partitions: read.partitions,
         }))
     }
@@ -312,6 +319,7 @@ mod tests {
     fn read(bridge: &IggyBridge, shape: &TopicShape) {
         let topic = ReadTopic {
             created_at: shape.created_at,
+            geo: shape.geo,
             partitions: (0..shape.partitions)
                 .map(|partition| PartitionContext {
                     incarnation: shape.incarnation + u64::from(partition),
@@ -436,6 +444,7 @@ mod tests {
         let topics = CommitTopics::default();
         let topic = ReadTopic {
             created_at: 7,
+            geo: false,
             partitions: Arc::default(),
         };
         let name = |number: usize| format!("orders-{number}");
@@ -461,6 +470,7 @@ mod tests {
         let topics = CommitTopics::default();
         let topic = ReadTopic {
             created_at: 7,
+            geo: false,
             partitions: Arc::default(),
         };
         let shown = |names: &[&str]| -> TopicShapes {
