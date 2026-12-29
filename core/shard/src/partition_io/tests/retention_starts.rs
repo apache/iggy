@@ -24,7 +24,6 @@ use consensus::StateTransferStage;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_common::IggyExpiry;
 use metadata::impls::metadata::StreamsFrontend;
-use partitions::state_transfer::PartitionInstallOutcome;
 
 /// The incarnation the fixture's metadata names.
 const INCARNATION: u64 = 1;
@@ -105,32 +104,42 @@ async fn given_a_recorded_start_above_the_retained_one_when_the_pass_ends_should
     assert_eq!(reported_starts(&owner), Vec::<u64>::new());
 }
 
+/// The voter withdraws its start once a state transfer pulled every
+/// artifact, before it installs the history, so no floor confirmed by the
+/// start can commit over the installed messages.
 #[compio::test]
-async fn given_a_recorded_start_when_an_install_finishes_should_retract_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let owner = Box::pin(trimmed_owner(directory.path(), 0)).await;
+async fn given_a_recorded_start_when_a_pulled_transfer_installs_should_retract_it_first() {
+    // Not the trimmed fixture, whose pump shut its partitions down.
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |_| {});
     let streams = owner.plane.metadata().mux_stm.streams();
     streams.seed_cluster_report(start_report(SEALED_SEGMENTS), 99);
     {
         let partitions = owner.plane.partitions();
-        let consensus = partitions.get_by_ns(&namespace()).unwrap().consensus();
-        for stage in [
-            StateTransferStage::AwaitingTarget,
-            StateTransferStage::Fetching,
-            StateTransferStage::Installing,
-        ] {
-            consensus.set_state_transfer_stage(stage);
-        }
+        let slot = partitions.transfer_slot();
+        let partition = partitions.get_mut_by_ns(&namespace()).unwrap();
+        partition.consensus().set_partition_incarnation(INCARNATION);
+        partition.consensus().begin_state_transfer_await();
+        partition
+            .consensus()
+            .set_state_transfer_stage(StateTransferStage::Fetching);
+        partition.set_transfer(Some(PartitionTransferSession {
+            nonce: 1,
+            peer: 1,
+            commit_op: SEALED_SEGMENTS,
+            artifacts: Vec::new(),
+            target_accepted: true,
+            idle_ticks: 0,
+            spill: None,
+            scan: None,
+            seed: None,
+            pulled_len: 0,
+            slot,
+        }));
     }
 
     owner
-        .finish_partition_install(
-            namespace().inner(),
-            0,
-            Ok(PartitionInstallOutcome {
-                applied_commit_op: SEALED_SEGMENTS,
-            }),
-        )
+        .on_partition_transfer_progress(namespace().inner())
         .await;
 
     assert_eq!(reported_starts(&owner), [0]);

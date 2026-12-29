@@ -274,11 +274,13 @@ where
     SB: SuperblockStore,
 {
     /// Retract the retention start this voter reported for `namespace`, whose
-    /// history a state transfer just installed. The installed segments can
-    /// start below that start, and peers that report later would otherwise
-    /// raise the floor over messages this copy holds. The start of 0 is at or
-    /// below every floor, and the metadata primary drops it when it recorded
-    /// no start for this voter.
+    /// history a state transfer is about to install. The installed segments
+    /// can start below that start, and peers that report later would
+    /// otherwise raise the floor over messages this copy holds. The voter
+    /// reports nothing while it transfers, and the retraction goes before the
+    /// install, so no floor waits for a repeat of the start it withdrew. The
+    /// start of 0 is at or below every floor, and the metadata primary drops
+    /// it when it recorded no start for this voter.
     pub(crate) fn retract_retention_start(
         &self,
         namespace: IggyNamespace,
