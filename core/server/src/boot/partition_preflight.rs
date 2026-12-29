@@ -763,10 +763,9 @@ impl Preflight<'_> {
             ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
+        let skipped = barrier.skipped_before(local.first_kept());
         let Some((store, layout)) = &self.store else {
-            return Err(RefusalReason::StoreUnverified {
-                skipped: barrier.skipped_before(local.first_kept()),
-            });
+            return Err(RefusalReason::StoreUnverified { skipped });
         };
         let front = local.front.ok_or(RefusalReason::MissingChain)?;
         let created_revision = copy.metadata.created_revision;
@@ -785,7 +784,7 @@ impl Preflight<'_> {
         };
         let view = read_store_view(store, layout, request)
             .await
-            .map_err(RefusalReason::StoreRead)?;
+            .map_err(|source| RefusalReason::StoreRead { source, skipped })?;
         let anchors = read_anchors(
             &WalStorage::new(self.config.partition.disk_io),
             &located.effective.to_string_lossy(),
@@ -807,9 +806,11 @@ impl Preflight<'_> {
         )
         .map_err(|error| match error {
             RebuildFailure::Lost(lost) => RefusalReason::ChainLost(lost.into()),
-            RebuildFailure::Unread { start, error } => {
-                RefusalReason::SegmentUnread { start, error }
-            }
+            RebuildFailure::Unread { start, error } => RefusalReason::SegmentUnread {
+                start,
+                error,
+                skipped,
+            },
         })?;
         for record in rebuilt.records {
             if let ChainRecord::Remote(segment) = record {
@@ -1010,7 +1011,7 @@ fn classify_history(
     let reason = match result {
         Err(
             reason @ (RefusalReason::StoreUnverified { .. }
-            | RefusalReason::StoreRead(_)
+            | RefusalReason::StoreRead { .. }
             | RefusalReason::SegmentUnread { .. }),
         ) => return Ok(Verdict::ChainUnverified(reason)),
         Err(reason) if replicated => reason,
@@ -1088,6 +1089,7 @@ mod tests {
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
     use iggy_common::{Durability, IggyTimestamp, TopicRuntimeOptions};
+    use iggy_object_store::{FsStore, KeyLayout};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
     use metadata::stm::stream::Partition;
@@ -1469,6 +1471,7 @@ mod tests {
                 RefusalReason::SegmentUnread {
                     start: 5,
                     error: "timeout".into(),
+                    skipped: None,
                 },
             ] {
                 assert!(matches!(
@@ -1626,6 +1629,41 @@ mod tests {
         );
     }
 
+    /// As above, with a filesystem store whose root is missing, so that its
+    /// listing fails.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_store_listing_fails_when_a_consumer_needs_evicted_offsets_should_name_the_least_it_skips()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+        let store = (
+            FsStore::foreign(root.path().join("missing-store")),
+            KeyLayout::new("iggy").unwrap(),
+        );
+
+        let reason = match Box::pin(inspect_tiered_copy_with_store(
+            &config,
+            runtime,
+            3,
+            Some(store),
+        ))
+        .await
+        {
+            Ok(Verdict::ChainUnverified(reason)) => reason,
+            Ok(_) => panic!("the copy was counted verified"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            matches!(reason, RefusalReason::StoreRead { .. }),
+            "{reason}"
+        );
+        assert!(
+            reason.to_string().contains("skips the offsets 2 to 3"),
+            "{reason}"
+        );
+    }
+
     /// Inspect the sole copy of a tiered topic with `runtime` under `config`
     /// as preflight does without a store, under the truncation `watermark`.
     async fn inspect_sole_tiered_copy(
@@ -1633,13 +1671,24 @@ mod tests {
         runtime: TopicRuntimeOptions,
         watermark: u64,
     ) -> Result<Verdict, RefusalReason> {
+        inspect_tiered_copy_with_store(config, runtime, watermark, None).await
+    }
+
+    /// As [`inspect_sole_tiered_copy`], with `store` as the store preflight
+    /// reads.
+    async fn inspect_tiered_copy_with_store(
+        config: &ServerConfig,
+        runtime: TopicRuntimeOptions,
+        watermark: u64,
+        store: Option<(FsStore, KeyLayout)>,
+    ) -> Result<Verdict, RefusalReason> {
         let mut topology = resolve_tcp_topology(config, None, None).unwrap();
         topology.cluster_id = CLUSTER;
         let preflight = Preflight {
             config,
             topology: &topology,
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
-            store: None,
+            store,
         };
         let namespace = IggyNamespace::new(1, 1, 0);
         let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
