@@ -221,6 +221,32 @@ async fn given_unproven_history_when_repair_floor_connects_should_require_state_
 }
 
 #[compio::test]
+async fn given_an_unreadable_receipt_directory_when_restoring_genesis_should_preserve_receipts_for_retry()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = partition_at_view(1, 1);
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    let prepares = directory.path().join("prepares-0");
+    let saved = directory.path().join("saved");
+    std::fs::create_dir(&prepares).unwrap();
+    publish_empty_retry_checkpoint(&partition, 0).await;
+    std::fs::rename(&prepares, &saved).unwrap();
+    std::fs::write(&prepares, b"obstructed").unwrap();
+    assert_eq!(
+        partition
+            .restore_retry_checkpoint(0)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+    std::fs::remove_file(&prepares).unwrap();
+    std::fs::rename(saved, &prepares).unwrap();
+    partition.restore_retry_checkpoint(0).await.unwrap();
+    assert!(partition.retry_checkpoint_path(0).unwrap().is_file());
+}
+
+#[compio::test]
 async fn receipt_recovery_reclaims_only_unreferenced_artifacts_after_validation() {
     const CHECKPOINT_OP: u64 = 7;
     const OBSOLETE_OP: u64 = 3;
