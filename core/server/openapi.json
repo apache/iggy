@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Apache Iggy HTTP API",
-    "version": "0.10.1-edge.16",
+    "version": "0.10.1-edge.17",
     "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name parses that way, such as `42`, `007` or `+42`, can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` and the internal node-to-node route `GET /cluster/metadata-floor` are not described here.",
     "license": {
       "name": "Apache-2.0",
@@ -522,6 +522,64 @@
         }
       }
     },
+    "/cluster/nodes/{replica_id}/metrics": {
+      "get": {
+        "operationId": "get_node_metrics",
+        "summary": "Scrape the metrics of one node",
+        "tags": [
+          "System"
+        ],
+        "description": "Registered only when `http.metrics.enabled` is true. Answers for the node that the path names, whichever node gets the request: the same metrics and the same permissions as the metrics route of that node. The path is fixed, whatever `http.metrics.endpoint` is. A node relays a scrape of another node once and does not retry. An ID that is not in the cluster answers 404. Answers 503 `node_unreachable` when the named node does not answer in time, `node_refused_credential` when it refuses a credential that this node accepts, `node_mismatch` when its address belongs to another node, and `relay_unavailable` in a cluster without `http.jwt` secrets or `cluster.auth`. Metrics over 64 MiB cannot be relayed and answer 502 `metrics_too_large`, so scrape that node itself.",
+        "parameters": [
+          {
+            "name": "replica_id",
+            "in": "path",
+            "required": true,
+            "description": "ID of the node.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metrics in the OpenMetrics text format, which ends with `# EOF`, served as `text/plain`.",
+            "headers": {
+              "Iggy-View": {
+                "$ref": "#/components/headers/IggyView"
+              },
+              "Iggy-Applied-Op": {
+                "$ref": "#/components/headers/IggyAppliedOp"
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
     "/cluster/operations/active": {
       "get": {
         "operationId": "get_active_cluster_operation",
@@ -529,7 +587,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Answers 404 when no operation is in progress. The page walks the operation's partition groups in ascending namespace order. A descending page is refused with 400. Only the metadata primary holds fresh evidence of the other nodes, so ask with `consistency=linearizable` when that matters.",
+        "description": "Requires root or the global `manage_servers` permission. Answers 404 when no operation is in progress. The page walks the operation's partition groups in ascending namespace order. The operation in progress can change between two pages, so read later pages from `/cluster/operations/{operation_id}`, with the ID and the cursor of the first response. A descending page is refused with 400. Only the metadata primary holds fresh evidence of the other nodes, so ask with `consistency=linearizable` when that matters.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Consistency"
@@ -1788,7 +1846,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. Wrong credentials, an inactive user and a user holding options this build cannot read are answered with 400. With external authentication enabled, an unknown username is checked with the external service. A refusal is 400, and so is an allowed name that is not an active Iggy user other than root. A timeout, a transport error, a 5xx or 429 from the service, or too many checks at once is 503. Any other answer from the service is 400. A username outside 3 to 50 bytes or a password outside 3 to 100 bytes answers 400 before the service is asked. If the account changes while the service is being asked, the login answers 503. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary. A node that has not loaded any user yet also answers 503. The route is never forwarded: it answers from the node that receives it.",
+        "description": "Unauthenticated. Wrong credentials, an inactive user and a user holding options this build cannot read are answered with 400. With external authentication enabled and `username_password` in `external_auth.credential_types`, the default, an unknown username is checked with the external service. A refusal is 400, and so is an allowed name that is not an active Iggy user other than root. A timeout, a transport error, a 5xx or 429 from the service, or too many checks at once is 503. Any other answer from the service is 400. A username outside 3 to 50 bytes or a password outside 3 to 100 bytes answers 400 before the service is asked. If the account changes while the service is being asked, the login answers 503. Also answers 503 if the node has not finished replaying its log after a restart. Only the metadata primary checks an unknown username with the external service. Every other node answers 503 to such a login on each retry, so send it to the metadata primary. A node that has not loaded any user yet also answers 503. The route is never forwarded: it answers from the node that receives it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2423,7 +2481,7 @@
         "tags": [
           "Personal access tokens"
         ],
-        "description": "Unauthenticated. An unknown or expired token is answered with 401, and a token whose user is inactive with 400.",
+        "description": "Unauthenticated. An unknown or expired token is answered with 401, and a token whose user is inactive with 400. With external authentication enabled and `personal_access_token` in `external_auth.credential_types`, a token that is unknown, expired or deleted here is checked with the external service. A refusal is 401, and so is an allowed name that is not an active Iggy user other than root. A timeout, a transport error, a 5xx or 429 from the service, or too many checks at once is 503. Any other answer from the service is 401. Only the metadata primary asks the service. Every other node answers 503 to such a token on each retry, so send it to the metadata primary. A token over 8192 bytes is answered with 401 and never checked with the service. The route is never forwarded: it answers from the node that receives it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4462,7 +4520,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A disk read that stops at its byte limit, or at a fault after it read some messages, also ends the wait: the poll answers with the messages read so far, which can be fewer than `min_count` and smaller than `max_bytes`. After a fault, the next poll starts at it and reports it. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -4581,7 +4639,7 @@
         "tags": [
           "Messages"
         ],
-        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll streams the primary's reply whatever its size, and cuts it only when no data arrives for 35 seconds. The primary may already have stored the offset when the request answers 502 or 504, the body is cut or the client gives up, so the next poll can skip messages this caller never received. Bound the wait for data rather than the whole request. To lose none, poll with `auto_commit=false` and store the offset after processing.",
+        "description": "Requires the `poll_messages` permission for the topic. Waits until `min_count` messages are available, the selection reaches `max_bytes`, or `wait_us` passes, then answers like `GET .../messages`. A disk read that stops at its byte limit, or at a fault after it read some messages, also ends the wait: the poll answers with the messages read so far, which can be fewer than `min_count` and smaller than `max_bytes`. After a fault, the next poll starts at it and reports it. A request without a bearer token answers 401 first. The wait limits are then checked before the token is verified, so a bad limit answers 400 even with an invalid token. `min_count` above `count` is refused after authentication. Answers 503 with Retry-After when too many deferred polls wait on the shard that owns the partition: `sharding.deferred_poll_max_pending` in all, 1024 by default, or `sharding.deferred_poll_max_pending_per_session` for one user, 64 by default, since an HTTP poll counts against its user. With `auto_commit=true` the poll stores the consumer offset and counts as a write. A node that relays this poll streams the primary's reply whatever its size, and cuts it only when no data arrives for 35 seconds. The primary may already have stored the offset when the request answers 502 or 504, the body is cut or the client gives up, so the next poll can skip messages this caller never received. Bound the wait for data rather than the whole request. To lose none, poll with `auto_commit=false` and store the offset after processing.",
         "parameters": [
           {
             "$ref": "#/components/parameters/StreamId"
@@ -6586,7 +6644,7 @@
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "max_topic_size": {
-            "description": "Topic-wide sealed-segment size cap, split across all partitions, in bytes or a byte-size string such as `1 GiB`. A finite value must be at least the segment size. Each partition gets an equal share, raised to at least one full sealed segment: `segment_size` plus `message_bus.max_message_size`, or 64 MiB on a topic that keeps a long-term log. When the shares are smaller than that, the topic can keep up to that minimum times its partition count, which is more than this size. The active segment of each partition is on top of it.",
+            "description": "Topic-wide size target for sealed segments, split across all partitions, in bytes or a byte-size string such as `1 GiB`. It is not a hard limit. Cleanup removes a sealed segment only once the committed offset of every consumer and consumer group that stored one in the partition has reached the segment's end, so a slow consumer can keep segments past this size. A finite value must be at least the segment size. Each partition gets an equal share, raised to at least one full sealed segment: `segment_size` plus `message_bus.max_message_size`, or 64 MiB on a topic that keeps a long-term log. When the shares are smaller than that, the topic can keep up to that minimum times its partition count, which is more than this size. The active segment of each partition is on top of it.",
             "$ref": "#/components/schemas/OptionValueUpdate"
           },
           "tiered_storage": {
@@ -9713,7 +9771,7 @@
           "generation": {
             "type": "integer",
             "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "description": "The attempt. Zero answers 400, and a value at or below an attempt this cluster finished answers 409 `cluster_operation_finished`. After a grant every new export answers 409 `cluster_migrated`, and after an aborted import 409 `cluster_operation_active`, whatever the generation."
           },
           "target_cluster": {
@@ -9828,7 +9886,8 @@
             "required": [
               "evidence",
               "final_manifest",
-              "target_root"
+              "target_root",
+              "proof"
             ]
           },
           {
@@ -9847,7 +9906,7 @@
           "operation_id": {
             "type": "integer",
             "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "description": "ID of the export operation. Zero answers 400. An unknown ID, or one that is not an export, answers 404."
           },
           "challenge": {
@@ -9945,7 +10004,7 @@
           "generation": {
             "type": "integer",
             "format": "uint64",
-            "minimum": 0,
+            "minimum": 1,
             "description": "The attempt the source began. Zero answers 400, and a value at or below an attempt this cluster finished answers 409 `cluster_operation_finished`. After a grant every new import answers 409 `cluster_migrated`, and after an aborted import 409 `cluster_operation_active`, whatever the generation."
           },
           "source_cluster": {

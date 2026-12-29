@@ -375,6 +375,10 @@ impl cyper_axum::Listener for CappedListener {
 const PING_PATH: &str = "/ping";
 const READY_PATH: &str = "/ready";
 
+/// The metrics of one node of the cluster, relayed when another node gets the
+/// request ([`forward::relay_node_metrics`]).
+const NODE_METRICS_PATH: &str = "/cluster/nodes/{replica_id}/metrics";
+
 /// Assemble the shard-0 router: unauthenticated health + login routes plus the
 /// authenticated REST surface.
 ///
@@ -492,15 +496,18 @@ fn local_routes() -> Router<HttpState> {
         .route("/clients/{client_id}", get(get_client))
 }
 
-/// The scrape route at `metrics_endpoint`, or no route when metrics are off.
-/// It is a local route: a scrape describes the serving node.
+/// The scrape route at `metrics_endpoint` and the route that names the node to
+/// scrape, or no route when metrics are off. The first is a local route: a
+/// scrape describes the serving node.
 #[expect(
     clippy::option_if_let_else,
     reason = "tests/openapi_routes.rs reads a merged router only as a `match` or a chain on `Router::new()`"
 )]
 fn metrics_routes(metrics_endpoint: Option<&str>) -> Router<HttpState> {
     match metrics_endpoint {
-        Some(endpoint) => Router::new().route(endpoint, get(handlers::get_metrics)),
+        Some(endpoint) => Router::new()
+            .route(endpoint, get(handlers::get_metrics))
+            .route(NODE_METRICS_PATH, get(node_metrics::get_node_metrics)),
         None => Router::new(),
     }
 }
