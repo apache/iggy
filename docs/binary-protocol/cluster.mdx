@@ -438,7 +438,7 @@ State transfer handles larger gaps. RequestStateTransfer obtains a manifest, the
 
 Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5, 6 and 7. Server 0.10.1-edge.3 builds use revisions 8, 9 and 10. Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18.
 
-Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revision 27 for sealed batches and revisions 30 and 31 for the combined protocol. Check both the server release and the wire revision.
+Server 0.10.1-edge.13 adds migration support on revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revisions 27, 28, 30, 31 and 32. Check both the server release and the wire revision.
 
 No build uses revision 11. It was reserved for the `geo_link` change, which landed after 12 as revision 13.
 
@@ -449,7 +449,7 @@ Revision 30 combines the edge.17 batch seal with the edge.16 first-offset trunca
 | 0 | Metadata snapshot | MessagePack version 25 for ordinary state, 28 with move or membership transition records, 29 after activation, 30 with a migration record, and 31 with a released disk. Readers accept 21 through 31 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
-| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, 13 for a reserved tail without retained history, 14 for a reserved tail after a sealed predecessor, and 15 when the transfer includes explicit predecessor anchors between populated segments. Version 16 carries local expiry for an empty non-tiered singleton with or without a reserved tail. Readers accept 8 through 16 |
+| 3 | Consumer offsets and partition state | `ICO1` version 9 for ordinary state, 11 with handover state, 12 after activation, 13 for a reserved tail without retained history, 14 for a reserved tail after a sealed predecessor, and 15 when the transfer includes explicit predecessor anchors between populated segments. Version 16 carries local expiry for an empty non-tiered singleton with or without a reserved tail. Version 17 records a nonzero first expired offset. Readers accept 8 through 17 |
 | 4 | Segment chain | The `remote.chain` of a tiered partition, reduced to its trim point and the records needed for the offered history. A local seal is included only if its end offset is below the offered `next_offset`. The artifact frontier is the offer's `commit_op` |
 | 5 | Metadata stream segment | The payload of one segment file that the snapshot lists, with the segment id as its frontier |
 
@@ -466,15 +466,34 @@ A replicated `TruncatePartition` body has four valid suffix encodings after its 
 
 Unmarked client truncates at zero replay as no-ops. A guarded retention truncate at zero still covers the first offset. Other suffix lengths or marker values fail decoding. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-23-to-26).
 
+On edge.17, revision 28 sets bit 15 of the row count in `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS`.
+Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is
+full. A `Forget` note removes a confirmed ended position. Partition transfer uses `GeoPositions` snapshot
+version 3 when it carries forgotten records. New replica prepares for `StoreConsumerOffset` and
+`DeleteConsumerOffset` prefix the request with `0xff` before appending the owner generation. At commit a
+store clears a stale base when the requested offset matches it, and a delete resets the adopted position.
+Unmarked operations keep their original replay rules. See
+[Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-28).
+
 On edge.17, revision 27 adds the batch seal to the prepare identity and uses revision 26's transfer formats. The edge.16 builds cannot replay sealed message prepares. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27).
 
 Revision 23 keeps the transfer formats of revision 22. It flags new `ShadowTopic` follow operations so replicas reject updates after an origin retires. Revision 22 refuses these entries. See [Upgrading](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23).
 
 Revision 24 adds offsets artifact version 13. Its reserved append position follows the committed `next_offset` as a little-endian u64. When it is present, the transfer carries no segment data and its trim covers only the committed frontier.
 
-Revision 25 adds offsets artifact version 14. It appends the little-endian u64 start of the sealed predecessor immediately after the reserved position. Its end is `next_offset - 1`. When building the offer, the source checks both bounds and the reserved position against the on-disk anchor. The receiver checks the last staged log or verified remote record and persists the anchor before publishing the empty tail. A restarted singleton at op zero can offer version 13 when its marked WAL proves empty genesis and its superblock covers that cursor. Partition checkpoints retain their previous formats.
+Revision 25 adds offsets artifact version 14. It appends the little-endian u64 start of the sealed
+predecessor immediately after the reserved position. Its end is `next_offset - 1`. When building the
+offer, the source checks both bounds and the reserved position against the on-disk anchor. The receiver
+checks the last staged log or verified remote record and persists the anchor before publishing the empty
+tail. A restarted singleton at op zero can offer version 13 when its marked WAL proves empty genesis and
+its superblock covers that cursor. Partition checkpoints retain their previous formats.
 
-On edge.16, revision 27 uses offsets artifact version 15 when a transfer carries anchors between populated segments. After `ICO1` and the version byte comes one byte selecting the inner layout (9, 11, 12, 13 or 14), followed by a nonzero little-endian u32 anchor count. Each 40-byte record stores `IGGYANCH`, the planted start, the sealed start and end, and the record checksum. Records are ordered by planted start. The inner offsets body follows the last record. Offers without these gaps and on-disk receipt checkpoints keep their existing layouts.
+On edge.16, revision 27 uses offsets artifact version 15 when a transfer carries anchors between
+populated segments. After `ICO1` and the version byte comes one byte selecting the inner layout (9, 11,
+12, 13 or 14), followed by a nonzero little-endian u32 anchor count. Each 40-byte record stores
+`IGGYANCH`, the planted start, the sealed start and end, and the record checksum. Records are ordered by
+planted start. The inner offsets body follows the last record. Offers without these gaps and on-disk
+receipt checkpoints keep their existing layouts.
 
 The edge.16 expiry-transfer build of revision 28 adds transfer-only offsets artifact version 16. Another edge.16/28 build combined v15 gap anchors with the first-offset truncate and cannot read v16. Revision 29 supports both histories. An empty non-tiered singleton sends its local expiry record when its sole empty segment starts at the committed frontier or at its WAL-backed reservation.
 
@@ -486,9 +505,14 @@ The record starts with the eight bytes `IGGYEXPR`. The next four fields are the 
 
 The raw group and `created_revision` must match the partition. The body must have a nonzero `next_offset` with `expired_through == next_offset - 1`. The receiver rejects v16 alongside staged segment logs or a segment chain.
 
-The receiver installs the record as `local.expiry` even when the first idle move has no reservation. If a later restart consumes a lease at the same committed frontier, the next move can still prove why the old messages are gone. When v16 also carries a reservation, the receiver records the verified pair of committed frontier and planted start in `local.expiry-reservation`. Later retention can cross that exact unused range after expiring the first batch written at the planted start. The record names no sealed predecessor. Receipt checkpoints keep their existing layout.
+The receiver installs the record as `local.expiry` even when the first idle move has no reservation. If a
+later restart consumes a lease at the same committed frontier, the next move can still prove why the old
+messages are gone. When v16 also carries a reservation, the receiver records the verified pair of
+committed frontier and planted start in `local.expiry-reservation`. Later retention can cross that exact
+unused range after expiring the first batch written at the planted start. The record names no sealed
+predecessor. Receipt checkpoints keep their existing layout.
 
-Revision 31 uses offsets artifact version 17 when the expiry range starts above zero. It uses the same inner layouts.
+Starting in revision 31, offers use offsets artifact version 17 when the expiry range starts above zero. It uses the same inner layouts.
 The 48-byte record starts with `IGGYEXRG`. It places a little-endian u64 first expired offset between `created_revision` and `expired_through`. It requires `0 < first_expired <= expired_through`. The receiver checks both ends against its local messages.
 Any matching log or batch that starts before the range or ends after it prevents replacement. The on-disk record uses the same format. Receipt checkpoints keep their existing layout.
 

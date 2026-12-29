@@ -133,6 +133,10 @@ On the 0.10.1-edge.16 line, revision 27 carries verified gap anchors after the r
 
 On the 0.10.1-edge.17 line, revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revision 30 combines these sealed batches with the transfer formats of edge.16 revision 29. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-31).
 
+On the 0.10.1-edge.17 line, revision 28 adds `GeoNote::Forget`, versioned geo notes and adoptions, replica markers for stores that clear stale bases and deletes that reset adopted positions, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and forgotten positions on geo links. Earlier builds cannot apply the new journal entries. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
+
+Revision 32 combines the geo position changes with revision 31's expiry transfer. [Upgrade all geo peers together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -909,12 +913,15 @@ to `max_attempts` in all. A create-only put whose body the node holds in
 memory, a fresh object or a long-term segment, is sent again the same way,
 and each of its requests counts, a second attempt too. The shard does not
 upload a fresh object again after these attempts. An
-overwrite, such as a positions object or a topic object, or a replace
-conditional on an etag, such as a manifest, is sent
-again only when its request never left the node, for example when the
+overwrite, such as a topic object, or a conditional replace, such as a
+manifest or a positions object, is sent
+again at the transport layer only when its request never left the node, for example when the
 connection was refused or the name lookup or TLS handshake failed. An attempt
-that may have reached the store can land after a later overwrite of the same
-key and roll it back, so any other failure of an overwrite goes to the caller.
+that may have reached the store can land after a later put of the same
+key and roll it back, so any other failure goes to the caller.
+
+Positions objects use `IfAbsent` when the node has no ETag and `IfMatch` with the last stored ETag otherwise. After a failed condition, the publisher reads the object separately and merges hosted partitions that it neither leads nor refreshes in this round. Full rounds drop unhosted partitions. The publisher makes at most three conditional put attempts.
+
 On the `fs` backend, a verified head adds one second per 64 MiB it may
 scan, rounded up. A combined log and index check also budgets the index read.
 It gets another window when it has verified new log bytes since the previous
@@ -927,7 +934,8 @@ a fresh object or a long-term segment, is given up when the store takes no
 64 KiB piece of its body for `put_attempt_stall_timeout`, 1 second by default,
 or gives no answer for `put_attempt_answer_timeout`, 5 seconds by default,
 after the last piece. A create that lands late finds the object and stores
-nothing. An attempt at an overwrite, such as a manifest or a positions object,
+nothing. An attempt at an overwrite or conditional replace, such as a manifest
+or a positions object,
 waits `progress_timeout` in both cases instead, because one cut early could
 land after a later put of other bytes. When the store refuses a create-only
 put after an attempt that may have reached it, the shard reads the object's
@@ -1536,9 +1544,12 @@ where the origin and the ids name the log as its origin does. Only the
 partition's primary publishes it, as only the primary uploads its messages:
 groups commit at the primary, and the backups commit the same positions. A
 node stores an object only when the positions of a partition it leads
-changed. It keeps in it the partitions it stopped leading as it last stored
-them, and a new primary stores the partition at its first round. A node
-deletes its object of a log the cluster no longer holds.
+changed, when a followed partition it previously stored saw a higher reset or
+a forgotten entry, or when it stops hosting a partition. It keeps hosted
+partitions it stopped leading as it last stored them until a reset or drop
+refreshes them, removes partitions it no longer hosts on full rounds, and
+deletes its object when no hosted partitions remain or when the cluster no
+longer holds the log. A new primary stores the partition at its first round.
 
 A `StoreConsumerOffset` that a consumer sends itself, with a quorum ack, on a
 geo or shadow partition, commits as any other and is answered only once the
@@ -1595,9 +1606,10 @@ Each shard exports:
 - `geo_positions_stored_total` and `geo_positions_store_failures_total` count
   the objects of positions that the node stored and the ones its store
   refused.
-- `geo_positions_commits_confirmed_total` and
-  `geo_positions_commits_uncertain_total` count the group offset stores
-  answered once their positions were stored, and the ones answered with 57.
+- `geo_positions_commits_confirmed_total` counts explicit offset stores that receive a successful reply, normally after upload or without an upload if the group disappeared or the shadow detached.
+- `geo_positions_commits_uncertain_total` counts held offset stores answered with `TransientNotCommitted` (57) after timing out or losing leadership.
+- `geo_positions_commits_refused_total` counts stores refused with `TooManyConsumerOffsets` (3024) for lack of geo position slots, including reservation failures before a reply is held.
+- `geo_positions_crowded_wait_timeouts_total` counts times a crowded partition stopped waiting for missing peer views after `positions_resume_timeout` and proceeded with unknown holders.
 - `geo_positions_resume_waiting` is 1 while group polls on the shard wait for
   the peers' positions after a start.
 
@@ -1720,7 +1732,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 31 when connecting to peers. When upgrading from an earlier build, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-31) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 32 when connecting to peers. When upgrading from an earlier build, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1728,7 +1740,7 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 31.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

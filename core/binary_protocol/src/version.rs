@@ -320,12 +320,19 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// message prepares have a zero body seal. Builds from the edge.16 line cannot
 /// replay the new sealed entries.
 ///
+/// In 0.10.1-edge.17, revision 28 marks `NOTE_GEO_POSITIONS` and `ADOPT_GEO_POSITIONS` with bit 15 of the row count. Bit 14 on adoptions reserves active entries for returning local readers even when the forgotten list is full. New notes preserve peer resets on first bind and support `GeoNote::Forget`. New adoptions refuse new holders at capacity. Replicas prefix offset prepares with `0xff` so only new stores clear stale bases and only new deletes reset adopted positions at commit. Unmarked operations replay under their original rules.
+///
+/// Forgotten records use `GeoPositions` snapshot version 3, `IGGYPOS3` objects and `GetGeoPositions` kinds 3 and 4. Origin recovery plans with positions use `IGGYRPL2`.
+///
 /// Revision 30 combines edge.17's sealed prepares with edge.16 revision 29's
 /// truncate and partition transfer formats.
 ///
 /// Revision 31 adds partition offsets artifact version 17 for recorded local
 /// expiry with a nonzero first offset.
-pub const REPLICA_WIRE_REVISION: u32 = 31;
+///
+/// Revision 32 combines the edge.17 revision 28 geo position changes with
+/// revision 31's sealed prepares, truncation and expiry transfer formats.
+pub const REPLICA_WIRE_REVISION: u32 = 32;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

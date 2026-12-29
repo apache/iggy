@@ -735,6 +735,7 @@ pub struct PendingConsumerOffsetCommit {
     kind: ConsumerKind,
     consumer_id: u32,
     mutation: PendingConsumerOffsetMutation,
+    geo_effects: bool,
     /// A server auto-commit (a poll's `auto_commit`, replicated via the reserved
     /// `AUTO_COMMIT_CLIENT_ID`): the commit-apply must be monotone so it cannot
     /// rewind the eager in-memory offset a newer poll already advanced. Explicit
@@ -837,7 +838,7 @@ struct PendingCommit {
     batch_stats: Vec<Option<CommittedBatchStats>>,
     retirements: Vec<(u64, RetireSessionsRequest)>,
     owner_install: Option<InstallConsumerGroupOwnerRequest>,
-    offset_effects: Vec<ConsumerOffsetEffect>,
+    offset_effects: Vec<(u64, ConsumerOffsetEffect)>,
     offset_batch: Vec<(usize, ConsumerOffsetPlan)>,
     /// The offset table's entry count and emptied-at op once the accepted
     /// effects publish.
@@ -1286,6 +1287,7 @@ impl PendingConsumerOffsetCommit {
             consumer_id,
             mutation: PendingConsumerOffsetMutation::Upsert(offset),
             auto_commit: false,
+            geo_effects: false,
             owner_generation: 0,
         }
     }
@@ -1297,6 +1299,7 @@ impl PendingConsumerOffsetCommit {
             consumer_id,
             mutation: PendingConsumerOffsetMutation::Upsert(offset),
             auto_commit: true,
+            geo_effects: false,
             owner_generation: 0,
         }
     }
@@ -1307,6 +1310,7 @@ impl PendingConsumerOffsetCommit {
             consumer_id,
             mutation: PendingConsumerOffsetMutation::Delete,
             auto_commit: false,
+            geo_effects: false,
             owner_generation: 0,
         }
     }
