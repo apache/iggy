@@ -396,11 +396,13 @@ async fn given_sends_queued_in_the_partition_when_it_refuses_another_send_should
 }
 
 /// A batch of an idempotent producer prepares, and one that skips the next
-/// batch of the producer waits in the request queue behind full prepares.
-/// The partition refuses it when it promotes it, and takes no offset for it.
-/// The objects sealed after that claim the offsets their batches commit at.
+/// batch of the producer comes while the prepares are full. The producer
+/// check that the partition runs when it promotes the batch refuses it, so
+/// its object is answered as that check answers it when it is sealed, and
+/// holds nothing of it. The objects sealed after that claim the offsets
+/// their batches commit at.
 #[compio::test]
-async fn given_a_queued_batch_that_skips_its_producers_next_one_when_the_partition_refuses_it_at_promotion_should_claim_where_the_later_batches_commit()
+async fn given_a_batch_that_skips_its_producers_next_one_when_its_object_is_sealed_should_answer_it_there_and_claim_where_the_later_batches_commit()
  {
     const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
     const AFTER: u64 = 2;
@@ -435,13 +437,15 @@ async fn given_a_queued_batch_that_skips_its_producers_next_one_when_the_partiti
             until(&owner, |owner| handed(owner, request, 0)).await;
         }
         let skipping = submit_producer_send_to(&owner, stuck, PREPARES + 1, producer(2));
-        until(&owner, |owner| handed(owner, PREPARES, 1)).await;
-        assert!(skipping.is_empty(), "it waits in the request queue");
+        until(&owner, |_| !skipping.is_empty()).await;
+        assert_eq!(
+            partition(&owner),
+            (PREPARES, 0, 0),
+            "it never reaches the partition"
+        );
 
         acknowledge(&owner, stuck, 1..=PREPARES).await;
         until(&owner, |owner| partition(owner).2 == PREPARES).await;
-        until(&owner, |_| !skipping.is_empty()).await;
-        assert_eq!(partition(&owner), (PREPARES, 0, PREPARES));
 
         let mut later = Vec::new();
         for request in PREPARES + 2..=PREPARES + 1 + AFTER {
@@ -463,68 +467,46 @@ async fn given_a_queued_batch_that_skips_its_producers_next_one_when_the_partiti
     let committed_at: Vec<u64> = later.iter().map(base_offset).collect();
     assert_eq!(committed_at, [PREPARES, PREPARES + 1]);
     let objects = Box::pin(stored_objects(uploader.store())).await;
-    let expected: Vec<u64> = prepared_at
-        .into_iter()
-        .chain([PREPARES])
-        .chain(committed_at)
-        .collect();
+    let expected: Vec<u64> = prepared_at.into_iter().chain(committed_at).collect();
     assert_eq!(
         claims(&objects, stuck),
         expected,
-        "the refused batch claims where it would go, and every other batch where it commits"
+        "no object holds the refused batch, and every other batch claims where it commits"
     );
 }
 
-/// A batch that skips the next one of its producer waits in the request
-/// queue behind full prepares, and a send sealed behind it waits there too.
-/// The partition refuses the first at its promotion, so the send behind it
-/// commits at the offset the refused batch would have taken. Its object
-/// claims that offset, and the object after it claims the next one, so no
-/// two objects claim one offset for batches the partition took.
+/// A batch that skips the next one of its producer and a send of no
+/// producer share an object, and the next object is sealed before either
+/// reaches the partition. The partition never takes the skipping batch, so
+/// the object leaves it out and claims for the send behind it the offset it
+/// commits at. A recovery from the store alone takes back every
+/// acknowledged send, none of them proven.
 #[compio::test]
-async fn given_a_queued_batch_its_producer_check_will_refuse_when_a_send_is_sealed_behind_it_should_claim_where_that_send_commits()
+async fn given_an_object_with_a_batch_its_producer_check_refuses_when_a_later_object_is_sealed_should_recover_every_acknowledged_send()
  {
-    const PREPARES: u64 = consensus::PIPELINE_PREPARE_QUEUE_MAX as u64;
     let directory = tempfile::tempdir().unwrap();
     let owner = Box::pin(placing_owner(directory.path())).await;
-    let stuck = place_stuck_partition(&owner);
-    let uploader = TestUploader::new();
+    let uploader = GatedUploader::new();
     owner.set_fresh_uploader(Some(uploader.clone()));
+    owner.set_fresh_cluster_uid(CLUSTER_UID);
+    owner.set_fresh_upload_pace(LONG_INTERVAL, 3);
     let producer = |base_sequence| BatchProducer::new(7, 0, base_sequence).unwrap();
-    let handed = |owner: &IoTestShard, prepared: u64, queued: u64| {
-        owner.fresh_pending_bytes(stuck) == (0, 0) && {
-            let partitions = owner.plane.partitions();
-            let partition = partitions.get_by_ns(&stuck).unwrap();
-            partition.consensus().sequencer().current_sequence() == prepared
-                && partition.queued_send_messages() == queued
-        }
-    };
 
     let (skipping, behind, later) = pumped(&owner, async {
-        let _first = submit_producer_send_to(&owner, stuck, 1, producer(0));
-        until(&owner, |owner| handed(owner, 1, 0)).await;
-        for request in 2..=PREPARES {
-            let _prepared = submit_send_to(&owner, stuck, request, 100);
-            until(&owner, |owner| handed(owner, request, 0)).await;
-        }
-        let skipping = submit_producer_send_to(&owner, stuck, PREPARES + 1, producer(2));
-        until(&owner, |owner| handed(owner, PREPARES, 1)).await;
-        let behind = submit_send_to(&owner, stuck, PREPARES + 2, 100);
-        until(&owner, |owner| handed(owner, PREPARES, 2)).await;
-        assert!(
-            skipping.is_empty() && behind.is_empty(),
-            "both wait in the queue"
-        );
+        let _first = submit_producer_send_to(&owner, namespace(), 1, producer(0));
+        until(&owner, |_| uploader.started() == 1).await;
+        uploader.settle(0, true);
+        until(&owner, |owner| committed_sends(owner) == 1).await;
 
-        acknowledge(&owner, stuck, 1..=PREPARES).await;
-        until(&owner, |owner| {
-            !skipping.is_empty() && handed(owner, PREPARES + 1, 0)
-        })
-        .await;
-        let later = submit_send_to(&owner, stuck, PREPARES + 3, 100);
-        until(&owner, |owner| handed(owner, PREPARES + 2, 0)).await;
-        acknowledge(&owner, stuck, PREPARES + 1..=PREPARES + 2).await;
-        until(&owner, |_| !behind.is_empty() && !later.is_empty()).await;
+        let skipping = submit_producer_send_to(&owner, namespace(), 2, producer(2));
+        let behind = submit_send(&owner, 3, 100);
+        until(&owner, |_| uploader.started() == 2).await;
+        let later = submit_send(&owner, 4, 100);
+        until(&owner, |_| uploader.started() == 3).await;
+        uploader.settle(1, true);
+        uploader.settle(2, true);
+        until(&owner, |owner| committed_sends(owner) == 3).await;
+        until(&owner, |_| !skipping.is_empty()).await;
         (skipping, behind, later)
     })
     .await;
@@ -533,19 +515,46 @@ async fn given_a_queued_batch_its_producer_check_will_refuse_when_a_send_is_seal
         status(&skipping),
         iggy_common::IggyError::ProducerSequenceOutOfOrder.as_code()
     );
+    assert_eq!([base_offset(&behind), base_offset(&later)], [1, 2]);
+    let recovery = Box::pin(recovered(&owner, uploader.store())).await;
+    assert_eq!(recovery.plan.proven_end, 1);
+    assert_eq!(recovery.dropped, []);
     assert_eq!(
-        [base_offset(&behind), base_offset(&later)],
-        [PREPARES, PREPARES + 1]
+        blobs(&recovery.plan.batches),
+        blobs(&stored_placed_batches(directory.path())),
+        "every acknowledged send comes back where it committed"
     );
-    let objects = Box::pin(stored_objects(uploader.store())).await;
-    let expected: Vec<u64> = (0..PREPARES)
-        .chain([PREPARES, PREPARES, PREPARES + 1])
-        .collect();
-    assert_eq!(
-        claims(&objects, stuck),
-        expected,
-        "the send sealed behind the refused batch claims where it commits"
-    );
+}
+
+/// What a recovery from `store` alone, with no stored manifest, takes back
+/// of the partition [`namespace`] of `owner`.
+async fn recovered(owner: &IoTestShard, store: &MemoryStore) -> partitions::PartitionRecovery {
+    let revision = {
+        let partitions = owner.plane.partitions();
+        partitions
+            .get_by_ns(&namespace())
+            .unwrap()
+            .created_revision()
+    };
+    let scan = scan_fresh_objects(store, &layout(), CLUSTER_UID)
+        .await
+        .unwrap();
+    plan_partition(
+        CLUSTER_UID,
+        object_prefix(namespace(), revision),
+        None.into(),
+        &scan,
+        true,
+    )
+    .unwrap()
+}
+
+/// Where the blob of each of `batches` sits.
+fn blobs(batches: &[PlacedBatch]) -> Vec<(u128, u64)> {
+    batches
+        .iter()
+        .map(|batch| (batch.placement.object_id, batch.placement.position))
+        .collect()
 }
 
 /// The producer sends a committed send again, and two more sends come before
@@ -591,30 +600,7 @@ async fn given_a_committed_send_sent_again_when_later_uploads_overlap_it_should_
     })
     .await;
 
-    let revision = {
-        let partitions = owner.plane.partitions();
-        partitions
-            .get_by_ns(&namespace())
-            .unwrap()
-            .created_revision()
-    };
-    let scan = scan_fresh_objects(uploader.store(), &layout(), CLUSTER_UID)
-        .await
-        .unwrap();
-    let recovery = plan_partition(
-        CLUSTER_UID,
-        object_prefix(namespace(), revision),
-        None.into(),
-        &scan,
-        true,
-    )
-    .unwrap();
-    let blobs = |batches: &[PlacedBatch]| -> Vec<(u128, u64)> {
-        batches
-            .iter()
-            .map(|batch| (batch.placement.object_id, batch.placement.position))
-            .collect()
-    };
+    let recovery = Box::pin(recovered(&owner, uploader.store())).await;
     assert_eq!(recovery.plan.proven_end, 2);
     assert_eq!(recovery.dropped, []);
     assert_eq!(

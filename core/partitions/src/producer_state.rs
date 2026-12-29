@@ -90,6 +90,24 @@ pub enum ProducerAdmission {
     StaleEpoch,
 }
 
+impl ProducerAdmission {
+    /// The error that the primary refuses a send with when its batch gets
+    /// this admission. `None` for a batch it appends, and for one it answers
+    /// as the committed copy it is.
+    #[must_use]
+    pub const fn refusal(self) -> Option<IggyError> {
+        match self {
+            Self::Append | Self::Duplicate { .. } => None,
+            // The first copy can still commit, so the outcome of this send
+            // stays unknown, as for a request that is still pending.
+            Self::DuplicateInFlight => Some(IggyError::TransientNotCommitted),
+            Self::OutOfOrder => Some(IggyError::ProducerSequenceOutOfOrder),
+            Self::Unknown => Some(IggyError::ProducerUnknown),
+            Self::StaleEpoch => Some(IggyError::ProducerEpochFenced),
+        }
+    }
+}
+
 /// A stamped batch of an uncommitted prepare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StampedBatch {
@@ -388,20 +406,26 @@ impl SendForecast {
         self.next_offset
     }
 
-    /// Fold in `batch`, the send that the partition prepares next.
-    /// `committed` holds the committed state of the producers, and
-    /// `uncommitted` reads the batches of the uncommitted prepares, which the
-    /// forecast does at most once.
+    /// Fold in `batch`, the send that the partition prepares next, and
+    /// return what the producer check of its promotion makes of it. Only a
+    /// batch it appends takes offsets. `committed` holds the committed state
+    /// of the producers, and `uncommitted` reads the batches of the
+    /// uncommitted prepares, which the forecast does at most once.
+    ///
+    /// # Errors
+    /// What reading the uncommitted batches failed with, for a batch of an
+    /// idempotent producer, which the partition then refuses with it.
     pub(crate) fn take(
         &mut self,
         batch: &BatchHeader,
         committed: &ProducerTable,
         uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
-    ) {
+    ) -> Result<ProducerAdmission, IggyError> {
         if let Some(producer) = batch.producer {
             let producer_id = producer.producer_id();
-            let Ok(by_producer) = self.uncommitted.get_or_insert_with(uncommitted) else {
-                return;
+            let by_producer = match self.uncommitted.get_or_insert_with(uncommitted) {
+                Ok(by_producer) => by_producer,
+                Err(error) => return Err(error.clone()),
             };
             let state = self.producers.entry(producer_id).or_insert_with(|| {
                 let mut state = committed.in_flight(producer_id);
@@ -410,8 +434,9 @@ impl SendForecast {
                 }
                 state
             });
-            if state.admit(producer, batch.message_count) != ProducerAdmission::Append {
-                return;
+            let admission = state.admit(producer, batch.message_count);
+            if admission != ProducerAdmission::Append {
+                return Ok(admission);
             }
             state.record(&StampedBatch {
                 producer,
@@ -423,6 +448,7 @@ impl SendForecast {
         self.next_offset = self
             .next_offset
             .saturating_add(u64::from(batch.message_count));
+        Ok(ProducerAdmission::Append)
     }
 }
 
@@ -728,9 +754,10 @@ mod tests {
         let table = table(&[stamped(0, 0, 2, 100)]);
         let mut forecast = SendForecast::starting_at(102);
         let mut take = |producer, message_count| {
-            forecast.take(&forecast_batch(producer, message_count), &table, || {
-                Ok(UncommittedBatches::new())
-            });
+            let _: Result<ProducerAdmission, IggyError> =
+                forecast.take(&forecast_batch(producer, message_count), &table, || {
+                    Ok(UncommittedBatches::new())
+                });
             forecast.next_offset()
         };
 
@@ -748,9 +775,15 @@ mod tests {
         let mut forecast = SendForecast::starting_at(7);
         let unread = || Err(IggyError::TransientNotAccepted);
 
-        forecast.take(&forecast_batch(Some(producer(0, 0)), 1), &table, unread);
+        let producer_batch =
+            forecast.take(&forecast_batch(Some(producer(0, 0)), 1), &table, unread);
+        assert!(matches!(
+            producer_batch,
+            Err(IggyError::TransientNotAccepted)
+        ));
         assert_eq!(forecast.next_offset(), 7);
-        forecast.take(&forecast_batch(None, 2), &table, unread);
+        let plain_batch = forecast.take(&forecast_batch(None, 2), &table, unread);
+        assert!(matches!(plain_batch, Ok(ProducerAdmission::Append)));
         assert_eq!(forecast.next_offset(), 9, "a batch of no producer");
     }
 
@@ -776,20 +809,34 @@ mod tests {
         };
         let mut forecast = SendForecast::starting_at(13);
 
-        for (producer, message_count) in [
+        let admissions: Vec<_> = [
             (producer(0, 2), 3),
             (other(1), 1),
             (producer(0, 5), 1),
             (other(0), 1),
-        ] {
-            forecast.take(
-                &forecast_batch(Some(producer), message_count),
-                &table,
-                uncommitted,
-            );
-        }
+        ]
+        .into_iter()
+        .map(|(producer, message_count)| {
+            forecast
+                .take(
+                    &forecast_batch(Some(producer), message_count),
+                    &table,
+                    uncommitted,
+                )
+                .unwrap()
+        })
+        .collect();
 
         assert_eq!(reads.get(), 1);
+        assert_eq!(
+            admissions,
+            [
+                ProducerAdmission::Append,
+                ProducerAdmission::Append,
+                ProducerAdmission::Append,
+                ProducerAdmission::DuplicateInFlight,
+            ]
+        );
         assert_eq!(
             forecast.next_offset(),
             18,

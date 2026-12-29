@@ -367,6 +367,26 @@ where
         self.looks_for_copies_of(message).then_some(answer)
     }
 
+    /// The answer that the producer check at the promotion of a send gives
+    /// it when its batch gets `admission`, as [`Self::forecast_send`] tells
+    /// it for a send that the partition has yet to take. `None` for a batch
+    /// that the partition appends.
+    #[must_use]
+    pub fn answer_to_producer_check(
+        &self,
+        header: &RoutedRequestHeader,
+        admission: Result<ProducerAdmission, IggyError>,
+    ) -> Option<Message<ReplyHeader>> {
+        let error = match admission {
+            Ok(ProducerAdmission::Duplicate { base_offset }) => {
+                return Some(self.producer_duplicate_reply(header, base_offset));
+            }
+            Ok(admission) => admission.refusal()?,
+            Err(error) => error,
+        };
+        Some(self.denial_of(header, &error))
+    }
+
     /// The answer to a send without a receipt here, when its request is in
     /// flight or its batch came with another request.
     fn answer_to_uncommitted_copy(

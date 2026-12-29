@@ -50,13 +50,16 @@
 //! same producers in between.
 //!
 //! The partition checks a request again when it gets it. A send it then
-//! refuses, such as one that skips a batch of its producer, leaves its
-//! messages in the object with nothing that names them. Each object claims
-//! the offsets its batches are expected to take, from what the partition
-//! minted and holds queued when the object is sealed and from the sends that
-//! wait here ahead of them, so a refused send counts in no claim of an
-//! object sealed after the refusal. An object sealed before it counts the
-//! send, so a send known to be a copy goes into no object: it is answered at
+//! refuses leaves its messages in the object with nothing that names them.
+//! Each object claims the offsets its batches are expected to take, from
+//! what the partition minted and holds queued when the object is sealed and
+//! from the sends that wait here ahead of them, each put through the
+//! producer check that the partition runs when it prepares a send, so a send
+//! that check refuses, such as one that skips a batch of its producer,
+//! counts in no claim. The seal puts the sends of its own object through the
+//! same check and answers the ones it refuses as the partition would, so no
+//! object holds them and shifts the claims of the batches behind them. A
+//! send known to be a copy goes into no object either: it is answered at
 //! once, as its partition answers a copy, or as not known to have committed
 //! while the first copy waits here.
 //!
@@ -98,7 +101,7 @@ use bytes::Bytes;
 use consensus::{Consensus, PartitionsHandle};
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{self, Placement};
-use iggy_binary_protocol::{GenericHeader, PrepareHeader, RoutedRequestHeader};
+use iggy_binary_protocol::{GenericHeader, PrepareHeader, ReplyHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
 use iggy_object_store::{
     ErrorClass, FRESH_OBJECT_BATCHES_MAX, FRESH_OBJECT_DATA_BYTES_MAX, FRESH_OBJECT_PROOFS_MAX,
@@ -109,6 +112,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::{MessageBus, is_auto_commit_client};
 use metadata::impls::metadata::StreamsFrontend;
+use partitions::producer_state::ProducerAdmission;
 use partitions::{
     FreshObjectUploader, FreshProofs, FreshUploadOutcome, IggyPartition, RebuiltProofs,
 };
@@ -1388,6 +1392,11 @@ where
     /// earlier objects, each but the ones its producer check refuses when
     /// the partition prepares it. Those take no offset, so counting them
     /// would leave this object claiming the offsets of a later one.
+    ///
+    /// The sends of the object go through the same check, and the ones it
+    /// refuses are answered here as the partition would answer them and
+    /// leave the object: sealed in it, each would shift the offsets that the
+    /// object claims for the batches behind it.
     fn forecast_staged(
         &self,
         partition: &IggyPartition<B, SB>,
@@ -1395,22 +1404,64 @@ where
         sequence: u64,
     ) -> (u64, u64) {
         let mut forecast = partition.send_forecast();
+        let mut first_offset = None;
         let mut sealed = 0;
-        for send in self
+        let mut refused = Vec::new();
+        for (position, send) in self
             .fresh_writes
             .staged
             .borrow()
             .get(&namespace)
             .into_iter()
             .flatten()
+            .enumerate()
         {
-            if send.object == sequence {
-                sealed += u64::from(send.batch.message_count);
-            } else {
-                partition.forecast_send(&mut forecast, &send.batch);
+            if send.object != sequence {
+                let _: Result<ProducerAdmission, IggyError> =
+                    partition.forecast_send(&mut forecast, &send.batch);
+                continue;
+            }
+            let _: &mut u64 = first_offset.get_or_insert(forecast.next_offset());
+            let admission = partition.forecast_send(&mut forecast, &send.batch);
+            match partition.answer_to_producer_check(send.request.header(), admission) {
+                Some(answer) => refused.push((position, answer)),
+                None => sealed += u64::from(send.batch.message_count),
             }
         }
-        (forecast.next_offset(), sealed)
+        self.answer_refused_sends(namespace, refused);
+        (
+            first_offset.unwrap_or_else(|| forecast.next_offset()),
+            sealed,
+        )
+    }
+
+    /// Answer the staged sends of `namespace` at the `refused` positions of
+    /// its queue, each with the answer its partition would give it, as the
+    /// partition never takes them.
+    fn answer_refused_sends(
+        &self,
+        namespace: IggyNamespace,
+        refused: Vec<(usize, Message<ReplyHeader>)>,
+    ) {
+        for (position, answer) in refused.into_iter().rev() {
+            let send = self
+                .fresh_writes
+                .staged
+                .borrow_mut()
+                .get_mut(&namespace)
+                .and_then(|queue| queue.remove(position));
+            let Some(send) = send else {
+                continue;
+            };
+            self.release_staged_send(namespace, send.bytes);
+            self.forget_staged_send(
+                namespace,
+                send.object_id,
+                SendIdentity::all_of(send.request.header(), &send.batch),
+            );
+            // A producer that stopped waiting has no use for the answer.
+            let _: Option<()> = send.reply.try_send(Some(answer.into_generic())).ok();
+        }
     }
 
     /// The bytes of the object `sequence` that holds `partitions`, after
@@ -2382,6 +2433,20 @@ where
         reply: SubmitReply,
         error: &IggyError,
     ) {
+        self.forget_staged_send(namespace, object_id, identities);
+        self.metrics.record_fresh_send_denied();
+        let _: bool = Self::answer_partition_submit_deny(header, Some(reply), error);
+    }
+
+    /// A staged send that `identities` name is answered without reaching its
+    /// partition: its object stops waiting for it, and a copy that comes
+    /// later is taken.
+    fn forget_staged_send(
+        &self,
+        namespace: IggyNamespace,
+        object_id: FreshObjectId,
+        identities: impl Iterator<Item = SendIdentity>,
+    ) {
         forget_unanswered(&self.fresh_writes.unanswered, namespace, identities);
         let object = object_id.get();
         if settle_awaited(&self.fresh_writes.awaited, object)
@@ -2389,8 +2454,6 @@ where
         {
             remote.settle_fresh_object(object);
         }
-        self.metrics.record_fresh_send_denied();
-        let _: bool = Self::answer_partition_submit_deny(header, Some(reply), error);
     }
 
     /// The request sizes of the held sends of `namespace`, in the order

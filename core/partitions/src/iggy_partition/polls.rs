@@ -567,7 +567,6 @@ where
     ) -> bool {
         let header = message.header();
         let refusal = match self.check_producer_batch(message) {
-            Ok(ProducerAdmission::Append) => return true,
             Ok(ProducerAdmission::Duplicate { base_offset }) => {
                 Self::deliver_reply_or_log(
                     &self.consensus,
@@ -579,12 +578,10 @@ where
                 .await;
                 return false;
             }
-            // The first copy can still commit, so the outcome of this send
-            // stays unknown, as for a request that is still pending.
-            Ok(ProducerAdmission::DuplicateInFlight) => IggyError::TransientNotCommitted,
-            Ok(ProducerAdmission::OutOfOrder) => IggyError::ProducerSequenceOutOfOrder,
-            Ok(ProducerAdmission::Unknown) => IggyError::ProducerUnknown,
-            Ok(ProducerAdmission::StaleEpoch) => IggyError::ProducerEpochFenced,
+            Ok(admission) => match admission.refusal() {
+                Some(error) => error,
+                None => return true,
+            },
             Err(error) => error,
         };
         Self::send_partition_deny_or_log(
@@ -662,15 +659,25 @@ where
         });
         let mut forecast = SendForecast::starting_at(self.mint_frontier());
         for batch in &queued {
-            self.forecast_send(&mut forecast, batch);
+            let _: Result<ProducerAdmission, IggyError> = self.forecast_send(&mut forecast, batch);
         }
         forecast
     }
 
     /// Fold `batch`, the header of a send that reaches the partition after
-    /// the sends of `forecast`, into it.
-    pub fn forecast_send(&self, forecast: &mut SendForecast, batch: &BatchHeader) {
-        forecast.take(batch, &self.producers, || self.uncommitted_batches());
+    /// the sends of `forecast`, into it, and return the admission that the
+    /// producer check of its promotion gives it, see
+    /// [`Self::answer_to_producer_check`].
+    ///
+    /// # Errors
+    /// The error that the producer check refuses the send with while this
+    /// replica cannot read an uncommitted prepare.
+    pub fn forecast_send(
+        &self,
+        forecast: &mut SendForecast,
+        batch: &BatchHeader,
+    ) -> Result<ProducerAdmission, IggyError> {
+        forecast.take(batch, &self.producers, || self.uncommitted_batches())
     }
 
     /// The committed state of `producer_id` with its uncommitted batches
