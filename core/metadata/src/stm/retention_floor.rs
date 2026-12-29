@@ -195,12 +195,6 @@ impl RetentionStarts {
     pub fn forget(&mut self, namespace: u64, incarnation: u64) {
         let _: Option<ReportedStarts> = self.groups.remove(&(namespace, incarnation));
     }
-
-    /// The `(namespace, incarnation)` keys with at least one report, so the
-    /// metadata primary visits only partitions a voter named.
-    pub fn reported_incarnations(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.groups.keys().copied()
-    }
 }
 
 impl StreamsInner {

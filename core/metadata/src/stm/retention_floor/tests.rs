@@ -141,7 +141,7 @@ fn given_a_retraction_when_recording_should_drop_only_that_voter_of_its_epoch() 
     );
 
     starts.retract(NAMESPACE, INCARNATION, 2, 0);
-    assert_eq!(starts.reported_incarnations().count(), 0);
+    assert!(starts.groups.is_empty());
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn given_every_voter_reported_when_the_floor_commits_should_raise_it_and_forget_
     assert_eq!(applied.code, 0);
     assert_eq!(partition(&inner, 0).deleted_up_to_offset, 19);
     assert_eq!(partition(&inner, 0).migration_start_offset(), 20);
-    assert_eq!(inner.retention_starts.reported_incarnations().count(), 0);
+    assert!(inner.retention_starts.groups.is_empty());
     assert_eq!(ready_floors(&inner, NODES), Vec::<RetentionFloor>::new());
 }
 
@@ -288,7 +288,7 @@ fn given_a_stale_or_foreign_report_when_applying_should_refuse_it_and_record_not
             "{case}"
         );
     }
-    assert_eq!(inner.retention_starts.reported_incarnations().count(), 0);
+    assert!(inner.retention_starts.groups.is_empty());
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn given_a_deleted_topic_when_retiring_its_partitions_should_forget_their_report
         0
     );
     assert!(inner.items[0].topics.get(0).is_none());
-    assert_eq!(inner.retention_starts.reported_incarnations().count(), 0);
+    assert!(inner.retention_starts.groups.is_empty());
 }
 
 #[test]
@@ -416,7 +416,7 @@ fn given_a_reconfigured_partition_when_reading_ready_floors_should_wait_for_the_
         5,
         None,
     );
-    assert_eq!(inner.retention_starts.reported_incarnations().count(), 0);
+    assert!(inner.retention_starts.groups.is_empty());
     assert_eq!(
         ready_floors(&inner, NODES + 1),
         Vec::<RetentionFloor>::new()
