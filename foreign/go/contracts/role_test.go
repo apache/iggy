@@ -22,7 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-    
+
 	ierror "github.com/apache/iggy/foreign/go/errors"
 )
 
