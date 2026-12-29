@@ -24,9 +24,15 @@
 
 use super::*;
 use crate::geo_positions::GeoPositions;
+use crate::iggy_partition::tests::{repair_config, test_partition_with_replicas};
+use crate::peer_manifests::PEER_MANIFEST_MACHINE;
 use crate::state_machine::PartitionStateMachine;
+use consensus::client_table::RequestStatus;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use iggy_object_store::PartitionManifest;
+use journal::read_only_storage::ReadOnlyStorage;
+use journal::superblock::{PingPongSuperblock, SuperblockContents, SuperblockStore};
 use server_common::disk_io::{DataFile, direct_test_supported};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -124,10 +130,28 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             CONSUMER_OFFSETS_VERSION_MIN,
             CONSUMER_OFFSETS_VERSION,
             CONSUMER_OFFSETS_ACTIVATED_VERSION,
+            CONSUMER_OFFSETS_RESERVATION_VERSION,
+            CONSUMER_OFFSETS_ANCHORED_VERSION,
+            CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
+            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
+            CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
             &snapshot[..8],
             geo_positions[0],
         ),
-        (31, *b"ICO1", 8, 9, 12, b"IGGYSMS1".as_slice(), 2)
+        (
+            35,
+            *b"ICO1",
+            8,
+            9,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            b"IGGYSMS1".as_slice(),
+            2
+        )
     );
 }
 
@@ -232,6 +256,7 @@ fn table() -> ConsumerOffsetsWire {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 43,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(1, 10), (7, 42)],
         groups: vec![(2, 5)],
@@ -264,6 +289,218 @@ fn dedup_entry(client: u128, watermark: u64, latest_commit: u64) -> DedupWaterma
         latest_commit,
         committed_window: 0b1011,
     }
+}
+
+#[compio::test]
+async fn given_a_boot_storage_view_when_restoring_should_replay_its_receipt_and_keep_its_checkpoint()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let mut partition = test_partition_with_replicas(1);
+    partition.set_partition_dir(root.path().to_str().unwrap().to_owned());
+    let through = 4;
+    let path = partition.retry_checkpoint_path(through).unwrap();
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    let obsolete = partition.retry_checkpoint_path(0).unwrap();
+    std::fs::write(&obsolete, b"old checkpoint").unwrap();
+    let storage = ReadOnlyStorage::new(root.path()).unwrap();
+    let wire = ConsumerOffsetsWire {
+        next_offset: 10,
+        prepare_checksum: Some(7),
+        dedup_capacity: partition.dedup().capacity(),
+        dedup: vec![dedup_entry(11, 4, through)],
+        producers: vec![producer_entry(7, &[(0, 0, 9)])],
+        ..Default::default()
+    };
+    let bytes = retry_checkpoint_bytes(
+        partition.consensus().group(),
+        partition.created_revision(),
+        through,
+        &wire,
+    );
+    storage
+        .open(&path, OpenMode::CreateWriteOnly)
+        .await
+        .unwrap()
+        .write(0, bytes)
+        .await
+        .unwrap();
+
+    let frontier = partition
+        .restore_retry_checkpoint_frontier_with_storage(&storage, through)
+        .await
+        .unwrap();
+    assert_eq!(frontier.confirmed(Some(7)).unwrap(), Some(10));
+    let receipt = &wire.dedup[0];
+    let RequestStatus::Duplicate(reply) = partition.dedup().check_partition_request(
+        receipt.client,
+        receipt.user_id,
+        receipt.session,
+        receipt.watermark,
+        Operation::StoreConsumerOffset,
+    ) else {
+        panic!("boot must restore the original reply for a retried request");
+    };
+    assert_eq!(reply.into_wire_bytes().as_slice(), receipt.reply);
+    assert_eq!(partition.producer_entries(), wire.producers);
+    assert!(!storage.exists(&obsolete).await.unwrap());
+    assert!(storage.exists(&path).await.unwrap());
+    assert_eq!(std::fs::read(obsolete).unwrap(), b"old checkpoint");
+    assert!(!path.exists());
+}
+
+fn install_receiver(root: &Path) -> crate::IggyPartition {
+    let mut receiver = test_partition_with_replicas(1);
+    receiver.set_partition_dir(root.to_string_lossy().into_owned());
+    let dirs = ["consumers", "groups", "external_groups"].map(|name| {
+        let dir = root.join("offsets").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_string_lossy().into_owned()
+    });
+    receiver.configure_consumer_offset_storage(dirs, BTreeMap::new(), BTreeMap::new());
+    receiver
+}
+
+fn trimmed_peer_offer(prefix: ObjectPrefix, next_offset: u64) -> Vec<u8> {
+    let floor = next_offset.checked_sub(1);
+    let manifest = PartitionManifest {
+        prefix,
+        published_at: 1,
+        writer: iggy_object_store::ManifestWriter::default(),
+        floor,
+        trim_point: floor,
+        segments_keyed_by_both_offsets: false,
+        may_hold_unpublished_whole_batches: false,
+        segments: Vec::new(),
+    };
+    ConsumerOffsetsWire {
+        next_offset,
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        machines: Some(StateMachineSnapshot::from_parts(
+            1,
+            &[(PEER_MANIFEST_MACHINE, &manifest.encode())],
+        )),
+        ..Default::default()
+    }
+    .encode()
+}
+
+#[compio::test]
+async fn given_a_shadow_before_manifest_replay_when_admitting_or_draining_should_protect_its_durable_frontier()
+ {
+    let prefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 1,
+        partition_id: 0,
+        created_revision: 5,
+    };
+    let stale = trimmed_peer_offer(prefix, 29);
+    let current = trimmed_peer_offer(prefix, 30);
+    for queued_before_sync in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Rc::new(PingPongSuperblock::open(directory.path()).await.unwrap());
+        let mut shadow = Box::new(install_receiver(directory.path()));
+        shadow.register_builtin_state_machines().unwrap();
+        let mut record = shadow.consensus().vsr_state(0, 0);
+        record.offset_frontier = 30;
+        record.offset_reserved = 30;
+        if queued_before_sync {
+            shadow.set_superblock(Rc::clone(&store), None);
+        } else {
+            store.write(&record.to_bytes()).await.unwrap();
+            shadow.set_superblock(Rc::clone(&store), Some(&record));
+        }
+        shadow.recover_peer_log("peer".to_owned(), prefix).unwrap();
+        assert_eq!(shadow.offset_frontier(), 0);
+        assert!(shadow.peer_log().unwrap().applied().is_none());
+
+        let error = if queued_before_sync {
+            shadow
+                .queue_state_transfer_install(1, vec![], &stale, 0)
+                .unwrap();
+            assert!(matches!(
+                shadow.drive_install_io().await,
+                crate::PartitionIoStep::Progress
+            ));
+            // The peer floor write completes after the offsets stage, before the WAL drain.
+            let write = crate::io::SuperblockIoJob {
+                superblock: Rc::clone(&store),
+                state: record.clone(),
+            };
+            assert!(shadow.accept_superblock(write.execute().await, false));
+            loop {
+                let step = shadow.drive_install_io().await;
+                if let crate::PartitionIoStep::InstallFinished { outcome, .. } = step {
+                    break outcome.unwrap_err();
+                }
+                assert!(
+                    matches!(step, crate::PartitionIoStep::Progress),
+                    "a stale snapshot must be discarded before touching live files"
+                );
+            }
+        } else {
+            shadow
+                .queue_state_transfer_install(1, vec![], &stale, 0)
+                .unwrap_err()
+        };
+        assert!(
+            matches!(
+                error,
+                PartitionInstallError::OfferRewindsDurableData {
+                    offer_next_offset: 29,
+                    local_next_offset: 30,
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(shadow.transition.is_none());
+        assert!(shadow.committed_peer_manifest().is_none());
+        assert_eq!(shadow.offset_frontier(), 0);
+        assert_eq!(
+            store.read_latest().await.unwrap(),
+            SuperblockContents::Present(record.to_bytes())
+        );
+        shadow
+            .queue_state_transfer_install(1, vec![], &current, 0)
+            .unwrap();
+    }
+}
+
+#[compio::test]
+async fn given_an_unused_local_reservation_when_installing_should_reclaim_it_at_the_offered_frontier()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let mut receiver = Box::new(install_receiver(directory.path()));
+    let store = Rc::new(PingPongSuperblock::open(directory.path()).await.unwrap());
+    let mut previous = receiver.consensus().vsr_state(0, 0);
+    previous.offset_reserved = 100;
+    store.write(&previous.to_bytes()).await.unwrap();
+    receiver.set_superblock(Rc::clone(&store), Some(&previous));
+    receiver.restore_offset_frontier(Some(&previous));
+    assert_eq!(
+        (receiver.offset_frontier(), receiver.mint_frontier()),
+        (0, 100)
+    );
+
+    let wire = ConsumerOffsetsWire {
+        next_offset: 30,
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        ..Default::default()
+    };
+    Box::pin(receiver.install_state_transfer(&repair_config(), 1, vec![], &wire.encode()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (receiver.offset_frontier(), receiver.mint_frontier()),
+        (30, 30)
+    );
+    let SuperblockContents::Present(bytes) = store.read_latest().await.unwrap() else {
+        panic!("the installed frontier must survive restart");
+    };
+    let installed = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert_eq!(
+        (installed.offset_frontier, installed.offset_reserved),
+        (30, 30)
+    );
 }
 
 #[test]
@@ -423,6 +660,7 @@ fn given_empty_table_when_encoded_should_round_trip() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -497,10 +735,526 @@ fn given_truncated_bytes_when_decoded_should_reject() {
 }
 
 #[test]
+fn given_a_reserved_append_position_when_transferring_should_keep_the_committed_frontier() {
+    let wire = ConsumerOffsetsWire {
+        next_offset: 1,
+        reserved_append_offset: Some(AppendReservation {
+            offset: 100,
+            sealed_start: None,
+        }),
+        ..Default::default()
+    };
+    let bytes = wire.encode();
+    assert_eq!(
+        bytes[CONSUMER_OFFSETS_MAGIC.len()],
+        CONSUMER_OFFSETS_RESERVATION_VERSION
+    );
+    let legacy = wire.encode_for_checkpoint();
+    // Revision 13 inserted exactly one little-endian offset after next_offset.
+    let mut v13 = legacy[..legacy.len() - size_of::<u64>()].to_vec();
+    v13[4] = 13;
+    drop(v13.splice(13..13, 100_u64.to_le_bytes()));
+    let trailer = state_artifact_checksum(&v13);
+    v13.extend_from_slice(&trailer.to_le_bytes());
+    assert_eq!(bytes, v13);
+    assert_eq!(ConsumerOffsetsWire::decode(&v13), Ok(wire));
+    let decoded = ConsumerOffsetsWire::decode(&legacy).unwrap();
+    assert_eq!(decoded.next_offset, 1);
+    assert_eq!(decoded.reserved_append_offset, None);
+    assert_eq!(decoded.encode(), legacy);
+
+    for invalid in [0, 1] {
+        let wire = ConsumerOffsetsWire {
+            next_offset: 1,
+            reserved_append_offset: Some(AppendReservation {
+                offset: invalid,
+                sealed_start: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&wire.encode()),
+            Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+        );
+    }
+}
+
+#[test]
+fn given_local_expiry_when_decoding_a_reserved_tail_should_require_its_record_and_exact_frontier() {
+    let wire = ConsumerOffsetsWire {
+        next_offset: 10,
+        reserved_append_offset: Some(AppendReservation {
+            offset: 100,
+            sealed_start: None,
+        }),
+        ..table()
+    };
+    let expiry = LocalExpiry {
+        group: 42,
+        incarnation: 7,
+        start: 0,
+        through: 9,
+    };
+    let v16 = wire.encode_with_expiry(expiry);
+    let record_end = 6 + LocalExpiry::PREFIX_LEN;
+    assert_eq!(&v16[4..6], &[16, 13]);
+    assert_eq!(&v16[6..14], b"IGGYEXPR");
+    assert_eq!(&v16[14..22], &42_u64.to_le_bytes());
+    assert_eq!(&v16[22..30], &7_u64.to_le_bytes());
+    assert_eq!(&v16[30..38], &9_u64.to_le_bytes());
+    let v13 = wire.encode();
+    assert_eq!(&v16[record_end..v16.len() - 8], &v13[5..v13.len() - 8]);
+    let (decoded, proofs) = ConsumerOffsetsWire::decode_with_proofs(&v16).unwrap();
+    assert_eq!(decoded, wire);
+    assert_eq!(
+        proofs,
+        TransferProofs {
+            anchors: Vec::new(),
+            local_expiry: Some(expiry)
+        }
+    );
+    let normal = ConsumerOffsetsWire {
+        reserved_append_offset: None,
+        ..wire.clone()
+    };
+    assert_eq!(decoded.encode_for_checkpoint(), normal.encode());
+    let mut normal_bytes = normal.encode_with_expiry(expiry);
+    assert_eq!(&normal_bytes[4..6], &[16, 9]);
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&normal_bytes),
+        Ok((normal, proofs))
+    );
+    for layout in [8, 10, 14, 15, 16, u8::MAX] {
+        normal_bytes[5] = layout;
+        let content_len = normal_bytes.len() - size_of::<u64>();
+        let (body, trailer) = normal_bytes.split_at_mut(content_len);
+        trailer.copy_from_slice(&state_artifact_checksum(body).to_le_bytes());
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&normal_bytes),
+            Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout })
+        );
+    }
+    for through in [8, 10, u64::MAX] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode(
+                &wire.encode_with_expiry(LocalExpiry { through, ..expiry })
+            ),
+            Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+        );
+    }
+    let mut damaged = v16;
+    damaged[14] ^= 1;
+    let length = damaged.len() - size_of::<u64>();
+    let trailer = state_artifact_checksum(&damaged[..length]);
+    damaged[length..].copy_from_slice(&trailer.to_le_bytes());
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&damaged),
+        Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+    );
+}
+
+#[test]
+fn given_a_nonzero_expiry_start_when_encoding_should_preserve_the_exact_range() {
+    let wire = ConsumerOffsetsWire {
+        next_offset: 10,
+        ..table()
+    };
+    let proof = LocalExpiry {
+        group: 42,
+        incarnation: 7,
+        start: 8,
+        through: 9,
+    };
+    let bytes = wire.encode_with_expiry(proof);
+    assert_eq!(bytes[4], CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION);
+    assert_eq!(&bytes[6..14], b"IGGYEXRG");
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&bytes),
+        Ok((
+            wire.clone(),
+            TransferProofs {
+                local_expiry: Some(proof),
+                ..TransferProofs::default()
+            }
+        ))
+    );
+    let invalid = LocalExpiry { start: 10, ..proof };
+    assert_eq!(
+        ConsumerOffsetsWire::decode(&wire.encode_with_expiry(invalid)),
+        Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+    );
+}
+
+#[compio::test]
+async fn given_an_expiry_offer_when_retrying_chunks_after_a_new_snapshot_should_keep_the_accepted_proof_and_reservation()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let directory_name = directory.path().to_str().unwrap();
+    let mut donor = test_partition_with_replicas(1);
+    donor.set_partition_dir(directory_name.to_owned());
+    let expiry = LocalExpiry {
+        group: donor.namespace().inner(),
+        incarnation: donor.created_revision(),
+        start: 0,
+        through: 9,
+    };
+    expiry.replace(directory_name).await.unwrap();
+    let mut plan = TransferPlan {
+        commit_op: 100,
+        segments: Vec::new(),
+        gaps: Vec::new(),
+        checked_anchors: Cell::new(0),
+        expected_expiry: Some(expiry),
+        expiry_read: RefCell::default(),
+        chain: None,
+        offsets: ConsumerOffsetsWire {
+            next_offset: 10,
+            reserved_append_offset: Some(AppendReservation {
+                offset: 100,
+                sealed_start: None,
+            }),
+            ..table()
+        },
+    };
+    let offer = PartitionStateTransferOffer {
+        commit_op: plan.commit_op,
+        segments: Vec::new(),
+        chain: None,
+        offsets: donor.offered_offsets(&plan).await.unwrap(),
+    };
+    let entry = offer.manifest()[0];
+    let Some(PartitionArtifactSource::Offsets(bytes)) = offer.artifact_at(0) else {
+        panic!("an empty offer carries its offsets artifact");
+    };
+    let mut artifacts = [TransferArtifact::Pending(ArtifactProgress {
+        entry,
+        buf: Vec::new(),
+    })];
+    let split = 21;
+    assert!(consensus::append_chunk(
+        &mut artifacts,
+        0,
+        0,
+        &bytes[..split]
+    ));
+
+    plan.offsets.reserved_append_offset = Some(AppendReservation {
+        offset: 200,
+        sealed_start: None,
+    });
+    let (new_entry, new_bytes) = donor.offered_offsets(&plan).await.unwrap();
+    assert_ne!(new_entry.checksum, entry.checksum);
+    let mut mixed = artifacts[0].pending().unwrap().buf.clone();
+    mixed.extend_from_slice(&new_bytes[split..]);
+    assert!(!consensus::verify_state_artifact(&entry, &mixed));
+    let (updated, proofs) = ConsumerOffsetsWire::decode_with_proofs(&new_bytes).unwrap();
+    assert_eq!(updated.append_start(), 200);
+    assert_eq!(proofs.local_expiry, Some(expiry));
+    std::fs::remove_file(directory.path().join(LOCAL_EXPIRY_FILE)).unwrap();
+    assert!(matches!(
+        donor.offered_offsets(&plan).await,
+        Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset: 200 })
+    ));
+
+    assert!(!consensus::append_chunk(
+        &mut artifacts,
+        0,
+        0,
+        &bytes[..split]
+    ));
+    let (index, offset, _) = consensus::next_pending_chunk(&artifacts, entry.len).unwrap();
+    assert!(consensus::append_chunk(
+        &mut artifacts,
+        index,
+        offset,
+        &bytes[usize::try_from(offset).unwrap()..]
+    ));
+    let received = &artifacts[0].pending().unwrap().buf;
+    assert!(consensus::verify_state_artifact(&entry, received));
+    let (original, proofs) = ConsumerOffsetsWire::decode_with_proofs(received).unwrap();
+    assert_eq!((original.next_offset, original.append_start()), (10, 100));
+    assert_eq!(proofs.local_expiry, Some(expiry));
+}
+
+#[test]
+fn given_a_reservation_after_history_when_decoded_should_bind_its_predecessor() {
+    for (start, offset) in [(0, 100), (9, 100), (10, 100), (11, 100), (0, 10), (0, 9)] {
+        let wire = ConsumerOffsetsWire {
+            next_offset: 10,
+            reserved_append_offset: Some(AppendReservation {
+                offset,
+                sealed_start: Some(start),
+            }),
+            ..Default::default()
+        };
+        let bytes = wire.encode();
+        assert_eq!(
+            bytes[CONSUMER_OFFSETS_MAGIC.len()],
+            CONSUMER_OFFSETS_ANCHORED_VERSION
+        );
+        if start < 10 && offset > 10 {
+            assert_eq!(&bytes[13..21], &offset.to_le_bytes());
+            assert_eq!(&bytes[21..29], &start.to_le_bytes());
+            let checkpoint = wire.encode_for_checkpoint();
+            assert_eq!(checkpoint[4], CONSUMER_OFFSETS_VERSION);
+            assert_eq!(
+                ConsumerOffsetsWire::decode(&checkpoint)
+                    .unwrap()
+                    .reserved_append_offset,
+                None
+            );
+            assert_eq!(ConsumerOffsetsWire::decode(&bytes), Ok(wire));
+        } else {
+            assert_eq!(
+                ConsumerOffsetsWire::decode(&bytes),
+                Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_many_pinned_gap_anchors_when_building_should_resume_the_disk_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let directory = dir.path().to_str().unwrap();
+    let mut partition = crate::iggy_partition::tests::test_partition_on_shared_bus(1);
+    partition.set_partition_dir(directory.to_owned());
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let gaps: Vec<_> = (0..9).map(|i| gap(i * 2, i * 2, i * 2 + 2)).collect();
+    for anchor in &gaps[..8] {
+        crate::segment_anchor::write_anchor(directory, *anchor)
+            .await
+            .unwrap();
+    }
+    let plan = TransferPlan {
+        commit_op: 0,
+        segments: Vec::new(),
+        chain: None,
+        offsets: ConsumerOffsetsWire::default(),
+        gaps,
+        checked_anchors: Cell::new(0),
+        expected_expiry: None,
+        expiry_read: RefCell::default(),
+    };
+    assert!(matches!(
+        partition.verify_transfer_anchors(&plan).await,
+        Err(PartitionTransferUnavailable::AnchorCheckPending)
+    ));
+    assert_eq!(plan.checked_anchors.get(), 8);
+    assert!(matches!(
+        partition.verify_transfer_anchors(&plan).await,
+        Err(PartitionTransferUnavailable::UnprovenAppendReservation { offset: 18 })
+    ));
+}
+
+fn gap(sealed_start: u64, sealed_end: u64, planted_start: u64) -> SegmentAnchor {
+    SegmentAnchor {
+        planted_start,
+        sealed_start,
+        sealed_end,
+    }
+}
+
+fn v15_offsets(layout: u8, count: u32, records: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut bytes = b"ICO1\x0f".to_vec();
+    bytes.push(layout);
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes.extend_from_slice(records);
+    bytes.extend_from_slice(body);
+    let checksum = state_artifact_checksum(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn given_segment_anchors_when_encoded_should_prefix_the_selected_offsets_layout() {
+    let anchors = [gap(0, 0, 12), gap(12, 29, 40)];
+    let records = anchors.map(|anchor| anchor.to_bytes()).concat();
+    let mut floor_bytes = [1_u64, 2, 3, 4].map(u64::to_le_bytes).concat();
+    floor_bytes.extend_from_slice(&2_u32.to_le_bytes());
+    let activated = StateMachineSnapshot::from_parts(
+        2,
+        &[(
+            crate::release_activation::RELEASE_ACTIVATION_MACHINE,
+            &floor_bytes,
+        )],
+    );
+    let handover = StateMachineSnapshot::from_parts(2, &[(crate::handover::HANDOVER_MACHINE, &[])]);
+    for (layout, machines, reservation) in [
+        (9, None, None),
+        (11, Some(handover), None),
+        (12, Some(activated), None),
+        (
+            13,
+            None,
+            Some(AppendReservation {
+                offset: 100,
+                sealed_start: None,
+            }),
+        ),
+        (
+            14,
+            None,
+            Some(AppendReservation {
+                offset: 100,
+                sealed_start: Some(40),
+            }),
+        ),
+    ] {
+        let wire = ConsumerOffsetsWire {
+            machines,
+            required_metadata_frontier: 2,
+            reserved_append_offset: reservation,
+            ..table()
+        };
+        let legacy = wire.encode();
+        assert_eq!(legacy[4], layout);
+        let checkpoint = ConsumerOffsetsWire {
+            reserved_append_offset: None,
+            ..wire.clone()
+        };
+        assert_eq!(wire.encode_for_checkpoint(), checkpoint.encode());
+        assert_eq!(wire.encode_with_anchors(&[]), legacy);
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&legacy),
+            Ok((wire.clone(), TransferProofs::default()))
+        );
+        let body = &legacy[5..legacy.len() - size_of::<u64>()];
+        if layout != CONSUMER_OFFSETS_ANCHORED_VERSION {
+            let expiry = LocalExpiry {
+                group: 42,
+                incarnation: 7,
+                start: 0,
+                through: wire.next_offset - 1,
+            };
+            let bytes = wire.encode_with_expiry(expiry);
+            assert_eq!(
+                &bytes[4..6],
+                &[CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION, layout]
+            );
+            assert_eq!(
+                &bytes[6 + LocalExpiry::PREFIX_LEN..bytes.len() - size_of::<u64>()],
+                body
+            );
+            assert_eq!(
+                ConsumerOffsetsWire::decode_with_proofs(&bytes),
+                Ok((
+                    wire.clone(),
+                    TransferProofs {
+                        anchors: vec![],
+                        local_expiry: Some(expiry)
+                    }
+                ))
+            );
+        }
+        let expected = v15_offsets(layout, 2, &records, body);
+        assert_eq!(wire.encode_with_anchors(&anchors), expected);
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&expected),
+            Ok((
+                wire.clone(),
+                TransferProofs {
+                    anchors: anchors.to_vec(),
+                    local_expiry: None
+                }
+            ))
+        );
+        assert_eq!(ConsumerOffsetsWire::decode(&expected), Ok(wire));
+    }
+}
+
+#[test]
+fn given_invalid_segment_anchor_counts_when_decoded_should_reject_before_allocating() {
+    let too_many = CONSUMER_OFFSETS_ENTRIES_MAX + 1;
+    for (count, records, error) in [
+        (0, &[][..], ConsumerOffsetsWireError::InvalidSegmentAnchor),
+        (
+            too_many,
+            &[],
+            ConsumerOffsetsWireError::TooManyEntries {
+                section: "segment anchors",
+                count: too_many,
+                max: CONSUMER_OFFSETS_ENTRIES_MAX,
+            },
+        ),
+        (
+            CONSUMER_OFFSETS_ENTRIES_MAX,
+            &[],
+            ConsumerOffsetsWireError::Truncated,
+        ),
+        (
+            1,
+            &gap(0, 0, 2).to_bytes()[..39],
+            ConsumerOffsetsWireError::Truncated,
+        ),
+    ] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(9, count, records, &[])),
+            Err(error)
+        );
+    }
+}
+
+#[test]
+fn given_invalid_segment_anchors_when_decoded_should_reject_the_proof() {
+    let first = gap(0, 0, 12);
+    let legacy = table().encode();
+    let body = &legacy[5..legacy.len() - size_of::<u64>()];
+    for invalid in [
+        first,           // Duplicate plant.
+        gap(0, 0, 10),   // Descending plants.
+        gap(18, 17, 25), // Inverted predecessor bounds.
+        gap(12, 24, 25), // No missing offset.
+        gap(12, 26, 25), // Overlapping segments.
+        gap(12, u64::MAX, u64::MAX),
+    ] {
+        let records = [first.to_bytes(), invalid.to_bytes()].concat();
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(9, 2, &records, body)),
+            Err(ConsumerOffsetsWireError::InvalidSegmentAnchor),
+            "{invalid:?}"
+        );
+    }
+
+    let mut corrupt_trailer = v15_offsets(9, 1, &first.to_bytes(), body);
+    *corrupt_trailer.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        ConsumerOffsetsWire::decode_with_proofs(&corrupt_trailer),
+        Err(ConsumerOffsetsWireError::ChecksumMismatch { .. })
+    ));
+    let mut damaged = first.to_bytes();
+    damaged[8] ^= 1;
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(9, 1, &damaged, body)),
+        Err(ConsumerOffsetsWireError::InvalidSegmentAnchor)
+    );
+}
+
+#[test]
+fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
+    let legacy = table().encode();
+    let body = &legacy[5..legacy.len() - size_of::<u64>()];
+    let record = gap(0, 0, 12).to_bytes();
+    for layout in [0, 8, 10, 15, u8::MAX] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(layout, 1, &record, body)),
+            Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout })
+        );
+    }
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&v15_offsets(12, 1, &record, body)),
+        Err(ConsumerOffsetsWireError::InvalidActivationFloor)
+    );
+}
+
+#[test]
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_ACTIVATED_VERSION + 1,
+        CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION + 1,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;
@@ -531,6 +1285,7 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
         prepare_checksum: Some(1),
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(1, 0)],
         groups: vec![(1, 0)],
@@ -671,6 +1426,7 @@ fn given_unordered_dedup_clients_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -697,6 +1453,7 @@ fn given_reserved_client_in_dedup_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -837,6 +1594,7 @@ fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(5, 1), (5, 2)],
         groups: Vec::new(),
@@ -862,6 +1620,7 @@ fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: vec![(9, 1), (4, 2)],
@@ -1080,7 +1839,13 @@ async fn given_a_chain_when_quarantining_should_move_it_with_the_segment_files()
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("partition");
     std::fs::create_dir(&directory).unwrap();
-    for name in ["00000000000000000000.log", CHAIN_FILE] {
+    let files = [
+        "00000000000000000000.log",
+        CHAIN_FILE,
+        LOCAL_EXPIRY_FILE,
+        EXPIRY_RESERVATION_FILE,
+    ];
+    for name in files {
         std::fs::write(directory.join(name), name).unwrap();
     }
     let link = "00000000000000000001.log";
@@ -1091,14 +1856,16 @@ async fn given_a_chain_when_quarantining_should_move_it_with_the_segment_files()
         .await
         .unwrap();
 
-    assert!(!directory.join(CHAIN_FILE).exists());
+    for name in files {
+        assert!(!directory.join(name).exists());
+        assert_eq!(
+            std::fs::read(Path::new(&fenced).join(name)).unwrap(),
+            name.as_bytes()
+        );
+    }
     assert!(!directory.join(link).is_symlink());
     assert_eq!(
         std::fs::read_link(Path::new(&fenced).join(link)).unwrap(),
         missing
-    );
-    assert_eq!(
-        std::fs::read(Path::new(&fenced).join(CHAIN_FILE)).unwrap(),
-        CHAIN_FILE.as_bytes()
     );
 }

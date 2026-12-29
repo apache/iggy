@@ -46,7 +46,7 @@ esac
 if [[ "$partition" != storage ]]; then
   # The edge.16 release tag is wire 22; pin a known wire 23 build separately.
   revision_23=1b88e7db8b912c089a05e2ee7632ab8eccb13738
-  # Edge.17 has no release tag yet; pin the wire 28 build of master.
+  # PR 5514 qualifies the restart from published edge.16/22 to edge.17/28.
   revision_28=8b65ad304f91b8b042f989be73288abc284fdd7e
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
@@ -658,7 +658,7 @@ for edge in 4 11 12 13 14 15 16; do
   esac
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_TO_EDGE_20_EVIDENCE")
-  candidate_case "Edge.$edge to wire 31 edge.20 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 35 edge.20 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
@@ -687,4 +687,4 @@ if [[ $evidence_cases != 29 ]]; then
   echo "Incomplete upgrade evidence: $evidence_cases of 29 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, published edge.16 restarting on wire 28, nine stopped builds restarting on wire 31 edge.20 and separate release chains to wire 23 and the candidate).'
+report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, published edge.16 restarting on wire 28, nine stopped builds restarting on wire 35 edge.20 and separate release chains to wire 23 and the candidate).'

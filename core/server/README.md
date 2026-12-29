@@ -127,11 +127,17 @@ Revision 22 adds four replicated cleanup steps (kinds 35 through 38): releasing 
 
 Revision 23 flags new `ShadowTopic` follow operations so replicas reject updates after the origin retires. Earlier entries keep their original replay rules. Revision 22 cannot replay the flagged operations. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-22-to-23).
 
-Revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revisions 13 through 23 and revision 26 reject partition write-ahead logs (WALs) that contain these sealed batches. To roll back, [restore the coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-26-to-27).
+Revision 24 adds transfer of an empty reserved tail. Revision 25 transfers its sealed predecessor and verifies the learner's gap before a singleton cut. Revision 26 distinguishes a sealed first offset from an empty truncate.
 
-Revision 28 adds `GeoNote::Forget`, versioned geo notes and adoptions, replica markers for stores that clear stale bases and deletes that reset adopted positions, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and forgotten positions on geo links. Earlier builds cannot apply the new journal entries. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
+On the 0.10.1-edge.16 line, revision 27 carries verified gap anchors after the reserved segment receives data. Revision 28 added local expiry transfer for idle singleton moves. Another build with the same release and revision combined gap anchors with the first-offset truncate. Revision 29 supports all three.
 
-Revision 31 lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revisions 23, 26, 27 and 28 cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-31).
+On the 0.10.1-edge.17 line, revision 27 includes the message batch in the identity of each `SendMessages` prepare. Revision 30 combines these sealed batches with the transfer formats of edge.16 revision 29. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-31).
+
+On the 0.10.1-edge.17 line, revision 28 adds `GeoNote::Forget`, versioned geo notes and adoptions, replica markers for stores that clear stale bases and deletes that reset adopted positions, `GeoPositions` snapshot version 3, `IGGYPOS3`, `IGGYRPL2` and forgotten positions on geo links. Earlier builds cannot apply the new journal entries. [Back up and restart all replicas together](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-27-to-28).
+
+Revision 32 combines the geo position changes with revision 31's expiry transfer. [Upgrade all geo peers together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32).
+
+Revision 35 branches from revision 32. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 32 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-35).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -652,10 +658,13 @@ counters `remote_read_block_hits_total`, `remote_read_block_misses_total`,
 segment's `.index`, that left because their partition was over its limit, and the gauges `remote_read_cache_bytes` and
 `remote_read_held_bytes`, show what the cache of each shard does.
 
-A replica rebuilt by state transfer gets only the records of the segments
-that the store holds, and reads those segments from the store. A replica that
-cannot read its store waits for it before it rebuilds a tiered partition, and
-stays behind its group until then.
+During state transfer, only the contiguous prefix of stored segments can travel
+as chain records alone. That prefix includes segments already evicted from the
+donor and segments still on disk whose remote copies pass the final version
+check. A missing sparse index is acceptable if the donor verified that the
+recorded log can rebuild it. At the first failed check, the donor sends the
+available local log bytes for that segment and the segments after it. The
+receiver needs the object store to read segments transferred as records alone.
 
 Each partition of a tiered topic also has a manifest object,
 `<prefix>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`.
@@ -691,9 +700,11 @@ the segments whose `.log` left the disk. A node that finds no chain file for
 such a partition, when the directory held its history before, decides from
 what is left on disk:
 
-- No segment `.log` is left: the node refuses the partition. The store holds
-  only the segments that were uploaded, never everything that was
-  acknowledged, so it never stands in for a lost log.
+- If no segment `.log` is left, the node checks the local expiry record for
+  this partition incarnation. It can recreate the empty successor when the
+  record covers exactly the last offset of a full WAL checkpoint and the
+  recovered WAL tail ends at that checkpoint. Otherwise it refuses the
+  partition. The store alone cannot account for every acknowledged message.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on.
@@ -912,6 +923,12 @@ that may have reached the store can land after a later put of the same
 key and roll it back, so any other failure goes to the caller.
 
 Positions objects use `IfAbsent` when the node has no ETag and `IfMatch` with the last stored ETag otherwise. After a failed condition, the publisher reads the object separately and merges hosted partitions that it neither leads nor refreshes in this round. Full rounds drop unhosted partitions. The publisher makes at most three conditional put attempts.
+
+On the `fs` backend, a verified head adds one second per 64 MiB it may
+scan, rounded up. A combined log and index check also budgets the index read.
+It gets another window when it has verified new log bytes since the previous
+window began. Time queued for a scan counts toward the caller's first window.
+Version HEADs have separate slots from full scans.
 
 Every attempt of one put carries the same `put-id` entry in the object's user
 metadata. An attempt at a create-only put,
@@ -1717,7 +1734,9 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 31 when connecting to peers. Moving from revision 17 through 28 requires a coordinated restart of all voters and learners, which is [manual from revision 23, 26, 27 or 28](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-28-to-31). Back up all stopped replicas and object-store roots together before starting the target build.
+This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 32, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-35) for all voters and learners.
+
+Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1725,7 +1744,9 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 26, 27 or 28 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 31. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 31.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
+
+Those clusters and clusters on revisions 23 through 32 can also reuse them in a coordinated restart to revision 35. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32 or 35.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
 

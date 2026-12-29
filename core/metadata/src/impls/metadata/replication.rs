@@ -304,7 +304,7 @@ where
 
     /// Rewrites newly admitted legacy `CancelAdmission` and `DecideMigration`
     /// actions to their revision-20 variants, and `BeginMigration` to its
-    /// revision-31 variant, so WAL replay applies the new rules
+    /// revision-35 variant, so WAL replay applies the new rules
     /// deterministically while keeping retries of pre-upgrade requests matched
     /// against their stored records.
     fn upgrade_legacy_manage_action(&self, request: &mut ManageClusterRequest) {
