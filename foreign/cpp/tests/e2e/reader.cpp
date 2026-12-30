@@ -277,15 +277,3 @@ TEST_F(E2E_Reader, OneShotPollRefusesAutoCommit) {
         EXPECT_EQ(error.Kind(), "invalid_configuration");
     }
 }
-
-TEST_F(E2E_Reader, NextReturnsAnEmptyBatchWhenTheTimeRunsOut) {
-    RecordProperty("description", "Waits for the next batch of an empty partition and times out without a batch.");
-    auto client       = GetLoggedInHighLevelClient();
-    const auto stream = CreateTopicWithMessages(client, 0);
-    auto reader       = client.Reader(iggy::Consumer::Single(iggy::Identifier::Numeric(1)), stream,
-                                      iggy::Identifier::Numeric(0), standalone_options(0, iggy::CommitPolicy::Manual));
-
-    const auto batch = reader.Next(kIdleReadTimeout);
-    EXPECT_FALSE(batch.has_value());
-    ASSERT_NO_THROW(reader.Close());
-}

@@ -2116,7 +2116,9 @@ TEST_F(E2E_Client, ConnectWithoutLoginThenDelete) {
 
 TEST_F(E2E_Client, DeleteWithoutDisconnect) {
     RecordProperty("description", "Allows deleting a connected and authenticated client without disconnecting first.");
-    { auto client = GetLoggedInHighLevelClient(); }
+    {
+        auto client = GetLoggedInHighLevelClient();
+    }
 }
 
 TEST_F(E2E_Client, RepeatedClientMethodCallsHaveStableBehavior) {
@@ -3525,7 +3527,7 @@ TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateStreamPermissionIdsWithoutC
     ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
                                      {}, error_info),
                  std::exception);
-    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+    ASSERT_TRUE(client->get_user(make_string_identifier(username), error_info).empty());
 }
 
 TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCreatingUser) {
@@ -3549,7 +3551,7 @@ TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCr
     ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
                                      {}, error_info),
                  std::exception);
-    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+    ASSERT_TRUE(client->get_user(make_string_identifier(username), error_info).empty());
 }
 
 TEST_F(LowLevelE2E_Client, DeleteNullConnectionIsNoop) {

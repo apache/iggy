@@ -7673,15 +7673,21 @@ class Partitioning final {
     /**
      * @brief Returns the partitioning strategy name.
      * @return `balanced`, `partition_id`, or `messages_key`.
+     * @note The view remains valid while this strategy remains alive and unchanged.
      */
-    [[nodiscard]] std::string_view Kind() const { return partitioning_kind_; }
+    [[nodiscard]] std::string_view Kind() const & noexcept { return partitioning_kind_; }
+
+    [[nodiscard]] std::string Kind() && noexcept { return std::move(partitioning_kind_); }
 
     /**
      * @brief Returns the strategy's encoded value.
      * @return Empty bytes for balanced partitioning, four little-endian bytes
      *         for an explicit partition ID, or the message key bytes.
+     * @note The reference remains valid while this strategy remains alive and unchanged.
      */
-    [[nodiscard]] const std::vector<std::uint8_t> &Value() const noexcept { return partitioning_value_; }
+    [[nodiscard]] const std::vector<std::uint8_t> &Value() const & noexcept { return partitioning_value_; }
+
+    [[nodiscard]] std::vector<std::uint8_t> Value() && noexcept { return std::move(partitioning_value_); }
 
   private:
     explicit Partitioning(std::string kind, std::vector<std::uint8_t> value)
@@ -10102,6 +10108,10 @@ class IggyBlockingClient final {
      * command keeps its normal authentication, authorization, and mutation
      * semantics. Session-control commands for login, logout, and registration
      * are rejected so that the SDK's session state cannot be bypassed.
+     *
+     * Raw message sends require an explicit partition ID. Balanced and keyed
+     * partitioning fail with FeatureUnavailable before transmission. Use
+     * SendMessages() for those partitioning strategies.
      *
      * @param code Iggy binary-protocol command code.
      * @param payload Command body encoded for @p code.

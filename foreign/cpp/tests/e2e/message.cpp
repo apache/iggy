@@ -1905,10 +1905,47 @@ TEST_F(E2E_Message, StoreConsumerPositionStoresTheOffsetOfTheCheckpoint) {
     ASSERT_NO_THROW(client.StoreConsumerPosition(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
                                                  iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                                  checkpoint));
-    const auto stored =
-        client.GetConsumerOffset(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                 iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0).value();
+    const auto stored = client
+                            .GetConsumerOffset(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                               iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0)
+                            .value();
     EXPECT_EQ(stored.StoredOffset(), 4u);
+}
+
+TEST_F(E2E_Message, SendAndPollMessageWithEmptyPayload) {
+    RecordProperty("description",
+                   "Sends a message with an empty payload and no user headers, and polls it back with no payload.");
+    const std::string stream_name = GetRandomName();
+    auto client                   = GetLoggedInHighLevelClient();
+
+    client.CreateStream(stream_name);
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
+    TrackStream(stream.Id());
+    const std::string topic_name = GetRandomName();
+    iggy::TopicCreateOptions topic_options;
+    topic_options.SetPartitionsCount(1)
+        .SetCompressionAlgorithm(iggy::CompressionAlgorithm::None())
+        .SetMessageExpiry(iggy::Expiry::NeverExpire());
+    client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
+
+    constexpr std::uint64_t kMessageId = 7;
+    std::vector<iggy::IggyMessageToSend> messages;
+    messages.push_back(iggy::IggyMessageToSend::Create("", {}, absl::uint128(kMessageId)));
+
+    ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                                        iggy::Partitioning::PartitionId(0), messages));
+
+    std::optional<iggy::PolledMessages> polled;
+    ASSERT_NO_THROW(polled =
+                        client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                            iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                            iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10)));
+    ASSERT_EQ(polled->Messages().size(), 1u);
+    const auto &message = polled->Messages().front();
+    EXPECT_EQ(message.Id(), absl::uint128(kMessageId));
+    EXPECT_EQ(message.PayloadLength(), 0u);
+    EXPECT_TRUE(message.Payload().empty());
+    EXPECT_TRUE(message.UserHeaders().empty());
 }
 
 class LowLevelE2E_Message : public E2ETestFixture {};
@@ -1977,44 +2014,6 @@ TEST_F(LowLevelE2E_Message, SendMessagesWithInvalidPartitioningValue) {
     ASSERT_THROW(client->send_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0), "partition_id",
                                        std::move(short_bytes), std::move(messages), error_info),
                  std::exception);
-}
-
-TEST_F(LowLevelE2E_Message, SendAndPollMessageWithEmptyPayload) {
-    iggy::ffi::ErrorInfo error_info{};
-    RecordProperty("description",
-                   "Sends a message with an empty payload and no user headers, and polls it back with no payload.");
-    const std::string stream_name = GetRandomName();
-    iggy::ffi::Client *client     = GetLoggedInClient();
-
-    client->create_stream(stream_name, {}, error_info);
-    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
-    TrackStream(stream.id);
-    const std::string topic_name = GetRandomName();
-    client->create_topic(make_numeric_identifier(stream.id), topic_name,
-                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
-
-    constexpr std::uint64_t kMessageId = 7;
-    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
-    rust::Vec<std::uint8_t> empty_payload;
-    auto msg  = iggy::ffi::make_message(std::move(empty_payload), rust::Vec<iggy::ffi::HeaderEntry>());
-    msg.id_lo = kMessageId;
-    messages.push_back(std::move(msg));
-
-    ASSERT_NO_THROW(client->send_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0),
-                                          "partition_id", partition_id_bytes(0), std::move(messages), error_info));
-
-    auto high_level_client = GetLoggedInHighLevelClient();
-    std::optional<iggy::PolledMessages> polled;
-    ASSERT_NO_THROW(
-        polled = high_level_client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
-                                                iggy::Identifier::Numeric(stream.id), iggy::Identifier::Numeric(0), 0,
-                                                iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10)));
-    ASSERT_EQ(polled->Messages().size(), 1u);
-    const auto &message = polled->Messages().front();
-    EXPECT_EQ(message.Id(), absl::uint128(kMessageId));
-    EXPECT_EQ(message.PayloadLength(), 0u);
-    EXPECT_TRUE(message.Payload().empty());
-    EXPECT_TRUE(message.UserHeaders().empty());
 }
 
 TEST_F(LowLevelE2E_Message, PollMessagesWithInvalidStreamIdThrows) {
