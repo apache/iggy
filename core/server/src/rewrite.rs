@@ -832,10 +832,11 @@ where
     // An update can lower the cap below one segment just as a create can, and
     // the stored map would then report a size the topic can never enforce. The
     // floor is this topic's own segment size, since that key is create-only.
-    let segment_size = streams.topic_segment_size(stream_id, topic_id).map_or_else(
-        || iggy_common::DEFAULT_SEGMENT_SIZE,
-        |segment_size| segment_size.as_bytes_u64(),
-    );
+    let segment_size = streams
+        .topic_segment_size(stream_id, topic_id)
+        .map_or(iggy_common::DEFAULT_SEGMENT_SIZE, |segment_size| {
+            segment_size.as_bytes_u64()
+        });
     validate_topic_size_floor(max_topic_size, segment_size)?;
     let partitions_count = streams
         .topic_partitions_count(stream_id, topic_id)

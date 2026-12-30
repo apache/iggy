@@ -538,7 +538,7 @@ impl MigrationState {
 
     /// Whether nothing was ever recorded.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.operations.is_empty()
             && self.active.is_none()
             && self.completed_or_aborted_generation_floor == 0

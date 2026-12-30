@@ -23,6 +23,7 @@
 
 use crate::config::FAMILY_PREFIX;
 use crate::reserve::SHM_DIR;
+use iceoryx2::config::internal::{dirs, suffix};
 use iceoryx2::identifiers::UniqueNodeId;
 use iceoryx2::node::{Node, NodeListFailure, NodeState, NodeView};
 use iceoryx2::prelude::{CallbackProgression, Config};
@@ -72,8 +73,8 @@ pub fn sweep_dead_nodes<S: Service>(config: &Config) -> Result<NodeSweep, NodeLi
     Ok(sweep)
 }
 
-/// Files of Iggy builds that link another iceoryx2 release, in the shared
-/// memory directory and in the iceoryx2 root directory of `config`.
+/// Shared memory files and event sockets of Iggy builds that link another
+/// iceoryx2 release.
 ///
 /// This process cannot open or clean them, and a live process of that
 /// release can own them. So the caller only reports them.
@@ -83,9 +84,10 @@ pub fn sweep_dead_nodes<S: Service>(config: &Config) -> Result<NodeSweep, NodeLi
 #[must_use]
 pub fn other_release_files(config: &Config) -> Vec<PathBuf> {
     let own_prefix = config.global.prefix.to_string();
-    let management_suffix = config.global.node.global_mgmt_suffix.to_string();
-    let root = config.global.root_path().to_string();
-    let mut files: Vec<PathBuf> = [SHM_DIR, root.as_str()]
+    // Before 0.11, iceoryx2 placed event sockets directly in the root.
+    let root = Path::new(config.global.root_path().as_str());
+    let events = root.join(dirs::EVENTS.as_str());
+    let mut files: Vec<PathBuf> = [Path::new(SHM_DIR), root, &events]
         .into_iter()
         .filter_map(|directory| fs::read_dir(directory).ok())
         .flatten()
@@ -95,7 +97,7 @@ pub fn other_release_files(config: &Config) -> Vec<PathBuf> {
             let name = name.to_string_lossy();
             name.starts_with(FAMILY_PREFIX)
                 && !name.starts_with(&own_prefix)
-                && !name.ends_with(&management_suffix)
+                && !name.ends_with(suffix::GLOBAL_MGMT.as_str())
         })
         .map(|entry| entry.path())
         .collect();
@@ -145,21 +147,26 @@ fn remove_prefix_files_in(dir: &Path, prefix: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::config::{ServerService, node, prefix, server_config};
-    use iceoryx2::prelude::{FileName, SemanticString};
+    use iceoryx2::prelude::{FileName, Path as IceoryxPath, SemanticString};
     use std::fs::File;
     use tempfile::TempDir;
 
     #[test]
-    fn given_a_file_of_another_release_when_listing_should_report_only_that_file() {
-        let config = server_config();
+    fn given_files_of_another_release_when_listing_should_report_its_segments_and_sockets() {
+        let root = TempDir::new().unwrap();
+        let mut config = server_config();
+        let path = IceoryxPath::new(root.path().as_os_str().as_encoded_bytes()).unwrap();
+        config.global.set_root_path(&path);
+        let events = root.path().join("events");
+        fs::create_dir(&events).unwrap();
         let other_prefix = format!("{FAMILY_PREFIX}0_0_0_test_{}_", std::process::id());
         let other = PathBuf::from(SHM_DIR).join(format!("{other_prefix}segment"));
-        let other_management = PathBuf::from(SHM_DIR).join(format!(
-            "{other_prefix}node{}",
-            config.global.node.global_mgmt_suffix
-        ));
+        let old_socket = root.path().join(format!("{other_prefix}old.event"));
+        let socket = events.join(format!("{other_prefix}new.event"));
+        let other_management =
+            PathBuf::from(SHM_DIR).join(format!("{other_prefix}node{}", suffix::GLOBAL_MGMT));
         let own = PathBuf::from(SHM_DIR).join(format!("{}test_{}", prefix(), std::process::id()));
-        for file in [&other, &other_management, &own] {
+        for file in [&other, &old_socket, &socket, &other_management, &own] {
             File::create(file).unwrap();
         }
 
@@ -168,6 +175,8 @@ mod tests {
         remove_prefix_files(&other_prefix).unwrap();
         fs::remove_file(&own).unwrap();
         assert!(files.contains(&other));
+        assert!(files.contains(&old_socket));
+        assert!(files.contains(&socket));
         assert!(!files.contains(&other_management));
         assert!(!files.contains(&own));
         assert!(!other.exists() && !other_management.exists());
