@@ -812,6 +812,7 @@ mod tests {
         Command, IGGY_PROTOCOL_VERSION, Operation, ROUTES_BY_EPOCH, RoutedRequestHeader,
     };
     use std::net::{IpAddr, Ipv4Addr};
+    use std::pin::pin;
 
     const CLIENT: u128 = 7;
     const USER: u32 = 1;
@@ -1374,15 +1375,15 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        let mut first = Box::pin(futures::future::Abortable::new(
+        let mut first = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             first,
         ));
-        let mut other = Box::pin(futures::future::Abortable::new(
+        let mut other = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             other,
         ));
-        let mut peer = Box::pin(futures::future::Abortable::new(
+        let mut peer = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             peer,
         ));
@@ -1434,11 +1435,11 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        let mut open_request = Box::pin(futures::future::Abortable::new(
+        let mut open_request = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             open_registration,
         ));
-        let mut committed_request = Box::pin(futures::future::Abortable::new(
+        let mut committed_request = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             committed_registration,
         ));
@@ -1475,7 +1476,7 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        let mut request = Box::pin(futures::future::Abortable::new(
+        let mut request = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             registration,
         ));

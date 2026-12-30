@@ -40,6 +40,7 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod cancelled_retention;
+mod front_gap;
 #[cfg(unix)]
 mod install_retry_frontier;
 #[cfg(unix)]
