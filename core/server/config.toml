@@ -39,10 +39,12 @@ interval = "1 m"
 # Determines if the HTTP server is active.
 # `true` enables the server, allowing it to handle HTTP requests.
 # `false` disables the server, preventing it from handling HTTP requests.
-# In cluster mode, a node forwards control-plane requests (streams, topics,
+# In cluster mode, when a cluster-wide JWT key exists (see http.jwt /
+# cluster.auth below), a node forwards control-plane writes (streams, topics,
 # users, ...) to the metadata primary, and message and consumer-offset requests
-# to the partition's primary, when a cluster-wide JWT key exists (see
-# http.jwt / cluster.auth below).
+# to the partition's primary. It answers control-plane reads from its own state,
+# which can lag the primary, unless the request sets `consistency=linearizable`
+# on a route that supports it.
 enabled = true
 
 # Specifies the network address and port for the HTTP server.
