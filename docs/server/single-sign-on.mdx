@@ -11,7 +11,7 @@ When it is on, the sign-in page of the Web UI shows a button with the name of th
 
 ## What you can use
 
-Any provider that supports OpenID Connect discovery works, such as Okta, Microsoft Entra ID, Keycloak, Google, Auth0 or GitLab. A server uses one provider at a time.
+Any provider works that supports OpenID Connect discovery and one of the [client authentication methods](#client-authentication) of the server, such as Okta, Microsoft Entra ID, Keycloak, Google, Auth0 or GitLab. A server uses one provider at a time.
 
 Providers that offer only OAuth, such as GitHub, and SAML or LDAP directories do not work directly. Put an identity broker such as Keycloak in front of them, and connect Iggy to the broker.
 
@@ -52,15 +52,26 @@ export IGGY_HTTP_OIDC_CLIENT_SECRET=your-client-secret
 
 Keep the client secret out of the config file. A public client has none, so skip step 4 for it. The server uses PKCE in both cases.
 
-The server sends the secret with `client_secret_basic` when the discovery document of the provider lists that method, or lists none at all. Otherwise it uses `client_secret_post`. It supports no other method. If the provider asks for a method when you register the client, and it supports both, select `client_secret_basic`.
+The server reads the endpoints of the provider from its discovery document, `<issuer>/.well-known/openid-configuration`, at the first sign-in. It fetches the signing keys separately, from the `jwks_uri` that the document names. An outage of the provider therefore does not stop the server from starting. See [`[http.oidc]`](/docs/server/configuration#httpoidc) for every key.
 
-The server reads endpoints and signing keys from `<issuer>/.well-known/openid-configuration` at the first sign-in, so an outage of the provider does not stop the server from starting. See [`[http.oidc]`](/docs/server/configuration#httpoidc) for every key.
+### Client authentication
+
+The server picks how to send the client secret from `token_endpoint_auth_methods_supported` in the discovery document:
+
+| The document lists | The server uses |
+| --- | --- |
+| No methods, because the member is absent | `client_secret_basic`, the default of the specification |
+| `client_secret_basic` | `client_secret_basic` |
+| `client_secret_post`, but not `client_secret_basic` | `client_secret_post` |
+| Neither of them, for example only `private_key_jwt` | None. The sign-in fails with `provider_unavailable`. |
+
+If the provider asks for a method when you register the client, select the one that the server uses. A public client sends no secret, so the list does not matter for it.
 
 ## Choose the username claim
 
-The value of the claim must equal an Iggy username. Usernames are case-sensitive, so `Ana@example.com` does not match `ana@example.com`. They hold at most 50 bytes, and a longer value is refused. Choose a shorter claim in that case.
+The value of the claim must equal an Iggy username. Usernames are case-sensitive, so `Ana@example.com` does not match `ana@example.com`. They hold 3 to 50 bytes, and a shorter or longer value is refused. Choose another claim in that case.
 
-With `username_claim = "email"`, the provider must also send `email_verified = true`. With any other claim, make sure that users cannot edit its value at the provider. Someone who can set it to the name of another Iggy user can sign in as that user.
+With `username_claim = "email"`, the provider must also send `email_verified = true`, and it must send both claims in the same response: either in the ID token or from the UserInfo endpoint. The server does not combine an address from one with the verification from the other. With any other claim, make sure that users cannot edit its value at the provider. Someone who can set it to the name of another Iggy user can sign in as that user.
 
 If the ID token lacks a claim that the server needs, the server asks the UserInfo endpoint of the provider for it.
 
@@ -102,7 +113,38 @@ With a Deployment that lists its nodes or runs a single server, put the `[http.o
 
 A [fixed StatefulSet](/docs/server/helm#install-a-fixed-statefulset) accepts no config file, so `required_claims` is not available there, and the client secret can only be a plain `value`. Use one Deployment release per member if you need either.
 
-A Deployment that joins a cluster with `server.cluster.join.enabled: true` and `server.cluster.nodes: []` accepts no config file either. The chart sets `IGGY_CONFIG_PATH` itself there and refuses a second entry in `server.env`. The same limits apply: no `required_claims`, and the client secret only as a plain `value`. If your other nodes use `required_claims`, leave single sign-on off on this node and keep it out of the load balancer behind `public_url`. Otherwise it signs in users whom the other nodes refuse.
+A Deployment that joins a cluster with `server.cluster.join.enabled: true` and `server.cluster.nodes: []` accepts no config file either. The chart sets `IGGY_CONFIG_PATH` itself there and refuses a second entry in `server.env`. So `required_claims` is not available there. The client secret can stay out of the Helm values, because the chart leaves `IGGY_ENV_PATH` free. Put the secret in a dotenv file in a Kubernetes Secret:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: iggy-oidc
+stringData:
+  oidc.env: |
+    IGGY_HTTP_OIDC_CLIENT_SECRET='your-client-secret'
+```
+
+Mount it, and point the server at the file:
+
+```yaml
+server:
+  env:
+    - name: IGGY_ENV_PATH
+      value: /etc/iggy/oidc/oidc.env
+  extraVolumes:
+    - name: oidc
+      secret:
+        secretName: iggy-oidc
+  extraVolumeMounts:
+    - name: oidc
+      mountPath: /etc/iggy/oidc
+      readOnly: true
+```
+
+Set the other `IGGY_HTTP_OIDC_` variables in `server.env`, but not the secret, because a variable there wins over the file. The server ignores a file that it cannot read, and then signs in as a public client without a secret.
+
+If your other nodes use `required_claims`, leave single sign-on off on this node and keep it out of the load balancer behind `public_url`. Otherwise it signs in users whom the other nodes refuse.
 
 ## Routes
 
@@ -128,14 +170,14 @@ These codes appear when the browser returns to the sign-in page:
 
 | Code | Meaning |
 | --- | --- |
-| `login_expired` | The sign-in took longer than 10 minutes, was started in another browser or tab, or did not start at `public_url`. The Web UI also shows it when it collected the finished sign-in after more than 60 seconds, or when the node that it asked cannot verify the token. In a cluster, compare the JWT keys and the clocks of the nodes. The server logs a warning for that case. |
+| `login_expired` | The sign-in took longer than 10 minutes, was started in another browser, or did not start at `public_url`. The Web UI also shows it when it collected the finished sign-in after more than 60 seconds, or when the node that it asked cannot verify the token. In a cluster, compare the JWT keys and the clocks of the nodes. The server logs a warning for that case. |
 | `provider_denied` | The user cancelled, or a policy of the provider refused the sign-in. |
-| `provider_unavailable` | The provider cannot be reached, reports an outage, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. The server follows no redirects from the endpoints that it calls itself. |
-| `provider_rejected` | The provider refused the request. Check the client ID, the client secret, its [authentication method](#set-it-up) and the redirect URL. When the `call` field of the log line is `userinfo`, the provider refused to give the claims of the user. |
+| `provider_unavailable` | The provider cannot be reached, reports an outage, or its discovery document does not fit the configuration. The issuer must match exactly, including a trailing slash. With a client secret, the document must allow a [client authentication method](#client-authentication) of the server. The server follows no redirects from the endpoints that it calls itself. |
+| `provider_rejected` | The provider refused the request. Check the client ID, the client secret, its [authentication method](#client-authentication) and the redirect URL. When the `call` field of the log line is `userinfo`, the provider refused to give the claims of the user. |
 | `invalid_id_token` | The ID token failed a check, such as its signature, audience or expiry. Check the clocks of both sides. |
 | `claim_not_allowed` | A claim of `required_claims` is missing or has another value. |
-| `email_not_verified` | The provider did not send `email_verified = true`. |
+| `email_not_verified` | The provider did not send `email_verified = true` in the same response as the `email`, which is either the ID token or UserInfo. |
 | `username_missing` | The claim that `username_claim` selects is missing from the ID token and UserInfo, is empty, or is not text. |
-| `username_too_long` | The claim is longer than 50 bytes. |
+| `username_length` | The claim is shorter than 3 or longer than 50 bytes, so no Iggy user can have that name. |
 | `user_not_allowed` | No active Iggy user has this name, or it is the root user. |
 | `server_unavailable` | This node cannot sign users in right now. Try again. |

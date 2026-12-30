@@ -37,7 +37,7 @@ use server_common::{DISK_USAGE, DiskUsage};
 use shard::metrics::{LongTermLag, ShardMetrics};
 use tracing::error;
 
-use crate::http::{OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH};
+use crate::http::{OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH, UI_SIGN_IN_PATH, UI_SSO_PATH};
 
 /// Exports the process-wide clamped-rollup count as a counter series, read at
 /// encode time rather than mirrored into one.
@@ -520,13 +520,15 @@ impl HttpMetrics {
 /// axum's `Router::route` panics on a path without a leading `/`, so an
 /// enabled endpoint missing one is rejected as a configuration error before
 /// the router is assembled. It also panics on a second `GET` handler for one
-/// path, so the redirects of an enabled single sign-on are reserved.
+/// path, so the redirects of an enabled single sign-on are reserved. So are
+/// the pages of the web UI that they lead to, which the scrape route would
+/// hide.
 ///
 /// # Errors
 ///
 /// Returns [`IggyError::InvalidConfiguration`] when metrics are enabled and
 /// the endpoint lacks a leading `/` or conflicts with a public probe or, with
-/// `oidc_enabled`, with a redirect of the single sign-on.
+/// `oidc_enabled`, with a redirect or a page of the single sign-on.
 pub(in crate::http) fn validated_endpoint(
     config: &HttpMetricsConfig,
     oidc_enabled: bool,
@@ -554,7 +556,7 @@ pub(in crate::http) fn validated_endpoint(
     if oidc_enabled
         && matches!(
             config.endpoint.as_str(),
-            OIDC_LOGIN_PATH | OIDC_CALLBACK_PATH
+            OIDC_LOGIN_PATH | OIDC_CALLBACK_PATH | UI_SSO_PATH | UI_SIGN_IN_PATH
         )
     {
         error!(
@@ -1067,7 +1069,12 @@ mod tests {
 
     #[test]
     fn given_single_sign_on_path_when_validating_the_endpoint_should_only_reject_it_with_oidc() {
-        for path in [OIDC_LOGIN_PATH, OIDC_CALLBACK_PATH] {
+        for path in [
+            OIDC_LOGIN_PATH,
+            OIDC_CALLBACK_PATH,
+            UI_SSO_PATH,
+            UI_SIGN_IN_PATH,
+        ] {
             let config = metrics_config(true, path);
             assert!(matches!(
                 validated_endpoint(&config, true),

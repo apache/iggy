@@ -1556,6 +1556,7 @@ mod tests {
             ("IGGY_HTTP_OIDC_CLIENT_ID", "007"),
             ("IGGY_HTTP_OIDC_CLIENT_SECRET", "007"),
             ("IGGY_HTTP_OIDC_USERNAME_CLAIM", "007"),
+            ("IGGY_HTTP_OIDC_SCOPES", r#"["openid","007", true]"#),
         ])
         .expect("digits are text in these keys");
         let oidc = config.http.oidc;
@@ -1563,6 +1564,7 @@ mod tests {
         assert_eq!(oidc.client_id, "007");
         assert_eq!(oidc.client_secret, "007");
         assert_eq!(oidc.username_claim, "007");
+        assert_eq!(oidc.scopes, ["openid", "007", "true"]);
     }
 
     #[test]

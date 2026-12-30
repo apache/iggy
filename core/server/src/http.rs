@@ -386,6 +386,9 @@ const READY_PATH: &str = "/ready";
 const OIDC_LOGIN_PATH: &str = "/auth/login";
 const OIDC_CALLBACK_PATH: &str = "/auth/callback";
 const OIDC_SESSION_PATH: &str = "/auth/session";
+/// The page of the web UI that collects the token of a single sign-on.
+const UI_SSO_PATH: &str = "/ui/auth/sso";
+const UI_SIGN_IN_PATH: &str = "/ui/auth/sign-in";
 
 /// The metrics of one node of the cluster, relayed when another node gets the
 /// request ([`forward::relay_node_metrics`]).

@@ -188,6 +188,7 @@ pub struct HttpOidcConfig {
     /// callback URL is this origin plus `/auth/callback`.
     pub public_url: String,
     /// Scopes to request. `openid` is required.
+    #[config_env(raw_string)]
     pub scopes: Vec<String>,
     /// Claim whose value is the Iggy username.
     #[config_env(raw_string)]

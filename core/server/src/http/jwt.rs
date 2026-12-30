@@ -413,14 +413,13 @@ impl JwtManager {
     pub fn decode_sso(&self, token: &str) -> Result<(UserId, u64), SsoTokenError> {
         let verified = Self::account_token(self.verify_self_issued(token)?)
             .map_err(|_| SsoTokenError::NotSso)?;
-        match verified.subject {
-            TokenSubject::Account {
-                user_id, sso: true, ..
-            } => Ok((user_id, verified.exp)),
-            TokenSubject::Account { .. } | TokenSubject::TrustedIssuer(_) => {
-                Err(SsoTokenError::NotSso)
-            }
-        }
+        let TokenSubject::Account {
+            sso: true, user_id, ..
+        } = verified.subject
+        else {
+            return Err(SsoTokenError::NotSso);
+        };
+        Ok((user_id, verified.exp))
     }
 
     /// Self-issued HS256 verify against the configured secret and validation.

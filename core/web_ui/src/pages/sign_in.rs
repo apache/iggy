@@ -35,11 +35,14 @@ pub fn SignIn(error: Option<SsoError>) -> Element {
     let mut failure = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
 
-    let _: Effect = use_effect(move || {
-        if session.read().is_some() {
+    // Another tab can sign in as somebody else. That must not hide why the
+    // single sign-on of this tab failed.
+    let shows_failure = error.is_some();
+    let _: Effect = use_effect(use_reactive!(|shows_failure| {
+        if !shows_failure && session.read().is_some() {
             let _: Option<_> = navigator.replace(Route::Overview {});
         }
-    });
+    }));
 
     let submit = move |event: FormEvent| async move {
         event.prevent_default();
@@ -56,6 +59,7 @@ pub fn SignIn(error: Option<SsoError>) -> Element {
                 let new_session = Session::from(identity);
                 new_session.persist();
                 session.set(Some(new_session));
+                let _: Option<_> = navigator.replace(Route::Overview {});
             }
             Err(error) => failure.set(Some(error.to_string())),
         }

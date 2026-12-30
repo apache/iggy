@@ -194,7 +194,8 @@ display_name = "SSO"
 
 # Issuer URL of the provider, exactly as its discovery document
 # (`<issuer>/.well-known/openid-configuration`) gives it, including any
-# trailing slash. Endpoints and signing keys are read from that document.
+# trailing slash. The server reads the endpoints from that document, and fetches
+# the signing keys separately from the `jwks_uri` that it names.
 issuer = ""
 
 # Client ID that the provider assigned to this server.
@@ -216,7 +217,8 @@ scopes = ["openid", "email", "profile"]
 
 # Claim whose value is the iggy username. Usernames are case-sensitive and hold
 # 3 to 50 bytes. With "email", the provider must also send
-# `email_verified = true`. Choose a claim that users cannot edit themselves.
+# `email_verified = true` in the same response. Choose a claim that users cannot
+# edit themselves.
 username_claim = "email"
 
 # Claims that must be present with the given value, for example

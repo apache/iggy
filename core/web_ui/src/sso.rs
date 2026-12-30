@@ -46,7 +46,7 @@ pub enum SsoError {
     ClaimNotAllowed,
     EmailNotVerified,
     UsernameMissing,
-    UsernameTooLong,
+    UsernameLength,
     UserNotAllowed,
     ServerUnavailable,
     /// A code that this version does not know. The parameter is text that
@@ -65,7 +65,7 @@ impl SsoError {
         Self::ClaimNotAllowed,
         Self::EmailNotVerified,
         Self::UsernameMissing,
-        Self::UsernameTooLong,
+        Self::UsernameLength,
         Self::UserNotAllowed,
         Self::ServerUnavailable,
         Self::Unknown,
@@ -81,7 +81,7 @@ impl SsoError {
             Self::ClaimNotAllowed => "claim_not_allowed",
             Self::EmailNotVerified => "email_not_verified",
             Self::UsernameMissing => "username_missing",
-            Self::UsernameTooLong => "username_too_long",
+            Self::UsernameLength => "username_length",
             Self::UserNotAllowed => "user_not_allowed",
             Self::ServerUnavailable => "server_unavailable",
             Self::Unknown => "unknown",
@@ -101,8 +101,12 @@ impl SsoError {
             }
             Self::ClaimNotAllowed => "Your account is not allowed to sign in here.",
             Self::EmailNotVerified => "Your email address is not verified at the sign-in provider.",
-            Self::UsernameMissing | Self::UsernameTooLong => {
+            Self::UsernameMissing => {
                 "Your account cannot be matched to an Iggy user. Ask your administrator for help."
+            }
+            Self::UsernameLength => {
+                "Your account name cannot be an Iggy username, which must contain 3 to 50 bytes. \
+                 Ask your administrator for help."
             }
             Self::UserNotAllowed => {
                 "There is no active Iggy user for your account. Ask your administrator to add one."

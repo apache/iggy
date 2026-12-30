@@ -52,8 +52,8 @@ pub(super) enum SignInError {
     EmailNotVerified,
     #[error("the username claim is missing")]
     UsernameMissing,
-    #[error("the username claim is too long")]
-    UsernameTooLong,
+    #[error("the username claim is shorter or longer than an iggy username can be")]
+    UsernameLength,
     #[error("no iggy user may sign in with this identity")]
     UserNotAllowed,
     #[error("this node cannot sign users in right now")]
@@ -70,21 +70,23 @@ impl LoginAttempt {
         }
     }
 
+    /// The value of the login cookie, whose name holds the state.
     pub fn to_cookie(&self) -> String {
-        format!("{}.{}.{}", self.state, self.nonce, self.verifier)
+        format!("{}.{}", self.nonce, self.verifier)
     }
 
-    pub fn from_cookie(value: &str) -> Option<Self> {
-        let mut parts = value.split('.').map(|part| {
+    /// The attempt that [`Self::to_cookie`] wrote to the cookie for `state`.
+    pub fn from_cookie(state: &str, value: &str) -> Option<Self> {
+        let random = |part: &str| {
             (part.len() == RANDOM_LEN && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
                 .then(|| part.to_owned())
-        });
-        let attempt = Self {
-            state: parts.next()??,
-            nonce: parts.next()??,
-            verifier: parts.next()??,
         };
-        parts.next().is_none().then_some(attempt)
+        let (nonce, verifier) = value.split_once('.')?;
+        Some(Self {
+            state: random(state)?,
+            nonce: random(nonce)?,
+            verifier: random(verifier)?,
+        })
     }
 }
 
@@ -100,7 +102,7 @@ impl SignInError {
             Self::ClaimNotAllowed => "claim_not_allowed",
             Self::EmailNotVerified => "email_not_verified",
             Self::UsernameMissing => "username_missing",
-            Self::UsernameTooLong => "username_too_long",
+            Self::UsernameLength => "username_length",
             Self::UserNotAllowed => "user_not_allowed",
             Self::ServerUnavailable => "server_unavailable",
         }
@@ -116,22 +118,37 @@ mod tests {
         let attempt = LoginAttempt::random();
         assert_ne!(attempt.state, attempt.nonce);
         assert_ne!(attempt.nonce, attempt.verifier);
-        let read = LoginAttempt::from_cookie(&attempt.to_cookie()).expect("a cookie it wrote");
-        assert_eq!(read.to_cookie(), attempt.to_cookie());
+        let read = LoginAttempt::from_cookie(&attempt.state, &attempt.to_cookie())
+            .expect("a cookie it wrote");
+        assert_eq!(read.state, attempt.state);
+        assert_eq!(read.nonce, attempt.nonce);
+        assert_eq!(read.verifier, attempt.verifier);
     }
 
     #[test]
     fn given_malformed_login_cookie_when_reading_should_refuse() {
         let part = "a".repeat(RANDOM_LEN);
+        let whole = format!("{part}.{part}");
+        assert!(LoginAttempt::from_cookie(&part, &whole).is_some());
         for value in [
             String::new(),
-            "..".to_owned(),
-            format!("{part}.{part}"),
-            format!("{part}.{part}.{part}.{part}"),
-            format!("{part}.{part}.{}", &part[1..]),
-            format!("{part}.{part}.{}-", &part[1..]),
+            ".".to_owned(),
+            part.clone(),
+            format!("{part}.{part}.{part}"),
+            format!("{part}.{}", &part[1..]),
+            format!("{part}.{}-", &part[1..]),
         ] {
-            assert!(LoginAttempt::from_cookie(&value).is_none(), "{value:?}");
+            assert!(
+                LoginAttempt::from_cookie(&part, &value).is_none(),
+                "{value:?}"
+            );
+        }
+        // The state comes from the query and ends up in a `Set-Cookie` header.
+        for state in ["", &part[1..], &format!("{};", &part[1..])] {
+            assert!(
+                LoginAttempt::from_cookie(state, &whole).is_none(),
+                "{state:?}"
+            );
         }
     }
 }

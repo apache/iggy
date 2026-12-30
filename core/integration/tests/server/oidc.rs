@@ -57,7 +57,8 @@ const JWKS: &str = include_str!("a2a_jwt/wiremock/__files/jwks.json");
 const USER: &str = "ana@acme.com";
 const ACCESS_TOKEN: &str = "provider-access-token";
 const UI_SSO_PATH: &str = "/ui/auth/sso";
-const LOGIN_COOKIE: &str = "iggy_oidc_login";
+/// The state of the sign-in follows.
+const LOGIN_COOKIE: &str = "iggy_oidc_login_";
 const SESSION_COOKIE: &str = "iggy_oidc_session";
 const APPLY_BUDGET: Duration = Duration::from_secs(20);
 const LOG_BUDGET: Duration = Duration::from_secs(10);
@@ -97,9 +98,16 @@ struct Browser {
 
 /// A sign-in between the redirect to the provider and the callback.
 struct PendingLogin {
+    /// The value of its cookie.
     cookie: String,
     /// The query of the authorization request.
     request: HashMap<String, String>,
+}
+
+impl PendingLogin {
+    fn cookie_name(&self) -> String {
+        format!("{LOGIN_COOKIE}{}", self.request["state"])
+    }
 }
 
 impl Respond for TokenEndpoint {
@@ -259,23 +267,35 @@ impl Browser {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_no_cluster_state(&response);
-        PendingLogin {
-            cookie: self
-                .cookie(&response, LOGIN_COOKIE)
-                .expect("a login cookie"),
+        let mut login = PendingLogin {
+            cookie: String::new(),
             request: query_of(location(&response)),
-        }
+        };
+        login.cookie = self
+            .cookie(&response, &login.cookie_name())
+            .expect("a login cookie");
+        login
     }
 
-    async fn callback(&self, server: SocketAddr, cookie: Option<&str>, query: &str) -> Response {
+    /// `logins` are the sign-ins whose cookies the browser still has.
+    async fn callback(
+        &self,
+        server: SocketAddr,
+        logins: &[&PendingLogin],
+        query: &str,
+    ) -> Response {
         let mut request = self
             .http
             .get(format!("http://{server}/auth/callback?{query}"));
-        if let Some(cookie) = cookie {
-            request = request.header(
-                COOKIE,
-                format!("{}{LOGIN_COOKIE}={cookie}", self.cookie_prefix),
-            );
+        if !logins.is_empty() {
+            let cookies: Vec<String> = logins
+                .iter()
+                .map(|login| {
+                    let name = login.cookie_name();
+                    format!("{}{name}={}", self.cookie_prefix, login.cookie)
+                })
+                .collect();
+            request = request.header(COOKIE, cookies.join("; "));
         }
         let response = request.send().await.unwrap();
         assert_no_cluster_state(&response);
@@ -289,7 +309,7 @@ impl Browser {
             "code={code}&state={}&session_state=x",
             login.request["state"]
         );
-        self.callback(server, Some(&login.cookie), &query).await
+        self.callback(server, &[login], &query).await
     }
 
     async fn take_session(
@@ -540,7 +560,12 @@ async fn given_verified_user_when_signing_in_should_hand_the_ui_a_token_without_
     assert_eq!(location(&response), UI_SSO_PATH);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["referrer-policy"], "no-referrer");
-    assert_eq!(cookie(&response, LOGIN_COOKIE), None, "the attempt is used");
+    assert!(
+        set_cookie(&response, &login.cookie_name())
+            .unwrap()
+            .contains("Max-Age=0"),
+        "the attempt is used"
+    );
     let set_session = set_cookie(&response, SESSION_COOKIE).unwrap();
     assert!(
         set_session.ends_with("; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"),
@@ -663,7 +688,13 @@ async fn given_unacceptable_id_token_when_signing_in_should_name_the_reason() {
             "long username",
             json!({"email": format!("{}@acme.com", "a".repeat(42))}),
             valid,
-            "username_too_long",
+            "username_length",
+        ),
+        (
+            "short username",
+            json!({"email": "42"}),
+            valid,
+            "username_length",
         ),
     ] {
         let login = browser.start_login(server).await;
@@ -710,74 +741,70 @@ async fn given_foreign_callback_when_received_should_refuse_it_without_asking_th
     let other = browser.start_login(server).await;
     let code = provider.grant(&login, &json!({}), Signature::Valid);
     let state = &login.request["state"];
-    let cookie_of = |login: &PendingLogin| Some(login.cookie.clone());
-    for (case, cookie, query, error) in [
+    let own = [&login];
+    let foreign = [&other];
+    for (case, cookies, query, error) in [
         (
             "no cookie",
-            None,
+            &[][..],
             format!("code={code}&state={state}"),
             "login_expired",
         ),
         (
             "cookie of another sign-in",
-            cookie_of(&other),
+            &foreign,
             format!("code={code}&state={state}"),
             "login_expired",
         ),
         (
             "another state",
-            cookie_of(&login),
+            &own,
             format!("code={code}&state=other"),
             "login_expired",
         ),
-        (
-            "no state",
-            cookie_of(&login),
-            format!("code={code}"),
-            "login_expired",
-        ),
+        ("no state", &own, format!("code={code}"), "login_expired"),
         (
             "state twice",
-            cookie_of(&login),
+            &own,
             format!("code={code}&state={state}&state={state}"),
             "login_expired",
         ),
         (
             "no code",
-            cookie_of(&login),
+            &own,
             format!("state={state}"),
             "provider_rejected",
         ),
         (
             "denied",
-            cookie_of(&login),
+            &own,
             format!("error=access_denied&state={state}"),
             "provider_denied",
         ),
         (
             "other error",
-            cookie_of(&login),
+            &own,
             format!("error=%3Cscript%3E&state={state}"),
             "provider_rejected",
         ),
         (
             "provider overloaded",
-            cookie_of(&login),
+            &own,
             format!("error=temporarily_unavailable&state={state}"),
             "provider_unavailable",
         ),
         (
             "provider broken",
-            cookie_of(&login),
+            &own,
             format!("error=server_error&state={state}"),
             "provider_unavailable",
         ),
     ] {
-        let response = browser.callback(server, cookie.as_deref(), &query).await;
+        let response = browser.callback(server, cookies, &query).await;
         assert_refused(&response, error, case);
         // Only a callback of this sign-in may use it up.
         assert_eq!(
-            set_cookie(&response, LOGIN_COOKIE).is_some(),
+            set_cookie(&response, &login.cookie_name()).is_some(),
             error != "login_expired",
             "{case}"
         );
@@ -790,6 +817,27 @@ async fn given_foreign_callback_when_received_should_refuse_it_without_asking_th
 
     let response = browser.finish_login(server, &login, &code).await;
     assert_eq!(location(&response), UI_SSO_PATH, "the code was never used");
+}
+
+#[tokio::test]
+async fn given_sign_ins_in_two_tabs_when_the_older_finishes_should_leave_the_newer_alone() {
+    let provider = FakeProvider::start().await;
+    let (_harness, server, root) = start_server(&provider).await;
+    create_user(&root, USER).await;
+    let browser = Browser::new();
+
+    let older = browser.start_login(server).await;
+    let newer = browser.start_login(server).await;
+    let mut cookies = vec![&older, &newer];
+    for login in [&older, &newer] {
+        let code = provider.grant(login, &json!({}), Signature::Valid);
+        let query = format!("code={code}&state={}", login.request["state"]);
+        let response = browser.callback(server, &cookies, &query).await;
+        assert_eq!(location(&response), UI_SSO_PATH);
+        // Drop what the server cleared, as the browser does.
+        cookies.retain(|login| set_cookie(&response, &login.cookie_name()).is_none());
+    }
+    assert!(cookies.is_empty(), "each callback clears its own cookie");
 }
 
 #[tokio::test]
@@ -1029,7 +1077,7 @@ async fn given_unreachable_provider_when_signing_in_should_start_and_keep_passwo
 
     let response = browser.get(server, "/auth/login", "").await;
     assert_refused(&response, "provider_unavailable", "provider down");
-    assert_eq!(cookie(&response, LOGIN_COOKIE), None);
+    assert!(!response.headers().contains_key(SET_COOKIE));
     harness
         .http_root_client()
         .await

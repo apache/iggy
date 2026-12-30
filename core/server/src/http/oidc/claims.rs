@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 
 use configs::http::HttpOidcConfig;
-use iggy_common::defaults::MAX_USERNAME_LENGTH;
+use iggy_common::defaults::{MAX_USERNAME_LENGTH, MIN_USERNAME_LENGTH};
 use serde_json::{Map, Value};
 use tracing::warn;
 
@@ -94,14 +94,17 @@ impl ClaimPolicy {
             return Err(SignInError::EmailNotVerified);
         }
 
-        if username.len() > MAX_USERNAME_LENGTH {
+        // No account can have such a name, so the answer must not be that an
+        // administrator should add one.
+        if !(MIN_USERNAME_LENGTH..=MAX_USERNAME_LENGTH).contains(&username.len()) {
             warn!(
                 claim = self.username_claim,
                 length = username.len(),
-                limit = MAX_USERNAME_LENGTH,
-                "single sign-on refused: username claim is longer than an iggy username can be"
+                min = MIN_USERNAME_LENGTH,
+                max = MAX_USERNAME_LENGTH,
+                "single sign-on refused: no iggy username can have the length of the username claim"
             );
-            return Err(SignInError::UsernameTooLong);
+            return Err(SignInError::UsernameLength);
         }
         Ok(username)
     }
@@ -211,17 +214,21 @@ mod tests {
     }
 
     #[test]
-    fn given_username_at_and_past_the_limit_when_reading_it_should_refuse_only_the_longer() {
+    fn given_username_at_and_past_the_limits_when_reading_it_should_refuse_only_past_them() {
         let policy = policy("sub", &[]);
-        let longest = "a".repeat(MAX_USERNAME_LENGTH);
-        assert_eq!(
-            policy.username(&claims(json!({"sub": longest}))),
-            Ok(longest.as_str())
-        );
-        assert_eq!(
-            policy.username(&claims(json!({"sub": format!("{longest}a")}))),
-            Err(SignInError::UsernameTooLong)
-        );
+        for length in [MIN_USERNAME_LENGTH, MAX_USERNAME_LENGTH] {
+            let username = "a".repeat(length);
+            assert_eq!(
+                policy.username(&claims(json!({"sub": username}))),
+                Ok(username.as_str())
+            );
+        }
+        for length in [MIN_USERNAME_LENGTH - 1, MAX_USERNAME_LENGTH + 1] {
+            assert_eq!(
+                policy.username(&claims(json!({"sub": "a".repeat(length)}))),
+                Err(SignInError::UsernameLength)
+            );
+        }
     }
 
     #[test]

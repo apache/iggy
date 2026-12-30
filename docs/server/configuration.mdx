@@ -173,6 +173,15 @@ username = "service-account"
 
 Enabling an issuer opens an outbound JWKS fetch that is reachable before a token's signature is verified: a token naming the issuer with an unknown key id can trigger a fetch to `jwks_url`. The target is fixed (not attacker-chosen), concurrent misses coalesce onto one fetch, and repeats are rate-limited to one outbound request per issuer per short window. The same window bounds how quickly a freshly rotated signing key is picked up.
 
+On master (edge builds), the server uses a key set only under these conditions. Check them before an upgrade, because they apply with `http.oidc` off too:
+
+- The final response has a 2xx status.
+- The body holds at most 1 MiB.
+- The whole lookup, including the wait for a fetch that already runs, ends within 10 seconds.
+- Every RSA and EC key with a `kid` decodes. If one does not, the server keeps the keys that it has.
+
+A key of another type, such as `OKP` for Ed25519, or on a curve other than P-256, P-384 and P-521, is skipped, and the others stay usable. A token that such a key signed is refused with 401.
+
 ### `[http.oidc]`
 
 On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connect provider. See [Single sign-on](/docs/server/single-sign-on) for the setup.
@@ -186,7 +195,7 @@ On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connec
 | `client_secret` | `""` (empty) | Client secret that the provider assigned. Empty for a public client. Set it with `IGGY_HTTP_OIDC_CLIENT_SECRET`. |
 | `public_url` | `""` (empty) | Origin at which browsers reach the server, without a path. The redirect URL is this origin plus `/auth/callback`, with a lowercase host, no default port and no trailing slash. |
 | `scopes` | `["openid", "email", "profile"]` | Scopes to request. `openid` is required. |
-| `username_claim` | `"email"` | Claim whose value is the Iggy username. `email` also needs `email_verified = true`. |
+| `username_claim` | `"email"` | Claim whose value is the Iggy username. `email` also needs `email_verified = true` in the same response. |
 | `required_claims` | `{}` | Claims that must be present with the given value. A list claim must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. Can only be set in the config file. |
 
 An unknown key in this section stops the server from starting, and so does an unknown environment variable that starts with `IGGY_HTTP_OIDC_`.
@@ -196,7 +205,7 @@ An unknown key in this section stops the server from starting, and so does an un
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Expose Prometheus metrics. |
-| `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. It cannot be `/ping` or `/ready`, or `/auth/login` or `/auth/callback` while `http.oidc` is enabled. |
+| `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. It cannot be `/ping` or `/ready`. While `http.oidc` is enabled, it cannot be `/auth/login`, `/auth/callback`, `/ui/auth/sso` or `/ui/auth/sign-in` either. |
 | `topic_gauges` | `true` | On master (edge builds). Export the series for each topic: `topic_size_bytes`, `topic_messages`, `topic_max_size_bytes`, and the `topic_partition_long_term_lag_*` series of geo topics. `false` drops them and keeps the node totals, which makes a scrape cheaper on a node with many topics. |
 
 The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. The series for each topic and those about the server's disk are only in the reply to a user with the `read_servers` or `manage_servers` permission. Scrapers present a JWT or a personal access token as the bearer:

@@ -18,7 +18,7 @@
 use super::PLUGIN_CONFIG_ENV_SEGMENT;
 use super::env_mapping::ConfigEnvMappings;
 use super::error::ConfigurationError;
-use super::parsing::parse_env_value;
+use super::parsing::{parse_env_value, parse_text_list};
 use figment::{
     Profile, Provider,
     value::{Dict, Map as FigmentMap, Tag, Value as FigmentValue},
@@ -207,6 +207,8 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
 
             let parsed_value = if mapping.raw_string {
                 FigmentValue::from(env_value)
+            } else if mapping.raw_elements {
+                parse_text_list(&env_value)
             } else {
                 parse_env_value(&env_value)
             };

@@ -19,8 +19,8 @@
 //! the authorization code flow with PKCE, run by the server so the client
 //! secret never reaches a browser.
 //!
-//! 1. [`start_login`] stores a [`LoginAttempt`] in a cookie and redirects to
-//!    the provider.
+//! 1. [`start_login`] stores a [`LoginAttempt`] in a cookie of its own and
+//!    redirects to the provider.
 //! 2. [`finish_login`] takes the code, verifies the user and stores an Iggy
 //!    token in a second cookie.
 //! 3. [`take_session`] hands that token to the UI, so it never appears in a
@@ -55,14 +55,11 @@ use self::login::{OidcLogin, StepCookie};
 use self::provider::known_error_code;
 use crate::external_auth::{AccountRejection, WarnThrottle, resolve_username, warn_due};
 use crate::http::error::ErrorResponse;
-use crate::http::handlers::issue_sso_token;
 use crate::http::jwt::SsoTokenError;
 use crate::http::reads::await_recovery_barrier;
 use crate::http::state::{HttpInner, HttpState};
-
-/// The page of the UI that calls [`take_session`].
-const UI_SSO_PATH: &str = "/ui/auth/sso";
-const UI_SIGN_IN_PATH: &str = "/ui/auth/sign-in";
+use crate::http::{UI_SIGN_IN_PATH, UI_SSO_PATH};
+use crate::store_identity::own_cluster_uid;
 
 thread_local! {
     // Anyone can invent a cookie with a matching state, so these warnings are
@@ -87,7 +84,7 @@ pub(in crate::http) async fn start_login(Extension(oidc): Extension<Arc<OidcLogi
     match SendWrapper::new(oidc.provider.authorization_url(&attempt)).await {
         Ok(url) => see_other(
             &url,
-            [oidc.set_cookie(StepCookie::Login, &attempt.to_cookie())],
+            [oidc.set_cookie(StepCookie::Login(&attempt.state), &attempt.to_cookie())],
         ),
         Err(error) => sign_in_failed(error, []),
     }
@@ -101,22 +98,22 @@ pub(in crate::http) async fn finish_login(
     headers: HeaderMap,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
-    let signed_in = match query {
-        Ok(Query(query)) => SendWrapper::new(sign_in(&oidc, &state, &headers, query)).await,
-        Err(_) => Err(SignInError::LoginExpired),
+    // Checked before anything else, so nobody can make a browser finish a
+    // sign-in that it did not start.
+    let started = query.ok().and_then(|Query(callback)| {
+        let attempt = oidc.login_attempt(&headers, callback.state.as_deref()?)?;
+        Some((attempt, callback))
+    });
+    let Some((attempt, callback)) = started else {
+        return sign_in_failed(SignInError::LoginExpired, []);
     };
-    match signed_in {
+    let used_attempt = oidc.clear_cookie(StepCookie::Login(&attempt.state));
+    match SendWrapper::new(sign_in(&oidc, &state, &attempt, callback)).await {
         Ok(token) => see_other(
             UI_SSO_PATH,
-            [
-                oidc.clear_cookie(StepCookie::Login),
-                oidc.set_cookie(StepCookie::Session, &token),
-            ],
+            [used_attempt, oidc.set_cookie(StepCookie::Session, &token)],
         ),
-        // The callback does not belong to the attempt in the cookie, which can
-        // still wait for its own.
-        Err(error @ SignInError::LoginExpired) => sign_in_failed(error, []),
-        Err(error) => sign_in_failed(error, [oidc.clear_cookie(StepCookie::Login)]),
+        Err(error) => sign_in_failed(error, [used_attempt]),
     }
 }
 
@@ -177,20 +174,13 @@ fn log_refused_session(error: &SsoTokenError) {
     }
 }
 
-/// Verify the callback and return an Iggy token for its user.
+/// Verify the callback of `attempt` and return an Iggy token for its user.
 async fn sign_in(
     oidc: &OidcLogin,
     state: &HttpInner,
-    headers: &HeaderMap,
+    attempt: &LoginAttempt,
     query: CallbackQuery,
 ) -> Result<String, SignInError> {
-    // Checked before anything else, so nobody can make a browser finish a
-    // sign-in that it did not start.
-    let attempt = oidc
-        .cookie(headers, StepCookie::Login)
-        .and_then(LoginAttempt::from_cookie)
-        .filter(|attempt| query.state.as_deref() == Some(&attempt.state))
-        .ok_or(SignInError::LoginExpired)?;
     let code = match (query.error, query.code) {
         (None, Some(code)) => code,
         (error, _) => return Err(provider_error(error.as_deref())),
@@ -211,7 +201,7 @@ async fn sign_in(
     // Read before the provider is asked, so an account whose credentials
     // change in the meantime is refused.
     let started_at_op = state.shard.plane.metadata().applied_frontier().get();
-    let claims = oidc.provider.claims(&code, &attempt, &oidc.policy).await?;
+    let claims = oidc.provider.claims(&code, attempt, &oidc.policy).await?;
     let username = oidc.policy.username(&claims)?;
     issue_token(state, username, started_at_op)
 }
@@ -255,10 +245,15 @@ fn issue_token(
             | AccountRejection::CriticalOptions => SignInError::UserNotAllowed,
         })
     })?;
-    let token = issue_sso_token(state, user_id, credential).map_err(|error| {
-        warn!(%error, user_id, "single sign-on: cannot issue a token");
-        SignInError::ServerUnavailable
-    })?;
+    // The credential was read from the live account in this poll, so it needs
+    // no second check.
+    let token = own_cluster_uid(&state.shard)
+        .ok_or(IggyError::TransientNotAccepted)
+        .and_then(|cluster_uid| state.jwt.generate_sso(user_id, credential, cluster_uid))
+        .map_err(|error| {
+            warn!(%error, user_id, "single sign-on: cannot issue a token");
+            SignInError::ServerUnavailable
+        })?;
     info!(user_id, "single sign-on succeeded");
     Ok(token.access_token)
 }

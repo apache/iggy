@@ -29,8 +29,10 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use aws_lc_rs::digest;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use configs::http::HttpConfig;
-use iggy_common::{IggyError, text};
+use iggy_common::IggyError;
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -38,6 +40,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
+use url::Url;
 
 use super::attempt::{LoginAttempt, SignInError};
 use super::claims::{ClaimPolicy, Claims, add_userinfo};
@@ -66,6 +69,7 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+const DISCOVERY: &str = "discovery";
 const CODE_EXCHANGE: &str = "code exchange";
 
 /// Algorithms that an ID token may be signed with. Each needs a public key,
@@ -94,9 +98,6 @@ pub(super) struct Provider {
     discovery: ArcSwap<Discovery>,
     /// Held by the sign-in that reads the document.
     discovery_read: Mutex<()>,
-    /// Apart from the client of `http.jwt.trusted_issuers`, whose cache is
-    /// keyed by issuer and could hold keys of another `jwks_url`.
-    jwks: JwksClient,
 }
 
 #[derive(Default)]
@@ -116,6 +117,10 @@ struct Endpoints {
     jwks_uri: String,
     userinfo_endpoint: Option<String>,
     token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    /// The keys of `jwks_uri`. A newer document takes them over only while it
+    /// names the same URL, because another key set can use a key ID again.
+    #[serde(skip, default = "empty_key_cache")]
+    jwks: Arc<JwksClient>,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +164,6 @@ impl Provider {
             clock_skew_secs: u64::from(http.jwt.clock_skew.as_secs()),
             discovery: ArcSwap::default(),
             discovery_read: Mutex::default(),
-            jwks: JwksClient::new(get_http_client),
         }
     }
 
@@ -227,17 +231,40 @@ impl Provider {
         if !known.is_due() {
             return known.usable();
         }
+        self.refresh(&known, known.read_limit()).await
+    }
+
+    /// `limit` covers the wait for the read of another sign-in too. That one
+    /// can disconnect and leave the read to this one.
+    async fn refresh(
+        &self,
+        known: &Discovery,
+        limit: Duration,
+    ) -> Result<Arc<Endpoints>, SignInError> {
+        let started = Instant::now();
         let _reading = match (self.discovery_read.try_lock(), &known.endpoints) {
             (Ok(reading), _) => reading,
             (Err(_), Some(old)) => return Ok(Arc::clone(old)),
-            (Err(_), None) => self.discovery_read.lock().await,
+            (Err(_), None) => {
+                within_timeout(DISCOVERY, limit, async {
+                    Ok(self.discovery_read.lock().await)
+                })
+                .await?
+            }
         };
         // Another sign-in may have finished the read during the wait.
         let latest = self.discovery.load_full();
         if !latest.is_due() {
             return latest.usable();
         }
-        let read = self.read_discovery(latest.read_limit()).await;
+        let mut read = self
+            .read_discovery(limit.saturating_sub(started.elapsed()))
+            .await;
+        if let (Ok(new), Some(old)) = (&mut read, &latest.endpoints)
+            && new.jwks_uri == old.jwks_uri
+        {
+            new.jwks = Arc::clone(&old.jwks);
+        }
         // Stored after the read, so a client that disconnects during it does
         // not use up the attempt for everyone else.
         let refresh_failed = read.is_err();
@@ -251,19 +278,18 @@ impl Provider {
     }
 
     async fn read_discovery(&self, limit: Duration) -> Result<Endpoints, SignInError> {
-        const CALL: &str = "discovery";
         let url = format!(
             "{}/.well-known/openid-configuration",
             self.issuer.trim_end_matches('/')
         );
         let request = client()?
             .get(&url)
-            .map_err(|error| unavailable(CALL, &error))?;
+            .map_err(|error| unavailable(DISCOVERY, &error))?;
         // Any refusal here means a wrong issuer, not a refused sign-in.
-        let document = send(CALL, limit, request)
+        let document = send(DISCOVERY, limit, request)
             .await
             .map_err(|_| SignInError::ProviderUnavailable)?;
-        let endpoints: Endpoints = parse(CALL, &document)?;
+        let endpoints: Endpoints = parse(DISCOVERY, &document)?;
         endpoints.check(&self.issuer)?;
         Ok(endpoints)
     }
@@ -325,20 +351,18 @@ impl Provider {
             warn!("single sign-on refused: the ID token names no key id");
             return Err(SignInError::InvalidIdToken);
         };
-        let key = within_timeout("signing keys", CALL_TIMEOUT, async {
-            self.jwks
-                .get_key(&self.issuer, &endpoints.jwks_uri, key_id)
-                .await
-                .map_err(|error| {
-                    warn!(%error, key_id, "single sign-on refused: no signing key");
-                    if matches!(error, IggyError::CannotFetchJwks(_)) {
-                        SignInError::ProviderUnavailable
-                    } else {
-                        SignInError::InvalidIdToken
-                    }
-                })
-        })
-        .await?;
+        let key = endpoints
+            .jwks
+            .get_key(&self.issuer, &endpoints.jwks_uri, key_id)
+            .await
+            .map_err(|error| {
+                warn!(%error, key_id, "single sign-on refused: no signing key");
+                if matches!(error, IggyError::CannotFetchJwks(_)) {
+                    SignInError::ProviderUnavailable
+                } else {
+                    SignInError::InvalidIdToken
+                }
+            })?;
 
         let mut validation = Validation::new(header.alg);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
@@ -392,8 +416,9 @@ impl Discovery {
 }
 
 impl Endpoints {
-    /// A document must describe the configured issuer, and an https issuer
-    /// must not send the code or the client secret over plain http.
+    /// A document must describe the configured issuer and give URLs that can be
+    /// called. An https issuer must not send the code or the client secret over
+    /// plain http.
     fn check(&self, issuer: &str) -> Result<(), SignInError> {
         if self.issuer != issuer {
             warn!(
@@ -403,19 +428,27 @@ impl Endpoints {
             );
             return Err(SignInError::ProviderUnavailable);
         }
+        let needs_https = has_scheme(issuer, &["https"]);
+        let schemes: &[&str] = if needs_https {
+            &["https"]
+        } else {
+            &["https", "http"]
+        };
         let endpoints = [
-            &self.authorization_endpoint,
-            &self.token_endpoint,
-            &self.jwks_uri,
+            ("authorization_endpoint", Some(&self.authorization_endpoint)),
+            ("token_endpoint", Some(&self.token_endpoint)),
+            ("jwks_uri", Some(&self.jwks_uri)),
+            ("userinfo_endpoint", self.userinfo_endpoint.as_ref()),
         ];
-        if is_https(issuer)
-            && !endpoints
-                .into_iter()
-                .chain(&self.userinfo_endpoint)
-                .all(|endpoint| is_https(endpoint))
-        {
-            warn!("single sign-on unavailable: an https issuer names an endpoint without https");
-            return Err(SignInError::ProviderUnavailable);
+        for (member, endpoint) in endpoints {
+            if endpoint.is_some_and(|endpoint| !has_scheme(endpoint, schemes)) {
+                warn!(
+                    member,
+                    needs_https,
+                    "single sign-on unavailable: the discovery document names an unusable endpoint"
+                );
+                return Err(SignInError::ProviderUnavailable);
+            }
         }
         Ok(())
     }
@@ -460,6 +493,12 @@ async fn userinfo(
         return Err(SignInError::InvalidIdToken);
     }
     Ok(userinfo)
+}
+
+/// Apart from the client of `http.jwt.trusted_issuers`, whose cache is keyed
+/// by issuer and could hold keys of another `jwks_url`.
+fn empty_key_cache() -> Arc<JwksClient> {
+    Arc::new(JwksClient::new(get_http_client))
 }
 
 fn client() -> Result<cyper::Client, SignInError> {
@@ -606,19 +645,16 @@ fn is_authorized_party(claims: &Claims, client_id: &str) -> bool {
     )
 }
 
-fn is_https(url: &str) -> bool {
-    url.get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+/// Whether `url` is an absolute URL with a host and one of `schemes`.
+fn has_scheme(url: &str, schemes: &[&str]) -> bool {
+    Url::parse(url).is_ok_and(|url| url.has_host() && schemes.contains(&url.scheme()))
 }
 
 /// The S256 challenge of a PKCE verifier: unpadded URL-safe base64 of its
 /// SHA-256.
 fn pkce_challenge(verifier: &str) -> String {
     let hash = digest::digest(&digest::SHA256, verifier.as_bytes());
-    text::as_base64(hash.as_ref())
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_")
+    URL_SAFE_NO_PAD.encode(hash.as_ref())
 }
 
 /// Percent-encode one half of the Basic credentials, as RFC 6749 2.3.1 asks,
@@ -643,9 +679,11 @@ mod tests {
     use futures::poll;
     use message_bus::transports::tls::install_default_crypto_provider;
     use serde_json::json;
+    use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::pin::pin;
     use std::task::Poll;
+    use std::thread;
 
     fn endpoints(document: &Value) -> Endpoints {
         let mut merged = json!({
@@ -676,6 +714,77 @@ mod tests {
             ..HttpConfig::default()
         };
         (listener, Provider::new(&http, String::new()))
+    }
+
+    /// Refresh an old document that names the keys at `/jwks`, while the
+    /// provider answers with `changes` to it. Returns the endpoints before and
+    /// after.
+    async fn refreshed_with(changes: &Value) -> (Arc<Endpoints>, Arc<Endpoints>) {
+        let (listener, provider) = silent_provider();
+        let issuer = provider.issuer.clone();
+        let mut document = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+        });
+        let old = Arc::new(endpoints(&document));
+        provider.discovery.store(Arc::new(Discovery {
+            endpoints: Some(Arc::clone(&old)),
+            read_at: None,
+            refresh_failed: false,
+        }));
+        for (key, value) in changes.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        // Not joined, because it waits forever when no request arrives.
+        drop(thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let _: usize = connection.read(&mut [0; 4096]).unwrap();
+            let body = document.to_string();
+            let length = body.len();
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }));
+        let new = provider.endpoints().await.unwrap();
+        (old, new)
+    }
+
+    #[compio::test]
+    async fn given_newer_document_when_it_names_another_key_url_should_forget_the_old_keys() {
+        let (old, same_url) = refreshed_with(&json!({"token_endpoint": "http://new/token"})).await;
+        assert_eq!(same_url.token_endpoint, "http://new/token");
+        assert!(Arc::ptr_eq(&old.jwks, &same_url.jwks));
+
+        let (previous, other_url) = refreshed_with(&json!({"jwks_uri": "http://new/jwks"})).await;
+        assert_eq!(other_url.jwks_uri, "http://new/jwks");
+        assert!(!Arc::ptr_eq(&previous.jwks, &other_url.jwks));
+    }
+
+    #[compio::test]
+    async fn given_newer_document_with_an_unusable_endpoint_when_refreshing_should_keep_the_old() {
+        let (old, current) = refreshed_with(&json!({"authorization_endpoint": "https://"})).await;
+        assert!(Arc::ptr_eq(&old, &current));
+    }
+
+    #[compio::test]
+    async fn given_abandoned_first_read_when_the_next_sign_in_takes_over_should_keep_its_deadline()
+    {
+        const LIMIT: Duration = Duration::from_secs(2);
+        let (_listener, provider) = silent_provider();
+        let abandoned = provider.discovery_read.lock().await;
+        let started = Instant::now();
+        let known = Discovery::default();
+        let (waiting, ()) = futures::join!(provider.refresh(&known, LIMIT), async {
+            compio::time::sleep(LIMIT.mul_f32(0.9)).await;
+            drop(abandoned);
+        });
+        assert!(matches!(waiting, Err(SignInError::ProviderUnavailable)));
+        let waited = started.elapsed();
+        assert!(waited < LIMIT.mul_f32(1.5), "{waited:?}");
     }
 
     #[compio::test]
@@ -757,19 +866,31 @@ mod tests {
     }
 
     #[test]
-    fn given_discovery_document_when_checking_should_refuse_another_issuer_or_plain_http() {
+    fn given_discovery_document_when_checking_should_refuse_another_issuer_or_unusable_endpoint() {
         let issuer = "https://idp.example.com";
         assert_eq!(endpoints(&json!({})).check(issuer), Ok(()));
         for refused in [
             json!({"issuer": "https://idp.example.com/"}),
             json!({"token_endpoint": "http://idp.example.com/token"}),
             json!({"userinfo_endpoint": "http://idp.example.com/me"}),
+            json!({"authorization_endpoint": "https://"}),
+            json!({"jwks_uri": "/jwks"}),
+            json!({"token_endpoint": ""}),
         ] {
             assert_eq!(
                 endpoints(&refused).check(issuer),
-                Err(SignInError::ProviderUnavailable)
+                Err(SignInError::ProviderUnavailable),
+                "{refused}"
             );
         }
+        let plain = "http://idp.example.com";
+        let mixed = endpoints(&json!({"issuer": plain, "token_endpoint": "http://idp/token"}));
+        assert_eq!(mixed.check(plain), Ok(()));
+        let other_scheme = endpoints(&json!({"issuer": plain, "jwks_uri": "ftp://idp/jwks"}));
+        assert_eq!(
+            other_scheme.check(plain),
+            Err(SignInError::ProviderUnavailable)
+        );
     }
 
     #[test]

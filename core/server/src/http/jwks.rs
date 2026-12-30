@@ -21,7 +21,7 @@
 //! `{issuer, kid}` and cached in a `DashMap`; a refresh re-reads the issuer's
 //! key set and evicts cached kids no longer present (rotation cleanup).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,6 +43,10 @@ use crate::external_auth::read_capped_body;
 /// outbound request per issuer per window; the trade is that a freshly rotated
 /// key is only discoverable once the window elapses.
 const JWKS_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Longest wait for one key, both for the fetch of another caller and for the
+/// whole response, so an issuer that stalls cannot hold up every later miss.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 thread_local! {
     // cyper's `Client` is `!Send`/`!Sync` (`Rc`-backed) and its build returns a
@@ -164,14 +168,22 @@ impl JwksClient {
     /// or as [`IggyError::CannotFetchJwks`] when that fetch did not succeed.
     /// This keeps an unauthenticated caller replaying unknown `kid`s from
     /// amplifying into unbounded fetches against the issuer's JWKS endpoint.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the per-issuer guard is held across the JWKS fetch on purpose: that hold \
-                  serialises concurrent misses onto one outbound request, and releasing it \
-                  before the await would defeat the single flight"
-    )]
+    ///
+    /// Waits at most [`LOOKUP_TIMEOUT`], then returns
+    /// [`IggyError::CannotFetchJwks`].
     pub async fn get_key(
         &self,
+        issuer: &str,
+        jwks_url: &str,
+        kid: &str,
+    ) -> Result<DecodingKey, IggyError> {
+        self.get_key_within(LOOKUP_TIMEOUT, issuer, jwks_url, kid)
+            .await
+    }
+
+    async fn get_key_within(
+        &self,
+        limit: Duration,
         issuer: &str,
         jwks_url: &str,
         kid: &str,
@@ -185,17 +197,33 @@ impl JwksClient {
         if let Some(key) = self.cache.get(&cache_key) {
             return Ok(key.clone());
         }
+        compio::time::timeout(limit, self.fetch_key(&cache_key, jwks_url))
+            .await
+            .unwrap_or_else(|_| Err(IggyError::CannotFetchJwks("timed out".to_owned())))
+    }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the per-issuer guard is held across the JWKS fetch on purpose: that hold \
+                  serialises concurrent misses onto one outbound request, and releasing it \
+                  before the await would defeat the single flight"
+    )]
+    async fn fetch_key(
+        &self,
+        cache_key: &CacheKey,
+        jwks_url: &str,
+    ) -> Result<DecodingKey, IggyError> {
+        let issuer = &cache_key.issuer;
         // Take the per-issuer guard so concurrent misses serialise onto one
         // fetch. Clone the Arc out and drop the DashMap entry lock before the
         // await, so no shard lock is held across the network I/O.
-        let guard_entry = self.refresh_guards.entry(issuer.to_string()).or_default();
+        let guard_entry = self.refresh_guards.entry(issuer.clone()).or_default();
         let guard = guard_entry.value().clone();
         drop(guard_entry);
         let mut last_fetch = guard.lock().await;
 
         // A prior holder of the guard may have populated our kid while we waited.
-        if let Some(key) = self.cache.get(&cache_key) {
+        if let Some(key) = self.cache.get(cache_key) {
             return Ok(key.clone());
         }
 
@@ -224,7 +252,7 @@ impl JwksClient {
         fetch.succeeded = true;
 
         self.cache
-            .get(&cache_key)
+            .get(cache_key)
             .map(|entry| entry.clone())
             .ok_or(IggyError::InvalidAccessToken)
     }
@@ -262,64 +290,61 @@ impl JwksClient {
         let jwks: JwkSet = serde_json::from_slice(&body)
             .map_err(|e| IggyError::CannotFetchJwks(format!("Failed to parse JWKS: {e}")))?;
 
-        // Collect all current kids from the JWKS response
-        let current_kids: HashSet<String> =
-            jwks.keys.iter().filter_map(|key| key.kid.clone()).collect();
+        self.replace_keys(issuer, jwks)
+    }
 
-        // Remove cached keys for this issuer that are no longer in the JWKS response
-        // Security fix: Clean up revoked/rotated keys to prevent accepting tokens signed with old keys
-        let keys_to_remove: Vec<CacheKey> = self
-            .cache
-            .iter()
-            .filter(|entry| {
-                entry.key().issuer == issuer && !current_kids.contains(&entry.key().kid)
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-
-        for key in keys_to_remove {
-            let _: Option<(CacheKey, DecodingKey)> = self.cache.remove(&key);
-        }
-
-        for key in jwks.keys {
-            if let Some(kid) = key.kid {
-                let decoding_key: DecodingKey = match key.kty {
-                    JwkKeyType::Rsa => {
-                        if let (Some(n), Some(e)) = (key.n.as_deref(), key.e.as_deref()) {
-                            DecodingKey::from_rsa_components(n, e).map_err(|e| {
-                                IggyError::CannotFetchJwks(format!("Invalid RSA key: {e}"))
-                            })?
-                        } else {
-                            continue;
-                        }
-                    }
-                    JwkKeyType::Unsupported => continue,
-                    JwkKeyType::Ec => {
-                        if let (Some(x), Some(y), Some(crv_str)) =
-                            (key.x.as_deref(), key.y.as_deref(), key.crv.as_deref())
-                        {
-                            if let Ok(_curve) = crv_str.parse::<EcCurve>() {
-                                DecodingKey::from_ec_components(x, y).map_err(|e| {
-                                    IggyError::CannotFetchJwks(format!("Invalid EC key: {e}"))
-                                })?
-                            } else {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-                };
-
-                let cache_key = CacheKey {
-                    issuer: issuer.to_string(),
-                    kid,
-                };
-                let _: Option<DecodingKey> = self.cache.insert(cache_key, decoding_key);
+    /// Make `jwks` the only cached keys of `issuer`, which drops revoked and
+    /// rotated ones. Every key is decoded first, so a set with a broken key
+    /// changes nothing.
+    fn replace_keys(&self, issuer: &str, jwks: JwkSet) -> Result<(), IggyError> {
+        let mut decoded: HashMap<String, DecodingKey> = HashMap::new();
+        for mut key in jwks.keys {
+            if let Some(kid) = key.kid.take()
+                && let Some(decoding_key) = key.decoding_key()?
+            {
+                let _: Option<DecodingKey> = decoded.insert(kid, decoding_key);
             }
         }
 
+        self.cache
+            .retain(|cached, _| cached.issuer != issuer || decoded.contains_key(&cached.kid));
+        for (kid, decoding_key) in decoded {
+            let cache_key = CacheKey {
+                issuer: issuer.to_string(),
+                kid,
+            };
+            let _: Option<DecodingKey> = self.cache.insert(cache_key, decoding_key);
+        }
         Ok(())
+    }
+}
+
+impl Jwk {
+    /// `None` for a key that this verifier cannot use.
+    fn decoding_key(&self) -> Result<Option<DecodingKey>, IggyError> {
+        match self.kty {
+            JwkKeyType::Rsa => {
+                let (Some(n), Some(e)) = (&self.n, &self.e) else {
+                    return Ok(None);
+                };
+                DecodingKey::from_rsa_components(n, e)
+                    .map(Some)
+                    .map_err(|e| IggyError::CannotFetchJwks(format!("Invalid RSA key: {e}")))
+            }
+            JwkKeyType::Ec => {
+                let (Some(x), Some(y), Some(Ok(_))) = (
+                    &self.x,
+                    &self.y,
+                    self.crv.as_deref().map(str::parse::<EcCurve>),
+                ) else {
+                    return Ok(None);
+                };
+                DecodingKey::from_ec_components(x, y)
+                    .map(Some)
+                    .map_err(|e| IggyError::CannotFetchJwks(format!("Invalid EC key: {e}")))
+            }
+            JwkKeyType::Unsupported => Ok(None),
+        }
     }
 }
 
@@ -414,6 +439,76 @@ mod tests {
                 "{attempt}"
             );
         }
+    }
+
+    #[compio::test]
+    async fn given_stalled_key_endpoint_when_two_lookups_miss_should_end_both_in_one_limit() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        install_default_crypto_provider();
+        // Takes connections and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let address = listener.local_addr().expect("a bound listener");
+        let url = format!("http://{address}/jwks");
+        let client = JwksClient::default();
+        let started = Instant::now();
+        let lookups = futures::future::join_all(
+            ["first", "second"].map(|kid| client.get_key_within(LIMIT, TEST_ISSUER, &url, kid)),
+        )
+        .await;
+        for lookup in lookups {
+            assert!(matches!(lookup, Err(IggyError::CannotFetchJwks(_))));
+        }
+        let waited = started.elapsed();
+        assert!(waited < LIMIT.mul_f32(1.8), "{waited:?}");
+    }
+
+    #[test]
+    fn given_key_set_when_replacing_should_change_all_keys_of_the_issuer_or_none() {
+        fn key_set(second_modulus: &str) -> JwkSet {
+            serde_json::from_value(serde_json::json!({"keys": [
+                {"kty": "RSA", "kid": "new", "n": "AQAB", "e": "AQAB"},
+                {"kty": "RSA", "kid": "second", "n": second_modulus, "e": "AQAB"},
+            ]}))
+            .expect("a key set")
+        }
+        let client = JwksClient::default();
+        for issuer in [TEST_ISSUER, "other"] {
+            client.cache.insert(
+                CacheKey {
+                    issuer: issuer.to_string(),
+                    kid: "old".to_string(),
+                },
+                create_test_decoding_key(),
+            );
+        }
+        let cached = || {
+            let mut keys: Vec<(String, String)> = client
+                .cache
+                .iter()
+                .map(|entry| (entry.key().issuer.clone(), entry.key().kid.clone()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        let before = cached();
+
+        client
+            .replace_keys(TEST_ISSUER, key_set("not base64!"))
+            .expect_err("the second key is broken");
+        assert_eq!(cached(), before);
+
+        client
+            .replace_keys(TEST_ISSUER, key_set("AQAB"))
+            .expect("every key is usable");
+        assert_eq!(
+            cached(),
+            [
+                (TEST_ISSUER, "new"),
+                (TEST_ISSUER, "second"),
+                ("other", "old")
+            ]
+            .map(|(issuer, kid)| (issuer.to_string(), kid.to_string()))
+        );
     }
 
     #[test]

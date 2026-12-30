@@ -2052,8 +2052,15 @@
         "tags": [
           "Users"
         ],
-        "description": "Registered only when `http.oidc.enabled` is true. Takes no bearer credential and no body. The caller proves itself with the cookie of `/auth/callback`, named `__Host-iggy_oidc_session`, or `iggy_oidc_session` when `http.oidc.public_url` is plain HTTP. The token cannot be refreshed.",
-        "security": [],
+        "description": "Registered only when `http.oidc.enabled` is true. Takes no bearer credential and no body. The caller proves itself with the cookie of `/auth/callback`, whose name depends on the scheme of `http.oidc.public_url`. The token cannot be refreshed.",
+        "security": [
+          {
+            "ssoSessionHttps": []
+          },
+          {
+            "ssoSessionHttp": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "The access token of the user who signed in.",
@@ -5042,7 +5049,19 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
+        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login`, `POST /users/refresh-token` or `POST /auth/session`, or a raw personal access token. A token from `POST /auth/session` cannot be refreshed. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
+      },
+      "ssoSessionHttps": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-iggy_oidc_session",
+        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` uses HTTPS."
+      },
+      "ssoSessionHttp": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "iggy_oidc_session",
+        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` is plain HTTP."
       }
     },
     "parameters": {
@@ -5433,7 +5452,7 @@
     },
     "headers": {
       "IggyView": {
-        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping`, `/ready`, `/auth/login` or `/auth/callback`.",
+        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping` or `/ready`, or on the redirects of `/auth/login` and `/auth/callback` while `http.oidc.enabled` is true.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -5441,7 +5460,7 @@
         }
       },
       "IggyAppliedOp": {
-        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping`, `/ready`, `/auth/login` or `/auth/callback`.",
+        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`, or on the redirects of `/auth/login` and `/auth/callback` while `http.oidc.enabled` is true.",
         "schema": {
           "type": "integer",
           "format": "uint64",
@@ -6003,7 +6022,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "A current, unexpired access token issued by this server. An empty token, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
+            "description": "A current, unexpired access token issued by this server. An empty token, a token from `POST /auth/session`, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
           }
         },
         "required": [
