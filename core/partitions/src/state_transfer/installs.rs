@@ -23,9 +23,9 @@ mod publish;
 mod remote;
 
 use super::{
-    InstallDisposition, InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError,
-    PartitionInstallOutcome, PendingInstall, ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES,
-    StagedSegmentMeta, TransferSlot,
+    ConsumerOffsetsWire, InstallDisposition, InstallPhase, OFFSET_PERSIST_CONCURRENCY,
+    PartitionInstallError, PartitionInstallOutcome, PendingInstall, ReuseScanMemo,
+    SEGMENT_SWEEP_STACK_BYTES, StagedSegmentMeta, TransferProofs, TransferSlot, TransferredChain,
 };
 use crate::IggyPartition;
 use crate::iggy_partition::{PendingPartitionTransition, SuperblockIntent};
@@ -36,7 +36,24 @@ use server_common::iobuf::Owned;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
+pub(super) fn has_protected_history(
+    proofs: &TransferProofs,
+    offsets_wire: &ConsumerOffsetsWire,
+    chain: Option<&TransferredChain>,
+) -> bool {
+    !proofs.anchors.is_empty()
+        || proofs.local_expiry.is_some()
+        || offsets_wire.reserved_append_offset.is_some()
+        || chain.is_some_and(|chain| !chain.remote.is_empty())
+}
+
 impl PendingInstall {
+    pub(super) fn has_protected_swap(&self) -> bool {
+        has_protected_history(&self.proofs, &self.offsets_wire, self.chain.as_ref())
+            || self.validated_replacements.is_some()
+            || self.remote_proof.is_some()
+    }
+
     fn sidecar_target_count(&self) -> usize {
         self.staged.len()
             + usize::from(self.plant_empty_tail)

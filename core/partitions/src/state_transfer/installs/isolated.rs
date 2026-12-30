@@ -141,15 +141,7 @@ where
         };
         // A recheck still owns the baseline it proved. A reserved empty tail
         // likewise cannot be reconstructed from a half-installed segment list.
-        let protected_swap = !install.proofs.anchors.is_empty()
-            || install.proofs.local_expiry.is_some()
-            || install.offsets_wire.reserved_append_offset.is_some()
-            || install
-                .chain
-                .as_ref()
-                .is_some_and(|chain| !chain.remote.is_empty())
-            || install.validated_replacements.is_some()
-            || install.remote_proof.is_some();
+        let protected_swap = install.has_protected_swap();
 
         let report_failure = matches!(
             install.phase,
