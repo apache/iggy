@@ -464,9 +464,9 @@ func TestIggyConsumer_MessagesEndsWhenItsContextEndsBetweenMessages(t *testing.T
 	}, testTimeout, time.Millisecond)
 	require.Equal(t, []store{{1, 0}}, client.recordedStores())
 
-	message, err := consumer.Next(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), message.Checkpoint.Offset())
+	next := <-receiveInBackground(consumer)
+	require.NoError(t, next.err)
+	require.Equal(t, uint64(1), next.message.Checkpoint.Offset())
 }
 
 func manualConsumer(t *testing.T, client *fakeClient, partitions ...uint32) *IggyConsumer {
