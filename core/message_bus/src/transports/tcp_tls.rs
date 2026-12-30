@@ -418,7 +418,7 @@ mod tests {
     use super::*;
     use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
     use crate::transports::batch_test_support::{
-        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+        context_with_queued_frames, failed_writes, shut_down_writes,
     };
     use crate::transports::test_support::{connected_pair, drive, header_only};
     use crate::transports::tls::client_config_builder;
@@ -913,6 +913,10 @@ mod tests {
         ))
         .await;
 
-        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
+        assert_eq!(
+            failed_writes(&events),
+            [("message_bus::transports::tcp_tls", "2")],
+            "{events:?}"
+        );
     }
 }

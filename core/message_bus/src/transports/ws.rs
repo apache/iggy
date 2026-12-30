@@ -75,7 +75,7 @@ use server_common::{MESSAGE_ALIGN, Message};
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Errors decoded from a WS `Message::Binary` payload.
 #[derive(Debug)]
@@ -154,7 +154,7 @@ impl TransportConn for WsTransportConn {
         let label = ctx.label;
         let peer = ctx.peer.clone();
         let mut ws = self.stream;
-        run_pump(&mut ws, ctx, "ws").await;
+        run_pump(&mut ws, ctx, PumpTransport::Ws).await;
         drive_close(&mut ws, self.close_grace, label, &peer).await;
     }
 }
@@ -167,16 +167,44 @@ enum PumpAction {
     MailboxClosed,
 }
 
+/// The transport whose connection [`run_pump`] drives.
+#[derive(Clone, Copy)]
+pub(in crate::transports) enum PumpTransport {
+    Ws,
+    Wss,
+}
+
 #[derive(Clone, Copy)]
 struct WsPumpLog<'a> {
-    transport: &'static str,
+    transport: PumpTransport,
     label: &'static str,
     peer: &'a str,
 }
 
+/// Logs a pump event under the module path of its transport, so that a log
+/// filter tells WS and WSS apart. `tracing` fixes the target of an event at
+/// compile time, so each transport needs an event of its own.
+macro_rules! pump_event {
+    ($level:ident, $log:expr, $({ $($fields:tt)+ },)? $message:literal) => {{
+        let WsPumpLog { transport, label, peer } = $log;
+        match transport {
+            PumpTransport::Ws => tracing::$level!(
+                target: "message_bus::transports::ws",
+                { %label, %peer $(, $($fields)+)? },
+                concat!("ws ", $message)
+            ),
+            PumpTransport::Wss => tracing::$level!(
+                target: "message_bus::transports::wss",
+                { %label, %peer $(, $($fields)+)? },
+                concat!("wss ", $message)
+            ),
+        }
+    }};
+}
+
 /// Drive a WS or WSS connection until shutdown, peer Close, or an
-/// unrecoverable error. `transport` (`"ws"` or `"wss"`) identifies the
-/// plane in logs.
+/// unrecoverable error. `transport` selects the log target and the prefix
+/// of the log messages.
 ///
 /// Concurrent duplex pump: a single `select_biased!` races the shutdown
 /// token, the outbound mailbox (`rx`), and an inbound `ws.read()`. The
@@ -193,7 +221,7 @@ struct WsPumpLog<'a> {
 pub(in crate::transports) async fn run_pump(
     ws: &mut WebSocketStream<TcpStream>,
     ctx: ActorContext,
-    transport: &'static str,
+    transport: PumpTransport,
 ) {
     let ActorContext {
         in_tx,
@@ -230,11 +258,11 @@ pub(in crate::transports) async fn run_pump(
 
         match action {
             PumpAction::Shutdown => {
-                debug!(%label, %peer, "{transport} pump: shutdown observed");
+                pump_event!(debug, log, "pump: shutdown observed");
                 return;
             }
             PumpAction::MailboxClosed => {
-                debug!(%label, %peer, "{transport} pump: mailbox closed");
+                pump_event!(debug, log, "pump: mailbox closed");
                 return;
             }
             PumpAction::Send(first) => {
@@ -263,7 +291,7 @@ pub(in crate::transports) async fn run_pump(
                 }
             }
             PumpAction::Recv(Err(e)) => {
-                debug!(%label, %peer, error = ?e, "{transport} reader: read error");
+                pump_event!(debug, log, { error = ?e }, "reader: read error");
                 return;
             }
         }
@@ -275,11 +303,6 @@ async fn send_ws_batch(
     batch: &mut Vec<BusMessage>,
     log: WsPumpLog<'_>,
 ) -> ControlFlow<()> {
-    let WsPumpLog {
-        transport,
-        label,
-        peer,
-    } = log;
     let drained = batch.len();
     // One WS frame per message: tungstenite takes a single payload
     // buffer, so a multi-fragment frame is joined here (the only
@@ -287,12 +310,12 @@ async fn send_ws_batch(
     for msg in batch.drain(..) {
         let payload = Bytes::from_owner(msg.into_contiguous());
         if let Err(e) = ws.send(WsMessage::Binary(payload)).await {
-            warn!(%label, %peer, error = ?e, batch_len = drained, "{transport} writer: send failed");
+            pump_event!(warn, log, { error = ?e, batch_len = drained }, "writer: send failed");
             return ControlFlow::Break(());
         }
     }
     if let Err(e) = ws.flush().await {
-        warn!(%label, %peer, error = ?e, batch_len = drained, "{transport} writer: flush failed");
+        pump_event!(warn, log, { error = ?e, batch_len = drained }, "writer: flush failed");
         return ControlFlow::Break(());
     }
     ControlFlow::Continue(())
@@ -304,21 +327,16 @@ async fn handle_ws_message(
     max_message_size: usize,
     log: WsPumpLog<'_>,
 ) -> ControlFlow<()> {
-    let WsPumpLog {
-        transport,
-        label,
-        peer,
-    } = log;
     match msg {
         WsMessage::Binary(bytes) => match decode_consensus_frame(&bytes, max_message_size) {
             Ok(frame) => {
                 if in_tx.send(frame).await.is_err() {
-                    debug!(%label, %peer, "{transport} reader: inbound queue dropped");
+                    pump_event!(debug, log, "reader: inbound queue dropped");
                     return ControlFlow::Break(());
                 }
             }
             Err(e) => {
-                warn!(%label, %peer, error = ?e, "{transport} reader: bad consensus frame");
+                pump_event!(warn, log, { error = ?e }, "reader: bad consensus frame");
                 return ControlFlow::Break(());
             }
         },
@@ -327,11 +345,11 @@ async fn handle_ws_message(
             // `read()` flushes before delivery so no explicit reply.
         }
         WsMessage::Close(_) => {
-            debug!(%label, %peer, "{transport} reader: peer initiated close");
+            pump_event!(debug, log, "reader: peer initiated close");
             return ControlFlow::Break(());
         }
         WsMessage::Text(_) | WsMessage::Frame(_) => {
-            warn!(%label, %peer, "{transport} reader: unexpected text/raw frame, closing");
+            pump_event!(warn, log, "reader: unexpected text/raw frame, closing");
             return ControlFlow::Break(());
         }
     }
@@ -373,7 +391,7 @@ mod tests {
     use super::*;
     use crate::framing;
     use crate::transports::batch_test_support::{
-        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+        context_with_queued_frames, failed_writes, shut_down_writes,
     };
     use crate::transports::test_support::{
         connected_pair, drive, drive_with_cap, header_only, padded,
@@ -561,9 +579,17 @@ mod tests {
         let (_client, mut server, server_fd) = ws_pair_with_server_fd().await;
         shut_down_writes(server_fd);
 
-        let ((), events) =
-            logged_events_while(run_pump(&mut server, context_with_queued_frames(), "ws")).await;
+        let ((), events) = logged_events_while(run_pump(
+            &mut server,
+            context_with_queued_frames(),
+            PumpTransport::Ws,
+        ))
+        .await;
 
-        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
+        assert_eq!(
+            failed_writes(&events),
+            [("message_bus::transports::ws", "2")],
+            "{events:?}"
+        );
     }
 }

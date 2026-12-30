@@ -39,7 +39,7 @@
 //! - **Batch ordering**: each transport drains the per-peer
 //!   `BusReceiver` in FIFO order, but the dispatch shape differs:
 //!     * **TCP (vectored batch)** assembles up to `max_batch` frames
-//!       (every fragment of each [`BusMessage`](crate::BusMessage), chunked at `IOV_MAX`
+//!       (every fragment of each [`BusMessage`], chunked at `IOV_MAX`
 //!       iovecs) into `write_vectored_all` calls. The kernel may
 //!       short-write the iovec set (so `writev` is not atomic), but FIFO
 //!       order across the batch is preserved and any short or failed
@@ -147,7 +147,7 @@ pub struct ActorContext {
     /// message to the bus's per-plane handler (`MessageHandler` /
     /// `RequestHandler`).
     pub in_tx: Sender<Message<GenericHeader>>,
-    /// Outbound channel: the bus's `send_to_*` path pushes [`BusMessage`](crate::BusMessage)
+    /// Outbound channel: the bus's `send_to_*` path pushes [`BusMessage`]
     /// frames into the matching `Sender`; the transport drains here.
     pub rx: BusReceiver,
     /// Cooperative cancellation. Fires on bus shutdown OR on
@@ -290,12 +290,12 @@ pub(crate) mod batch_test_support {
         assert_eq!(rc, 0, "SHUT_WR: {}", std::io::Error::last_os_error());
     }
 
-    /// The `batch_len` of every warning about a failed write.
-    pub fn failed_write_batch_lens(events: &[LoggedEvent]) -> Vec<&str> {
+    /// The target and the `batch_len` of every warning about a failed write.
+    pub fn failed_writes(events: &[LoggedEvent]) -> Vec<(&str, &str)> {
         events
             .iter()
             .filter(|event| event.level == tracing::Level::WARN)
-            .filter_map(|event| event.field("batch_len"))
+            .filter_map(|event| Some((event.target, event.field("batch_len")?)))
             .collect()
     }
 }
@@ -319,14 +319,8 @@ pub(in crate::transports) mod test_support {
         compio::runtime::JoinHandle<()>,
     );
 
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
     pub fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
+        padded(command, HEADER_SIZE)
     }
 
     pub fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {

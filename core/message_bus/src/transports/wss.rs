@@ -58,7 +58,7 @@
 //! hand-rolled implementation).
 
 use super::tls::{TlsRole, handshake as tls_handshake};
-use super::ws::run_pump as run_ws_pump;
+use super::ws::{PumpTransport, run_pump as run_ws_pump};
 use super::{ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn};
 use compio::io::AsyncWrite;
 use compio::net::TcpStream;
@@ -234,7 +234,7 @@ impl TransportConn for WssTransportConn {
         };
 
         // 3. Steady-state pump.
-        run_ws_pump(&mut ws, ctx, "wss").await;
+        run_ws_pump(&mut ws, ctx, PumpTransport::Wss).await;
 
         // 4. Cooperative close: WS Close frame + bounded TLS shutdown.
         drive_close(&mut ws, self.close_grace, label, &peer).await;
@@ -342,7 +342,7 @@ mod tests {
     use super::*;
     use crate::framing;
     use crate::transports::batch_test_support::{
-        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+        context_with_queued_frames, failed_writes, shut_down_writes,
     };
     use crate::transports::test_support::{
         connected_pair, drive, drive_with_cap, header_only, padded,
@@ -552,10 +552,14 @@ mod tests {
         let ((), events) = logged_events_while(run_ws_pump(
             &mut server_ws,
             context_with_queued_frames(),
-            "wss",
+            PumpTransport::Wss,
         ))
         .await;
 
-        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
+        assert_eq!(
+            failed_writes(&events),
+            [("message_bus::transports::wss", "2")],
+            "{events:?}"
+        );
     }
 }
