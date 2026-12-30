@@ -28,7 +28,7 @@ private let fence: UInt128Value = 1
 
 /// Keeps the level and the message of each record, for a test that checks
 /// what the client logged.
-private struct RecordingLogHandler: LogHandler {
+private struct MessageRecordingLogHandler: LogHandler {
     let records: Locked<[(level: Logger.Level, message: String)]>
     var metadata: Logger.Metadata = [:]
     var logLevel: Logger.Level = .trace
@@ -38,8 +38,8 @@ private struct RecordingLogHandler: LogHandler {
         set { metadata[key] = newValue }
     }
 
-    func log(level: Logger.Level, message: Logger.Message, metadata: Logger.Metadata?, source: String, file: String, function: String, line: UInt) {
-        records.withLock { $0.append((level, message.description)) }
+    func log(event: LogEvent) {
+        records.withLock { $0.append((event.level, event.message.description)) }
     }
 }
 
@@ -993,7 +993,7 @@ struct RackAwareTests {
         let cluster = try await RackCluster.started(lookups: [.getPartitions: .status(IggyErrorCode.unauthorized.rawValue)])
         defer { Task { await cluster.stop() } }
         let records = Locked<[(level: Logger.Level, message: String)]>([])
-        let client = try await cluster.client(logger: Logger(label: "racks") { _ in RecordingLogHandler(records: records) })
+        let client = try await cluster.client(logger: Logger(label: "racks") { _ in MessageRecordingLogHandler(records: records) })
         _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(5))], count: 1, autoCommit: false, options: Self.options)
         #expect(records.withLock { $0.contains { $0.level == .warning && $0.message.contains("read_topic") } })
         #expect(!client.core.racks.claimTopic(topic, now: .now + RackCache.racksRetry))
