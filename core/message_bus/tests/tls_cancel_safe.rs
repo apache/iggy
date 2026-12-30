@@ -171,7 +171,7 @@ async fn tls_read_pending_cancel_does_not_poison_stream() {
     assert!(
         buf.as_slice()[..N].iter().all(|&b| b == b'A'),
         "phase 2 plaintext misdecoded; expected {N} 'A' bytes, got {:?}",
-        &buf.as_slice()[..N.min(buf.as_slice().len())]
+        &buf[..N.min(buf.len())]
     );
 
     let _ = sender.await;

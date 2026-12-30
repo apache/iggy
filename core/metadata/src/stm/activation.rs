@@ -488,7 +488,7 @@ pub struct ActivationState {
 impl ActivationState {
     /// Whether the history and its active operation are both empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.operations.is_empty() && self.active.is_none()
     }
 
