@@ -64,6 +64,7 @@
 
 use super::{ActorContext, DEFAULT_CLOSE_GRACE, TransportConn};
 use crate::lifecycle::BusMessage;
+use async_channel::Sender;
 use bytes::Bytes;
 use compio::net::TcpStream;
 use compio::ws::WebSocketStream;
@@ -71,24 +72,25 @@ use compio::ws::tungstenite::{self, Message as WsMessage};
 use futures::FutureExt;
 use iggy_binary_protocol::{GenericHeader, read_size_field};
 use server_common::{MESSAGE_ALIGN, Message};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::time::Duration;
 use tracing::{debug, warn};
 
 /// Errors decoded from a WS `Message::Binary` payload.
 #[derive(Debug)]
-pub(in crate::transports) enum FrameDecodeError {
+enum FrameDecodeError {
     BadHeader,
     BadSize,
 }
 
 /// Decode one consensus `Message<GenericHeader>` from a raw WS Binary
-/// payload. Reused by [`super::wss`] over the TLS-protected channel.
+/// payload. Used by [`run_pump`] for both WS and WSS connections.
 ///
 /// `max_message_size` is the per-bus wire cap threaded through
 /// [`ActorContext::max_message_size`]; an operator-lowered limit must
 /// reject the same way TCP/QUIC paths do (see `framing::read_message`).
-pub(in crate::transports) fn decode_consensus_frame(
+fn decode_consensus_frame(
     body: &[u8],
     max_message_size: usize,
 ) -> Result<Message<GenericHeader>, FrameDecodeError> {
@@ -152,7 +154,7 @@ impl TransportConn for WsTransportConn {
         let label = ctx.label;
         let peer = ctx.peer.clone();
         let mut ws = self.stream;
-        run_pump(&mut ws, ctx).await;
+        run_pump(&mut ws, ctx, "ws").await;
         drive_close(&mut ws, self.close_grace, label, &peer).await;
     }
 }
@@ -165,23 +167,34 @@ enum PumpAction {
     MailboxClosed,
 }
 
-/// Drive the WS connection until shutdown, peer Close, or an
-/// unrecoverable error.
+#[derive(Clone, Copy)]
+struct WsPumpLog<'a> {
+    transport: &'static str,
+    label: &'static str,
+    peer: &'a str,
+}
+
+/// Drive a WS or WSS connection until shutdown, peer Close, or an
+/// unrecoverable error. `transport` (`"ws"` or `"wss"`) identifies the
+/// plane in logs.
 ///
 /// Concurrent duplex pump: a single `select_biased!` races the shutdown
 /// token, the outbound mailbox (`rx`), and an inbound `ws.read()`. The
 /// losing arm's future is dropped each iteration.
 ///
-/// Cancel safety: `compio_ws::WebSocketStream::read` (0.4) is cancel-safe
-/// -- it lifts the decoded `Message` into the stream's `next_item`
-/// buffer before any flush await, and the underlying `compio-io >= 0.10`
+/// Cancel safety: `compio_ws::WebSocketStream::read` (0.4) is cancel-safe:
+/// it lifts the decoded `Message` into the stream's `next_item` buffer
+/// before any flush await, and the underlying `compio-io >= 0.10`
 /// `SyncStream` restores its read buffer on drop. Dropping the read
 /// future when the `recv`/`shutdown` arm wins therefore neither loses a
-/// decoded frame nor poisons the buffer (the 0.9.1 panic this transport
-/// previously had to serialize around). `rx.recv()` and the shutdown
+/// decoded frame nor poisons the buffer. `rx.recv()` and the shutdown
 /// future are likewise cancel-safe. Sends run to completion outside the
 /// `select!`.
-async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
+pub(in crate::transports) async fn run_pump(
+    ws: &mut WebSocketStream<TcpStream>,
+    ctx: ActorContext,
+    transport: &'static str,
+) {
     let ActorContext {
         in_tx,
         rx,
@@ -192,8 +205,14 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
         peer,
         ..
     } = ctx;
+    let log = WsPumpLog {
+        transport,
+        label,
+        peer: &peer,
+    };
     let mut shutdown_fut = pin!(shutdown.wait().fuse());
     let mut batch: Vec<BusMessage> = Vec::with_capacity(max_batch);
+    let mut write_receipts = Vec::new();
 
     loop {
         let action = {
@@ -211,18 +230,17 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
 
         match action {
             PumpAction::Shutdown => {
-                debug!(%label, %peer, "ws pump: shutdown observed");
+                debug!(%label, %peer, "{transport} pump: shutdown observed");
                 return;
             }
             PumpAction::MailboxClosed => {
-                debug!(%label, %peer, "ws pump: mailbox closed");
+                debug!(%label, %peer, "{transport} pump: mailbox closed");
                 return;
             }
             PumpAction::Send(first) => {
                 // Drain mailbox up to `max_batch` and flush once.
-                // tungstenite buffers each `send` into its outbound
-                // queue; a single trailing `flush` shrinks N writev
-                // syscalls to 1 per drain.
+                // tungstenite buffers each `send` into its outbound queue;
+                // a single trailing `flush` coalesces the writev / TLS records.
                 batch.push(first);
                 while batch.len() < max_batch {
                     match rx.try_recv() {
@@ -230,68 +248,100 @@ async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
                         Err(_) => break,
                     }
                 }
-                let drained = batch.len();
-                let write_receipts: Vec<_> = batch
-                    .iter_mut()
-                    .filter_map(BusMessage::take_write_receipt)
-                    .collect();
-                #[expect(
-                    clippy::iter_with_drain,
-                    reason = "`drain(..)` consumes the batch in FIFO order and keeps its allocation \
-                              for the next round; `into_iter` would move the buffer out"
-                )]
-                // One WS frame per message: tungstenite takes a single payload
-                // buffer, so a multi-fragment frame is joined here (the only
-                // record copy left on this plane; single-fragment frames move).
-                for msg in batch.drain(..) {
-                    let payload = Bytes::from_owner(msg.into_contiguous());
-                    if let Err(e) = ws.send(WsMessage::Binary(payload)).await {
-                        warn!(%label, %peer, error = ?e, batch_len = drained, "ws writer: send failed");
-                        return;
-                    }
-                }
-                if let Err(e) = ws.flush().await {
-                    warn!(%label, %peer, error = ?e, batch_len = drained, "ws writer: flush failed");
+                write_receipts.extend(batch.iter_mut().filter_map(BusMessage::take_write_receipt));
+                if send_ws_batch(ws, &mut batch, log).await.is_break() {
                     return;
                 }
-                for receipt in write_receipts {
+                #[expect(
+                    clippy::iter_with_drain,
+                    reason = "`drain(..)` keeps the receipt allocation for the next round"
+                )]
+                for receipt in write_receipts.drain(..) {
                     receipt.complete();
                 }
             }
-            PumpAction::Recv(Ok(msg)) => match msg {
-                WsMessage::Binary(bytes) => {
-                    match decode_consensus_frame(&bytes, max_message_size) {
-                        Ok(frame) => {
-                            if in_tx.send(frame).await.is_err() {
-                                debug!(%label, %peer, "ws reader: inbound queue dropped");
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(%label, %peer, error = ?e, "ws reader: bad consensus frame");
-                            return;
-                        }
-                    }
-                }
-                WsMessage::Ping(_) | WsMessage::Pong(_) => {
-                    // Tungstenite queues an auto-Pong for inbound Pings;
-                    // `read()` flushes before delivery so no explicit reply.
-                }
-                WsMessage::Close(_) => {
-                    debug!(%label, %peer, "ws reader: peer initiated close");
+            PumpAction::Recv(Ok(msg)) => {
+                if handle_ws_message(msg, &in_tx, max_message_size, log)
+                    .await
+                    .is_break()
+                {
                     return;
                 }
-                WsMessage::Text(_) | WsMessage::Frame(_) => {
-                    warn!(%label, %peer, "ws reader: unexpected text/raw frame, closing");
-                    return;
-                }
-            },
+            }
             PumpAction::Recv(Err(e)) => {
-                debug!(%label, %peer, error = ?e, "ws reader: read error");
+                debug!(%label, %peer, error = ?e, "{transport} reader: read error");
                 return;
             }
         }
     }
+}
+
+async fn send_ws_batch(
+    ws: &mut WebSocketStream<TcpStream>,
+    batch: &mut Vec<BusMessage>,
+    log: WsPumpLog<'_>,
+) -> ControlFlow<()> {
+    let WsPumpLog {
+        transport,
+        label,
+        peer,
+    } = log;
+    let drained = batch.len();
+    // One WS frame per message: tungstenite takes a single payload
+    // buffer, so a multi-fragment frame is joined here (the only
+    // record copy left on this plane; single-fragment frames move).
+    for msg in batch.drain(..) {
+        let payload = Bytes::from_owner(msg.into_contiguous());
+        if let Err(e) = ws.send(WsMessage::Binary(payload)).await {
+            warn!(%label, %peer, error = ?e, batch_len = drained, "{transport} writer: send failed");
+            return ControlFlow::Break(());
+        }
+    }
+    if let Err(e) = ws.flush().await {
+        warn!(%label, %peer, error = ?e, batch_len = drained, "{transport} writer: flush failed");
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
+}
+
+async fn handle_ws_message(
+    msg: WsMessage,
+    in_tx: &Sender<Message<GenericHeader>>,
+    max_message_size: usize,
+    log: WsPumpLog<'_>,
+) -> ControlFlow<()> {
+    let WsPumpLog {
+        transport,
+        label,
+        peer,
+    } = log;
+    match msg {
+        WsMessage::Binary(bytes) => match decode_consensus_frame(&bytes, max_message_size) {
+            Ok(frame) => {
+                if in_tx.send(frame).await.is_err() {
+                    debug!(%label, %peer, "{transport} reader: inbound queue dropped");
+                    return ControlFlow::Break(());
+                }
+            }
+            Err(e) => {
+                warn!(%label, %peer, error = ?e, "{transport} reader: bad consensus frame");
+                return ControlFlow::Break(());
+            }
+        },
+        WsMessage::Ping(_) | WsMessage::Pong(_) => {
+            // Tungstenite queues an auto-Pong for inbound Pings;
+            // `read()` flushes before delivery so no explicit reply.
+        }
+        WsMessage::Close(_) => {
+            debug!(%label, %peer, "{transport} reader: peer initiated close");
+            return ControlFlow::Break(());
+        }
+        WsMessage::Text(_) | WsMessage::Frame(_) => {
+            warn!(%label, %peer, "{transport} reader: unexpected text/raw frame, closing");
+            return ControlFlow::Break(());
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 /// Best-effort cooperative close: send WS Close frame, flush, then drop
@@ -578,7 +628,7 @@ mod tests {
         shut_down_writes(server_fd);
 
         let ((), events) =
-            logged_events_while(run_pump(&mut server, context_with_queued_frames())).await;
+            logged_events_while(run_pump(&mut server, context_with_queued_frames(), "ws")).await;
 
         assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
     }
