@@ -764,14 +764,11 @@ impl IdentityCheck {
         check_writes: Option<u8>,
     ) -> Self {
         let identity = StoreIdentity { cluster_uid };
-        let claimed = if claim {
-            match identity.claim(store, layout).await {
+        let claimed = claim
+            && match identity.claim(store, layout).await {
                 Ok(claimed) => claimed,
                 Err(error) => return Self::failed(error),
-            }
-        } else {
-            false
-        };
+            };
         match StoreIdentity::read(store, layout).await {
             Ok(IdentityRead::Found(found)) if found == identity => match check_writes {
                 Some(replica_id) => match check_conditional_writes(store, layout, replica_id).await
