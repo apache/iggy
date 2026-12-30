@@ -579,6 +579,54 @@ async fn given_an_overdue_probe_when_probing_again_should_withhold_evidence_unti
     assert!(carries_evidence(4), "the reply restores the evidence");
 }
 
+/// The backup ages the evidence of a probe from its receipt of the probe
+/// before, so the primary ages it to the answer to that probe. An age taken
+/// at the send would count the time between the two probes twice.
+#[compio::test]
+async fn given_an_answered_probe_when_probing_again_later_should_age_the_evidence_to_the_answer() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, REPLICAS, 0);
+    let epoch = shard.bus.monotonic_now();
+    let advance = |millis| {
+        shard
+            .bus
+            .now
+            .set(Some(epoch + Duration::from_millis(millis)));
+    };
+    let sent = |index: usize| shard.bus.sent.borrow()[index];
+    let answer = |index: usize| {
+        let (replica, mut reply) = sent(index);
+        reply.replica = replica;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        reply
+    };
+    let age = |millis| u64::try_from(Duration::from_millis(millis).as_nanos()).unwrap();
+
+    shard.tick_primary_rebalance().await;
+    advance(10);
+    shard.on_primary_rebalance(answer(0), Vec::new()).await;
+    advance(400);
+    shard.tick_primary_rebalance().await;
+    let (replica, reprobe) = sent(2);
+    assert_eq!(replica, 1);
+    assert_eq!(
+        reprobe.quorum_age_ns,
+        age(10),
+        "the evidence of the probe sent at 0 ms is aged to its answer at 10 ms"
+    );
+
+    advance(450);
+    shard.on_primary_rebalance(answer(2), Vec::new()).await;
+    advance(1_400);
+    shard.tick_primary_rebalance().await;
+    let (replica, probe) = sent(3);
+    assert_eq!(replica, 1);
+    assert_eq!(
+        probe.quorum_age_ns,
+        age(50),
+        "the evidence of the probe sent at 400 ms is aged to its answer at 450 ms"
+    );
+}
+
 /// A probe carries the metadata configuration epoch of its primary. A backup
 /// that entered a newer epoch must not refresh its admission from a primary
 /// still in the old one, the direction a revoked user's write takes, or it
@@ -751,6 +799,64 @@ async fn given_a_held_metadata_cut_when_probed_in_the_source_epoch_should_withho
             .partition_requests_allowed(sealed.bus.monotonic_now()),
         "a backup holding the cut must not credit admission from its stale epoch"
     );
+}
+
+/// A probe of a configuration this node has not entered yet waits for the
+/// entry. The primary drops the answer to a probe past `PROBE_TIMEOUT`, so a
+/// probe kept longer than that is dropped on entry and answers nothing.
+#[test]
+fn given_a_kept_probe_of_a_newer_configuration_when_entered_past_the_probe_timeout_should_drop_it()
+{
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let received = Instant::now();
+    let mut probe = probe_header(consensus, 100);
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let entered = probe.configuration_epoch;
+
+    for (waited, kept) in [
+        (PROBE_TIMEOUT, true),
+        (PROBE_TIMEOUT + Duration::from_millis(1), false),
+    ] {
+        let mut state = PrimaryRebalance::default();
+        state.hold_early_probe(probe, Vec::new(), received);
+        let taken = state.take_entered_probe(entered, received + waited);
+        assert_eq!(
+            taken.map(|early| early.header.nonce),
+            kept.then_some(probe.nonce),
+            "a probe kept for {waited:?}"
+        );
+        assert!(state.early_probe.is_none(), "the entry takes the probe");
+    }
+}
+
+/// The primary drops the answer to a probe older than one this node accepted
+/// since, so a kept probe that a probe accepted after it outranks is dropped
+/// on entry and answers nothing.
+#[test]
+fn given_a_kept_probe_of_a_newer_configuration_when_a_newer_probe_was_accepted_since_should_drop_it()
+ {
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = Instant::now();
+    let mut probe = probe_header(consensus, 100);
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let entered = probe.configuration_epoch;
+
+    for (accepted_nonce, kept) in [(99, true), (100, false), (101, false)] {
+        let mut state = PrimaryRebalance::default();
+        state.hold_early_probe(probe, Vec::new(), now);
+        let mut accepted = probe;
+        accepted.nonce = accepted_nonce;
+        let _: Option<Instant> = state.accept_probe(&accepted, now);
+        let taken = state.take_entered_probe(entered, now);
+        assert_eq!(
+            taken.map(|early| early.header.nonce),
+            kept.then_some(probe.nonce),
+            "a probe kept beside an accepted one of nonce {accepted_nonce}"
+        );
+        assert!(state.early_probe.is_none(), "the entry takes the probe");
+    }
 }
 
 /// Prime a backup with a first probe and credit it from a second, both fresh

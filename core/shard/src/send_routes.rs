@@ -491,7 +491,8 @@ where
     }
 
     /// Answer every send of `namespace` that waits here as not accepted: an
-    /// earlier send of the partition was, and its producer sends it again.
+    /// earlier send of the partition was, and its producer sends it again,
+    /// or the partition was dropped.
     pub(crate) fn deny_held_sends(&self, namespace: IggyNamespace) {
         let routes = &self.fresh_writes.routes;
         let Some(denied) = routes.held.borrow_mut().remove(&namespace) else {
