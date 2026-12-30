@@ -305,6 +305,11 @@ extension IggyClient {
             {
                 return fetched
             }
+            // A replica that refused to bind the session ended it, and the
+            // route lookups of the read from the primary need a bound one, so
+            // the client signs in again first, as a call that starts
+            // disconnected does.
+            _ = try await requireAuthenticated(under: lineage, within: deadline)
         }
         // A fetch that commits nothing guards only the stored offsets that its
         // `next` targets read.
