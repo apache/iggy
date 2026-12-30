@@ -32,7 +32,8 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 
 mod cgroup_memory;
 
-use cgroup_memory::cgroup_available_memory;
+pub use cgroup_memory::CgroupMemoryStats;
+use cgroup_memory::cgroup_memory_stats;
 
 /// One sample of the calling process's resource usage plus system totals
 /// scoped to what the process may actually use.
@@ -59,6 +60,8 @@ pub struct SystemProbe {
     pub total_memory: u64,
     /// Available memory in bytes, within the cgroup cap when one applies.
     pub available_memory: u64,
+    /// Charges at the cgroup with the least headroom, when readable.
+    pub cgroup: Option<CgroupMemoryStats>,
     /// Whole seconds the process has been running.
     pub run_time_secs: u64,
     /// Start time of the process, in whole seconds since the Unix epoch.
@@ -93,6 +96,7 @@ impl SystemProbe {
             memory_usage: 0,
             total_memory: sys.total_memory(),
             available_memory: sys.available_memory(),
+            cgroup: None,
             run_time_secs: 0,
             start_time_secs: 0,
             read_bytes: 0,
@@ -115,6 +119,7 @@ impl SystemProbe {
             if let Some(memory) = cgroup_scoped_memory(sys, process) {
                 probe.total_memory = memory.total;
                 probe.available_memory = memory.available;
+                probe.cgroup = memory.stats;
             }
         }
 
@@ -186,6 +191,7 @@ fn scan_open_files() -> Option<u64> {
 struct CgroupMemory {
     total: u64,
     available: u64,
+    stats: Option<CgroupMemoryStats>,
 }
 
 /// Average CPU usage over the cores this process may run on, or the
@@ -217,12 +223,14 @@ fn cgroup_scoped_memory(sys: &System, process: &Process) -> Option<CgroupMemory>
     let limits = process
         .cgroup_limits()
         .filter(|limits| limits.total_memory < sys.total_memory())?;
-    let available = cgroup_available_memory(sys.total_memory())
-        .unwrap_or(limits.free_memory)
+    let stats = cgroup_memory_stats(sys.total_memory());
+    let available = stats
+        .map_or(limits.free_memory, |stats| stats.available)
         .min(limits.total_memory);
     Some(CgroupMemory {
         total: limits.total_memory,
         available,
+        stats,
     })
 }
 

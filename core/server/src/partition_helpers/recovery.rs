@@ -39,6 +39,7 @@ use partitions::{
 };
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::sharding::IggyNamespace;
+use tracing::warn;
 
 use super::{
     GroupPlacement, RecoveredPartitionWal, keeps_chain, open_partition_persistence,
@@ -298,14 +299,25 @@ impl LocalPartitionBoot<'_> {
             None,
         )
         .await?;
-        if peer_end.is_none()
-            && partition.consensus().replica_count() == 1
-            && !partition.durability().is_persisted()
-        {
-            partition
-                .reanchor_to_offset_frontier(self.config)
-                .await
-                .map_err(reanchor_load_error)?;
+        if peer_end.is_none() && partition.consensus().replica_count() == 1 {
+            if !partition.durability().is_persisted() {
+                partition
+                    .reanchor_to_offset_frontier(self.config)
+                    .await
+                    .inspect_err(|_| partition.stats.zero_out_all())
+                    .map_err(reanchor_load_error)?;
+            } else if !partition.consensus().is_learner()
+                && !partition.requires_state_transfer()
+                && !partition
+                    .checkpoint_recovered_tail(self.config)
+                    .await
+                    .inspect_err(|_| partition.stats.zero_out_all())?
+            {
+                warn!(
+                    namespace_raw = self.namespace.inner(),
+                    "deferred the recovered WAL checkpoint to the shard"
+                );
+            }
         }
         // The ceiling must see replayed data and the re-anchored reservation.
         match peer_end {

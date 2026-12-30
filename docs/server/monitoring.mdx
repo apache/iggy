@@ -9,7 +9,7 @@ This page covers the server's own metrics. The connectors runtime has a separate
 
 ## Get a token for the scraper
 
-`/metrics` needs a bearer token, like every other read on the HTTP API. Any logged-in user can scrape it and gets the aggregate gauges. The per-topic series and the series about the server's disk need the `read_servers` or `manage_servers` permission. There's no separate monitoring permission. Prometheus can't log in, so create a personal access token and put it in the scrape config:
+`/metrics` needs a bearer token. Any logged-in user can scrape the aggregate gauges. A personal access token inherits its owner's permissions. To include per-topic series, disk metrics and memory gauges, the owner needs `read_servers` or `manage_servers`. Create a personal access token for Prometheus and put it in the scrape config.
 
 ```bash
 iggy pat create prometheus 90d
@@ -17,7 +17,7 @@ iggy pat create prometheus 90d
 
 The token is printed once. The Prometheus scrape config is in [`[http.metrics]`](/docs/server/configuration#httpmetrics).
 
-The token can read every metric the server exports. Keep it in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
+Keep the token in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
 
 ## Scrape one node of a cluster
 
@@ -59,10 +59,29 @@ Each shard also exports its own lower-level metrics, labelled `shard="<id>"`. Th
 curl -s -H "Authorization: Bearer <token>" http://localhost:3000/metrics | grep '^# HELP'
 ```
 
+During startup, each shard logs the number of partitions it owns. Every 30 seconds, `Partition recovery in progress` names the active partition. Its counts exclude that partition and those still waiting to load. A deferred partition waits for the reconciler.
+
+Compare `loaded + deferred` with `total` only in the `Finished partition recovery` entry. If the sum is lower, check the recovery logs for refused partitions.
+
+On Linux, the startup log includes the host's transparent huge page (THP) mode and the process's THP setting when available. A process can allow THP while the host disables it. When the process allows THP and periodic system logging is enabled, `AnonHugePages` in the system log reports the process's actual anonymous huge pages.
+
+The following gauges require `read_servers` or `manage_servers`. The server samples cgroup memory once a second at the capped level with the least available memory, including other processes in that group and its descendants. Unavailable counters are omitted. On a host without a memory cap, the cgroup gauges are absent.
+
+| Metric | What it measures |
+| ------ | ---------------- |
+| `process_thp_enabled` | 1 if the process allowed THP at startup, 0 if it disabled THP |
+| `cgroup_memory_limit_bytes` | Hard memory limit at the sampled level |
+| `cgroup_memory_current_bytes` | Total memory charged, including reclaimable cache |
+| `cgroup_memory_anon_bytes` | Anonymous resident memory |
+| `cgroup_memory_anon_thp_bytes` | Anonymous memory backed by THP, already included in the anonymous total |
+| `cgroup_memory_file_bytes` | File cache, including shared memory |
+
+The per-shard counter `partition_wal_backpressure_refusals_total` counts requests the primary refused at WAL admission, including queued requests and automatic offset commits. Compare its rate with `partition_wal_retained_bytes` and `partition_wal_checkpoints_pending` to see whether checkpoints are keeping up.
+
 Two series show whether deferred reads, such as the fetches of the SDK readers, wait for room in `sharding.deferred_poll_max_inflight_bytes`:
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `deferred_poll_inflight_bytes` | gauge | Bytes that the running deferred reads of the shard reserve |
 | `deferred_poll_read_waits_total` | counter | Deferred reads that waited for room in those bytes |
 | `deferred_poll_replica_reads_total` | counter | Rack-local fetches the shard admitted without needing the partition primary |
@@ -99,7 +118,7 @@ Direct I/O and object store reads share one cache per shard. The local counters 
 The direct I/O series below cover all partitions on a shard. Compare `direct_io_repair_read_bytes_total` with poll traffic to identify replica repair reads during producer workloads.
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `partition_poll_window_offsets` | gauge | Message offsets covered by all in-memory poll windows |
 | `partition_poll_window_bytes` | gauge | Encoded bytes in those windows |
 | `polls_below_window_total` | counter | Offset polls that started before the first in-memory batch |
@@ -115,7 +134,7 @@ The direct I/O series below cover all partitions on a shard. Compare `direct_io_
 In a cluster, each shard counts what it receives as a backup to keep up with its partitions. The `delivery` label is `live` for prepares that the primary replicated or replayed, and `repair` for prepares that a peer sent for a pull repair. A duplicate is a prepare for an op the shard had already applied or held, so a growing share of duplicate bytes means that a backup fetched ops twice:
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `partition_prepares_received_total` | counter | Partition prepares that the shard received as a backup, by `delivery` |
 | `partition_prepare_bytes_received_total` | counter | Bytes of those prepares, by `delivery` |
 | `partition_duplicate_prepares_received_total` | counter | Prepares for an op that the shard had already applied or held, by `delivery` |
@@ -125,7 +144,7 @@ In a cluster, each shard counts what it receives as a backup to keep up with its
 On nodes participating in geo topics, each shard exports consumer-position publishing and commit metrics:
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `geo_positions_stored_total` | counter | Positions objects stored in this node's object store |
 | `geo_positions_store_failures_total` | counter | Positions object puts that the store refused or that failed |
 | `geo_positions_commits_confirmed_total` | counter | Explicit offset stores on geo and shadow partitions that received a successful reply (normally after reaching the bucket, or without an upload if the group disappeared or a shadow topic detached) |

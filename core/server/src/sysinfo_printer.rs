@@ -47,10 +47,14 @@ pub async fn run_sysinfo_printer(shard: Rc<ServerShard>, stop: Receiver<()>, int
     trace!(shard = shard.id, "sysinfo printer exited");
 }
 
-async fn print_sysinfo(shard: &Rc<ServerShard>) {
+pub fn enabled() -> bool {
     // The global max level, not `tracing::enabled!`: the logger's idle
     // OpenTelemetry layers veto every `enabled` query, so that is always false.
-    if LevelFilter::current() < LevelFilter::INFO {
+    LevelFilter::current() >= LevelFilter::INFO
+}
+
+async fn print_sysinfo(shard: &Rc<ServerShard>) {
+    if !enabled() {
         return;
     }
     let clients_count = shard.count_all_clients().await;
@@ -125,6 +129,9 @@ impl fmt::Display for SysinfoLine {
         if system.threads_count > 0 {
             write!(f, ", Threads: {}", system.threads_count)?;
         }
+        if let Some(bytes) = system.anon_huge_pages {
+            write!(f, ", AnonHugePages: {}", IggyByteSize::from(bytes))?;
+        }
         match (system.open_files_count, system.open_files_limit) {
             (0, _) => {}
             (open_files, 0) => write!(f, ", OpenFDs: {open_files}/unknown (Current/Max)")?,
@@ -147,6 +154,9 @@ mod tests {
                 memory_usage: 1_000_000,
                 total_memory: 4_000_000,
                 available_memory: 1_000_000,
+                cgroup: None,
+                thp_enabled: None,
+                anon_huge_pages: None,
                 run_time: 0,
                 start_time: 0,
                 read_bytes: 0,
