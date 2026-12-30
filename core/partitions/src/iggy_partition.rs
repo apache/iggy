@@ -205,8 +205,9 @@ where
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
     pub(crate) retired_peer_indexes: Vec<String>,
-    /// The floor advances this replica applied that its chain does not record
-    /// yet, oldest first. Recorded ones leave from the front.
+    /// The floor advances this replica applied, or that its floor repair
+    /// found in the store, that its chain does not record yet, oldest first.
+    /// Recorded ones leave from the front.
     pub(crate) pending_advances: VecDeque<crate::tiered_floor::AdvanceTieredFloor>,
     /// How much of the partition stays on local disk, as the segment cleaner
     /// last resolved it from the topic. `None` until it has.
@@ -239,6 +240,9 @@ where
     /// metadata for this partition, `None` before any. The watermark only
     /// rises, so the one metadata holds now is never below it.
     committed_truncation: Option<u64>,
+    /// The trim point of a front that retention left before the chain
+    /// existed, on a copy with peers, see [`Self::withhold_trim_point`].
+    untrimmed_trim_point: Option<u64>,
     /// What this replica deletes from the object store while it is the
     /// primary.
     object_deletes: ObjectDeletes,
@@ -282,9 +286,9 @@ where
     /// What this replica's verify passes found of the store's copy of the
     /// stored segments, while it is the primary. `None` until its first pass.
     pub(crate) segment_verifies: Option<Box<crate::segment_verify::SegmentVerifies>>,
-    /// Number of the last verify job this partition started. It outlives the
-    /// view, so the late result of an earlier view's job is never taken for
-    /// the one in flight.
+    /// Number of the last verify or floor repair job this partition started.
+    /// It outlives the view, so the late result of an earlier view's job is
+    /// never taken for the one in flight.
     pub(crate) segment_verify_jobs: u64,
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,

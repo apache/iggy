@@ -361,14 +361,14 @@ where
             if !retires_empty {
                 return chain.seal(segment, self.created_revision());
             }
-            // Boot refuses a front above the offset after the trim point. The
-            // empty segment retention left as the front goes, so the trim
-            // point moves to the gap's last offset first, as retention moves
-            // it before a segment goes.
-            let retires_front = self.log.segments().len() == 1;
-            self.chain_trim_point()
-                .filter(|_| retires_front)
-                .and_then(|_| chain.trim(start_offset.checked_sub(1)?))
+            // The empty front goes, so the trim point moves to the gap's last
+            // offset first, as retention moves it before a segment goes. Boot
+            // refuses a front above the offset after the trim point, and the
+            // first floor advance over the gap waits for its truncation.
+            if self.log.segments().len() > 1 {
+                return None;
+            }
+            chain.trim(start_offset.checked_sub(1)?)
         });
         let target = crate::io::RotationTarget {
             chain_record: chain_append.as_ref().map(|append| append.record),
@@ -2066,10 +2066,11 @@ where
     /// complete when it is on already.
     ///
     /// The I/O lane creates the chain holding `prefix` when the directory has
-    /// none, which starts the hashing of the active segment on the commit
-    /// path. It then records the front that retention left, and hashes every
-    /// sealed segment without a record from its `.log`. Until the chain is
-    /// adopted the partition is not tiered, so it evicts nothing.
+    /// none, with the trim point of the front that retention left in its
+    /// first write, which starts the hashing of the active segment on the
+    /// commit path. It then hashes every sealed segment without a record from
+    /// its `.log`. Until the chain is adopted the partition is not tiered, so
+    /// it evicts nothing.
     pub fn enable_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
         self.request_tiering(prefix);
         self.notify_io();
@@ -2087,7 +2088,7 @@ where
     /// A request already under way keeps its progress and its retry delay.
     /// A partition that follows another cluster's log keeps no chain, so it
     /// never starts one.
-    pub(super) fn request_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
+    pub(crate) fn request_tiering(&mut self, prefix: iggy_object_store::ObjectPrefix) {
         if self.peer_log.is_some() {
             return;
         }
@@ -2193,7 +2194,35 @@ where
     /// one taken, so a pass that cannot read metadata still judges against a
     /// watermark that was committed.
     pub fn note_committed_truncation(&mut self, committed_up_to: Option<u64>) {
+        let withheld = self.withheld_trim_point();
         self.committed_truncation = self.committed_truncation.max(committed_up_to);
+        if withheld.is_some() && self.withheld_trim_point().is_none() {
+            self.request_owed_trim_point();
+        }
+    }
+
+    /// Keep `trim_point`, the last offset before a front that retention left
+    /// before the chain existed, out of the chain until a committed
+    /// truncation or the tiered floor reaches it, see
+    /// [`crate::untrimmed_front`]. Boot calls this on a copy with peers.
+    ///
+    /// Its peers may still hold the offsets up to it, and the primary
+    /// commits the chain's trim point as a truncation of every replica. So
+    /// meanwhile the chain records no trim point, the primary commits none
+    /// and sends no floor advance, since an advance would declare those
+    /// offsets stored, and so it uploads nothing. Retention of the tiered
+    /// topic or a deletion of segments commits such a truncation.
+    pub const fn withhold_trim_point(&mut self, trim_point: u64) {
+        self.untrimmed_trim_point = Some(trim_point);
+    }
+
+    /// The trim point [`Self::withhold_trim_point`] keeps out of the chain,
+    /// while neither a committed truncation nor the tiered floor reaches it.
+    #[must_use]
+    pub fn withheld_trim_point(&self) -> Option<u64> {
+        self.untrimmed_trim_point.filter(|trim_point| {
+            self.committed_truncation < Some(*trim_point) && self.tiered_floor() < Some(*trim_point)
+        })
     }
 
     /// The trim point this primary has to commit as a truncation before it

@@ -59,6 +59,7 @@ use tracing::{debug, error, info, warn};
 
 mod directory;
 mod file_scanner;
+mod front;
 mod index_anchor;
 mod inspection;
 mod plan;
@@ -66,6 +67,7 @@ mod trimmed;
 mod wal;
 
 use file_scanner::{FileScanner, ProbeOutcome, push_index_entry};
+use front::planned_front;
 use index_anchor::{find_provable_index_anchor, index_is_consistent, load_index_anchors};
 pub use inspection::{
     SegmentInspection, SegmentInspectionError, SegmentRepair, inspect_segments,
@@ -506,6 +508,19 @@ pub enum PartitionRecoveryRefusal {
         /// The trim point the chain records.
         trim_point: u64,
     },
+    /// The chain file of a replicated partition records no trim point, and
+    /// the log starts above the first offset the committed truncation kept:
+    /// a front its peers may still hold is gone.
+    #[error(
+        "the chain records no trim point, and the log starts at {first_start}, above \
+         {first_kept}, the first offset the committed truncation kept"
+    )]
+    FrontWithoutTrimPoint {
+        /// The start offset of the log's first segment.
+        first_start: u64,
+        /// The first offset the committed truncation kept.
+        first_kept: u64,
+    },
     /// A local file begins in the retired range but recovery cannot prove
     /// that the trim point covers the whole file.
     #[error("local segment {start_offset} is not fully covered by trim point {trim_point}")]
@@ -840,6 +855,15 @@ pub struct RecoveredLog {
     /// `.log` that [`load_tiered_segments`] kept without a `.log`, because no
     /// chain names their segments. Empty from every other loader.
     pub stems_without_log: Vec<u64>,
+    /// Where the log starts once boot serves it: at the first segment, or,
+    /// with none, at the offset after the WAL checkpoint, where boot plants
+    /// the active segment. Unlike [`Self::first_start`], it is the
+    /// checkpoint's offset whether or not recovery verified a retired cursor.
+    pub front: Option<u64>,
+    /// Where the gap before the first segment starts, as its first batch
+    /// records it. `None` for a tiered first segment, whose chain record
+    /// carries only the mark.
+    pub front_gap_start: Option<u64>,
 }
 
 /// Loads every persisted segment for a partition, sorted by start offset.
@@ -1227,6 +1251,8 @@ async fn recover_segments(
         replicated_prepares,
     )
     .await?;
+    let front = planned_front(&planned, checkpoint);
+    let front_gap_start = planned.first().and_then(|plan| plan.gap_start);
     let roll = plan_active_tail(
         &load,
         &evidence.live,
@@ -1254,6 +1280,8 @@ async fn recover_segments(
         segments,
         chain: evidence.chain,
         stems_without_log,
+        front,
+        front_gap_start,
     })
 }
 
@@ -1938,6 +1966,7 @@ struct AnchoredWalk {
     start_timestamp: Option<u64>,
     end_offset: u64,
     end_timestamp: u64,
+    /// The largest timestamp of the non-empty batches this walk proved.
     max_timestamp: u64,
     /// First byte past the last whole batch the walk proved.
     position: u64,
@@ -2747,8 +2776,9 @@ async fn recover_indexed_bounds(
         start_offset,
     )
     .await?;
+    let read_every_batch = last.position == 0;
     Ok(Some(WalkedBounds {
-        verified: (last.position == 0).then_some(walk.walked),
+        verified: read_every_batch.then_some(walk.walked),
         start_timestamp: first.timestamp,
         end_timestamp: walk.end_timestamp,
         max_timestamp: validation.max_timestamp.max(walk.max_timestamp),
