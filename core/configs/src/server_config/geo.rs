@@ -117,7 +117,8 @@ pub struct GeoConfig {
     /// longest whole tail of the other peers, without what that peer's
     /// shadow holds past the sealed segments in the store. After a walk of
     /// the store's segments that stopped early, a shadow that holds nothing
-    /// past the segments the walk took counts as no answer. False, the
+    /// past the segments the walk took counts as no answer, unless every
+    /// node of its peer named it and one named it unsettled. False, the
     /// default, waits for every peer and retries.
     #[serde(default)]
     pub recover_accept_link_loss: bool,

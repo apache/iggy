@@ -172,8 +172,8 @@ pub enum OriginRecoveryError {
          peer answers. A peer whose copy breaks holds it back only while that copy goes on past \
          the longest whole tail of the others. After a walk of the store that stopped before a \
          segment it still lists, a shadow that holds nothing past the segments the walk took \
-         counts as no answer, since its peer may still take the rest from the store. Set [geo] \
-         recover_accept_link_loss to go on without what those peers hold"
+         counts as no answer while a node of its peer may still take the rest from the store. \
+         Set [geo] recover_accept_link_loss to go on without what those peers hold"
     )]
     LinkTailUnavailable { prefix: ObjectPrefix, peers: String },
     #[error(

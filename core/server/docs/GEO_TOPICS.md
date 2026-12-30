@@ -2166,16 +2166,18 @@ For each partition of each `geo_link` topic that the lost cluster held:
   then in `[[geo.recover_links]]`.
   A shadow serves the origin's own batches, so the tail comes back byte for byte, at the
   origin's offsets and with its timestamps and producers. A peer that answers without a shadow,
-  or with one that ends at the segments' end, holds nothing more, except after a walk that
-  stopped before a segment the bucket still lists. A peer that also reads the bucket could then
-  still take that segment and the ones after it into its shadow, past the segments' end, until
-  the rebuilt cluster claims the bucket. In that one case the recovery takes a shadow that ends
-  at the segments' end as no answer and waits instead of finishing: it gives up finishing for
-  never diverging from that shadow. A node that heard the recovery's question takes nothing
-  more from the lost cluster's bucket, as the next item describes, and each check asks again,
-  so such a shadow stays at the segments' end while the recovery waits. Set
-  `recover_accept_link_loss = true` once no peer can take that segment. The recovery takes the
-  whole tail, whatever its size: it stores it in the bucket next to the plan in pages of
+  or with one that ends at the segments' end, holds nothing more. After a walk that stopped
+  before a segment the bucket still lists, a node of the peer that also reads the bucket could
+  take that segment and the ones after it into the shadow, past the segments' end, until the
+  rebuilt cluster claims the bucket. A node that heard the recovery's question takes nothing
+  more from the lost cluster's bucket, as the next item describes. So such a shadow holds
+  nothing more once every node of its peer named it and one at least named it unsettled, as the
+  backups of a peer on 0.10.1-edge.19 on revision 34 or later do. The recovery takes any other
+  such shadow as no answer: one of a peer that runs one node, of a peer on an earlier build, or
+  of a peer with a node that could not be reached, refused the question or holds no shadow yet.
+  Set `recover_accept_link_loss = true` for it once that peer cannot take the segment, such as a
+  peer of one node on revision 34 or later, which stops taking it when asked. The recovery takes
+  the whole tail, whatever its size: it stores it in the bucket next to the plan in pages of
   16 MiB, one partition after the other, so it holds one page in memory at a time, and each
   replica installs it page by page too. A tail that the peer gives only in part stops the
   recovery, which asks again at the next check.

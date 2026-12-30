@@ -2158,13 +2158,15 @@ handshake_grace = "10 s"
 # the other peers, else the recovery takes that tail. After a walk of the
 # store's segments that stopped before a segment the store still lists, a
 # shadow that holds nothing past the segments the walk took counts as no
-# answer too, since its peer may still take the rest from the store.
+# answer too, since its peer may still take the rest from the store, unless
+# every node of that peer named the shadow and one named it unsettled, which
+# shows that each stopped taking from the store when asked.
 # With true it takes the longest tail of the peers that answered whole, or
 # restarts at the end of the store, and the shadows that hold more report
 # "origin_lost_tail". A broken copy gives nothing, so what that peer holds
 # past the cutover is lost. Set it only once those peers cannot come back,
-# their copies cannot be repaired, or, after a walk that stopped early, no
-# peer can take the segment where the walk stopped. A peer that the store
+# their copies cannot be repaired, or, after a walk that stopped early, those
+# peers cannot take the segment where the walk stopped. A peer that the store
 # records as one that pulled a geo_link topic, and that this cluster has no
 # link settings for in [[geo.peers]] or [[geo.recover_links]], makes the
 # recovery wait too: give it a link, or once that peer holds no shadow of the
