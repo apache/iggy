@@ -819,7 +819,7 @@ impl TopicReads {
 
     /// Whether no stream or topic grant lets the principal read a topic.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.streams.is_empty() && self.topics.is_empty()
     }
 

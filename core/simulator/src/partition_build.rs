@@ -26,7 +26,7 @@ use consensus::{MetadataHandle, PartitionsHandle, VsrState};
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use iggy_common::IggyError;
-use iggy_object_store::TierScope;
+use iggy_object_store::{ObjectPrefix, TierScope};
 use journal::durable_storage::DurableStorage;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
@@ -280,6 +280,7 @@ struct PartitionBoot {
     lost_record: bool,
     superblock: Rc<SimSuperblock>,
     recovered_state: Option<VsrState>,
+    peer_prefix: Option<ObjectPrefix>,
     materialisation: PartitionMaterialisation,
     metadata: Partition,
     node: u8,
@@ -302,6 +303,7 @@ impl PartitionBoot {
             limits: &config.partition,
             namespace,
             metadata: &self.metadata,
+            peer_prefix: self.peer_prefix,
             node: self.node,
             placement: self.placement,
             first_initialization: self.first_initialization,
@@ -346,22 +348,26 @@ impl PartitionBoot {
         store_view: Option<&StoreView>,
     ) -> BuildResult {
         let namespace = load.namespace;
-        let recovered = load.open_wal(&shard.bus).await?;
+        let state = self.recovered_state.as_ref();
+        let recovered = load
+            .open_wal(&shard.bus, state.map_or(0, |state| state.offset_frontier))
+            .await?;
         let mut materialisation = self.materialisation.clone();
         if let Some(mut group) = self.group.clone() {
-            if let Some((wal, _)) = &recovered {
-                group = self.placement.recover_group(group, wal);
+            if let Some(recovered) = &recovered {
+                group = self
+                    .placement
+                    .recover_group(group, &recovered.persistence.0);
             }
             materialisation =
                 materialisation.with_group(group.configuration, group.view_floor, group.learners);
         }
-        let state = self.recovered_state.as_ref();
         let prior_life = copy_has_prior_life(
             self.first_initialization,
             state.is_some(),
             recovered
                 .as_ref()
-                .is_some_and(|(wal, _)| wal.recovered_frontier()),
+                .is_some_and(|recovered| recovered.persistence.0.recovered_frontier()),
         );
         let Some(recovered) = recovered else {
             return Ok(shard
@@ -496,6 +502,7 @@ fn prepare_partition(
         lost_record,
         superblock,
         recovered_state,
+        peer_prefix: peer_log_of(replica, namespace).map(|(_, prefix)| prefix),
         materialisation,
         group: resolved,
         metadata: committed,
@@ -562,10 +569,7 @@ fn fence_reopened_partition(
     partition.fence_restarted_copy(prior_life);
 }
 
-fn peer_log_of(
-    replica: &SimReplica,
-    namespace: IggyNamespace,
-) -> Option<(String, iggy_object_store::ObjectPrefix)> {
+fn peer_log_of(replica: &SimReplica, namespace: IggyNamespace) -> Option<(String, ObjectPrefix)> {
     replica.shards[0]
         .plane
         .metadata()

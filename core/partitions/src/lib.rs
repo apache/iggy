@@ -32,8 +32,8 @@ mod chain_rebuild;
 pub use chain_rebuild::{
     ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
-    StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, chain_loss,
-    read_store_view, rebuild_front,
+    StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, UntrimmedFront,
+    chain_loss, read_store_view, rebuild_front, untrimmed_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
@@ -147,20 +147,22 @@ pub use manifest_publish::{
 pub use origin_recovery::{
     DropReason, DroppedBatch, FRESH_INDEX_FIRST_READ, FreshScan, LeftReason, LeftSegment,
     PartitionRecovery, PublishedSegments, RECOVERY_PLAN_BATCHES_MAX, RecoveryInstallError,
-    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, scan_fresh_objects,
-    take_leftover_segments,
+    RecoveryPlan, RecoveryPlanError, SkipReason, SkippedObject, plan_partition, read_own_positions,
+    scan_fresh_objects, take_leftover_segments,
 };
 pub use proven_batch::{ProvenBatch, ProvenBatchError};
+mod positions_publish;
 mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
     ExecutorUploader, MEMORY_PIECE_LEN, SegmentUpload, SegmentUploadAttempt, SegmentUploader,
-    StartedSegmentUpload, UploadError, UploadOutcome, UploadPace, memory_body, upload_segment,
+    StartedSegmentUpload, StoredSegment, UploadError, UploadOutcome, UploadPace, memory_body,
+    upload_segment,
 };
 mod segment_verify;
 pub use segment_verify::{
-    ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome, SegmentVerifyReport,
-    Unanswered, VerifyBegin, VerifyTally,
+    Divergence, ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome,
+    SegmentVerifyReport, Unanswered, VerifyBegin, VerifyTally,
 };
 mod segment_verify_job;
 pub use segment_verify_job::{ExecutorSegmentVerifier, SegmentVerifier, head_segments};
@@ -183,6 +185,7 @@ pub use long_term_rewrite::{
     SegmentRewrite,
 };
 mod rewrite_share;
+pub use positions_publish::{LogPositions, PositionsPut, StoredPositions};
 pub use rewrite_share::{RewriteBudget, RewriteClock};
 pub use topic_object::{
     ExecutorTopicObjects, TOPIC_OBJECT_RETRY, TopicObjectOutcome, TopicObjects, delete_topic,
@@ -260,7 +263,8 @@ pub use messages_writer::MessagesWriter;
 pub use offset_storage::delete_persisted_offset;
 pub use partition_storage::{
     CREATED_REVISION_FILE, RevisionRecord, clamp_consumer_offsets,
-    clamp_consumer_offsets_with_storage, configure_consumer_offsets_with_storage,
+    clamp_consumer_offsets_with_storage, clamp_peer_consumer_offsets,
+    clamp_peer_consumer_offsets_with_storage, configure_consumer_offsets_with_storage,
     create_partition_file_hierarchy, create_partition_file_hierarchy_with_storage,
     delete_partitions_from_disk, ensure_initial_segment, ensure_initial_segment_with_storage,
     hydrate_partition_log, hydrate_partition_log_with_storage, read_created_revision,
@@ -276,10 +280,11 @@ pub use segment::{Segment, SegmentLocation};
 pub use segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
     RecoverySource, SegmentFiles, SegmentInspection, SegmentInspectionError, SegmentRepair,
-    holds_neither_chain_nor_log, holds_neither_chain_nor_log_with_storage, inspect_segments,
-    load_long_term_segments, load_persisted_segments, load_persisted_segments_with_checkpoint,
-    load_persisted_segments_with_storage, load_placed_segments, load_segments,
-    load_tiered_segments, read_gap_start, read_gap_start_with_storage,
+    WalRecoveryEvidence, holds_neither_chain_nor_log, holds_neither_chain_nor_log_with_storage,
+    inspect_segments, inspect_wal_segments, load_long_term_segments, load_persisted_segments,
+    load_persisted_segments_with_checkpoint, load_persisted_segments_with_storage,
+    load_placed_segments, load_segments, load_tiered_segments, load_wal_segments,
+    load_wal_segments_with_storage, read_gap_start, read_gap_start_with_storage,
 };
 use server_common::Message;
 pub use server_common::send_messages::{IggyMessage, IggyMessageHeader, IggyMessages};

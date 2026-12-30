@@ -27,6 +27,9 @@ use crate::{
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
+use iggy_binary_protocol::requests::consumer_offsets::{
+    PREPARED_OFFSET_OVERHEAD, PREPARED_OFFSET_TAG,
+};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
     PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
@@ -725,18 +728,18 @@ impl LocalPipeline {
     }
 
     #[must_use]
-    pub(crate) fn prepare_count(&self) -> usize {
+    pub(crate) const fn prepare_count(&self) -> usize {
         self.prepare_queue.len()
     }
 
     #[must_use]
-    pub(crate) fn prepare_queue_full(&self) -> bool {
+    pub(crate) const fn prepare_queue_full(&self) -> bool {
         self.prepare_queue.len() >= self.prepare_queue_max
     }
 
     /// Requests parked behind a full prepare queue.
     #[must_use]
-    pub fn request_queue_len(&self) -> usize {
+    pub const fn request_queue_len(&self) -> usize {
         self.request_queue.len()
     }
 
@@ -760,13 +763,13 @@ impl LocalPipeline {
 
     /// Whether the request queue is at its depth bound.
     #[must_use]
-    pub fn request_queue_full(&self) -> bool {
+    pub const fn request_queue_full(&self) -> bool {
         self.request_queue.len() >= self.request_queue_max
     }
 
     /// Whether no request is parked.
     #[must_use]
-    pub fn request_queue_is_empty(&self) -> bool {
+    pub const fn request_queue_is_empty(&self) -> bool {
         self.request_queue.is_empty()
     }
 
@@ -852,13 +855,13 @@ impl LocalPipeline {
     /// True iff `prepare_queue` is full (NOT including `request_queue`).
     /// Callers branch on this between direct push and [`Self::push_request`].
     #[must_use]
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.prepare_queue_full()
     }
 
     /// Whether both queues are empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.prepare_queue.is_empty() && self.request_queue.is_empty()
     }
 
@@ -2387,7 +2390,7 @@ where
 
     #[expect(
         clippy::expect_used,
-        reason = "an admitted request is within the message size limit, so 8 more bytes fit a `u32`"
+        reason = "an admitted request is within the message size limit, so the offset context fits a `u32`"
     )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareHeader> {
         let message = if matches!(
@@ -2395,20 +2398,24 @@ where
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             let header = *self.header();
+            let body_start = size_of::<RoutedRequestHeader>();
             let payload_end = header.size as usize;
-            let total_size = payload_end
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE;
+            let total_size = payload_end + PREPARED_OFFSET_OVERHEAD;
             let mut prepared = if message_bus::is_auto_commit_client(header.client)
                 && self.as_slice().len() == total_size
             {
-                self
+                let mut prepared = self;
+                prepared
+                    .as_mut_slice()
+                    .copy_within(body_start..payload_end, body_start + 1);
+                prepared
             } else {
                 let mut prepared = Self::new(total_size);
-                prepared.as_mut_slice()[size_of::<RoutedRequestHeader>()..payload_end]
-                    .copy_from_slice(self.body());
+                prepared.as_mut_slice()[body_start + 1..=payload_end].copy_from_slice(self.body());
                 prepared
             };
-            prepared.as_mut_slice()[payload_end..total_size]
+            prepared.as_mut_slice()[body_start] = PREPARED_OFFSET_TAG;
+            prepared.as_mut_slice()[payload_end + 1..total_size]
                 .copy_from_slice(&header.owner_generation.to_le_bytes());
             prepared.transmute_header(|_, expanded: &mut RoutedRequestHeader| {
                 *expanded = header;

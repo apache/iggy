@@ -114,6 +114,16 @@ describe('parseConnectionString', () => {
     });
   }
 
+  it('maps client_rack to clientRack and refuses a blank one', () => {
+    assert.equal(parseConnectionString('iggy://iggy:secret@localhost:8090').clientRack, undefined);
+    const config = parseConnectionString('iggy://iggy:secret@localhost:8090?client_rack=zone-a');
+    assert.equal(config.clientRack, 'zone-a');
+    assert.equal(normalizeClientConfig(config).clientRack, 'zone-a');
+    for (const rack of ['', '   ', '\t'])
+      assert.throws(() => parseConnectionString(`iggy://iggy:secret@localhost:8090?client_rack=${rack}`),
+        /option "client_rack" must not be blank/);
+  });
+
   for (const [option, field, minimum] of [
     ['max_pending_operations', 'maxPendingOperations', 1],
     ['max_pending_operation_bytes', 'maxPendingOperationBytes', 1]

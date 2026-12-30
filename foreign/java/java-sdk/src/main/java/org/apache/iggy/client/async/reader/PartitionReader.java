@@ -206,6 +206,7 @@ public final class PartitionReader implements AutoCloseable {
     private boolean regroup = true;
     private boolean grouping;
     private long regroupAt;
+    private long groupedDestinations;
     private int groupCursor;
     private long serves;
     private boolean refreshing;
@@ -887,6 +888,7 @@ public final class PartitionReader implements AutoCloseable {
         if (transport.group() && !refreshing && due(now, refreshAt)) {
             refreshAssignment();
         }
+        regroup |= !grouping && transport.destinationsGeneration() != groupedDestinations;
         if (regroup && !grouping && !partitions.isEmpty() && due(now, regroupAt)) {
             regroup();
         }
@@ -1615,6 +1617,7 @@ public final class PartitionReader implements AutoCloseable {
     private void regroup() {
         grouping = true;
         regroup = false;
+        groupedDestinations = transport.destinationsGeneration();
         CompletableFuture<List<List<Long>>> lookup;
         try {
             lookup = transport.groups(List.copyOf(partitions.keySet()));
@@ -1628,8 +1631,7 @@ public final class PartitionReader implements AutoCloseable {
                     if (closed != null) {
                         return;
                     }
-                    // Also after a failed lookup: while lookups fail, a refused partition tries its last group once
-                    // per lookup.
+                    // Also after a failed lookup, so a refused partition tries its last group once per failed lookup.
                     partitions.values().forEach(partition -> partition.misrouted = false);
                     if (error != null) {
                         regroup = true;
