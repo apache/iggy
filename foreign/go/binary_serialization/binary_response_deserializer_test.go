@@ -393,35 +393,279 @@ func TestDeserializeAccessTokens_EmptyPayloadIsAnEmptyList(t *testing.T) {
 	}
 }
 
-func TestMapClientInfo_MapsEachTransportCode(t *testing.T) {
+func TestMapClientInfo(t *testing.T) {
+	address := "127.0.0.1:50000"
+	clientInfo := func(code byte) []byte {
+		payload := binary.LittleEndian.AppendUint32(nil, 7)
+		payload = binary.LittleEndian.AppendUint32(payload, 1)
+		payload = append(payload, code)
+		payload = binary.LittleEndian.AppendUint32(payload, uint32(len(address)))
+		payload = append(payload, address...)
+		payload = binary.LittleEndian.AppendUint32(payload, 0)
+
+		return payload
+	}
+
 	// The literals pin the strings each code decodes to.
 	tests := []struct {
-		code byte
-		want string
+		name     string
+		payload  []byte
+		position int
+		want     string
+		wantErr  error
 	}{
-		{1, "tcp"},
-		{2, "quic"},
-		{4, "ws"},
-		{5, "ipc"},
-		{3, "Unknown"},
+		{"valid TCP", clientInfo(1), 0, "tcp", nil},
+		{"valid QUIC", clientInfo(2), 0, "quic", nil},
+		{"valid WebSocket", clientInfo(4), 0, "ws", nil},
+		{"valid IPC", clientInfo(5), 0, "ipc", nil},
+		{"unknown transport", clientInfo(3), 0, "Unknown", nil},
+		{"negative position", clientInfo(1), -1, "", ierror.ErrInvalidFormat},
+		{"out of bounds position", clientInfo(1), 1_000_000_000, "", ierror.ErrInvalidFormat},
+		{"position at end of payload", clientInfo(1), len(clientInfo(1)), "", ierror.ErrInvalidFormat},
 	}
-	address := "127.0.0.1:50000"
 	for _, tt := range tests {
-		t.Run(fmt.Sprintf("code %d", tt.code), func(t *testing.T) {
-			payload := binary.LittleEndian.AppendUint32(nil, 7)
-			payload = binary.LittleEndian.AppendUint32(payload, 1)
-			payload = append(payload, tt.code)
-			payload = binary.LittleEndian.AppendUint32(payload, uint32(len(address)))
-			payload = append(payload, address...)
-			payload = binary.LittleEndian.AppendUint32(payload, 0)
-
-			client, readBytes := MapClientInfo(payload, 0)
-
-			if client.Transport != tt.want {
-				t.Errorf("transport code %d decoded as %q, want %q", tt.code, client.Transport, tt.want)
+		t.Run(tt.name, func(t *testing.T) {
+			client, readBytes, err := MapClientInfo(tt.payload, tt.position)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("MapClientInfo(%x) error = %v, wanted %v", tt.payload, err, tt.wantErr)
 			}
-			if readBytes != len(payload) {
-				t.Errorf("read %d bytes, want %d", readBytes, len(payload))
+			if client.Transport != tt.want {
+				t.Errorf("MapClientInfo(%x) transport = %q, want %q", tt.payload, client.Transport, tt.want)
+			}
+			if readBytes != len(tt.payload) && tt.wantErr == nil {
+				t.Errorf("read %d bytes, want %d", readBytes, len(tt.payload))
+			}
+		})
+	}
+}
+
+func TestDeserializeClients(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    []iggcon.ClientInfo
+		wantErr error
+	}
+
+	client := func(id uint32) []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, id)
+		buf = binary.LittleEndian.AppendUint32(buf, id)
+		buf = append(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 9)
+		buf = append(buf, []byte("123456789")...)
+		buf = binary.LittleEndian.AppendUint32(buf, 0)
+		return buf
+	}
+
+	multiClients := func() []byte {
+		buf := client(1)
+		buf = append(buf, client(2)...)
+		buf = append(buf, client(3)...)
+		return buf
+	}()
+
+	tests := []testCase{
+		{
+			name:    "empty payload",
+			payload: []byte{},
+			want:    []iggcon.ClientInfo{},
+			wantErr: nil,
+		},
+		{
+			name:    "one client",
+			payload: client(1),
+			want: []iggcon.ClientInfo{
+				{
+					ID:                  1,
+					UserID:              1,
+					Transport:           string(iggcon.Tcp),
+					Address:             "123456789",
+					ConsumerGroupsCount: 0,
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "multiple clients",
+			payload: multiClients,
+			want: []iggcon.ClientInfo{
+				{
+					ID:                  1,
+					UserID:              1,
+					Transport:           string(iggcon.Tcp),
+					Address:             "123456789",
+					ConsumerGroupsCount: 0,
+				},
+				{
+					ID:                  2,
+					UserID:              2,
+					Transport:           string(iggcon.Tcp),
+					Address:             "123456789",
+					ConsumerGroupsCount: 0,
+				},
+				{
+					ID:                  3,
+					UserID:              3,
+					Transport:           string(iggcon.Tcp),
+					Address:             "123456789",
+					ConsumerGroupsCount: 0,
+				},
+			},
+			wantErr: nil,
+		},
+	}
+
+	for cut := 2*len(client(1)) + 1; cut < len(multiClients); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: multiClients[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeClients(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeClients(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeClients(%x) = %v, want %v", tt.payload, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeserializeClient(t *testing.T) {
+	type testCase struct {
+		name    string
+		payload []byte
+		want    *iggcon.ClientInfoDetails
+		wantErr error
+	}
+
+	client := func(id uint32, consumerGroups uint32, addressLen uint32) []byte {
+		buf := binary.LittleEndian.AppendUint32(nil, id)
+		buf = binary.LittleEndian.AppendUint32(buf, id)
+		buf = append(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, addressLen)
+		buf = append(buf, []byte("123456789")...)
+		buf = binary.LittleEndian.AppendUint32(buf, consumerGroups)
+		return buf
+	}
+
+	clientWithConsumerGroup := func() []byte {
+		buf := client(1, 3, 9)
+		// group 1
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		// group 2
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 2)
+		// group 3
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 1)
+		buf = binary.LittleEndian.AppendUint32(buf, 3)
+		return buf
+	}()
+
+	tests := []testCase{
+		{
+			name:    "valid without groups",
+			payload: client(1, 0, 9),
+			want: &iggcon.ClientInfoDetails{
+				ClientInfo: iggcon.ClientInfo{
+					ID:                  1,
+					UserID:              1,
+					Transport:           string(iggcon.Tcp),
+					Address:             "123456789",
+					ConsumerGroupsCount: 0,
+				},
+				ConsumerGroups: []iggcon.ConsumerGroupInfo{},
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "valid with groups",
+			payload: clientWithConsumerGroup,
+			want: &iggcon.ClientInfoDetails{
+				ClientInfo: iggcon.ClientInfo{
+					ID:                  1,
+					UserID:              1,
+					Transport:           string(iggcon.Tcp),
+					Address:             "123456789",
+					ConsumerGroupsCount: 3,
+				},
+				ConsumerGroups: []iggcon.ConsumerGroupInfo{
+					{
+						StreamId: 1,
+						TopicId:  1,
+						GroupId:  1,
+					},
+					{
+						StreamId: 1,
+						TopicId:  1,
+						GroupId:  2,
+					},
+					{
+						StreamId: 1,
+						TopicId:  1,
+						GroupId:  3,
+					},
+				},
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "address length larger than payload",
+			payload: client(1, 0, ^uint32(0)),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name:    "payload larger than address length",
+			payload: client(1, 0, 1),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name:    "group count larger than payload",
+			payload: client(1, 1, 9),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
+			name: "trailing bytes",
+			payload: func() []byte {
+				buf := client(1, 0, 9)
+				buf = append(buf, []byte{0, 1}...)
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+	}
+
+	for cut := 1; cut < len(clientWithConsumerGroup); cut++ {
+		tests = append(tests, testCase{
+			name:    fmt.Sprintf("truncated to %d bytes", cut),
+			payload: clientWithConsumerGroup[:cut:cut],
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DeserializeClient(tt.payload)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("DeserializeClient(%x) error = %v, want error %v", tt.payload, err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DeserializeClient(%x) = %v, want %v", tt.payload, got, tt.want)
 			}
 		})
 	}
