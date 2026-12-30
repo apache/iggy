@@ -54,6 +54,7 @@ use std::process::Stdio;
 mod disk_records;
 mod frontier_rebuilds;
 mod legacy_wal_recovery;
+mod lost_chains;
 mod peer_receipts;
 mod placement;
 mod retention_recovery;

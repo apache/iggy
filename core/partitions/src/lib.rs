@@ -32,8 +32,8 @@ mod chain_rebuild;
 pub use chain_rebuild::{
     ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
-    StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, chain_loss,
-    read_store_view, rebuild_front,
+    StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, UntrimmedFront,
+    chain_loss, read_store_view, rebuild_front, untrimmed_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
@@ -156,12 +156,13 @@ mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
     ExecutorUploader, MEMORY_PIECE_LEN, SegmentUpload, SegmentUploadAttempt, SegmentUploader,
-    StartedSegmentUpload, UploadError, UploadOutcome, UploadPace, memory_body, upload_segment,
+    StartedSegmentUpload, StoredSegment, UploadError, UploadOutcome, UploadPace, memory_body,
+    upload_segment,
 };
 mod segment_verify;
 pub use segment_verify::{
-    ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome, SegmentVerifyReport,
-    Unanswered, VerifyBegin, VerifyTally,
+    Divergence, ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome,
+    SegmentVerifyReport, Unanswered, VerifyBegin, VerifyTally,
 };
 mod segment_verify_job;
 pub use segment_verify_job::{ExecutorSegmentVerifier, SegmentVerifier, head_segments};
