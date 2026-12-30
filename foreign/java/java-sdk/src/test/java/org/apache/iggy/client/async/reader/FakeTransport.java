@@ -94,8 +94,6 @@ final class FakeTransport implements ReaderTransport {
     volatile RuntimeException storeRefusal;
     // The reply to each store, which the test holds back. A store takes effect with its reply.
     volatile CompletableFuture<Void> storeReply = CompletableFuture.completedFuture(null);
-    // The reply to each delete, which the test holds back. A delete takes effect with its reply.
-    volatile CompletableFuture<Void> deleteReply = CompletableFuture.completedFuture(null);
     final Map<Long, CompletableFuture<Void>> storeReplies = new ConcurrentHashMap<>();
     // The reply to each lookup of the groups, which the test holds back.
     volatile CompletableFuture<Void> groupsReply = CompletableFuture.completedFuture(null);
@@ -310,10 +308,6 @@ final class FakeTransport implements ReaderTransport {
     public CompletableFuture<Void> delete(long partition, PartitionContext context) {
         written.add(context);
         deleted.add(partition);
-        return deleteReply.thenCompose(ignored -> answerDelete(partition, context));
-    }
-
-    private CompletableFuture<Void> answerDelete(long partition, PartitionContext context) {
         if (uncertain.containsKey(partition)) {
             return CompletableFuture.failedFuture(laneBlocked(partition));
         }
