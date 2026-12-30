@@ -54,4 +54,13 @@ describe('serializeIdentifier', () => {
     );
   });
 
+  for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+    it(`throws RangeError for invalid numeric id ${invalid}`, () => {
+      assert.throws(
+        () => serializeIdentifier(invalid),
+        { name: 'RangeError', message: /id/ }
+      );
+    });
+  }
+
 });

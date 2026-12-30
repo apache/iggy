@@ -17,6 +17,7 @@
 
 import type { CommandResponse } from '../../client/client.type.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
+import { writeUInt32LE } from '../number.utils.js';
 import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 import { dedupeOptions, serializeOptions, sortOptions, type OptionEntry } from '../options.utils.js';
@@ -301,7 +302,7 @@ export const CREATE_TOPIC = {
     }));
     options.push(...readCacheOptions({ readCacheSize, readAhead }));
     const b = Buffer.allocUnsafe(4 + 1);
-    b.writeUInt32LE(partitionCount, 0);
+    writeUInt32LE(b, partitionCount, 0, 'partitionCount');
     b.writeUInt8(bName.length, 4);
 
     return Buffer.concat([

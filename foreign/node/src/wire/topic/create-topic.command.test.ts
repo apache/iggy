@@ -281,5 +281,15 @@ describe('CreateTopic', () => {
       );
     });
 
+    for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+      it(`throws RangeError for invalid partitionCount ${invalid}`, () => {
+        const t = { ...t1, partitionCount: invalid };
+        assert.throws(
+          () => CREATE_TOPIC.serialize(t),
+          { name: 'RangeError', message: /partitionCount/ }
+        );
+      });
+    }
+
   });
 });

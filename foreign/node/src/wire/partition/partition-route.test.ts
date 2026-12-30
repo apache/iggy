@@ -73,4 +73,13 @@ describe('partition route codec', () => {
       serializeIdentifier('stream'), serializeIdentifier(9), Buffer.from([7, 0, 0, 0])
     ]));
   });
+
+  for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+    it(`rejects invalid partitionId ${invalid}`, () => {
+      assert.throws(
+        () => serializePartitionRoute('stream', 9, invalid),
+        { name: 'RangeError', message: /partitionId/ }
+      );
+    });
+  }
 });

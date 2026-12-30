@@ -101,6 +101,15 @@ describe('offset serializers', () => {
           { name: 'Error', message: 'deleteOffset error: partitionId must be provided' }
         );
       });
+
+      for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+        it(`rejects invalid partitionId ${invalid}`, () => {
+          assert.throws(
+            () => serializeGetOffset(streamId, topicId, consumer, invalid),
+            { name: 'RangeError', message: /partitionId/ }
+          );
+        });
+      }
     });
   }
 });

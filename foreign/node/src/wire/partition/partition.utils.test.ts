@@ -40,4 +40,24 @@ describe('serializePartitionParams', () => {
     );
   });
 
+  it('keeps the narrower range error for 0 and 1001', () => {
+    assert.throws(
+      () => serializePartitionParams(1, 1, 0),
+      { name: 'Error', message: 'Topic partition_count must be between 1 and 1000' }
+    );
+    assert.throws(
+      () => serializePartitionParams(1, 1, 1001),
+      { name: 'Error', message: 'Topic partition_count must be between 1 and 1000' }
+    );
+  });
+
+  for (const invalid of [Number.NaN, 1.9, 2.5]) {
+    it(`throws RangeError for non-integer partition count ${invalid}`, () => {
+      assert.throws(
+        () => serializePartitionParams(1, 1, invalid),
+        RangeError
+      );
+    });
+  }
+
 });
