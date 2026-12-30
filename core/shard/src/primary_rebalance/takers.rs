@@ -314,6 +314,23 @@ where
         let _: Option<Grant> = grants.insert(namespace, grant);
     }
 
+    /// A grant of the coordinator arrives for the partition of `namespace`,
+    /// as from a round whose probes the simulation skips. Returns whether the
+    /// partition took the grant.
+    #[cfg(feature = "simulator")]
+    pub fn receive_primary_transfer_grant(
+        &self,
+        namespace: IggyNamespace,
+        request: PreparedPrimaryTransfer,
+    ) -> bool {
+        self.on_granted_transfer(namespace, request);
+        self.primary_handoff
+            .granted
+            .borrow()
+            .grants
+            .contains_key(&namespace)
+    }
+
     /// Start the drain of each grant whose target and a view change quorum
     /// took the partition, as far as the limits on primary transfers admit,
     /// and forget the grants that expired, whose partition changed hands or
