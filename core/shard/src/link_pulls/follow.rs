@@ -40,8 +40,12 @@ pub enum PullState {
     /// tail that the shadow holds. Nothing is pulled until the origin's log
     /// passes the shadow's end again.
     OriginLostTail,
-    /// The origin's partition is another history than the one adopted. The
-    /// link never pulls into this shadow partition again.
+    /// The origin fenced the last read: the partition it holds is another
+    /// incarnation than the one the read named. Either the topic was created
+    /// again, or the origin node that served the read does not know its
+    /// create yet. The link reads again after the backoff, asking that node
+    /// for the route last, and the next read the origin answers ends the
+    /// state.
     Fenced,
 }
 
@@ -86,6 +90,11 @@ pub struct Handover {
     pub batch: FetchedBatch,
     /// Whether the shadow must skip missing offsets before this batch.
     pub gap: HandoverGap,
+    /// The ranges of the gap before the batch, to count once the batch
+    /// commits: only then does the shadow skip them. A batch that does not
+    /// commit counts none, and the read that brings it again carries them
+    /// again. Empty for a batch of the origin's bucket.
+    pub skips: Vec<Skip>,
 }
 
 /// When the partition is read next.
@@ -100,7 +109,7 @@ pub enum NextRead {
     /// At once, a read of the last offset the shadow holds, alone in its
     /// request and without a wait, see [`Probed`].
     Probe,
-    /// Never: the partition is fenced.
+    /// Never: the shadow partition takes no linked batch.
     Never,
 }
 
@@ -119,11 +128,14 @@ pub enum AfterHandover {
 /// What the origin answered to the probe of the last offset a shadow holds.
 ///
 /// A probe is a poll, whose reply always names the last offset the
-/// partition holds, also when it returns no message. A fetch leaves out the
-/// section of a partition it read nothing of, the same for one that holds
-/// nothing there as for one that cannot serve yet. So a probe tells a lost
-/// tail apart from a refusal for now: the origin's answer proves the one,
-/// and any refusal is an error of the read.
+/// partition holds, also when it returns no message. A fetch of several
+/// chained reads leaves out the section of a partition it read nothing of,
+/// the same for one that holds nothing at the start as for one whose read
+/// did not run, as when the messages of another partition ended the wait
+/// or the read before it in its chain did not answer in time, see
+/// [`LinkError::NotRead`]. So a probe tells a lost tail apart from a read
+/// that did not run: the origin's answer proves the one, and any refusal is
+/// an error of the read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probed {
     /// The last offset the origin's partition holds.
@@ -135,12 +147,23 @@ pub struct Probed {
 /// Offsets the shadow will never hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Skip {
+    /// The first skipped offset.
     pub from: u64,
     /// The offset after the last skipped one.
     pub to: u64,
+    /// Why the origin does not hand them over.
     pub reason: SkipReason,
 }
 
+impl Skip {
+    /// How many offsets it skips.
+    #[must_use]
+    pub const fn offsets(&self) -> u64 {
+        self.to - self.from
+    }
+}
+
+/// Why the shadow skips offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     /// The origin no longer holds them: a read from `from` came back
@@ -154,12 +177,18 @@ pub enum SkipReason {
 /// What [`PartitionFollow::on_fetched`] decided.
 #[derive(Debug)]
 pub struct Step {
+    /// The batches to append, each with the skips before it.
     pub handovers: Vec<Handover>,
-    /// Ranges skipped in the middle of the shadow's log, to report.
-    pub skips: Vec<Skip>,
     /// The offset an empty shadow starts at, when the origin no longer holds
     /// its first offsets. Not a skip: the shadow never held anything.
     pub starts_at: Option<u64>,
+    /// The ranges the origin proved gone that no step of this pull proved
+    /// before, to log now. A view change can lose the reply of the commit
+    /// that counts a skip, and the next primary reads on past it, so the
+    /// proof is the one point that always sees the range. A range that the
+    /// origin proves again, as after the batch past it did not commit, is
+    /// logged once only.
+    pub proven: Vec<Skip>,
     pub next: NextRead,
 }
 
@@ -167,25 +196,32 @@ impl Step {
     const fn without_batches(next: NextRead) -> Self {
         Self {
             handovers: Vec::new(),
-            skips: Vec::new(),
             starts_at: None,
+            proven: Vec::new(),
             next,
         }
     }
 
-    /// The offsets of [`Self::skips`].
+    /// The offsets that the handovers skip once they commit.
+    #[cfg(test)]
     #[must_use]
     pub fn skipped(&self) -> u64 {
-        self.skips.iter().map(|skip| skip.to - skip.from).sum()
+        self.handovers
+            .iter()
+            .flat_map(|handover| &handover.skips)
+            .map(Skip::offsets)
+            .sum()
     }
 }
 
 /// Offsets from `from` that the origin proved it no longer holds, up to
 /// `to`. It stands while the shadow's next offset is `from`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProvenGap {
     from: u64,
     to: u64,
+    /// Its ranges, which the batch after the gap carries.
+    skips: Vec<Skip>,
 }
 
 /// The pull of one linked shadow partition.
@@ -209,6 +245,12 @@ pub struct PartitionFollow {
     /// scheduled, so the next read waits.
     deferred: bool,
     origin_end: Option<u64>,
+    /// The end of the last range in [`Step::proven`]. While this replica
+    /// leads the partition, a batch that rolls back moves the log's end
+    /// back, and the origin then proves the same ranges again, which stay
+    /// logged. A pull that stops leading the partition starts again with a
+    /// new follow.
+    logged_to: u64,
 }
 
 impl PartitionFollow {
@@ -222,6 +264,7 @@ impl PartitionFollow {
             denials: 0,
             deferred: false,
             origin_end: None,
+            logged_to: 0,
         }
     }
 
@@ -344,8 +387,18 @@ impl PartitionFollow {
             return Step::without_batches(NextRead::Now);
         }
         self.failures = 0;
-        let at_log_end = requested == shadow_next && self.assembler.held().is_none();
-        if waited && at_log_end && shadow_next > 0 {
+        // A read that waited out its wait and brought nothing may have
+        // started past a tail the origin lost, though `waited` says only
+        // that no partition of the fetch came back with messages. The rest of
+        // a cut batch exists once its first piece came, so a read for it that
+        // brings nothing hints at a lost tail: the piece is dropped, and the
+        // next read starts at the shadow's end again. The probe of the
+        // shadow's last offset decides whether the origin lost it.
+        let held_piece = self.assembler.held().is_some();
+        if waited && held_piece {
+            let _: Option<FetchedBatch> = self.assembler.reset();
+        }
+        if waited && (held_piece || requested == shadow_next) && shadow_next > 0 {
             // The origin answers a read past its end as it answers a read at
             // its end, with nothing, so a lost tail looks like a quiet
             // partition until the shadow's last offset is read.
@@ -433,12 +486,16 @@ impl PartitionFollow {
 
     fn on_failed(&mut self, error: &LinkError) -> Step {
         let _: Option<FetchedBatch> = self.assembler.reset();
+        let next = self.on_link_failed();
+        // Any failed read backs off and reads again, a fence included. An
+        // origin node whose metadata still lags the create of a recreated
+        // topic fences a read of the new incarnation, though its history is
+        // only behind, not gone, so one fence cannot stop the pull for good.
+        // The scan stops the pull once the origin drops the member.
         if matches!(error, LinkError::Fenced) {
-            self.gap = None;
             self.state = Some(PullState::Fenced);
-            return Step::without_batches(NextRead::Never);
         }
-        Step::without_batches(self.on_link_failed())
+        Step::without_batches(next)
     }
 
     /// A record failed its checksums. A partition refuses such a batch, so
@@ -455,15 +512,14 @@ impl PartitionFollow {
         NextRead::AfterPause
     }
 
-    const fn resume_at(&mut self, shadow_next: u64) -> u64 {
-        match self.gap {
-            Some(gap) if gap.from == shadow_next => gap.to,
-            Some(_) => {
-                self.gap = None;
-                shadow_next
+    fn resume_at(&mut self, shadow_next: u64) -> u64 {
+        if let Some(gap) = &self.gap {
+            if gap.from == shadow_next {
+                return gap.to;
             }
-            None => shadow_next,
+            self.gap = None;
         }
+        shadow_next
     }
 
     /// Turn the records of `fetched` into the whole batches that continue
@@ -494,7 +550,12 @@ impl PartitionFollow {
         }
         let mut skips = Skips {
             reported_to,
+            logged_to: self.logged_to,
             empty_log: shadow_next == 0,
+            pending: self
+                .gap
+                .as_ref()
+                .map_or_else(Vec::new, |gap| gap.skips.clone()),
             step: Step::without_batches(NextRead::Now),
         };
         let mut log_next = shadow_next;
@@ -536,8 +597,7 @@ impl PartitionFollow {
             } else {
                 HandoverGap::Next
             };
-            skips.step.handovers.push(Handover { batch, gap });
-            skips.empty_log = false;
+            skips.hand_over(batch, gap);
             log_next = end;
             cursor = end;
         }
@@ -546,20 +606,36 @@ impl PartitionFollow {
             skips.report(cursor, proven_to, SkipReason::Gone);
             cursor = proven_to;
         }
-        self.gap = (cursor > log_next).then_some(ProvenGap {
-            from: log_next,
-            to: cursor,
-        });
+        self.logged_to = skips.logged_to;
+        // A gap that the origin proved stays remembered while the shadow's
+        // next offset is its `from`, see `resume_at`, so the next read starts
+        // past it and the batch after it carries its skips. A gap after the
+        // last handover replaces the one this step resumed past, which
+        // otherwise stays while its batch does not commit.
+        if cursor > log_next {
+            self.gap = Some(ProvenGap {
+                from: log_next,
+                to: cursor,
+                skips: skips.pending,
+            });
+        }
         skips.step
     }
 }
 
-/// The skips of one step, each offset reported once across steps.
+/// The skips of one step. Each range is proven once while its gap stands,
+/// and goes with the batch after it.
 struct Skips {
-    /// Offsets below it were reported by an earlier step.
+    /// Offsets below it need no report: the shadow holds them, `pending`
+    /// has them, or an empty shadow starts past them.
     reported_to: u64,
+    /// Offsets below it were logged, see [`Step::proven`].
+    logged_to: u64,
     /// The shadow holds nothing and no batch was handed over yet.
     empty_log: bool,
+    /// The skips since the last handover, starting with those of the gap
+    /// the step resumed past.
+    pending: Vec<Skip>,
     step: Step,
 }
 
@@ -572,9 +648,27 @@ impl Skips {
         self.reported_to = to;
         if self.empty_log {
             self.step.starts_at = Some(to);
-        } else {
-            self.step.skips.push(Skip { from, to, reason });
+            return;
         }
+        self.pending.push(Skip { from, to, reason });
+        let unlogged = from.max(self.logged_to);
+        if unlogged < to {
+            self.step.proven.push(Skip {
+                from: unlogged,
+                to,
+                reason,
+            });
+            self.logged_to = to;
+        }
+    }
+
+    fn hand_over(&mut self, batch: FetchedBatch, gap: HandoverGap) {
+        self.step.handovers.push(Handover {
+            batch,
+            gap,
+            skips: std::mem::take(&mut self.pending),
+        });
+        self.empty_log = false;
     }
 }
 

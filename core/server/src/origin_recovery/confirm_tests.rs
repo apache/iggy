@@ -55,6 +55,7 @@ fn recovery(accept_link_loss: bool) -> OriginRecovery {
         adopt_unproven: false,
         accept_link_loss,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     }
 }
 
@@ -96,6 +97,7 @@ fn target(prefix: ObjectPrefix) -> TailTarget {
             partition_id: u32::try_from(prefix.partition_id).unwrap(),
         },
         store_end: 0,
+        walk_stopped: false,
     }
 }
 

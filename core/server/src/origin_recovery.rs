@@ -65,6 +65,7 @@
 //! attempt staged before the record, so the store does not change hands
 //! without it.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -99,9 +100,9 @@ use metadata::stm::shadow::{
 use metadata::stm::stream::StreamsInner;
 use partitions::{
     DropReason, FreshScan, LeftReason, LinkRecoveryPlan, PartitionRecovery, RecoveryPlanError,
-    SkipReason, StopReason, StoreWalk, StoredRecoveryPlan, TailPageWriter, list_topic_keys,
-    plan_partition, read_claim, read_own_positions, scan_fresh_objects, take_leftover_segments,
-    walk_stored_segments,
+    SkipReason, StopReason, StoreWalk, StoredRecoveryPlan, TailPage, TailPageWriter,
+    list_topic_keys, plan_partition, read_claim, read_own_positions, scan_fresh_objects,
+    take_leftover_segments, walk_stored_segments,
 };
 use serde::{Deserialize, Serialize};
 use shard::peer_links::PeerLinks;
@@ -110,8 +111,8 @@ use tracing::{info, warn};
 
 use crate::shell::ServerShard;
 use link_tail::{
-    AskedAgain, Confirmation, FenceRenewal, PeerAnswer, ProbeOutcome, PullError, TailChoice,
-    TailTarget,
+    AskedAgain, BrokenCopies, Confirmation, FenceRenewal, PeerAnswer, ProbeOutcome, PullError,
+    TailChoice, TailTarget,
 };
 
 #[cfg(test)]
@@ -142,11 +143,13 @@ pub struct OriginRecovery {
     retired_cluster_uid: u128,
     /// Whether to take the batches no proof names.
     adopt_unproven: bool,
-    /// Whether to restart a `geo_link` partition at the store's end when no
-    /// linked peer answers.
+    /// Whether to go on with a `geo_link` partition without what a linked
+    /// peer holds when it gives no answer or no whole copy.
     accept_link_loss: bool,
     /// `[geo] origin`, which the retired cluster's topic objects must name.
     origin: String,
+    /// Where the pulls of earlier attempts found a peer's copy broken.
+    broken_copies: RefCell<BrokenCopies>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -166,7 +169,11 @@ pub enum OriginRecoveryError {
          take ({peers}). Only the shadow topics of the peers hold what it committed past the \
          store's sealed segments, and a partition that restarts below what a shadow holds \
          writes other messages at offsets that shadow took, so the recovery waits until every \
-         peer answers. Set [geo] recover_accept_link_loss to go on without what those peers hold"
+         peer answers. A peer whose copy breaks holds it back only while that copy goes on past \
+         the longest whole tail of the others. After a walk of the store that stopped before a \
+         segment it still lists, a shadow that holds nothing past the segments the walk took \
+         counts as no answer, since its peer may still take the rest from the store. Set [geo] \
+         recover_accept_link_loss to go on without what those peers hold"
     )]
     LinkTailUnavailable { prefix: ObjectPrefix, peers: String },
     #[error(
@@ -409,6 +416,7 @@ impl OriginRecovery {
             adopt_unproven: geo.recover_unproven,
             accept_link_loss: geo.recover_accept_link_loss,
             origin: geo.origin.clone(),
+            broken_copies: RefCell::default(),
         })
     }
 
@@ -752,6 +760,9 @@ impl OriginRecovery {
                         partition_id: partition,
                     },
                     store_end: cutover,
+                    // The won record fixed the cutover, so a shadow that
+                    // ends there holds nothing past what the recovery took.
+                    walk_stopped: false,
                 };
                 pinned.push((prefix, cutover, target, origins.clone()));
             }
@@ -1195,7 +1206,8 @@ impl OriginRecovery {
     /// `topic` above the trim point of its manifest, and ask each of
     /// `origins` what its shadow holds past them, or past the trim point when
     /// retention removed every segment. A peer without link settings gives
-    /// no answer.
+    /// no answer. A peer whose copy the pull of an earlier attempt found
+    /// broken holds a gap, see [`BrokenCopies`].
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailUnavailable`] while a peer may hold
@@ -1232,6 +1244,7 @@ impl OriginRecovery {
                 partition_id,
             },
             store_end,
+            walk_stopped: walk.stopped_at.is_some(),
         };
         let mut peers = Vec::with_capacity(origins.len());
         for origin in origins {
@@ -1241,6 +1254,12 @@ impl OriginRecovery {
                 }
                 None => ask_peer((links, layout), origin, &target).await.answer,
             };
+            let answer = self.broken_copies.borrow_mut().judge(
+                (prefix, origin),
+                store_end,
+                answer,
+                Instant::now(),
+            );
             peers.push((origin.clone(), answer));
         }
         let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
@@ -1263,7 +1282,11 @@ impl OriginRecovery {
     /// Take the tail that `probed` chose, stored in pages of this attempt,
     /// and store the plan of its partition. A plan that an earlier attempt
     /// stored of the same segments up to the same cutover holds that tail
-    /// already. The pages of a plan this one replaces are deleted.
+    /// already. The pages of a plan this one replaces are deleted. A peer
+    /// whose copy breaks past what its probe read is judged again as one
+    /// that holds a gap, and the tail is chosen again, or the recovery
+    /// waits with [`OriginRecoveryError::LinkTailUnavailable`]. The break
+    /// stays known to the attempts after this one, see [`BrokenCopies`].
     async fn take_linked<S: ObjectStore>(
         &self,
         (store, layout): (&S, &KeyLayout),
@@ -1275,89 +1298,106 @@ impl OriginRecovery {
             prefix,
             walk,
             target,
-            peers,
-            choice,
+            mut peers,
+            mut choice,
         } = probed;
         let retired = self.retired_cluster_uid;
-        let (source, link_loss_accepted) = match choice {
-            TailChoice::Pull {
-                peer,
-                end,
-                loss_accepted,
-            } => (Some((peer, end)), loss_accepted),
-            TailChoice::Nothing => (None, false),
-            TailChoice::AcceptLoss => (None, true),
-            TailChoice::Wait => unreachable!("a probe that waits plans nothing"),
-        };
-        let cutover = source.map_or(target.store_end, |(_, end)| end);
-        let stored =
+        let mut stored =
             stored_link_plan((store, layout), (successor_cluster_uid, retired), &prefix).await?;
-        let tail_from = source.map(|(peer, _)| peers[peer].0.clone());
-        let plan = match stored {
-            Some(plan)
-                if plan.trim_point == walk.trim_point
+        loop {
+            let (source, link_loss_accepted) = match choice {
+                TailChoice::Pull {
+                    peer,
+                    end,
+                    loss_accepted,
+                } => (Some((peer, end)), loss_accepted),
+                TailChoice::Nothing => (None, false),
+                TailChoice::AcceptLoss => (None, true),
+                TailChoice::Wait => unreachable!("a probe that waits plans nothing"),
+            };
+            let cutover = source.map_or(target.store_end, |(_, end)| end);
+            let tail_from = source.map(|(peer, _)| peers[peer].0.clone());
+            if let Some(plan) = stored.take_if(|plan| {
+                plan.trim_point == walk.trim_point
                     && plan.segments == walk.segments
-                    && plan.cutover() == cutover =>
-            {
-                plan
+                    && plan.cutover() == cutover
+            }) {
+                return Ok(LinkedRecovery {
+                    plan,
+                    walk,
+                    target,
+                    peers,
+                    tail_from,
+                    link_loss_accepted,
+                });
             }
-            stale => {
-                let attempt = rand::random::<u128>();
-                let tail = match source {
-                    Some((peer, end)) => {
-                        let (origin, answer) = &peers[peer];
-                        let Some((_, shadow)) = answer.tail() else {
-                            unreachable!("a tail comes only from a peer that holds one");
-                        };
-                        let pages = TailPageWriter::new(
-                            (successor_cluster_uid, attempt),
-                            prefix,
-                            target.store_end,
-                        );
-                        link_tail::pull(
-                            (links, renewal),
-                            (origin, &target),
-                            (end, shadow),
-                            (store, layout),
-                            pages,
-                        )
-                        .await
-                        .map_err(|error| match error {
-                            PullError::Peer(reason) => {
-                                OriginRecoveryError::LinkPlan { prefix, reason }
+            let attempt = rand::random::<u128>();
+            let tail = match source {
+                Some((peer, end)) => {
+                    let pages = TailPageWriter::new(
+                        (successor_cluster_uid, attempt),
+                        prefix,
+                        target.store_end,
+                    );
+                    match pull_from(
+                        (links, &mut *renewal),
+                        &peers[peer],
+                        (&target, end),
+                        (store, layout),
+                        pages,
+                    )
+                    .await
+                    {
+                        Ok(tail) => tail,
+                        Err(PullError::Break { first }) => {
+                            self.note_break(prefix, &peers[peer], (target.store_end, first));
+                            choice = link_tail::choose_after_break(
+                                &mut peers,
+                                (peer, first, end),
+                                target.store_end,
+                                self.accept_link_loss,
+                            );
+                            if choice == TailChoice::Wait {
+                                return Err(OriginRecoveryError::LinkTailUnavailable {
+                                    prefix,
+                                    peers: describe_peers(&peers),
+                                });
                             }
-                            PullError::Store(error) => OriginRecoveryError::Store(error),
-                        })?
+                            continue;
+                        }
+                        Err(PullError::Peer(reason)) => {
+                            return Err(OriginRecoveryError::LinkPlan { prefix, reason });
+                        }
+                        Err(PullError::Store(error)) => return Err(error.into()),
                     }
-                    None => Vec::new(),
-                };
-                let plan = LinkRecoveryPlan {
-                    retired_cluster_uid: retired,
-                    attempt,
-                    prefix,
-                    trim_point: walk.trim_point,
-                    segments: walk.segments.clone(),
-                    tail,
-                };
-                if plan.holds_anything() {
-                    plan.store(store, layout, successor_cluster_uid).await?;
-                } else if stale.is_some() {
-                    delete_plan(store, layout, successor_cluster_uid, &prefix).await?;
                 }
-                if let Some(stale) = stale {
-                    delete_tail_pages(store, layout, successor_cluster_uid, &stale).await;
-                }
-                plan
+                None => Vec::new(),
+            };
+            let plan = LinkRecoveryPlan {
+                retired_cluster_uid: retired,
+                attempt,
+                prefix,
+                trim_point: walk.trim_point,
+                segments: walk.segments.clone(),
+                tail,
+            };
+            if plan.holds_anything() {
+                plan.store(store, layout, successor_cluster_uid).await?;
+            } else if stored.is_some() {
+                delete_plan(store, layout, successor_cluster_uid, &prefix).await?;
             }
-        };
-        Ok(LinkedRecovery {
-            plan,
-            walk,
-            target,
-            peers,
-            tail_from,
-            link_loss_accepted,
-        })
+            if let Some(stale) = stored {
+                delete_tail_pages(store, layout, successor_cluster_uid, &stale).await;
+            }
+            return Ok(LinkedRecovery {
+                plan,
+                walk,
+                target,
+                peers,
+                tail_from,
+                link_loss_accepted,
+            });
+        }
     }
 
     /// Ask each peer of every partition of `linked` again, through `ask`,
@@ -1469,6 +1509,24 @@ impl OriginRecovery {
             })
         }
     }
+
+    /// The pull of the tail of `prefix` from `store_end` found the copy of
+    /// `peer`, an origin and the answer of its probe, broken at `first`.
+    fn note_break(
+        &self,
+        prefix: ObjectPrefix,
+        (origin, answer): &(String, PeerAnswer),
+        (store_end, first): (u64, u64),
+    ) {
+        if let Some((_, shadow)) = answer.tail() {
+            self.broken_copies.borrow_mut().note(
+                (prefix, origin),
+                shadow,
+                (store_end, first),
+                Instant::now(),
+            );
+        }
+    }
 }
 
 /// Ask the peer `origin` where its shadow of `target` ends. A peer that the
@@ -1566,6 +1624,28 @@ fn asked_again_in_time(took: Duration) -> Result<(), OriginRecoveryError> {
     } else {
         Ok(())
     }
+}
+
+/// [`link_tail::pull`] of the tail of `target` up to `end` from `peer`, an
+/// origin and the answer of its probe, with `renewal` kept before each read.
+async fn pull_from<S: ObjectStore>(
+    (links, renewal): (&PeerLinks, &mut FenceRenewal),
+    (origin, answer): &(String, PeerAnswer),
+    (target, end): (&TailTarget, u64),
+    (store, layout): (&S, &KeyLayout),
+    pages: TailPageWriter,
+) -> Result<Vec<TailPage>, PullError> {
+    let Some((_, shadow)) = answer.tail() else {
+        unreachable!("a tail comes only from a peer that holds one");
+    };
+    link_tail::pull(
+        (links, renewal),
+        (origin, target),
+        (end, shadow),
+        (store, layout),
+        pages,
+    )
+    .await
 }
 
 /// The `geo_link` plan of `prefix` that an earlier attempt stored, `None`
@@ -1710,7 +1790,7 @@ impl LinkedPartitionReport {
                     reason: match answer {
                         PeerAnswer::Holds { .. } => None,
                         PeerAnswer::Gap { first, .. } => Some(format!(
-                            "its shadow goes on at {first}, above the store's end"
+                            "its shadow's copy breaks at {first} and gives no tail"
                         )),
                         PeerAnswer::HoldsAtLeast { reason, .. } | PeerAnswer::NoAnswer(reason) => {
                             Some(reason.clone())
@@ -1749,7 +1829,9 @@ fn describe_peers(peers: &[(String, PeerAnswer)]) -> String {
                 format!("{origin}: holds up to {end} at least, {reason}")
             }
             PeerAnswer::Gap { first, end } => {
-                format!("{origin}: holds {first}..{end}, above the store's end")
+                format!(
+                    "{origin}: holds up to {end}, but its copy breaks at {first} and gives no tail"
+                )
             }
         })
         .collect::<Vec<_>>()

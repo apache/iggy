@@ -285,6 +285,7 @@ fn given_a_won_record_that_pins_a_topic_without_an_object_when_reading_the_topic
         adopt_unproven: false,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let both = record(vec![
         cutover(1, 1, 9, 0),
@@ -445,6 +446,7 @@ fn given_partitions_of_both_modes_when_reporting_should_flag_geo_tiered_ones_and
         adopt_unproven: false,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let cases = [
         (3, TopicGeoMode::Geo, Some(false)),
