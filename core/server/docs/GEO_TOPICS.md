@@ -1457,7 +1457,9 @@ long-term segment holds yet pass `long_term_backlog_limit`, its sends are slowed
 to 250 ms before the shard takes it. A `geo` partition is never refused for it. A `geo_tiered`
 partition keeps those messages on its local disk until the rewrite publishes them, so past twice
 the limit its sends are answered with 58 until the rewrite catches up, for example once the
-bucket answers again.
+bucket answers again. A send that waits for its delay is checked again when the wait ends: past
+twice the limit it is answered with 58, and so is every later send of its partition that waits
+behind it, so none commits ahead of the one sent again.
 
 A send to a shadow topic returns `ShadowStreamReadOnly` (1021). No SDK retries it, since a
 shadow topic never takes a send.

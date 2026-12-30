@@ -158,6 +158,13 @@ final class PollPayloads {
                 Unpooled.buffer(topic.length + Integer.BYTES).writeBytes(topic).writeIntLE((int) partition));
     }
 
+    /** Writes {@code partition} at {@code offset} of {@code target}, as {@link #target(byte[], long)} encodes it. */
+    static void writePartition(byte[] target, int offset, long partition) {
+        for (int index = 0; index < Integer.BYTES; index++) {
+            target[offset + index] = (byte) (partition >>> (Byte.SIZE * index));
+        }
+    }
+
     static List<List<Long>> groupByPrimary(List<Long> partitions, Map<Long, PollRouter.Route> routes) {
         Map<ConnectionInfo, List<Long>> byPrimary = new LinkedHashMap<>();
         for (long partition : partitions) {

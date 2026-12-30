@@ -123,8 +123,17 @@ pub struct IggyClient {
 #[php_impl]
 impl IggyClient {
     /// Constructs a new `IggyClient` from a TCP server address.
+    ///
+    /// `$client_rack` names the rack, or zone, of the client. A partition reader and a consumer
+    /// without a group then read from an in-sync replica in this rack, unless they store offsets
+    /// on read or start from a stored one, and balanced sends prefer the partitions whose primary
+    /// is in it. The rack needs the `read_topic` permission to list the in-sync replicas.
     #[php(constructor)]
-    pub fn __construct(conn: Option<String>, pending_operations: Option<&Zval>) -> PhpResult<Self> {
+    pub fn __construct(
+        conn: Option<String>,
+        pending_operations: Option<&Zval>,
+        client_rack: Option<String>,
+    ) -> PhpResult<Self> {
         let pending_operations = pending_operations
             .filter(|value| !value.is_null())
             .map(|value| {
@@ -138,14 +147,16 @@ impl IggyClient {
         let server_address = conn
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "127.0.0.1:8090".to_string());
-        let client = IggyClientBuilder::new()
+        let mut builder = IggyClientBuilder::new()
             .with_tcp()
             .with_server_address(server_address)
             .with_pending_operations(
                 pending_operations.map_or_else(Default::default, |limits| limits.inner),
-            )
-            .build()
-            .map_err(to_php_exception)?;
+            );
+        if let Some(client_rack) = client_rack {
+            builder = builder.with_client_rack(client_rack);
+        }
+        let client = builder.build().map_err(to_php_exception)?;
 
         Ok(Self {
             inner: Arc::new(client),
