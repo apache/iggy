@@ -1,6 +1,6 @@
 - Feature Name: `schema_registry`
 - Start Date: 2026-11-18
-- RFC PR: Local draft
+- RFC PR: [apache/iggy#5261](https://github.com/apache/iggy/pull/5261)
 - Discussion: [apache/iggy#0000](https://github.com/apache/iggy/discussions/0000)
 - Iggy Issue: [apache/iggy#0000](https://github.com/apache/iggy/issues/0000)
 
@@ -75,9 +75,9 @@ The Rust SDK uses [binary commands](#binary-registry-commands) on its existing c
 
 Each subject carries a compatibility rule. The default rule is `BACKWARD`, which means consumers using the new schema must still read data written with the previous one. Subjects can choose another rule, and a global default covers subjects without an override. A failed registration stores nothing.
 
-By default, resubmitting a Protobuf schema with only a comment change returns the same id and version. A subject configured for strict text matching can record a new version with that same id. Check this behavior before migrating a client that uses registration to track text changes.
+In the diagram, billing uses the default of `USD` when it reads an older order without `currency`. If the team adds `currency` without a default, the new reader cannot read those orders. Under `BACKWARD`, the registry rejects the change with HTTP 409 and returns an `error_code` and a `message` explaining the incompatibility. The team can test the change without registering it and request details with `verbose=true`.
 
-Suppose the team adds a required Avro `currency` field without a default. Yesterday's orders have no value for it. Under `BACKWARD`, registration returns HTTP 409 with an `error_code` and a `message` explaining the incompatibility. The team can test the change without registering it and request details with `verbose=true`.
+By default, resubmitting a Protobuf schema with only a comment change returns the same ID and version. A subject configured for strict text matching can record a new version with that same ID. Check this behavior before migrating a client that uses registration to track text changes.
 
 ### Topic rebinding and replay
 
@@ -85,9 +85,9 @@ Suppose the team adds a required Avro `currency` field without a default. Yester
 
 A topic can switch to a new subject for future writes while retaining messages written under the previous subject.
 
-In the orders example, the topic is initially bound to `orders-value`. By default, Iggy checks that each schema ID belongs to that subject. The owner can also set `schema_validation` to `payload` to check that each value decodes. One invalid message rejects the batch.
+For this example, checkout uses a native Iggy client to write to `orders`. The topic is initially bound to `orders-value`. By default, Iggy checks that each schema ID belongs to that subject. The owner can also set `schema_validation` to `payload` to check that each value decodes. One invalid message rejects the batch.
 
-Suppose the owner switches to `purchases-value` while `orders-value` still has only version 1. The old subject has only schema ID `42`. The new subject has only schema ID `81`.
+Suppose the owner switches to `purchases-value` while `orders-value` still has only version 1. The old subject has only schema ID `42`. The new subject has only schema ID `81`. A Kafka client using `TopicNameStrategy` would still look for `orders-value` because the topic name has not changed.
 
 | Topic state | Ids accepted for new writes in this example | What a reader with an empty cache can fetch |
 | --- | --- | --- |
@@ -95,7 +95,9 @@ Suppose the owner switches to `purchases-value` while `orders-value` still has o
 | After the change, with old orders still present | 81 | Both writers and their pinned imports once both occur in the log |
 | After the last old order expires | 81 | The topic no longer needs to protect 42 once Iggy can prove it is unused |
 
-The change controls new writes. A reader with permission to replay the topic can still decode the earlier orders. Revoking that permission still stops new lookups through the topic. A schema id alone grants no access. A manager can soft-delete an unused version. Permanent deletion waits for [proof that it is safe](#soft-and-permanent-deletion).
+The new binding controls future writes. Authorized readers can still fetch the writer schemas and pinned imports for retained orders. Whether billing can decode those orders with its current schema depends on compatibility with each writer schema.
+
+Revoking replay permission blocks further lookups through the topic. A schema ID alone grants no access. A manager can soft-delete an unused version. Permanent deletion waits for [proof that it is safe](#soft-and-permanent-deletion).
 
 ### Message bytes
 
@@ -118,7 +120,9 @@ On produce, the gateway removes the five-byte prefix. On fetch, it reconstructs 
 
 A subject owns a numbered history and a compatibility setting. A version stores its submitted text, schema id, resolved references, commit position and deletion state. A global id identifies one immutable writer schema. Equivalent schemas can share an id across subjects. Import can preserve multiple ids for the same schema. Caches must distinguish registries because the same number can mean different things elsewhere.
 
-A reference pins a name, subject, version and resolved id. For example, `order.proto` can import `common/money.proto` from version 3 of `payments-types`. Version 4 does not change that order. Resolve all imports before registration. Reject missing versions, conflicting definitions, ambiguous pins and cycles between registered files. Recursion inside a schema follows the format's own rules. Bundled Protobuf well-known types apply only when the request supplies no explicit pin.
+A reference pins a name, subject, version and resolved id. For example, `order.proto` can import `common/money.proto` from version 3 of `payments-types`. When `payments-types` version 4 is registered, `order.proto` still uses version 3.
+
+Resolve all imports before registration. Reject missing versions, conflicting definitions, ambiguous pins and cycles between registered files. Recursion inside a schema follows the format's own rules. Bundled Protobuf well-known types apply only when the request supplies no explicit pin.
 
 Use a fingerprint to find candidates, then compare the schema type, canonicalization version, canonical bytes and sorted resolved pins before sharing an id. Preserve existing ids across algorithm upgrades. If an upgrade yields conflicting identities, fail the lookup explicitly.
 
