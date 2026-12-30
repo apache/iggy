@@ -1785,9 +1785,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                         %error,
                         "the origin refuses to store the position of the linked shadow partition: \
                          its partition is another incarnation than the one that the link pulls, \
-                         as after the topic was deleted and created again there. The link \
-                         stores the position less often, and the read that the origin fences \
-                         next ends the pull of the partition"
+                         as after the topic was deleted and created again there, or the origin \
+                         node does not know the topic's create yet. The link stores the position \
+                         less often, and the pull of the partition stops once the listing of the \
+                         peer detaches the old shadow topic"
                     );
                 } else if is_refused_generation(&error) {
                     warn!(
@@ -1904,8 +1905,9 @@ impl<L: LinkedLogs> TopicPull<L> {
                     %error,
                     "the origin refuses to create the link group: its topic of that id is another \
                      incarnation than the one that the link pulls, as after the topic was \
-                     deleted and created again there. The link stores the positions less often, \
-                     and the read that the origin fences next ends the pull of the topic"
+                     deleted and created again there, or the origin node does not know the \
+                     topic's create yet. The link stores the positions less often, and the pull \
+                     of the topic stops once the listing of the peer detaches the old shadow topic"
                 );
             } else {
                 warn!(

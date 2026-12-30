@@ -203,14 +203,15 @@ fn given_a_cut_batch_whose_rest_the_origin_removed_when_the_read_comes_back_empt
     let step = read(&mut follow, 10, reply(Vec::new(), 13, 14));
 
     assert_eq!(spans(&step), []);
-    assert_eq!(step.skips, []);
+    assert_eq!(step.proven, []);
     assert_eq!(step.next, NextRead::Now);
     assert_eq!(follow.fetch_from(10), 10);
 
     let step = read(&mut follow, 10, reply(Vec::new(), 13, 14));
 
     assert_eq!(spans(&step), []);
-    let skip = step.skips[0];
+    assert_eq!(step.skipped(), 0, "no batch skips the gap yet");
+    let skip = step.proven[0];
     assert_eq!(
         (skip.from, skip.to, skip.reason),
         (10, 14, SkipReason::Gone)
@@ -231,7 +232,7 @@ fn given_a_cut_batch_prefix_when_a_restored_origin_ends_with_it_should_read_agai
     let step = read(&mut follow, 10, reply(Vec::new(), 11, 12));
 
     assert_eq!(spans(&step), []);
-    assert_eq!(step.skips, []);
+    assert_eq!(step.proven, []);
     assert_eq!(step.next, NextRead::Now);
     assert_eq!(follow.fetch_from(10), 10);
 
@@ -400,14 +401,13 @@ fn given_an_empty_shadow_whose_origin_held_nothing_when_the_origin_then_starts_a
 
     assert_eq!(spans(&step), [(66, 71, HandoverGap::AfterGap { from: 0 })]);
     assert_eq!(step.starts_at, None);
-    assert_eq!(
-        step.skips,
-        [Skip {
-            from: 0,
-            to: 66,
-            reason: SkipReason::Gone,
-        }]
-    );
+    let gone = Skip {
+        from: 0,
+        to: 66,
+        reason: SkipReason::Gone,
+    };
+    assert_eq!(carried(&step), [gone]);
+    assert_eq!(step.proven, [gone]);
 }
 
 #[test]
@@ -449,14 +449,13 @@ fn given_an_empty_shadow_that_started_when_a_later_read_proves_more_gone_should_
         [(130, 135, HandoverGap::AfterGap { from: 0 })]
     );
     assert_eq!(step.starts_at, None, "reported once");
-    assert_eq!(
-        step.skips,
-        [Skip {
-            from: 100,
-            to: 130,
-            reason: SkipReason::Gone,
-        }]
-    );
+    let gone = Skip {
+        from: 100,
+        to: 130,
+        reason: SkipReason::Gone,
+    };
+    assert_eq!(carried(&step), [gone]);
+    assert_eq!(step.proven, [gone]);
 }
 
 #[test]
@@ -490,6 +489,14 @@ fn counted(step: &Step, committed: usize) -> u64 {
         .flat_map(|handover| &handover.skips)
         .map(Skip::offsets)
         .sum()
+}
+
+/// The skips that the handovers of `step` carry, to count once they commit.
+fn carried(step: &Step) -> Vec<Skip> {
+    step.handovers
+        .iter()
+        .flat_map(|handover| handover.skips.iter().copied())
+        .collect()
 }
 
 #[test]
@@ -843,14 +850,13 @@ fn given_an_empty_shadow_read_beside_a_busy_partition_when_it_brought_nothing_sh
     let step = read(&mut follow, 0, reply(vec![batch(106, 5)], 110, 111));
 
     assert_eq!(step.starts_at, Some(100));
-    assert_eq!(
-        step.skips,
-        [Skip {
-            from: 100,
-            to: 106,
-            reason: SkipReason::Gone,
-        }]
-    );
+    let gone = Skip {
+        from: 100,
+        to: 106,
+        reason: SkipReason::Gone,
+    };
+    assert_eq!(carried(&step), [gone]);
+    assert_eq!(step.proven, [gone]);
 
     let mut follow = PartitionFollow::new();
     let from = follow.fetch_from(0);
@@ -1183,13 +1189,23 @@ fn given_a_proven_gap_when_the_origin_proves_it_again_after_the_link_failed_shou
 {
     let mut follow = PartitionFollow::new();
     let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
-    assert_eq!(step.skipped(), 30);
+    let gone = Skip {
+        from: 50,
+        to: 80,
+        reason: SkipReason::Gone,
+    };
+    assert_eq!(step.proven, [gone]);
     follow.on_link_failed();
 
     let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
 
     assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
-    assert_eq!(step.skips, [], "each offset is reported once");
+    assert_eq!(step.proven, [], "each range is logged once");
+    assert_eq!(
+        carried(&step),
+        [gone],
+        "the batch past the gap counts it once it commits"
+    );
 }
 
 #[test]
@@ -1232,6 +1248,24 @@ fn given_a_link_that_failed_when_a_busy_sibling_ends_the_next_read_should_probe_
         follow.backoff(min, max),
         backoff,
         "a probe that fails waits as long as the next read after the link failed"
+    );
+}
+
+#[test]
+fn given_a_fenced_read_when_a_busy_sibling_ends_the_next_read_should_probe_the_shadows_last_offset()
+{
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, failed(LinkError::Fenced));
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    let from = follow.fetch_from(10);
+
+    let step = follow.on_not_read(10, from, false);
+
+    assert_eq!(
+        step.next,
+        NextRead::Probe,
+        "a fence backs off like a link failure, so the shadow does not know yet whether the \
+         origin lost its tail"
     );
 }
 
@@ -1631,6 +1665,7 @@ async fn given_a_recovering_linked_partition_when_scanned_should_list_none_and_p
             vec![Handover {
                 batch: batch(0, 1),
                 gap: HandoverGap::Next,
+                skips: Vec::new(),
             }],
         )
         .await;

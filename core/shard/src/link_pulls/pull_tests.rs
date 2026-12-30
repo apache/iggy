@@ -72,7 +72,7 @@ use secrecy::SecretString;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
-use super::task::{FencedKey, TopicKey, TopicMembers, TopicPull};
+use super::task::{TopicKey, TopicMembers, TopicPull};
 use super::tests::record;
 use super::{
     Handover, HandoverOutcome, LinkPullSettings, LinkedLogView, LinkedLogs, LinkedShadowPartition,
@@ -359,26 +359,17 @@ fn label_of(partition: &LinkedShadowPartition) -> LinkedPartitionLabel {
     }
 }
 
-/// Pull `shadow` with one read of a partition at a time until the pull
-/// stops, and return the partitions it fenced.
-async fn pull_until_stopped(shadow: &Rc<Shadow>) -> HashSet<FencedKey> {
-    let mut settings = LinkPullSettings::new("dc-b".to_owned());
-    settings.reads_in_flight = 1;
-    settings.min_backoff = MIN_BACKOFF;
-    settings.max_backoff = MIN_BACKOFF * 4;
-    let fenced = Rc::new(RefCell::new(HashSet::new()));
-    let pull = TopicPull::new(
-        Rc::clone(shadow),
-        TopicKey::of(&shadow.partition),
-        Rc::new(TopicMembers::new(vec![shadow.partition.clone()])),
-        Rc::new(settings),
-        Rc::clone(&fenced),
-    );
-    let (_signal, token) = Shutdown::new();
-    compio::time::timeout(PULL_LIMIT, pull.run(token))
-        .await
-        .unwrap();
-    fenced.take()
+/// Pull `shadow` with one read of a partition at a time until the origin
+/// got `count` reads, as `reads` records them, or [`PULL_LIMIT`] passes,
+/// and return whether it got them. A fenced read backs off and goes again,
+/// so a pull that the origin fences never stops on its own.
+async fn pull_until_read(shadow: &Rc<Shadow>, reads: &Reads, count: usize) -> bool {
+    pull_while(shadow, async {
+        while reads.borrow().len() < count {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 fn offsets(reads: &Reads) -> Vec<u64> {
@@ -386,20 +377,21 @@ fn offsets(reads: &Reads) -> Vec<u64> {
 }
 
 #[compio::test]
-async fn given_a_read_past_a_hole_when_the_origin_fences_it_after_the_shadow_moved_should_fence_the_partition_and_read_no_more()
+async fn given_a_read_past_a_hole_when_the_origin_fences_it_after_the_shadow_moved_should_show_the_fence_and_read_again_after_the_backoff()
  {
     let (peer, reads) = origin_with_a_hole(refused(&IggyError::HistoryUnavailable)).await;
     let shadow = Rc::new(shadow_of(&peer));
 
-    let fenced = pull_until_stopped(&shadow).await;
+    assert!(pull_until_read(&shadow, &reads, 3).await);
 
     assert_eq!(shadow.next.get(), 2, "the batch before the hole");
-    assert_eq!(
-        offsets(&reads),
-        [0, 12],
-        "no read goes out after the origin fenced one"
+    assert_eq!(offsets(&reads), [0, 12, 2]);
+    let reads = reads.borrow();
+    let gap = reads[2].1.duration_since(reads[1].1);
+    assert!(
+        gap >= MIN_BACKOFF,
+        "the read after the fence went out {gap:?} after it"
     );
-    assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
     assert_eq!(
         shadow
             .metrics
@@ -414,7 +406,7 @@ async fn given_a_read_past_a_hole_when_the_origin_refuses_it_for_now_after_the_s
     let (peer, reads) = origin_with_a_hole(refused(&IggyError::LifecycleBusy)).await;
     let shadow = Rc::new(shadow_of(&peer));
 
-    let _: HashSet<FencedKey> = pull_until_stopped(&shadow).await;
+    assert!(pull_until_read(&shadow, &reads, 3).await);
 
     assert_eq!(offsets(&reads), [0, 12, 2]);
     let reads = reads.borrow();
@@ -456,7 +448,7 @@ async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_sho
     assert!(addresses.publish(addresses_of(&old_node)));
     let shadow = Rc::new(shadow_at(addresses));
 
-    let fenced = pull_until_stopped(&shadow).await;
+    assert!(pull_until_read(&shadow, &new_reads, 3).await);
 
     assert_eq!(offsets(&old_reads), [0]);
     assert_eq!(
@@ -465,7 +457,6 @@ async fn given_a_held_piece_when_the_resolver_moves_the_link_to_another_node_sho
         "the shadow takes only the batches of the node it reads now"
     );
     assert_eq!(offsets(&new_reads), [1, 0, 3]);
-    assert!(fenced.contains(&FencedKey::of(&shadow.partition)));
 }
 
 /// The generation that the stores of the position of a replica name while

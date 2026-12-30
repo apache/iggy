@@ -1186,8 +1186,8 @@ partition is refused and at most every five minutes after, counts each refused s
 refusal in a row, up to 30 s or `link_position_interval`, whichever is longer. The pulls go on,
 but the origin's retention does not wait for the peer on that partition until it takes a store.
 A refusal for another incarnation is the exception: the origin fences the reads of the link on
-that topic too, so the next read ends the pull of the old topic, see `fenced` in
-[How the link pulls](#how-the-link-pulls).
+that topic too, and the pull of the old topic stops once the listing of the peer detaches it,
+see `fenced` in [How the link pulls](#how-the-link-pulls).
 
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
