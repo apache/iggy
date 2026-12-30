@@ -536,12 +536,11 @@ where
         offsets_wire: &ConsumerOffsetsWire,
         commit_op: u64,
     ) -> Result<Option<(Operation, usize)>, PartitionInstallError> {
-        if self.persistence.is_some()
-            && (offsets_wire.prepare_checksum.is_none()
-                || (self.consensus().replica_count() > 1
-                    && commit_op > 0
-                    && offsets_wire.checkpoint_prepare.is_empty()))
-        {
+        if self.missing_wal_prepare_checksum(
+            commit_op,
+            offsets_wire.prepare_checksum,
+            &offsets_wire.checkpoint_prepare,
+        ) {
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
         if !offsets_wire.checkpoint_prepare.is_empty() {

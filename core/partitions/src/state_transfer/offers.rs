@@ -1156,12 +1156,7 @@ where
             .inner
             .repair_entry(commit_op)
             .map_or_else(Vec::new, |prepare| prepare.as_slice().to_vec());
-        if self.persistence.is_some()
-            && (prepare_checksum.is_none()
-                || (self.consensus().replica_count() > 1
-                    && commit_op > 0
-                    && checkpoint_prepare.is_empty()))
-        {
+        if self.missing_wal_prepare_checksum(commit_op, prepare_checksum, &checkpoint_prepare) {
             return Err(PartitionTransferUnavailable::MissingPrepareChecksum { op: commit_op });
         }
         Ok(ConsumerOffsetsWire {
@@ -1211,6 +1206,19 @@ where
                         .then(|| self.consensus().last_prepare_checksum())
                 })
         }
+    }
+
+    pub(super) const fn missing_wal_prepare_checksum(
+        &self,
+        commit_op: u64,
+        prepare_checksum: Option<u128>,
+        checkpoint_prepare: &[u8],
+    ) -> bool {
+        self.persistence.is_some()
+            && (prepare_checksum.is_none()
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && checkpoint_prepare.is_empty()))
     }
 
     fn snapshot_offset_kind(
