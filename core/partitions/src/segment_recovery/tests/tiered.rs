@@ -302,10 +302,7 @@ async fn recover_after_local_retention(header: bool) {
     assert_eq!((inspected.first_start, inspected.messages), (Some(1), 0));
     assert_eq!(inspected.missing_chain, !header);
     if inspected.missing_chain {
-        assert_eq!(
-            chain_loss(&untiered_sole_front(&inspected)),
-            ChainLoss::Fresh
-        );
+        assert_eq!(chain_loss(&singleton_front(&inspected)), ChainLoss::Fresh);
     }
     assert_eq!(inspected.repairs, []);
     let (evidence, mut wal, prepares) = fixture
@@ -615,10 +612,7 @@ async fn given_exact_expiry_and_a_swept_empty_tail_when_the_chain_is_missing_sho
         (inspected.first_start, recovered.first_start),
         (Some(3), Some(3))
     );
-    assert_eq!(
-        chain_loss(&untiered_sole_front(&inspected)),
-        ChainLoss::Fresh
-    );
+    assert_eq!(chain_loss(&singleton_front(&inspected)), ChainLoss::Fresh);
     assert!(!Path::new(&fixture.messages_path(3)).exists());
     let consensus = VsrConsensus::new(
         1,
@@ -1973,9 +1967,9 @@ impl Fixture {
     }
 }
 
-/// What a sole copy without a tiered floor or a stored offset knows of
-/// itself once `inspected` found its chain gone.
-fn untiered_sole_front(inspected: &SegmentInspection) -> LocalFront<'_> {
+/// What a sole copy with no floor, no truncation and no stored consumer
+/// offset knows of its front.
+fn singleton_front(inspected: &SegmentInspection) -> LocalFront<'_> {
     LocalFront {
         front: inspected.first_start,
         floor: None,
@@ -1983,6 +1977,7 @@ fn untiered_sole_front(inspected: &SegmentInspection) -> LocalFront<'_> {
         consumer_barrier: ConsumerBarrier::None,
         stems_without_log: &inspected.stems_without_log,
         replica_count: 1,
+        front_gap_start: inspected.first_gap_start,
     }
 }
 
@@ -2351,6 +2346,103 @@ async fn given_a_front_above_the_trim_point_when_recovering_should_refuse() {
     ));
 }
 
+/// Without a trim point the guard above has nothing to compare the front
+/// with, but the chain still records the sealed segment that left the disk.
+#[compio::test]
+async fn given_a_sealed_record_below_the_first_local_segment_when_recovering_should_refuse() {
+    let fixture = fixture();
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(fixture.record(0)),
+            ChainRecord::Sealed(fixture.record(1)),
+        ])
+        .await;
+    fixture.unlink_log(0);
+    fs::remove_file(fixture.index_path(0)).unwrap();
+
+    assert!(matches!(
+        fixture.refusal(None).await,
+        PartitionRecoveryRefusal::MissingSealedSegment { start_offset: 0 }
+    ));
+}
+
+/// Every log is gone, and the WAL checkpoint ends the last sealed segment,
+/// so boot would plant the active segment at the offset after it. That is
+/// the front the chain has to account for, by a trim point or by records.
+#[compio::test]
+async fn given_no_log_left_below_a_checkpoint_at_a_segment_end_when_recovering_should_judge_the_checkpoint_as_the_front()
+ {
+    let lose_every_log = |fixture: &Fixture| {
+        for start in &fixture.starts {
+            fixture.unlink_log(*start);
+            fs::remove_file(fixture.index_path(*start)).unwrap();
+        }
+    };
+    let checkpoint = |fixture: &Fixture| SegmentPosition {
+        start_offset: fixture.start(1),
+        length: fixture.logs[1].len() as u64,
+        next_offset: fixture.start(2),
+        first_timestamp: 0,
+    };
+
+    let sealed = fixture();
+    sealed
+        .write_chain(&[
+            ChainRecord::Sealed(sealed.record(0)),
+            ChainRecord::Sealed(sealed.record(1)),
+        ])
+        .await;
+    lose_every_log(&sealed);
+    assert!(matches!(
+        sealed.refusal(Some(checkpoint(&sealed))).await,
+        PartitionRecoveryRefusal::MissingSealedSegment { start_offset: 0 }
+    ));
+
+    // A cursor that names bytes of a segment the trim point does not cover
+    // is refused for that segment first.
+    let trimmed = fixture();
+    trimmed.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+    lose_every_log(&trimmed);
+    assert!(matches!(
+        trimmed.refusal(Some(checkpoint(&trimmed))).await,
+        PartitionRecoveryRefusal::MissingUntrimmedSegment {
+            start_offset: 3,
+            trim_point: 2,
+        }
+    ));
+
+    // An empty cursor names no bytes, so the front boot plants is what the
+    // trim point has to account for.
+    let planted = fixture();
+    planted.write_chain(&[ChainRecord::TrimPoint(2)]).await;
+    lose_every_log(&planted);
+    let empty_cursor = SegmentPosition {
+        start_offset: planted.start(2),
+        length: 0,
+        next_offset: planted.start(2),
+        first_timestamp: 0,
+    };
+    assert!(matches!(
+        planted.refusal(Some(empty_cursor)).await,
+        PartitionRecoveryRefusal::FrontAboveTrimPoint {
+            first_start: 6,
+            trim_point: 2,
+        }
+    ));
+
+    // Retention through the checkpoint leaves the same disk, and the trim
+    // point accounts for it.
+    let retained = fixture();
+    retained.write_chain(&[ChainRecord::TrimPoint(5)]).await;
+    lose_every_log(&retained);
+    let recovered = retained
+        .recover(Some(checkpoint(&retained)), &PartitionStats::default())
+        .await
+        .unwrap();
+    assert!(recovered.segments.is_empty());
+    assert_eq!(recovered.front, Some(6));
+}
+
 /// Retention raises the trim point before it unlinks, so a record at or below
 /// it describes a segment retention removed, not one to serve.
 #[compio::test]
@@ -2379,6 +2471,42 @@ async fn given_records_the_trim_point_retired_when_recovering_should_drop_them()
     assert!(
         !Path::new(&fixture.index_path(0)).exists(),
         "the index of a retired segment is swept like any orphan"
+    );
+}
+
+/// A power loss can leave a sealed record that reaches past its segment, and
+/// the chain then records the segment again, shorter. Retention through the
+/// end of the shorter record retires the segment, and the longer record does
+/// not come back to stand below the front.
+#[compio::test]
+async fn given_a_shorter_record_that_replaced_a_retired_segment_when_recovering_should_drop_both() {
+    let fixture = fixture();
+    let shorter = fixture.record(0);
+    let longer = SegmentRecord {
+        end_offset: shorter.end_offset + 2,
+        ..shorter
+    };
+    fixture
+        .write_chain(&[
+            ChainRecord::Sealed(longer),
+            ChainRecord::Sealed(shorter),
+            ChainRecord::TrimPoint(shorter.end_offset),
+        ])
+        .await;
+    fixture.unlink_log(0);
+    fs::remove_file(fixture.index_path(0)).unwrap();
+
+    let recovered = fixture
+        .recover(None, &PartitionStats::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        layout(&recovered),
+        [
+            (3, 5, SegmentLocation::Local),
+            (6, 8, SegmentLocation::Local)
+        ]
     );
 }
 

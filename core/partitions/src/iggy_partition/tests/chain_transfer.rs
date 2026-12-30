@@ -43,6 +43,7 @@ use iggy_object_store::{
 };
 use std::time::Duration;
 
+mod diverged_advance;
 mod filesystem_preflight;
 mod install_chain_validation;
 mod journal_remote_replacement;

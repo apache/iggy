@@ -55,7 +55,7 @@ use partitions::{
     PartitionRecoveryError, PartitionsConfig, RebuildFailure, RebuildInput, SegmentInspection,
     SegmentInspectionError, StoreViewRequest, WalRecoveryEvidence, chain_loss,
     inspect_wal_segments, install_backup, object_prefix, read_revision_record, read_store_view,
-    rebuild_front,
+    rebuild_front, untrimmed_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
@@ -115,8 +115,6 @@ struct LocatedCopy {
     directory: PathBuf,
     wal_directory: PathBuf,
     history_required: bool,
-    /// The replicas of the group boot places the copy in.
-    replica_count: u8,
 }
 
 impl LocatedCopy {
@@ -142,6 +140,8 @@ impl LocatedCopy {
 /// What the prepare WAL of a copy recovered.
 struct WalFacts {
     head: u64,
+    /// The WAL holds a frontier an earlier process published.
+    recovered_frontier: bool,
     proven_commit: u64,
     tiered_floor: Option<u64>,
     import_end: Option<u64>,
@@ -356,7 +356,15 @@ impl Preflight<'_> {
             )
             .await?;
         let verdict = self
-            .inspect_files(copy, &located, state.as_ref(), &wal, segments, initialized)
+            .inspect_files(
+                copy,
+                &located,
+                state.as_ref(),
+                &wal,
+                segments,
+                initialized,
+                placement.replica_count(),
+            )
             .await?;
         if pending || (replicated && !initialized && copy.metadata.configuration_epoch != 0) {
             return Err(RefusalReason::HistoryPending);
@@ -483,7 +491,6 @@ impl Preflight<'_> {
                 directory,
                 storage,
                 history_required,
-                replica_count: placement.replica_count(),
             })),
         }
     }
@@ -540,12 +547,11 @@ impl Preflight<'_> {
         let tiered_floor =
             recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit);
         let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
-        let checkpoint_manifest = machines
-            .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
-            .and_then(PeerManifests::applied);
         let peer_end = recovered_peer_end(
             copy.peer_prefix,
-            checkpoint_manifest,
+            machines
+                .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
+                .and_then(PeerManifests::applied),
             &persistence,
             &prepares,
             replicas,
@@ -590,6 +596,7 @@ impl Preflight<'_> {
         .map_err(RefusalReason::PrepareWal)?;
         let wal = WalFacts {
             head,
+            recovered_frontier: persistence.recovered_frontier(),
             proven_commit: proven_commit.max(commit_max),
             tiered_floor,
             import_end,
@@ -606,6 +613,10 @@ impl Preflight<'_> {
 
     /// Check the segments and the stored offsets of the copy, and settle
     /// whether boot serves it as it is or repairs it first.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a lost or untrimmed chain is judged by the size of the copy's group"
+    )]
     async fn inspect_files(
         &self,
         copy: &OwnedCopy,
@@ -614,6 +625,7 @@ impl Preflight<'_> {
         wal: &WalFacts,
         mut segments: SegmentInspection,
         initialized: bool,
+        replica_count: u8,
     ) -> Result<Verdict, RefusalReason> {
         let OwnedCopy {
             namespace, runtime, ..
@@ -663,8 +675,12 @@ impl Preflight<'_> {
                     position.kind, position.id, position.offset
                 )
             });
-        let chain = if initialized && segments.missing_chain {
-            self.check_missing_chain(copy, located, wal, &offsets, &mut segments)
+        // As boot, which counts a published frontier as history even when
+        // the initialization record is gone.
+        let history_published = initialized || wal.recovered_frontier;
+        check_untrimmed_chain(copy, located, &segments, history_published, replica_count)?;
+        let chain = if history_published && segments.missing_chain {
+            self.check_missing_chain(copy, located, wal, &offsets, &mut segments, replica_count)
                 .await?
         } else {
             None
@@ -750,6 +766,7 @@ impl Preflight<'_> {
         wal: &WalFacts,
         offsets: &OffsetsInspection,
         segments: &mut SegmentInspection,
+        replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
         let barrier = offsets
             .consumer_barrier()
@@ -767,7 +784,8 @@ impl Preflight<'_> {
             floor: wal.tiered_floor,
             consumer_barrier: barrier,
             stems_without_log: &segments.stems_without_log,
-            replica_count: located.replica_count,
+            replica_count,
+            front_gap_start: segments.first_gap_start,
         };
         match chain_loss(&local) {
             ChainLoss::Fresh => {
@@ -822,7 +840,6 @@ impl Preflight<'_> {
                 anchors: &anchors,
                 local_sealed: &segments.local_sealed,
                 checkpoint_start: wal.checkpoint_start,
-                front_gap_start: segments.first_gap_start,
             },
         )
         .map_err(|error| match error {
@@ -1057,6 +1074,44 @@ fn owned_copies(streams: &Streams, topology: &TcpTopology) -> Vec<OwnedCopy> {
         }
         owned
     })
+}
+
+/// Refuse, as boot does, a copy with published history whose chain file
+/// records no trim point under a front it does not account for, when the
+/// copy holds no segment at all. A copy that holds one serves it and
+/// withholds the trim point, see [`untrimmed_front`].
+fn check_untrimmed_chain(
+    copy: &OwnedCopy,
+    located: &LocatedCopy,
+    segments: &SegmentInspection,
+    history_published: bool,
+    replica_count: u8,
+) -> Result<(), RefusalReason> {
+    let untrimmed = untrimmed_front(
+        segments.front,
+        segments.first_gap_start,
+        copy.metadata.delete_watermark(),
+        replica_count,
+    );
+    match untrimmed {
+        Some(untrimmed)
+            if history_published
+                && segments.untrimmed_chain
+                && segments.local_segments == 0
+                && segments.remote_segments.is_empty() =>
+        {
+            Err(RefusalReason::Segments(SegmentInspectionError::Recovery(
+                PartitionRecoveryError::Refused {
+                    dir: located.effective.clone(),
+                    stream_id: copy.namespace.stream_id(),
+                    topic_id: copy.namespace.topic_id(),
+                    partition_id: copy.namespace.partition_id(),
+                    reason: untrimmed.refusal(),
+                },
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn inspect_wal_checkpoint(

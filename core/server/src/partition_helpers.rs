@@ -65,15 +65,14 @@ use partitions::segment_chain::{
 };
 use partitions::state_transfer::ReceiptFrontier;
 use partitions::{
-    ChainLoss, ChainLost, ConsumerBarrier, IggyPartition, IggyPartitions, LocalFront,
+    ChainLoss, ConsumerBarrier, IggyPartition, IggyPartitions, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
-    PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RevisionRecord,
-    SkippedOffsets, StoreView, StoreViewRequest, WalRecoveryEvidence, WalStorage, chain_loss,
-    clamp_consumer_offsets, copy_has_prior_life, create_partition_file_hierarchy,
-    ensure_initial_segment, ensure_initial_segment_with_storage,
-    hydrate_partition_log_with_storage, load_wal_segments_with_storage,
-    read_gap_start_with_storage, rebuild_front, recover_consumer_offsets,
-    recover_consumer_offsets_with_storage,
+    PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
+    RevisionRecord, SkippedOffsets, StoreView, StoreViewRequest, UntrimmedFront,
+    WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
+    create_partition_file_hierarchy, ensure_initial_segment, ensure_initial_segment_with_storage,
+    hydrate_partition_log_with_storage, load_wal_segments_with_storage, rebuild_front,
+    recover_consumer_offsets, recover_consumer_offsets_with_storage, untrimmed_front,
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::fatal::is_descriptor_exhaustion;
@@ -277,8 +276,8 @@ pub enum ChainRecovery {
     /// The chain was there, or a state transfer replaces the files of the
     /// copy.
     Kept,
-    /// Nothing below the local log can be missing without the chain, so the
-    /// partition starts a new one over its log.
+    /// The store holds nothing below the local log, so the partition starts
+    /// a new chain over its log.
     Started {
         /// What a consumer skips once the partition serves from its log on.
         skipped: Option<SkippedOffsets>,
@@ -1532,7 +1531,9 @@ fn new_loaded_partition(
 
 /// Recover the segments, the offsets and the consumer offsets of a loaded
 /// copy into `partition`. Returns what the load knows of the chain when the
-/// topic keeps one and the copy found none, see [`LostChain`].
+/// topic keeps one and the copy found none, see [`LostChain`]. A copy whose
+/// front neither a trim point nor the committed truncation accounts for
+/// withholds the trim point below it, see [`untrimmed_front`].
 async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
     partition: &mut IggyPartition<B, SB>,
     boot: &LocalPartitionBoot<'_>,
@@ -1567,18 +1568,14 @@ async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
         );
     })?;
     let segment_checkpoint = persistence.0.segment_checkpoint();
-    // Only a directory this incarnation initialized and wrote history to:
-    // the store may extend a local log backwards, and never stands in for one.
-    let lost_chain = (keeps_chain(boot.runtime) && recovered.chain.is_none() && history_published)
-        .then(|| LostChain {
-            front: recovered.first_start,
-            stems_without_log: recovered.stems_without_log.clone(),
-            watermark: partition_metadata.delete_watermark(),
-            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
-            namespace,
-            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
-            replica_count: partition.consensus().replica_count(),
-        });
+    let (untrimmed, lost_chain) = judge_recovered_chain(
+        boot,
+        partition_dir,
+        &recovered,
+        segment_checkpoint,
+        partition.consensus().replica_count(),
+        history_published,
+    )?;
     let materialized_end = recovered
         .segments
         .iter()
@@ -1606,6 +1603,9 @@ async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
         recovered,
     )
     .await?;
+    if let Some(untrimmed) = untrimmed {
+        partition.withhold_trim_point(untrimmed.trim_point());
+    }
 
     partition.created_at = partition_metadata.created_at;
     // A shadow mints no offsets. Attach starts it at the receipt manifest,
@@ -1643,6 +1643,64 @@ async fn recover_loaded_log<B: MessageBus, SB: SuperblockStore>(
         .await?;
     }
     Ok((lost_chain, persistence))
+}
+
+/// What the load of `recovered` knows of the chain of a topic that keeps one:
+/// the front that a copy in a group of `replica_count` serves without its
+/// trim point, see [`untrimmed_front`], and the chain it found gone, see
+/// [`LostChain`].
+///
+/// # Errors
+/// Refuses a copy with an untrimmed front and a chain file that holds no
+/// segment at all. With no segment left, the front is the offset after the
+/// WAL checkpoint, and retention never removes the active segment, so the
+/// log left the disk some other way. Without a chain, the lost chain refuses
+/// it later.
+fn judge_recovered_chain(
+    boot: &LocalPartitionBoot<'_>,
+    partition_dir: &str,
+    recovered: &RecoveredLog,
+    segment_checkpoint: Option<SegmentPosition>,
+    replica_count: u8,
+    history_published: bool,
+) -> Result<(Option<UntrimmedFront>, Option<LostChain>), ServerError> {
+    let namespace = boot.namespace;
+    let partition_metadata = boot.metadata;
+    let untrimmed = (keeps_chain(boot.runtime)
+        && history_published
+        && recovered
+            .chain
+            .as_ref()
+            .is_none_or(|chain| chain.trim_point().is_none()))
+    .then(|| {
+        untrimmed_front(
+            recovered.front,
+            recovered.front_gap_start,
+            partition_metadata.delete_watermark(),
+            replica_count,
+        )
+    })
+    .flatten();
+    if let Some(untrimmed) = untrimmed
+        && recovered.segments.is_empty()
+        && recovered.chain.is_some()
+    {
+        return Err(refused_copy(partition_dir, namespace, untrimmed.refusal()));
+    }
+    // Only a directory this incarnation initialized and wrote history to:
+    // the store may extend a local log backwards, and never stands in for one.
+    let lost_chain = (keeps_chain(boot.runtime) && recovered.chain.is_none() && history_published)
+        .then(|| LostChain {
+            front: recovered.first_start,
+            stems_without_log: recovered.stems_without_log.clone(),
+            watermark: partition_metadata.delete_watermark(),
+            checkpoint_start: segment_checkpoint.map(|checkpoint| checkpoint.start_offset),
+            namespace,
+            prefix: partitions::object_prefix(namespace, partition_metadata.created_revision),
+            replica_count,
+            front_gap_start: recovered.front_gap_start,
+        });
+    Ok((untrimmed, lost_chain))
 }
 
 /// Recover the committed message frontier independently of the physical append cursor.
@@ -1797,7 +1855,7 @@ async fn settle_lost_chain<B: MessageBus, SB: SuperblockStore>(
         ChainLoss::Fresh => Ok(()),
         ChainLoss::Refuse(refusal) => {
             partition.stats.zero_out_all();
-            Err(chain_lost(partition_dir, lost.namespace, refusal))
+            Err(refused_copy(partition_dir, lost.namespace, refusal))
         }
         ChainLoss::Rebuild => {
             let rebuilt =
@@ -1858,6 +1916,9 @@ struct LostChain {
     namespace: IggyNamespace,
     prefix: ObjectPrefix,
     replica_count: u8,
+    /// Where the gap before the first `.log` starts, as its first batch
+    /// records it.
+    front_gap_start: Option<u64>,
 }
 
 impl LostChain {
@@ -1869,6 +1930,7 @@ impl LostChain {
             consumer_barrier,
             stems_without_log: &self.stems_without_log,
             replica_count: self.replica_count,
+            front_gap_start: self.front_gap_start,
         }
     }
 }
@@ -1920,7 +1982,6 @@ async fn rebuild_lost_chain<B: MessageBus, SB: SuperblockStore>(
     };
     let storage = partition.storage();
     let anchors = read_anchors(&storage, partition_dir, &lost.stems_without_log, front).await?;
-    let front_gap_start = read_front_gap_start(partition, partition_dir).await?;
     let rebuilt = match rebuild_front(
         view,
         &RebuildInput {
@@ -1929,12 +1990,11 @@ async fn rebuild_lost_chain<B: MessageBus, SB: SuperblockStore>(
             anchors: &anchors,
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
-            front_gap_start,
         },
     ) {
         Ok(rebuilt) => rebuilt,
         Err(RebuildFailure::Lost(refusal)) => {
-            return Err(chain_lost(partition_dir, namespace, refusal));
+            return Err(refused_copy(partition_dir, namespace, refusal));
         }
         Err(RebuildFailure::Unread { start, error }) => {
             warn!(
@@ -2009,35 +2069,12 @@ pub async fn read_anchors(
     Ok(anchors)
 }
 
-/// Where the gap before the first local segment of `partition` starts, as
-/// its first batch records it, when recovery found the segment marked.
-async fn read_front_gap_start<B: MessageBus, SB: SuperblockStore>(
-    partition: &IggyPartition<B, SB>,
+/// The refusal of the copy in `partition_dir` for the reason in `refusal`.
+fn refused_copy(
     partition_dir: &str,
-) -> Result<Option<u64>, ServerError> {
-    let (Some(segment), Some(storage)) = (
-        partition.log.segments().first(),
-        partition.log.storages().first(),
-    ) else {
-        return Ok(None);
-    };
-    let (Some(messages_path), _) = storage.segment_and_index_paths() else {
-        return Ok(None);
-    };
-    if !segment.starts_after_gap {
-        return Ok(None);
-    }
-    read_gap_start_with_storage(&partition.storage(), &messages_path, segment)
-        .await
-        .map_err(|source| ServerError::PartitionChainRebuildIo {
-            dir: PathBuf::from(partition_dir),
-            source,
-        })
-}
-
-/// The refusal of a partition whose lost chain leaves `refusal` unaccounted
-/// for.
-fn chain_lost(partition_dir: &str, namespace: IggyNamespace, refusal: ChainLost) -> ServerError {
+    namespace: IggyNamespace,
+    refusal: impl Into<PartitionRecoveryRefusal>,
+) -> ServerError {
     ServerError::PartitionRecovery(PartitionRecoveryError::Refused {
         dir: PathBuf::from(partition_dir),
         stream_id: namespace.stream_id(),
