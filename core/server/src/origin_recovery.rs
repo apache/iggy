@@ -1350,19 +1350,11 @@ impl OriginRecovery {
                     {
                         Ok(tail) => tail,
                         Err(PullError::Break { first }) => {
-                            self.note_break(prefix, &peers[peer], (target.store_end, first));
-                            choice = link_tail::choose_after_break(
+                            choice = self.choose_after_break(
+                                (prefix, &target),
                                 &mut peers,
                                 (peer, first, end),
-                                target.store_end,
-                                self.accept_link_loss,
-                            );
-                            if choice == TailChoice::Wait {
-                                return Err(OriginRecoveryError::LinkTailUnavailable {
-                                    prefix,
-                                    peers: describe_peers(&peers),
-                                });
-                            }
+                            )?;
                             continue;
                         }
                         Err(PullError::Peer(reason)) => {
@@ -1508,6 +1500,35 @@ impl OriginRecovery {
                 peers: describe_peers(&moved),
             })
         }
+    }
+
+    /// The pull of the tail of `prefix` from the store's end of `target`
+    /// found the copy of the peer at index `peer` of `peers`, which held up
+    /// to `end` when the probe asked, broken at `first`. Notes the break and
+    /// chooses the tail again, see [`link_tail::choose_after_break`].
+    ///
+    /// # Errors
+    /// [`OriginRecoveryError::LinkTailUnavailable`] when the recovery waits.
+    fn choose_after_break(
+        &self,
+        (prefix, target): (ObjectPrefix, &TailTarget),
+        peers: &mut [(String, PeerAnswer)],
+        (peer, first, end): (usize, u64, u64),
+    ) -> Result<TailChoice, OriginRecoveryError> {
+        self.note_break(prefix, &peers[peer], (target.store_end, first));
+        let choice = link_tail::choose_after_break(
+            peers,
+            (peer, first, end),
+            target.store_end,
+            self.accept_link_loss,
+        );
+        if choice == TailChoice::Wait {
+            return Err(OriginRecoveryError::LinkTailUnavailable {
+                prefix,
+                peers: describe_peers(peers),
+            });
+        }
+        Ok(choice)
     }
 
     /// The pull of the tail of `prefix` from `store_end` found the copy of

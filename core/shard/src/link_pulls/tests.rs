@@ -1189,6 +1189,7 @@ async fn given_a_bucket_handover_when_a_recovery_probe_arrives_before_pump_shoul
             vec![Handover {
                 batch: batch(0, 2),
                 gap: HandoverGap::Next,
+                skips: Vec::new(),
             }],
             Some(fence),
         )

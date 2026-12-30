@@ -214,7 +214,7 @@ fn given_a_peer_whose_loss_the_operator_accepts_when_asking_again_should_store_t
             gap_past_the_cutover,
             Some(CUTOVER + 20),
             format!(
-                "its shadow goes on at {}, above the store's end",
+                "its shadow's copy breaks at {} and gives no tail",
                 CUTOVER + 10
             ),
         ),
@@ -282,7 +282,7 @@ fn given_a_peer_whose_gap_past_the_cutover_the_operator_accepted_when_it_gives_n
         partition.peers[1].reason.as_deref(),
         Some(
             format!(
-                "its shadow goes on at {}, above the store's end",
+                "its shadow's copy breaks at {} and gives no tail",
                 CUTOVER + 10
             )
             .as_str()
