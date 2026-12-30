@@ -236,7 +236,7 @@ Beyond streams, topics, and messages, the client exposes consumer groups, partit
 >
 > Manual commits and automatic stores run one at a time per partition. Within one generation, a commit at or below the highest offset stored successfully in that generation succeeds without another write, so a later commit does not move the stored offset below a store that succeeded. A seek starts a new generation.
 
-`lastStoredOffset(partitionId)` returns the offset that the reader last stored for a partition. It is empty until the reader stores, and a delete empties it. Under `CommitPolicy.onRead()` a seek to offset 0 deletes the stored offset, so it empties the value too. Under `Manual` and `Auto` a seek writes nothing, so the value stays until the next store. The value is tracked locally, so the call sends no request. Under `CommitPolicy.onRead()`, the value can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. The server answers such a read before it replicates the offset that the read stored, so a failover of the primary can lose that offset. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
+> Unreleased: `lastStoredOffset(partitionId)` returns the offset that the reader last stored for a partition. The value is tracked locally, so the call sends no request. See [Offset management](#offset-management).
 
 TCP retains uncertain mutation identities. Keep the client and use `resolveOperation` or `abandonOperation` when an exception reports a retained operation. An uncertain committing poll blocks progress for its partition until abandonment. HTTP supports standalone consumers and deferred reads, but not consumer group membership.
 
@@ -335,8 +335,7 @@ Some rules hold for every event:
 
 - Stores by other members or sessions do not change the value, and a partition that leaves the assignment and comes back keeps its earlier value until it stores again.
 - A store with an unknown outcome or a cancelled read leaves the value unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
-- Under `OnRead` the value can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. The server answers such a read before it replicates the offset, so a failover of the primary can lose that offset (see [Retained TCP operations](#retained-tcp-operations)).
-- A store with an unknown outcome or a cancelled read leaves the value unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
+- Under `OnRead` the value can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. The server answers such a read before it replicates the offset, so a failover of the primary can lose that offset (see [Deferred reads and recovery](#deferred-reads-and-recovery)).
 
 ## System snapshots
 

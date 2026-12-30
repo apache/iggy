@@ -103,8 +103,9 @@ public final class PartitionReader implements Closeable {
     }
 
     /**
-     * The offset that this reader last stored for {@code partitionId}. It is empty until the reader stores, and a
-     * delete empties it, as does a seek to offset 0 under {@code OnRead}. The call sends no request. See
+     * The offset that this reader last stored for {@code partitionId}. It is empty until the reader stores. Under
+     * {@code OnRead} the delete that a seek to offset 0 or the close sends empties it, and a delete by the client does
+     * not. The call sends no request. See
      * {@link org.apache.iggy.client.async.reader.PartitionReader#lastStoredOffset}.
      */
     public Optional<BigInteger> lastStoredOffset(long partitionId) {

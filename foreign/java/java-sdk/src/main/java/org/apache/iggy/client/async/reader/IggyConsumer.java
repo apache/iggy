@@ -210,8 +210,9 @@ public final class IggyConsumer {
     }
 
     /**
-     * The offset that this consumer last stored for {@code partitionId}. It is empty until the consumer stores, and a
-     * delete empties it, as does a seek to offset 0 under {@code OnRead}. The call sends no request. Under
+     * The offset that this consumer last stored for {@code partitionId}. It is empty until the consumer stores. Under
+     * {@code OnRead} the delete that a seek to offset 0 or the close sends empties it, and a delete by the client does
+     * not. The call sends no request. Under
      * {@code OnRead} the value can be ahead of the messages that the consumer handed over. See
      * {@link PartitionReader#lastStoredOffset}.
      */
