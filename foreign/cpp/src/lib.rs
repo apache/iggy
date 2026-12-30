@@ -1256,6 +1256,7 @@ mod ffi {
         has_tls_validate_certificate: bool,
         tls_validate_certificate: bool,
         no_delay: bool,
+        client_rack: String,
         has_pending_operations: bool,
         pending_max_operations: u64,
         pending_max_bytes: u64,

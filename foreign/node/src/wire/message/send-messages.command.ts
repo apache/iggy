@@ -272,15 +272,22 @@ type ResolvedPartition = {
   balancedIndex?: number
 };
 
+/**
+ * The partition of `count` that a send goes to. A balanced send moves over
+ * `preferred`, the partitions that the client prefers, or over every
+ * partition when it prefers none.
+ */
 const partitionForCount = (
   partition: Partitioning | undefined,
   count: number,
-  balancedIndex?: number
+  balancedIndex = 0,
+  preferred: number[] = []
 ): Partitioning => {
   if (partition?.kind === PartitionKind.MessageKey)
     return Partitioning.PartitionId(
       xxh32(serializeMessageKey(partition.value), MESSAGE_KEY_SEED) % count);
-  return Partitioning.PartitionId((balancedIndex ?? 0) % count);
+  return Partitioning.PartitionId(
+    preferred.length > 0 ? preferred[balancedIndex % preferred.length] : balancedIndex % count);
 };
 
 /**
@@ -318,12 +325,14 @@ const resolvePartitioning = async (
   }
   if (!topic.count)
     throw responseError(COMMAND_CODE.SendMessages, TOPIC_ID_NOT_FOUND);
+  // A change of the client's topics or partitions clears the shared count while the rack lookup below waits.
   const usedCount = topic.count;
   if (partition?.kind === PartitionKind.MessageKey)
     return { partition: partitionForCount(partition, usedCount), usedCount };
   const balancedIndex = topic.cursor.value;
   topic.cursor.value += 1;
-  return { partition: partitionForCount(partition, usedCount, balancedIndex), usedCount, balancedIndex };
+  const preferred = await client.balancedPartitions?.(streamId, topicId, usedCount, call) ?? [];
+  return { partition: partitionForCount(partition, usedCount, balancedIndex, preferred), usedCount, balancedIndex };
 };
 
 /**
@@ -364,8 +373,10 @@ export const sendMessages = (getClient: ClientProvider) =>
                 const topic = getTopicPartitions(client, request.streamId, request.topicId);
                 if (topic.count !== nextCount) setTopicCount(topic, nextCount);
               }
+              const preferred = request.partition?.kind === PartitionKind.MessageKey ? []
+                : await client.balancedPartitions?.(request.streamId, request.topicId, nextCount, call) ?? [];
               resolved = {
-                partition: partitionForCount(request.partition, nextCount, resolved.balancedIndex),
+                partition: partitionForCount(request.partition, nextCount, resolved.balancedIndex, preferred),
                 usedCount: nextCount,
                 balancedIndex: resolved.balancedIndex
               };

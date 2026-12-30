@@ -69,6 +69,22 @@ final class PollRouter: Sendable {
         let incarnation: UInt64
     }
 
+    /// What the cached route of a partition tells a balanced send, which
+    /// takes only a current primary, as `fresh_primary` in the Rust SDK.
+    enum CachedPrimary: Equatable {
+        /// The primary of a route that a request could go by, looked up
+        /// within the age that the caller allows.
+        case current(UInt8)
+        /// A route that a request could no longer go by since the instant: a
+        /// fetch found it out of date, a refusal as not primary marked it
+        /// moved, or the session or the metadata it saw moved past it. Its
+        /// primary counts as unknown, and so does one that a send learned
+        /// before that instant.
+        case invalidated(since: ContinuousClock.Instant)
+        /// No route, or one looked up longer ago than the caller allows.
+        case absent
+    }
+
     private struct ProgressLane {
         let semaphore = AsyncSemaphore(permits: 1)
         var users = 0
@@ -113,6 +129,12 @@ final class PollRouter: Sendable {
 
         var isDeferred: Bool {
             if case .deferred = self { true } else { false }
+        }
+
+        /// Whether the request takes one of ``maxDeferredRequests`` leases
+        /// itself, as a deferred one does unless its caller holds the lease.
+        var takesLease: Bool {
+            if case .deferred(let deferred) = self { !deferred.leased } else { false }
         }
 
         var commits: Bool {
@@ -178,6 +200,10 @@ final class PollRouter: Sendable {
         /// outcome is unknown.
         var changesProgress = false
         var fetchAttempt: FetchAttempt? = nil
+        /// The caller holds the lease of the request, as a fetch does across
+        /// its read on a replica and the read from the primary that replaces
+        /// it.
+        var leased = false
         let encode: @Sendable (DeferredPollOptions) throws -> [UInt8]
 
         /// The request timeout bounds the whole call, routing and retries
@@ -199,6 +225,18 @@ final class PollRouter: Sendable {
         var sequence: UInt64 = 0
         var stale = false
         var askFirst: UInt8?
+        let lookedUpAt = ContinuousClock.now
+        /// When a fetch or a refusal as not primary last made the route
+        /// unusable, nil before.
+        var invalidatedAt: ContinuousClock.Instant?
+
+        /// Whether a request of the session of `fence` that saw metadata
+        /// commit `watermark` can go by the route: no fetch found it out of
+        /// date, no refusal as not primary marked it moved, and neither the
+        /// session nor the metadata it saw is newer than the route.
+        func isUsable(fence: UInt128Value, watermark: UInt64) -> Bool {
+            self.fence == fence && !stale && askFirst == nil && refusedAt == 0 && context.metadataOp >= watermark
+        }
 
         func accepts(_ response: Responses.PartitionRoute, from source: UInt8?, started: UInt64) -> Bool {
             let candidate = (response.configurationEpoch, response.view)
@@ -588,6 +626,20 @@ final class PollRouter: Sendable {
         }
     }
 
+    /// Takes one of ``maxDeferredRequests`` leases, waiting for it until
+    /// `deadline`, for a caller that holds it across several requests and
+    /// marks them ``Deferred/leased``. ``releaseDeferredLease()`` gives it
+    /// back.
+    func acquireDeferredLease(deadline: ContinuousClock.Instant) async throws {
+        guard try await deferredLeases.acquire(1, deadline: deadline) else {
+            throw IggyError(.transientNotAccepted, context: "\(Self.maxDeferredRequests) deferred requests were in flight until the deadline")
+        }
+    }
+
+    func releaseDeferredLease() {
+        deferredLeases.release(1)
+    }
+
     /// Sends a poll or an offset request on its route. Every attempt names
     /// `context`.
     ///
@@ -601,11 +653,12 @@ final class PollRouter: Sendable {
     /// The server can hold a deferred request for its whole wait. It goes
     /// over the same connection as the other requests of the client, which
     /// overlap with it, and holds one of ``maxDeferredRequests`` leases across
-    /// its attempts, waited for until `deadline`. A cancelled caller sends
-    /// command 108 after a request that is parked, so the server drops it. A
-    /// committing request answers the cancellation once, so its caller waits
-    /// for that reply. One that changes no progress goes again after it lost
-    /// its reply, as in the Rust SDK, with what is left of its wait.
+    /// its attempts, waited for until `deadline`, unless its caller holds it.
+    /// A cancelled caller sends command 108 after a request that is parked,
+    /// so the server drops it. A committing request answers the cancellation
+    /// once, so its caller waits for that reply. One that changes no progress
+    /// goes again after it lost its reply, as in the Rust SDK, with what is
+    /// left of its wait.
     func send(
         _ code: CommandCode, body: Body, key: RouteKey, context: PartitionContext, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
@@ -618,14 +671,13 @@ final class PollRouter: Sendable {
         _ code: CommandCode, body: Body, key: RouteKey, context: PartitionContext, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
     ) async throws -> ByteBuffer {
-        if body.isDeferred {
-            guard try await deferredLeases.acquire(1, deadline: deadline) else {
-                throw IggyError(.transientNotAccepted, context: "\(Self.maxDeferredRequests) deferred requests were in flight until the deadline")
-            }
+        let takesLease = body.takesLease
+        if takesLease {
+            try await acquireDeferredLease(deadline: deadline)
         }
         defer {
-            if body.isDeferred {
-                deferredLeases.release(1)
+            if takesLease {
+                releaseDeferredLease()
             }
         }
         let clock = ContinuousClock()
@@ -683,16 +735,17 @@ final class PollRouter: Sendable {
         throw refusal
     }
 
-    /// The route context and partition count of `key` for a send. In a cluster
-    /// the route is cached here so the send reuses it without a second lookup.
+    /// The route context and partition count of `key` for a send, and the
+    /// primary that route names. In a cluster the route is cached here so the
+    /// send reuses it without a second lookup.
     func sendContext(
         _ key: RouteKey, expectedPartitionsCount: UInt32?, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
-    ) async throws -> (context: PartitionContext, partitionsCount: UInt32) {
+    ) async throws -> (context: PartitionContext, partitionsCount: UInt32, primary: UInt8) {
         let clustered = try await isClustered(coordinator, lineage: lineage, deadline: deadline)
         if clustered {
             let resolved = try await route(
                 key, clustered: true, lineage: lineage, coordinator: coordinator, deadline: deadline, expectedPartitionsCount: expectedPartitionsCount)
-            return (resolved.context, resolved.floor.partitionsCount)
+            return (resolved.context, resolved.floor.partitionsCount, resolved.primaryReplica)
         }
         let watermark = await coordinator.metadataWatermark
         let fence = state.withLockedValue { $0.fence }
@@ -703,7 +756,7 @@ final class PollRouter: Sendable {
         guard answer.route.context.metadataOp >= current else {
             throw IggyError(.transientNotAccepted, context: "send route predates the metadata watermark")
         }
-        return (answer.route.context, answer.route.partitionsCount)
+        return (answer.route.context, answer.route.partitionsCount, answer.route.primaryReplica)
     }
 
     /// Thrown before a clustered balanced/keyed send is written when the
@@ -903,6 +956,119 @@ final class PollRouter: Sendable {
             try await backoff.pause(after: refusal, before: deadline)
         }
         throw refusal
+    }
+
+    /// What a read on a replica in the rack of the client came to.
+    enum ReplicaRead: Sendable {
+        case reply(ByteBuffer)
+        /// The replica took no part in the failure: the client wrote nothing,
+        /// the server refused the session, which the primary path recovers,
+        /// the read began with less than the reply margin left before
+        /// `deadline`, or the session changed under the read.
+        case notOnReplica(IggyError)
+        /// The replica failed the read, or took it and never answered.
+        case failed(IggyError)
+    }
+
+    /// Sends a fetch once to `replica`, a backup in the rack of the client,
+    /// as `FetchMessagesFromReplica`, over the data connection to it, bound to
+    /// the session. No attempt goes again, as the caller reads from the
+    /// primary instead, under the deferred lease that the caller holds for
+    /// both reads. A connection to the replica that closed fails the read at
+    /// once. The shutdown of the client, a sign-in or sign-out of the caller
+    /// since `lineage`, and a cancellation end the call.
+    func readOnReplica(
+        _ replica: UInt8, body: Body, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+    ) async throws -> ReplicaRead {
+        // The server answers a deferred read by its deadline less the reply
+        // margin, so a read that began before that and got no reply by the
+        // deadline was taken by a silent replica.
+        let lastAttempt = deadline - .microseconds(DeferredPollOptions.replyMarginMicroseconds)
+        let code = CommandCode.fetchMessagesFromReplica.rawValue
+        if let ended = await coordinator.callRefusal(lineage, code: code) {
+            throw ended
+        }
+        guard hasSeenCluster else {
+            return .notOnReplica(IggyError(.featureUnavailable, context: "a single node has no replica to read from"))
+        }
+        let watermark = await coordinator.metadataWatermark
+        guard let identity = await coordinator.sessionIdentity(at: watermark) else {
+            return .notOnReplica(IggyError(.unauthenticated, context: "no session is bound to read from replica \(replica)"))
+        }
+        let fence = state.withLockedValue { $0.fence }
+        let reconnects = coordinator.configuration.reconnection.enabled
+        var opened: Slot?
+        let started = ContinuousClock.now
+        do {
+            let endpoint = try await endpoint(of: replica, lineage: lineage, coordinator: coordinator, deadline: deadline)
+            let slot = try slot(fence: fence, at: endpoint)
+            defer { withExtendedLifetime(slot) {} }
+            opened = slot
+            if slot.lostConnection {
+                // Waiting for a new connection would spend the budget of the
+                // read from the primary. The first read after the pause dials
+                // the replica again.
+                if reconnects {
+                    slot.forgetLostConnection()
+                }
+                return .failed(IggyError(.disconnected, context: "the connection to replica \(replica) closed"))
+            }
+            let (connection, _) = try await boundConnection(
+                in: slot, at: endpoint, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline,
+                dialDeadline: min(deadline, .now + ClientCore.failoverDialTimeout))
+            do {
+                var replay = Replay()
+                return .reply(
+                    try await exchange(
+                        on: connection, code: code, body: body, context: ClientCore.readContext(watermark), identity: identity, lineage: lineage,
+                        coordinator: coordinator, deadline: deadline, replay: &replay))
+            } catch let error as IggyError {
+                // As on the primary path: the server attaches the connection
+                // to no session any more, or the bind needs to run again.
+                switch error.code {
+                case .staleClient, .unauthenticated:
+                    if await coordinator.callRefusal(lineage, code: code) == nil {
+                        await connection.close()
+                    }
+                case .transientNotAccepted:
+                    slot.mark(connection, boundTo: nil)
+                default:
+                    break
+                }
+                throw error
+            }
+        } catch let unsent as UnsentRequest {
+            if let ended = await coordinator.callRefusal(lineage, code: code) {
+                throw ended
+            }
+            return .notOnReplica(unsent.refusal)
+        } catch let error as IggyError {
+            // A cancellation can reach the read as a failure of its connection.
+            try Task.checkCancellation()
+            if let ended = await coordinator.callRefusal(lineage, code: code) {
+                throw ended
+            }
+            let refusesSession = [IggyErrorCode.staleClient, .unauthenticated, .invalidSession, .sessionMismatch].contains(error.code)
+            if refusesSession, reconnects {
+                // The client closed the connection after the refusal, which
+                // says nothing about the link to the replica.
+                opened?.forgetLostConnection()
+            }
+            guard !refusesSession, started < lastAttempt, await sessionStands(identity, fence: fence, coordinator: coordinator) else {
+                return .notOnReplica(error)
+            }
+            return .failed(error)
+        }
+    }
+
+    /// Whether the session that `identity` names, read under `fence`, is
+    /// still the client's, so that a failure under it tells about the replica
+    /// that served it.
+    private func sessionStands(_ identity: Responses.SessionIdentity, fence: UInt128Value, coordinator: ClientCore) async -> Bool {
+        guard state.withLockedValue({ $0.fence == fence }), let current = await coordinator.sessionIdentity(at: identity.metadataWatermark) else {
+            return false
+        }
+        return Self.covers(current, identity)
     }
 
     func clusterOperationOnPrimary(
@@ -1257,8 +1423,16 @@ final class PollRouter: Sendable {
     ) async throws -> (body: ByteBuffer, version: ProtocolVersion) {
         let slot = try slot(fence: fence, at: endpoint)
         defer { withExtendedLifetime(slot) {} }
-        let (connection, version) = try await boundConnection(
-            in: slot, at: endpoint, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline, dialDeadline: dialDeadline)
+        let bound: BoundConnection
+        do {
+            bound = try await boundConnection(
+                in: slot, at: endpoint, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline, dialDeadline: dialDeadline)
+        } catch let error as IggyError where error.isReconnectable {
+            // Only a bind fails this way. Another connection or sign-in can
+            // lift it, so the request is routed again.
+            throw IggyError(.transientNotAccepted, context: "binding the session on \(endpoint) failed: \(error)")
+        }
+        let (connection, version) = bound
         do {
             let response = try await exchange(
                 on: connection, code: code, body: body, context: context, identity: identity, lineage: lineage, coordinator: coordinator,
@@ -1302,7 +1476,8 @@ final class PollRouter: Sendable {
     /// connection that binds again go on, also when the server refuses the
     /// bind. Without automatic reconnection a connection that closed is not
     /// dialed again, as a link of the Rust SDK stays down, and the request is
-    /// refused until the caller connects.
+    /// refused until the caller connects. A bind that fails throws what
+    /// failed it, for the caller to grade.
     private func boundConnection(
         in slot: Slot, at endpoint: String, to identity: Responses.SessionIdentity, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant, dialDeadline: ContinuousClock.Instant
@@ -1360,10 +1535,7 @@ final class PollRouter: Sendable {
             if open == nil {
                 await connection.close()
             }
-            guard error.isReconnectable else {
-                throw error
-            }
-            throw IggyError(.transientNotAccepted, context: "binding the session on \(endpoint) failed: \(error)")
+            throw error
         }
         slot.mark(connection, boundTo: identity, version: version)
         return (connection, version)
@@ -1600,7 +1772,7 @@ final class PollRouter: Sendable {
     ) async throws -> Route {
         let watermark = coordinator.currentMetadataWatermark
         let (fence, cached, started) = state.withLockedValue { ($0.fence, $0.routes[key], $0.sequence) }
-        if let cached, cached.fence == fence, !cached.stale, cached.askFirst == nil, cached.refusedAt == 0, cached.context.metadataOp >= watermark,
+        if let cached, cached.isUsable(fence: fence, watermark: watermark),
             expectedPartitionsCount == nil || cached.floor.partitionsCount == 0 || cached.floor.partitionsCount == expectedPartitionsCount
         {
             return cached
@@ -1643,7 +1815,10 @@ final class PollRouter: Sendable {
                     if var known = state.routes[alias] {
                         known.floor = response
                         known.refusedAt = 0
-                        known.stale = known.stale || known.version < version
+                        if !known.stale, known.version < version {
+                            known.stale = true
+                            known.invalidatedAt = ContinuousClock.now
+                        }
                         state.routes[alias] = known
                     }
                 }
@@ -1883,6 +2058,7 @@ final class PollRouter: Sendable {
     }
 
     private func markNotPrimary(_ route: Route, partitionID: UInt32) {
+        let now = ContinuousClock.now
         state.withLockedValue { state in
             guard state.fence == route.fence else { return }
             state.sequence &+= 1
@@ -1892,6 +2068,7 @@ final class PollRouter: Sendable {
                 else { continue }
                 state.routes[key]?.refusedAt = state.sequence
                 state.routes[key]?.askFirst = route.primaryReplica
+                state.routes[key]?.invalidatedAt = now
             }
         }
     }
@@ -1916,8 +2093,11 @@ final class PollRouter: Sendable {
         }
     }
 
+    /// Runs `update`, which leaves a route unusable, on every alias of the
+    /// histories of `keys`, with the primary of the route of the key.
     private func updateAliases(_ keys: [RouteKey], update: (inout Route, UInt8) -> Void) {
         guard !keys.isEmpty else { return }
+        let now = ContinuousClock.now
         state.withLockedValue { state in
             var primaries: [ProgressKey: UInt8] = [:]
             primaries.reserveCapacity(keys.count)
@@ -1929,6 +2109,7 @@ final class PollRouter: Sendable {
                 for key in state.aliases[history] ?? [] {
                     guard var route = state.routes[key] else { continue }
                     update(&route, primary)
+                    route.invalidatedAt = now
                     state.routes[key] = route
                 }
             }
@@ -1940,21 +2121,73 @@ final class PollRouter: Sendable {
         state.aliases[ProgressKey(partitionID: partitionID, incarnation: route.context.incarnation)] ?? []
     }
 
-    /// `partitions` grouped by the replica that is their primary, in replica
+    /// The primary of the cached route of `key`, also of a stale one, as
+    /// `cached_primary` in the Rust SDK. A read in the rack of the client and
+    /// a balanced send take it only as a hint: the call routes by its own
+    /// lookup.
+    func cachedPrimary(_ key: RouteKey) -> UInt8? {
+        state.withLockedValue { $0.routes[key]?.primaryReplica }
+    }
+
+    /// The fence of the current session, which a primary that a send learns
+    /// is kept with.
+    var sessionFence: UInt128Value {
+        state.withLockedValue { $0.fence }
+    }
+
+    /// The cached route of `key` for a balanced send of the session at
+    /// metadata `watermark`: its primary while a routed request could go by
+    /// it and it was looked up at most `maxAge` before `now`. A balanced send
+    /// takes any other primary as unknown, so it learns the primary again
+    /// and follows a partition that moved into the rack of the client, also
+    /// one whose route a refusal as not primary marked moved. A route that
+    /// became unusable without a fetch or a refusal counts as unusable since
+    /// its lookup.
+    func cachedPrimary(_ key: RouteKey, usableAt watermark: UInt64, lookedUpWithin maxAge: Duration, now: ContinuousClock.Instant) -> CachedPrimary {
+        state.withLockedValue { state in
+            guard let route = state.routes[key] else {
+                return .absent
+            }
+            guard route.isUsable(fence: state.fence, watermark: watermark) else {
+                return .invalidated(since: route.invalidatedAt ?? route.lookedUpAt)
+            }
+            return now - route.lookedUpAt <= maxAge ? .current(route.primaryReplica) : .absent
+        }
+    }
+
+    /// The primary of a readiness group and the node that reads it.
+    private struct ReadGroup: Hashable, Comparable {
+        let primary: UInt8
+        let reader: UInt8
+
+        static func < (lhs: ReadGroup, rhs: ReadGroup) -> Bool {
+            (lhs.primary, lhs.reader) < (rhs.primary, rhs.reader)
+        }
+    }
+
+    /// `partitions` grouped by the replica that is their primary and by the
+    /// node `readNode` picks to read each one from its primary, in replica
     /// order, as `readiness_groups` in the Rust SDK: each group keeps the
     /// order of `partitions` and is split into groups of at most the
-    /// partitions one request names. On a single node they form one group.
+    /// partitions one request names. Without `readNode` that node is the
+    /// primary. On a single node they form one group.
     func primaryGroups(
-        stream: Identifier, topic: Identifier, partitions: [UInt32], lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+        stream: Identifier, topic: Identifier, partitions: [UInt32], lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant,
+        readNode: (@Sendable (_ partitionID: UInt32, _ primary: UInt8) -> UInt8)? = nil
     ) async throws -> [[UInt32]] {
-        let groups = try await retryingLookups(lineage: lineage, coordinator: coordinator, deadline: deadline) { clustered in
-            var groups: [UInt8: [UInt32]] = [:]
+        let primaries = try await retryingLookups(lineage: lineage, coordinator: coordinator, deadline: deadline) { clustered in
+            var primaries: [UInt8] = []
+            primaries.reserveCapacity(partitions.count)
             for partition in partitions {
                 let key = RouteKey(stream: stream, topic: topic, partitionID: partition)
                 let route = try await route(key, clustered: clustered, lineage: lineage, coordinator: coordinator, deadline: deadline)
-                groups[route.primaryReplica, default: []].append(partition)
+                primaries.append(route.primaryReplica)
             }
-            return groups
+            return primaries
+        }
+        var groups: [ReadGroup: [UInt32]] = [:]
+        for (partition, primary) in zip(partitions, primaries) {
+            groups[ReadGroup(primary: primary, reader: readNode?(partition, primary) ?? primary), default: []].append(partition)
         }
         return groups.sorted { $0.key < $1.key }.flatMap { group in
             stride(from: 0, to: group.value.count, by: Requests.maxPartitionsPerRequest).map {

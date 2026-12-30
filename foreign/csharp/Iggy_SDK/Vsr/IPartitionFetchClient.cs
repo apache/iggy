@@ -32,4 +32,10 @@ internal interface IPartitionFetchClient
 
     Task<IReadOnlyList<IReadOnlyList<uint>>> ReadinessGroupsAsync(Identifier streamId, Identifier topicId,
         IReadOnlyList<uint> partitions, CancellationToken token = default);
+
+    /// <summary>
+    ///     A value that changes when the node that reads a partition of the topic may have changed, so the reader
+    ///     looks its groups up again. Constant for a transport that reads every partition from its primary.
+    /// </summary>
+    ulong DestinationsGeneration(Identifier streamId, Identifier topicId) => 0;
 }
