@@ -511,6 +511,9 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			err = nil
 			continue
 		}
+		// Only an attempt with a bound session can report that session as lost.
+		// An unbound read can share the fence of a sign-in in flight, which
+		// binds its session at that same fence.
 		bound := c.session.Bound()
 		if bound {
 			if err = c.bindLink(ctx, link); err != nil {
@@ -579,7 +582,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			}
 			if bound && isDetachedError(reply.err) {
 				reply.err = ierror.ErrTransientNotCommitted
-			} else if isSessionError(reply.err) {
+			} else if bound && isSessionError(reply.err) {
 				c.recoverSession(operation.fence)
 			}
 			if progress && sent {
@@ -757,7 +760,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 					err = nil
 					continue
 				}
-			} else if isSessionError(err) {
+			} else if bound && isSessionError(err) {
 				c.recoverSession(operation.fence)
 			}
 			if operation.query != nil && needsRelookup(err) {

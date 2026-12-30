@@ -1147,18 +1147,77 @@ func TestDriverEndsARestartedReadWith58AfterItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	serve(peer, func(_ int, _ request) []byte {
-		// The read sees both changes at once, because it compares the fence
-		// under the same lock.
+		// The driver reads the fence without this lock once the exchange
+		// wakes, so the session changes before the context ends.
 		client.mtx.Lock()
 		defer client.mtx.Unlock()
-		cancel()
 		client.recovery, client.recoveryCancel = context.WithCancel(context.Background())
 		client.session.Reset()
 		client.invalidateSessionLocked()
+		cancel()
 		return nil
 	})
 
 	require.ErrorIs(t, client.Ping(ctx), ierror.ErrTransientNotAccepted)
+}
+
+// readWhileASignInBinds sends a read after a sign-in raised the fence and
+// before it binds its session. The server binds the session at that fence and
+// then sends answer. The new session outlives the read, whose error is returned.
+func readWhileASignInBinds(t *testing.T, answer func(read request) []byte) error {
+	t.Helper()
+	peer, connection := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	client := newTestClient(t, connection)
+	// A recovery that starts by mistake ends at once and dials nothing.
+	client.config.reconnection.enabled = false
+	client.config.serverAddress = "invalid-address"
+	client.mtx.Lock()
+	client.loggedOut = true
+	client.invalidateSessionLocked()
+	client.session.BeginRegister()
+	fence, identity := client.sessionFence, client.session.ClientID()
+	client.mtx.Unlock()
+	server := serve(peer, func(_ int, read request) []byte {
+		client.mtx.Lock()
+		defer client.mtx.Unlock()
+		_ = client.session.Bind(managedLinkSession)
+		client.loggedOut = false
+		return answer(read)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+
+	_, err := client.GetStreams(ctx)
+
+	client.mtx.Lock()
+	defer client.mtx.Unlock()
+	require.True(t, client.session.Bound(), "the read ended the session of the sign-in")
+	require.Equal(t, managedLinkSession, client.session.SessionID())
+	require.Equal(t, identity, client.session.ClientID())
+	require.Equal(t, fence, client.sessionFence)
+	reads := server.recorded()
+	require.Len(t, reads, 1, "the read went out once")
+	require.Zero(t, reads[0].sessionID(), "the read carried no session")
+	return err
+}
+
+func TestDriverA40ForAReadWithoutASessionKeepsTheSessionBoundMeanwhile(t *testing.T) {
+	err := readWhileASignInBinds(t, func(read request) []byte {
+		return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+	})
+
+	require.ErrorIs(t, err, ierror.ErrUnauthenticated)
+}
+
+func TestDriverAnEvictionOfAReadWithoutASessionKeepsTheSessionBoundMeanwhile(t *testing.T) {
+	err := readWhileASignInBinds(t, func(request) []byte {
+		return evictionFrame(vsr.EvictionNoSession, 0, 0)
+	})
+
+	var eviction *vsr.EvictionError
+	require.ErrorAs(t, err, &eviction)
+	require.ErrorIs(t, err, ierror.ErrUnauthenticated)
 }
 
 // A send to replica 2 waits for its link. The test brings up the link to
