@@ -297,7 +297,7 @@ impl ProducerTable {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.entries.len()
     }
 }

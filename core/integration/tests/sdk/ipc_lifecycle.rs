@@ -26,6 +26,9 @@ use super::ipc_link::{
     send_and_poll, tcp_client, uses_ipc_within,
 };
 use iggy::prelude::*;
+use iggy_ipc::config::{ClientService, config};
+use iggy_ipc::iceoryx2::node::{Node, NodeState};
+use iggy_ipc::iceoryx2::prelude::CallbackProgression;
 use integration::harness::handle::common::SIGTERM_TIMEOUT;
 use integration::harness::{
     ClientConfig, ClientHandle, ServerHandle, TestBinary, create_user, login_user,
@@ -84,12 +87,9 @@ const SPREAD_CLIENTS: usize = 4;
 /// Where iceoryx2 keeps its files, as the Iggy configuration leaves it.
 const ICEORYX2_ROOT: &str = "/tmp/iceoryx2";
 const SHM_DIR: &str = "/dev/shm";
+const EVENTS_DIR: &str = "events";
 const NODES_DIR: &str = "nodes";
 const SERVICES_DIR: &str = "services";
-/// The details of a node name the process that owns it. The file name is
-/// the prefix of all iceoryx2 files of Iggy, then this.
-const NODE_DETAILS_FILE: &str = "node.details";
-const PROCESS_KEY: &str = "process";
 const PORT_TAG_SUFFIX: &str = ".port_tag";
 const SERVICE_TAG_SUFFIX: &str = ".service_tag";
 const SERVICE_SUFFIX: &str = ".service";
@@ -587,21 +587,24 @@ fn log_field(line: &str, key: &str) -> String {
 /// a server, so these ids are the only way to tell its files.
 fn ipc_ids_of(pid: u32) -> BTreeSet<String> {
     let root = Path::new(ICEORYX2_ROOT);
+    let config = config();
+    let prefix = config.global.prefix.as_str();
+    let pid = i32::try_from(pid).unwrap();
     let mut ids = BTreeSet::new();
-    for node in dir_entries(&root.join(NODES_DIR)) {
-        if !node.is_dir() {
-            continue;
+    Node::<ClientService>::list(&config, |state| {
+        let id = state.node_id();
+        if !matches!(state, NodeState::Alive(_))
+            || id.pid::<ClientService>().unwrap().value() != pid
+        {
+            return CallbackProgression::Continue;
         }
-        let Some((prefix, owner)) = node_owner(&node) else {
-            continue;
-        };
-        if owner != pid {
-            continue;
-        }
-        ids.insert(file_name(&node));
+        // The node directory uses hex, but its monitor files use decimal.
+        let node = root.join(NODES_DIR).join(format!("{prefix}{id}"));
+        ids.insert(id.to_string());
+        ids.insert(id.value().to_string());
         for tag in dir_entries(&node) {
             let name = file_name(&tag);
-            let Some(tagged) = name.strip_prefix(&prefix) else {
+            let Some(tagged) = name.strip_prefix(prefix) else {
                 continue;
             };
             if let Some(port) = tagged.strip_suffix(PORT_TAG_SUFFIX) {
@@ -612,20 +615,10 @@ fn ipc_ids_of(pid: u32) -> BTreeSet<String> {
                 ids.insert(service.to_owned());
             }
         }
-    }
+        CallbackProgression::Continue
+    })
+    .expect("list the live iceoryx2 nodes");
     ids
-}
-
-/// The prefix of the file names of `node` and the process that owns it.
-fn node_owner(node: &Path) -> Option<(String, u32)> {
-    let details = dir_entries(node)
-        .into_iter()
-        .find(|file| file_name(file).ends_with(NODE_DETAILS_FILE))?;
-    let prefix = file_name(&details)
-        .strip_suffix(NODE_DETAILS_FILE)?
-        .to_owned();
-    let owner = read_toml(&details)?.get(PROCESS_KEY)?.as_integer()?;
-    Some((prefix, u32::try_from(owner).ok()?))
 }
 
 fn shared_state_id(service_config: &Path) -> Option<String> {
@@ -643,7 +636,7 @@ fn files_named_by(ids: &BTreeSet<String>) -> BTreeSet<PathBuf> {
     let root = Path::new(ICEORYX2_ROOT);
     [
         PathBuf::from(SHM_DIR),
-        root.to_path_buf(),
+        root.join(EVENTS_DIR),
         root.join(NODES_DIR),
         root.join(SERVICES_DIR),
     ]

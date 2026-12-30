@@ -493,10 +493,11 @@ impl TopicMapping {
         if self.is_consumer_offsets(kafka_topic) {
             return (self.meta_stream.as_str(), CONSUMER_OFFSETS_IGGY_TOPIC);
         }
-        self.topics.get(kafka_topic).map_or_else(
-            || (self.default_stream.as_str(), kafka_topic),
-            |over| (over.stream.as_str(), over.topic.as_str()),
-        )
+        self.topics
+            .get(kafka_topic)
+            .map_or((self.default_stream.as_str(), kafka_topic), |over| {
+                (over.stream.as_str(), over.topic.as_str())
+            })
     }
 
     /// The Kafka name that lists Iggy topic `topic` of stream `stream`, by the rules of
