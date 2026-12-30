@@ -55,7 +55,7 @@ pub use migration::{
 pub use node::ClusterNode;
 pub use node_id::ClusterNodeId;
 /// Earlier name for the cancellation request, retained for existing callers.
-#[deprecated(note = "use CancelClusterOperation")]
+#[deprecated(since = "0.12.1-edge.6", note = "use CancelClusterOperation")]
 pub type CancelClusterAdmission = CancelClusterOperation;
 pub use operation::{
     ActivateRelease, AdmitClusterNode, CancelClusterOperation, ClusterActivationBlocker,

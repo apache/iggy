@@ -391,13 +391,13 @@ impl OrphanCandidates {
 
     /// Orphans that the last full sweep found.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.found.len()
     }
 
     /// Whether the last full sweep found no orphan.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.found.is_empty()
     }
 }

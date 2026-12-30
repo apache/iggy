@@ -21,11 +21,16 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { Script } from 'node:vm';
 
-const { stdout: source } = await promisify(execFile)('yq', [
-  '-er', '.jobs.apply.steps[] | select(.id == "dispatch") | .with.script',
-  '.github/workflows/pr-triage-apply.yml',
-]);
-const dispatch = new Script(`(async () => { ${source} })()`);
+async function workflowScript(workflow, job, step) {
+  const { stdout } = await promisify(execFile)('yq', [
+    '-er', `.jobs.${job}.steps[] | select(.id == "${step}") | .with.script`,
+    `.github/workflows/${workflow}.yml`,
+  ]);
+  return new Script(`(async () => { ${stdout} })()`);
+}
+
+const dispatch = await workflowScript('pr-triage-apply', 'apply', 'dispatch');
+const unmark = await workflowScript('stale-prs-unmark-on-activity', 'unmark', 'unmark');
 
 const REVIEW = 'S-waiting-on-review';
 const AUTHOR = 'S-waiting-on-author';
@@ -88,4 +93,27 @@ test('an earlier manual choice, other labels and bot activity do not block a new
     { ...manual, actor: { login: 'github-actions[bot]', type: 'Bot' } },
   ];
   assert.deepEqual(await applyReview(events), [['set', 'bug', AUTHOR]]);
+});
+
+function unmarkStale(labels, removeLabel) {
+  const issues = { listLabelsOnIssue: () => labels.map(name => ({ name })), removeLabel };
+  return unmark.runInNewContext({
+    github: { rest: { issues }, paginate: (method, params) => method(params) },
+    context: { repo: { owner: 'apache', repo: 'iggy' } },
+    process: { env: { PR_NUMBER: '42' } },
+  });
+}
+
+test('PR activity removes only S-stale and skips writes when it is absent', async () => {
+  const writes = [];
+  const remove = target => writes.push({ ...target });
+  await unmarkStale(['bug', REVIEW, 'S-stale'], remove);
+  await unmarkStale(['bug', REVIEW], remove);
+  assert.deepEqual(writes, [{ owner: 'apache', repo: 'iggy', issue_number: 42, name: 'S-stale' }]);
+});
+
+test('stale removal tolerates concurrent reconciliation but reports permission errors', async () => {
+  const fail = status => () => { throw Object.assign(new Error('remove label'), { status }); };
+  await unmarkStale(['S-stale'], fail(404));
+  await assert.rejects(unmarkStale(['S-stale'], fail(403)), { status: 403 });
 });

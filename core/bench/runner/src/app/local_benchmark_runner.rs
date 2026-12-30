@@ -139,7 +139,7 @@ impl LocalBenchmarkRunner {
     }
 
     fn checkout_branch(&self, branch: &Branch) -> Result<()> {
-        let branch_name = branch.name()?.context("Branch name is not valid UTF-8")?;
+        let branch_name = branch.name().context("Failed to read branch name")?;
         self.repo
             .set_head(&format!("refs/heads/{branch_name}"))
             .with_context(|| format!("Failed to set HEAD to branch '{branch_name}'"))?;
