@@ -597,18 +597,32 @@ The server can refuse a read because another member owns the partition (`CONSUME
 The partition keeps its position and what the close needs, and asks for its assignment. From then on, it names owner generation 0 instead of each owner that it saw up to that refusal. After the n-th such refusal in a row, it reads again after the retry interval times 2^(n-1), at most 32 times the retry interval. Only a leave that the assignment shows drops that state. The sixth such refusal in a row is reported once without a stop, and the count starts again.
 After a lost membership, as after a lost session, the count also starts again, and the partition reads at once.
 
-`lastStoredOffset(partitionId)` is the offset the reader last stored for a partition: by a commit, an automatic store or the close, and under `OnRead` by a seek or at the end of each committing read, which can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. It is empty until the reader stores, and a delete empties it.
-Under `OnRead` a seek to offset 0 deletes the stored offset, so it empties the value too. Under `Manual` and `Auto` a seek writes nothing, so the value stays until the next store.
-The server never moves its offset back, so after an `OnRead` read of messages that the server already stored past, the value is the end of that batch, below the offset of the server. A read without a commit, such as the read of a gap after a lost read, leaves the value unchanged.
-A `commit` of a checkpoint that the reader did not deliver in the current generation of its partition, or of an offset at or below the last commit, completes without a store and leaves the value unchanged.
-The server answers an `OnRead` read before it replicates the offset that the read stored, so a failover of the primary can lose that offset (see [Retained TCP operations](#retained-tcp-operations)).
-The value is kept locally, so stores by other members or sessions do not change it, and a partition that leaves and comes back keeps its earlier value until it stores again.
-When the close looks up the stored offset of a partition to move it back and the server holds none, the close empties the value.
-Under `OnRead` the close moves back only the partitions that the reader still reads, so a partition that left the assignment keeps its value. A partition that handed over nothing moves back to the offset before its first batch that was not handed over. When that batch starts at offset 0, the close empties the value, and deletes the stored offset when the server holds one.
-A store with an unknown outcome or a cancelled read leaves it unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
-`IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for.
-
 The blocking client builds a blocking reader with `org.apache.iggy.client.blocking.reader.PartitionReader.build(client.reader(...))`, whose `next(Duration)` returns empty at its timeout and keeps the batch for the next call.
+
+## Offset management
+
+`lastStoredOffset(partitionId)` returns the offset that a partition reader last stored for a partition, or empty if there is none. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for. `0.10.0` does not have this method.
+
+The commit policy decides what changes the value:
+
+| Event | `lastStoredOffset` value under `Manual` or `Auto` commit policies | `lastStoredOffset` value under `OnRead` commit policy |
+| --- | --- | --- |
+| Nothing stored yet | Empty | Empty |
+| A read returns messages | No change. Reading does not commit an offset | Equals the offset of the last message that a committing read returned. The server stores it as part of the read, before the reader hands you the messages. The server never moves its offset back, so after a read of messages that the server already stored past, the value is the end of that batch, below the offset of the server. For example, a read of offsets 5 to 8 while the server holds 9 gives 8, and the server keeps 9. A read without a commit, such as the read of a gap after a lost read, leaves the value unchanged |
+| Manual or Auto commit | <ul><li>Equals the offset of the last store that the server accepted: the checkpoint you pass to `commit(checkpoint)`, or, under `Auto`, the offset that the reader commits for you.</li><li>Within one generation of the partition the stores only move forward, so the value is the highest offset stored in that generation.</li><li>Commits that wait behind a store in flight become one store of the highest of their offsets. For example, commits of offsets 5 through 10 all succeed, and the value is 10.</li><li>A commit of a checkpoint that the reader did not deliver in the current generation, or of an offset at or below the highest offset stored in that generation, completes without a store and leaves the value unchanged.</li><li>A seek starts a new generation, so a commit of a message delivered after it can store below the value, and the value moves back to it.</li></ul> | No change. `commit(checkpoint)` is refused and there is no automatic commit, because the read already stored the offset |
+| Seek to offset 0 or `first()` | No change | Empty, because no message comes before offset 0 |
+| Seek to an offset above 0 | No change | Equals the offset just before the target. A seek to 10 gives 9 |
+| Seek to a timestamp | No change | Works like a seek to the offset of the first message at or after that time. No change if there is no such message |
+| Seek to `last()` or `next()` | No change | No change |
+| Close | `Manual`: no change, because close commits nothing. `Auto`: equals the offset that close commits, for the latest message that counts under `CommitAfter` | <ul><li>If the reader handed you every batch it read: no change.</li><li>If it handed you some messages of the partition but not all: equals the offset of the last message handed to you.</li><li>If it handed you nothing from the partition: equals the offset before its first batch that was not handed to you.</li><li>If that batch starts at offset 0, or close looks up the stored offset and the server holds none: empty. Close deletes the stored offset when the server holds one.</li><li>If the partition left the assignment: no change, because close moves back only the partitions that the reader still reads.</li></ul> |
+
+Some rules hold for every event:
+
+- Stores by other members or sessions do not change the value, and a partition that leaves the assignment and comes back keeps its earlier value until it stores again.
+- A store with an unknown outcome or a cancelled read leaves the value unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
+- Under `OnRead` the value can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. The server answers such a read before it replicates the offset, so a failover of the primary can lose that offset (see [Retained TCP operations](#retained-tcp-operations)).
+- A store with an unknown outcome or a cancelled read leaves the value unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
+hen the value is the offset before the next read of the partition.
 
 ### Consumer
 
