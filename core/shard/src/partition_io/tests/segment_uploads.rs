@@ -28,9 +28,10 @@ use iggy_object_store::{
     InlineTierExecutor, KeyLayout, MemoryStore, ObjectStoreError, TierJobCancelled, TierScopeToken,
 };
 use partitions::{
-    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadError,
-    UploadOutcome,
+    ExecutorUploader, LocalEnvelope, RemoteSegments, SegmentLocation, SegmentUpload,
+    SegmentUploader, UploadError, UploadOutcome, upload_segment,
 };
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Sealed segments the fixture's primary holds, of one message each.
@@ -68,6 +69,9 @@ enum Store {
 struct RecordingUploader {
     uploader: ExecutorUploader<InlineTierExecutor<MemoryStore>>,
     store: Cell<Store>,
+    /// What the store does with the next uploads, one each, before `store`
+    /// answers again.
+    next: RefCell<VecDeque<Store>>,
     started: RefCell<Vec<u64>>,
 }
 
@@ -79,8 +83,13 @@ impl RecordingUploader {
                 KeyLayout::new("segments").unwrap(),
             ),
             store: Cell::new(store),
+            next: RefCell::default(),
             started: RefCell::default(),
         })
+    }
+
+    fn answer_next(&self, stores: impl IntoIterator<Item = Store>) {
+        self.next.borrow_mut().extend(stores);
     }
 
     fn started(&self) -> Vec<u64> {
@@ -96,7 +105,8 @@ impl SegmentUploader for RecordingUploader {
         storage: partitions::WalStorage,
     ) -> LocalBoxFuture<'static, UploadOutcome> {
         self.started.borrow_mut().push(upload.record.start_offset);
-        match self.store.get() {
+        let store = self.next.borrow_mut().pop_front();
+        match store.unwrap_or_else(|| self.store.get()) {
             Store::Stores => self.uploader.upload(upload, scope, storage),
             Store::Refuses => Box::pin(std::future::ready(Ok(Err(UploadError::Store(
                 ObjectStoreError::Unavailable("503".to_owned()),
@@ -148,6 +158,45 @@ async fn local_owner(directory: &Path) -> IoTestShard {
     partition.log.active_segment_mut().max_size = segment_size;
     partition.register_builtin_state_machines().unwrap();
     owner
+}
+
+/// Attach to the fixture's partition a store that holds every sealed segment
+/// as the primary uploads it. A replica asks the store before a `.log` leaves
+/// the disk.
+async fn attach_stored_segments(owner: &IoTestShard) {
+    let layout = KeyLayout::new("segments").unwrap();
+    let uploads: Vec<_> = {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        partition
+            .log
+            .segments()
+            .iter()
+            .zip(partition.log.storages())
+            .filter(|(segment, _)| segment.sealed)
+            .map(|(segment, storage)| {
+                let (log_path, index_path) = storage.segment_and_index_paths();
+                SegmentUpload {
+                    disk_io: partition.disk_io(),
+                    prefix: partitions::object_prefix(namespace(), 0),
+                    record: partition
+                        .sealed_segment_record(segment.start_offset)
+                        .unwrap(),
+                    log_path: log_path.unwrap(),
+                    index_path: index_path.unwrap(),
+                }
+            })
+            .collect()
+    };
+    let store = Rc::new(MemoryStore::new());
+    for upload in &uploads {
+        upload_segment(&*store, &layout, upload).await.unwrap();
+    }
+    owner
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace())
+        .unwrap()
+        .set_remote_segments(Rc::new(RemoteSegments::new(store, layout)));
 }
 
 /// How long the pump of [`pumped`] may take to stop once the body ended.
@@ -474,35 +523,42 @@ async fn given_a_store_that_refuses_when_passes_follow_should_retry_only_after_t
     until(&owner, |_| uploader.started() == [0, 0]).await;
 }
 
+/// The upload after a stored one starts once the stored one's advance
+/// commits, so the pump runs throughout and settles each result as it
+/// comes.
 #[compio::test]
 async fn given_a_failed_upload_when_a_later_one_is_stored_should_not_hold_back_the_next_pass() {
     let directory = tempfile::tempdir().unwrap();
-    let owner = Box::pin(sealed_owner(directory.path())).await;
+    let owner = tiered_owner(directory.path()).await;
     let uploader = RecordingUploader::new(Store::Refuses);
-    owner.set_segment_uploader(Some(uploader.clone()));
-    let failed_at = Instant::now();
-    owner.upload_segments_at(namespace(), true, failed_at).await;
-    let finished = finished_upload(&owner).await;
-    owner.segment_upload_finished_at(finished, failed_at).await;
+    uploader.answer_next([Store::Refuses, Store::Stores]);
+    let settled = |owner: &IoTestShard| {
+        let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+        partition.segment_upload_attempt().is_none()
+    };
 
-    uploader.store.set(Store::Stores);
-    let stored_at = failed_at + UPLOAD_RETRY_BASE;
-    owner.upload_segments_at(namespace(), true, stored_at).await;
-    let finished = finished_upload(&owner).await;
-    owner.segment_upload_finished_at(finished, stored_at).await;
-    uploader.store.set(Store::Refuses);
-    let _staged = owner.inbox.try_recv();
-    owner
-        .upload_segments_at(namespace(), false, stored_at)
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        owner.set_segment_uploader(Some(uploader.clone()));
+        owner
+            .upload_segments_at(namespace(), true, Instant::now())
+            .await;
+        until(&owner, |owner| uploader.started() == [0] && settled(owner)).await;
+        owner
+            .upload_segments_at(namespace(), true, Instant::now() + UPLOAD_RETRY_BASE)
+            .await;
+        until(&owner, |owner| {
+            uploader.started() == [0, 0, 1] && settled(owner)
+        })
         .await;
-    let finished = finished_upload(&owner).await;
-    owner.segment_upload_finished_at(finished, stored_at).await;
 
-    // The wait after the second failure is the base again, not its double.
-    owner
-        .upload_segments_at(namespace(), true, stored_at + UPLOAD_RETRY_BASE)
-        .await;
-    until(&owner, |_| uploader.started() == [0, 0, 1, 1]).await;
+        // The wait after the second failure is the base again, not its double.
+        owner
+            .upload_segments_at(namespace(), true, Instant::now() + UPLOAD_RETRY_BASE)
+            .await;
+        until(&owner, |_| uploader.started() == [0, 0, 1, 1]).await;
+    })
+    .await;
 }
 
 #[compio::test]
@@ -1006,7 +1062,7 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
             created_revision: created_revision + 1,
             attempt,
             record,
-            outcome: Ok(Ok(())),
+            outcome: Ok(Ok(partitions::StoredSegment::default())),
         })
         .await;
     assert_eq!(locations(&owner), [SegmentLocation::Local; 3]);
@@ -1018,7 +1074,7 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
             created_revision,
             attempt,
             record,
-            outcome: Ok(Ok(())),
+            outcome: Ok(Ok(partitions::StoredSegment::default())),
         })
         .await;
     assert_eq!(locations(&owner)[0], SegmentLocation::Uploaded);
@@ -1053,7 +1109,8 @@ async fn given_a_full_inbox_when_an_upload_finishes_should_settle_it_on_the_next
 
     assert!(owner.undelivered_segment_uploads.borrow().is_empty());
     assert_eq!(locations(&owner)[0], SegmentLocation::Uploaded);
-    until(&owner, |_| uploader.started() == [0, 1]).await;
+    let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
+    assert_eq!(partition.segment_upload_attempt(), None);
 }
 
 /// The pass that settles a result has sent that segment's advance, which the
@@ -1078,16 +1135,16 @@ async fn given_an_undelivered_result_when_a_timed_pass_settles_it_should_send_it
                 created_revision: partition.created_revision(),
                 attempt: partition.segment_upload_attempt().unwrap(),
                 record: partition.sealed_segment_record(0).unwrap(),
-                outcome: Ok(Ok(())),
+                outcome: Ok(Ok(partitions::StoredSegment::default())),
             });
 
         owner.request_upload_segments(namespace());
         until(&owner, |owner| floor(owner) == Some(0)).await;
+        until(&owner, |_| uploader.started() == [0, 1]).await;
     })
     .await;
 
     assert_eq!(head(&owner), SEALED_SEGMENTS + 1);
-    assert_eq!(uploader.started(), [0, 1]);
 }
 
 /// The partition skips a stored segment when it picks the next upload, so
@@ -1111,8 +1168,8 @@ async fn given_a_stored_segment_whose_advance_was_lost_when_a_timed_pass_runs_sh
         let record = partition.sealed_segment_record(0).unwrap();
         partition.note_segment_uploaded(&record);
 
-        // The pass after an upload starts the next one and leaves the
-        // advance alone: the upload that staged it sent that advance.
+        // The pass after an upload leaves the advance alone, as the upload
+        // that staged it sent that advance, and the next upload waits for it.
         owner.senders[0]
             .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
                 namespace: namespace(),
@@ -1121,11 +1178,13 @@ async fn given_a_stored_segment_whose_advance_was_lost_when_a_timed_pass_runs_sh
                 committed_up_to: None,
             }))
             .unwrap();
-        until(&owner, |_| uploader.started() == [1]).await;
+        until(&owner, |owner| owner.inbox_len() == 0).await;
+        assert_eq!(uploader.started(), Vec::<u64>::new());
         assert_eq!(head(&owner), SEALED_SEGMENTS);
 
         owner.request_upload_segments(namespace());
         until(&owner, |owner| floor(owner) == Some(record.end_offset)).await;
+        until(&owner, |_| uploader.started() == [1]).await;
     })
     .await;
 
@@ -1135,6 +1194,65 @@ async fn given_a_stored_segment_whose_advance_was_lost_when_a_timed_pass_runs_sh
         [1],
         "the stored segment is not sent again"
     );
+}
+
+/// The advance of the next segment would start right after the floor and
+/// cover the stored segment with only its own hash, so no replica could
+/// confirm the stored one. The next upload waits for the owed advance, and
+/// its commit starts it.
+#[compio::test]
+async fn given_a_lost_advance_when_the_next_upload_would_store_before_a_timed_pass_should_hold_it_and_confirm_every_segment()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = tiered_owner(directory.path()).await;
+    let uploader = RecordingUploader::new(Store::Stores);
+
+    pumped(&owner, async {
+        seal_segments(&owner).await;
+        attach_stored_segments(&owner).await;
+        owner.set_segment_uploader(Some(uploader.clone()));
+        let partition = owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap();
+        partition.set_local_envelope(Some(LocalEnvelope {
+            age: IggyExpiry::NeverExpire,
+            size: Some(0),
+        }));
+        let record = partition.sealed_segment_record(0).unwrap();
+        partition.note_segment_uploaded(&record);
+
+        owner.senders[0]
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
+                namespace: namespace(),
+                created_revision: staged_revision(&owner),
+                timed: false,
+                committed_up_to: None,
+            }))
+            .unwrap();
+        until(&owner, |owner| owner.inbox_len() == 0).await;
+        assert_eq!(uploader.started(), Vec::<u64>::new());
+        assert_eq!(head(&owner), SEALED_SEGMENTS);
+
+        owner.request_upload_segments(namespace());
+        until(&owner, |owner| {
+            locations(owner) == [SegmentLocation::Remote; 3]
+        })
+        .await;
+    })
+    .await;
+
+    assert_eq!(uploader.started(), [1, 2]);
+    assert_eq!(head(&owner), 2 * SEALED_SEGMENTS);
+    let manifest = owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace())
+        .unwrap()
+        .manifest(IggyTimestamp::now())
+        .unwrap();
+    assert_eq!(manifest.segments.len() as u64, SEALED_SEGMENTS);
 }
 
 /// The retention decision a pass handed to shard 0, as `(created revision,

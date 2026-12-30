@@ -808,7 +808,11 @@ async fn given_an_index_put_after_its_log_was_deleted_when_the_successor_uploads
         expected_index.as_slice()
     );
     let advance = wide
-        .finish_segment_upload(attempt, &replacement.record, &Ok(Ok(())))
+        .finish_segment_upload(
+            attempt,
+            &replacement.record,
+            &Ok(Ok(crate::StoredSegment::default())),
+        )
         .unwrap();
     Box::pin(apply(&mut wide, 100, advance)).await;
     assert_eq!(wide.tiered_floor(), Some(SEALED[1].1));
@@ -1712,7 +1716,11 @@ async fn given_an_upload_that_lands_after_its_segment_was_removed_when_it_finish
     let landed = IggyTimestamp::now();
 
     assert_eq!(
-        partition.finish_segment_upload(attempt, &upload.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(
+            attempt,
+            &upload.record,
+            &Ok(Ok(crate::StoredSegment::default()))
+        ),
         None,
         "no advance over a segment that is gone"
     );

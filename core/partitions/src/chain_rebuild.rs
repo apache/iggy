@@ -46,6 +46,7 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::object_delete::{ListedSegment, list_incarnation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, HashSource, SegmentRecord};
+use crate::segment_recovery::PartitionRecoveryRefusal;
 use crate::tiered_floor::AdvanceTieredFloor;
 
 #[cfg(test)]
@@ -75,6 +76,10 @@ pub struct LocalFront<'a> {
     pub stems_without_log: &'a [u64],
     /// The replicas of the partition's consensus group.
     pub replica_count: u8,
+    /// Where the gap before the first local segment starts, when its first
+    /// batch says that the log holds no offset between the segment before
+    /// it and the front.
+    pub front_gap_start: Option<u64>,
 }
 
 impl LocalFront<'_> {
@@ -221,6 +226,13 @@ const fn first_kept(watermark: Option<u64>) -> u64 {
         Some(last_removed) => last_removed.saturating_add(1),
         None => 0,
     }
+}
+
+/// Whether a log never held the offsets from `first_kept` up to its front:
+/// its first batch marks a gap that starts at or below `first_kept`, as a
+/// linked log that starts after a gap does.
+const fn never_held(front_gap_start: Option<u64>, first_kept: u64) -> bool {
+    matches!(front_gap_start, Some(gap_start) if gap_start <= first_kept)
 }
 
 /// What a partition whose chain is gone does about it.
@@ -441,8 +453,17 @@ impl fmt::Display for ChainLostReason {
 /// the `.anchor` of the segment behind, so a front that starts above the
 /// first offset retention kept with neither a floor nor such a file was
 /// never evicted. Retention that ran before tiering took effect commits no
-/// watermark and leaves such a front, so the partition recovers as it would
-/// untiered, and its new chain records that front.
+/// watermark and leaves such a front, and so does a front lost with the
+/// chain. Either way the store holds nothing below it, and the partition
+/// starts a fresh chain. A copy with peers starts it without the trim point
+/// of that front, see [`untrimmed_front`]: every replica of the partition
+/// can restart after the tiering update and before its first chain write,
+/// and refusing them would leave no donor.
+///
+/// A new chain under an existing floor holds no advance for the segments at
+/// or below it. The floor repair, see
+/// [`crate::IggyPartition::begin_floor_repair`], finds them in the store
+/// once the partition serves, so boot does not wait for the store.
 #[must_use]
 pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     let from = local.first_kept();
@@ -460,13 +481,84 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     {
         return ChainLoss::Refuse(lost);
     }
-    if front <= from {
-        return ChainLoss::Fresh;
-    }
-    if local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from) {
+    if front > from
+        && (local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from))
+    {
         return ChainLoss::Rebuild;
     }
     ChainLoss::Fresh
+}
+
+/// A front above the first offset retention kept that no trim point in the
+/// chain accounts for, see [`untrimmed_front`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UntrimmedFront {
+    /// The first offset of the log.
+    pub first_start: u64,
+    /// The first offset the committed truncation kept.
+    pub first_kept: u64,
+}
+
+impl UntrimmedFront {
+    /// The trim point of the front: the last offset before it.
+    #[must_use]
+    pub const fn trim_point(&self) -> u64 {
+        self.first_start.saturating_sub(1)
+    }
+
+    /// The refusal of a copy that holds no segment at all above this front.
+    #[must_use]
+    pub const fn refusal(&self) -> PartitionRecoveryRefusal {
+        PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: self.first_start,
+            first_kept: self.first_kept,
+        }
+    }
+}
+
+/// The front that a copy with peers serves without its trim point.
+///
+/// The log starts at `front` under the truncation `watermark`, in a group of
+/// `replica_count` replicas, and the chain file records no trim point or is
+/// gone.
+///
+/// A new chain holds the trim point of a front above zero from its first
+/// write, and retention raises the trim point before it unlinks anything,
+/// and boot refuses a front above a segment the chain records. So a front
+/// above the first offset retention kept is one that retention left before
+/// the chain existed, as when every replica restarts after its topic turns
+/// tiering on and before its first chain write, unless the log never held
+/// the offsets below it: a linked log can start after a gap, which the
+/// first batch of its first segment records from `front_gap_start`, and a
+/// chain an older build created records no trim point for it.
+///
+/// Its primary would commit the trim point of that front as a truncation of
+/// every replica, which removes offsets its peers may still hold. So the
+/// copy neither records nor commits it, and sends no floor advance, until a
+/// committed truncation covers the front, see
+/// [`crate::IggyPartition::withhold_trim_point`]. A sole copy records it, as
+/// one that lost its chain does.
+#[must_use]
+pub const fn untrimmed_front(
+    front: Option<u64>,
+    front_gap_start: Option<u64>,
+    watermark: Option<u64>,
+    replica_count: u8,
+) -> Option<UntrimmedFront> {
+    let first_kept = first_kept(watermark);
+    match front {
+        Some(first_start)
+            if first_start > first_kept
+                && replica_count > 1
+                && !never_held(front_gap_start, first_kept) =>
+        {
+            Some(UntrimmedFront {
+                first_start,
+                first_kept,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// What a rebuild asks of the store.
@@ -559,10 +651,6 @@ pub struct RebuildInput<'a> {
     /// The first offset of the segment the WAL checkpoint names, which
     /// recovery keeps on disk.
     pub checkpoint_start: Option<u64>,
-    /// Where the gap before the first local segment starts, when its first
-    /// batch says that the log holds no offset between the segment before
-    /// it and the front.
-    pub front_gap_start: Option<u64>,
 }
 
 /// Why a rebuild wrote no chain.
@@ -644,7 +732,7 @@ pub fn rebuild_front(
         front,
         floor: local.floor,
         checkpoint_start: input.checkpoint_start,
-        front_gap_start: input.front_gap_start,
+        front_gap_start: local.front_gap_start,
     };
     let mut walked = walk.objects(from)?;
     walk.cross_check(&mut walked, from)?;
@@ -1171,7 +1259,8 @@ impl Walk<'_> {
     }
 
     /// Check what the walk took against the manifest, and take each CRC32C
-    /// the store did not give from it.
+    /// the store did not give from it, and each largest timestamp above the
+    /// stored one.
     fn cross_check(&self, walked: &mut [Walked], from: u64) -> Result<(), ChainLost> {
         let ManifestRead::Read(manifest) = &self.view.manifest else {
             return Ok(());
@@ -1203,18 +1292,20 @@ impl Walk<'_> {
             };
             let object = &mut walked[at];
             let metadata = &object.metadata;
+            // The largest timestamp is not compared: the primary that wrote
+            // the manifest may have recovered it otherwise than the one that
+            // stored the object. Neither is above the newest batch's, so the
+            // larger one is kept below.
             let agrees = (
                 metadata.end_offset,
                 metadata.start_timestamp,
                 metadata.end_timestamp,
-                metadata.max_timestamp,
                 metadata.size,
                 metadata.hash,
             ) == (
                 segment.end_offset,
                 segment.start_timestamp,
                 segment.end_timestamp,
-                segment.max_timestamp,
                 segment.size,
                 segment.hash,
             ) && object.crc32c.is_none_or(|crc32c| crc32c == segment.crc32c);
@@ -1226,6 +1317,8 @@ impl Walk<'_> {
                 ));
             }
             let _: &mut u32 = object.crc32c.get_or_insert(segment.crc32c);
+            object.metadata.max_timestamp =
+                object.metadata.max_timestamp.max(segment.max_timestamp);
         }
         Ok(())
     }
