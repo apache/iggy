@@ -114,6 +114,8 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `iggy::ffi::from_connection_string()` accepts these strings. `new_connection()` instead takes an `IggyClientConfig`: `{}` selects TCP at `127.0.0.1:8090` without automatic login, and its `server_address` field overrides that address. Binary clients authenticate from their connection string during `connect()`. HTTP requires an explicit `login_user()` call. See [connection strings](/docs/sdk/connection-strings) for the supported options and credential syntax.
 
+`IggyBlockingClient::Builder::WithClientRack("eu-west-1a")`, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The builder refuses an empty or whitespace-only rack.
+
 > Unreleased: an HTTP client can also sign in with an explicit `login_with_personal_access_token()` call in place of `login_user()`. `server-0.10.0` has no such call.
 
 ## Helper types

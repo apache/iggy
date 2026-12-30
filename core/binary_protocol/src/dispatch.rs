@@ -225,6 +225,11 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
     CommandMeta::non_replicated(ATTEST_MIGRATION_CODE, "cluster.attest_migration"),
     CommandMeta::non_replicated(IMPORT_PARTITION_CODE, "cluster.import_partition"),
     CommandMeta::non_replicated(GET_IPC_KEY_CODE, "ipc.key"),
+    CommandMeta::non_replicated(GET_NODE_RACKS_CODE, "cluster.node_racks"),
+    CommandMeta::non_replicated(
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
+        "message.fetch_from_replica",
+    ),
     CommandMeta::non_replicated(GET_PARTITION_END_CODE, "partition.end"),
 ];
 
@@ -311,7 +316,9 @@ pub const fn command_index(code: u32) -> Option<usize> {
         ATTEST_MIGRATION_CODE => 61,
         IMPORT_PARTITION_CODE => 62,
         GET_IPC_KEY_CODE => 63,
-        GET_PARTITION_END_CODE => 64,
+        GET_NODE_RACKS_CODE => 64,
+        FETCH_MESSAGES_FROM_REPLICA_CODE => 65,
+        GET_PARTITION_END_CODE => 66,
         _ => return None,
     };
     Some(idx)

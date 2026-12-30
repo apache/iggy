@@ -316,6 +316,14 @@ where
         self.forget_parked_votes(namespace.inner());
         self.forget_link_holds(namespace);
         self.forget_geo_positions_partition(namespace);
+        // Here and not on the next tick: a partition created in its place
+        // before then takes the namespace, and its first sends would claim
+        // their offsets behind these, which never reach it. A refused staged
+        // send answers the held and delayed ones too, but with none staged
+        // they would wait on for the new partition.
+        self.deny_staged_fresh_sends(namespace);
+        self.deny_held_sends(namespace);
+        self.deny_delayed_fresh_sends(namespace);
     }
 
     /// Stage an eviction pass for `namespace` on this shard's pump. A refused

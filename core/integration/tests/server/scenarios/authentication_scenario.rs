@@ -290,7 +290,7 @@ async fn call_system_command(
             )
             .await
             .map(|_| ()),
-        GET_IPC_KEY_CODE => client
+        GET_IPC_KEY_CODE | GET_NODE_RACKS_CODE => client
             .send_binary_request(code, Bytes::new())
             .await
             .map(|_| ()),
@@ -490,7 +490,7 @@ async fn call_message_command(
                 .await
                 .map(|_| ())
         }
-        FETCH_MESSAGES_CODE => {
+        FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
             let options = DeferredPollOptions::default();
             let poll = poll_request(ctx);
             let request = FetchMessagesRequest {

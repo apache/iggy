@@ -152,6 +152,7 @@ class PartitionRoutesTest {
                 0,
                 false,
                 null,
-                0L);
+                0L,
+                new RouteConfirmation(0));
     }
 }

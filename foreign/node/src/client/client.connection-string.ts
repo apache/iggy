@@ -115,7 +115,7 @@ export const parseConnectionString = (connectionString: string): ClientConfig =>
         reconnect: { ...CONNECTION_STRING_RECONNECT }
       };
   const { tls, reconnect, heartbeatInterval, maxPendingOperations,
-    maxPendingOperationBytes, ...transportOptions } = options;
+    maxPendingOperationBytes, clientRack, ...transportOptions } = options;
 
   const config: ClientConfig = {
     transport: tls ? 'TLS' : 'TCP',
@@ -137,6 +137,8 @@ export const parseConnectionString = (connectionString: string): ClientConfig =>
     config.maxPendingOperations = maxPendingOperations;
   if (maxPendingOperationBytes !== undefined)
     config.maxPendingOperationBytes = maxPendingOperationBytes;
+  if (clientRack !== undefined)
+    config.clientRack = clientRack;
 
   return config;
 };
@@ -150,7 +152,8 @@ type ParsedConnectionOptions = {
   reconnect: ReconnectOption,
   heartbeatInterval?: number,
   maxPendingOperations?: number,
-  maxPendingOperationBytes?: number
+  maxPendingOperationBytes?: number,
+  clientRack?: string
 };
 
 const parseConnectionOptions = (
@@ -221,6 +224,11 @@ const parseConnectionOptions = (
         parsed[name === 'max_pending_operations' ? 'maxPendingOperations' : 'maxPendingOperationBytes'] = limit;
         break;
       }
+      case 'client_rack':
+        if (value.trim().length === 0)
+          throw new TypeError(`option "${name}" must not be blank`);
+        parsed.clientRack = value;
+        break;
       default:
         throw new TypeError(`unknown option "${name}"`);
     }
