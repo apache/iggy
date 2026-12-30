@@ -634,7 +634,7 @@ struct Doubts {
 }
 
 impl Doubts {
-    fn any(&self) -> bool {
+    const fn any(&self) -> bool {
         self.uncovered_miss || !self.conflicts.is_empty()
     }
 }

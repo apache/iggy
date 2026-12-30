@@ -22,13 +22,41 @@ use super::{
 use crate::long_term_rewrite::LongTermRewrites;
 use crate::object_delete::{RETIRED_SEGMENTS_PER_TURN, RetiredSegment};
 use crate::segment::{Segment, SegmentLocation};
-use crate::{ObjectDeleteProgress, PartitionsConfig};
+use crate::segment_chain::SegmentRecord;
+use crate::{ObjectDeleteProgress, PartitionsConfig, RemoteSegments};
 use consensus::Consensus;
 use iggy_common::{IggyError, IggyTimestamp};
+use iggy_object_store::{ObjectPrefix, TierScope};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use std::time::Duration;
+use server_common::poll::PollHistoryId;
+use std::cell::Cell;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
+
+// A result waiting on file-lane admission is not an indefinite permission to unlink.
+const EVICTION_PROOF_MAX_AGE: Duration = Duration::from_secs(5);
+
+pub(super) struct EvictionCheck {
+    record: SegmentRecord,
+    prefix: ObjectPrefix,
+    history: PollHistoryId,
+    store: Rc<RemoteSegments>,
+    answer: Rc<Cell<Option<Result<Instant, ()>>>>,
+    _scope: TierScope,
+}
+
+impl EvictionCheck {
+    fn fresh(&self, verified_at: Instant) -> bool {
+        self.store
+            .runtime()
+            .now()
+            .saturating_duration_since(verified_at)
+            < EVICTION_PROOF_MAX_AGE
+    }
+}
 
 const MICROS_PER_SEC: u64 = 1_000_000;
 
@@ -63,7 +91,7 @@ where
     pub fn next_segment_upload(&self) -> Option<crate::SegmentUpload> {
         let slot = self.oldest_unuploaded_segment()?;
         let (segment, storage) = (&self.log.segments()[slot], &self.log.storages()[slot]);
-        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let record = self.undisputed_segment_record(segment)?;
         let (log_path, index_path) = storage.segment_and_index_paths();
         Some(crate::SegmentUpload {
             disk_io: self.disk_io(),
@@ -74,9 +102,10 @@ where
         })
     }
 
-    /// Start the next upload, when this replica is the primary and none is in
-    /// flight. The caller runs it under the returned scope and hands the
-    /// result to [`Self::finish_segment_upload`] with the returned attempt.
+    /// Start the next upload, when this replica is the primary, applied every
+    /// command committed before its view started, and none is in flight. The
+    /// caller runs it under the returned scope and hands the result to
+    /// [`Self::finish_segment_upload`] with the returned attempt.
     ///
     /// A replica that is no longer the primary cancels the upload it started,
     /// so a scan of a demoted replica is what stops its job.
@@ -97,13 +126,19 @@ where
             self.upload_cursor = None;
             return None;
         }
+        if !self.state_machines_current() {
+            return None;
+        }
         if self.segment_upload.is_some() {
             return None;
         }
         let upload = self.next_segment_upload()?;
         // A segment whose advance cannot be sent stays local: storing it
         // would spend disk reads on bytes no replica may evict.
-        let _: crate::tiered_floor::AdvanceTieredFloor = self.floor_advance_over(&upload.record)?;
+        if self.floor_advance_over(&upload.record).is_none() {
+            self.request_owed_trim_point();
+            return None;
+        }
         if !admit(upload.record.size) {
             return None;
         }
@@ -113,6 +148,20 @@ where
         let attempt = crate::SegmentUploadAttempt(self.segment_upload_attempts);
         self.segment_upload = Some((attempt, scope, upload.record.start_offset));
         Some((upload, token, attempt))
+    }
+
+    /// Ask the tiering lane for the trim point below the first segment when
+    /// the chain lacks it: the truncation an advance waits for is committed
+    /// only from a recorded trim point, and nothing else wakes an idle lane
+    /// for it.
+    pub(super) fn request_owed_trim_point(&mut self) {
+        let owed = self
+            .recordable_trim_point()
+            .is_some_and(|removed| self.chain_trim_point() < Some(removed));
+        if owed && let Some(prefix) = self.object_prefix() {
+            self.request_tiering(prefix);
+            self.notify_io();
+        }
     }
 
     /// The upload this partition waits for the result of.
@@ -129,7 +178,14 @@ where
 
     /// Take the result of upload `attempt`, of the segment in `record`.
     /// Returns the advance to commit when the segment is stored and this
-    /// replica is still the primary that started the upload.
+    /// replica is still the primary that started the upload, with every
+    /// command committed before its view started applied.
+    ///
+    /// A store that held the segment already with a larger largest timestamp
+    /// holds the newest message's. Every replica evicts the segment once the
+    /// advance applies, and keeps only its record, so the advance waits until
+    /// this replica's chain and segment carry the store's value:
+    /// [`Self::pending_floor_advance`] offers it from then on.
     ///
     /// The result of an attempt other than the one in flight changes nothing.
     /// A failure leaves the segment local, so a later scan offers it again. A
@@ -165,10 +221,13 @@ where
             return None;
         }
         match outcome {
-            Ok(Ok(())) if self.consensus.is_primary() && self.consensus.is_normal() => {
+            Ok(Ok(stored)) if self.state_machines_current() => {
+                if let Some(max_timestamp) = stored.larger_max_timestamp {
+                    self.record_stored_max_timestamp(record, max_timestamp);
+                }
                 self.note_segment_uploaded(record)
             }
-            Ok(Ok(())) | Err(_) => None,
+            Ok(Ok(_)) | Err(_) => None,
             Ok(Err(failure)) => {
                 if failure.is_transient() {
                     warn!(
@@ -189,6 +248,24 @@ where
                 }
                 None
             }
+        }
+    }
+
+    /// Have the tiering lane record `max_timestamp`, the larger largest
+    /// timestamp the store holds the segment of `record` with, which holds
+    /// back its advance until then.
+    fn record_stored_max_timestamp(
+        &mut self,
+        record: &crate::segment_chain::SegmentRecord,
+        max_timestamp: u64,
+    ) {
+        let Some(chain) = self.segment_chain.as_mut() else {
+            return;
+        };
+        chain.note_stored_max_timestamp(record, max_timestamp);
+        if let Some(prefix) = self.object_prefix() {
+            self.request_tiering(prefix);
+            self.notify_io();
         }
     }
 
@@ -242,7 +319,7 @@ where
     /// is still marked as stored: a segment list rebuilt from disk marks
     /// every segment local again, and those have to be offered again.
     pub(super) fn slot_after_uploaded(&self) -> usize {
-        let Some(cursor) = self.upload_cursor else {
+        let Some(cursor) = self.upload_cursor.map(NonZeroU64::get) else {
             return 0;
         };
         let segments = self.log.segments();
@@ -649,11 +726,12 @@ where
     /// Account for a finished upload of the segment in `record`, and return
     /// the advance that tells every replica the store holds it.
     ///
-    /// `None` when the advance would reach over offsets that this replica
-    /// removed and nothing committed as deleted, as for
-    /// `floor_advance_over`. The segment counts as uploaded either
-    /// way, and [`Self::pending_floor_advance`] offers its advance once the
-    /// watermark covers them.
+    /// `None` when `floor_advance_over` builds none: an older segment above
+    /// the floor still owes its advance, the record waits to take a larger
+    /// largest timestamp from the store, or the advance would reach over
+    /// offsets that this replica removed and nothing committed as deleted.
+    /// The segment counts as uploaded either way, and
+    /// [`Self::pending_floor_advance`] offers its advance once it can be sent.
     pub fn note_segment_uploaded(
         &mut self,
         record: &crate::segment_chain::SegmentRecord,
@@ -670,7 +748,7 @@ where
             // A segment stored out of turn leaves an older one local, which
             // the cursor must not step over.
             if oldest == Some(slot) {
-                self.upload_cursor = record.end_offset.checked_add(1);
+                self.upload_cursor = record.end_offset.checked_add(1).and_then(NonZeroU64::new);
             }
         }
         self.floor_advance_over(record)
@@ -683,34 +761,48 @@ where
     /// starts right after the floor. `None` while that segment is still
     /// local, so no advance reaches over a segment the store does not hold,
     /// and while offsets this replica removed are not committed as deleted.
+    /// `None` too until this replica is the primary and applied every
+    /// command committed before its view started, as the floor is stale
+    /// until then.
     #[must_use]
     pub fn pending_floor_advance(&self) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
-        let segment = self.log.segments()[self.first_slot_above_floor()..]
-            .iter()
-            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)?;
+        if !self.state_machines_current() {
+            return None;
+        }
+        let segment = self.oldest_sealed_segment_above_floor()?;
         if segment.location != SegmentLocation::Uploaded {
             return None;
         }
-        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let record = self.undisputed_segment_record(segment)?;
         self.floor_advance_over(&record)
     }
 
-    /// The chain's record of the sealed segment at `start_offset`, unless an
-    /// advance contradicted it.
+    /// The oldest sealed segment above the tiered floor that holds messages:
+    /// the only one the next advance may confirm.
+    fn oldest_sealed_segment_above_floor(&self) -> Option<&Segment> {
+        self.log.segments()[self.first_slot_above_floor()..]
+            .iter()
+            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)
+    }
+
+    /// The chain's record of the sealed `segment`, unless an advance
+    /// contradicted it or it is outdated and waits for its hash from disk.
     fn undisputed_segment_record(
         &self,
-        start_offset: u64,
+        segment: &Segment,
     ) -> Option<crate::segment_chain::SegmentRecord> {
         let chain = self.segment_chain.as_ref()?;
-        self.sealed_segment_record(start_offset).filter(|record| {
-            // An advance that ends anywhere inside the segment and does
-            // not match it means the store holds other bytes there.
-            chain
-                .diverged()
-                .range(record.start_offset..=record.end_offset)
-                .next()
-                .is_none()
-        })
+        self.sealed_segment_record(segment.start_offset)
+            .filter(|record| {
+                // An advance that ends anywhere inside the segment and does
+                // not match it means the store holds other bytes there.
+                !chain.outdated(record, segment)
+                    && chain
+                        .diverged()
+                        .range(record.start_offset..=record.end_offset)
+                        .next()
+                        .is_none()
+            })
     }
 
     /// The advance that tells every replica the store holds the segment in
@@ -718,28 +810,48 @@ where
     /// requires, so it also covers every offset between the floor and the
     /// segment.
     ///
-    /// The store holds the ones in this replica's earlier segments, since
-    /// uploads go oldest first. It holds none below this replica's first
+    /// `None` unless `record` is the oldest sealed segment above the floor
+    /// that holds messages. The advance carries the hash of that one segment,
+    /// so one that also covered an earlier segment would leave it unconfirmed.
+    /// `None` too while the chain waits to record a larger largest timestamp
+    /// that the store holds the segment with: once the advance applies, every
+    /// replica may evict the segment and keep only its record.
+    ///
+    /// The offsets it covers below the segment hold no message on this
+    /// replica. The store holds none below this replica's first
     /// segment, and only a committed truncation says no other replica holds
     /// them either: each replica expired its own segments before the topic
     /// was tiered. `None` while one of those is above the committed
     /// truncation watermark.
     ///
     /// Below a first segment that starts after a gap, the log held no
-    /// offset, so the last one this replica removed is the chain's trim
-    /// point, not the one before the segment.
+    /// offset, but retention can have removed the segments before the gap,
+    /// and the chain records the gap's last offset as the trim point only
+    /// once an append of it succeeds. So the last offset removed is the
+    /// one before the segment unless the trim point is above it.
     fn floor_advance_over(
         &self,
         record: &crate::segment_chain::SegmentRecord,
     ) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        if self
+            .oldest_sealed_segment_above_floor()
+            .is_none_or(|segment| segment.start_offset != record.start_offset)
+            || self
+                .segment_chain
+                .as_ref()
+                .is_some_and(|chain| chain.awaits_raise(record.start_offset))
+        {
+            return None;
+        }
         let next = self
             .tiered_floor()
             .map_or(0, |floor| floor.saturating_add(1));
         let front = self.log.segments().first()?;
+        let before_front = self.front_trim_point();
         let last_removed = if front.starts_after_gap {
-            self.chain_trim_point()
+            self.chain_trim_point().max(before_front)
         } else {
-            front.start_offset.checked_sub(1)
+            before_front
         };
         if let Some(last_removed) = last_removed
             && last_removed >= next
@@ -771,9 +883,10 @@ where
     }
 
     /// A checkpoint keeps the floor and lets the WAL drop the advances that
-    /// moved it. One taken before the chain holds them would leave a restarted
-    /// replica unable to evict their segments, or any segment after them. It
-    /// waits only while the I/O lane is about to record them.
+    /// moved it. One taken before the chain holds them leaves a restarted
+    /// replica to find their segments in the store, see
+    /// [`Self::begin_floor_repair`], before it evicts them or any segment
+    /// after them. It waits only while the I/O lane is about to record them.
     ///
     /// A failed append is retried after a delay that keeps growing, and only
     /// checkpoints bound the WAL, so a checkpoint does not wait for a retry.
@@ -789,10 +902,23 @@ where
             && !self.pending_advances.is_empty()
     }
 
+    /// Whether the last step toward a complete chain failed, and the I/O lane
+    /// waits to run it again.
+    pub(crate) fn tiering_retry_pending(&self) -> bool {
+        self.maintenance
+            .tiering
+            .as_ref()
+            .is_some_and(|pending| pending.failures > 0)
+    }
+
     /// Take a floor advance this replica applied. The store holds the
     /// segment, so this replica may evict its own copy, but only once it has
     /// recorded the advance and its own sealed record carries the same hash.
+    ///
+    /// The next upload of a primary waits for this advance, so it asks for a
+    /// pass rather than leave that upload to the timer.
     pub(crate) fn note_tiered_advance(&mut self, advance: crate::tiered_floor::AdvanceTieredFloor) {
+        self.want_upload();
         self.pending_advances.push_back(advance);
         if let Some(prefix) = self.object_prefix() {
             self.request_tiering(prefix);
@@ -804,6 +930,13 @@ where
     /// that this replica's segments contradict, and stage the eviction of the
     /// segments an advance confirmed.
     pub(super) fn chain_settled(&mut self, diverged: &[u64]) {
+        self.report_divergences(diverged);
+        self.stage_eviction(IggyTimestamp::now());
+    }
+
+    /// Report the advances, by the last offset they cover, that this
+    /// replica's segments contradict.
+    pub(crate) fn report_divergences(&self, diverged: &[u64]) {
         for up_to in diverged {
             error!(
                 target: "partitions::iggy_partition",
@@ -812,7 +945,6 @@ where
                 "a tiered floor advance does not match this replica's segment, which stays on disk"
             );
         }
-        self.stage_eviction(IggyTimestamp::now());
     }
 
     /// The last offsets of the floor advances that this replica's own
@@ -823,13 +955,16 @@ where
     pub fn tiered_divergences(&self) -> Vec<u64> {
         self.segment_chain
             .as_ref()
-            .map_or_default(|chain| chain.diverged().iter().copied().collect())
+            .map_or_default(|chain| chain.diverged().keys().copied().collect())
     }
 
     /// Keep what the topic says stays on local disk, for the evictions that a
     /// floor advance stages between two passes of the segment cleaner.
-    pub const fn set_local_envelope(&mut self, envelope: Option<LocalEnvelope>) {
-        self.local_envelope = envelope;
+    pub fn set_local_envelope(&mut self, envelope: Option<LocalEnvelope>) {
+        if self.local_envelope != envelope {
+            self.local_envelope = envelope;
+            self.stop_eviction();
+        }
     }
 
     /// Hand the I/O lane the segments that may leave the disk now: sealed,
@@ -842,6 +977,23 @@ where
         if self.queue_eviction(now, floor, envelope).is_some() {
             self.notify_io();
         }
+    }
+
+    pub(super) fn stop_eviction(&mut self) {
+        if self.maintenance.eviction.is_some() {
+            self.maintenance.eviction = None;
+            self.maintenance.release_if_idle();
+        }
+        self.eviction_check = None;
+    }
+
+    pub(super) fn eviction_needs_turn(&self) -> bool {
+        self.maintenance.eviction.is_some()
+            && self.maintenance.removing.is_none()
+            && self
+                .eviction_check
+                .as_deref()
+                .is_none_or(|check| check.answer.get().is_some())
     }
 
     /// Whether the tiering job that is ready lets other work go first. It
@@ -857,13 +1009,15 @@ where
     /// `None` when the chain is complete. Moves the scan to the sealed
     /// segment the step hashes.
     pub(super) fn next_tiering_read_len(&mut self) -> Option<usize> {
+        let recordable_trim_point = self.recordable_trim_point();
         let pending = self.maintenance.tiering.as_mut()?;
         let Some(chain) = self.segment_chain.as_ref() else {
             let _: &String = self.partition_dir.as_ref()?;
             return Some(0);
         };
         let segments = self.log.segments();
-        if let Some(removed) = segments.first()?.start_offset.checked_sub(1)
+        let _: &Segment = segments.first()?;
+        if let Some(removed) = recordable_trim_point
             && chain.trim(removed).is_some()
         {
             return Some(0);
@@ -872,6 +1026,7 @@ where
             .pending_advances
             .front()
             .is_some_and(|advance| chain.lacks_advance(advance))
+            || chain.pending_raise().is_some()
         {
             return Some(0);
         }
@@ -893,7 +1048,7 @@ where
             .as_ref()
             .is_some_and(|digest| digest.resumes(segment.start_offset, size))
         {
-            pending.digest = Some(Box::new(crate::segment_chain::SegmentDigest::new(
+            pending.digest = Some(Box::new(crate::segment_chain::SegmentDigest::from_disk(
                 segment.start_offset,
             )));
         }
@@ -902,18 +1057,20 @@ where
 
     /// The next step toward a complete chain, `None` when it is complete.
     pub(super) fn next_tiering_job(&mut self) -> Option<crate::segment_chain::TieringJob> {
+        if !self.tiering_can_run() {
+            return None;
+        }
         let _: usize = self.next_tiering_read_len()?;
         let pending = self.maintenance.tiering.as_ref()?;
         let Some(chain) = self.segment_chain.as_ref() else {
             return Some(crate::segment_chain::TieringJob::Open {
                 directory: self.partition_dir.clone()?,
                 prefix: pending.prefix,
+                trim_point: self.recordable_trim_point(),
             });
         };
         let segments = self.log.segments();
-        // The trim point is the last offset retention removed, so a front at
-        // zero needs none.
-        if let Some(removed) = segments.first()?.start_offset.checked_sub(1)
+        if let Some(removed) = self.recordable_trim_point()
             && let Some(append) = chain.trim(removed)
         {
             return Some(crate::segment_chain::TieringJob::Append(append));
@@ -927,6 +1084,9 @@ where
         {
             return Some(crate::segment_chain::TieringJob::Append(append));
         }
+        if let Some(append) = chain.pending_raise() {
+            return Some(crate::segment_chain::TieringJob::Append(append));
+        }
         let digest = pending.digest.clone()?;
         let index = segments
             .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
@@ -935,6 +1095,35 @@ where
             log_path: self.log.storages()[index].segment_and_index_paths().0?,
             append: chain.hash_from_disk(&segments[index], self.created_revision())?,
             digest,
+        })
+    }
+
+    /// Give the local segment of `record` the largest timestamp the record
+    /// holds when it is larger, as one the floor repair took from the store.
+    fn take_recorded_max_timestamp(&mut self, record: &crate::segment_chain::SegmentRecord) {
+        let segments = self.log.segments_mut();
+        if let Ok(index) =
+            segments.binary_search_by_key(&record.start_offset, |segment| segment.start_offset)
+        {
+            let segment = &mut segments[index];
+            if segment.end_offset == record.end_offset {
+                segment.max_timestamp = segment.max_timestamp.max(record.max_timestamp);
+            }
+        }
+    }
+
+    /// The trim point of the first segment: the last offset retention
+    /// removed before it, `None` for a front at zero.
+    pub(crate) fn front_trim_point(&self) -> Option<u64> {
+        self.log.segments().first()?.start_offset.checked_sub(1)
+    }
+
+    /// The trim point of the first segment that the chain may record, `None`
+    /// while [`Self::withheld_trim_point`] holds it back.
+    pub(crate) fn recordable_trim_point(&self) -> Option<u64> {
+        self.front_trim_point().filter(|removed| {
+            self.withheld_trim_point()
+                .is_none_or(|withheld| *removed > withheld)
         })
     }
 
@@ -959,7 +1148,8 @@ where
                     .map(|chain| chain.note_appended(&record));
                 // A segment that sealed without a record is uploadable only
                 // from here on.
-                if matches!(record, crate::segment_chain::ChainRecord::Sealed(_)) {
+                if let crate::segment_chain::ChainRecord::Sealed(sealed) = &record {
+                    self.take_recorded_max_timestamp(sealed);
                     self.want_upload();
                 }
                 self.chain_settled(&diverged.unwrap_or_default());
@@ -1013,6 +1203,10 @@ where
     }
 
     pub(super) fn eviction_is_ready(&mut self, through: u64) -> bool {
+        if self.is_shutting_down() {
+            self.stop_eviction();
+            return false;
+        }
         // Until retention durably unlinks the old front, evicting its successor
         // can leave a local log before the remote prefix on restart.
         if self.maintenance.removing.is_some() {
@@ -1031,7 +1225,7 @@ where
                     })
             });
         let Some(segment) = next else {
-            self.maintenance.eviction = None;
+            self.stop_eviction();
             return false;
         };
         let (start_offset, end_offset) = (segment.start_offset, segment.end_offset);
@@ -1059,7 +1253,131 @@ where
             .partition_point(|segment| segment.location == SegmentLocation::Remote)
     }
 
-    pub(super) fn capture_segment_eviction(&self) -> Option<crate::PartitionIoJob<SB>> {
+    fn eviction_target(&self) -> Option<(ObjectPrefix, SegmentRecord, &Rc<RemoteSegments>)> {
+        let start = self
+            .log
+            .segments()
+            .get(self.first_local_slot())?
+            .start_offset;
+        Some((
+            self.object_prefix()?,
+            self.sealed_segment_record(start)?,
+            self.remote_segments()?,
+        ))
+    }
+
+    fn eviction_log_path(&self) -> Option<String> {
+        self.log
+            .storages()
+            .get(self.first_local_slot())?
+            .messages_reader
+            .as_ref()
+            .map(|reader| reader.path())
+    }
+
+    fn current_eviction_check(&self) -> Option<&EvictionCheck> {
+        let check = self.eviction_check.as_deref()?;
+        let (prefix, record, store) = self.eviction_target()?;
+        (check.prefix == prefix
+            && check.record == record
+            && check.history == self.poll_history
+            && Rc::ptr_eq(&check.store, store))
+        .then_some(check)
+    }
+
+    /// Confirm the copy outside the file lane. An advance can outlive the
+    /// object, including when a transfer sends bytes because the store lost it.
+    pub(super) fn drive_eviction_check(&mut self) -> bool {
+        let Some(through) = self.maintenance.eviction else {
+            return false;
+        };
+        if !self.eviction_is_ready(through) {
+            return false;
+        }
+        if let Some(check) = self.current_eviction_check() {
+            match check.answer.get() {
+                None => return false,
+                Some(Ok(verified_at)) if check.fresh(verified_at) => return true,
+                Some(Ok(_)) => {} // File-lane admission waited too long; check again.
+                Some(Err(())) => {
+                    self.stop_eviction();
+                    return false;
+                }
+            }
+        }
+
+        let Some((prefix, record, store)) = self.eviction_target() else {
+            self.stop_eviction();
+            return false;
+        };
+        let path = self.eviction_log_path();
+        let storage = self.storage();
+        let history = self.poll_history;
+        let store = Rc::clone(store);
+        let scope = TierScope::new();
+        let token = scope.token();
+        let answer = Rc::new(Cell::new(None));
+        let report = Rc::clone(&answer);
+        let read = Rc::clone(&store);
+        let wake = self.io_wake();
+        self.eviction_check = Some(Box::new(EvictionCheck {
+            prefix,
+            record,
+            history,
+            store,
+            answer,
+            _scope: scope,
+        }));
+        self.consensus().message_bus().spawn(async move {
+            if let Ok(confirmed) = token
+                .run_until_cancelled(read.confirms_eviction(
+                    prefix,
+                    &record,
+                    path.as_deref().map(|path| (path, &storage)),
+                ))
+                .await
+            {
+                report.set(Some(confirmed.then(|| read.runtime().now()).ok_or(())));
+                wake();
+            }
+        });
+        false
+    }
+
+    pub(super) fn capture_segment_eviction(&mut self) -> Option<crate::PartitionIoJob<SB>> {
+        let through = self.maintenance.eviction?;
+        if !self.eviction_is_ready(through) {
+            return None;
+        }
+        let check = self.current_eviction_check()?;
+        if !check
+            .answer
+            .get()
+            .is_some_and(|answer| answer.is_ok_and(|verified_at| check.fresh(verified_at)))
+        {
+            return None;
+        }
+        self.eviction_check = None;
+        self.segment_eviction_job()
+    }
+
+    #[cfg(any(test, feature = "simulator"))]
+    pub(super) async fn confirm_isolated_eviction(&self) -> bool {
+        let Some((prefix, record, store)) = self.eviction_target() else {
+            return false;
+        };
+        let path = self.eviction_log_path();
+        let storage = self.storage();
+        store
+            .confirms_eviction(
+                prefix,
+                &record,
+                path.as_deref().map(|path| (path, &storage)),
+            )
+            .await
+    }
+
+    pub(super) fn segment_eviction_job(&self) -> Option<crate::PartitionIoJob<SB>> {
         let slot = self.first_local_slot();
         let start_offset = self.log.segments().get(slot)?.start_offset;
         let messages_path = self.log.storages()[slot].segment_and_index_paths().0;
@@ -1076,8 +1394,8 @@ where
     /// disk.
     ///
     /// A record or an unlink that may not be durable fails like any other
-    /// durability failure. A failed unlink only ends the pass: the record is
-    /// durable, so the next pass retries the unlink alone.
+    /// durability failure. A failed unlink ends the pass; the next pass
+    /// checks the object again before retrying.
     pub(super) fn accept_segment_eviction(
         &mut self,
         result: crate::PartitionIoResult,
@@ -1094,7 +1412,7 @@ where
         match evicted.outcome {
             Ok(()) => {}
             Err(crate::segment_chain::EvictionFailure::Unlink) => {
-                self.maintenance.eviction = None;
+                self.stop_eviction();
                 return Ok(false);
             }
             Err(crate::segment_chain::EvictionFailure::Record) => {
@@ -1127,7 +1445,9 @@ where
         start_offset: u64,
     ) -> Result<(), IggyError> {
         let job = self.prepare_empty_segment(config, start_offset);
-        let segment = job.execute_with_storage(&self.storage()).await?;
+        let segment = job
+            .execute_with_storage(&self.storage(), self.consensus.message_bus())
+            .await?;
         self.accept_empty_segment(segment);
         Ok(())
     }
@@ -1172,7 +1492,7 @@ where
             segment_bodies: self.uses_segment_bodies(),
             old_index: None,
             chain_append: None,
-            retired: None,
+            deferred: None,
         }
     }
 
