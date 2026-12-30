@@ -471,8 +471,8 @@ mod tests {
             .expect("server frame");
         assert_eq!(received.header().command, Command::Request);
 
-        // Server replies via its outbound mailbox; the serial pump writes
-        // the reply on the same bidi the request arrived on, client reads.
+        // Server replies via its outbound mailbox; the pump writes the
+        // reply back on the WebSocket stream and the client reads it.
         server_out
             .send(header_only(Command::Reply).into())
             .await

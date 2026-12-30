@@ -460,7 +460,8 @@ async fn drive_close(
 ) {
     // Three-step close: send the WS Close frame, drain tungstenite's
     // write buffer, then drive the inner TLS layer's shutdown
-    // (close_notify + TCP `SHUT_WR`). Symmetric with `tcp_tls::drive_close`.
+    // (close_notify + TCP `SHUT_WR`). Symmetric with `tcp_tls::run_pump`'s
+    // close path.
     // RFC 8446 §6.1 treats a missing `close_notify` as a truncation
     // hazard; relying on `WebSocketStream`'s Drop to tear down the TLS
     // half silently elides it. `WebSocketStream::get_mut` returns a

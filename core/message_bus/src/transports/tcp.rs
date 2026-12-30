@@ -221,9 +221,8 @@ impl TransportConn for TcpTransportConn {
 /// On a natural-EOF run (peer closed first) the watchdog stays parked
 /// until the bus-wide shutdown token ultimately fires; the resulting
 /// `libc::shutdown` on a fd whose socket is already closed is benign
-/// (returns ENOTCONN). All TCP-family transports converge on this
-/// shutdown model: the reader never sits inside a `select!` against the
-/// shutdown token; the watchdog wakes the parked `io_uring` read instead.
+/// (returns ENOTCONN). Plaintext TCP relies on this watchdog so its
+/// reader never sits inside a `select!` against the shutdown token.
 #[expect(
     unsafe_code,
     reason = "`poll_fd` keeps the kernel fd open across the shutdown(2) call, and SHUT_RD \

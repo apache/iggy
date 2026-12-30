@@ -172,11 +172,10 @@ pub fn transport_config_from(tuning: &QuicTuning) -> compio_quic::TransportConfi
 /// - [`Self::next_incoming`] yields a bare [`Incoming`]. The client
 ///   listener accept loop calls this and then spawns a per-incoming
 ///   handshake task, so a slow / hostile peer cannot wedge subsequent
-///   accepts behind its handshake or first-bidi await.
-/// - [`TransportListener::accept`] still drives the handshake and first
-///   `accept_bi` pair to completion before yielding a
-///   [`QuicTransportConn`]. Tests and any single-connection caller use
-///   this; production accept loops should not.
+///   accepts behind its handshake.
+/// - [`TransportListener::accept`] drives the handshake to completion
+///   before yielding a [`QuicTransportConn`]. Tests and any
+///   single-connection caller use this; production accept loops should not.
 pub struct QuicTransportListener {
     endpoint: Endpoint,
 }
@@ -646,9 +645,9 @@ impl QuicTransportConn {
         self
     }
 
-    /// Deconstruct back to the raw `Connection`. Currently unused by
-    /// production code; retained for symmetry with [`Self::new`] and
-    /// for tests that need to drive the connection directly.
+    /// Unwrap the raw [`Connection`]. Used by
+    /// [`crate::client_listener::quic`] when installing an accepted
+    /// connection and by tests that drive the connection directly.
     #[must_use]
     pub fn into_inner(self) -> Connection {
         self.connection
@@ -1076,9 +1075,8 @@ mod tests {
         let server_task = compio::runtime::spawn(async move {
             let (conn, _peer) = listener.accept().await.expect("accept");
             let (out_tx, in_rx, shutdown, handle) = drive(conn);
-            // For each accepted bidi the server reads one inbound frame
-            // and then awaits exactly one reply on `rx` before
-            // accepting the next bidi. Feed three replies in step.
+            // With `ONE_STREAM` credit, the client opens one bidi at a time;
+            // feed three replies in step.
             let a = in_rx.recv().await.unwrap();
             out_tx
                 .send(header_only(Command::Reply).into())
