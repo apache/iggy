@@ -410,3 +410,62 @@ async fn given_a_chain_whose_directory_sync_failed_when_reopened_should_sync_bef
         .unwrap();
     assert_eq!(partition.object_prefix(), Some(PREFIX));
 }
+
+/// Retention removed the first segment of a replica with peers before its
+/// topic kept a chain, and the replica restarted after the topic turned
+/// tiering on and before its first chain write, so boot withholds the trim
+/// point below its front. The chain starts without it, and as the primary
+/// the replica commits no truncation and sends no floor advance, so it
+/// uploads nothing, until a committed truncation reaches that front.
+#[compio::test]
+async fn given_a_withheld_trim_point_when_tiering_starts_should_record_commit_and_upload_nothing_until_a_committed_truncation_reaches_it()
+ {
+    let config = repair_config();
+    let (directory, mut partition) = Box::pin(disk_poll_partition_with_replicas(&config, 3)).await;
+    let batch_len = build_segment_record(partition.namespace(), 0).len() as u64;
+    let segment_size = IggyByteSize::from(BATCHES_PER_SEGMENT * batch_len);
+    partition.runtime_options.segment_size = Some(segment_size);
+    partition.log.active_segment_mut().max_size = segment_size;
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    Box::pin(commit_records(
+        &mut partition,
+        1,
+        &segment_records(RECEIVER_OPS),
+    ))
+    .await;
+    Box::pin(partition.remove_sealed_segments_up_to(1)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.log.segments()[0].start_offset, 2);
+    partition.withhold_trim_point(1);
+
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert!(partition.is_tiered());
+    let records = read_chain(&directory.path().to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap()
+        .records;
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(record, ChainRecord::TrimPoint(_))),
+        "{records:?}"
+    );
+    assert_eq!(partition.withheld_trim_point(), Some(1));
+    assert_eq!(partition.trim_point_to_commit(None), None);
+    assert!(partition.begin_segment_upload().is_none());
+    assert_eq!(partition.pending_floor_advance(), None);
+
+    partition.note_committed_truncation(Some(1));
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.withheld_trim_point(), None);
+    assert_eq!(partition.chain_trim_point(), Some(1));
+    let (upload, _, _) = partition.begin_segment_upload().unwrap();
+    assert_eq!(upload.record.start_offset, 2);
+}

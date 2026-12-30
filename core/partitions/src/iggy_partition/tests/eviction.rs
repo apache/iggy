@@ -31,6 +31,7 @@ use crate::io::RetentionIoResult;
 use crate::segment_chain::{
     ChainError, ChainRecord, ObjectPrefix, RECORD_SIZE, append_record, chain_path, read_chain,
 };
+use crate::segment_recovery::{PartitionRecoveryError, PartitionRecoveryRefusal};
 use crate::segment_upload::{SegmentUpload, upload_segment};
 use crate::{LocalEnvelope, SegmentEviction, SegmentLocation};
 use futures::FutureExt;
@@ -422,6 +423,14 @@ pub(super) async fn chain_records(directory: &Path) -> Vec<ChainRecord> {
 pub(super) async fn tiered_partition_on_disk(
     root: &Path,
 ) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    Box::pin(tiered_partition_on_disk_with(root, RECEIVER_OPS)).await
+}
+
+/// [`tiered_partition_on_disk`] that commits `ops` one-message batches.
+pub(super) async fn tiered_partition_on_disk_with(
+    root: &Path,
+    ops: u64,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = config.get_partition_path(1, 1, 0);
@@ -441,24 +450,41 @@ pub(super) async fn tiered_partition_on_disk(
     Box::pin(partition.open_segment_chain(PREFIX))
         .await
         .unwrap();
-    Box::pin(commit_records(
-        &mut partition,
-        1,
-        &segment_records(RECEIVER_OPS),
-    ))
-    .await;
+    Box::pin(commit_records(&mut partition, 1, &segment_records(ops))).await;
     (config, partition)
 }
 
 /// The partition boot rebuilds from what `config` names on disk.
-pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<IggyMessageBus> {
+pub(super) fn reboot(
+    config: &PartitionsConfig,
+) -> impl Future<Output = IggyPartition<IggyMessageBus>> + '_ {
+    reboot_with(config, false)
+}
+
+/// [`reboot`] of a topic whose segments are `durable_segments`, as a
+/// `persisted` topic's are.
+pub(super) fn reboot_with(
+    config: &PartitionsConfig,
+    durable_segments: bool,
+) -> impl Future<Output = IggyPartition<IggyMessageBus>> + '_ {
+    reboot_at(config, durable_segments, None)
+}
+
+/// [`reboot_with`] that recovers the segments up to the WAL `checkpoint`, as
+/// the boot of a replicated topic does.
+pub(super) async fn reboot_at(
+    config: &PartitionsConfig,
+    durable_segments: bool,
+    checkpoint: Option<journal::partition_journal::SegmentPosition>,
+) -> IggyPartition<IggyMessageBus> {
     let directory = config.get_partition_path(1, 1, 0);
-    let recovered = crate::segment_recovery::load_persisted_segments(
+    let recovered = crate::segment_recovery::load_persisted_segments_with_checkpoint(
         config,
         IggyNamespace::new(1, 1, 0),
         config.segment_size,
-        false,
+        durable_segments,
         &PartitionStats::default(),
+        checkpoint,
     )
     .await
     .unwrap();
@@ -1082,6 +1108,60 @@ async fn given_retention_of_the_segment_before_an_anchored_gap_when_rebooted_sho
     assert_eq!(partition.chain_trim_point(), Some(planted_start - 1));
 }
 
+/// A front that the chain records left the disk with neither retention nor
+/// an eviction. Served, the copy would record the offset before its new
+/// front as the trim point, and its primary would commit it as a
+/// truncation that every replica applies.
+#[compio::test]
+async fn given_a_lost_front_segment_that_the_chain_records_when_rebooted_should_refuse_the_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    assert_eq!(partition.chain_trim_point(), None);
+    drop(partition);
+    for extension in ["log", "index"] {
+        std::fs::remove_file(directory.join(format!("{:020}.{extension}", SEALED[0]))).unwrap();
+    }
+
+    let refusal = match Box::pin(offered_truncation(&config)).await {
+        Err(PartitionRecoveryError::Refused { reason, .. }) => reason,
+        Err(error) => panic!("{error}"),
+        Ok(offered) => {
+            panic!("boot served the copy, and its primary offers the truncation {offered:?}")
+        }
+    };
+    assert!(
+        matches!(
+            refusal,
+            PartitionRecoveryRefusal::MissingSealedSegment {
+                start_offset
+            } if start_offset == SEALED[0]
+        ),
+        "{refusal}"
+    );
+}
+
+/// The truncation that the primary of the copy boot rebuilds from `config`
+/// offers once its chain is complete, or the refusal of the copy.
+async fn offered_truncation(
+    config: &PartitionsConfig,
+) -> Result<Option<u64>, PartitionRecoveryError> {
+    drop(
+        crate::segment_recovery::load_persisted_segments(
+            config,
+            IggyNamespace::new(1, 1, 0),
+            config.segment_size,
+            false,
+            &PartitionStats::default(),
+        )
+        .await?,
+    );
+    let mut partition = Box::pin(reboot(config)).await;
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, config)).await;
+    Ok(partition.trim_point_to_commit(None))
+}
+
 #[compio::test]
 async fn given_a_chain_of_another_incarnation_when_adopting_should_refuse_it() {
     let (directory, partition) =
@@ -1203,7 +1283,9 @@ async fn given_a_tiered_receiver_when_an_install_backs_up_should_charge_the_copy
 const WAL_RECORDS_PER_SEGMENT: u64 = 2;
 
 /// A backup with a prepare WAL and a chain under `root`.
-async fn tiered_partition_with_wal(root: &Path) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+pub(super) async fn tiered_partition_with_wal(
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = config.get_partition_path(1, 1, 0);
@@ -1228,7 +1310,7 @@ async fn tiered_partition_with_wal(root: &Path) -> (PartitionsConfig, IggyPartit
     (config, partition)
 }
 
-fn wal_segment_size() -> IggyByteSize {
+pub(super) fn wal_segment_size() -> IggyByteSize {
     let record_len = checksummed_segment_prepare(1, 0, 0, b"payload")
         .as_slice()
         .len()
@@ -1238,7 +1320,7 @@ fn wal_segment_size() -> IggyByteSize {
 
 /// Replicate and commit one record per offset, each as op `offset + 1`.
 /// Returns the checksum the next prepare chains to.
-async fn replicate_offsets(
+pub(super) async fn replicate_offsets(
     partition: &mut IggyPartition<RecordingBus>,
     config: &PartitionsConfig,
     offsets: std::ops::RangeInclusive<u64>,
@@ -1259,7 +1341,10 @@ async fn replicate_offsets(
 }
 
 /// Run one WAL checkpoint to its end.
-async fn checkpoint_wal(partition: &mut IggyPartition<RecordingBus>, config: &PartitionsConfig) {
+pub(super) async fn checkpoint_wal(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     let writer = hold_wal_writer(&persistence);
     partition.checkpoint_persistence(config).await;
