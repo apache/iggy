@@ -16,11 +16,11 @@
 // under the License.
 
 use super::{
-    CONSUMER_OFFSETS_ENTRIES_MAX, ConsumerOffsetsWire, OFFER_HASH_BUDGET_PER_ROUND_BYTES,
-    PartitionInstallError, PartitionStateTransferOffer, PartitionTransferUnavailable,
-    PlannedOffsetWrite, PlannedSegment, SegmentArtifactSource, SegmentChecksumMemo,
-    ServedRepairTail, StoredFront, StoredFrontCheck, TransferPlan, TransferPlanSlot,
-    hash_segment_range, validate_consumer_offset_transfer_count,
+    CONSUMER_OFFSETS_ENTRIES_MAX, ConsumerOffsetsWire, LocalExpiry,
+    OFFER_HASH_BUDGET_PER_ROUND_BYTES, PartitionInstallError, PartitionStateTransferOffer,
+    PartitionTransferUnavailable, PlannedOffsetWrite, PlannedSegment, SegmentArtifactSource,
+    SegmentChecksumMemo, ServedRepairTail, StoredFront, StoredFrontCheck, TransferPeer,
+    TransferPlan, TransferPlanSlot, hash_segment_range, validate_consumer_offset_transfer_count,
 };
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
@@ -28,7 +28,6 @@ use crate::read_runtime::yield_between_chunks;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
-use crate::state_transfer::{LocalExpiry, TransferPeer};
 use crate::types::PartitionsConfig;
 use crate::{IggyPartition, LinkGeneration, RemoteSegments, WalStorage};
 use consensus::state_manifest::artifact_kind;

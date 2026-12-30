@@ -20,10 +20,11 @@ mod jobs;
 
 use super::{
     ConsumerOffsetsWire, ConsumerOffsetsWireError, InstallDisposition, InstallFilePhase,
-    InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError, PartitionInstallOutcome,
-    PartitionStateTransferOffer, PendingInstall, RemoteInstallCheck, RemoteReplacementProof,
-    ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
-    TransferredChain, ValidatedReplacements, checked_retry_table, retry_checkpoint_bytes,
+    InstallPhase, LocalExpiry, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError,
+    PartitionInstallOutcome, PartitionStateTransferOffer, PendingInstall, RemoteInstallCheck,
+    RemoteReplacementProof, ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo,
+    StagedSegmentMeta, TransferSlot, TransferredChain, ValidatedReplacements, checked_retry_table,
+    retry_checkpoint_bytes,
 };
 use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::iggy_partition::{
@@ -32,7 +33,6 @@ use crate::iggy_partition::{
 use crate::repair_memory::InstallFloor;
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{ChainRecord, LiveChain, SegmentRecord};
-use crate::state_transfer::{LocalExpiry, TransferSlot};
 use crate::types::PartitionsConfig;
 use crate::{IggyPartition, LinkGeneration};
 use consensus::{Consensus as _, Sequencer as _};
@@ -234,9 +234,7 @@ where
             false,
         )?;
         self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
-        self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
-            Box::new(pending),
-        ));
+        self.transition = Some(PendingPartitionTransition::Install(Box::new(pending)));
         self.notify_io();
         Ok(())
     }
@@ -245,17 +243,13 @@ where
     /// the transfer caps until the install ends. Without a queued install,
     /// the slot drops here.
     pub fn hold_install_slot(&mut self, slot: TransferSlot) {
-        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
-            &mut self.transition
-        {
+        if let Some(PendingPartitionTransition::Install(pending)) = &mut self.transition {
             pending.transfer_slot = Some(slot);
         }
     }
 
     pub(crate) fn install_io_charge(&self) -> Option<usize> {
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
-            &self.transition
-        else {
+        let Some(PendingPartitionTransition::Install(pending)) = &self.transition else {
             return None;
         };
         let base = crate::io::file_phase_charge::<SB>(
@@ -367,9 +361,7 @@ where
         &mut self,
         frontier_verdict: crate::PartitionIoVerdict,
     ) -> crate::PartitionIoStep {
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
-            self.transition.take()
-        else {
+        let Some(PendingPartitionTransition::Install(mut install)) = self.transition.take() else {
             return crate::PartitionIoStep::Pending;
         };
         let mut step = crate::PartitionIoStep::Progress;
@@ -897,8 +889,6 @@ where
     }
 
     fn refuse_backup_retirement(&mut self) -> bool {
-        use crate::iggy_partition::PendingPartitionTransition;
-
         let Some(PendingPartitionTransition::Install(pending)) = &self.transition else {
             return false;
         };
@@ -1057,17 +1047,13 @@ where
     }
 
     pub(crate) fn fail_install_capture(&mut self, source: iggy_common::IggyError) {
-        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
-            self.transition.take()
-        {
+        if let Some(PendingPartitionTransition::Install(mut install)) = self.transition.take() {
             let error = PartitionInstallError::SegmentOpen {
                 path: install.partition_dir.clone(),
                 source,
             };
             self.fail_install(&mut install, error);
-            self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
-                install,
-            ));
+            self.transition = Some(PendingPartitionTransition::Install(install));
         }
     }
 
@@ -1097,9 +1083,7 @@ where
     }
 
     pub(crate) fn accept_install_io(&mut self, result: crate::PartitionIoResult) {
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
-            self.transition.take()
-        else {
+        let Some(PendingPartitionTransition::Install(mut install)) = self.transition.take() else {
             return;
         };
         self.note_install_progress(&mut install);
@@ -1191,9 +1175,7 @@ where
             Ok(phase) => install.phase = phase,
             Err(error) => self.fail_install(&mut install, error),
         }
-        self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
-            install,
-        ));
+        self.transition = Some(PendingPartitionTransition::Install(install));
     }
 
     fn accept_install_unlink(
@@ -2107,8 +2089,7 @@ where
 
     fn protected_install_retry(&self, isolated_retry: bool) -> Option<&PendingInstall> {
         if isolated_retry
-            && let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
-                &self.transition
+            && let Some(PendingPartitionTransition::Install(previous)) = &self.transition
             && (previous.recovery.backup_ready
                 || matches!(previous.recovery.disposition, InstallDisposition::Mutating))
         {
@@ -2150,9 +2131,7 @@ where
     ) -> Result<Option<InstallFloor>, PartitionInstallError> {
         // Only the isolated retry has settled the old install's file work.
         let previous = match &mut self.transition {
-            Some(crate::iggy_partition::PendingPartitionTransition::Install(previous))
-                if reuse_floor =>
-            {
+            Some(PendingPartitionTransition::Install(previous)) if reuse_floor => {
                 Some(&mut previous.floor)
             }
             _ => None,
@@ -2378,9 +2357,7 @@ where
             peer,
             true,
         )?;
-        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(previous)) =
-            &mut self.transition
-        {
+        if let Some(PendingPartitionTransition::Install(previous)) = &mut self.transition {
             if let Some(drain) = previous.drain.take() {
                 if matches!(previous.recovery.disposition, InstallDisposition::Mutating) {
                     pending.drain = Some(drain);
@@ -2401,9 +2378,7 @@ where
                 matches!(previous.recovery.disposition, InstallDisposition::Mutating);
         }
         self.cancel_primary_transfer(crate::iggy_partition::TransferCancel::StateInstall);
-        self.transition = Some(crate::iggy_partition::PendingPartitionTransition::Install(
-            Box::new(pending),
-        ));
+        self.transition = Some(PendingPartitionTransition::Install(Box::new(pending)));
         self.finish_isolated_install(config).await
     }
 
@@ -2595,18 +2570,15 @@ where
                                 self.consensus().message_bus().sleep(timeout)
                             })
                             .await
-                            && let Some(crate::iggy_partition::PendingPartitionTransition::Install(
-                                mut install,
-                            )) = self.transition.take()
+                            && let Some(PendingPartitionTransition::Install(mut install)) =
+                                self.transition.take()
                         {
                             let error = PartitionInstallError::SwapIo {
                                 path: install.partition_dir.clone(),
                                 source,
                             };
                             self.fail_install(&mut install, error);
-                            self.transition = Some(
-                                crate::iggy_partition::PendingPartitionTransition::Install(install),
-                            );
+                            self.transition = Some(PendingPartitionTransition::Install(install));
                         }
                     } else {
                         return Err(PartitionInstallError::SwapIo {
@@ -2640,9 +2612,7 @@ where
             && !self.io_active.is_retiring()
             && matches!(
                 self.transition,
-                Some(crate::iggy_partition::PendingPartitionTransition::Install(
-                    _
-                ))
+                Some(PendingPartitionTransition::Install(_))
             )
         {
             if let crate::PartitionIoResult::Superblock(result) = result {
