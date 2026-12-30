@@ -36,7 +36,7 @@ use server_common::iobuf::Owned;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
-pub(super) fn has_protected_history(
+fn has_protected_history(
     proofs: &TransferProofs,
     offsets_wire: &ConsumerOffsetsWire,
     chain: Option<&TransferredChain>,
@@ -48,7 +48,7 @@ pub(super) fn has_protected_history(
 }
 
 impl PendingInstall {
-    pub(super) fn has_protected_swap(&self) -> bool {
+    fn has_protected_swap(&self) -> bool {
         has_protected_history(&self.proofs, &self.offsets_wire, self.chain.as_ref())
             || self.validated_replacements.is_some()
             || self.remote_proof.is_some()
@@ -73,7 +73,7 @@ impl PendingInstall {
         starts
     }
 
-    pub(super) fn swap_io_error(&self, source: std::io::Error) -> PartitionInstallError {
+    fn swap_io_error(&self, source: std::io::Error) -> PartitionInstallError {
         PartitionInstallError::SwapIo {
             path: self.partition_dir.clone(),
             source,
@@ -265,7 +265,7 @@ where
         }
     }
 
-    pub(super) fn drive_install_phase(
+    fn drive_install_phase(
         &mut self,
         frontier_verdict: crate::PartitionIoVerdict,
     ) -> crate::PartitionIoStep {
@@ -367,7 +367,7 @@ where
         step
     }
 
-    pub(super) fn note_install_progress(&self, install: &mut PendingInstall) {
+    fn note_install_progress(&self, install: &mut PendingInstall) {
         let now = self.consensus().message_bus().monotonic_micros();
         let elapsed = now.saturating_sub(install.last_progress_micros);
         install.last_progress_micros = now;
@@ -698,18 +698,14 @@ where
         }
     }
 
-    pub(super) fn install_swap_io_error(&self, source: std::io::Error) -> PartitionInstallError {
+    fn install_swap_io_error(&self, source: std::io::Error) -> PartitionInstallError {
         PartitionInstallError::SwapIo {
             path: self.partition_dir.clone().unwrap_or_default(),
             source,
         }
     }
 
-    pub(super) fn fail_install(
-        &mut self,
-        install: &mut PendingInstall,
-        error: PartitionInstallError,
-    ) {
+    fn fail_install(&mut self, install: &mut PendingInstall, error: PartitionInstallError) {
         if matches!(error, PartitionInstallError::OfferErasesHeldOps { .. }) {
             // Convergence clears the journal. A retry may already own live
             // mutations, but even then it must keep these prepares for repair.
