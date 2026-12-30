@@ -65,6 +65,12 @@ const GRANT_WITNESS_REFUSALS: u8 =
 /// and the probe of the target follows the capture.
 const GRANT_WAIT: Duration = PROBE_TIMEOUT.saturating_mul(2);
 
+/// How long a grant of the coordinator waits for answers that confirm it
+/// before its partition sends another heartbeat. A full link can drop a
+/// heartbeat or its answer, and an idle partition sends its next heartbeat
+/// only about when the grant expires, after `GRANT_TIMEOUT`.
+pub(super) const GRANT_HEARTBEAT_RETRY: Duration = Duration::from_millis(250);
+
 /// The handoffs of a shard: the pass of a node that leaves or is overloaded,
 /// and the grants of the coordinator.
 #[derive(Debug, Default)]
@@ -89,9 +95,12 @@ enum Grant {
     /// so its grant may arrive until `until`.
     Expected { until: Instant },
     /// The grant arrived, and `deferred` says whether its drain started.
+    /// `heartbeat_at` is when the partition last asked for a heartbeat whose
+    /// answers count for it, or when the grant arrived after a capture.
     Arrived {
         request: PreparedPrimaryTransfer,
         deferred: bool,
+        heartbeat_at: Instant,
     },
 }
 
@@ -256,7 +265,8 @@ where
     /// the target of `request` arrived. Its drain starts once the answers to
     /// the heartbeats sent since the capture, or since now without one,
     /// confirm the target and a view change quorum, and the limits on primary
-    /// transfers admit it.
+    /// transfers admit it. Until the answers confirm it, the partition sends
+    /// another heartbeat every [`GRANT_HEARTBEAT_RETRY`].
     pub(super) fn on_granted_transfer(
         &self,
         namespace: IggyNamespace,
@@ -280,6 +290,7 @@ where
         let mut grant = Grant::Arrived {
             request,
             deferred: false,
+            heartbeat_at: self.bus.monotonic_now(),
         };
         // A refused grant leaves the partition as it is, and the coordinator's
         // move expires after `TRANSFER_TIMEOUT`.
@@ -340,7 +351,11 @@ where
         let consensus = partition.consensus();
         match grant {
             Grant::Expected { until } => now < *until && consensus.is_primary(),
-            Grant::Arrived { request, deferred } => {
+            Grant::Arrived {
+                request,
+                deferred,
+                heartbeat_at,
+            } => {
                 if now >= request.expires_at {
                     return false;
                 }
@@ -356,13 +371,22 @@ where
                     return false;
                 }
                 let takers = self.grant_takers(consensus, namespace, request.target, answers);
+                if !takes_transfer(consensus, takers, request.target) {
+                    // The lookup wakes the partition, so the heartbeat it asks
+                    // for leaves on the next tick.
+                    if now.duration_since(*heartbeat_at) >= GRANT_HEARTBEAT_RETRY
+                        && let Some(woken) = partitions.get_by_ns(&namespace)
+                    {
+                        woken.consensus().request_heartbeat();
+                        *heartbeat_at = now;
+                    }
+                    return true;
+                }
                 // The coordinator grants the moves of a round at once, and
                 // refusing all but a few would hold each of them until
                 // `TRANSFER_TIMEOUT`, so a grant over the limits waits for a
                 // later tick.
-                if !takes_transfer(consensus, takers, request.target)
-                    || !self.admits_primary_transfer()
-                {
+                if !self.admits_primary_transfer() {
                     return true;
                 }
                 *deferred = self.rebalance_incarnation_current(namespace, request.created_revision)

@@ -21,6 +21,8 @@ use super::handoffs::{
 };
 use super::*;
 use crate::primary_rebalance::shedding::SHED_GRANT_TIMEOUT;
+use crate::primary_rebalance::takers::GRANT_HEARTBEAT_RETRY;
+use consensus::VsrAction;
 use server_common::tracing_capture::logged_events_while;
 
 /// Mark the pump of this shard overloaded, or recovered.
@@ -700,6 +702,65 @@ fn given_a_captured_move_when_answers_came_before_its_grant_should_start_the_dra
             "{case}"
         );
     }
+}
+
+/// A full link can drop a heartbeat or its answer, and an idle partition
+/// sends its next heartbeat only about when the grant expires. While answers
+/// do not confirm a grant of the coordinator, its partition sends another
+/// heartbeat every `GRANT_HEARTBEAT_RETRY`, so the grant starts its drain once
+/// the answers to a later heartbeat arrive.
+#[test]
+fn given_a_grant_of_the_coordinator_when_its_heartbeat_goes_unanswered_should_send_another() {
+    const VOTERS: u8 = 4;
+    const LAST: u8 = VOTERS - 1;
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.bus.links_down.set(1 << LAST);
+    let request = grant(&shard, namespace, SOURCE, false);
+    assert!(
+        sends_heartbeat(&shard, namespace),
+        "a grant without a capture asks for a heartbeat on arrival"
+    );
+
+    send_to_sleep(&shard, &[namespace]);
+    shard.tick_granted_transfers();
+    assert_eq!(asleep(&shard), [namespace]);
+    assert!(
+        !sends_heartbeat(&shard, namespace),
+        "no other heartbeat before the retry interval passed"
+    );
+
+    shard
+        .bus
+        .now
+        .set(Some(shard.bus.monotonic_now() + GRANT_HEARTBEAT_RETRY));
+    send_to_sleep(&shard, &[namespace]);
+    shard.tick_granted_transfers();
+    assert!(
+        asleep(&shard).is_empty(),
+        "the retry wakes the partition, so its heartbeat leaves on the next tick"
+    );
+    assert!(
+        sends_heartbeat(&shard, namespace),
+        "another heartbeat once the retry interval passed"
+    );
+
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_granted_transfers();
+    assert!(shard.bus.monotonic_now() < request.expires_at);
+    assert_eq!(transfers_pending(&shard, &[namespace]), 1);
+}
+
+/// Whether the partition of `namespace` sends a heartbeat on a tick off the
+/// heartbeat grid, which only a heartbeat that a caller asked for does.
+fn sends_heartbeat(shard: &TestShard, namespace: IggyNamespace) -> bool {
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    consensus
+        .tick_with_grid(PlaneKind::Partitions, false, false, false)
+        .iter()
+        .any(|action| matches!(action, VsrAction::SendCommit { target: None, .. }))
 }
 
 /// A node that leaves hands its primaries off, but a move that drains without
