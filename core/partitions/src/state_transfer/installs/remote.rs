@@ -36,9 +36,9 @@ use std::mem::size_of;
 use std::rc::Rc;
 use std::time::Duration;
 
-// After rechecking, do not wait indefinitely for a file worker to retire the
-// backup. This handoff is separate from the time budget of the HEAD pass.
-const REMOTE_RETIREMENT_HANDOFF: Duration = Duration::from_secs(5);
+// After rechecking remote segments, do not rely on a stale proof for offer
+// acceptance or backup retirement. Separate from the time budget of the HEAD pass.
+pub(in crate::state_transfer) const REMOTE_RECHECK_FRESHNESS: Duration = Duration::from_secs(5);
 
 // An offered checkpoint commits its prefix. A missing parent does not
 // disprove an old batch, but a known different checksum excludes that fork.
@@ -107,7 +107,7 @@ impl RemoteReplacementProof {
             .runtime()
             .now()
             .saturating_duration_since(self.completed)
-            < REMOTE_RETIREMENT_HANDOFF
+            < REMOTE_RECHECK_FRESHNESS
     }
 
     pub(crate) fn expired(&self) -> Option<PartitionInstallError> {

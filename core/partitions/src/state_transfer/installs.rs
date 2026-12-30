@@ -22,6 +22,8 @@ mod prepare;
 mod publish;
 mod remote;
 
+pub(super) use remote::REMOTE_RECHECK_FRESHNESS;
+
 use super::{
     ConsumerOffsetsWire, InstallDisposition, InstallPhase, OFFSET_PERSIST_CONCURRENCY,
     PartitionInstallError, PartitionInstallOutcome, PendingInstall, ReuseScanMemo,

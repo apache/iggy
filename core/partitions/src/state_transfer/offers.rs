@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::installs::REMOTE_RECHECK_FRESHNESS;
 use super::{
     CONSUMER_OFFSETS_ENTRIES_MAX, ConsumerOffsetsWire, LocalExpiry,
     OFFER_HASH_BUDGET_PER_ROUND_BYTES, PartitionStateTransferOffer, PartitionTransferUnavailable,
@@ -879,8 +880,7 @@ where
                 return Err(PartitionTransferUnavailable::StoreCheckPending);
             };
             if done.is_ok_and(|at| {
-                remote.runtime().now().saturating_duration_since(at)
-                    < std::time::Duration::from_secs(5)
+                remote.runtime().now().saturating_duration_since(at) < REMOTE_RECHECK_FRESHNESS
             }) {
                 return Ok(());
             }
