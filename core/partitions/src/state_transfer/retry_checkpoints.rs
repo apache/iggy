@@ -271,7 +271,7 @@ where
             Err(error) => return Err(error),
         };
         let bytes = read_retry_checkpoint(&file).await?;
-        let wire = decode_retry_checkpoint(
+        let mut wire = decode_retry_checkpoint(
             &bytes,
             self.consensus().group(),
             self.created_revision(),
@@ -284,21 +284,7 @@ where
         self.follow_committed_peer_manifest();
         *self.dedup_mut() = table;
         let frontier = ReceiptFrontier::from_wire(&wire, self.committed_peer_manifest());
-        self.restore_producers(wire.producers);
-        self.history_transition = wire.history_transition;
-        self.owner_retirement = wire.owner_retirement;
-        self.consumer_group_polls.clear();
-        self.consumer_group_owners = wire
-            .owners
-            .iter()
-            .map(|installed| (installed.installation.group_id, *installed))
-            .collect();
-        self.required_metadata_frontier = self
-            .required_metadata_frontier
-            .max(wire.required_metadata_frontier);
-        self.retirement_paid_through = self
-            .retirement_paid_through
-            .max(wire.retirement_paid_through);
+        self.restore_offsets_wire_metadata(&mut wire);
         if let Err(error) =
             reclaim_retry_checkpoint_files(storage, &self.retry_checkpoint_path(through_op)?, true)
                 .await
@@ -306,6 +292,24 @@ where
             tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
         }
         Ok(frontier)
+    }
+
+    pub(super) fn restore_offsets_wire_metadata(&mut self, wire: &mut ConsumerOffsetsWire) {
+        self.restore_producers(std::mem::take(&mut wire.producers));
+        self.required_metadata_frontier = self
+            .required_metadata_frontier
+            .max(wire.required_metadata_frontier);
+        self.retirement_paid_through = self
+            .retirement_paid_through
+            .max(wire.retirement_paid_through);
+        self.consumer_group_owners = wire
+            .owners
+            .iter()
+            .map(|installed| (installed.installation.group_id, *installed))
+            .collect();
+        self.consumer_group_polls.clear();
+        self.history_transition = wire.history_transition;
+        self.owner_retirement = std::mem::take(&mut wire.owner_retirement);
     }
 
     // Call only after publication or validated recovery, under the partition owner.

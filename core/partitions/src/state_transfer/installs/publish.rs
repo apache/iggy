@@ -483,23 +483,7 @@ where
                 operation: None,
             });
         }
-        self.restore_producers(std::mem::take(&mut install.offsets_wire.producers));
-        self.required_metadata_frontier = self
-            .required_metadata_frontier
-            .max(install.offsets_wire.required_metadata_frontier);
-        self.retirement_paid_through = self
-            .retirement_paid_through
-            .max(install.offsets_wire.retirement_paid_through);
-        self.consumer_group_owners = install
-            .offsets_wire
-            .owners
-            .iter()
-            .map(|installed| (installed.installation.group_id, *installed))
-            .collect();
-        self.consumer_group_polls.clear();
-        self.history_transition = install.offsets_wire.history_transition;
-        self.owner_retirement
-            .clone_from(&install.offsets_wire.owner_retirement);
+        self.restore_offsets_wire_metadata(&mut install.offsets_wire);
         let end = install.next_offset.saturating_sub(1);
         self.offset.store(end, Ordering::Release);
         self.dirty_offset
