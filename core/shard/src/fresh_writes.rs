@@ -47,7 +47,9 @@
 //! waiting send of a partition that stopped being a primary in normal
 //! status, and to every send that arrived in an earlier view of a partition
 //! that leads again: another primary may have committed later sends of the
-//! same producers in between.
+//! same producers in between. It goes at once to the waiting sends of a
+//! partition that is dropped, as one created in its place takes its
+//! namespace.
 //!
 //! The partition checks a request again when it gets it. A send it then
 //! refuses leaves its messages in the object with nothing that names them.
@@ -344,12 +346,14 @@ struct Window {
 struct ClosedObject {
     id: FreshObjectId,
     bytes: Bytes,
-    /// The partitions with a send in the object, none for one that carries
-    /// proof rows alone.
-    partitions: BTreeSet<IggyNamespace>,
-    /// Of each partition whose proof rows it carries, the offset the first
-    /// of them starts at.
-    proofs: Vec<(IggyNamespace, u64)>,
+    /// The partitions with a send in the object, each with the revision it
+    /// was created at, none for one that carries proof rows alone. A topic
+    /// created in place of a deleted one takes the namespaces of its
+    /// partitions.
+    partitions: BTreeMap<IggyNamespace, u64>,
+    /// The proof rows it carries, by partition, in the order of their
+    /// namespaces and one entry for each.
+    proofs: Vec<CarriedProofs>,
     /// When the oldest of those rows began to wait, on the bus's monotonic
     /// clock.
     proofs_since: Option<u64>,
@@ -368,6 +372,15 @@ struct ClosedObject {
     /// the shard and the share of the partition until the object is taken
     /// out.
     answered_bytes: BTreeMap<IggyNamespace, u64>,
+}
+
+/// The proof rows of one partition that an object carries.
+struct CarriedProofs {
+    namespace: IggyNamespace,
+    /// The revision the partition was created at.
+    created_revision: u64,
+    /// The offset the first of them starts at.
+    first: u64,
 }
 
 /// Where the sealing of one partition stands, in one view of one of its
@@ -734,18 +747,23 @@ impl FreshWrites {
         }
     }
 
-    /// The lowest offset of a proof row of `namespace` that no stored object
-    /// carries, for a writer whose next row to seal starts at
-    /// `next_to_seal`: the rows of an object still uploading count as not
-    /// stored.
-    fn unstored_from(&self, namespace: IggyNamespace, next_to_seal: u64) -> u64 {
+    /// The lowest offset of a proof row of `cursor`'s incarnation of
+    /// `namespace` that no stored object carries: the rows of an object
+    /// still uploading count as not stored.
+    fn unstored_from(&self, namespace: IggyNamespace, cursor: &SealCursor) -> u64 {
         self.closed
             .borrow()
             .values()
-            .flat_map(|object| &object.proofs)
-            .filter(|(carried, _)| *carried == namespace)
-            .map(|(_, first)| *first)
-            .fold(next_to_seal, u64::min)
+            .filter_map(|object| {
+                let carried = object
+                    .proofs
+                    .binary_search_by_key(&namespace, |carried| carried.namespace)
+                    .ok()?;
+                object.proofs.get(carried)
+            })
+            .filter(|carried| carried.created_revision == cursor.created_revision)
+            .map(|carried| carried.first)
+            .fold(cursor.next_to_seal, u64::min)
     }
 
     /// The proof rows of `namespace` from `first` on, which waited since
@@ -1020,7 +1038,7 @@ where
         if !stale {
             return;
         }
-        self.deny_staged_sends(namespace);
+        self.deny_staged_fresh_sends(namespace);
         self.deny_delayed_fresh_sends(namespace);
         self.deny_held_sends(namespace);
     }
@@ -1380,19 +1398,22 @@ where
             }
             return false;
         };
+        // In the namespace order of `candidates`, which `unstored_from`
+        // searches by.
         let proofs = sealed
             .iter()
             .filter_map(|partition| {
-                partition
-                    .proofs
-                    .first()
-                    .map(|first| (partition.namespace, first.base_offset))
+                partition.proofs.first().map(|first| CarriedProofs {
+                    namespace: partition.namespace,
+                    created_revision: partition.created_revision,
+                    first: first.base_offset,
+                })
             })
             .collect();
         let partitions = sealed
             .iter()
-            .map(|partition| partition.namespace)
-            .filter(|namespace| sending.contains(namespace))
+            .filter(|partition| sending.contains(&partition.namespace))
+            .map(|partition| (partition.namespace, partition.created_revision))
             .collect();
         let _: Option<ClosedObject> = fresh.closed.borrow_mut().insert(
             sequence,
@@ -1452,7 +1473,7 @@ where
         if !cursor.is_of(partition) {
             *cursor = SealCursor::of(partition);
         }
-        let unstored_from = fresh.unstored_from(namespace, cursor.next_to_seal);
+        let unstored_from = fresh.unstored_from(namespace, cursor);
         let proof_rows: Vec<FreshProofRow> = partition
             .fresh_proofs()
             .filter(|_| partition.proves_placed_batches())
@@ -1678,8 +1699,10 @@ where
         Some(sealed.bytes)
     }
 
-    /// Answer the sends of `namespace` in the object `sequence`, the last
-    /// ones of its queue, as not accepted.
+    /// Answer the sends of `namespace` in the object `sequence` as not
+    /// accepted, and every later send in its queue with the same answer,
+    /// whatever object it waits for, so none commits ahead of a send its
+    /// producer sends again.
     fn deny_sends_of(&self, namespace: IggyNamespace, sequence: u64) {
         let denied = self
             .fresh_writes
@@ -1863,8 +1886,9 @@ where
     }
 
     /// Answer every held send of `namespace` as not accepted: an earlier
-    /// send of the partition was, and its producer sends it again.
-    fn deny_delayed_fresh_sends(&self, namespace: IggyNamespace) {
+    /// send of the partition was, and its producer sends it again, or the
+    /// partition was dropped.
+    pub(crate) fn deny_delayed_fresh_sends(&self, namespace: IggyNamespace) {
         let denied = self.fresh_writes.delayed.borrow_mut().remove(&namespace);
         if let Some(denied) = denied {
             self.deny_delayed(denied);
@@ -2303,10 +2327,10 @@ where
             remote.cache_fresh_object(
                 object.id.get(),
                 object.bytes,
-                object.partitions.iter().copied(),
+                object.partitions.keys().copied(),
             );
         }
-        for namespace in object.partitions {
+        for namespace in object.partitions.into_keys() {
             self.feed_staged_sends(namespace).await;
         }
         self.drive_fresh_uploads();
@@ -2341,7 +2365,10 @@ where
     /// Give the object `sequence` up: answer its sends as not accepted, and
     /// with them the later sends of the same partitions. A later send that
     /// committed would sit ahead of the earlier one its producer sends
-    /// again.
+    /// again. A partition created anew since the object was sealed belongs
+    /// to another topic. The sends of the one before were answered when it
+    /// was dropped, so those of the new one keep waiting, and the proof rows
+    /// of the one before are not sealed again.
     ///
     /// The sends of a partition that the object no longer holds were
     /// answered already, as when the partition led again in another tenure.
@@ -2353,10 +2380,22 @@ where
         let since = object
             .proofs_since
             .unwrap_or_else(|| self.bus.monotonic_micros());
-        for (namespace, first) in &object.proofs {
-            self.fresh_writes.reseal_proofs(*namespace, *first, since);
+        let created_anew = |namespace: &IggyNamespace, created_revision: u64| {
+            self.plane
+                .partitions()
+                .get_by_ns(namespace)
+                .is_some_and(|partition| partition.created_revision() != created_revision)
+        };
+        for carried in &object.proofs {
+            if !created_anew(&carried.namespace, carried.created_revision) {
+                self.fresh_writes
+                    .reseal_proofs(carried.namespace, carried.first, since);
+            }
         }
-        for namespace in &object.partitions {
+        for (namespace, created_revision) in &object.partitions {
+            if created_anew(namespace, *created_revision) {
+                continue;
+            }
             let denied = self
                 .fresh_writes
                 .staged
@@ -2397,7 +2436,7 @@ where
                 .then(|| partition.has_request_room())
             });
             let Some(room) = room else {
-                self.deny_staged_sends(namespace);
+                self.deny_staged_fresh_sends(namespace);
                 return;
             };
             let send = {
@@ -2443,7 +2482,7 @@ where
                     reply,
                     &error,
                 );
-                self.deny_staged_sends(namespace);
+                self.deny_staged_fresh_sends(namespace);
                 self.deny_held_sends(namespace);
                 self.deny_delayed_fresh_sends(namespace);
                 return;
@@ -2508,6 +2547,19 @@ where
         );
     }
 
+    /// Answer every send of `namespace` that waits for its upload, or for
+    /// room in the partition, as not accepted, with the sends held behind
+    /// them: the partition no longer takes them, or they arrived in an
+    /// earlier tenure.
+    pub(crate) fn deny_staged_fresh_sends(&self, namespace: IggyNamespace) {
+        let fresh = &self.fresh_writes;
+        let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
+        let dropped = fresh.staged.borrow_mut().remove(&namespace);
+        for send in dropped.into_iter().flatten() {
+            self.deny_staged_send(namespace, send);
+        }
+    }
+
     /// A waiting send of `namespace` left: its bytes no longer count.
     fn release_staged_send(&self, namespace: IggyNamespace, bytes: u64) {
         let fresh = &self.fresh_writes;
@@ -2534,17 +2586,6 @@ where
                 .set(fresh.staged_sends.get().saturating_sub(1));
         } else {
             self.release_staged_send(namespace, bytes);
-        }
-    }
-
-    /// Answer every send of `namespace` that waits for its upload, or for
-    /// room in the partition, as not accepted.
-    fn deny_staged_sends(&self, namespace: IggyNamespace) {
-        let fresh = &self.fresh_writes;
-        let _: bool = fresh.awaiting_room.borrow_mut().remove(&namespace);
-        let denied = fresh.staged.borrow_mut().remove(&namespace);
-        for send in denied.into_iter().flatten() {
-            self.deny_staged_send(namespace, send);
         }
     }
 
