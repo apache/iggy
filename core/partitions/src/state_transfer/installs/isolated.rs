@@ -72,10 +72,9 @@ where
             return Err(PartitionInstallError::ShuttingDown);
         }
         if self.io_active.get().is_some() {
-            return Err(PartitionInstallError::SwapIo {
-                path: self.partition_dir.clone().unwrap_or_default(),
-                source: std::io::Error::other("a dispatched file job is still in flight"),
-            });
+            return Err(self.install_swap_io_error(std::io::Error::other(
+                "a dispatched file job is still in flight",
+            )));
         }
         self.settle_cancelled_install(config).await?;
         let peer = self.consensus().primary_index(self.consensus().view());
@@ -117,20 +116,18 @@ where
             self.transition,
             Some(PendingPartitionTransition::Install(_))
         ) {
-            return Err(PartitionInstallError::SwapIo {
-                path: self.partition_dir.clone().unwrap_or_default(),
-                source: std::io::Error::other("previous install must settle before replacement"),
-            });
+            return Err(self.install_swap_io_error(std::io::Error::other(
+                "previous install must settle before replacement",
+            )));
         }
         self.require_recoverable_install()
     }
 
     pub(super) fn require_recoverable_install(&self) -> Result<(), PartitionInstallError> {
         if self.fatal().is_some() {
-            return Err(PartitionInstallError::SwapIo {
-                path: self.partition_dir.clone().unwrap_or_default(),
-                source: std::io::Error::other("failed partition requires recovery before install"),
-            });
+            return Err(self.install_swap_io_error(std::io::Error::other(
+                "failed partition requires recovery before install",
+            )));
         }
         Ok(())
     }
@@ -178,13 +175,10 @@ where
                 | InstallPhase::Preflight(_)
         );
         if before_swap && (protected_swap || fresh_drain) {
-            install.failure = Some(PartitionInstallError::SwapIo {
-                path: install.partition_dir.clone(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "isolated install cancelled before swap",
-                ),
-            });
+            install.failure = Some(install.swap_io_error(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "isolated install cancelled before swap",
+            )));
             install.phase = if install.recovery.backup_ready {
                 InstallPhase::FinishBackup
             } else {
@@ -303,20 +297,14 @@ where
                             && let Some(PendingPartitionTransition::Install(mut install)) =
                                 self.transition.take()
                         {
-                            let error = PartitionInstallError::SwapIo {
-                                path: install.partition_dir.clone(),
-                                source,
-                            };
+                            let error = install.swap_io_error(source);
                             self.fail_install(&mut install, error);
                             self.transition = Some(PendingPartitionTransition::Install(install));
                         }
                     } else {
-                        return Err(PartitionInstallError::SwapIo {
-                            path: self.partition_dir.clone().unwrap_or_default(),
-                            source: std::io::Error::other(
-                                "isolated install has an unresolved phase",
-                            ),
-                        });
+                        return Err(self.install_swap_io_error(std::io::Error::other(
+                            "isolated install has an unresolved phase",
+                        )));
                     }
                 }
                 crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,

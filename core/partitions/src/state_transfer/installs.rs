@@ -55,6 +55,13 @@ impl PendingInstall {
         }
         starts
     }
+
+    pub(super) fn swap_io_error(&self, source: std::io::Error) -> PartitionInstallError {
+        PartitionInstallError::SwapIo {
+            path: self.partition_dir.clone(),
+            source,
+        }
+    }
 }
 
 impl<B, SB> IggyPartition<B, SB>
@@ -105,10 +112,9 @@ where
         }
         self.require_settled_install()?;
         if self.io_active.inline_kind().is_some() {
-            return Err(PartitionInstallError::SwapIo {
-                path: self.partition_dir.clone().unwrap_or_default(),
-                source: std::io::Error::other("an isolated file job is still in flight"),
-            });
+            return Err(self.install_swap_io_error(std::io::Error::other(
+                "an isolated file job is still in flight",
+            )));
         }
         let pending = self.prepare_state_transfer_install(
             commit_op,
@@ -451,13 +457,7 @@ where
                     };
                 }
                 Ok(false) => return crate::PartitionIoStep::Pending,
-                Err(source) => self.fail_install(
-                    install,
-                    PartitionInstallError::SwapIo {
-                        path: self.partition_dir.clone().unwrap_or_default(),
-                        source,
-                    },
-                ),
+                Err(source) => self.fail_install(install, self.install_swap_io_error(source)),
             }
         } else if !install.remote_replacements.is_empty() || self.peer_log().is_some() {
             // A shadow cannot converge to a local empty segment after a failed swap.
@@ -623,13 +623,7 @@ where
                 }
             }
             Ok(false) => return crate::PartitionIoStep::Pending,
-            Err(source) => self.fail_install(
-                install,
-                PartitionInstallError::SwapIo {
-                    path: self.partition_dir.clone().unwrap_or_default(),
-                    source,
-                },
-            ),
+            Err(source) => self.fail_install(install, self.install_swap_io_error(source)),
         }
         crate::PartitionIoStep::Progress
     }
@@ -684,6 +678,13 @@ where
             };
             self.fail_install(&mut install, error);
             self.transition = Some(PendingPartitionTransition::Install(install));
+        }
+    }
+
+    pub(super) fn install_swap_io_error(&self, source: std::io::Error) -> PartitionInstallError {
+        PartitionInstallError::SwapIo {
+            path: self.partition_dir.clone().unwrap_or_default(),
+            source,
         }
     }
 

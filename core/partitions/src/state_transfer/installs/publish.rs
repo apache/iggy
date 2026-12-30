@@ -121,12 +121,9 @@ where
                 }
                 Ok(self.accept_converged(&mut install, segment, stranded, released))
             }
-            _ => Err(PartitionInstallError::SwapIo {
-                path: install.partition_dir.clone(),
-                source: std::io::Error::other(
-                    "transfer completion did not match its captured phase",
-                ),
-            }),
+            _ => Err(install.swap_io_error(std::io::Error::other(
+                "transfer completion did not match its captured phase",
+            ))),
         };
         match outcome {
             Ok(phase) => install.phase = phase,
@@ -236,10 +233,7 @@ where
                 install.directory_handle = Some(directory);
                 InstallPhase::RenameLogs(0)
             })
-            .map_err(|source| PartitionInstallError::SwapIo {
-                path: install.partition_dir.clone(),
-                source,
-            })
+            .map_err(|source| install.swap_io_error(source))
     }
 
     fn accept_installed_empty_segment(
@@ -263,10 +257,7 @@ where
         install: &mut PendingInstall,
         outcome: std::io::Result<()>,
     ) -> Result<InstallPhase, PartitionInstallError> {
-        outcome.map_err(|source| PartitionInstallError::SwapIo {
-            path: install.partition_dir.clone(),
-            source,
-        })?;
+        outcome.map_err(|source| install.swap_io_error(source))?;
         self.retire_install_journal(install)
     }
 
