@@ -257,6 +257,20 @@ impl TcpClientBuilder {
         self
     }
 
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer without a group then read from an
+    /// in-sync replica in this rack, unless they store offsets on read or
+    /// start from a stored one, and balanced sends prefer the partitions whose
+    /// primary is in it. `poll_messages` and the reads of a consumer group stay
+    /// on the primary. The rack needs the `read_topic` permission to list the
+    /// in-sync replicas, so it has no effect without it.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config = self.config.with_client_rack(client_rack);
+        self
+    }
+
     /// Sets whether the client tries to move each connection to a server on the same
     /// host to the shared memory link. The client connects and signs in over TCP
     /// first, and a connection that cannot use the link stays on TCP.
@@ -353,6 +367,20 @@ impl QuicClientBuilder {
     #[must_use]
     pub fn with_server_name(mut self, server_name: String) -> Self {
         self.config = self.config.with_server_name(server_name);
+        self
+    }
+
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer without a group then read from an
+    /// in-sync replica in this rack, unless they store offsets on read or
+    /// start from a stored one, and balanced sends prefer the partitions whose
+    /// primary is in it. `poll_messages` and the reads of a consumer group stay
+    /// on the primary. The rack needs the `read_topic` permission to list the
+    /// in-sync replicas, so it has no effect without it.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config = self.config.with_client_rack(client_rack);
         self
     }
 
@@ -506,6 +534,20 @@ impl WebSocketClientBuilder {
         self
     }
 
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer without a group then read from an
+    /// in-sync replica in this rack, unless they store offsets on read or
+    /// start from a stored one, and balanced sends prefer the partitions whose
+    /// primary is in it. `poll_messages` and the reads of a consumer group stay
+    /// on the primary. The rack needs the `read_topic` permission to list the
+    /// in-sync replicas, so it has no effect without it.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config = self.config.with_client_rack(client_rack);
+        self
+    }
+
     /// Builds the parent `IggyClient` with WebSocket configuration.
     ///
     /// # Errors
@@ -632,6 +674,32 @@ mod tests {
         let value = "iggy+tcp://user:secret@127.0.0.1:1234?ipc=true";
         let client_builder = IggyClientBuilder::from_connection_string(value);
         assert!(client_builder.is_ok());
+    }
+
+    #[test]
+    fn given_a_client_rack_when_building_should_pass_it_to_every_binary_transport() {
+        let tcp = IggyClientBuilder::new()
+            .with_tcp()
+            .with_client_rack("zone-a")
+            .config
+            .build()
+            .unwrap();
+        let quic = IggyClientBuilder::new()
+            .with_quic()
+            .with_client_rack("zone-a")
+            .config
+            .build()
+            .unwrap();
+        let websocket = IggyClientBuilder::new()
+            .with_websocket()
+            .with_client_rack("zone-a")
+            .config
+            .build()
+            .unwrap();
+
+        assert_eq!(tcp.client_rack.as_deref(), Some("zone-a"));
+        assert_eq!(quic.client_rack.as_deref(), Some("zone-a"));
+        assert_eq!(websocket.client_rack.as_deref(), Some("zone-a"));
     }
 
     #[test]

@@ -1228,7 +1228,7 @@ public class AsyncTcpConnection {
                     channel, frame, attempt, exchange.requestDeadlineNanos(), exchange.commandCode());
             if (exchange.commandCode() == CommandCode.Messages.POLL_DEFERRED.getValue()) {
                 pending.limitResponseBody(FetchMessages.pollReplyLimit(frame));
-            } else if (exchange.commandCode() == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
+            } else if (FetchMessages.isFetch(exchange.commandCode())) {
                 FetchMessages.configureResponse(pending, frame);
             }
         } catch (RuntimeException error) {

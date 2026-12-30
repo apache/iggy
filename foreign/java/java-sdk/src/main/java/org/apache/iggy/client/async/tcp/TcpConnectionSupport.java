@@ -150,7 +150,7 @@ final class TcpConnectionSupport {
         return code == CommandCode.Messages.SEND.getValue()
                 || code == CommandCode.Messages.POLL.getValue()
                 || code == CommandCode.Messages.POLL_DEFERRED.getValue()
-                || code == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                || FetchMessages.isFetch(code)
                 || code == CommandCode.ConsumerOffset.GET.getValue()
                 || code == CommandCode.ConsumerOffset.STORE.getValue()
                 || code == CommandCode.ConsumerOffset.DELETE.getValue();
@@ -224,7 +224,7 @@ final class TcpConnectionSupport {
                 || (routed
                         && (commandCode == CommandCode.Messages.POLL.getValue()
                                 || commandCode == CommandCode.Messages.POLL_DEFERRED.getValue()
-                                || commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                                || FetchMessages.isFetch(commandCode)
                                 || commandCode == CommandCode.ConsumerOffset.GET.getValue()))) {
             return false;
         }
