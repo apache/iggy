@@ -1537,13 +1537,13 @@ impl DeletedIncarnations {
 
     /// Incarnations that wait for their delete, orphans included.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.due_at.len()
     }
 
     /// Whether no incarnation waits for its delete.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.due_at.is_empty()
     }
 

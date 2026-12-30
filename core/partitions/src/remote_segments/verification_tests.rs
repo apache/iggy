@@ -507,7 +507,7 @@ async fn given_queued_head_pairs_when_checking_a_batch_should_start_only_configu
     objects.classes.borrow_mut().clear();
     let segments = records.map(|record| (record, None));
     let storage = WalStorage::default();
-    let mut offer = Box::pin(remote.stored_front(prefix, &segments, &storage));
+    let mut offer = std::pin::pin!(remote.stored_front(prefix, &segments, &storage));
     assert!(futures::poll!(offer.as_mut()).is_pending());
     assert_eq!(
         *objects.classes.borrow(),
