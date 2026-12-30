@@ -46,6 +46,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const ROUTE_READS: usize = 4;
+/// The first replica wire revision whose servers report their release state,
+/// first released in server 0.10.1-edge.11.
+const RELEASE_STATE_WIRE: u32 = 18;
 type RouteSessions = BTreeMap<NodeSlot, Arc<TcpClient>>;
 
 impl LocalRestartExecutor {
@@ -169,6 +172,27 @@ impl LocalRestartExecutor {
         Ok(routes)
     }
 
+    /// The release state on the metadata primary of the running slots.
+    pub(super) async fn live_release_state(
+        &self,
+        lifetime: ClusterLifetime,
+        source: &PinnedBuild,
+    ) -> Result<ReleaseState, RestartError> {
+        let control = SdkClusterControl::new(
+            self.settings.endpoints.clone(),
+            self.settings.credentials.clone(),
+            self.settings.call_timeout,
+        )?;
+        if control.lifetime().await? != lifetime {
+            return Err(RestartError::InvalidPlan("the cluster lifetime changed"));
+        }
+        let members = control.members().await?;
+        if unbound_static_roster(source, &members) {
+            return self.unbound_release_state();
+        }
+        Ok(control.release_state(&members).await?)
+    }
+
     fn unbound_release_state(&self) -> Result<ReleaseState, RestartError> {
         // These builds cannot activate until the static voters bind their disks.
         let mut auth = None;
@@ -200,6 +224,26 @@ impl LocalRestartExecutor {
             replica_auth: auth.ok_or(RestartError::InvalidPlan("no configured slots"))?,
         })
     }
+}
+
+/// The release state a started set of `build` reports, `None` for a build
+/// before [`RELEASE_STATE_WIRE`], whose servers send none.
+pub(super) async fn set_release_state(
+    control: &impl ClusterControl,
+    build: &PinnedBuild,
+    members: &MembersView,
+) -> Result<Option<ReleaseState>, ControlError> {
+    if !reports_release_state(build) {
+        return Ok(None);
+    }
+    control.release_state(members).await.map(Some)
+}
+
+/// Whether servers of `build` send the activation level, pending activation
+/// and replica authentication headers with their local membership. An older
+/// build can run with bound disks, so the roster cannot tell it apart.
+const fn reports_release_state(build: &PinnedBuild) -> bool {
+    build.identity.key.wire.0 >= RELEASE_STATE_WIRE
 }
 
 fn unbound_static_roster(source: &PinnedBuild, members: &MembersView) -> bool {
