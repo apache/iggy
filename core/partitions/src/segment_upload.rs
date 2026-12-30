@@ -49,12 +49,13 @@ use journal::durable_storage::DurableFile;
 use journal::durable_storage::{DurableStorage, OpenMode};
 use server_common::disk_io::DiskIo;
 use server_common::send_messages::decode_batch_slice;
+use tracing::warn;
 
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex};
 use crate::remote_segments::SegmentIndexCheck;
 use crate::segment_chain::{SegmentHasher, SegmentRecord};
 use crate::segment_recovery::MAX_RECOVERABLE_BATCH_BYTES;
-use crate::segment_verify::log_divergence;
+use crate::segment_verify::{Divergence, log_divergence};
 use crate::state_transfer::ChunkHasher;
 use crate::{WalFile, WalStorage};
 
@@ -117,10 +118,12 @@ pub enum UploadError {
         reason: &'static str,
     },
     /// The store holds another object under the segment's key.
-    #[error("the store holds a different object under {key:?}")]
+    #[error("the store holds a different object under {key:?}: {divergence}")]
     Diverged {
         /// The object key.
         key: String,
+        /// How the stored object differs from the record.
+        divergence: Divergence,
     },
     /// A request to the object store failed.
     #[error(transparent)]
@@ -141,7 +144,28 @@ impl UploadError {
 
 /// What an upload ended as: the job's own result, or a cancellation before it
 /// finished.
-pub type UploadOutcome = Result<Result<(), UploadError>, TierJobCancelled>;
+pub type UploadOutcome = Result<Result<StoredSegment, UploadError>, TierJobCancelled>;
+
+/// What an upload that stored its segment learned of the store's copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredSegment {
+    /// The largest timestamp the store held the `.log` with already, when it
+    /// is larger than the one the record holds. Two replicas can recover
+    /// other ones for the same bytes, and the larger one is the newest
+    /// message's.
+    pub larger_max_timestamp: Option<u64>,
+}
+
+impl StoredSegment {
+    /// What the `.log` the store holds with `held` tells about the segment
+    /// of `record`.
+    fn of(held: &SegmentMetadata, record: &SegmentRecord) -> Self {
+        Self {
+            larger_max_timestamp: (held.max_timestamp > record.max_timestamp)
+                .then_some(held.max_timestamp),
+        }
+    }
+}
 
 /// Runs the uploads of a shard, behind a pointer, so the shard does not carry
 /// the executor's type.
@@ -226,7 +250,7 @@ pub async fn upload_segment<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     upload: &SegmentUpload,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     upload_segment_at(
         store,
         &WalStorage::new(upload.disk_io),
@@ -243,7 +267,7 @@ async fn upload_segment_at<S: ObjectStore>(
     layout: &KeyLayout,
     upload: &SegmentUpload,
     pace: Option<Rc<dyn UploadPace>>,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     let key = |object| {
         layout.segment_key(&SegmentKey {
             prefix: upload.prefix,
@@ -267,9 +291,13 @@ async fn upload_segment_at<S: ObjectStore>(
 /// `.index` under `index_key`.
 ///
 /// An object that is there already counts as stored when it is the same one:
-/// the log must match the record and a bound index must point to its batch
-/// headers. A checked upload can replace a stale start-key hint after verifying
-/// the remote log independently.
+/// the log has to match the record in everything but its largest timestamp,
+/// which two replicas can recover otherwise for the same bytes, and a bound
+/// index must point to its batch headers. A checked upload can replace a
+/// stale start-key hint after verifying the remote log independently. The
+/// index carries the metadata of the stored log. A stored log with a larger
+/// largest timestamp than the record's is reported in the returned
+/// [`StoredSegment`].
 ///
 /// # Errors
 /// [`UploadError::MediaFault`] when the local files are not what the chain
@@ -283,7 +311,7 @@ pub async fn upload_segment_under<S: ObjectStore>(
     index_key: &str,
     key_kind: IndexKeyKind,
     pace: Option<Rc<dyn UploadPace>>,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     let record = &upload.record;
     let index = storage
         .open(Path::new(&upload.index_path), OpenMode::Read)
@@ -375,6 +403,7 @@ pub async fn store_segment<S: ObjectStore>(
         Ok((index.await.map_err(UploadError::Store)?, index_crc32c))
     })
     .await
+    .map(drop)
 }
 
 async fn store_with_index<S: ObjectStore>(
@@ -383,42 +412,17 @@ async fn store_with_index<S: ObjectStore>(
     upload: LogPut<impl Future<Output = Result<PutBody, ObjectStoreError>>>,
     index_key: &str,
     index: impl Future<Output = Result<(PutBody, u32), UploadError>>,
-) -> Result<(), UploadError> {
+) -> Result<StoredSegment, UploadError> {
     let LogPut {
         key: log_key,
         key_kind,
         body: log_body,
         parts: log_parts,
     } = upload;
-    let fault = |reason| UploadError::MediaFault {
-        start_offset: record.start_offset,
-        reason,
-    };
-    let segment = SegmentMetadata::from(record);
-    let log_options = PutOptions {
-        mode: PutMode::IfAbsent,
-        metadata: UserMetadata::from(&segment),
-        crc32c: Some(record.crc32c),
-        parts: log_parts,
-    };
-    let log_stored = store
-        .put(
-            &log_key,
-            log_body.await.map_err(UploadError::Store)?,
-            &log_options,
-        )
-        .await;
-    let existing_log = match log_stored {
-        Ok(_) => None,
-        Err(ObjectStoreError::PreconditionFailed { .. }) => {
-            Some(confirm_log(store, &log_key, record).await?)
-        }
-        // The bytes changed after they were checked.
-        Err(ObjectStoreError::ChecksumMismatch { .. }) => {
-            return Err(fault("its bytes changed while they were sent"));
-        }
-        Err(error) => return Err(UploadError::Store(error)),
-    };
+    let log_body = log_body.await.map_err(UploadError::Store)?;
+    // A reader takes the index only when its metadata equals the log's, so the
+    // index carries what the stored log holds, not what this replica records.
+    let (existing_log, segment) = put_log(store, record, &log_key, log_body, log_parts).await?;
 
     // Indexes predate the log binding. Even a correctly sized legacy index
     // may name different batches after this start offset is reused.
@@ -426,12 +430,13 @@ async fn store_with_index<S: ObjectStore>(
         Ok(held) if !is_whole_index(&held) => {
             return Err(UploadError::Diverged {
                 key: index_key.to_owned(),
+                divergence: Divergence::IndexEntries { stored: held.size },
             });
         }
         Ok(held) => {
             let log = match existing_log {
                 Some(log) => log,
-                None => confirm_log(store, &log_key, record).await?,
+                None => confirm_log(store, &log_key, record).await?.0,
             };
             if key_kind == IndexKeyKind::StartAndEnd
                 || (held.size <= MAX_SPARSE_INDEX_BYTES
@@ -440,7 +445,7 @@ async fn store_with_index<S: ObjectStore>(
                 match verify_existing_index(store, record, (&log_key, &log), (index_key, &held))
                     .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(StoredSegment::of(&segment, record)),
                     Err(ObjectStoreError::IndexMismatch { key })
                         if key_kind == IndexKeyKind::Start && key == index_key => {}
                     Err(error) => return Err(error.into()),
@@ -486,30 +491,79 @@ async fn store_with_index<S: ObjectStore>(
 
     // A delayed index put can commit after retention deleted its log. It
     // leaves a hint that a later uploader can replace, but earns no advance.
-    let current_log = confirm_log(store, &log_key, record).await?;
+    let (current_log, held) = confirm_log(store, &log_key, record).await?;
     if let Some((log, _)) = repair {
         same_version(&log_key, &log, &current_log)?;
     }
-    Ok(())
+    Ok(StoredSegment::of(&held, record))
 }
 
+/// Create the `.log` of `record` under `key` from `body`. A `.log` the store
+/// holds there already has to be the same one, see [`confirm_log`], and comes
+/// back with its metadata, which can hold another largest timestamp.
+async fn put_log<S: ObjectStore>(
+    store: &S,
+    record: &SegmentRecord,
+    key: &str,
+    body: PutBody,
+    parts: PutParts,
+) -> Result<(Option<ObjectMeta>, SegmentMetadata), UploadError> {
+    let segment = SegmentMetadata::from(record);
+    let options = PutOptions {
+        mode: PutMode::IfAbsent,
+        metadata: UserMetadata::from(&segment),
+        crc32c: Some(record.crc32c),
+        parts,
+    };
+    match store.put(key, body, &options).await {
+        Ok(_) => Ok((None, segment)),
+        Err(ObjectStoreError::PreconditionFailed { .. }) => {
+            let (held, held_segment) = confirm_log(store, key, record).await?;
+            if held_segment != segment {
+                warn!(
+                    key,
+                    start_offset = record.start_offset,
+                    "the store holds the segment's bytes under another largest timestamp than \
+                     this replica records"
+                );
+            }
+            Ok((Some(held), held_segment))
+        }
+        // The bytes changed after they were checked.
+        Err(ObjectStoreError::ChecksumMismatch { .. }) => Err(UploadError::MediaFault {
+            start_offset: record.start_offset,
+            reason: "its bytes changed while they were sent",
+        }),
+        Err(error) => Err(UploadError::Store(error)),
+    }
+}
+
+/// The `.log` under `key` and its segment metadata, when it is the object
+/// `record` describes.
 async fn confirm_log<S: ObjectStore>(
     store: &S,
     key: &str,
     record: &SegmentRecord,
-) -> Result<ObjectMeta, UploadError> {
-    match store.head(key).await {
-        Ok(held) if log_divergence(&held, record).is_none() => Ok(held),
-        Ok(_) => Err(UploadError::Diverged {
-            key: key.to_owned(),
-        }),
+) -> Result<(ObjectMeta, SegmentMetadata), UploadError> {
+    let diverged = |divergence| UploadError::Diverged {
+        key: key.to_owned(),
+        divergence,
+    };
+    let held = match store.head(key).await {
+        Ok(held) => held,
         Err(ObjectStoreError::NotFound { .. }) => {
-            Err(UploadError::Store(ObjectStoreError::Contended {
+            return Err(UploadError::Store(ObjectStoreError::Contended {
                 key: key.to_owned(),
-            }))
+            }));
         }
-        Err(error) => Err(UploadError::Store(error)),
+        Err(error) => return Err(UploadError::Store(error)),
+    };
+    if let Some(divergence) = log_divergence(&held, record) {
+        return Err(diverged(divergence));
     }
+    let segment =
+        SegmentMetadata::try_from(&held.metadata).map_err(|_| diverged(Divergence::Metadata))?;
+    Ok((held, segment))
 }
 
 async fn verify_existing_index<S: ObjectStore>(
@@ -596,6 +650,7 @@ async fn verify_repair_log<S: ObjectStore>(
     if (digest.blake3, digest.crc32c) != (record.hash, record.crc32c) {
         return Err(UploadError::Diverged {
             key: key.to_owned(),
+            divergence: Divergence::Hash,
         });
     }
     same_version(key, log, &store.head(key).await?)?;
