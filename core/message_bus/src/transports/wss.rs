@@ -57,14 +57,14 @@
 //! two structural copies on the WSS plane (the same as the prior
 //! hand-rolled implementation).
 
-use super::tls::{TlsRole, with_tls_buffers};
+use super::tls::{TlsRole, handshake as tls_handshake};
 use super::ws::decode_consensus_frame;
-use super::{ActorContext, TransportConn};
+use super::{ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn};
 use crate::lifecycle::BusMessage;
 use bytes::Bytes;
 use compio::io::AsyncWrite;
 use compio::net::TcpStream;
-use compio::tls::{MaybeTlsStream, TlsAcceptor, TlsConnector, TlsStream};
+use compio::tls::{MaybeTlsStream, TlsStream};
 use compio::ws::tungstenite::client::IntoClientRequest;
 use compio::ws::tungstenite::{self, Message as WsMessage, protocol::WebSocketConfig};
 use compio::ws::{WebSocketStream, accept_async_with_config, client_async_with_config};
@@ -74,15 +74,6 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-
-/// Default wall-clock bound on the WS Close + TLS shutdown sequence.
-const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-/// Default wall-clock bound on the combined TLS + WS handshake
-/// sequence. Mirrors [`crate::MessageBusConfig::handshake_grace`]; set
-/// independently here so test / single-conn callers that do not go
-/// through the installer get the same DoS-hardening default.
-const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// In-process WSS transport: a [`TcpStream`] paired with a role-specific
 /// rustls configuration. The WebSocket layer rides on top of the TLS
@@ -250,27 +241,6 @@ impl TransportConn for WssTransportConn {
 
         // 4. Cooperative close: WS Close frame + bounded TLS shutdown.
         drive_close(&mut ws, self.close_grace, label, &peer).await;
-    }
-}
-
-/// Run the role-specific rustls handshake on `stream` and return the
-/// encrypted [`TlsStream`].
-async fn tls_handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
-    match role {
-        TlsRole::Server(cfg) => {
-            TlsAcceptor::from(cfg)
-                .accept_compat(with_tls_buffers(stream))
-                .await
-        }
-        TlsRole::Client {
-            config,
-            server_name,
-        } => {
-            let domain = server_name.to_str();
-            TlsConnector::from(config)
-                .connect_compat(&domain, with_tls_buffers(stream))
-                .await
-        }
     }
 }
 

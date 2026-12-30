@@ -37,6 +37,7 @@
 
 use compio::io::compat::AsyncStream;
 use compio::net::TcpStream;
+use compio::tls::{TlsAcceptor, TlsConnector, TlsStream};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -463,6 +464,30 @@ const TLS_BUFFER_SIZE: usize = 64 * 1024;
 /// Put the read and write buffers of a TLS stream around its socket.
 pub(crate) fn with_tls_buffers(stream: TcpStream) -> AsyncStream<TcpStream> {
     AsyncStream::with_capacity(TLS_BUFFER_SIZE, stream)
+}
+
+/// Run the role-specific rustls handshake on `stream` with [`with_tls_buffers`]
+/// and return the encrypted [`TlsStream`].
+pub(in crate::transports) async fn handshake(
+    role: TlsRole,
+    stream: TcpStream,
+) -> io::Result<TlsStream<TcpStream>> {
+    match role {
+        TlsRole::Server(cfg) => {
+            TlsAcceptor::from(cfg)
+                .accept_compat(with_tls_buffers(stream))
+                .await
+        }
+        TlsRole::Client {
+            config,
+            server_name,
+        } => {
+            let domain = server_name.to_str();
+            TlsConnector::from(config)
+                .connect_compat(&domain, with_tls_buffers(stream))
+                .await
+        }
+    }
 }
 
 #[cfg(test)]

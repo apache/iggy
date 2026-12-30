@@ -45,13 +45,13 @@
 //! `received_plaintext.chunks[0]` into the buffer of the frame).
 
 use super::tcp::reader_loop;
-use super::tls::{TlsRole, with_tls_buffers};
-use super::{ActorContext, TransportConn};
+use super::tls::{TlsRole, handshake};
+use super::{ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn};
 use crate::lifecycle::{BusMessage, BusReceiver, FusedShutdown};
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
-use compio::tls::{TlsAcceptor, TlsConnector, TlsStream};
+use compio::tls::TlsStream;
 use futures::io::{ReadHalf, WriteHalf};
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
 use rustls::pki_types::ServerName;
@@ -60,15 +60,6 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
-
-/// Default wall-clock bound on the close sequence.
-const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-/// Default wall-clock bound on the rustls handshake. Mirrors
-/// [`crate::MessageBusConfig::handshake_grace`]; set independently
-/// here so test / single-conn callers that do not go through the
-/// installer get the same DoS-hardening default.
-const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// Most bytes that one read asks for: the plaintext of one full TLS record.
 ///
@@ -214,27 +205,6 @@ impl TransportConn for TcpTlsTransportConn {
         };
 
         run_pump(&mut tls, ctx, self.close_grace).await;
-    }
-}
-
-/// Perform the role-specific rustls handshake on `stream` and return
-/// the encrypted [`TlsStream`].
-async fn handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
-    match role {
-        TlsRole::Server(cfg) => {
-            TlsAcceptor::from(cfg)
-                .accept_compat(with_tls_buffers(stream))
-                .await
-        }
-        TlsRole::Client {
-            config,
-            server_name,
-        } => {
-            let domain = server_name.to_str();
-            TlsConnector::from(config)
-                .connect_compat(&domain, with_tls_buffers(stream))
-                .await
-        }
     }
 }
 

@@ -62,7 +62,7 @@
 //! queue, so the application code only needs to ignore Pings. No
 //! explicit Pong send required.
 
-use super::{ActorContext, TransportConn};
+use super::{ActorContext, DEFAULT_CLOSE_GRACE, TransportConn};
 use crate::lifecycle::BusMessage;
 use bytes::Bytes;
 use compio::net::TcpStream;
@@ -74,9 +74,6 @@ use server_common::{MESSAGE_ALIGN, Message};
 use std::pin::pin;
 use std::time::Duration;
 use tracing::{debug, warn};
-
-/// Default wall-clock bound on the WS Close + drop sequence.
-const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// Errors decoded from a WS `Message::Binary` payload.
 #[derive(Debug)]

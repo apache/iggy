@@ -62,7 +62,9 @@
 //! `QUIC_PROTOCOL_VIOLATION`. Per-command 0-RTT enablement requires a
 //! per-command idempotence audit before being turned on.
 
-use super::{ActorContext, TransportConn, TransportListener};
+use super::{
+    ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn, TransportListener,
+};
 use crate::config::QuicTuning;
 use crate::framing;
 use crate::lifecycle::connection_registry::BusMessage;
@@ -104,14 +106,6 @@ use tracing::{debug, warn};
 pub(crate) const QUIC_SHUTDOWN: u32 = 0x1003;
 /// QUIC application close code of a peer that broke the stream protocol.
 pub(crate) const QUIC_PROTOCOL_VIOLATION: u32 = 0x1004;
-
-/// Default wall-clock bound on `accept_handshake`. Mirrors
-/// [`crate::MessageBusConfig::handshake_grace`]; consumed by the
-/// trait-impl `accept` path which has no plumbing for caller config.
-/// Production accept loops route through
-/// [`crate::client_listener::quic::run`] which threads
-/// `MessageBusConfig::handshake_grace` directly.
-const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// Build a [`compio_quic::TransportConfig`] from a runtime
 /// [`QuicTuning`] derived from the schema's `[quic]` block.
@@ -279,14 +273,6 @@ async fn accept_handshake_inner(incoming: Incoming) -> Option<(QuicTransportConn
     debug!(%addr, "QUIC handshake complete; bidi accept deferred to run()");
     Some((QuicTransportConn::new(connection), addr))
 }
-
-/// Default wall-clock budget for the joint reader+writer drain plus
-/// `Connection::close(QUIC_SHUTDOWN, _)` invocation in
-/// [`QuicTransportConn::run`]. Mirrors
-/// [`crate::transports::tcp_tls::DEFAULT_CLOSE_GRACE`]; the installer
-/// overrides it in production via [`QuicTransportConn::with_close_grace`]
-/// using `MessageBusConfig::close_grace`.
-pub(crate) const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// How long a stream waits for its reply before it resets. A request whose
 /// dispatch never answers (both partition queues full, or a pathologically

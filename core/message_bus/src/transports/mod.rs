@@ -94,6 +94,17 @@ use iggy_binary_protocol::GenericHeader;
 use server_common::Message;
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
+
+/// Default wall-clock bound on a transport's cooperative close sequence.
+/// Mirrors [`crate::MessageBusConfig::close_grace`]; single-connection callers
+/// and tests that bypass the installer get the same default.
+pub(in crate::transports) const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Default wall-clock bound on a transport's pre-pump handshake. Mirrors
+/// [`crate::MessageBusConfig::handshake_grace`]; single-connection callers and
+/// tests that bypass the installer get the same DoS-hardening default.
+pub(in crate::transports) const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// Inbound listener. The accept loops in [`crate::replica::listener`]
 /// and [`crate::client_listener`] invoke `accept` inside a `select!`
