@@ -65,6 +65,7 @@ use bytes::Bytes;
 use compio::io::AsyncWrite;
 use compio::net::TcpStream;
 use compio::tls::{MaybeTlsStream, TlsAcceptor, TlsConnector, TlsStream};
+use compio::ws::tungstenite::client::IntoClientRequest;
 use compio::ws::tungstenite::{self, Message as WsMessage, protocol::WebSocketConfig};
 use compio::ws::{WebSocketStream, accept_async_with_config, client_async_with_config};
 use futures::FutureExt;
@@ -306,8 +307,6 @@ async fn ws_handshake(
 
 /// Build the client-side Upgrade request: `wss://{peer}/`.
 fn client_request(peer: &str) -> Result<tungstenite::http::Request<()>, tungstenite::Error> {
-    use compio::ws::tungstenite::client::IntoClientRequest;
-
     // The peer field is a free-form trace label from the bus; for the
     // request URI fall back to "localhost" so tungstenite's host
     // validation does not reject exotic identifiers (replica ids,

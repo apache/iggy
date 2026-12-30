@@ -302,7 +302,7 @@ const QUIC_NO_REPLY: u32 = 0x1005;
 
 /// `Command` byte offset shared by every consensus header (after the
 /// fixed checksum/cluster/size/view/release prefix).
-const COMMAND_OFFSET: usize = 60;
+const COMMAND_OFFSET: usize = offset_of!(GenericHeader, command);
 
 /// How an outbound frame routes to the waiting streams.
 enum ReplyRoute {

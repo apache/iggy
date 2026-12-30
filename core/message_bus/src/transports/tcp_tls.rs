@@ -452,6 +452,7 @@ mod tests {
     use super::*;
     use crate::framing;
     use crate::lifecycle::Shutdown;
+    use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
@@ -956,8 +957,6 @@ mod tests {
         // bump that closes the From route or changes the compat shape
         // breaks this test at compile time; a bump that breaks exporter
         // symmetry fails the assertions.
-        use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
-
         let (server_config, cert_chain) = server_cfg();
         let client_config = client_cfg_trusting(&cert_chain);
         let server_name: ServerName<'static> = "localhost".try_into().expect("server name");
