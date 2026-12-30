@@ -17,19 +17,18 @@
 
 use super::{
     CONSUMER_OFFSETS_ENTRIES_MAX, ConsumerOffsetsWire, LocalExpiry,
-    OFFER_HASH_BUDGET_PER_ROUND_BYTES, PartitionInstallError, PartitionStateTransferOffer,
-    PartitionTransferUnavailable, PlannedOffsetWrite, PlannedSegment, SegmentArtifactSource,
-    SegmentChecksumMemo, ServedRepairTail, StoredFront, StoredFrontCheck, TransferPeer,
-    TransferPlan, TransferPlanSlot, hash_segment_range, validate_consumer_offset_transfer_count,
+    OFFER_HASH_BUDGET_PER_ROUND_BYTES, PartitionStateTransferOffer, PartitionTransferUnavailable,
+    PlannedSegment, SegmentArtifactSource, SegmentChecksumMemo, ServedRepairTail, StoredFront,
+    StoredFrontCheck, TransferPeer, TransferPlan, TransferPlanSlot, hash_segment_range,
+    validate_consumer_offset_transfer_count,
 };
 use crate::journal::RepairTailLease;
-use crate::migration_import::ImportFence;
 use crate::read_runtime::yield_between_chunks;
 use crate::segment::{Segment, SegmentLocation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
 use crate::types::PartitionsConfig;
-use crate::{IggyPartition, LinkGeneration, RemoteSegments, WalStorage};
+use crate::{IggyPartition, RemoteSegments, WalStorage};
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
@@ -189,52 +188,6 @@ where
                 tail.lease = None;
             }
         }
-    }
-
-    pub(super) fn plan_transfer_offset_writes(
-        &self,
-        offsets_wire: &ConsumerOffsetsWire,
-    ) -> Result<Vec<PlannedOffsetWrite>, PartitionInstallError> {
-        let fence = offsets_wire
-            .machines
-            .as_ref()
-            .and_then(ImportFence::from_snapshot)
-            .and_then(ImportFence::next_offset);
-        let committed_end = offsets_wire.next_offset.max(fence.unwrap_or(0));
-        let offset_space_end = offsets_wire.append_start().max(committed_end);
-        let imports_open = self.migration_import && fence.is_none();
-        let sections = offsets_wire.offset_sections();
-        let mut planned =
-            Vec::with_capacity(sections.iter().map(|entries| entries.len()).sum::<usize>());
-        for (kind, offsets) in ConsumerKind::ALL.into_iter().zip(sections) {
-            let dir = self
-                .consumer_offsets_dir(kind)
-                .ok_or(PartitionInstallError::NoOffsetDir { kind })?;
-            // An external group's value belongs to the external system, so it is never clamped.
-            let clamp = !imports_open && kind != ConsumerKind::ExternalGroup;
-            planned.extend(offsets.iter().filter_map(|&(id, offset)| {
-                // Boot preserves positions inside the lease, but a position
-                // outside it can only fall back to the last committed offset.
-                let value = if clamp && offset >= offset_space_end {
-                    committed_end.checked_sub(1)?
-                } else {
-                    offset
-                };
-                let generation = if kind == ConsumerKind::ExternalGroup {
-                    offsets_wire.link_generation(id)
-                } else {
-                    LinkGeneration::NONE
-                };
-                Some(PlannedOffsetWrite {
-                    kind,
-                    id,
-                    path: format!("{dir}/{id}"),
-                    value,
-                    generation,
-                })
-            }));
-        }
-        Ok(planned)
     }
 
     /// Build (or serve from cache) this group's state-transfer offer.
