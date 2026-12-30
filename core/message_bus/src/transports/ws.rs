@@ -372,37 +372,18 @@ async fn drive_close(
 mod tests {
     use super::*;
     use crate::framing;
-    use crate::lifecycle::Shutdown;
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
-    use async_channel::{Receiver, Sender, bounded};
-    use compio::net::TcpListener;
+    use crate::transports::test_support::{
+        connected_pair, drive, drive_with_cap, header_only, padded,
+    };
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use server_common::Message;
     use server_common::iobuf::Frozen;
     use server_common::tracing_capture::logged_events_while;
     use std::os::fd::{AsRawFd, RawFd};
     use std::time::Duration;
-
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
-    fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(total_size)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = u32::try_from(total_size).expect("test frame size fits u32");
-            })
-            .into_frozen()
-    }
 
     async fn ws_pair() -> (WebSocketStream<TcpStream>, WebSocketStream<TcpStream>) {
         let (client, server, _server_fd) = ws_pair_with_server_fd().await;
@@ -415,62 +396,21 @@ mod tests {
         WebSocketStream<TcpStream>,
         RawFd,
     ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
+        let (client_stream, server_stream) = connected_pair().await;
+        let server_fd = server_stream.as_raw_fd();
         let connect = async {
-            let stream = TcpStream::connect(addr).await.expect("connect");
-            let (ws, _resp) = compio_ws::client_async("ws://127.0.0.1/", stream)
+            let (ws, _resp) = compio_ws::client_async("ws://127.0.0.1/", client_stream)
                 .await
                 .expect("client_async");
             ws
         };
         let accept = async {
-            let (stream, _peer) = listener.accept().await.expect("accept");
-            let fd = stream.as_raw_fd();
-            (
-                compio_ws::accept_async(stream).await.expect("accept_async"),
-                fd,
-            )
+            compio_ws::accept_async(server_stream)
+                .await
+                .expect("accept_async")
         };
-        let (client, (server, server_fd)) = futures::join!(connect, accept);
+        let (client, server) = futures::join!(connect, accept);
         (client, server, server_fd)
-    }
-
-    fn drive(
-        conn: WsTransportConn,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
-    }
-
-    fn drive_with_cap(
-        conn: WsTransportConn,
-        max_message_size: usize,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: crate::lifecycle::FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
     }
 
     /// Raw-send a consensus frame over a client `WebSocketStream` (the

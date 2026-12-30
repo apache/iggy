@@ -490,6 +490,42 @@ pub(in crate::transports) async fn handshake(
     }
 }
 
+/// Shared self-signed TLS configs for transport unit tests.
+#[cfg(test)]
+pub(in crate::transports) mod test_support {
+    use super::{client_config_builder, self_signed_for_loopback, server_config_builder};
+    use rustls::RootCertStore;
+    use rustls::pki_types::CertificateDer;
+    use std::sync::Arc;
+
+    pub fn server_cfg() -> (Arc<rustls::ServerConfig>, Vec<CertificateDer<'static>>) {
+        let creds = self_signed_for_loopback();
+        let cert_chain = creds.cert_chain.clone();
+        let mut cfg = server_config_builder()
+            .expect("server config builder")
+            .with_no_client_auth()
+            .with_single_cert(cert_chain.clone(), creds.key_der)
+            .expect("server config");
+        cfg.max_early_data_size = 0;
+        (Arc::new(cfg), cert_chain)
+    }
+
+    pub fn client_cfg_trusting(
+        server_cert_chain: &[CertificateDer<'static>],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        for cert in server_cert_chain {
+            roots.add(cert.clone()).expect("add cert");
+        }
+        Arc::new(
+            client_config_builder()
+                .expect("client config builder")
+                .with_root_certificates(Arc::new(roots))
+                .with_no_client_auth(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

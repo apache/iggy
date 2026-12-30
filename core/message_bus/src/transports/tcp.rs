@@ -526,65 +526,18 @@ mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
     use crate::transports::batch_test_support::context_with_queued_frames;
-    use async_channel::bounded;
+    use crate::transports::test_support::{connected_pair as local_pair, drive, header_only};
     use compio::driver::SharedFd;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE, SIZE_FIELD_OFFSET};
-    use server_common::MESSAGE_ALIGN;
     use server_common::Message;
-    use server_common::iobuf::Frozen;
     use server_common::tracing_capture::{LoggedEvent, logged_events_while};
     use std::io::Read;
     use std::time::Duration;
-
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
-    async fn local_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let connect = TcpStream::connect(addr);
-        let accept = listener.accept();
-        let (client_res, accept_res) = futures::join!(connect, accept);
-        let (server, _) = accept_res.unwrap();
-        (client_res.unwrap(), server)
-    }
 
     /// The shipped default, so a bump in `config.toml` is exercised here
     /// rather than pinned to a stale literal.
     fn default_replica_read_buffer() -> usize {
         crate::MessageBusConfig::default().replica_read_buffer_size
-    }
-
-    fn drive(
-        conn: TcpTransportConn,
-    ) -> (
-        async_channel::Sender<BusMessage>,
-        async_channel::Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: crate::lifecycle::FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size: framing::MAX_MESSAGE_SIZE,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
     }
 
     #[compio::test]

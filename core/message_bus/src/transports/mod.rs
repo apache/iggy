@@ -299,3 +299,74 @@ pub(crate) mod batch_test_support {
             .collect()
     }
 }
+
+/// Shared loopback test helpers for transport unit tests.
+#[cfg(test)]
+pub(in crate::transports) mod test_support {
+    use super::{ActorContext, TransportConn};
+    use crate::framing;
+    use crate::lifecycle::{BusMessage, FusedShutdown, Shutdown};
+    use async_channel::{Receiver, Sender, bounded};
+    use compio::net::{TcpListener, TcpStream};
+    use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
+    use server_common::iobuf::Frozen;
+    use server_common::{MESSAGE_ALIGN, Message};
+
+    pub type DrivenConn = (
+        Sender<BusMessage>,
+        Receiver<Message<GenericHeader>>,
+        Shutdown,
+        compio::runtime::JoinHandle<()>,
+    );
+
+    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
+    pub fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
+        Message::<GenericHeader>::new(HEADER_SIZE)
+            .transmute_header(|_, h: &mut GenericHeader| {
+                h.command = command;
+                h.size = HEADER_SIZE as u32;
+            })
+            .into_frozen()
+    }
+
+    pub fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
+        Message::<GenericHeader>::new(total_size)
+            .transmute_header(|_, h: &mut GenericHeader| {
+                h.command = command;
+                h.size = u32::try_from(total_size).expect("test frame size fits u32");
+            })
+            .into_frozen()
+    }
+
+    pub async fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let connect = TcpStream::connect(addr);
+        let accept = listener.accept();
+        let (client_res, accept_res) = futures::join!(connect, accept);
+        let (server, _peer) = accept_res.expect("accept");
+        (client_res.expect("connect"), server)
+    }
+
+    pub fn drive<C: TransportConn>(conn: C) -> DrivenConn {
+        drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
+    }
+
+    pub fn drive_with_cap<C: TransportConn>(conn: C, max_message_size: usize) -> DrivenConn {
+        let (out_tx, out_rx) = bounded::<BusMessage>(16);
+        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
+        let (shutdown, token) = Shutdown::new();
+        let ctx = ActorContext {
+            in_tx,
+            rx: out_rx,
+            shutdown: FusedShutdown::single(token),
+            conn_shutdown: shutdown.clone(),
+            max_batch: 16,
+            max_message_size,
+            label: "test",
+            peer: "localhost".to_owned(),
+        };
+        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
+        (out_tx, in_rx, shutdown, handle)
+    }
+}

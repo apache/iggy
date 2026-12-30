@@ -771,7 +771,8 @@ pub fn server_config_with_cert(
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
-    use crate::transports::tls::install_default_crypto_provider;
+    use crate::transports::test_support::{drive, header_only};
+    use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
     use async_channel::bounded;
     use compio::io::AsyncWrite;
     use compio::net::UdpSocket;
@@ -784,7 +785,7 @@ mod tests {
         Command, GenericHeader, HEADER_SIZE, Operation, SIZE_FIELD_OFFSET, WireConsumer,
         WireEncode, WireIdentifier, WirePollingStrategy,
     };
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use server_common::iobuf::Frozen;
     use server_common::{MESSAGE_ALIGN, Message};
     use std::cell::Cell;
@@ -818,22 +819,9 @@ mod tests {
     /// No consumer kind has this value.
     const UNKNOWN_CONSUMER_KIND: u8 = u8::MAX;
 
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
     fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
-        let cert_der = CertificateDer::from(cert.cert);
-        let key_der: PrivateKeyDer<'static> =
-            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-        (cert_der, key_der)
+        let mut creds = self_signed_for_loopback();
+        (creds.cert_chain.remove(0), creds.key_der)
     }
 
     async fn server_endpoint(
@@ -854,33 +842,6 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
         Endpoint::new(socket, EndpointConfig::default(), None, Some(config))
             .expect("client endpoint")
-    }
-
-    /// Spawn `conn.run(ctx)` with fresh channels; return the test-side
-    /// handles.
-    fn drive(
-        conn: QuicTransportConn,
-    ) -> (
-        async_channel::Sender<BusMessage>,
-        async_channel::Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size: framing::MAX_MESSAGE_SIZE,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
     }
 
     fn tuning(max_concurrent_bidi_streams: u32) -> QuicTuning {

@@ -341,130 +341,18 @@ async fn drive_close(
 mod tests {
     use super::*;
     use crate::framing;
-    use crate::lifecycle::{BusMessage, Shutdown};
     use crate::transports::batch_test_support::{
         context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
     };
-    use crate::transports::tls::{
-        client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
-        server_config_builder,
+    use crate::transports::test_support::{
+        connected_pair, drive, drive_with_cap, header_only, padded,
     };
-    use async_channel::{Receiver, Sender, bounded};
+    use crate::transports::tls::test_support::{client_cfg_trusting, server_cfg};
     use bytes::Bytes;
-    use compio::net::TcpListener;
     use compio::ws::tungstenite::Message as WsMessage;
-    use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
-    use rustls::RootCertStore;
-    use server_common::MESSAGE_ALIGN;
-    use server_common::Message;
-    use server_common::iobuf::Frozen;
+    use iggy_binary_protocol::{Command, HEADER_SIZE};
     use server_common::tracing_capture::logged_events_while;
-    use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
-    use std::sync::OnceLock;
-
-    fn ensure_provider() {
-        static GUARD: OnceLock<()> = OnceLock::new();
-        GUARD.get_or_init(install_default_crypto_provider);
-    }
-
-    fn server_cfg() -> (
-        Arc<rustls::ServerConfig>,
-        Vec<rustls::pki_types::CertificateDer<'static>>,
-    ) {
-        ensure_provider();
-        let creds = self_signed_for_loopback();
-        let cert_chain = creds.cert_chain.clone();
-        let mut cfg = server_config_builder()
-            .expect("server config builder")
-            .with_no_client_auth()
-            .with_single_cert(cert_chain.clone(), creds.key_der)
-            .expect("server config");
-        cfg.max_early_data_size = 0;
-        (Arc::new(cfg), cert_chain)
-    }
-
-    fn client_cfg_trusting(
-        server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
-    ) -> Arc<rustls::ClientConfig> {
-        ensure_provider();
-        let mut roots = RootCertStore::empty();
-        for cert in server_cert_chain {
-            roots.add(cert.clone()).expect("add cert");
-        }
-        Arc::new(
-            client_config_builder()
-                .expect("client config builder")
-                .with_root_certificates(Arc::new(roots))
-                .with_no_client_auth(),
-        )
-    }
-
-    async fn connected_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let server_addr: SocketAddr = listener.local_addr().expect("local_addr");
-        let connect = TcpStream::connect(server_addr);
-        let accept = listener.accept();
-        let (client_res, accept_res) = futures::join!(connect, accept);
-        let (server, _peer) = accept_res.expect("accept");
-        (client_res.expect("connect"), server)
-    }
-
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
-    fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(total_size)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = u32::try_from(total_size).expect("test frame size fits u32");
-            })
-            .into_frozen()
-    }
-
-    fn drive(
-        conn: WssTransportConn,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
-    }
-
-    fn drive_with_cap(
-        conn: WssTransportConn,
-        max_message_size: usize,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: crate::lifecycle::FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size,
-            label: "test",
-            peer: "localhost".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
-    }
 
     #[compio::test]
     async fn wss_loopback_round_trip_with_self_signed_cert() {
