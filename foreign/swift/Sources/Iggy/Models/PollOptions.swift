@@ -215,10 +215,12 @@ public struct Checkpoint: Sendable, Hashable, CustomStringConvertible {
     }
 }
 
-/// The reader and the generation of a partition that delivered a batch.
+/// The reader, the partition generation, and the seek generation that
+/// delivered a batch.
 struct ReaderStamp: Sendable, Hashable {
     let reader: UInt64
     let generation: UInt64
+    let sought: UInt64
 }
 
 extension PolledMessages {

@@ -33,6 +33,7 @@ use super::common_move::{
 use super::partition_primary_routing::{
     RAW_REQUEST_START, data_request, partition_route, pause_node,
 };
+use super::partition_state_transfer::{FULLY_SERVED_MARKER, INSTALL_MARKER};
 use super::register_forwarding::connect_without_login;
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
@@ -46,7 +47,9 @@ use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
     POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE,
 };
-use iggy_binary_protocol::consensus::{GenericHeader, PrepareHeader, RequestHeader};
+use iggy_binary_protocol::consensus::{
+    GenericHeader, PrepareHeader, RequestHeader, StateChunkHeader,
+};
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::messages::send_messages::{RawMessage, SendMessagesEncoder};
 use iggy_binary_protocol::requests::messages::{
@@ -68,7 +71,8 @@ use iggy_common::{
 use integration::harness::disk::read_replicated_consumer_offset;
 use integration::harness::disk::{SegmentReader, installed_payloads_complete};
 use integration::harness::{
-    TestBinary, TestHarness, TestServerConfig, wait_for_consumer_group_assignment,
+    TestBinary, TestHarness, TestServerConfig, resolve_config_paths,
+    wait_for_consumer_group_assignment,
 };
 use reqwest::StatusCode;
 use tokio::net::TcpStream;
@@ -95,6 +99,14 @@ const PRODUCER_ID: u64 = 13_000;
 const PHASE_POLL: Duration = Duration::from_millis(5);
 const BOOT_MARKER: &str = "The disk of this node has storage incarnation";
 const RECOVERY_EXIT: &str = "left storage recovery";
+const SERVING_MARKER: &str = "serving partition state transfer";
+/// Repair ring entries a partition keeps, so a longer history stages through
+/// a state transfer.
+const EVICTED_RING_CAPACITY: &str = "64";
+/// One op per message, past the repair ring.
+const HISTORY_OPS: u32 = 100;
+/// How long the move must keep staging while the transfer is incomplete.
+const CHUNK_HOLD: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn given_a_three_copy_partition_on_four_voters_when_its_source_primary_stops_after_the_cut_should_move_it_once_and_keep_every_message()
@@ -467,6 +479,86 @@ async fn given_replicated_topics_of_one_to_three_copies_when_the_target_primary_
     )
     .await;
     move_fewer_copies(&harness).await;
+}
+
+/// Two of four voters commit the cut and then leave together, so the target may
+/// start only once a voter that stays holds the cut on disk.
+#[tokio::test]
+async fn given_four_copies_when_the_primary_and_a_backup_leave_together_should_move_and_keep_every_message()
+ {
+    const NODES: u8 = 6;
+    const COPIES: u8 = 4;
+    let mut harness = TestHarness::builder()
+        .cluster_nodes(usize::from(NODES))
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(HashMap::from([(
+                    "IGGY_SHARDING_CPU_ALLOCATION".to_owned(),
+                    "1".to_owned(),
+                )]))
+                .build(),
+        )
+        .build()
+        .expect("six nodes");
+    harness.start().await.expect("start cluster");
+    let client = root_client(&harness, 0).await;
+    let ids = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(u32::from(COPIES)),
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::named(STREAM_NAME).expect("stream name");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic name");
+    send(&client, &stream, &topic, 0, 0..MESSAGES_BEFORE).await;
+
+    let primary = partition_route(&client, &stream, &topic, 0)
+        .await
+        .primary_replica;
+    let mut planned = plan_move(
+        &harness,
+        ids,
+        0,
+        usize::from(COPIES),
+        primary,
+        FirstPrimary::Incoming,
+    );
+    let second_incoming = (0..NODES)
+        .find(|node| *node != planned.outgoing && !planned.target.contains(node))
+        .expect("a second node without a copy");
+    planned.target.remove(&primary);
+    planned.target.insert(second_incoming);
+    planned.request.target_nodes = planned
+        .target
+        .iter()
+        .map(|node| ClusterNodeId::try_from(*node).expect("node id"))
+        .collect();
+
+    let admitted = admit_move(&client, &planned.request).await;
+    await_move(&harness, &planned).await;
+    send(
+        &client,
+        &stream,
+        &topic,
+        0,
+        MESSAGES_BEFORE..MESSAGES_BEFORE + MESSAGES_AFTER,
+    )
+    .await;
+    let reader = root_client(&harness, usize::from(planned.incoming)).await;
+    expect_messages(
+        &reader,
+        &stream,
+        &topic,
+        0,
+        MESSAGES_BEFORE + MESSAGES_AFTER,
+    )
+    .await;
+    expect_single_move(&reader, admitted.operation_id).await;
 }
 
 async fn move_one_copy(
@@ -1602,4 +1694,131 @@ async fn given_a_real_parked_poll_when_cut_is_committed_should_wake() {
     expect_single_move(&admin, admitted.operation_id).await;
     send(&admin, &stream, &topic, 0, 20..21).await;
     expect_messages(&admin, &stream, &topic, 0, 21).await;
+}
+
+fn chunk_held_cluster(blocked: Command) -> (TestHarness, Arc<AtomicBool>) {
+    // This non-tiered partition has one segment followed by its offsets.
+    const OFFSETS_ARTIFACT: u32 = 1;
+    const ARTIFACT: usize = std::mem::offset_of!(StateChunkHeader, artifact);
+    let held = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&held);
+    let overrides = HashMap::from([
+        ("sharding.cpu_allocation".to_owned(), "2".to_owned()),
+        (
+            "partition.evicted_ring_capacity".to_owned(),
+            EVICTED_RING_CAPACITY.to_owned(),
+        ),
+    ]);
+    let env = resolve_config_paths(&overrides).expect("valid server config paths");
+    let harness = TestHarness::builder()
+        .cluster_nodes(4)
+        .server(TestServerConfig::builder().extra_envs(env).build())
+        .filter_peer_frames(move |frame| {
+            !observed.load(Ordering::Acquire)
+                || frame[std::mem::offset_of!(GenericHeader, command)] != blocked as u8
+                || (blocked == Command::StateChunk
+                    && frame[ARTIFACT..ARTIFACT + size_of::<u32>()]
+                        != OFFSETS_ARTIFACT.to_ne_bytes())
+        })
+        .build()
+        .expect("chunk-held cluster");
+    (harness, held)
+}
+
+#[tokio::test]
+async fn given_a_learner_that_pulls_no_chunk_when_its_move_runs_should_not_cut_before_it_holds_the_history()
+ {
+    check_incomplete_transfer(Command::RequestStateChunk).await;
+}
+
+#[tokio::test]
+async fn given_an_idle_partition_when_the_last_chunk_reply_is_delayed_should_wait_for_install_before_cutting()
+ {
+    check_incomplete_transfer(Command::StateChunk).await;
+}
+
+async fn check_incomplete_transfer(blocked: Command) {
+    let (mut harness, held) = chunk_held_cluster(blocked);
+    harness.start().await.expect("start cluster");
+    let client = root_client(&harness, 0).await;
+    let ids = create_topic(
+        &client,
+        STREAM_NAME,
+        TOPIC_NAME,
+        &TopicCreateOptions {
+            partitions_count: Some(1),
+            replication_factor: Some(3),
+            messages_required_to_save: Some(1),
+            ..TopicCreateOptions::default()
+        },
+    )
+    .await;
+    let stream = Identifier::numeric(ids.0).expect("stream id");
+    let topic = Identifier::numeric(ids.1).expect("topic id");
+    for index in 0..HISTORY_OPS {
+        send(&client, &stream, &topic, MOVED_PARTITION, index..index + 1).await;
+    }
+    let primary = partition_route(&client, &stream, &topic, MOVED_PARTITION)
+        .await
+        .primary_replica;
+    let planned = plan_move(
+        &harness,
+        ids,
+        MOVED_PARTITION,
+        3,
+        primary,
+        FirstPrimary::Kept,
+    );
+    held.store(true, Ordering::Release);
+    let admitted = admit_move(&client, &planned.request).await;
+    let marker = if blocked == Command::StateChunk {
+        FULLY_SERVED_MARKER
+    } else {
+        SERVING_MARKER
+    };
+    let deadline = Instant::now() + MOVE_BUDGET;
+    while (0..harness.cluster_size()).all(|node| harness.node(node).stdout_occurrences(marker) == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no source reached {marker} for node {}",
+            planned.incoming
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    // Far fewer sends than the staged lag, so a learner that the manifest
+    // alone staged would still count as staged.
+    let mut sent = HISTORY_OPS;
+    let release_at = Instant::now() + CHUNK_HOLD;
+    while Instant::now() < release_at {
+        let moved = movement(&client, admitted.operation_id).await;
+        assert_eq!(
+            (moved.phase, moved.cut_op),
+            (ClusterGroupMovePhase::Staging, 0),
+            "the move cut while node {} still lacked the history: {moved:?}",
+            planned.incoming
+        );
+        if blocked == Command::RequestStateChunk {
+            send(&client, &stream, &topic, MOVED_PARTITION, sent..sent + 1).await;
+            sent += 1;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    if blocked == Command::StateChunk {
+        expect_messages(&client, &stream, &topic, MOVED_PARTITION, sent).await;
+    }
+    held.store(false, Ordering::Release);
+    await_move(&harness, &planned).await;
+    expect_single_move(&client, admitted.operation_id).await;
+    expect_messages(&client, &stream, &topic, MOVED_PARTITION, sent).await;
+    assert!(
+        harness
+            .node(usize::from(planned.incoming))
+            .stdout_occurrences(INSTALL_MARKER)
+            > 0
+            && (0..harness.cluster_size())
+                .any(|node| harness.node(node).stdout_occurrences(FULLY_SERVED_MARKER) > 0),
+        "node {} staged the history without a state transfer",
+        planned.incoming
+    );
 }

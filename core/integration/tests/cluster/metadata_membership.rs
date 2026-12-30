@@ -762,6 +762,52 @@ async fn given_a_voter_offline_across_promotion_when_the_cut_leaves_the_wal_shou
     create_stream(&writer, "with-the-returned-voter").await;
 }
 
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "metadata-membership-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_stopped_learner_when_nodes_it_never_met_replace_every_voter_should_find_them_through_a_seed(
+    harness: &mut TestHarness,
+) {
+    let founder = logged_in(harness, 0).await;
+    bind_learner(harness, &founder, 3).await;
+    stop_nodes(harness, &[3]);
+    bind_learner(harness, &founder, 4).await;
+    promote(&founder, &[4], 4).await;
+    let newcomer = logged_in(harness, 4).await;
+    await_voters(&newcomer, &[0, 1, 2, 4]).await;
+    for (removed, voters) in [(0, &[1, 2, 4][..]), (1, &[2, 4]), (2, &[4])] {
+        remove_voter(&newcomer, removed, 4).await;
+        await_voters(&newcomer, voters).await;
+    }
+    create_stream(&newcomer, "after-the-swap").await;
+
+    let seed = harness
+        .node(4)
+        .join_target()
+        .expect("the replica endpoint of the only voter");
+    harness
+        .node_mut(3)
+        .add_env("IGGY_CLUSTER_JOIN_SEEDS", format!("[{seed}]"));
+    let before = harness.node(3).stdout_plain();
+    start_nodes(harness, &[3]);
+    await_output(harness, 3, &before, "named the current ones").await;
+    await_output(
+        harness,
+        3,
+        &before,
+        "entered metadata configuration epoch 4",
+    )
+    .await;
+    promote(&newcomer, &[3], 4).await;
+    await_voters(&newcomer, &[4, 3]).await;
+    create_stream(&newcomer, "with-the-returned-learner").await;
+}
+
 fn configure_pinned_voters(harness: &mut TestHarness, directory: &Path, sans: &[&str]) {
     let mut authority = CertificateParams::default();
     authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

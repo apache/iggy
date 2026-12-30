@@ -277,8 +277,13 @@ class MessagesHttpClient implements MessagesClient {
     @Override
     public SendMessagesResponse sendMessages(
             StreamId streamId, TopicId topicId, Partitioning partitioning, List<Message> messages) {
+        var sent = messages.stream().map(SentMessage::of).toList();
+        var context = sendContext(streamId, topicId, partitioning);
+        long deadlineNanos = httpClient.retryDeadlineNanos();
         try {
-            return post(streamId, topicId, partitioning, messages);
+            var request = httpClient.preparePostRequest(
+                    path(streamId, topicId), new SendMessages(partitioning, sent, context));
+            return post(streamId, topicId, request, deadlineNanos);
         } catch (IggyServerException error) {
             if (error.getErrorCode() != IggyErrorCode.HISTORY_UNAVAILABLE) {
                 throw error;
@@ -287,20 +292,23 @@ class MessagesHttpClient implements MessagesClient {
             // automatic resend after an attempt that may have committed as 57 instead. So one
             // resend under the contexts read again cannot duplicate the batch. The binary
             // transports resend once the same way.
-            return post(streamId, topicId, partitioning, messages);
+            var refreshed = sendContext(streamId, topicId, partitioning);
+            var resend = httpClient.preparePostRequest(
+                    path(streamId, topicId), new SendMessages(partitioning, sent, refreshed));
+            // A large batch can take the rest of the budget to serialize, and the client sends a
+            // prepared request at once.
+            if (deadlineNanos - System.nanoTime() <= 0) {
+                throw error;
+            }
+            return post(streamId, topicId, resend, deadlineNanos);
         }
     }
 
     private SendMessagesResponse post(
-            StreamId streamId, TopicId topicId, Partitioning partitioning, List<Message> messages) {
-        var command = new SendMessages(
-                partitioning,
-                messages.stream().map(SentMessage::of).toList(),
-                sendContext(streamId, topicId, partitioning));
-        var request = httpClient.preparePostRequest(path(streamId, topicId), command);
+            StreamId streamId, TopicId topicId, ClassicHttpRequest request, long deadlineNanos) {
         String body;
         try {
-            body = httpClient.executeWithStringResponse(request);
+            body = httpClient.executeWithStringResponse(request, deadlineNanos);
         } catch (IggyServerException error) {
             // The partition was recreated after its topic was read.
             if (error.getErrorCode() == IggyErrorCode.HISTORY_UNAVAILABLE) {

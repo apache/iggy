@@ -25,7 +25,7 @@ under the License.
     <ItemGroup>
         <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="8.0.0" />
         <PackageVersion Include="Microsoft.Extensions.Logging.Console" Version="11.0.1" />
-        <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+        <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
         <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.12.0" />
         <PackageVersion Include="Microsoft.Testing.Extensions.Retry" Version="2.5.3" />
         <PackageVersion Include="Microsoft.Testing.Extensions.TrxReport" Version="2.5.3" />
@@ -34,7 +34,7 @@ under the License.
         <PackageVersion Include="System.IO.Hashing" Version="10.0.0" />
         <PackageVersion Include="System.Text.Json" Version="10.0.16" />
         <PackageVersion Include="Testcontainers" Version="4.17.0" />
-        <PackageVersion Include="TUnit" Version="1.90.6" />
+        <PackageVersion Include="TUnit" Version="1.93.0" />
         <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

@@ -79,8 +79,9 @@
 //! - A partition read changes no state, so a transport failure after its send
 //!   is retried too: the resend cannot apply anything twice.
 //! - The target is always resolved from the local roster, by a replica index
-//!   from the local consensus view or from a refusing hop target's newer view,
-//!   never from a response `Location`, and the client follows no redirects.
+//!   from the local consensus view, from a refusing hop target's newer view or,
+//!   for a metrics scrape only, from the path of the request, never from a
+//!   response `Location`, and the client follows no redirects.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -102,7 +103,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use configs::http::HttpTlsConfig;
-use consensus::{MetadataHandle, is_settled_primary};
+use consensus::MetadataHandle;
 use cyper::IntoUrl;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -117,7 +118,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use send_wrapper::SendWrapper;
 use serde::Deserialize;
-use server_common::sharding::IggyNamespace;
+use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
 use shard::PartitionReadReply;
 use tracing::{debug, warn};
 
@@ -135,7 +136,7 @@ use crate::http::state::{
     VIEW_HEADER,
 };
 use crate::http::wire::DeferredPollQuery;
-use crate::http::{HttpState, close_connection};
+use crate::http::{HttpState, NODE_METRICS_PATH, close_connection};
 use crate::namespace::PrimaryLookup;
 use crate::server_error::ServerError;
 
@@ -192,6 +193,14 @@ const RELAY_MARGIN: Duration = Duration::from_millis(100);
 /// budget with no per-attempt bound (the HTTP client itself has no timeout).
 /// A partition relay attempt ends at the request deadline instead.
 const FORWARD_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Bound on a metrics relay to a named node, its address lookup included. Far
+/// below [`FORWARD_ATTEMPT_TIMEOUT`], because a caller that polls every node
+/// must not wait that long on each round for one that is down. Above the time
+/// that the target waits for the client counts of its shards, because with a
+/// stalled shard it only answers after that, and then its metrics matter most.
+const NODE_METRICS_TIMEOUT: Duration =
+    LIST_CLIENTS_GATHER_TIMEOUT.saturating_add(Duration::from_secs(2));
 
 /// Budget of a metadata relay, from its body read across retryable attempts.
 /// Sized to ride out a full view change (detection is up to the heartbeat
@@ -332,6 +341,31 @@ impl FromStr for PartitionPrimary {
     }
 }
 
+/// What the HTTP primary lookup resolved for a partition group. A refusal from
+/// the owner is kept apart from a group that has no usable view here yet, so a
+/// caller can answer a refusal at once instead of polling for the deadline.
+enum PrimaryOutcome {
+    /// The primary of the group in this replica's view.
+    Found(PartitionPrimary),
+    /// The owner refused the lookup: this copy will not become the group's
+    /// primary. A sealed source past its cut refuses as `TransientNotAccepted`,
+    /// a copy whose history a delete fence removed as `HistoryUnavailable`.
+    Refused(IggyError),
+    /// No usable view here yet (view change, state transfer, an unmaterialised
+    /// partition, a starting primary, or an older incarnation): poll on.
+    Pending,
+}
+
+impl PrimaryOutcome {
+    /// The resolved primary, for a caller that only wants the routing hint.
+    fn found(self) -> Option<PartitionPrimary> {
+        match self {
+            Self::Found(primary) => Some(primary),
+            Self::Refused(_) | Self::Pending => None,
+        }
+    }
+}
+
 /// The place of a partition request in its single relay hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::http) enum PartitionHop {
@@ -421,6 +455,7 @@ impl Rejection for ReadError {
             Self::CommittingGet
             | Self::NotFound
             | Self::NotPrimary
+            | Self::AwaitingQuorum
             | Self::RedirectToPrimary(_)
             | Self::RecoveryIncomplete
             | Self::MetadataFrontierUnreached
@@ -607,10 +642,21 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
                 .mux_stm
                 .streams()
                 .requires_epoch_routes(namespace))
-        && let Some(primary) = partition_primary(state, namespace, request.deadline).await
-        && primary.configuration_epoch != route.configuration_epoch
     {
-        return Ok(not_primary(Some(primary)));
+        // The route epoch check works off the owner's answer, not off finding a
+        // primary: a copy that refuses to name itself the primary is not the
+        // route's primary either, so it bounces the relay back at once rather
+        // than holding the slot until it enters the route's epoch.
+        match partition_primary(state, namespace, request.deadline).await {
+            PrimaryOutcome::Found(primary)
+                if primary.configuration_epoch != route.configuration_epoch =>
+            {
+                return Ok(not_primary(Some(primary)));
+            }
+            PrimaryOutcome::Refused(IggyError::HistoryUnavailable) => return Ok(history_gone()),
+            PrimaryOutcome::Refused(_) => return Ok(not_primary(None)),
+            PrimaryOutcome::Found(_) | PrimaryOutcome::Pending => {}
+        }
     }
     let target = matches!(request.hop, PartitionHop::Target(_));
     let mut local_first = target || first == FirstAttempt::Local;
@@ -623,7 +669,9 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
             let not_accepted = match served.as_ref().err().and_then(Rejection::rejection) {
                 Some(IggyError::NotPrimary) if target => {
                     return Ok(not_primary(
-                        partition_primary(state, namespace, request.deadline).await,
+                        partition_primary(state, namespace, request.deadline)
+                            .await
+                            .found(),
                     ));
                 }
                 Some(IggyError::NotPrimary) => false,
@@ -636,8 +684,12 @@ pub(in crate::http) async fn serve_partition<E: Rejection>(
         };
         let mut waited_for_view = false;
         let primary = loop {
-            if let Some(primary) = partition_primary(state, namespace, request.deadline).await {
-                break primary;
+            match partition_primary(state, namespace, request.deadline).await {
+                PrimaryOutcome::Found(primary) => break primary,
+                // A copy whose history a delete fence removed will not become
+                // the primary, so answer the read now instead of polling it out.
+                PrimaryOutcome::Refused(IggyError::HistoryUnavailable) => return Ok(history_gone()),
+                PrimaryOutcome::Refused(_) | PrimaryOutcome::Pending => {}
             }
             if out_of_time() {
                 return Ok(not_admitted());
@@ -694,9 +746,12 @@ pub(in crate::http) async fn require_local_primary(
     deadline: Instant,
 ) -> Result<(), IggyError> {
     match partition_primary(state, namespace, deadline).await {
-        Some(primary) if is_local_replica(state, primary.replica) => Ok(()),
-        Some(_) => Err(IggyError::NotPrimary),
-        None => Err(IggyError::TransientNotAccepted),
+        PrimaryOutcome::Found(primary) if is_local_replica(state, primary.replica) => Ok(()),
+        PrimaryOutcome::Found(_) => Err(IggyError::NotPrimary),
+        // A delete fence removed this copy's history: surface it at once, so a
+        // write without a session is answered instead of polling for a primary.
+        PrimaryOutcome::Refused(error) => Err(error),
+        PrimaryOutcome::Pending => Err(IggyError::TransientNotAccepted),
     }
 }
 
@@ -932,6 +987,89 @@ pub(in crate::http) async fn answer_metadata_floor(
     })
 }
 
+/// Relay a metrics scrape to node `replica`, which is not this one. The caller
+/// verified the bearer, and the target authenticates and authorizes it again.
+///
+/// One attempt and one hop: the caller polls, so its next poll is the retry,
+/// and a target that is another node than the roster says refuses instead of
+/// relaying on.
+pub(in crate::http) async fn relay_node_metrics(
+    state: &HttpInner,
+    request_headers: &HeaderMap,
+    replica: u8,
+) -> Response {
+    if request_headers.contains_key(FORWARDED_HEADER) {
+        return with_retry_after(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_mismatch",
+            "the address that the cluster has for this node belongs to another node",
+        ));
+    }
+    let Some(peer) = state.node_http_authority(replica) else {
+        return ReadError::NotFound.into_response();
+    };
+    if !state.forward.active() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relay_unavailable",
+            "this node cannot reach the other nodes for you; set the http.jwt secrets or cluster.auth identically on every node",
+        );
+    }
+    let Some(_guard) = ForwardGuard::admit(&state.forward.in_flight) else {
+        return forward_busy();
+    };
+    let socket = &peer.endpoint;
+    let url = format!(
+        "{}://{socket}{}",
+        state.forward.scheme,
+        NODE_METRICS_PATH.replace("{replica_id}", &replica.to_string())
+    );
+    let body = Bytes::new();
+    let send = async || {
+        attempt(
+            &peer.client,
+            &Method::GET,
+            forwarded_headers(request_headers),
+            &body,
+            &url,
+            RelayKind::Node,
+            // Never reached: the timeout below also covers the address lookup.
+            FORWARD_ATTEMPT_TIMEOUT,
+        )
+        .await
+    };
+    let lookup_deadline = Instant::now() + NODE_METRICS_TIMEOUT;
+    let relay = peer.peers.dispatch(socket, lookup_deadline, send);
+    match compio::time::timeout(NODE_METRICS_TIMEOUT, relay).await {
+        // This node accepted the bearer, so a 401 is a disagreement between
+        // nodes. Passed on, it would tell the caller to drop a valid session.
+        Ok(Ok(AttemptOutcome::Relay(response)))
+            if response.status() == StatusCode::UNAUTHORIZED =>
+        {
+            warn!(replica, "a node refused a bearer that this node accepted");
+            with_retry_after(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node_refused_credential",
+                "the node did not accept a credential that this node accepts; it lags, or its key material differs",
+            ))
+        }
+        Ok(Ok(AttemptOutcome::Relay(response))) => response,
+        Ok(Ok(AttemptOutcome::Retry(_))) | Err(_) => node_unreachable(),
+        Ok(Err(error)) => {
+            debug!(replica, %error, "metrics relay failed");
+            node_unreachable()
+        }
+    }
+}
+
+fn node_unreachable() -> Response {
+    with_retry_after(error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "node_unreachable",
+        "the node did not answer in time; it is down or slow, or its HTTP certificate differs from this node's",
+    ))
+}
+
 /// This node's applied metadata op, when no metadata op acknowledged anywhere
 /// can be above it: this node is the settled primary of a view whose start it
 /// applied, with any recovered suffix applied too. A newer primary's merged
@@ -943,12 +1081,12 @@ pub(in crate::http) async fn answer_metadata_floor(
 /// its own partition requests stop. That bounds the stale window by the
 /// freshness lease, not by a quorum round, so it is not strictly
 /// linearizable.
-fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
-    let consensus = state.shard.plane.metadata().consensus.as_ref()?;
-    let frontier = state.shard.plane.metadata().applied_frontier();
-    let settled = is_settled_primary(consensus)
-        && consensus.applied_view_start()
-        && consensus.commit_min() >= consensus.recovery_barrier()
+pub(in crate::http) fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
+    let metadata = state.shard.plane.metadata();
+    let consensus = metadata.consensus.as_ref()?;
+    let frontier = metadata.applied_frontier();
+    let settled = metadata.is_applied_settled_primary()
+        && consensus.has_quorum_lease()
         && frontier.partition_requests_allowed(state.shard.bus.monotonic_now());
     settled.then(|| frontier.get())
 }
@@ -1233,7 +1371,7 @@ enum AttemptOutcome {
 }
 
 /// What a relay may retry on besides a failed connect: a reply that proves
-/// nothing was admitted, or a transport failure of a partition read.
+/// nothing was admitted, or a transport failure of a partition or node read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayKind {
     /// The target was not the metadata primary: a 307, or a 503 whose op never
@@ -1244,6 +1382,9 @@ enum RelayKind {
     /// primary and refused for a reason another turn cannot change. A read
     /// also retries a transport failure after its send.
     Partition(PartitionEffect),
+    /// A read that only the named node can answer, so no reply sends it to
+    /// another one. A transport failure changes nothing on it either.
+    Node,
 }
 
 /// Bound connect, send and buffered replies by `timeout`. Successful partition
@@ -1322,7 +1463,7 @@ async fn classify_forwarded_reply(response: cyper::Response, kind: RelayKind) ->
     let declared = response.content_length();
     if declared.is_some_and(|length| length > RESPONSE_BODY_LIMIT as u64) {
         warn!(?declared, "relayed response exceeds the body bound");
-        return AttemptOutcome::Relay(bad_gateway());
+        return AttemptOutcome::Relay(over_body_limit(kind));
     }
     // Streamed with a running cap so a length-less reply is bounded by
     // the limit, not merely by the attempt timeout. The capacity hint is
@@ -1346,7 +1487,7 @@ async fn classify_forwarded_reply(response: cyper::Response, kind: RelayKind) ->
                 received = body.len() + chunk.len(),
                 "relayed response exceeds the body bound"
             );
-            return AttemptOutcome::Relay(bad_gateway());
+            return AttemptOutcome::Relay(over_body_limit(kind));
         }
         body.extend_from_slice(&chunk);
     }
@@ -1468,8 +1609,8 @@ fn forwarded_headers(request_headers: &HeaderMap) -> HeaderMap {
 }
 
 /// Grade a transport-level failure. A connect-phase error - the request was
-/// never written - may retry, and so may any failure of a partition read,
-/// which changes no state. For any other request a later failure (reset
+/// never written - may retry, and so may any failure of a partition or node
+/// read, which changes no state. For any other request a later failure (reset
 /// mid-request, a broken body read) leaves the outcome unknown and must
 /// surface, because the primary may have committed the op and a re-issue
 /// would double-apply it. Such a request on a pooled connection that dies
@@ -1483,8 +1624,11 @@ fn classify_transport_error(error: &cyper::Error, kind: RelayKind) -> AttemptOut
         debug!(%error, "forward connect failed; re-resolving primary");
         return AttemptOutcome::Retry(None);
     }
-    if kind == RelayKind::Partition(PartitionEffect::Read) {
-        debug!(%error, "relayed read failed after its send; re-resolving primary");
+    if matches!(
+        kind,
+        RelayKind::Node | RelayKind::Partition(PartitionEffect::Read)
+    ) {
+        debug!(%error, "relayed read failed after its send");
         return AttemptOutcome::Retry(None);
     }
     warn!(%error, "forward transport error after connect; outcome unknown");
@@ -1520,6 +1664,7 @@ fn classify_reply(
             status == StatusCode::SERVICE_UNAVAILABLE
                 && error_code(&body) == Some(IggyError::NotPrimary.as_code())
         }
+        RelayKind::Node => false,
     };
     if not_primary {
         return AttemptOutcome::Retry(hint);
@@ -1615,38 +1760,40 @@ async fn partition_primary(
     state: &HttpInner,
     namespace: IggyNamespace,
     deadline: Instant,
-) -> Option<PartitionPrimary> {
+) -> PrimaryOutcome {
     let _: u64 = state.metrics.partition_primary_probes.inc();
     let lookup =
         crate::namespace::partition_primary(&state.shard, namespace, PrimaryLookup::AnswerNow);
-    match compio::time::timeout(deadline.saturating_duration_since(Instant::now()), lookup)
-        .await
-        .ok()??
-    {
+    let Ok(Some(reply)) =
+        compio::time::timeout(deadline.saturating_duration_since(Instant::now()), lookup).await
+    else {
+        return PrimaryOutcome::Pending;
+    };
+    match reply {
         PartitionReadReply::Primary {
             configuration_epoch,
             view,
             primary,
-        } => Some(PartitionPrimary {
+        } => PrimaryOutcome::Found(PartitionPrimary {
             configuration_epoch,
             view,
             replica: primary,
         }),
+        PartitionReadReply::Rejected(error) => PrimaryOutcome::Refused(error),
         PartitionReadReply::SessionsRetired(_)
         | PartitionReadReply::RetirementDebt(_)
         | PartitionReadReply::SessionRetirementFailed { .. }
         | PartitionReadReply::Poll { .. }
         | PartitionReadReply::ConsumerOffset { .. }
         | PartitionReadReply::ConsumerOffsets(_)
-        | PartitionReadReply::Rejected(_)
         | PartitionReadReply::GroupOffsetState { .. }
         | PartitionReadReply::SegmentDeleteOffset { .. }
         | PartitionReadReply::NotFound
-        | PartitionReadReply::Ready { .. } => None,
+        | PartitionReadReply::Ready { .. } => PrimaryOutcome::Pending,
     }
 }
 
-fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
+pub(in crate::http) fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
     state
         .shard
         .plane
@@ -1659,6 +1806,13 @@ fn is_local_replica(state: &HttpInner, replica: u8) -> bool {
 /// The refusal that proves nothing was admitted, safe to re-issue anywhere.
 fn not_admitted() -> Response {
     CustomError::from(IggyError::TransientNotAccepted).into_response()
+}
+
+/// The owner reported the partition's history as removed by a delete fence.
+/// Rendered as the owner's own `HistoryUnavailable`, so the lookup path and a
+/// local read answer it the same way, and the SDK refreshes its context.
+fn history_gone() -> Response {
+    CustomError::from(IggyError::HistoryUnavailable).into_response()
 }
 
 /// A hop target's refusal, naming the primary of its own view of the group
@@ -1734,6 +1888,19 @@ fn wants_linearizable(query: Option<&str>) -> bool {
             .split('&')
             .any(|pair| pair == "consistency=linearizable")
     })
+}
+
+/// A scrape changes nothing and has no primary, so its answer only names the
+/// limit.
+fn over_body_limit(kind: RelayKind) -> Response {
+    if kind == RelayKind::Node {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "metrics_too_large",
+            "the metrics of the node are over the 64 MiB that a relay carries; scrape the node itself",
+        );
+    }
+    bad_gateway()
 }
 
 fn bad_gateway() -> Response {

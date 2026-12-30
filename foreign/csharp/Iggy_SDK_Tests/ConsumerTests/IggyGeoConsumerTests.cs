@@ -24,6 +24,7 @@ using Apache.Iggy.Exceptions;
 using Apache.Iggy.IggyClient;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Vsr;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
@@ -644,6 +645,9 @@ public sealed class IggyGeoConsumerTests
                     try
                     {
                         await _arrived.WaitAsync(lagged.Token);
+                        // SemaphoreSlim removes a canceled waiter only in a continuation, so a push after the cancel
+                        // can still end the wait. Such a wait ends canceled, and the message stays for the next hold.
+                        lagged.Token.ThrowIfCancellationRequested();
                     }
                     finally
                     {
@@ -714,7 +718,7 @@ public sealed class IggyGeoConsumerTests
         {
             if (ShutdownRelease is not null)
             {
-                await ShutdownRelease.Task;
+                await ShutdownRelease.Task.WaitAsync(token);
             }
 
             Interlocked.Increment(ref _shutdowns);
@@ -834,6 +838,95 @@ public sealed class IggyGeoConsumerTests
         {
             Closed = true;
             return Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task given_a_leaving_shadow_when_shutdown_called_with_cancelled_token_should_cancel_shadow_shutdown_promptly()
+    {
+        var shadow = new FakeLog { ShutdownRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var catalog = new FakeCatalog();
+        catalog.Shadows["dc-b"] = shadow;
+        var consumer = new IggyGeoConsumer("readers", GeoSources.Both, TimeSpan.FromMilliseconds(20), catalog, false,
+            NullLoggerFactory.Instance);
+        await consumer.InitAsync(Token);
+        await UntilAsync(() => consumer.Origins.Any(origin => origin.IsShadow));
+
+        // Remove the shadow so Retire() starts ShutDownAsync(log) BEFORE ShutdownAsync() is called.
+        lock (catalog.ListGate)
+        {
+            catalog.Shadows.Clear();
+        }
+
+        await UntilAsync(() => !consumer.Origins.Any(origin => origin.IsShadow));
+
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+
+        await Assert.ThrowsAsync<GeoReadException>(() =>
+            consumer.ShutdownAsync(cancelled.Token).WaitAsync(TimeSpan.FromSeconds(2), Token));
+        Assert.True(catalog.Closed);
+    }
+
+    [Fact]
+    public async Task given_a_shadow_join_during_shutdown_when_the_logger_throws_should_close_the_new_reader()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shadow = new FakeLog(1);
+        var catalog = new FakeCatalog { Shadows = { ["dc-b"] = shadow }, OpenRelease = release.Task };
+        var loggerError = new InvalidOperationException("The logger is closed.");
+        using var factory = new ThrowingLoggerFactory(loggerError, LogLevel.Information);
+        var consumer = new IggyGeoConsumer("billing", GeoSources.Both, Discovery, catalog, false, factory);
+        await consumer.InitAsync(Token);
+        await UntilAsync(() => catalog.Opened == 1);
+        var shutdown = consumer.ShutdownAsync(Token);
+        release.SetResult();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            shutdown.WaitAsync(TimeSpan.FromSeconds(5), Token));
+        Assert.Same(loggerError, error);
+        Assert.Equal(1, shadow.Shutdowns);
+        Assert.True(catalog.Closed);
+    }
+
+    [Fact]
+    public async Task given_a_throwing_logger_when_geo_consumer_shuts_down_should_still_close_catalog_and_complete_shutdown()
+    {
+        var catalog = new FakeCatalog
+        {
+            Local = new FakeLog { ShutdownError = new IOException("local close failed") }
+        };
+        var loggerError = new InvalidOperationException("logger exploded");
+        var throwingLoggerFactory = new ThrowingLoggerFactory(loggerError);
+        var consumer = new IggyGeoConsumer("readers", GeoSources.LocalOnly, TimeSpan.FromSeconds(10), catalog, false,
+            throwingLoggerFactory);
+        await consumer.InitAsync(Token);
+
+        var error = await Assert.ThrowsAsync<GeoReadException>(() =>
+            consumer.ShutdownAsync(Token).WaitAsync(TimeSpan.FromSeconds(2), Token));
+        Assert.Same(catalog.Local.ShutdownError, error.InnerException);
+        Assert.True(catalog.Closed);
+    }
+
+    private sealed class ThrowingLoggerFactory(Exception error, LogLevel threshold = LogLevel.Warning) : ILoggerFactory
+    {
+        public void AddProvider(ILoggerProvider provider) { }
+        public ILogger CreateLogger(string categoryName) => new ThrowingLogger(error, threshold);
+        public void Dispose() { }
+
+        private sealed class ThrowingLogger(Exception error, LogLevel threshold) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel >= threshold)
+                {
+                    throw error;
+                }
+            }
         }
     }
 }

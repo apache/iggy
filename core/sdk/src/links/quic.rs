@@ -24,14 +24,16 @@
 use crate::links::{Frame, LateReply, Reply, committing_cancelled};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id};
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
+use futures_util::future::{AbortHandle, Abortable, BoxFuture};
 use iggy_binary_protocol::consensus::{Command, EvictionReason, HEADER_SIZE, RequestHeader};
 use iggy_common::IggyError;
 use quinn::{
     Connection, ConnectionError, ReadToEndError, RecvStream, SendStream, VarInt, WriteError,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error};
 
@@ -42,9 +44,15 @@ const CLIENT_CLOSE_CODE: VarInt = VarInt::from_u32(0);
 #[derive(Debug)]
 pub struct QuicLink {
     connection: Connection,
-    no_session_eviction: AtomicBool,
+    no_session_eviction: Arc<AtomicBool>,
     /// A longer reply fails its request.
     response_buffer_size: usize,
+    /// Captured at link startup so `ReplyStream::drop` can spawn cancel and
+    /// late settlement even when dropped outside a Tokio runtime.
+    runtime: tokio::runtime::Handle,
+    /// In-flight late-reply tasks keyed by request id so abandoning an
+    /// operation cancels its task and releases its QUIC stream and buffer.
+    cancelled: Arc<Mutex<HashMap<u64, AbortHandle>>>,
 }
 
 impl QuicLink {
@@ -56,11 +64,26 @@ impl QuicLink {
         self.connection.remote_address()
     }
 
-    pub(crate) const fn new(connection: Connection, response_buffer_size: usize) -> Self {
+    pub(crate) fn new(connection: Connection, response_buffer_size: usize) -> Self {
         Self {
             connection,
-            no_session_eviction: AtomicBool::new(false),
+            no_session_eviction: Arc::default(),
             response_buffer_size,
+            runtime: tokio::runtime::Handle::current(),
+            cancelled: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Cancels the late-reply task for an abandoned committing request so its
+    /// QUIC stream and partial receive buffer are released immediately.
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        let handle = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&request);
+        if let Some(handle) = handle {
+            handle.abort();
         }
     }
 
@@ -97,7 +120,7 @@ impl QuicLink {
         // whose caller leaves cancels on a new stream and keeps reading this one.
         let (cancel, late) = cancellation.zip(late).unzip();
         let mut reading = ReplyStream {
-            connection: self.connection.clone(),
+            link: self,
             request,
             reply: Some(Box::pin(async move {
                 recv_stream.read_to_end(response_limit).await
@@ -107,11 +130,12 @@ impl QuicLink {
         };
         let committing = reading.late.is_some();
         let ReplyStream {
-            connection,
+            link,
             reply,
             cancel: pending_cancel,
             ..
         } = &mut reading;
+        let connection = &link.connection;
         let Some(reply) = reply.as_mut() else {
             return Err(IggyError::Disconnected);
         };
@@ -135,7 +159,9 @@ impl QuicLink {
             reply.await
         })
         .await;
-        reading.late = None;
+        if read.is_ok() {
+            reading.late = None;
+        }
         let received = match read {
             Ok(Ok(received)) => received,
             Ok(Err(error)) => {
@@ -153,26 +179,12 @@ impl QuicLink {
                 return Err(IggyError::Disconnected);
             }
         };
-        let Some(&header) = received.first_chunk::<HEADER_SIZE>() else {
-            return Err(IggyError::EmptyResponse);
-        };
-        // An eviction detaches the connection, including its other streams.
-        if peek_command(&header) == Command::Eviction {
-            self.no_session_eviction.store(
-                eviction_reason(&header) == Some(EvictionReason::NoSession),
-                Ordering::Release,
-            );
-            self.close();
-            return Err(decode_eviction(&header));
-        }
-        if peek_command(&header) != Command::Reply || reply_request_id(&header) != request {
-            self.close();
-            return Err(IggyError::Disconnected);
-        }
-        Ok(Reply {
-            header,
-            body: Bytes::from(received).slice(HEADER_SIZE..),
-        })
+        decode_reply(
+            &self.connection,
+            &self.no_session_eviction,
+            request,
+            received,
+        )
     }
 
     /// Opens the stream pair of request `request` within `deadline`. An error means that no
@@ -252,37 +264,67 @@ impl QuicLink {
 /// The reply stream of a request. Dropped while `late` holds the settle callback of a committing
 /// request, it sends the cancel on a new stream unless it went out already, and hands the one
 /// reply of this stream to the callback.
-struct ReplyStream {
-    connection: Connection,
+struct ReplyStream<'a> {
+    link: &'a QuicLink,
     request: u64,
     reply: Option<BoxFuture<'static, Result<Vec<u8>, ReadToEndError>>>,
     cancel: Option<RequestHeader>,
     late: Option<LateReply>,
 }
 
-impl Drop for ReplyStream {
+struct CancelledCleanup {
+    cancelled: Arc<Mutex<HashMap<u64, AbortHandle>>>,
+    request: u64,
+}
+
+impl Drop for CancelledCleanup {
+    fn drop(&mut self) {
+        let _: Option<AbortHandle> = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.request);
+    }
+}
+
+impl Drop for ReplyStream<'_> {
     fn drop(&mut self) {
         let (Some(late), Some(reply)) = (self.late.take(), self.reply.take()) else {
             return;
         };
-        let connection = self.connection.clone();
+        let connection = self.link.connection.clone();
+        let no_session_eviction = Arc::clone(&self.link.no_session_eviction);
+        let cancelled = Arc::clone(&self.link.cancelled);
         let request = self.request;
         let cancel = self.cancel.take();
-        drop(tokio::spawn(async move {
-            if let Some(cancel) = cancel
-                && let Err(error) = send_cancel(&connection, &cancel).await
-            {
-                debug!(
-                    "Failed to cancel request {request} on {}: {error}",
-                    connection.remote_address()
+        let (abort_handle, registration) = AbortHandle::new_pair();
+        {
+            let mut map = cancelled.lock().unwrap_or_else(PoisonError::into_inner);
+            let _: Option<AbortHandle> = map.insert(request, abort_handle);
+        }
+        let cleanup = CancelledCleanup { cancelled, request };
+        let task = Abortable::new(
+            async move {
+                if let Some(cancel) = cancel
+                    && let Err(error) = send_cancel(&connection, &cancel).await
+                {
+                    debug!(
+                        "Failed to cancel request {request} on {}: {error}",
+                        connection.remote_address()
+                    );
+                }
+                let reply = reply.await.map_or_else(
+                    |_| Err(IggyError::Disconnected),
+                    |bytes| decode_reply(&connection, &no_session_eviction, request, bytes),
                 );
-            }
-            let reply = reply.await.map_or_else(
-                |_| Err(IggyError::Disconnected),
-                |bytes| late_reply(request, bytes),
-            );
-            late(reply);
-        }));
+                late(reply);
+            },
+            registration,
+        );
+        let _: tokio::task::JoinHandle<()> = self.link.runtime.spawn(async move {
+            let _cleanup = cleanup;
+            let _: Option<()> = task.await.ok();
+        });
     }
 }
 
@@ -297,15 +339,26 @@ async fn send_cancel(connection: &Connection, cancel: &RequestHeader) -> Result<
     send.finish().map_err(|_| WriteError::ClosedStream)
 }
 
-/// The reply to request `request` in `bytes`, read after its caller left.
-fn late_reply(request: u64, bytes: Vec<u8>) -> Result<Reply, IggyError> {
+fn decode_reply(
+    connection: &Connection,
+    no_session_eviction: &AtomicBool,
+    request: u64,
+    bytes: Vec<u8>,
+) -> Result<Reply, IggyError> {
     let Some(&header) = bytes.first_chunk::<HEADER_SIZE>() else {
+        connection.close(CLIENT_CLOSE_CODE, b"");
         return Err(IggyError::EmptyResponse);
     };
     if peek_command(&header) == Command::Eviction {
+        no_session_eviction.store(
+            eviction_reason(&header) == Some(EvictionReason::NoSession),
+            Ordering::Release,
+        );
+        connection.close(CLIENT_CLOSE_CODE, b"");
         return Err(decode_eviction(&header));
     }
     if peek_command(&header) != Command::Reply || reply_request_id(&header) != request {
+        connection.close(CLIENT_CLOSE_CODE, b"");
         return Err(IggyError::Disconnected);
     }
     Ok(Reply {
@@ -454,6 +507,113 @@ mod tests {
 
         assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
         assert_eq!((cancel.request, cancel.session), (1, BOUND_SESSION));
+        assert_eq!(settled.unwrap().body[..], *b"stored");
+    }
+
+    #[tokio::test]
+    async fn given_a_committing_deferred_request_past_its_deadline_when_its_reply_arrives_should_cancel_and_settle()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut left = false;
+        let (result, (stream, header)) = tokio::join!(
+            link.send_settled(
+                frame,
+                Instant::now() + LOST_REPLY_BUDGET,
+                &mut left,
+                Some(late)
+            ),
+            peer.read_request()
+        );
+        assert_eq!(header.request, 1);
+        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+
+        let (_, cancel) = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        answer(stream, &reply(1, b"stored")).await;
+        let settled = timeout(TEST_BUDGET, late_reply).await.unwrap().unwrap();
+
+        assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
+        assert_eq!((cancel.request, cancel.session), (1, BOUND_SESSION));
+        assert_eq!(settled.unwrap().body[..], *b"stored");
+    }
+
+    #[tokio::test]
+    async fn given_a_late_eviction_when_a_committing_poll_times_out_should_close_the_connection() {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut left = false;
+        let (result, (stream, _)) = tokio::join!(
+            link.send_settled(
+                frame,
+                Instant::now() + LOST_REPLY_BUDGET,
+                &mut left,
+                Some(late)
+            ),
+            peer.read_request()
+        );
+        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+        let _cancel = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        let eviction = EvictionHeader::new(0, 0, 0, CLIENT, EvictionReason::NoSession);
+        answer(stream, bytemuck::bytes_of(&eviction)).await;
+        assert!(
+            timeout(TEST_BUDGET, late_reply)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        timeout(TEST_BUDGET, link.closed()).await.unwrap();
+        assert!(link.no_session_eviction());
+    }
+
+    #[tokio::test]
+    async fn given_a_committing_deferred_request_when_dropped_outside_a_runtime_should_cancel_and_settle_without_panicking()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Arc::new(Link::Quic(link));
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut sent = Box::pin({
+            let link = Arc::clone(&link);
+            async move {
+                let mut left = false;
+                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late))
+                    .await
+            }
+        });
+        let stream = tokio::select! {
+            result = &mut sent => panic!("no reply was sent: {result:?}"),
+            (stream, header) = peer.read_request() => {
+                assert_eq!(header.request, 1);
+                stream
+            }
+        };
+
+        std::thread::spawn(move || drop(sent))
+            .join()
+            .expect("dropping a QUIC ReplyStream outside a Tokio runtime must not panic");
+
+        let (_, cancel) = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        answer(stream, &reply(1, b"stored")).await;
+        let settled = timeout(TEST_BUDGET, late_reply).await.unwrap().unwrap();
+
+        assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
         assert_eq!(settled.unwrap().body[..], *b"stored");
     }
 
@@ -633,6 +793,76 @@ mod tests {
                 .await
                 .unwrap_err(),
             IggyError::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_abandoned_committing_poll_when_forgotten_should_cancel_the_reply_task_and_stop_the_stream()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let (settled, mut late_reply) = oneshot::channel();
+        let late: LateReply = Box::new(move |reply| {
+            let _ = settled.send(reply);
+        });
+        let mut left = false;
+        let stream = {
+            let sent =
+                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late));
+            tokio::pin!(sent);
+            let mut stream = tokio::select! {
+                result = &mut sent => panic!("no reply was sent: {result:?}"),
+                (stream, _) = peer.read_request() => stream,
+            };
+            stream.write_all(&reply(1, b"partial")).await.unwrap();
+            assert!(timeout(LOST_REPLY_BUDGET, &mut sent).await.is_err());
+            stream
+        };
+
+        let (_, cancel) = timeout(TEST_BUDGET, peer.read_request()).await.unwrap();
+        assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
+
+        link.forget_cancelled(1);
+
+        let stopped = timeout(TEST_BUDGET, stream.stopped()).await.unwrap();
+        assert!(
+            stopped.is_ok(),
+            "peer send stream must observe STOP_SENDING after abandonment: {stopped:?}"
+        );
+        assert!(
+            matches!(
+                late_reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "abandoned late-reply callback must be dropped without settling"
+        );
+    }
+
+    #[test]
+    fn given_a_dropped_reply_stream_during_runtime_shutdown_should_not_deadlock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (link, _peer) = runtime.block_on(quic_link());
+        let stream = ReplyStream {
+            link: &link,
+            request: 42,
+            reply: Some(Box::pin(std::future::pending())),
+            cancel: None,
+            late: Some(Box::new(|_| {})),
+        };
+        // Shut down the runtime before dropping `ReplyStream`, so `runtime.spawn` drops the
+        // spawned future (and its `CancelledCleanup`) synchronously inside `ReplyStream::drop`.
+        runtime.shutdown_background();
+        drop(stream);
+        assert!(
+            link.cancelled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
         );
     }
 }

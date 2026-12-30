@@ -15,11 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::linked_gap_tiered::tiered_origin;
+use super::peer_log::accepted;
+use super::remote_poll::attach;
 use super::*;
-use crate::poll_plan::PollTier;
+use crate::poll_plan::{LocalReads, PollTier};
 use crate::remote_segments::IndexFetchFence;
 use iggy_binary_protocol::batch::BatchHeader;
 use iggy_common::{IggyTimestamp, PollingStrategy};
+use iggy_object_store::MemoryStore;
 
 /// Fail-closed disk read: an unreadable EARLIER segment must stop the walk
 /// (return `Faulted`) rather than skip forward and serve a LATER segment's
@@ -65,7 +69,7 @@ async fn read_disk_faults_closed_when_earlier_segment_unreadable() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -153,7 +157,7 @@ async fn read_disk_serves_a_batch_wider_than_the_sized_chunk() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -252,7 +256,7 @@ async fn read_disk_faults_closed_when_earlier_segment_corrupt() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -342,7 +346,7 @@ async fn read_disk_faults_closed_on_batch_checksum_mismatch() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -393,7 +397,7 @@ fn file_less_plan(persisted: u64) -> DiskReadPlan {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -465,7 +469,7 @@ async fn read_disk_faults_closed_when_partition_dir_unresolvable() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -546,7 +550,7 @@ async fn read_disk_caches_and_reuses_sealed_segment_fd() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -592,7 +596,7 @@ async fn read_disk_caches_and_reuses_sealed_segment_fd() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -667,7 +671,7 @@ async fn read_disk_does_not_retain_fd_for_untracked_handle() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -766,7 +770,7 @@ async fn read_disk_reloads_sealed_index_to_skip_scan() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -882,7 +886,7 @@ async fn read_disk_resolves_oversized_index_without_materializing() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,
@@ -935,6 +939,50 @@ fn given_ordered_segments_when_locating_an_offset_should_pick_the_last_that_star
     assert_eq!(segment_holding(&[], 7), 0);
 }
 
+#[compio::test]
+async fn given_a_cursor_in_a_linked_gap_when_the_store_is_offline_should_read_the_next_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Rc::new(MemoryStore::new());
+    let (_, mut partition) = Box::pin(tiered_origin(root.path(), &store, 1)).await;
+    let consumer = PollingConsumer::Consumer(1, 0);
+    partition.apply_local_poll_offset(ConsumerKind::Consumer, 1, 103);
+    let args = PollingArgs::new(PollingStrategy::next(), 1, true);
+
+    partition.clear_remote_segments();
+    let refused = partition
+        .build_poll_plan(consumer, &args, true)
+        .execute()
+        .await;
+    assert_eq!(refused.read_error, Some(IggyError::TransientNotAccepted));
+    let empty = partition.complete_poll(refused).unwrap();
+    assert!(empty.fragments.is_empty());
+    assert_eq!(partition.get_consumer_offset(consumer), Some(103));
+
+    attach(&mut partition, store);
+    let read = partition
+        .build_poll_plan(consumer, &args, true)
+        .execute()
+        .await;
+    assert_eq!(read.last_matching_offset(), Some(104));
+    let completion = partition.complete_poll(read).unwrap();
+    if let Some(replication) = completion.replication {
+        Box::pin(partition.replicate_poll_completion(replication)).await;
+    }
+    assert_eq!(partition.get_consumer_offset(consumer), Some(104));
+
+    partition.clear_remote_segments();
+    for strategy in [PollingStrategy::next(), PollingStrategy::offset(199)] {
+        let args = PollingArgs::new(strategy, 2, false);
+        let plan = partition.build_poll_plan(consumer, &args, true);
+        assert!(!plan.reads_remote());
+        let read = plan.execute().await.checked().unwrap();
+        let (last, count, bytes) = accepted(&mut partition, read).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(BatchHeader::decode(&bytes).unwrap().base_offset, 200);
+        assert_eq!(last, Some(201));
+    }
+}
+
 /// A frame with a 0-byte payload ends where its header ends, so the walk
 /// over a segment must serve it, and the frame after it, from that point.
 #[compio::test]
@@ -976,7 +1024,7 @@ async fn given_empty_payloads_on_disk_when_polling_should_serve_each_frame() {
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        disk_io: server_common::disk_io::DiskIo::Buffered,
+        local: LocalReads::default(),
         cache: None,
         next_segment: None,
         cut: false,

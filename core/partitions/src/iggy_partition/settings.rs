@@ -48,6 +48,23 @@ where
         self.log.journal().inner.disk_io()
     }
 
+    /// The WAL and every file of an install must share one filesystem.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "simulator"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "The simulator shares the WAL's injected storage."
+        )
+    )]
+    pub fn storage(&self) -> crate::WalStorage {
+        #[cfg(feature = "simulator")]
+        if let Some(persistence) = &self.persistence {
+            return persistence.storage().clone();
+        }
+        crate::WalStorage::new(self.disk_io())
+    }
+
     /// Direct partitions must never open a buffered segment writer, even
     /// before the WAL attaches during recovery.
     pub(crate) fn uses_segment_bodies(&self) -> bool {
@@ -245,6 +262,19 @@ where
     pub const fn note_transfer_installed(&mut self) {
         self.transfer_failures = 0;
         self.transfer_refusals = 0;
+        self.append_restage = false;
+    }
+
+    /// A source probe found a different append position. Keep this reason
+    /// across slot waits, staging waits and in-flight transfer attempts.
+    pub const fn require_append_restage(&mut self) {
+        self.append_restage = true;
+    }
+
+    /// Having every committed op does not resolve an append-position mismatch.
+    #[must_use]
+    pub const fn needs_append_restage(&self) -> bool {
+        self.append_restage && self.consensus.is_learner()
     }
 
     /// Count a transient peer refusal or a local rejection of a stale offer.
@@ -397,20 +427,29 @@ where
         !placed || self.keeps_long_term_log()
     }
 
-    /// The batch of a message prepare this replica did not stamp, checked in
-    /// full. The prepare must carry what this partition's segments may hold:
-    /// the whole batch, or a placed one. It must come from where this partition's
-    /// log does: a link, the clients of this cluster, or both after an import.
+    /// Peer sends and inline WAL records need the full per-message checksum pass.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
     ) -> Result<PrepareBatch, IggyError> {
-        let batch = decode_prepare_batch(message.as_slice())?;
+        self.check_received_batch(
+            message.header().op,
+            decode_prepare_batch(message.as_slice())?,
+        )
+    }
+
+    /// A received batch must match the partition's storage and origin. An import
+    /// fence separates batches from the source cluster from later local sends.
+    pub(super) fn check_received_batch(
+        &self,
+        op: u64,
+        batch: PrepareBatch,
+    ) -> Result<PrepareBatch, IggyError> {
         let accepted_origin = if let Some(start) = batch.linked
             && let Some(fence) = self.import_fence()
         {
-            message.header().op < fence.op
-                || (message.header().op > fence.op
+            op < fence.op
+                || (op > fence.op
                     && matches!(start, LinkedStart::AfterGap { gap_start: 0 })
                     && batch.header.base_offset == fence.target.next_offset)
         } else {

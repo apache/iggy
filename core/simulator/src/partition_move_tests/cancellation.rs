@@ -112,9 +112,7 @@ fn given_an_evacuation_whose_copies_moved_when_settling_should_remove_the_node_f
             (moving, placement)
         } else {
             let mut moving = placed(CANCEL_SEED, 4, &|source, _| source.to_vec());
-            for _ in 0..SENDS_BEFORE {
-                moving.send_until_acked();
-            }
+            moving.send_stored_prefix();
             let leaving = moving.source[2];
             let placement = manage(
                 &mut moving.sim,
@@ -153,6 +151,7 @@ fn given_an_evacuation_whose_copies_moved_when_settling_should_remove_the_node_f
             0,
             "replanned {replanned}: node {leaving} still holds a metadata vote"
         );
+        assert_final_members_hold_every_send(&mut moving);
     }
 }
 
@@ -201,6 +200,67 @@ fn given_a_child_move_under_a_cancelled_evacuation_when_cancelled_should_abandon
         "a cancelled parent replanned the abandoned copy"
     );
     assert_source_serves_every_send(&mut moving, child);
+}
+
+#[test]
+fn given_a_cancelling_move_when_its_incoming_node_restarts_should_remount_the_learner_copy() {
+    let mut moving = joining(CANCEL_SEED);
+    let movement = stage(&mut moving);
+    let record = moving.record(movement);
+    let primary = moving
+        .source_primary(&record)
+        .expect("the source serves while the learner stages");
+    // Without acknowledgements the source commits no abandonment, so the
+    // move stays cancelling and its cut could still win.
+    let backups: Vec<u8> = moving
+        .source
+        .iter()
+        .copied()
+        .filter(|node| *node != primary)
+        .collect();
+    for backup in backups {
+        set_link_drops(&mut moving.sim, backup, primary, Some(is_moved_prepare_ok));
+    }
+    cancel_move(&mut moving, movement);
+    let incoming = moving.incoming()[0];
+    moving.persist_applied_metadata(&[incoming]);
+    moving.sim.replica_crash(incoming);
+    moving.sim.replica_restart(incoming);
+    assert_eq!(
+        moving
+            .applied_record(incoming, movement)
+            .map(|record| record.phase),
+        Some(MovePhase::Cancelling),
+        "node {incoming} remounts from metadata that holds the cancel"
+    );
+    let remounted = (0..SETUP_STEPS).any(|_| {
+        moving.sim.step();
+        assert_eq!(moving.record(movement).phase, MovePhase::Cancelling);
+        moving.with_copy(incoming, |copy| copy.consensus().is_learner()) == Some(true)
+    });
+    assert!(
+        remounted,
+        "node {incoming} lost its learner copy while the move was cancelling: {:?}",
+        moving.states()
+    );
+    heal(&mut moving);
+    let decided = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(movement).phase == MovePhase::Abandoned
+    });
+    assert!(decided, "{:?}", moving.record(movement));
+    let dropped = (0..REBUILD_STEPS).any(|_| {
+        moving.sim.step();
+        moving.with_copy(incoming, |_| ()).is_none()
+    });
+    assert!(dropped, "node {incoming} keeps its abandoned learner copy");
+    assert!(
+        !moving.sim.replicas[usize::from(incoming)]
+            .partition_superblocks
+            .borrow()
+            .contains_key(&moving.namespace),
+        "a later move would mount the abandoned stores of node {incoming}"
+    );
 }
 
 #[test]
@@ -295,6 +355,7 @@ fn given_a_cancel_racing_a_journaled_cut_when_the_source_primary_stops_should_re
         moving.record(movement),
         moving.states()
     );
+    heal(&mut moving);
     moving.sim.replica_restart(victim);
     let completed = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
@@ -342,6 +403,7 @@ fn given_a_cancel_racing_a_journaled_cut_when_the_source_primary_stops_should_re
         moving.record(movement),
         moving.states()
     );
+    heal(&mut moving);
     moving.sim.replica_restart(victim);
     await_abandoned_copy(&mut moving, movement, victim);
     assert_single_abandonment(&mut moving, movement);
@@ -352,15 +414,11 @@ fn given_a_cancel_racing_a_journaled_cut_when_the_source_primary_stops_should_re
 /// copy cannot stage, so the child move stays in staging.
 fn blocked_child() -> (Moving, u64, u64) {
     let mut moving = placed(CANCEL_SEED, 4, &|source, _| source.to_vec());
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     let incoming = (0..moving.sim.replica_count)
         .find(|node| !moving.source.contains(node))
         .expect("an idle node");
-    for &node in &moving.source {
-        set_link_drops(&mut moving.sim, node, incoming, Some(is_moved_group));
-    }
+    moving.withhold_segments(&[incoming]);
     let leaving = moving.source[2];
     let placement = manage(
         &mut moving.sim,
@@ -386,6 +444,7 @@ fn blocked_child() -> (Moving, u64, u64) {
     let record = moving.record(child);
     assert_eq!(record.phase, MovePhase::Staging, "{record:?}");
     assert_eq!(record.staged_nodes, 0, "the blocked copy staged");
+    moving.assert_blocked_transfer(incoming);
     assert!(
         moving
             .streams()
@@ -409,9 +468,7 @@ fn cancel_then_stop_source_primary(fault: Fault) -> (Moving, u64, u8) {
         target.sort_unstable();
         target
     });
-    for _ in 0..SENDS_BEFORE {
-        moving.send_until_acked();
-    }
+    moving.send_stored_prefix();
     let movement = moving.admit();
     let mut armed = false;
     for step in 0..MOVE_STEPS {
@@ -427,8 +484,27 @@ fn cancel_then_stop_source_primary(fault: Fault) -> (Moving, u64, u8) {
         if armed && let Some(held) = moving.trigger(fault, &record) {
             let victim = held.crashed[0];
             cancel_move(&mut moving, movement);
+            // A successor still seeing Staging can propose a new cut. This
+            // test isolates the fate of the one prepared in the old view.
+            assert!(
+                (0..SETUP_STEPS).any(|_| {
+                    moving.sim.step();
+                    moving.source.iter().all(|node| {
+                        moving
+                            .applied_record(*node, movement)
+                            .is_some_and(|record| record.phase == MovePhase::Cancelling)
+                    })
+                }),
+                "the source voters did not observe cancellation"
+            );
+            for &node in moving.source.iter().filter(|node| **node != victim) {
+                assert_eq!(
+                    moving.with_copy(node, |copy| copy.open_cut().is_some()),
+                    Some(fault == Fault::CutCommitUnknown),
+                    "{fault:?} on node {node} before stopping {victim}"
+                );
+            }
             moving.sim.replica_crash(victim);
-            heal(&mut moving);
             return (moving, movement, victim);
         }
         if step % 200 == 0 {
@@ -563,25 +639,17 @@ fn assert_final_members_hold_every_send(moving: &mut Moving) -> Vec<u8> {
         .nodes()
         .to_vec();
     assert_members_serve_every_send(moving, &members);
+    for node in moving.incoming() {
+        moving.assert_learner_installed(node, moving.acks[0].epoch);
+    }
     members
 }
 
-/// A send whose reply never came may also have committed, so only the
-/// acknowledged ones are compared.
 fn assert_members_serve_every_send(moving: &mut Moving, members: &[u8]) {
     moving.target = members.to_vec();
     moving.settle(Fault::None);
-    let acked: Vec<String> = moving.acks.iter().map(|ack| ack.payload.clone()).collect();
     for &node in members {
-        let served: Vec<String> = polled(&mut moving.sim, node, moving.namespace)
-            .into_iter()
-            .map(|(_, payload)| payload)
-            .filter(|payload| acked.contains(payload))
-            .collect();
-        assert_eq!(
-            served, acked,
-            "node {node} lost, reordered or duplicated a send"
-        );
+        moving.assert_serves_acks(node, Fault::None);
     }
 }
 
@@ -634,7 +702,7 @@ fn membership_state(moving: &Moving, placement: u64, leaving: u8) -> String {
                     .collect::<Vec<_>>(),
                 shard.live_metadata_nodes_mask(),
                 available,
-                record.map(|record| placement_status(inner, record, context.as_ref()).1),
+                record.map(|record| placement_status(inner, record, context.as_ref(), &[]).1),
                 observations,
             )
         });

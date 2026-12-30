@@ -21,8 +21,8 @@
 use super::*;
 use crate::{MANIFEST_STORE_INTERVAL, ManifestPublishOutcome, ManifestPublisher};
 
-const REFUSED: ManifestPublishOutcome = Ok(Err(iggy_object_store::ObjectStoreError::Unavailable(
-    String::new(),
+const REFUSED: ManifestPublishOutcome = Ok(Err(crate::ManifestPublishError::Store(
+    iggy_object_store::ObjectStoreError::Unavailable(String::new()),
 )));
 
 /// A primary alone in its group that places its batches, holds none, and
@@ -199,6 +199,33 @@ async fn given_a_failed_store_without_the_mark_when_the_partition_writes_whole_b
     assert!(partition.store_marks_unpublished_whole_batches());
 }
 
+/// The put of a manifest with the mark failed, and may have landed without
+/// its answer. A switch back to `geo` stores the manifest without the mark
+/// again, although the last confirmed one lists the same without it.
+#[compio::test]
+async fn given_a_failed_store_with_the_mark_when_the_partition_places_again_should_store_the_manifest_without_it()
+ {
+    let (_directory, mut partition, _store) = Box::pin(primary()).await;
+    let now = IggyTimestamp::now();
+    store_manifest(&mut partition, now).unwrap();
+    let repeated = after(now, crate::MANIFEST_REPEAT_AFTER);
+    store_manifest(&mut partition, repeated).expect("the repeat of the view");
+    assert_eq!(partition.manifest_pass_due_at(), None);
+    partition.set_places_batches(false);
+    let switched = after(repeated, MANIFEST_STORE_INTERVAL);
+    let (id, marked, _, _scope) = partition.begin_manifest_publish(switched).unwrap();
+    assert!(marked.may_hold_unpublished_whole_batches);
+    partition.finish_manifest_publish(id, &REFUSED, switched);
+
+    partition.set_places_batches(true);
+
+    let due = partition.manifest_pass_due_at().expect("a retry is owed");
+    let cleared = store_manifest(&mut partition, due)
+        .expect("the store may hold the mark, so the manifest is stored again");
+    assert!(!cleared.may_hold_unpublished_whole_batches);
+    assert_eq!(partition.manifest_pass_due_at(), None);
+}
+
 /// A whole send admitted before the switch to `geo` may still wait in the
 /// request queue, not journaled yet. The mark stays until it is.
 #[compio::test]
@@ -340,9 +367,9 @@ async fn given_a_mark_whose_conditional_puts_fail_when_publishing_should_count_i
     assert!(
         matches!(
             outcome,
-            Ok(Err(
+            Ok(Err(crate::ManifestPublishError::Store(
                 iggy_object_store::ObjectStoreError::PreconditionFailed { .. }
-            ))
+            )))
         ),
         "{outcome:?}"
     );

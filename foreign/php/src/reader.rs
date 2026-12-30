@@ -75,8 +75,8 @@ impl PartitionReader {
     ///
     /// A failed read throws Iggy\Exception\ReadException. The reader stays usable and retries
     /// by itself. `HistoryUnavailable` (87) stops its partition until `seek()`. Under
-    /// `CommitPolicy::onRead()`, an unknown outcome stops its partition until the operation is
-    /// abandoned on the client and the partition is sought.
+    /// `CommitPolicy::onRead()`, if `lost` gives a range or `revoked` is true, call `next()`
+    /// again without abandoning or seeking. For a blocked partition, call `resolveOperation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandonOperation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
     pub fn next(&mut self, timeout_micros: Option<&Zval>) -> PhpResult<Option<PolledMessages>> {
         let timeout = optional_unsigned::<u64>(timeout_micros, "timeout_micros")?;
         let reader = self.open_mut()?;
@@ -136,8 +136,12 @@ impl PartitionReader {
     /// generation drops. The call ends at a deadline 10 s after its start, as `commit()` does.
     ///
     /// A partition that the reader does not read, and a continuation of another partition,
-    /// fail with `InvalidCommand` (3). Under `CommitPolicy::onRead()`, a read with an unknown
-    /// outcome fails with `PartitionLaneBlocked` (14009): abandon its operation first.
+    /// fail with `InvalidCommand` (3). A partition that left its group assignment or whose stored
+    /// offset another member advanced fails with `ConsumerGroupPartitionNotOwned` (5009; VSR
+    /// client ID `0` means a local ownership check). Under `CommitPolicy::onRead()`, a lost read
+    /// that cannot be separated from a retention trim after an owner change fails with
+    /// `FetchProgressUncertain` (14010), and a read with an unknown outcome fails with
+    /// `PartitionLaneBlocked` (14009). Resolve any offset write with `resolveOperation()` first. Use `abandonOperation()` for an unresolved poll.
     pub fn seek(&mut self, partition_id: u32, start: &PollingStrategy) -> PhpResult {
         let reader = self.open_mut()?;
         block_on_write(reader.seek(partition_id, start.into())).map_err(to_php_exception)
@@ -156,8 +160,7 @@ impl PartitionReader {
     ///
     /// Under `CommitPolicy::onRead()`, it moves the offset of each partition with undelivered
     /// batches back to its last delivered message, and the first failed store is thrown.
-    /// Otherwise a partition with an unknown outcome throws `PartitionLaneBlocked` (14009):
-    /// abandon its operation before a new reader reads the partition.
+    /// A blocked partition throws `PartitionLaneBlocked` (14009). Resolve any offset write with `resolveOperation()` before another reader starts. Use `abandonOperation()` for an unresolved poll.
     pub fn close(&mut self) -> PhpResult {
         self.inner.take().map_or_else(
             || Ok(()),

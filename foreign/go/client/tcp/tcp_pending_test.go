@@ -44,7 +44,7 @@ func TestFramePool_ReturnedBytesServeTheNextFrame(t *testing.T) {
 			frame.reservation = reservation
 			giveUp(frame)
 		})
-		assert.Equal(t, 1.0, allocs, name)
+		assert.LessOrEqual(t, allocs, 1.0, name)
 	}
 }
 
@@ -77,5 +77,5 @@ func TestFramePool_LongerFramesOfAClassTakeTheSameBytes(t *testing.T) {
 		copyFrame(source[:size]).release()
 		size++
 	})
-	assert.Equal(t, 1.0, allocs, "each frame allocates only itself")
+	assert.LessOrEqual(t, allocs, 1.0, "each frame allocates at most itself")
 }

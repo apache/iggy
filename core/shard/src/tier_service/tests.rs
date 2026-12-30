@@ -38,6 +38,7 @@ use iggy_object_store::{
 };
 use message_bus::IggyMessageBus;
 use metadata::AppliedFrontier;
+use partitions::ExecutorObjects;
 
 use super::test_store::TestStore;
 use super::*;
@@ -477,6 +478,154 @@ async fn given_a_waiting_upload_when_housekeeping_comes_should_hold_it_until_not
         open.send(()).unwrap();
     }
     assert!(waiting_upload.await.is_ok() && sweep.await.is_ok() && delete.await.is_ok());
+}
+
+#[compio::test]
+async fn given_uploads_waiting_when_confirming_an_eviction_should_check_both_objects_in_one_slot() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (_first, _running) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "running",
+        &started,
+    );
+    let (_second, _waiting) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "waiting",
+        &started,
+    );
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+
+    let objects = ExecutorObjects::new(service.clone());
+    let heads = partitions::RemoteObjects::eviction_heads(
+        &objects,
+        "segment/log",
+        "segment/index",
+        12,
+        scope.token(),
+    );
+    assert_eq!(service.load(TierJobClass::Delete).running, 1);
+    assert_eq!(service.load(TierJobClass::Delete).queued, 0);
+    let (log, index) = compio::time::timeout(Duration::from_secs(1), heads)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((log.size, index.size), (12, 24));
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+}
+
+#[compio::test]
+async fn given_uploads_and_a_busy_scan_when_rechecking_segment_versions_should_read_metadata() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (_upload, _running_upload) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "upload",
+        &started,
+    );
+    let (_waiting, _queued_upload) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "waiting",
+        &started,
+    );
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+    let (_hold, _running) = gated(
+        &service,
+        request(TierJobClass::SegmentVerification, &scope),
+        "verifying a filesystem log",
+        &started,
+    );
+    until(|| started.borrow().contains(&"verifying a filesystem log")).await;
+    let objects = ExecutorObjects::new(service.clone());
+    let (log, index) = compio::time::timeout(
+        Duration::from_secs(1),
+        partitions::RemoteObjects::replacement_heads(
+            &objects,
+            "segment/log",
+            "segment/index",
+            scope.token(),
+        ),
+    )
+    .await
+    .expect("metadata recheck must not wait for a full log verification")
+    .unwrap();
+    assert_eq!((log.size, index.size), (12, 24));
+    assert_eq!(service.load(TierJobClass::SegmentVerification).running, 1);
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+}
+
+#[compio::test]
+async fn given_a_store_log_with_an_intact_header_but_bad_body_when_confirming_eviction_should_refuse()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let service = TierService::new(FsStore::new(directory.path()), bus(), &single_slots());
+    let log_key = "segment/log";
+    let index_key = "segment/index";
+    let log_size = 2 * 1024 * 1024 + 1;
+    for (key, size) in [(log_key, log_size), (index_key, 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let scope = TierScope::new();
+    let objects = ExecutorObjects::new(service.clone());
+    let confirmed = || {
+        partitions::RemoteObjects::eviction_heads(
+            &objects,
+            log_key,
+            index_key,
+            log_size as u64,
+            scope.token(),
+        )
+    };
+    let expected = confirmed().await.unwrap().0;
+
+    let path = directory.path().join(log_key);
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let unchecked = service.store().head(log_key).await.unwrap();
+    assert_eq!(unchecked.crc32c, expected.crc32c);
+    assert_eq!(unchecked.etag, expected.etag);
+    assert!(matches!(
+        confirmed().await,
+        Err(ObjectStoreError::Malformed(_))
+    ));
 }
 
 #[compio::test]
@@ -957,10 +1106,17 @@ async fn given_fs_put_cut_by_the_progress_timeout_when_putting_it_again_should_s
  {
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("a");
+    let calls = StoreCallPolicy {
+        // Real filesystem syncs on a loaded runner can exceed the 50 ms
+        // in-memory test timeout, so only the stalled streamed put uses a
+        // short progress timeout while the retry and read use the defaults.
+        progress_timeout: Duration::from_millis(200),
+        ..StoreCallPolicy::default()
+    };
     let store = TierStore::new(
         FsStore::new(directory.path()),
         bus(),
-        quick_calls(),
+        calls,
         StoreWriter::default(),
     );
     let if_absent = PutOptions {
@@ -980,10 +1136,14 @@ async fn given_fs_put_cut_by_the_progress_timeout_when_putting_it_again_should_s
         "{left:?}"
     );
 
-    store.put("a/b", body(4, 4), &if_absent).await.unwrap();
+    let expected = [[0_u8; 4], [1; 4], [2; 4], [3; 4]].concat();
+    store
+        .put("a/b", PutBody::from_bytes(expected.clone()), &if_absent)
+        .await
+        .unwrap();
 
     let stored = store.get_range("a/b", 0..16).await.unwrap();
-    assert_eq!(stored.bytes, [[0_u8; 4], [1; 4], [2; 4], [3; 4]].concat());
+    assert_eq!(stored.bytes, expected);
     // A task of the retry removes the scratch file of the cut put.
     until(|| names(&parent) == ["b"]).await;
 }

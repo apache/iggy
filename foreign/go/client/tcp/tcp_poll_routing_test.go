@@ -68,6 +68,8 @@ func newPrimaryPollFixture(t *testing.T,
 				return statusReplyFrame(vsr.OperationRegister, uint32(ierror.ErrUnauthenticated.Code()), nil)
 			case read.code() == uint32(command.BindSessionCode):
 				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return fixture.roster(t, 0)
 			case read.code() == uint32(command.GetPartitionRouteCode):
 				if control != nil {
 					if reply, handled := control(connection, read); handled {
@@ -1128,6 +1130,93 @@ func TestSendBinaryRequest_StampsTheSendContextOnEveryAttempt(t *testing.T) {
 	}
 }
 
+// A primary that refuses a batch for its free-space reserve commits nothing of
+// it and is still the primary, so the same request goes to it again without a
+// roster refresh.
+func TestSendBinaryRequest_ResendsToTheSamePrimaryBelowTheFreeSpaceReserve(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	sends := 0
+	server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+		sends++
+		if sends <= 2 {
+			return statusReplyFrame(vsr.OperationSendMessages, uint32(ierror.FreeSpaceReserveReachedCode), nil)
+		}
+		return replyFrame(vsr.OperationSendMessages, binary.LittleEndian.AppendUint32(nil, 0))
+	})
+	stream, topic, _ := groupConsumer(t)
+	payload := rawSendPayload(t, stream, topic, iggcon.PartitionId(3))
+
+	_, err := client.SendBinaryRequest(context.Background(), uint32(command.SendMessagesCode), payload)
+	require.NoError(t, err)
+
+	recorded := server.recorded()
+	require.Len(t, recorded, 4)
+	require.Equal(t, uint32(command.GetPartitionRouteCode), recorded[0].code())
+	for _, send := range recorded[1:] {
+		assert.Equal(t, vsr.OperationSendMessages, send.operation())
+		assert.Equal(t, recorded[1].requestID(), send.requestID())
+		assert.Equal(t, payload, send.payload)
+	}
+}
+
+// At its deadline a send that the primary kept refusing for lack of disk
+// space ends with that refusal, not with TransientNotAccepted. The clock of
+// the bubble moves only while every goroutine waits, so the deadline passes
+// in a pause and never while a send waits for its answer.
+func TestSendBinaryRequest_EndsWithFreeSpaceReserveReachedAtItsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, serverConn := newPipeClient(t)
+		server := servePartitionOperations(t, serverConn, func(_ int, _ request) []byte {
+			return statusReplyFrame(vsr.OperationSendMessages, uint32(ierror.FreeSpaceReserveReachedCode), nil)
+		})
+		stream, topic, _ := groupConsumer(t)
+		payload := rawSendPayload(t, stream, topic, iggcon.PartitionId(3))
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		_, err := client.SendBinaryRequest(ctx, uint32(command.SendMessagesCode), payload)
+		require.ErrorIs(t, err, ierror.ErrFreeSpaceReserveReached)
+
+		recorded := server.recorded()
+		require.Equal(t, uint32(command.GetPartitionRouteCode), recorded[0].code())
+		sends := recorded[1:]
+		require.Greater(t, len(sends), 1, "the send is retried before its deadline")
+		for _, send := range sends {
+			assert.Equal(t, vsr.OperationSendMessages, send.operation())
+			assert.Equal(t, sends[0].requestID(), send.requestID())
+		}
+	})
+}
+
+// A send that loses its connection after that refusal waits for a link, so its
+// deadline reports TransientNotAccepted, as in the Rust SDK.
+func TestSendBinaryRequest_EndsWithTransientNotAcceptedWhenTheLinkDropsAfterARefusal(t *testing.T) {
+	client, serverConn := newPipeClient(t)
+	link := client.links.bootstrap
+	client.testHookPause = func(drawn time.Duration) time.Duration {
+		<-link.closed
+		return drawn
+	}
+	server := servePartitionOperations(t, serverConn, func(_ int, read request) []byte {
+		refusal := statusReplyFrame(vsr.OperationSendMessages, uint32(ierror.FreeSpaceReserveReachedCode), nil)
+		echoReplyRequest(refusal, read)
+		_, _ = serverConn.Write(refusal)
+		_ = serverConn.Close()
+		return nil
+	})
+	stream, topic, _ := groupConsumer(t)
+	payload := rawSendPayload(t, stream, topic, iggcon.PartitionId(3))
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	_, err := client.SendBinaryRequest(ctx, uint32(command.SendMessagesCode), payload)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+
+	recorded := server.recorded()
+	require.Len(t, recorded, 2)
+	assert.Equal(t, vsr.OperationSendMessages, recorded[1].operation())
+}
+
 // A raw send cannot pick a partition the way the typed send does, and a zero
 // context is always refused, so nothing may reach the wire.
 func TestSendBinaryRequest_RefusesASendWithoutAnExplicitPartition(t *testing.T) {
@@ -1696,6 +1785,67 @@ func TestPartitionRouteRepeatedMissingPrimaryRefreshesEachNewDestination(t *test
 	assert.Equal(t, 1, requestCount(primary.recorded(), command.PollMessagesCode))
 }
 
+func TestPartitionRouteRefreshesStaleRosterAfterRetryBackoff(t *testing.T) {
+	var rosters atomic.Uint32
+	var coordinator, primary *testListener
+	primary = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		if read.code() == uint32(command.BindSessionCode) {
+			return bindReplyFrame(7, read.sessionID())
+		}
+		return replyFrame(vsr.OperationNonReplicated, emptyBatchBody(0))
+	})
+	coordinator = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.operation() == vsr.OperationRegister:
+			return registerReplyFrame(7, 128)
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			// The new primary first appears in the roster after the retry pause.
+			if rosters.Add(1) < 3 {
+				return clusterMetadataFrame(t, 0, coordinator.address())
+			}
+			return clusterMetadataFrame(t, 0, coordinator.address(), primary.address())
+		case read.code() == uint32(command.GetPartitionRouteCode):
+			return routeReply(t, read, 1)
+		default:
+			return statusReplyFrame(vsr.OperationNonReplicated, uint32(ierror.InvalidCommandCode), nil)
+		}
+	})
+	client := newDialingClient(t, coordinator.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	_, err := pollPrimaryPartition(ctx, client, 0)
+	require.NoError(t, err, "call must refresh the stale roster again after retry backoff")
+	assert.GreaterOrEqual(t, rosters.Load(), uint32(3))
+	assert.Equal(t, 1, requestCount(primary.recorded(), command.PollMessagesCode))
+}
+
+func TestPartitionRouteWalksPastAnOutdatedRoster(t *testing.T) {
+	var refreshed atomic.Bool
+	fixture := newPrimaryPollFixture(t, func(_, _ int, read request) ([]byte, bool) {
+		if read.code() == uint32(command.GetClusterMetadataCode) {
+			refreshed.Store(true)
+		}
+		return nil, false
+	}, func(_ int, read request) ([]byte, bool) {
+		if read.code() != uint32(command.GetPartitionRouteCode) {
+			return nil, false
+		}
+		if !refreshed.Load() {
+			return routeReply(t, read, 42), true
+		}
+		reply := routeReply(t, read, 1)
+		binary.LittleEndian.PutUint32(reply[vsr.HeaderSize+16:], 1)
+		return reply, true
+	})
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	_, err := pollPrimaryPartition(ctx, fixture.client, 0)
+	require.NoError(t, err)
+	require.True(t, refreshed.Load())
+}
+
 func TestPartitionRouteUnknownReplicaRefreshesRosterOncePerLookup(t *testing.T) {
 	var routes atomic.Uint32
 	fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
@@ -1826,6 +1976,93 @@ func TestMetadataNotPrimaryRechecksLeaderWithoutWalkingTheRoster(t *testing.T) {
 	for _, primary := range fixture.primaries {
 		assert.LessOrEqual(t, primary.connections(), 1)
 	}
+}
+
+func TestMetadataRefusalBoundsTheFirstRosterRead(t *testing.T) {
+	var refused atomic.Bool
+	release := make(chan struct{})
+	defer close(release)
+	var fixture *primaryPollFixture
+	fixture = newPrimaryPollFixture(t, func(_, _ int, read request) ([]byte, bool) {
+		switch {
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			return fixture.roster(t, 1), true
+		case read.operation() == vsr.OperationCreateStream:
+			return replyFrame(read.operation(), resultSection()), true
+		}
+		return nil, false
+	}, func(_ int, read request) ([]byte, bool) {
+		switch {
+		case read.operation() == vsr.OperationCreateStream:
+			refused.Store(true)
+			return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil), true
+		case read.code() == uint32(command.GetClusterMetadataCode) && refused.Load():
+			<-release
+			return nil, true
+		}
+		return nil, false
+	})
+	awaitReplicaLinks(t, fixture)
+	ctx, cancel := context.WithTimeout(t.Context(), partitionLookupTimeout+time.Second)
+	defer cancel()
+	_, err := fixture.client.do(ctx, &command.CreateStream{Name: "orders"})
+	require.NoError(t, err)
+}
+
+func TestMetadataNotPrimaryWalksHealthyReplicasWhenSplitNodesNameEachOther(t *testing.T) {
+	var split atomic.Bool
+	var nodes [5]*testListener
+	makeHandler := func(replica int) func(int, int, request) []byte {
+		return func(_, _ int, read request) []byte {
+			addrs := []string{nodes[0].address(), nodes[1].address(), nodes[2].address(), nodes[3].address(), nodes[4].address()}
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, 128)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				leader := 0
+				if split.Load() {
+					switch replica {
+					case 0:
+						leader = 1
+					case 1:
+						leader = 0
+					default:
+						leader = 2
+					}
+				}
+				return clusterMetadataFrame(t, leader, addrs...)
+			case read.operation() == vsr.OperationCreateStream:
+				if split.Load() && replica != 2 {
+					return statusReplyFrame(read.operation(), uint32(ierror.NotPrimaryCode), nil)
+				}
+				return replyFrame(read.operation(), resultSection())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		}
+	}
+	for i := range nodes {
+		nodes[i] = listenVSR(t, nil, makeHandler(i))
+	}
+	client := newDialingClient(t, nodes[0].address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	require.Eventually(t, func() bool {
+		for i := range nodes {
+			if client.links.replica(uint8(i)) == nil {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
+
+	split.Store(true)
+	_, err := client.do(ctx, &command.CreateStream{Name: "orders"})
+	require.NoError(t, err, "CreateStream must discover leader 2 instead of ping-ponging between split nodes 0 and 1")
+	assert.Equal(t, 1, len(requestsFor(nodes[2].recorded(), vsr.OperationCreateStream)))
 }
 
 func TestPartitionRouteAliasesHonorHighestViewAndRefusalFloor(t *testing.T) {
@@ -1998,22 +2235,22 @@ func TestPartitionRouteAliasOverwriteToAnotherHistoryMovesItsCount(t *testing.T)
 }
 
 // Eviction takes the route accepted first. A route accepted again counts from
-// its new acceptance, and a dropped route leaves nothing to evict.
+// its new acceptance, while a stale route stays cached until evicted.
 func TestPartitionRouteCacheEvictsTheOldestAcceptedRoute(t *testing.T) {
 	client, _ := newPipeClient(t)
 	cache := newRouteCacheProbe(t, client)
 	const (
 		incarnation  = 1
 		refreshed    = 0
-		dropped      = 1
-		firstEvicted = 2
+		staled       = 1
+		firstEvicted = 1
 		seeded       = 10
 	)
 	for partition := range uint32(seeded) {
 		require.NoError(t, cache.accept(partition, incarnation))
 	}
 	require.NoError(t, cache.accept(refreshed, incarnation))
-	client.polls.dropRoute(string(cache.query(dropped)))
+	client.polls.staleRoute(string(cache.query(staled)))
 	next := uint32(seeded)
 	for len(client.polls.routes) < maxPollRoutes {
 		require.NoError(t, cache.accept(next, incarnation))
@@ -2032,17 +2269,14 @@ func TestPartitionRouteCacheEvictsTheOldestAcceptedRoute(t *testing.T) {
 	require.False(t, cache.cached(refreshed), "the route accepted again is now the oldest")
 
 	// The same at a full cache, where the oldest route is accepted again right
-	// before the eviction. Dropping the newest route first keeps that accept
-	// from evicting.
+	// before the eviction. Re-accepting an existing route refreshes its age
+	// without evicting another entry.
 	oldest := uint32(seeded)
 	for range 2 {
-		next--
-		client.polls.dropRoute(string(cache.query(next)))
+		client.polls.staleRoute(string(cache.query(next - 1)))
 		require.NoError(t, cache.accept(oldest, incarnation))
-		for range 2 {
-			require.NoError(t, cache.accept(next, incarnation))
-			next++
-		}
+		require.NoError(t, cache.accept(next, incarnation))
+		next++
 		require.True(t, cache.cached(oldest), "partition %d was accepted again", oldest)
 		require.False(t, cache.cached(oldest+1), "partition %d holds the oldest route", oldest+1)
 		oldest += 2
@@ -2248,31 +2482,101 @@ func TestPartitionRouteFromRetiredSessionCannotPopulateCachesOrWatermark(t *test
 }
 
 func TestUncachedPartitionLookupSkipsSilentMetadataReplica(t *testing.T) {
-	for _, shortFirstCall := range []bool{false, true} {
-		t.Run(fmt.Sprint(shortFirstCall), func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		shortFirstCall bool
+		rosterSilent   bool
+		wantPrimary    bool
+	}{
+		{name: "short_first_call_keeps_primary", shortFirstCall: true, rosterSilent: true, wantPrimary: true},
+		{name: "route_hold_with_healthy_roster_keeps_primary", shortFirstCall: false, rosterSilent: false, wantPrimary: true},
+		{name: "silent_route_and_roster_invalidates_primary", shortFirstCall: false, rosterSilent: true, wantPrimary: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var silent atomic.Bool
 			fixture := newPrimaryPollFixture(t, func(primary, _ int, read request) ([]byte, bool) {
 				if read.code() == uint32(command.GetPartitionRouteCode) {
 					return pollRoutingReply(t, read, uint8(primary+1), 1), true
 				}
 				return nil, false
 			}, func(_ int, read request) ([]byte, bool) {
-				return []byte{}, read.code() == uint32(command.GetPartitionRouteCode)
+				if read.code() == uint32(command.GetPartitionRouteCode) {
+					return []byte{}, true
+				}
+				if tc.rosterSilent && silent.Load() && read.code() == uint32(command.GetClusterMetadataCode) {
+					return []byte{}, true
+				}
+				return nil, false
 			})
 			require.Eventually(t, func() bool { return fixture.client.links.replica(1) != nil }, time.Second, time.Millisecond)
-			if shortFirstCall {
+			silent.Store(true)
+			if tc.shortFirstCall {
 				ctx, cancel := context.WithTimeout(context.Background(), managedLinkHeartbeat)
 				_, err := pollPrimaryPartition(ctx, fixture.client, 0)
 				cancel()
 				require.Error(t, err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), partitionLookupTimeout+time.Second)
+			budget := 2*partitionLookupTimeout + time.Second
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
 			defer cancel()
 			_, err := pollPrimaryPartition(ctx, fixture.client, 0)
 			require.NoError(t, err)
 			require.Equal(t, 1, requestCount(fixture.coordinator.recorded(), command.GetPartitionRouteCode))
-			require.True(t, linkReady(fixture.client.links.metadata()))
+			if tc.wantPrimary {
+				require.True(t, linkReady(fixture.client.links.metadata()))
+			} else {
+				require.Nil(t, fixture.client.links.metadata(), "silent metadata primary is invalidated until the next roster read")
+			}
 		})
 	}
+}
+
+func TestRosterRefreshForgetsASilentLeaderAndRediscoversItOnTheSameLink(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, conn := newRosterPipeClient(t)
+		server := serve(conn, func(index int, read request) []byte {
+			if index == 0 {
+				return nil
+			}
+			if read.code() == uint32(command.GetClusterMetadataCode) {
+				return clusterMetadataFrame(t, 0, "127.0.0.1:8090")
+			}
+			return replyFrame(read.operation(), nil)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*partitionLookupTimeout)
+		defer cancel()
+		require.ErrorIs(t, client.refreshRosterWalk(ctx, nil, nil, nil, nil), ierror.ErrTransientNotCommitted)
+		require.NoError(t, ctx.Err(), "a silent node must leave time for another attempt")
+		require.NoError(t, client.Ping(ctx))
+		reads := server.recorded()
+		require.Len(t, reads, 3)
+		require.Equal(t, uint32(command.GetClusterMetadataCode), reads[0].code())
+		require.Equal(t, uint32(command.GetClusterMetadataCode), reads[1].code())
+		require.Equal(t, uint32(command.PingCode), reads[2].code())
+		require.Equal(t, reads[0].sessionID(), reads[2].sessionID())
+	})
+}
+
+func TestPartitionLookupRetriesAMissWhenTheRosterCannotConfirmLeadership(t *testing.T) {
+	client, conn := newRosterPipeClient(t)
+	server := serve(conn, func(index int, read request) []byte {
+		switch index {
+		case 0:
+			return statusReplyFrame(read.operation(), uint32(ierror.TopicIdNotFoundCode), nil)
+		case 1:
+			return replyFrame(read.operation(), []byte{1})
+		default:
+			return routeReply(t, read, 0)
+		}
+	})
+	query := newRouteCacheProbe(t, client).query(0)
+	_, err := client.consumerRoute(t.Context(), query)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	route, err := client.consumerRoute(t.Context(), query)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), route.partitionsCount)
+	require.Equal(t, 1, requestCount(server.recorded(), command.GetClusterMetadataCode))
+	require.Equal(t, 2, requestCount(server.recorded(), command.GetPartitionRouteCode))
 }
 
 func TestPartitionLookupUsesReadyReplicaWhenMetadataCannotAnswer(t *testing.T) {
@@ -2352,6 +2656,78 @@ func TestPartitionLookupDistinguishesLaggingReplicasFromMissingNamespaces(t *tes
 			})
 		})
 	}
+	t.Run("promoted_backup_rechecked_before_final_miss", func(t *testing.T) {
+		var lookups atomic.Uint32
+		fixture := newPrimaryPollFixture(t, nil, func(_ int, read request) ([]byte, bool) {
+			if read.code() == uint32(command.GetPartitionRouteCode) {
+				if lookups.Add(1) == 1 {
+					return statusReplyFrame(read.operation(), uint32(ierror.TopicIdNotFoundCode), nil), true
+				}
+				return pollRoutingReply(t, read, 1, 10), true
+			}
+			return nil, false
+		})
+		// Clear the believed primary so the link is treated as a replica that
+		// may have just been promoted when its initial lookup misses.
+		fixture.client.links.invalidateMetadataPrimary(fixture.client.links.metadata())
+		ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+		defer cancel()
+
+		_, err := pollPrimaryPartition(ctx, fixture.client, 0)
+		require.NoError(t, err, "newly confirmed leader must be asked once more before treating its miss as final")
+		assert.Equal(t, uint32(2), lookups.Load())
+	})
+	t.Run("peer_names_a_different_leader", func(t *testing.T) {
+		var fixture *primaryPollFixture
+		fixture = newPrimaryPollFixture(t, func(primary, _ int, read request) ([]byte, bool) {
+			switch read.code() {
+			case uint32(command.GetClusterMetadataCode):
+				return fixture.roster(t, 2), true
+			case uint32(command.GetPartitionRouteCode):
+				if primary == 0 {
+					return pollRoutingReply(t, read, 1, 10), true
+				}
+				return statusReplyFrame(read.operation(), uint32(ierror.TopicIdNotFoundCode), nil), true
+			}
+			return nil, false
+		}, func(_ int, read request) ([]byte, bool) {
+			if read.code() == uint32(command.GetPartitionRouteCode) {
+				return statusReplyFrame(read.operation(), uint32(ierror.TopicIdNotFoundCode), nil), true
+			}
+			return nil, false
+		})
+		awaitReplicaLinks(t, fixture)
+		ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+		defer cancel()
+		_, err := pollPrimaryPartition(ctx, fixture.client, 0)
+		require.ErrorIs(t, err, ierror.ErrTopicIdNotFound)
+		assert.Zero(t, requestCount(fixture.primaries[0].recorded(), command.GetPartitionRouteCode))
+		assert.Positive(t, requestCount(fixture.primaries[1].recorded(), command.GetPartitionRouteCode))
+	})
+	t.Run("isolated_old_leader_overruled_by_healthy_peer", func(t *testing.T) {
+		var fixture *primaryPollFixture
+		fixture = newPrimaryPollFixture(t, func(primary, _ int, read request) ([]byte, bool) {
+			switch read.code() {
+			case uint32(command.GetClusterMetadataCode):
+				return fixture.roster(t, 1), true
+			case uint32(command.GetPartitionRouteCode):
+				return pollRoutingReply(t, read, 1, 10), true
+			}
+			return nil, false
+		}, func(_ int, read request) ([]byte, bool) {
+			if read.code() == uint32(command.GetPartitionRouteCode) {
+				return statusReplyFrame(read.operation(), uint32(ierror.TopicIdNotFoundCode), nil), true
+			}
+			return nil, false
+		})
+		awaitReplicaLinks(t, fixture)
+		ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+		defer cancel()
+
+		_, err := pollPrimaryPartition(ctx, fixture.client, 0)
+		require.NoError(t, err, "a healthy peer naming a new leader must overrule an isolated old leader's miss")
+		assert.Equal(t, 1, requestCount(fixture.primaries[0].recorded(), command.PollMessagesCode))
+	})
 }
 
 // A partition primary that is a metadata backup can lag the namespace of a
@@ -2426,7 +2802,7 @@ func TestPartitionRequestRetriesANamespaceMissOnlyFromAMetadataBackup(t *testing
 				require.ErrorIs(t, send(t, ctx, fixture), missing)
 
 				assertLookupsOnlyAtMetadataPrimary(t, fixture, 2)
-				assert.Equal(t, 2, sends(fixture.coordinator))
+				assert.Equal(t, 4, sends(fixture.coordinator))
 				for _, replica := range fixture.primaries {
 					assert.Zero(t, sends(replica))
 				}
@@ -2543,6 +2919,39 @@ func TestPartitionRequestRetriesANamespaceMissOnlyFromAMetadataBackup(t *testing
 			assert.Equal(t, uint8(elected), believed)
 		})
 	}
+	t.Run("metadata_primary_silent", func(t *testing.T) {
+		const elected = 1
+		var silent atomic.Bool
+		releaseSilent := make(chan struct{})
+		defer close(releaseSilent)
+		var fixture *primaryPollFixture
+		fixture = newPrimaryPollFixture(t, func(_, _ int, read request) ([]byte, bool) {
+			switch {
+			case !silent.Load():
+				return nil, false
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return fixture.roster(t, elected), true
+			case read.code() == uint32(command.GetPartitionRouteCode), read.operation() == vsr.OperationSendMessages:
+				return missStatus(read, ierror.ErrTopicIdNotFound), true
+			}
+			return nil, false
+		}, func(_ int, read request) ([]byte, bool) {
+			if silent.Load() && read.code() == uint32(command.GetPartitionRouteCode) {
+				<-releaseSilent
+				return nil, true
+			}
+			return nil, false
+		})
+		awaitReplicaLinks(t, fixture)
+		silent.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), partitionLookupTimeout+2*time.Second)
+		defer cancel()
+
+		require.ErrorIs(t, send(t, ctx, fixture), ierror.ErrTopicIdNotFound)
+		believed, named := fixture.client.links.metadataPrimary()
+		require.True(t, named)
+		assert.Equal(t, uint8(elected), believed)
+	})
 	t.Run("deadline", func(t *testing.T) {
 		const missesBeforeDeadline = 2
 		ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
@@ -2646,13 +3055,85 @@ func TestPartitionRouteCannotReplaceANewerMetadataFloorOrPartitionCount(t *testi
 	go func() { _, err := client.consumerRoute(context.Background(), query); done <- err }()
 	<-received
 	client.metadataWatermark.Store(10)
-	client.topics.setPartitionsCount(key, 3)
+	client.topics.setPartitionsCount(key, 3, 10)
 	close(release)
 	require.ErrorIs(t, <-done, ierror.ErrTransientNotAccepted)
 	require.Empty(t, client.polls.routes)
 	count, cached := client.topics.partitionsCount(key)
 	require.True(t, cached)
 	require.Equal(t, uint32(3), count)
+}
+
+func TestPartitionRouteOnlyInvalidatesSiblingsWhenTheCountChanges(t *testing.T) {
+	client, conn := newPipeClient(t)
+	server := serve(conn, func(_ int, read request) []byte {
+		return routeReply(t, read, 0)
+	})
+	cache := newRouteCacheProbe(t, client)
+	accept := func(partition uint32, op uint64, count uint32) {
+		t.Helper()
+		query := cache.query(partition)
+		_, err := client.acceptLookup(client.sessionFence, string(query), query, iggcon.PartitionRoute{
+			Incarnation: 17, MetadataOp: op, PartitionsCount: count,
+		}, 0)
+		require.NoError(t, err)
+	}
+	accept(0, 10, 3)
+	accept(1, 20, 3)
+	cached, err := client.consumerRoute(t.Context(), cache.query(0))
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), cached.context.MetadataOp)
+	require.Empty(t, server.recorded())
+
+	accept(1, 30, 2)
+	accept(1, 40, 2)
+	refreshed, err := client.consumerRoute(t.Context(), cache.query(0))
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), refreshed.partitionsCount)
+	require.Equal(t, uint64(40), refreshed.context.MetadataOp, "a miss still requests the latest metadata")
+	require.Len(t, server.recorded(), 1)
+}
+
+func TestPartitionRouteRejectsLateCountAfterInvalidation(t *testing.T) {
+	client, _ := newPipeClient(t)
+	stream, topic, _ := groupConsumer(t)
+	key := newTopicKey(stream, topic)
+	first := partitionQueryForTest(t, stream, topic, 0)
+	other := partitionQueryForTest(t, stream, topic, 2)
+	_, err := client.acceptLookup(client.sessionFence, string(other), other, iggcon.PartitionRoute{Incarnation: 22, MetadataOp: 200, PartitionsCount: 4}, 0)
+	require.NoError(t, err)
+	client.topics.forgetCount(key)
+	_, err = client.acceptLookup(client.sessionFence, string(first), first, iggcon.PartitionRoute{Incarnation: 20, MetadataOp: 100, PartitionsCount: 2}, 0)
+	require.ErrorIs(t, err, ierror.ErrTransientNotAccepted)
+	require.NotContains(t, client.polls.routes, string(first))
+}
+
+func TestPartitionRouteCannotReplaceNewerPartitionCountFromAnotherPartition(t *testing.T) {
+	client, _ := newPipeClient(t)
+	stream, topic, _ := groupConsumer(t)
+	key := newTopicKey(stream, topic)
+	query2 := binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 2)
+	query0 := binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0)
+
+	_, err := client.acceptLookup(client.sessionFence, string(query2), query2, iggcon.PartitionRoute{
+		Incarnation:     22,
+		MetadataOp:      200,
+		PartitionsCount: 4,
+		PrimaryReplica:  0,
+	}, 0)
+	require.NoError(t, err)
+
+	_, err = client.acceptLookup(client.sessionFence, string(query0), query0, iggcon.PartitionRoute{
+		Incarnation:     20,
+		MetadataOp:      100,
+		PartitionsCount: 2,
+		PrimaryReplica:  0,
+	}, 0)
+	require.NoError(t, err)
+
+	count, cached := client.topics.partitionsCount(key)
+	require.True(t, cached)
+	require.Equal(t, uint32(4), count, "a lower metadata op for partition 0 must not overwrite a newer partition count")
 }
 
 func TestPartitionLookupRotatesRosterOrderAndPrefersRefusingReplicaOnce(t *testing.T) {
@@ -2809,4 +3290,58 @@ func TestDeleteConsumerPosition_StampsTheCapturedContext(t *testing.T) {
 		PartitionId: &position.PartitionId}).MarshalBinary()
 	require.NoError(t, err)
 	assert.Equal(t, want, recorded[1].payload)
+}
+
+func TestRosterWalk_AdvancesPastRosterOmittingPartitionPrimary(t *testing.T) {
+	var nodes [3]*testListener
+	var rosterHits [3]atomic.Int32
+	for replica := range nodes {
+		r := replica
+		nodes[r] = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, managedLinkSession)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				rosterHits[r].Add(1)
+				if r == 0 {
+					// Replica 0's roster omits replica 2.
+					return clusterMetadataFrame(t, 0, nodes[0].address(), nodes[1].address())
+				}
+				return clusterMetadataFrame(t, 0, nodes[0].address(), nodes[1].address(), nodes[2].address())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+	}
+	client := newDialingClient(t, nodes[0].address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	require.Eventually(t, func() bool { return client.links.replica(1) != nil }, managedLinkTestBudget, managedLinkPoll)
+
+	ready := func() bool { return client.links.replica(2) != nil }
+	// First walk reads replica 0 (which omits replica 2) and advances cursor to replica 1.
+	require.NoError(t, client.refreshRosterWalk(ctx, nil, nil, ready, nil))
+	require.GreaterOrEqual(t, rosterHits[0].Load(), int32(2))
+	// Second walk must go to replica 1, which advertises replica 2.
+	require.NoError(t, client.refreshRosterWalk(ctx, nil, nil, ready, nil))
+	require.GreaterOrEqual(t, rosterHits[1].Load(), int32(1), "second refresh must advance to replica 1")
+	require.Eventually(t, ready, managedLinkTestBudget, managedLinkPoll)
+}
+
+func TestRosterLeader_RequiresHealthyStatus(t *testing.T) {
+	meta := &iggcon.ClusterMetadata{
+		Nodes: []iggcon.ClusterNode{
+			{ReplicaID: 0, Role: iggcon.RoleLeader, Status: iggcon.Unreachable, Endpoints: iggcon.TransportEndpoints{Tcp: 8090}},
+			{ReplicaID: 1, Role: iggcon.RoleFollower, Status: iggcon.Healthy, Endpoints: iggcon.TransportEndpoints{Tcp: 8091}},
+		},
+	}
+	_, ok := rosterLeader(meta)
+	assert.False(t, ok, "unhealthy leader must not be accepted by rosterLeader")
+	meta.Nodes[0].Status = iggcon.Healthy
+	leader, ok := rosterLeader(meta)
+	assert.True(t, ok)
+	assert.Equal(t, uint8(0), leader)
 }

@@ -1559,6 +1559,7 @@ async fn primary_on_spy_bus(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_metadata_quorum_lease(&consensus);
     let metadata = Rc::new(IggyMetadata::new(
         Some(consensus),
         Some(journal),

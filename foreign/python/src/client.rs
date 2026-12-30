@@ -165,20 +165,26 @@ pub struct ReadError {
     partition_id: Option<u32>,
     error: Py<PyAny>,
     skip: Option<RustPollingStrategy>,
+    /// For a message that does not decode: its offset, when its frame decoded and a later step
+    /// failed. `None` when decoding stopped before the offset or for any other error.
     #[pyo3(get)]
     offset: Option<u64>,
+    /// For an unresolved `OnRead` read whose partition left or stopped before a later read could
+    /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
+    /// error.
+    #[pyo3(get)]
+    first_missing: Option<u64>,
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without
+    /// abandoning or seeking, even if the partition has returned.
+    #[pyo3(get)]
+    revoked: bool,
     record: Option<Bytes>,
     /// Whether the reader stopped the partition after six refusals in a row that a retry does
     /// not change, such as `Unauthorized` (41), or after one `TieredReadFailed` (96). A `seek()`
     /// of the partition reads it again.
     #[pyo3(get)]
     is_lasting_refusal: bool,
-    /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as `(first, last)`. The error is then `FetchProgressUncertain`
-    /// (14010). `None` for every other error. This error stops nothing and needs no `seek()`.
-    /// A batch that the reader holds after the range comes next, and a `seek()` before the
-    /// application takes it drops it. If the reader stopped the partition, the error that
-    /// stopped it comes after that batch.
+    /// The inclusive range `(first, last)` skipped by this reader after a lost poll, or `None` for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
     #[pyo3(get)]
     lost: Option<(u64, u64)>,
 }
@@ -290,6 +296,8 @@ fn read_error_value(py: Python<'_>, error: RustReadError) -> PyClassInitializer<
         error: runtime_error_value(py, &error.error),
         skip: error.skip,
         offset: error.offset,
+        first_missing: error.first_missing,
+        revoked: error.revoked,
         record: error.record,
         is_lasting_refusal,
         lost: error.lost.map(RangeInclusive::into_inner),
@@ -1433,6 +1441,48 @@ impl IggyClient {
         })
     }
 
+    /// Create a personal access token for the signed-in user.
+    ///
+    /// The token is returned once, so store it when the call completes.
+    ///
+    /// Args:
+    ///     name: Token name as `str`.
+    ///     expiry: Token lifetime as `IggyExpiry`. Use `IggyExpiry.NeverExpire()` for a token that never expires.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to the raw token as `str`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If the expiry is a zero duration or too large to represent. The call is not sent.
+    ///     `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
+    ///         create on its own, so the final answer can be code 51. The token may exist with its value lost.
+    ///         Later metadata writes on this client, such as creating streams or users, raise `lane_blocked`
+    ///         until the operation is resolved or abandoned. Deleting the token does not clear the blocked lane.
+    ///         Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
+    ///         A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
+    ///         operation settles. HTTP never raises this error.
+    ///     `RuntimeError`: If the name is rejected or the server refuses the request. Binary transports reject an
+    ///         empty name or one over 255 bytes with code 4. HTTP rejects a name outside 3 to 30 bytes with code 300.
+    ///         Code 51 (TCP, QUIC, WebSocket) or 300 (HTTP) means the name already exists. On HTTP, a lost reply can return code 57 after the token was
+    ///         created, so check `get_personal_access_tokens()` for the name before calling create again.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[str]", imports=("collections.abc")))]
+    fn create_personal_access_token<'a>(
+        &self,
+        py: Python<'a>,
+        name: String,
+        expiry: &IggyExpiry,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let expiry = RustIggyExpiry::try_from(expiry)?;
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let token = inner
+                .create_personal_access_token(&name, expiry)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(token.token)
+        })
+    }
+
     /// Get the info about a specific user by unique ID or username.
     ///
     /// Args:
@@ -1776,9 +1826,11 @@ impl IggyClient {
     /// Replays the exact retained operation until its final result or the deadline.
     /// A committed rejection raises its original error and frees the lane.
     /// Uncertainty keeps the operation retained. HTTP does not support this operation.
-    /// A fetch progress block raises code 14010 without replaying. Only explicit
-    /// `abandon_operation` releases it, accepting the unknown server outcome.
-    /// `timeout` must be a positive timedelta; omission or None uses 30 seconds.
+    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+    /// the block. Otherwise `abandon_operation` releases it without stopping the server request.
+    /// If the reply arrived first, abandonment raises `PendingOperationError` with kind
+    /// `not_retained` (14008).
+    /// `timeout` must be a positive timedelta. Omission or None uses 30 seconds.
     #[pyo3(signature = (operation_id, *, timeout=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     #[expect(
@@ -1814,7 +1866,9 @@ impl IggyClient {
     }
 
     /// Releases a retained operation without claiming whether it committed.
-    /// For a fetch, this releases every affected partition without stopping the old request.
+    /// For a fetch, this releases every affected partition without stopping the old request. If a
+    /// definitive late binary reply already released the block, this raises
+    /// `PendingOperationError` with kind `not_retained` (14008).
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn abandon_operation<'a>(
         &self,
@@ -3050,10 +3104,14 @@ impl IggyClient {
     /// `options` defaults to `PollOptions()`: at most 1000 messages and 1 MiB, answered at
     /// once, and no offset stored. With `CommitPolicy.OnRead()`, the server stores the
     /// offset of the last message as part of the reply. If that reply is lost, the poll raises
-    /// `PendingOperationError` of kind `fetch_progress_uncertain`, and every later poll of the
-    /// partition raises it of kind `lane_blocked` until `abandon_operation()` releases it. A
-    /// cancelled `OnRead` poll that already sent its request blocks the partition the same way,
-    /// so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
+    /// `PendingOperationError` of kind `fetch_progress_uncertain`. The block affects `Next` polls,
+    /// polls that commit offsets and offset writes on this partition. Reads from an explicit
+    /// offset without auto-commit still work. A definitive late binary reply or
+    /// `abandon_operation()` releases the block. Cancelling an `OnRead` poll after sending
+    /// its request blocks the same operations while the outcome stays unknown. If the server
+    /// committed the batch before cancellation took effect or a late reply settles the
+    /// request, the block clears with no further error, so a later `Next` poll can skip that
+    /// batch. `CommitPolicy.Auto` raises `IggyError`
     /// with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
     ///
     /// To read on, pass `polled.continuation()` as the next `polling_strategy`. The poll is

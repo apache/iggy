@@ -37,6 +37,7 @@ use kafka_protocol::messages::describe_groups_response::{DescribedGroup, Describ
 use kafka_protocol::messages::{DescribeGroupsRequest, DescribeGroupsResponse, GroupId};
 use kafka_protocol::protocol::StrBytes;
 
+use crate::auth::AuthenticatedPrincipal;
 use crate::bridge::{OffsetGroups, ScannedGroups};
 use crate::error::Result;
 use crate::group::{DESCRIBE_RESPONSE_TOO_LARGE, GroupDescription, MemberDescription};
@@ -48,7 +49,8 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_describe_groups_shape;
 use crate::protocol::dedup::dedup_first_seen;
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, offset_deadline, respond_or_close, unsupported_version_response,
+    decode_guarded, encode_message, group_view_refusal, offset_deadline, respond_or_close,
+    unsupported_version_response,
 };
 
 pub(crate) const RANGE: ApiVersionRange = ApiVersionRange {
@@ -66,6 +68,7 @@ const FIRST_ERROR_MESSAGE_VERSION: i16 = 6;
 pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
+    principal: Option<&AuthenticatedPrincipal>,
     api_version: i16,
     body: Bytes,
 ) -> HandleOutcome {
@@ -100,11 +103,19 @@ pub(crate) async fn handle(
     // One result per distinct id. Repeating one group would otherwise copy its members into the
     // response once per copy, and the shape guard only charges the id strings.
     let group_ids = dedup_first_seen(&requested);
+    let first_group = group_ids.first().map_or("", |group_id| group_id.as_str());
+    if let Some(code) = group_view_refusal(state, principal, "DescribeGroups", first_group) {
+        let groups = group_ids
+            .iter()
+            .map(|group_id| error_group(api_version, group_id, code, None))
+            .collect();
+        return respond_or_close(encode_response(api_version, groups), "DescribeGroups");
+    }
     let described = state
         .groups
         .describe_groups(&group_ids, api_version, state.max_frame_size)
         .await;
-    let absent = if described.iter().any(Option::is_none) {
+    let absent = if described.iter().any(|group| matches!(group, Ok(None))) {
         Absent::look_up(state, connection).await
     } else {
         Absent::Dead
@@ -113,7 +124,7 @@ pub(crate) async fn handle(
     let mut logged = HashSet::new();
     if let Some(coordination) = &state.coordination {
         for (group_id, group) in group_ids.iter().zip(&described) {
-            if group.is_none() && coordination.holds(group_id).await {
+            if matches!(group, Ok(None)) && coordination.holds(group_id).await {
                 let _: bool = logged.insert(group_id.as_str());
             }
         }
@@ -122,18 +133,17 @@ pub(crate) async fn handle(
         .iter()
         .zip(described)
         .map(|(group_id, group)| {
-            // Kafka answers a group of another coordinator per group, and the admin client
-            // asks that one.
-            if let Err(code) = state.groups.serves(group_id) {
-                return error_group(api_version, group_id, code, None);
-            }
-            match group {
-                Some(group) => described_group(api_version, group),
-                None if logged.contains(group_id.as_str()) => described_group(
+            // Asked again, because the group can move away while its offsets are looked up.
+            match group.and_then(|group| state.groups.serves(group_id).map(|()| group)) {
+                // Kafka answers a group of another coordinator per group, and the admin client
+                // asks that one.
+                Err(code) => error_group(api_version, group_id, code, None),
+                Ok(Some(group)) => described_group(api_version, group),
+                Ok(None) if logged.contains(group_id.as_str()) => described_group(
                     api_version,
                     GroupDescription::offsets_only(group_id.clone()),
                 ),
-                None => absent.answer(api_version, group_id),
+                Ok(None) => absent.answer(api_version, group_id),
             }
         })
         .collect();
@@ -252,39 +262,92 @@ pub fn encode_response(version: i16, groups: Vec<DescribedGroup>) -> Result<Byte
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
     use bytes::BytesMut;
     use kafka_protocol::protocol::{Decodable, Encodable};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::bridge::IggyBridge;
-    use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
+    use crate::group::{GroupCoordinator, GroupCoordinatorConfig, GroupHome, GroupSnapshot};
 
-    /// With Iggy out of reach no scan finds the groups that hold offsets. A group that is not here
-    /// is then `Dead`, as without a bridge, and does not wait for a scan that cannot succeed.
-    #[tokio::test]
-    async fn given_a_scan_that_failed_should_describe_a_missing_group_as_dead() {
-        let state = GatewayState::new(
+    fn state_without_iggy() -> GatewayState {
+        GatewayState::new(
             Some(Arc::new(IggyBridge::offline())),
             8 * 1024 * 1024,
             0,
             GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new()),
-        );
+        )
+    }
+
+    async fn describe(state: &GatewayState) -> DescribedGroup {
         let mut body = BytesMut::new();
         DescribeGroupsRequest::default()
             .with_groups(vec![GroupId(StrBytes::from_static_str("orders-app"))])
             .encode(&mut body, 5)
             .unwrap();
-
-        let mut response = handle(&state, &ConnectionState::default(), 5, body.freeze())
+        let mut response = handle(state, &ConnectionState::default(), None, 5, body.freeze())
             .await
             .expect_response("DescribeGroups answers");
-        let response = DescribeGroupsResponse::decode(&mut response, 5).unwrap();
+        let mut response = DescribeGroupsResponse::decode(&mut response, 5).unwrap();
+        response.groups.remove(0)
+    }
 
-        let group = &response.groups[0];
+    /// With Iggy out of reach no scan finds the groups that hold offsets. A group that is not here
+    /// is then `Dead`, as without a bridge, and does not wait for a scan that cannot succeed.
+    #[tokio::test]
+    async fn given_a_scan_that_failed_should_describe_a_missing_group_as_dead() {
+        let group = describe(&state_without_iggy()).await;
+
         assert_eq!(
             (group.error_code, group.group_state.as_str()),
             (ERROR_NONE, DEAD)
         );
+    }
+
+    /// A home that loads the group until the test says that it is loaded.
+    #[derive(Default)]
+    struct LoadingHome {
+        loaded: AtomicBool,
+    }
+
+    #[async_trait]
+    impl GroupHome for LoadingHome {
+        fn serves(&self, _group_id: &str) -> std::result::Result<(), i16> {
+            if self.loaded.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(ERROR_COORDINATOR_LOAD_IN_PROGRESS)
+            }
+        }
+
+        async fn store(
+            &self,
+            _group_id: &str,
+            _snapshot: GroupSnapshot,
+        ) -> std::result::Result<(), i16> {
+            Ok(())
+        }
+    }
+
+    /// The group is missing here until the load restores it, so what the request finds before
+    /// that says nothing about the group. The request waits for the scan of the Iggy groups, and
+    /// the load ends meanwhile.
+    #[tokio::test]
+    async fn given_a_load_that_ends_during_the_request_should_not_describe_the_group_as_missing() {
+        let state = state_without_iggy();
+        let home = Arc::new(LoadingHome::default());
+        state
+            .groups
+            .set_home(Arc::clone(&home) as Arc<dyn GroupHome>);
+
+        let (group, ()) = tokio::join!(describe(&state), async {
+            home.loaded.store(true, Ordering::Release);
+        });
+
+        assert_eq!(group.error_code, ERROR_COORDINATOR_LOAD_IN_PROGRESS);
+        assert_eq!(group.group_state.as_str(), "");
     }
 }

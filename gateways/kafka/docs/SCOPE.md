@@ -283,7 +283,7 @@ below it are still open for the issues that build on top of it.
   - Every occurrence of a duplicate topic name within one request is rejected with
     `INVALID_REQUEST` (42) and nothing is created for it, matching real Kafka
     (`ControllerApis.createTopics`) rather than creating the first occurrence and reporting the
-    rest as already existing.
+    rest as already existing. As in Kafka, this comes before the authorization.
   - A manual partition `assignments` list combined with an explicit `num_partitions`/
     `replication_factor` is rejected with `INVALID_REQUEST` (42) even when the count agrees with
     `assignments.len()` - real Kafka's own `ReplicationControlManager` treats the two as mutually
@@ -315,8 +315,8 @@ below it are still open for the issues that build on top of it.
     aggregate bridge work, not just decoded and discarded - a deadline that fires answers every
     topic `REQUEST_TIMED_OUT` rather than continuing to hold the shared lockstep `IggyClient`.
   - With SASL on, the authenticated principal must hold `manage_topics` - without it every topic
-    in the request fails `TOPIC_AUTHORIZATION_FAILED` (29) and nothing is created. With SASL off
-    there is no principal to check, and the request is not gated here.
+    in the request that no other entry repeats fails `TOPIC_AUTHORIZATION_FAILED` (29) and nothing
+    is created. With SASL off there is no principal to check, and the request is not gated here.
 - [x] Real DeleteTopics ([#3546](https://github.com/apache/iggy/issues/3546)): with
       `IGGY_KAFKA_BRIDGE_ENABLED=true`, deletes the Iggy topic through
       `IggyBridge::delete_kafka_topic`. `src/protocol/handlers/delete_topics.rs`,
@@ -336,7 +336,7 @@ below it are still open for the issues that build on top of it.
     makes for a repeated topic name: real Kafka's `ControllerApis.deleteTopics` answers
     `INVALID_REQUEST` "Duplicate topic name" for every occurrence and deletes nothing, rather
     than a first-occurrence-wins split that would let an `AdminClient` caller observe a delete it
-    never got a clean per-name answer for.
+    never got a clean per-name answer for. As in Kafka, this comes before the authorization.
   - Same bridge-fan-out bounds as CreateTopics: a request naming more than 100 topic names
     (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`) is rejected outright (`POLICY_VIOLATION`, no
     bridge call for any of them), and the wire
@@ -345,8 +345,9 @@ below it are still open for the issues that build on top of it.
     `timeout_at` wrapping it - `timeout_at` polls its inner future before it checks the delay, so
     a deadline that already passed would otherwise still start a real delete.
   - With SASL on, the authenticated principal must hold `manage_topics` - without it every name
-    in the request fails `TOPIC_AUTHORIZATION_FAILED` (29) and `delete_kafka_topic` is never
-    called. With SASL off there is no principal to check, and the request is not gated here.
+    that appears once in the request fails `TOPIC_AUTHORIZATION_FAILED` (29) and
+    `delete_kafka_topic` is never called. With SASL off there is no principal to check, and the
+    request is not gated here.
   - v6 (the `topics: Vec<DeleteTopicState>`, topic-id-based shape) is not advertised - this bridge
     has no concept of a Kafka topic id, only the Kafka-side name `TopicMapping` resolves.
 - [x] Real CreatePartitions ([#4520](https://github.com/apache/iggy/issues/4520)): with
@@ -388,11 +389,15 @@ below it are still open for the issues that build on top of it.
     `DeleteTopics` and other `CreatePartitions` on this gateway wait behind it up to their own
     deadline, then answer retriable `REQUEST_TIMED_OUT` (7). The Java admin client does not
     retry that code per topic: the caller sees a `TimeoutException` and must retry.
-  - **Known limitation:** the lock is per gateway process. Several gateways in front of one Iggy
-    cluster, or Iggy clients calling `create_partitions` directly, can still both add to the
-    same count and overshoot it. The check after the write reports the mismatch, but the extra
-    partitions stay. The follow-up is a server-side expected count (grow to N) on Iggy's
-    `create_partitions`.
+  - The lock is per gateway process. With the coordinator log, only the controller adds
+    partitions. It makes sure of its place again after the topic read, right before its first
+    write, within 5 s. A new controller answers `NOT_CONTROLLER` (41) for its first 25 s, which is
+    those 5 s and the 20 s above. So both never add to the same count.
+  - **Known limitation:** several gateways without the coordinator log, or Iggy clients calling
+    `create_partitions` directly, can still both add to the same count and overshoot it. So can a
+    write that Iggy applies more than 20 s after it started. The check after the write reports the
+    mismatch, but the extra partitions stay. The follow-up is a server-side expected count (grow
+    to N) on Iggy's `create_partitions`.
   - `validate_only` runs every check, including the topic read and the fixed partition count
     check, and skips only the write.
   - A manual `assignments` list must hold one entry per new partition, each naming this
@@ -487,12 +492,15 @@ below it are still open for the issues that build on top of it.
       flexible all-topics Metadata requests while preserving strict bounds validation and
       exhaustive decoding everywhere else.
 - [x] Real ListOffsets ([#3537](https://github.com/apache/iggy/issues/3537)): with
-      `IGGY_KAFKA_BRIDGE_ENABLED=true`, `LATEST` answers from `IggyBridge::partition_probes` and
-      `EARLIEST` answers `0`. A timestamp answers the first record Iggy appended at or after it,
-      and `MAX_TIMESTAMP` (v7) the last record ([#4516](https://github.com/apache/iggy/issues/4516));
-      `BRIDGE_MAPPING.md` has the difference from Kafka on `CreateTime` topics.
-      `src/protocol/handlers/list_offsets.rs`, `tests/list_offsets_real_bridge_tests.rs`. With the
-      bridge off, the stub from #3421 answers `NOT_LEADER_OR_FOLLOWER` (6) as before.
+      `IGGY_KAFKA_BRIDGE_ENABLED=true`, `LATEST` answers from `IggyBridge::partition_probes` and from
+      the node that takes the partition's writes (`IggyBridge::partition_end`). A partition that
+      reads as empty gets one read of offset 0, because its only record can be expired
+      (`IggyBridge::written_end`). `EARLIEST` answers `0`. A timestamp answers the first record Iggy
+      appended at or after it, and `MAX_TIMESTAMP` (v7) the last record
+      ([#4516](https://github.com/apache/iggy/issues/4516)); `BRIDGE_MAPPING.md` has the difference
+      from Kafka on `CreateTime` topics. `src/protocol/handlers/list_offsets.rs`,
+      `tests/list_offsets_real_bridge_tests.rs`. With the bridge off, the stub from #3421 answers
+      `NOT_LEADER_OR_FOLLOWER` (6) as before.
   - `EARLIEST = 0` is real *only* for a partition this bridge has never had retention trim: Iggy
     tracks no rolling low-watermark distinct from partition creation, so once a partition is
     old enough for retention to purge its first segment, `0` names a log-start offset that no
@@ -500,22 +508,21 @@ below it are still open for the issues that build on top of it.
     fixable client-side; needs the bridge to expose a real start offset. Fetch at an offset in
     that hole reads from the oldest kept message, so the consumer skips the gap. If none is kept,
     Fetch serves no records until the next write.
-  - Bridge fan-out is bounded independently of `bounds_guard`'s `MAX_REQUEST_ELEMENTS` (4,096,
-    still a pre-decode ceiling, not a usability one): topic entries sharing a name are deduped to
-    one topic probe before any bridge work starts, and every topic gets that probe whatever its
-    partitions ask for. Repeated (topic, partition, timestamp) entries share one record lookup.
-    A request naming more than 100 distinct topics
-    resolves the first 100 and answers the rest `REQUEST_TIMED_OUT` (retriable) with no bridge call
-    at all, so a client that retries only its still-erroring topics narrows below the cap on its
-    own. The whole request's aggregate bridge work runs under one 20s wall-clock deadline
-    (`ListOffsets` carries no `timeout_ms` field in any version this gateway supports, so this is a
-    fixed ceiling, not a client-honored one), applied per topic rather than once around the whole
-    batch: a topic already resolved when the deadline arrives keeps its real answer, and the
-    not-yet-started topics answer `REQUEST_TIMED_OUT`. The record lookups by time run up to 8 at
-    once, each with the time of a Fetch poll. They start only in the first 2 s, and the request
-    waits no longer for them. One with no answer by then answers `REQUEST_TIMED_OUT`, so stalled
-    partitions leave time for the rest. A partition that stalls answers `NOT_LEADER_OR_FOLLOWER`
-    with no lookup, as in Fetch.
+  - Bridge fan-out is bounded independently of `bounds_guard`'s `MAX_REQUEST_ELEMENTS` (4,096, still
+    a pre-decode ceiling, not a usability one): topic entries sharing a name are deduped to one
+    topic probe before any bridge work starts, and every topic gets that probe whatever its
+    partitions ask for. Repeated (topic, partition, timestamp) entries share one lookup. A request
+    naming more than 100 distinct topics resolves the first 100 and answers the rest
+    `REQUEST_TIMED_OUT` (retriable) with no bridge call at all, so a client that retries only its
+    still-erroring topics narrows below the cap on its own. The whole request's aggregate bridge
+    work runs under one 20s wall-clock deadline (`ListOffsets` carries no `timeout_ms` field in any
+    version this gateway supports, so this is a fixed ceiling, not a client-honored one), applied
+    per topic rather than once around the whole batch: a topic already resolved when the deadline
+    arrives keeps its real answer, and the not-yet-started topics answer `REQUEST_TIMED_OUT`. The
+    lookups by time and those of `LATEST` run up to 8 at once, each with the time of a Fetch poll.
+    They start only in the first 2 s, and the request waits no longer for them. One with no answer
+    by then answers `REQUEST_TIMED_OUT`, so stalled partitions leave time for the rest. A partition
+    that stalls answers `NOT_LEADER_OR_FOLLOWER` with no lookup, as in Fetch.
 - [x] Fetch → `poll_messages` ([#3536](https://github.com/apache/iggy/issues/3536)): with
       `IGGY_KAFKA_BRIDGE_ENABLED=true`, shared topic probes, paged polls per partition with
       records, and a wait of up to `max_wait_ms` (max 18 s) when there are none. Only codes the

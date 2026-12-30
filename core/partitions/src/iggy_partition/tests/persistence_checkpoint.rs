@@ -49,6 +49,7 @@ async fn given_message_less_donor_restarted_after_checkpoint_when_persistent_rep
     .await;
     // A view change makes the restarted replica the primary.
     donor.consensus.set_view(1);
+    donor.consensus.mark_superblock_durable(1, 0);
     let offer = donor.state_transfer_offer(&config).await.unwrap();
     let receiver_directory = tempfile::tempdir().unwrap();
     let (receiver_config, mut receiver) =
@@ -626,7 +627,7 @@ async fn given_retention_waiting_for_checkpoint_when_it_finishes_should_resume_w
 
     partition.remove_sealed_segments_up_to(0).await;
     settle_partition_io(&mut partition, &config).await;
-    assert_eq!(partition.maintenance.retention, Some(0));
+    assert_eq!(partition.maintenance.retention.through(), Some(0));
     assert_eq!(partition.log.segments().len(), 2);
     partition.checkpoint_persistence(&config).await;
     settle_partition_io(&mut partition, &config).await;
@@ -637,7 +638,7 @@ async fn given_retention_waiting_for_checkpoint_when_it_finishes_should_resume_w
     assert!(partition.fatal().is_none());
     assert_eq!(partition.log.segments().len(), 1);
     assert_eq!(partition.log.segments()[0].start_offset, 1);
-    assert_eq!(partition.maintenance.retention, None);
+    assert_eq!(partition.maintenance.retention.through(), None);
 }
 
 /// A due checkpoint starts at `commit_min`, so until it is pending a

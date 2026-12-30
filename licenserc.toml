@@ -121,6 +121,7 @@ extensions = [
     "bazel",
     "bzl",
     "conf",
+    "d2",
     "feature",
     "http",
     "properties",

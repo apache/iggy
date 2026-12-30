@@ -312,8 +312,10 @@ where
     /// Drop what this shard keeps of the partition of `namespace` beside the
     /// partition itself.
     fn forget_removed_partition(&self, namespace: IggyNamespace) {
+        self.drop_transfers_for(namespace.inner());
         self.forget_parked_votes(namespace.inner());
         self.forget_link_holds(namespace);
+        self.forget_geo_positions_partition(namespace);
     }
 
     /// Stage an eviction pass for `namespace` on this shard's pump. A refused
@@ -340,7 +342,12 @@ where
     /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
     /// pump: delete sealed segments up to `up_to_offset`. The reconciler calls
     /// this after observing a committed delete watermark for an owned partition.
-    pub fn request_truncate_partition(&self, namespace: IggyNamespace, up_to_offset: u64) {
+    pub fn request_truncate_partition(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        up_to_offset: u64,
+    ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
         };
@@ -349,6 +356,7 @@ where
         let _: Option<()> = sender
             .try_send(ShardFrame::lifecycle(LifecycleFrame::TruncatePartition {
                 namespace,
+                created_revision,
                 up_to_offset,
             }))
             .ok();
@@ -457,14 +465,16 @@ where
                 ReconcileOp::ConfirmRemove { namespace } => {
                     // Tombstone bit set + shards_table row removed synchronously
                     // before this op was enqueued -- by the reconciler on a real
-                    // delete, by `fence_partition_for_rebuild` when a partition
-                    // is retired for rebuild -- so no in-flight frame can reach
+                    // delete or before it loads the copy again, by
+                    // `fence_partition_for_rebuild` when a partition is retired
+                    // for rebuild -- so no in-flight frame can reach
                     // the partition between `remove` and the drop here. On the
                     // delete path teardown already unlinked the on-disk hierarchy
                     // via `delete_partitions_from_disk`, so the partition drops
                     // inline: its compio file handles close through io_uring
                     // without blocking, and no fsync is wanted on data that is
-                    // already gone.
+                    // already gone. A copy that is loaded again needs none
+                    // either, because the load syncs the log that it keeps.
                     self.forget_removed_partition(namespace);
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);

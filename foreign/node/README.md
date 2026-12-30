@@ -51,17 +51,19 @@ Codes absent from the SDK command table use `Operation::NonReplicated` and
 carry the command code in the request header's reserved field. The server
 remains authoritative for classifying or rejecting extension commands.
 
-Sends always carry an explicit partition id. The client resolves
-`Partitioning.Balanced` round-robin and `Partitioning.MessageKey` as XXH32
-(seed 0) of the key modulo the topic's partition count, as the Rust SDK does.
-The count is cached per topic. The client reads it again after a refused send,
-and after the client deletes a stream or a topic or creates or deletes
-partitions. A raw `SendMessages` command without an explicit partition id
-fails with error code 5 before the client sends it.
+Sends always carry an explicit partition ID. The client resolves `Partitioning.Balanced` round-robin and `Partitioning.MessageKey` as XXH32 (seed 0) of the key modulo the topic's partition count. A raw `SendMessages` command without an explicit partition ID fails with error code 5 before the client sends it.
+
+After 30 seconds, the next send refreshes the count in the background. A slow or failed refresh leaves the cached count available. The client ignores older metadata from lagging replicas. Concurrent sends for a topic share a lookup within the same sign-in.
+
+After a session reset, a refused send or a local change to a stream, topic or partition, the next computed send waits for a new count. Errors 87 and 3007 trigger one retry with a newly computed partition. An explicit partition ID stays fixed.
 
 `sendBinaryRequestToReplica(code, payload, replica)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns, and `sendCommand` takes the same id as the `replica` option.
 
-Each node answers non-replicated commands such as `GetStats` from its own state, so this reads the state of that node. Replicated commands, polls, fetches, consumer-offset reads and session-control codes fail with error code 3 before anything is sent. An id that cluster metadata does not name fails with error code 6. An unreachable node is retried until the request deadline, and a `NotPrimary` (89) reply is returned rather than sent to another node.
+Each node answers non-replicated commands such as `GetStats` from its own state, so this reads the state of that node.
+Replicated commands, polls, fetches, consumer-offset reads and session-control codes fail with error code 3 before anything is sent.
+An id that cluster metadata does not name fails with error code 6.
+An unreachable node is retried until the request deadline, except when its link cannot restart (reconnection or heartbeats disabled) and the refreshed roster still names that replica, in which case the call fails early with `ReconnectExhaustedError`.
+A `NotPrimary` (89) reply is returned rather than sent to another node.
 
 Partition commands carry a context containing the partition incarnation, owner
 generation and metadata operation. Pass the context of an earlier poll reply to
@@ -77,10 +79,11 @@ partition, but a target carries no metadata operation.
 Non-admission retries and uncertain-operation replay
 preserve the first captured context, request identity and payload. Route refreshes
 change the destination. Lifecycle error 88 retries with a fresh ID and the same
-context. A send without caller-supplied context, or with one that is all zero,
-captures the route context and can refresh history once after error 87. Other
-explicit contexts return that error. A new call can capture newer metadata
-progress.
+context. A raw or explicit-partition send without caller-supplied context, or with one
+that is all zero, captures the route context and can refresh history once after
+error 87. Computed `Balanced` and `MessageKey` sends drop the cached partition
+count on error 87 and compute their partition again. Other explicit contexts
+return that error. A new call can capture newer metadata progress.
 
 The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
 
@@ -100,8 +103,10 @@ error 58. Only a "not found" reply from the metadata primary is final. A leader
 change can make the client's view of the metadata primary out of date. If the
 client believes that the replica that replied is the metadata primary, it reads
 the cluster roster from that replica. If the client has no link to the metadata
-primary, it also reads that roster. If that roster names this replica as the
-metadata primary, the reply is final.
+primary, it also reads that roster. If that roster still names this replica as
+the metadata primary and another connected replica exists, the client reads that
+second replica's roster without installing it and treats the reply as final only
+when it names the same leader.
 
 VSR authentication translates password and personal-access-token login into the
 Register handshake. Replacement links bind the existing session. Confirmed
@@ -112,6 +117,8 @@ outcome of a mutation that the client already wrote. That call ends with
 the server keeps the session. The client binds the same session on a new link,
 as after any lost link, so retained operations and group membership stay.
 Explicit relogin logs out the previous session first.
+
+**Breaking change** The `RawClient` event `sessionReset` has been replaced by `session`. Update listeners to accept a `SessionChange` payload with `state` and `signedIn`. To handle resets only, ignore `state === 'active'`. On `active`, `signedIn` is always true. On other events it tells you whether a signed-in session ended. Read `sessionState` for the current state and `canAuthenticate` to check whether the client is signed in, is signing in or has credentials to sign in again.
 
 The client signs in by itself as the last sign-in of the caller, or with the
 configured `credentials` while the caller never signed in. After a logout, or
@@ -127,14 +134,17 @@ status 40, and its `cause` holds the refusal. A call whose deadline ends while
 it waits for a session fails with status 58. So does a call that replicas refuse with 89 until its deadline.
 
 `client.disconnect()` closes every link and ends the session, and keeps the
-client, as `disconnect` of the Rust SDK does. A sign-in that still runs fails
+client, as `disconnect` of the Rust SDK does. Open readers pause their
+background reads, syncs and automatic stores until the caller signs in again or
+starts a new `next()`, `commit()` or `seek()`. A sign-in that still runs fails
 with status 40. No later session can replay a write, so a write with an unknown
 outcome leaves the client: `resolveOperation` fails, and its lane is free. A
 committing read with an unknown outcome blocks its partition until
 `abandonOperation`. The next call signs in again as the last sign-in of the
 caller, unless the disconnect ended that sign-in. `client.connect()` dials the
 configured endpoint at once and does not sign in. The next sign-in uses that
-link. `destroy()` ends the client instead.
+link. `destroy()` ends the client instead, and ends every open reader, consumer
+and geo consumer with a final error.
 
 A reply with status 30 (`StaleClient`) says that the server no longer attaches
 the link to the session. This happens, for example, after the user was deleted
@@ -295,7 +305,9 @@ try {
   SDK.
 - `next()` returns one batch of one partition, never empty. A `ReadError`
   names the partition of an error, or none for an error of the whole reader,
-  and the reader retries by itself. Error 87 stops a partition until `seek`
+  and the reader retries by itself. While the client is logged out, error 40 is
+  queued at most one at a time as an error of the whole reader. Error 87 stops a
+  partition until `seek`
   when its position is tied to the history of an earlier read, and so do error
   80, error 96 (the object store refuses a read of tiered data for good, so
   the reader never sends it again) and a refusal other than 5009 that six
@@ -304,7 +316,8 @@ try {
   `stopsPartition`, and that of an 87 or a refusal stop also sets `resumable`:
   a `seek` to Next reads the partition again after its stored offset. When
   `close()` starts, a `next()` that waits fails at once because the reader is
-  closed.
+  closed. When the client is destroyed, `next()` rejects with a final error and
+  stops background work.
 - For a message that does not decode, `ReadError` carries `skip`, `offset` and
   `record`, the record as the reply carried it: its 48-byte frame header,
   payload and user headers, so the message can be kept or inspected. When the
@@ -351,43 +364,42 @@ try {
   stored offset. A Next start before the first read, a timestamp and Last are
   such positions. So is a start that applies because the server held no
   offset. A `seek` of a partition that delivered no message looks it up too.
-  After a write with an unknown outcome, a Next position reads on from
-  that offset. Until a later read returns messages, `close()` restores that
+  After a write with an unknown outcome, a Next position reads by offset until
+  a batch arrives so a backward seek cannot replay older messages, and catches
+  up if a forward seek moved the stored offset ahead. Until a later read
+  returns messages, `close()` restores that
   offset, or deletes the stored offset when the server held none. If an
   earlier read stored messages that nobody took, `close()` moves the offset
-  back before that read instead. Every other `seek` stores and deletes nothing. A `seek` after `close()`
-  fails.
+  back before that read instead. A `seek` to `PollingStrategy.Last` under
+  `CommitPolicy.OnRead` stores nothing and reads by offset through the end of
+  the sought range before switching back to Next. Every other `seek` stores and
+  deletes nothing. A `seek` after `close()` fails.
 - `start` sets where a partition without a position starts, Next by default.
   With `CommitPolicy.OnRead` it applies only to a partition without a stored
   offset. A partition with one resumes after it, also after a new assignment.
   A Last start reads the last `count` messages. With `CommitPolicy.OnRead`, a
   read that stores nothing first finds the offset of a timestamp or Last
   position. Then `close()` can move the offset back before it.
-- A refusal 5009 is not a leave. After a 5009 on a read of a group partition,
-  the partition keeps its position, its queued batches and what `close()`
-  needs to move its offset back. It reads again without an owner, and the
-  reader asks for a refresh of the assignment. Only a leave that a refresh
-  shows drops that state. So a 5009 never stops the partition. When the
-  server serves the partition again, a catch-up after a lost read goes on. The
-  wait before the next read starts at the retry interval and doubles after
-  each 5009 in a row. Each sixth 5009 in a row gives one `ReadError`, and then
-  the count and the wait start again. A read that succeeds, a `seek` or a
-  session change also starts them again.
+- After a session change or a 5009 ownership refusal, a group reader refreshes its assignment and checks the stored offset. If the offset still matches, the reader keeps its position and queued batches. If another member moved the offset, `Manual` and `Auto` discard stale checkpoints and batches and restart at `start`, just as on a new assignment. With `First` this can replay the entire partition. With `Next` they resume after the stored offset.
+- With `OnRead`, if another member advanced the offset, the reader still delivers batches that the server already committed for it. It reports any gap it could not recover and resumes after the new stored offset. Closing the reader cannot rewind that earlier assignment. A backward move or deletion discards the old batches.
+- A 5009 triggers a retry without stopping the partition. The wait starts at the retry interval and doubles after each consecutive 5009. Every sixth refusal raises a `ReadError` and resets the count and wait. A successful read, a `seek` or a session change also resets them.
 - If an offset store or delete of a partition that is still assigned gets 5009,
-  a read without a commit finds the installed owner. Then the write goes once
-  more under that owner. A transient refusal of that read repeats it after the
-  retry interval. If that read stops, the write fails with its refusal. The
-  read for a write of `close({ signal })` stops 10 s after the close starts.
-  If `signal` of the first call aborts earlier, the read stops at that abort.
-  Each later write of the close then goes once without that read, and the
-  close still leaves the group. During an outage `close()` can take about one
-  30 s operation budget of the client for each partition with a pending
-  store. A second `close()` call waits for the first one, and its signal does
-  not stop the close. The read for
-  `commit(checkpoint, { signal })` stops after `signal` aborts or `close()`
-  starts. The read for a seek or an automatic store stops after `close()`
-  starts. After such a stop, a reply to that read does not send the write
-  again. The reader logs a failed automatic store with the `iggy:client`
+  a read without a commit finds the installed owner. If the partition stays on
+  the same assignment and generation and another member did not move the stored
+  offset, the write goes once more under that owner. A transient refusal of that
+  read repeats it after the retry interval. If that read stops, the write fails
+  with its refusal. The read for a write of `close({ signal })` stops 10 s after
+  the close starts. If `signal` of the first call aborts earlier, the read stops
+  at that abort. Each later write of the close then goes once without that read,
+  and the close still leaves the group. During an outage `close()` can take
+  about one 30 s operation budget of the client for each partition with a
+  pending store. A second `close()` call waits for the first one, and its signal
+  does not stop the close. Calling `commit()` on a closed reader fails at once,
+  and `close()` waits for running `commit()` calls before leaving the group. The
+  read for `commit(checkpoint, { signal })` stops after `signal` aborts or
+  `close()` starts. The read for a seek or an automatic store stops after
+  `close()` starts. After such a stop, a reply to that read does not send the
+  write again. The reader logs a failed automatic store with the `iggy:client`
   debug logger.
 - With `CommitPolicy.Auto({ interval, every, after })` the reader counts each
   batch when `next()` returns it (`CommitAfter.Delivery`), at the next `next()`
@@ -471,7 +483,11 @@ await consumer.shutdown();
   its `ReadError` too. The reader reads on after that range, so a new
   iteration hands over the messages after it.
 - `toReadable()` takes the next message only when its own reader asks for it,
-  and destroying it shuts the consumer down.
+  counts a pushed message as delivered only once the application reads it out of
+  the stream buffer, and destroying it shuts the consumer down. If shutdown
+  fails, the stream emits that failure unless the application already passed a
+  non-early-end error (Node's `ABORT_ERR` or `ERR_STREAM_PREMATURE_CLOSE` from
+  `break` or `pipeline` yields to the shutdown failure).
 
 ### Geo consumers
 
@@ -567,7 +583,14 @@ Later progress polls, fetches, stores and deletes fail with `LaneBlockedError` c
 Valid partial replies preserve healthy sections. An uncertain section carries
 `status: 14010` and `progressError`. Record decode failures keep their existing
 rewind behavior. Raw replies keep their wire bytes, so raw callers inspect section
-statuses and obtain the recovery ID from a later blocked-target call. A partition
+statuses and obtain the recovery ID from a later blocked-target call. If an
+explicit login or logout overtakes a committing fetch whose reply still arrives,
+the reply is not returned across the session change: when any section is
+uncertain, `FetchProgressUncertainError` (14010, with `FetchSessionChangedError`
+as its `cause`) replaces the whole reply and only the uncertain partitions stay
+blocked on their lanes; when no section is uncertain, the call rejects with
+`FetchSessionChangedError` (code 40, carrying any committed partition IDs in
+`partitions`) without blocking any lane. A partition
 reader delivers healthy sections and abandons the lost reads of its own committing
 fetches, so the next read finds what they stored and its streams and consumers go
 on. Creating a new independent client does not inherit that client's blocks.
@@ -599,8 +622,14 @@ With server 0.10.1-edge.2, a password change keeps the binary session that submi
 
 The client pings every `heartbeatInterval` milliseconds, 5000 by default, which
 keeps an idle session alive when the server's `[heartbeat]` eviction is enabled.
-`heartbeatInterval` also accepts a duration expression such as `"10s"` or
-`"1h 30m"`, like the Rust SDK.
+While heartbeats are enabled, the client also checks on each heartbeat tick
+whether a replica link has received no bytes for 30 s and closes it so
+half-open connections fail over to a healthy link; silence detection therefore
+follows `heartbeatInterval`. Setting `heartbeatInterval` to `0` disables both
+pings and this silence check. In a configuration object pass a number of
+milliseconds such as `heartbeatInterval: 10000`; duration expressions such as
+`heartbeat_interval=10s` or `1h 30m` are accepted in connection strings, like
+the Rust SDK.
 With the default heartbeat settings, a client that sends nothing for 36 s
 (1.2 x the 30 s interval) stops renewing its session, and the server ends the
 session about 36 s later. The verifier checks once per interval and also evicts
@@ -619,23 +648,29 @@ the request was sent and no replica refused it, it fails with status 58.
 `destroy()` and logout stop the restarts.
 
 When every link used its budget, a request fails with `NotConnectedError` and
-does not wait for its deadline. When no endpoint accepts a dial before its retry
-budget or its deadline ends, a sign-in also fails with `NotConnectedError`, and
-its `cause` holds the last dial error. In both cases a later call can succeed,
-because the heartbeat restarts the links and each sign-in dials again. If
-reconnection or heartbeats are disabled, nothing restarts a link that used its
-budget, so the request fails with a plain `Error` instead.
+does not wait for its deadline. When a target replica used its budget and
+nothing restarts it (reconnection or heartbeats disabled), a call to that
+replica or a partition whose forced route lookup still names it fails early
+instead of waiting for its deadline. When no endpoint accepts a dial before its
+retry budget or its deadline ends, a sign-in also fails with
+`NotConnectedError`, and its `cause` holds the last dial error. In both cases a
+later call can succeed, because the heartbeat restarts the links and each
+sign-in dials again. If reconnection or heartbeats are disabled, nothing
+restarts a link that used its budget, so the request fails with a plain `Error`
+instead.
 
 **Breaking change:** `singleConsumerStream` and `groupConsumerStream` are
 adapters over a partition reader, each on a client of its own, and hand over
 batches with messages only, never an empty one. `pollOptions` sets `maxWait`,
 `minCount` and `maxBytes` of each read, and a read waits up to 5 s by default.
 `requestTimeout` is not used: a read gives up 10 s after its `maxWait`. With
-`autocommit`, which is the default, the reader commits on read, and the stream
-reads only when its consumer asks for another batch, so the server never stores
-a batch that waits in the stream buffer. Without `autocommit` the stream reads
-ahead. `endOnLastOffset` ends the stream once the last read of every partition
-found no message.
+`autocommit`, which is the default, the reader commits on read and the stream
+reads only when its consumer asks for another batch, so `OnRead` still commits
+each fetched batch on the server before the application consumes it. On close
+the stream rewinds unread batches, but if that rewind fails the stored offset
+can remain ahead of the last consumed message. Without `autocommit` the stream
+reads ahead. `endOnLastOffset` ends the stream once the last read of every
+partition found no message.
 
 When a read fails with status 30, 40, 57, 58, 89 or 90, after a deadline, after
 unknown progress, after `NotConnectedError` and after `ConnectionClosedError`,
@@ -655,9 +690,16 @@ error. If no endpoint accepts a dial before the retry budget or the 30 second
 sign-in deadline ends, the error is `NotConnectedError`. When a stream closes,
 it closes its reader, which waits for a read that commits, moves the offsets of
 the batches that nobody read back and leaves the group, then destroys its
-client. A batch still in the stream buffer counts as unread. If the client of
-a destroyed stream has no session, the stream destroys the client at once, and
-it never keeps the client longer than 5 seconds for the close.
+client. A batch still in the stream buffer counts as unread. **Breaking
+change:** if an offset store or rewind fails on `destroy()` (including closing
+without a session or timing out before rewinding offsets), the stream now emits
+that error on `'error'` before `'close'` instead of swallowing it (keeping a
+real application error first, while a refused group leave stays silent), so
+attach an `'error'` listener before destroying the stream. If
+the client of a destroyed stream has no session and either cannot sign in again
+or has no pending rewind, the stream destroys the client at once; when an
+automatic sign-in can complete a pending rewind, it waits within the same 5 s
+close limit and aborts owner probes shortly before that limit.
 
 `sendBinaryRequest(code, payload)` sends an arbitrary command code. Known replicated commands use their registered operation, while unknown codes reach the server as non-replicated requests and are rejected by servers that do not register them.
 
@@ -690,6 +732,41 @@ const client = new Client({
 
 const stats = await client.system.getStats();
 ```
+
+### Connection events
+
+`Client` and `SingleClient` report their connection lifecycle through Node.js-style `on`, `once`,
+`off` and `removeListener` methods. Each method returns the client, so calls
+can be chained. Listeners receive the client as `this`. These four methods do not implement the
+full Node.js `EventEmitter` interface. `SimpleClient` wraps an arbitrary raw client and does not expose these methods.
+
+```ts
+client
+  .on("connecting", () => console.log("dialing the server"))
+  .once("connected", () => console.log("connected"))
+  .on("error", (error) => console.error("connection error", error))
+  .on("end", () => console.log("client destroyed"));
+```
+
+- `connecting` fires when dialing starts. Failed retries share that event
+  until a connection succeeds, including retries from later commands.
+  A subsequent dial starts a new phase. All links share this state and the
+  client's listeners; an event does not identify a replica. The client
+  dials lazily on its first command and announces the phase on the next tick.
+  Attach listeners before issuing commands or awaiting them to receive it.
+- `connected` fires when each socket is ready: TCP connected, or the TLS
+  handshake done. On the initial connection it fires before the client logs
+  in. A signed-in client also emits it when a replica socket reconnects.
+- `error` receives each error the connection reports, for example a refused
+  dial. Failed commands reject separately and can wrap the connection error
+  in `cause`, for example a refused login. Without an `error` listener,
+  the diagnostic event does not throw.
+- `end` fires once, after `destroy()` closes every link, and no lifecycle event
+  follows it. Destruction cancels requests immediately; `await client.destroy()`
+  resolves after `end`. Repeated calls share that completion.
+
+The low-level `getRawClient()` keeps a synchronous `destroy()` method.
+Listen for its `end` event to wait for socket closure.
 
 ### Connection strings
 

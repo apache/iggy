@@ -176,6 +176,38 @@ async fn given_a_link_out_of_the_data_directory_when_opening_should_refuse_it() 
 }
 
 #[compio::test]
+async fn given_projected_file_names_when_checking_the_layout_should_leave_the_overlay_unchanged() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    let file = root.join("file");
+    let link = root.join("link");
+    let missing = root.join("missing");
+    std::fs::write(&file, b"retained").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let storage = ReadOnlyStorage::new(root).unwrap();
+    let _through_link = storage.open(&link, OpenMode::Read).await.unwrap();
+    assert_eq!(
+        storage.check_file_or_absent(&link).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        storage.check_file_or_absent(root).unwrap_err().kind(),
+        io::ErrorKind::IsADirectory
+    );
+    storage.check_file_or_absent(&missing).unwrap();
+    storage.check_file_or_absent(&file).unwrap();
+    let projected = root.join("projected");
+    storage.hard_link(&file, &projected).await.unwrap();
+    storage.remove_file(&file).await.unwrap();
+    let changes = storage.planned_changes();
+    storage.check_file_or_absent(&projected).unwrap();
+    storage.check_file_or_absent(&file).unwrap();
+    assert_eq!(storage.planned_changes(), changes);
+    assert!(!projected.exists());
+    assert_eq!(std::fs::read(file).unwrap(), b"retained");
+}
+
+#[compio::test]
 async fn given_changes_through_the_storage_when_reading_back_should_see_them_and_leave_the_disk_unchanged()
  {
     let directory = tempdir().expect("temporary directory");
@@ -304,6 +336,145 @@ async fn given_a_name_republished_through_another_link_when_listing_changes_shou
 
     assert_eq!(storage.planned_changes(), []);
     assert_eq!(every_file(root), before);
+}
+
+#[compio::test]
+async fn given_disk_names_when_comparing_identity_should_match_disk_storage() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    let retained = root.join("retained");
+    let public = root.join("0.log");
+    let copy = root.join("copy");
+    let missing = root.join("missing");
+    let symlink = root.join("symlink");
+    let dangling = root.join("dangling");
+    let looped = root.join("loop");
+    std::fs::write(&retained, b"segment").unwrap();
+    std::fs::hard_link(&retained, &public).unwrap();
+    std::fs::write(&copy, b"segment").unwrap();
+    std::os::unix::fs::symlink(&retained, &symlink).unwrap();
+    std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+    std::os::unix::fs::symlink(&looped, &looped).unwrap();
+
+    let disk = DiskStorage::default();
+    let storage = ReadOnlyStorage::new(root).unwrap();
+    let cases: [(&Path, &Path, bool); 9] = [
+        (&retained, &public, true),
+        (&retained, &copy, false),
+        (&retained, &missing, false),
+        (&missing, &missing, false),
+        (&symlink, &retained, false),
+        (&symlink, &symlink, false),
+        (&dangling, &dangling, false),
+        (&looped, &looped, false),
+        (root, root, false),
+    ];
+    for (left, right, same) in cases {
+        assert_eq!(disk.same_file(left, right).await.unwrap(), same);
+        assert_eq!(storage.same_file(left, right).await.unwrap(), same);
+        assert_eq!(storage.same_file(right, left).await.unwrap(), same);
+    }
+    let _alias = storage.open(&symlink, OpenMode::Read).await.unwrap();
+    assert!(!storage.same_file(&symlink, &retained).await.unwrap());
+    assert!(storage.same_file(&retained, &public).await.unwrap());
+    assert_eq!(storage.planned_changes(), []);
+    storage.remove_file(&symlink).await.unwrap();
+    storage.hard_link(&retained, &symlink).await.unwrap();
+    assert!(storage.same_file(&symlink, &retained).await.unwrap());
+    assert!(!disk.same_file(&symlink, &retained).await.unwrap());
+}
+
+#[compio::test]
+async fn given_projected_publication_when_comparing_identity_should_use_current_links() {
+    let directory = tempdir().unwrap();
+    let root = directory.path();
+    let retained = root.join("retained");
+    let public = root.join("0.log");
+    let copy = root.join("copy");
+    let staging = root.join("staging");
+    let fresh = root.join("fresh");
+    let fresh_alias = root.join("fresh-alias");
+    let tree = root.join("tree");
+    let leaf = tree.join("leaf");
+    std::fs::write(&retained, b"segment").unwrap();
+    std::fs::hard_link(&retained, &public).unwrap();
+    std::fs::write(&copy, b"segment").unwrap();
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::hard_link(&retained, &leaf).unwrap();
+    let before = every_file(root);
+
+    let storage = ReadOnlyStorage::new(root).unwrap();
+    storage.remove_file(&public).await.unwrap();
+    assert!(!storage.same_file(&public, &retained).await.unwrap());
+    assert!(!storage.same_file(&public, &public).await.unwrap());
+
+    storage.hard_link(&copy, &public).await.unwrap();
+    assert!(storage.same_file(&public, &copy).await.unwrap());
+    assert!(!storage.same_file(&public, &retained).await.unwrap());
+
+    storage.hard_link(&retained, &staging).await.unwrap();
+    storage.rename(&staging, &public).await.unwrap();
+    assert!(storage.same_file(&public, &retained).await.unwrap());
+    assert!(!storage.same_file(&public, &copy).await.unwrap());
+    assert!(!storage.same_file(&public, &staging).await.unwrap());
+
+    let _fresh = storage.open(&fresh, OpenMode::Create).await.unwrap();
+    let _new_public = storage.open(&staging, OpenMode::Create).await.unwrap();
+    storage.hard_link(&fresh, &fresh_alias).await.unwrap();
+    assert!(storage.same_file(&fresh, &fresh_alias).await.unwrap());
+    assert!(!storage.same_file(&fresh, &staging).await.unwrap());
+    assert!(!storage.same_file(&fresh, &retained).await.unwrap());
+    storage.rename(&staging, &fresh).await.unwrap();
+    assert!(!storage.same_file(&fresh, &fresh_alias).await.unwrap());
+    assert!(storage.same_file(&fresh_alias, &fresh_alias).await.unwrap());
+
+    storage.remove_tree(&tree).await.unwrap();
+    assert!(!storage.same_file(&leaf, &retained).await.unwrap());
+    storage.create_directories(&tree).await.unwrap();
+    assert!(!storage.same_file(&leaf, &retained).await.unwrap());
+    storage.remove_tree(&tree).await.unwrap();
+    storage.rename(&fresh, &tree).await.unwrap();
+    assert_eq!(
+        storage
+            .same_file(&leaf, &retained)
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+
+    assert_eq!(every_file(root), before);
+    let disk = DiskStorage::default();
+    assert!(disk.same_file(&retained, &public).await.unwrap());
+    assert!(!disk.same_file(&copy, &public).await.unwrap());
+}
+
+#[compio::test]
+async fn given_paths_outside_the_root_when_comparing_identity_should_refuse_either_path() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("data");
+    let outside = directory.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("foreign"), b"foreign").unwrap();
+    std::os::unix::fs::symlink(outside.join("foreign"), root.join("link")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+    let storage = ReadOnlyStorage::new(&root).unwrap();
+    let missing = root.join("missing");
+
+    for escaped in [
+        root.join("../outside/foreign"),
+        root.join("link"),
+        root.join("escape/foreign"),
+        root.join("escape/missing"),
+    ] {
+        for (left, right) in [(&escaped, &missing), (&missing, &escaped)] {
+            assert_eq!(
+                storage.same_file(left, right).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
 }
 
 /// Every directory and file under `directory`, each file with its bytes.
@@ -505,4 +676,20 @@ async fn given_a_directory_when_renaming_a_file_over_it_should_leave_the_overlay
     );
     assert!(storage.exists(&source).await.unwrap());
     assert!(storage.entries(&target).await.unwrap().is_empty());
+}
+
+#[compio::test]
+async fn given_an_existing_file_when_opened_create_new_write_only_should_refuse_and_keep_bytes() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("scratch.tmp");
+    std::fs::write(&path, b"existing").unwrap();
+    let storage = ReadOnlyStorage::new(directory.path()).unwrap();
+
+    let Err(error) = storage.open(&path, OpenMode::CreateNewWriteOnly).await else {
+        panic!("O_EXCL must refuse an existing path");
+    };
+
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    let file = storage.open(&path, OpenMode::Read).await.unwrap();
+    assert_eq!(file.read(0, 8).await.unwrap(), b"existing");
 }

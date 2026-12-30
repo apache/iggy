@@ -23,6 +23,7 @@ use super::metadata_membership::{
 };
 use super::replication_factor::root_client;
 use iggy::prelude::*;
+use iggy_binary_protocol::namespace::METADATA_GROUP;
 use integration::harness::{TestBinary, TestHarness};
 use integration::iggy_harness;
 use std::collections::BTreeSet;
@@ -465,6 +466,71 @@ async fn given_a_voter_stopped_for_good_when_replacing_it_with_a_bound_spare_sho
         .await;
         expect_messages(&reader, &stream, &topic, partition_id, total).await;
     }
+}
+
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "placement-operations-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_restarted_spare_when_replacing_a_stopped_voter_should_name_it_and_complete_once_it_returns(
+    harness: &mut TestHarness,
+) {
+    const REPLACEMENT: u8 = 3;
+    let primary = metadata_primary(harness, &STATIC_NODES).await;
+    let down = if primary == 2 { 1 } else { 2 };
+    let client = logged_in(harness, usize::from(primary)).await;
+    bind_learner(harness, &client, REPLACEMENT).await;
+    harness
+        .restart_node(usize::from(REPLACEMENT))
+        .expect("restart the spare on its disk");
+    harness
+        .stop_node(usize::from(down))
+        .expect("stop one voter");
+
+    let started = start_operation(&client, |request_id, expected_revision| {
+        ClusterAction::Replace(ReplaceClusterNode {
+            request_id,
+            expected_revision,
+            node_id: node_id(down),
+            spare_node_id: node_id(REPLACEMENT),
+        })
+    })
+    .await;
+    let deadline = Instant::now() + OPERATION_BUDGET;
+    loop {
+        let operation = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(started.operation_id),
+                &PageQuery::default(),
+            )
+            .await
+            .expect("read the operation");
+        let placement = operation.placement.as_ref().expect("a placement status");
+        assert_eq!(placement.moves_started, 0, "no copy moves: {operation:?}");
+        if operation.blocker == ClusterOperationBlocker::UnavailableVoter
+            && placement.blocked_group == Some(METADATA_GROUP)
+            && placement.blocked_node == Some(node_id(down))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replacement never named voter {down}: {operation:?}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    await_voters(&client, &STATIC_NODES).await;
+
+    harness
+        .start_node(usize::from(down))
+        .expect("bring the voter back");
+
+    let replaced = finish(&client, started.operation_id).await;
+    assert_removed(&replaced, down);
 }
 
 #[iggy_harness(

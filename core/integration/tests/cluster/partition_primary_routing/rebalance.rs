@@ -31,7 +31,7 @@ const MOVE_STALL_BOUND: Duration = GRANT_TIMEOUT
     .saturating_add(RETRY_BACKOFF_MAX);
 
 /// Logged by a source primary when it hands its partition to the move target.
-const TRANSFER_MARKER: &str = "rebalancing partition primary after target readiness confirmation";
+const TRANSFER_MARKER: &str = "moving a partition primary to its target";
 
 const READBACK_BATCH: u32 = 1_000;
 

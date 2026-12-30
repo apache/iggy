@@ -202,7 +202,7 @@ impl<B: BinaryClient> UserClient for B {
 }
 
 pub(super) async fn logout<B: BinaryClient>(client: &B, signing_in: bool) -> Result<(), IggyError> {
-    if !signing_in {
+    if !signing_in && !client.has_owed_sign_in() {
         fail_if_not_authenticated(client).await?;
     }
     let _: Bytes = client

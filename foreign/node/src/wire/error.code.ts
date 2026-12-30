@@ -178,7 +178,7 @@ export const translateErrorCode = (code: number): string => {
     case '3021': return "Consumer offset for consumer with ID: {0} was not found.";
     case '3022': return "Failed to resolve consumer with ID: {0}";
     case '3023': return "Cannot open consumer offsets file for path: {0}";
-    case '3024': return "Consumer offset limit reached for partition, raise [partition] consumer_offsets_max";
+    case '3024': return "Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind";
     case '3013': return "Partition id space exhausted for this topic";
     case '3014': return "Partition history changed after the request was resolved";
 
@@ -246,6 +246,7 @@ export const translateErrorCode = (code: number): string => {
     case '4106': return "Stream encryption key requires a server encryption key";
     case '4107': return "Unsupported critical option: {0}";
     case '4108': return "Cannot modify root user";
+    case '4109': return "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica";
 
     // CONSUMER GROUP
     case '5000': return "Consumer group with ID: {0} for topic with ID: {1} was not found.";

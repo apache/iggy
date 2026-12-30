@@ -195,7 +195,13 @@ func parseFetch(body []byte) (fetchRequest, error) {
 // target, marks the routes of every target. So the next ReadinessGroups and
 // the next fetch look them up again.
 func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) ([]byte, []iggcon.FetchMessagesSection, error) {
-	if err := c.fenceTargets(ctx, &fetch); err != nil {
+	committing := storesOnRead(command.FetchMessagesCode, fetch.body)
+	if committing {
+		var stop context.CancelFunc
+		ctx, _, stop = c.closeBoundContext(ctx)
+		defer stop()
+	}
+	if err := c.fenceTargets(ctx, &fetch, committing); err != nil {
 		return nil, nil, err
 	}
 	completion := &fetchCompletion{}
@@ -207,7 +213,7 @@ func (c *IggyTcpClient) fetchMessages(ctx context.Context, fetch fetchRequest) (
 		}
 		return nil, nil, err
 	}
-	sections, err := binaryserialization.DeserializeFetchSections(reply, c.MessageCompression)
+	sections, err := binaryserialization.DeserializeFetchSections(reply)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -233,7 +239,7 @@ type fetchCompletion struct {
 // classifyFetchReply validates only the section table while all progress lanes
 // are still held. Record decoding remains the caller's responsibility.
 func classifyFetchReply(ctx context.Context, operation *pendingOperation, ticket *laneTicket, body []byte) error {
-	sections, err := binaryserialization.DeserializeFetchSections(body, "")
+	sections, err := binaryserialization.DeserializeFetchSections(body)
 	if err != nil {
 		return err
 	}
@@ -288,7 +294,7 @@ func fetchRefusedBeforeAdmission(err error, section bool) bool {
 
 // Zero wire incarnations select the current history. Resolve them before
 // lane admission so raw and typed calls share the same progress identity.
-func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest) error {
+func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest, committing bool) error {
 	var unfenced []int
 	var partitions []uint32
 	for offset := fetch.targets; offset < len(fetch.body); offset += fetchTargetSize {
@@ -303,6 +309,9 @@ func (c *IggyTcpClient) fenceTargets(ctx context.Context, fetch *fetchRequest) e
 	}
 	routes, err := c.partitionRoutes(ctx, fetch.topic, partitions)
 	if err != nil {
+		if committing && c.closeCtx.Err() != nil {
+			return ierror.ErrClientShutdown
+		}
 		return err
 	}
 	fetch.body = append([]byte(nil), fetch.body...)

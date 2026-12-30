@@ -18,9 +18,11 @@
 use super::*;
 use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
 use crate::{
-    AuthorizedTransition, ConfigurationEpoch, GroupAuthority, GroupConfiguration, GroupRole,
-    Learner, LearnerSet, LocalPipeline, RestoredRole, VsrState, target_view_after,
+    AuthorizedTransition, ConfigurationEpoch, EvictionContext, GroupAuthority, GroupConfiguration,
+    GroupRole, Learner, LearnerSet, LocalPipeline, RecoveryReply, RestoredRole, VsrState,
+    build_eviction_message, target_view_after,
 };
+use iggy_binary_protocol::{ConsensusHeader, EvictionReason};
 use iggy_common::StorageIncarnation;
 use server_common::sharding::METADATA_GROUP;
 use std::rc::Rc;
@@ -182,6 +184,35 @@ fn given_a_recovering_voter_when_entering_at_its_durable_cut_should_probe_the_ta
 }
 
 #[test]
+fn given_a_lost_voter_request_when_entering_at_the_durable_cut_should_keep_asking_to_retire_it() {
+    const LOST: u8 = 2;
+    let consensus = voter(1, &[0, 1, LOST]);
+    consensus.set_retirement_requests(1 << LOST);
+    consensus.set_storage_empty(true);
+    consensus.require_recovery_view();
+    consensus
+        .enter_configuration_in_place(target_configuration(&[0, 1, LOST, 3]), 2)
+        .expect("enter");
+    assert!(consensus.awaits_recovery_view());
+    assert_eq!(
+        (consensus.retirement_requests(), consensus.storage_empty()),
+        (1 << LOST, true),
+        "the probe in the target epoch no longer asks to retire node {LOST}"
+    );
+}
+
+/// A learner holds no member index, so the nodes it retired feed no vote
+/// and no recovery view.
+#[test]
+fn given_a_learner_when_a_node_is_retired_should_record_it() {
+    let learner = learner();
+
+    learner.note_retired_nodes(1 << 2);
+
+    assert_eq!(learner.retired_nodes(), 1 << 2);
+}
+
+#[test]
 fn given_a_recovering_voter_when_entering_alone_should_prove_storage_at_the_cut() {
     let consensus = voter(0, &[0, 1]);
     consensus.sequencer.set_sequence(5);
@@ -286,6 +317,28 @@ fn given_an_entered_group_when_its_state_is_written_and_its_log_certified_should
     );
     consensus.certify_view_log(0, 0);
     assert!(consensus.history_certified() && !consensus.view_log_unproven());
+}
+
+#[test]
+fn given_a_replica_that_still_installs_a_transfer_when_entering_the_target_should_wait_for_its_end()
+{
+    let mut consensus = voter(0, &[0, 1, 2]);
+    let target = target_configuration(&[0, 1, 3]);
+    for stage in [
+        StateTransferStage::AwaitingTarget,
+        StateTransferStage::Fetching,
+        StateTransferStage::Installing,
+    ] {
+        consensus.set_state_transfer_stage(stage);
+    }
+    assert_eq!(
+        consensus.enter_configuration(target, 1),
+        Err(EntryError::Installing)
+    );
+
+    consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    consensus.enter_configuration(target, 1).expect("enters");
+    assert_eq!(consensus.configuration(), target);
 }
 
 #[test]
@@ -410,6 +463,74 @@ fn given_a_restarted_learner_when_fenced_should_wait_for_no_recovery_view() {
     assert!(!learner.is_storage_recovering());
     for _ in 0..1_000 {
         assert!(advance_and_tick(&learner, PlaneKind::Partitions).is_empty());
+    }
+}
+
+#[test]
+fn given_a_learner_when_entering_as_a_voter_should_fence_only_a_disk_with_an_earlier_life() {
+    for earlier_life in [false, true] {
+        let mut learner = learner();
+        if earlier_life {
+            learner.fence_entry();
+        }
+        learner
+            .enter_configuration(target_configuration(&[0, 1, 2, LEARNER_NODE]), 5)
+            .expect("enter");
+
+        assert_eq!(learner.is_storage_recovering(), earlier_life);
+        assert_eq!(learner.awaits_recovery_view(), earlier_life);
+        assert_eq!(
+            learner.recovery_view_awaited(),
+            if earlier_life { 0b0111 } else { 0 }
+        );
+        assert!(!learner.entry_fenced(), "a voter has entered");
+    }
+}
+
+#[test]
+fn given_a_learner_when_following_a_configuration_should_take_its_voters_without_a_vote() {
+    let learner = learner();
+    learner.fence_entry();
+    let target = target_configuration(&[0, 1]);
+    assert_eq!(
+        voter(1, &[0, 1, 2]).follow_configuration_in_place(target, 5),
+        Err(EntryError::NotInGroup { node: 1 })
+    );
+    assert_eq!(
+        learner.follow_configuration_in_place(target_configuration(&[0, LEARNER_NODE]), 5),
+        Err(EntryError::NotInGroup { node: LEARNER_NODE })
+    );
+    let installed = learner.installed_at();
+
+    learner
+        .follow_configuration_in_place(target, 5)
+        .expect("follow");
+
+    assert!(learner.is_learner());
+    assert_eq!(learner.configuration(), target);
+    assert_eq!(learner.view(), 5);
+    assert_eq!(
+        learner.role_of(LEARNER_NODE),
+        Some(GroupRole::Learner {
+            incarnation: StorageIncarnation::from(100 + u128::from(LEARNER_NODE))
+        })
+    );
+    assert!(learner.installed_at() > installed);
+    assert!(
+        learner.needs_superblock_persist(),
+        "the epoch is not durable"
+    );
+    assert!(learner.entry_fenced(), "a later vote stays fenced");
+    assert!(!learner.is_storage_recovering());
+    assert_eq!(
+        learner.follow_configuration_in_place(target, 5),
+        Err(EntryError::Epoch {
+            installed: u64::from(target.epoch()),
+            target: u64::from(target.epoch())
+        })
+    );
+    for _ in 0..1_000 {
+        assert!(advance_and_tick(&learner, PlaneKind::Metadata).is_empty());
     }
 }
 
@@ -750,4 +871,51 @@ fn given_a_node_restarted_in_the_target_epoch_when_the_entry_repeats_should_refu
         );
         assert_eq!(restored.view(), entry_view, "an empty vote moves no view");
     }
+}
+
+#[test]
+fn given_a_learner_when_evicting_a_client_should_build_a_valid_frame() {
+    let consensus = learner();
+    let message = build_eviction_message(
+        EvictionContext::from_consensus(&consensus),
+        7,
+        EvictionReason::NoSession,
+    );
+    let header = message.header();
+    assert_eq!(
+        (header.cluster, header.view, header.replica, header.client),
+        (consensus.cluster(), consensus.view(), 0, 7)
+    );
+    assert_eq!(header.reason, EvictionReason::NoSession);
+    assert!(header.validate().is_ok());
+}
+
+/// Node 2 is lost and the target replaces it with node 3, which never held it
+/// as a voter and so never retires it.
+#[test]
+fn given_a_lost_voter_request_when_the_target_replaces_that_voter_should_bind() {
+    const LOST: u8 = 2;
+    let consensus = voter(1, &[0, 1, LOST]);
+    consensus.set_incarnation(7);
+    consensus.set_retirement_requests(1 << LOST);
+    consensus.require_recovery_view();
+    consensus
+        .enter_configuration_in_place(target_configuration(&[0, 1, 3]), 2)
+        .expect("enter");
+    assert!(consensus.awaits_recovery_view());
+    for member in [0, 2] {
+        consensus.record_recovery_view(RecoveryReply {
+            member,
+            view: 2,
+            trusted: true,
+            history: CopyHistory::Recorded,
+            unserved: false,
+            retired: 0,
+        });
+    }
+    assert!(
+        !consensus.awaits_recovery_view(),
+        "both voters of the target answered, still awaited: {:#b}",
+        consensus.recovery_view_awaited()
+    );
 }
