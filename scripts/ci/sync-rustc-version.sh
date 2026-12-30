@@ -100,7 +100,6 @@ for dockerfile in $DOCKERFILES; do
     SOURCE=""
     CURRENT_VERSION=""
     EXPECTED_VERSION=""
-    HAS_RUST_IMAGE="false"
     RUST_IMAGE_MISMATCH="false"
 
     # Two ways a Dockerfile pins the toolchain:
@@ -122,21 +121,25 @@ for dockerfile in $DOCKERFILES; do
         fi
     fi
 
-    if grep -qE "$RUST_IMAGE_PATTERN" "$dockerfile" 2>/dev/null; then
-        HAS_RUST_IMAGE="true"
-        if grep -qvE -- "-$RUST_IMAGE_VARIANT([[:space:]]|$)" < <(grep -E "$RUST_IMAGE_PATTERN" "$dockerfile"); then
-            RUST_IMAGE_MISMATCH="true"
-        fi
-    fi
-
-    if [ -z "$SOURCE" ] && [ "$HAS_RUST_IMAGE" = "false" ]; then
+    # Only the two Zig builders use Alpine. The server's web UI still needs glibc.
+    ALPINE_BUILDER_PATTERN='^$'
+    case "$dockerfile" in
+        ./core/server/Dockerfile|./core/ai/mcp/Dockerfile)
+            ALPINE_BUILDER_PATTERN='[[:space:]]rust:\$\{RUST_VERSION\}-alpine\$\{ALPINE_VERSION\} AS rust-alpine$'
+            ;;
+    esac
+    DEBIAN_IMAGES=$(grep -E "$RUST_IMAGE_PATTERN" "$dockerfile" | grep -vE "$ALPINE_BUILDER_PATTERN" || true)
+    if [ -z "$SOURCE" ] && [ -z "$DEBIAN_IMAGES" ]; then
         continue
     fi
 
     TOTAL_FILES=$((TOTAL_FILES + 1))
     STATUS_DETAILS="$CURRENT_VERSION"
-    if [ "$HAS_RUST_IMAGE" = "true" ]; then
+    if [ -n "$DEBIAN_IMAGES" ]; then
         STATUS_DETAILS="${STATUS_DETAILS:+$STATUS_DETAILS, }$RUST_IMAGE_VARIANT"
+        if grep -qvE -- "-$RUST_IMAGE_VARIANT([[:space:]]|$)" <<< "$DEBIAN_IMAGES"; then
+            RUST_IMAGE_MISMATCH="true"
+        fi
     fi
 
     if [ "$MODE" = "check" ]; then
@@ -166,9 +169,13 @@ for dockerfile in $DOCKERFILES; do
                 rm -f "$dockerfile.bak"
             fi
             if [ "$RUST_IMAGE_MISMATCH" = "true" ]; then
-                sed -i.bak -E "/$RUST_IMAGE_PATTERN/ s#$RUST_IMAGE_TAG_PATTERN-[^[:space:]]+#\\1-$RUST_IMAGE_VARIANT#g" "$dockerfile"
-                rm -f "$dockerfile.bak"
-                sed -i.bak -E "/$RUST_IMAGE_PATTERN/ { /-$RUST_IMAGE_VARIANT([[:space:]]|$)/! s#$RUST_IMAGE_TAG_PATTERN([[:space:]]|$)#\\1-$RUST_IMAGE_VARIANT\\2#g; }" "$dockerfile"
+                sed -i.bak -E "
+                    /$ALPINE_BUILDER_PATTERN/b
+                    /$RUST_IMAGE_PATTERN/ {
+                        s#$RUST_IMAGE_TAG_PATTERN-[^[:space:]]+#\\1-$RUST_IMAGE_VARIANT#g
+                        /-$RUST_IMAGE_VARIANT([[:space:]]|$)/! s#$RUST_IMAGE_TAG_PATTERN([[:space:]]|$)#\\1-$RUST_IMAGE_VARIANT\\2#g
+                    }
+                " "$dockerfile"
                 rm -f "$dockerfile.bak"
             fi
             FIXED_FILES=$((FIXED_FILES + 1))

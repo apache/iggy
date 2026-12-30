@@ -47,3 +47,31 @@ pub trait ConnectionStringOptions {
         true
     }
 }
+
+/// The `client_rack` option of a TCP, QUIC or WebSocket connection string,
+/// which names a rack only when it is not blank. The server refuses a blank
+/// `rack` on a `cluster.nodes` entry, so a rack of only spaces could never
+/// match a node. Neither side trims a rack, so it matches only a node rack
+/// spelled the same.
+pub(in crate::types::configuration) fn parse_client_rack(value: &str) -> Result<String, IggyError> {
+    if value.trim().is_empty() {
+        return Err(IggyError::InvalidConnectionString);
+    }
+    Ok(value.to_owned())
+}
+
+/// Checks the `client_rack` of a TCP, QUIC or WebSocket client config.
+///
+/// Only `None` means a client without a rack, so a blank rack is a mistake:
+/// the server refuses a blank node rack, so a rack of only spaces matches no
+/// node.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidConfiguration`] for a blank rack.
+pub fn validate_client_rack(client_rack: Option<&str>) -> Result<(), IggyError> {
+    if client_rack.is_some_and(|rack| rack.trim().is_empty()) {
+        return Err(IggyError::InvalidConfiguration);
+    }
+    Ok(())
+}

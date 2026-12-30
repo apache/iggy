@@ -1528,6 +1528,147 @@ async fn given_a_reply_without_a_section_of_a_partition_when_fetched_should_repo
     );
 }
 
+fn history_route(incarnation: u64, view: u32, primary_replica: u8) -> Vec<u8> {
+    PartitionEpochRouteResponse {
+        incarnation,
+        metadata_op: 3,
+        view,
+        partitions_count: 2,
+        primary_replica,
+        configuration_epoch: 0,
+    }
+    .to_bytes()
+    .to_vec()
+}
+
+/// Two nodes of a cluster led by replica 0. Each answers a route lookup with
+/// its entry of `routes`, and a fetch with a record when its entry of
+/// `serves` is set, else as fenced.
+async fn nodes_with_routes(routes: [Vec<u8>; 2], serves: [bool; 2]) -> ([FakePeer; 2], PeerLink) {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = |route: Vec<u8>, serves: bool| {
+        let addresses = Rc::clone(&addresses);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 0))),
+            GET_PARTITION_EPOCH_ROUTE_CODE => Some(Answer::Payload(route.clone())),
+            FETCH_MESSAGES_CODE if serves => {
+                let records = batch_record(TEST_PARTITION, 0, 0, &["a"]);
+                Some(fetch_reply(vec![section(0, 0, 0, 1, &records)]))
+            }
+            FETCH_MESSAGES_CODE => Some(fetch_reply(vec![section(
+                0,
+                IggyError::HistoryUnavailable.as_code(),
+                0,
+                0,
+                &[],
+            )])),
+            _ => None,
+        })
+    };
+    let [first_route, second_route] = routes;
+    let nodes = [
+        start(first_route, serves[0]).await,
+        start(second_route, serves[1]).await,
+    ];
+    addresses
+        .borrow_mut()
+        .extend(nodes.iter().map(|node| node.address));
+    let link = link_to(&nodes[0]);
+    (nodes, link)
+}
+
+fn fetch_of_incarnation(incarnation: u64) -> FetchRequest {
+    let mut request = fetch_of(&[(0, 0)]);
+    request.targets[0].incarnation = Some(incarnation);
+    request
+}
+
+#[compio::test]
+async fn given_a_replica_that_fenced_a_fetch_when_fetched_again_should_ask_another_node_for_the_route_first()
+ {
+    // The leader lags the create of the topic: it still names itself the
+    // primary of an older view, and fences the read of the new incarnation.
+    let ([lagging, current], link) = nodes_with_routes(
+        [
+            history_route(INCARNATION, 1, 0),
+            history_route(INCARNATION, 2, 1),
+        ],
+        [false, true],
+    )
+    .await;
+    let request = fetch_of_incarnation(INCARNATION);
+    let fenced = link.fetch(&request).await.unwrap();
+    assert!(
+        matches!(fenced[0].status, Err(LinkError::Fenced)),
+        "{:?}",
+        fenced[0].status
+    );
+
+    let read = link.fetch(&request).await.unwrap();
+
+    assert!(read[0].status.is_ok(), "{:?}", read[0].status);
+    assert_eq!(read[0].batches.len(), 1);
+    assert_eq!(lagging.with_code(FETCH_MESSAGES_CODE).len(), 1);
+    assert_eq!(lagging.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert_eq!(current.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert_eq!(current.with_code(FETCH_MESSAGES_CODE).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_node_that_names_another_incarnation_when_fetching_one_should_take_the_route_of_a_node_that_names_it()
+ {
+    let ([lagging, current], link) = nodes_with_routes(
+        [
+            history_route(INCARNATION - 1, 1, 0),
+            history_route(INCARNATION, 1, 1),
+        ],
+        [false, true],
+    )
+    .await;
+
+    let read = link
+        .fetch(&fetch_of_incarnation(INCARNATION))
+        .await
+        .unwrap();
+
+    assert!(read[0].status.is_ok(), "{:?}", read[0].status);
+    assert_eq!(lagging.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert!(lagging.with_code(FETCH_MESSAGES_CODE).is_empty());
+    assert_eq!(current.with_code(FETCH_MESSAGES_CODE).len(), 1);
+    let route = link.partition_route(&partition(0)).await.unwrap();
+    assert_eq!((route.incarnation, route.primary_replica), (INCARNATION, 1));
+}
+
+#[compio::test]
+async fn given_a_recreated_partition_when_fetching_the_old_incarnation_should_send_the_read_for_the_peer_to_fence()
+ {
+    let ([primary, backup], link) = nodes_with_routes(
+        [
+            history_route(INCARNATION + 1, 1, 0),
+            history_route(INCARNATION + 1, 1, 0),
+        ],
+        [false, true],
+    )
+    .await;
+
+    let read = link
+        .fetch(&fetch_of_incarnation(INCARNATION))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(read[0].status, Err(LinkError::Fenced)),
+        "{:?}",
+        read[0].status
+    );
+    assert_eq!(backup.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert!(backup.with_code(FETCH_MESSAGES_CODE).is_empty());
+    let fetches = primary.with_code(FETCH_MESSAGES_CODE);
+    assert_eq!(fetches.len(), 1);
+    let sent = FetchMessagesRequest::decode_from(&fetches[0].payload).unwrap();
+    assert_eq!(sent.targets[0].incarnation, INCARNATION);
+}
+
 #[compio::test]
 async fn given_a_peer_that_stays_behind_the_session_when_binding_should_start_a_new_session() {
     let closed = Cell::new(false);

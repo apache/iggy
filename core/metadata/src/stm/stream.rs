@@ -540,7 +540,7 @@ impl CatalogCounts {
         counts
     }
 
-    fn remove_topic(&mut self, topic: &Topic) {
+    const fn remove_topic(&mut self, topic: &Topic) {
         self.topics = self.topics.saturating_sub(1);
         self.consumer_groups = self
             .consumer_groups

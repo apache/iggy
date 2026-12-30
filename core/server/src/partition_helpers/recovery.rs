@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use partitions::segment_chain::ObjectPrefix;
+use partitions::state_transfer::ReceiptFrontier;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -29,16 +31,18 @@ use message_bus::MessageBus;
 use metadata::stm::stream::Partition;
 use partitions::{
     ChainLoss, IggyPartition, LocalFront, PartitionPersistence, PartitionsConfig, StoreView,
-    WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
-    ensure_initial_segment_with_storage, holds_neither_chain_nor_log_with_storage, install_backup,
-    read_revision_record_with_storage, write_revision_record_with_storage,
+    WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
+    clamp_peer_consumer_offsets_with_storage, ensure_initial_segment_with_storage,
+    holds_neither_chain_nor_log_with_storage, install_backup, read_revision_record_with_storage,
+    write_revision_record_with_storage,
 };
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::sharding::IggyNamespace;
 
 use super::{
-    GroupPlacement, RecoveredPersistence, chain_lost, keeps_chain, open_partition_persistence,
-    prepare_wal_error, recover_loaded_log, settle_lost_chain,
+    GroupPlacement, RecoveredPartitionWal, keeps_chain, open_partition_persistence,
+    prepare_wal_error, reanchor_load_error, recover_loaded_log, recovered_peer_end, refused_copy,
+    settle_lost_chain,
 };
 use crate::server_error::ServerError;
 
@@ -63,6 +67,8 @@ pub struct LocalPartitionBoot<'a> {
     pub first_initialization: bool,
     /// Effective topic storage policy, including node defaults.
     pub runtime: TopicRuntimeOptions,
+    /// Remote incarnation for a read-only shadow; local copies mint their own offsets.
+    pub peer_prefix: Option<ObjectPrefix>,
 }
 
 impl LocalPartitionBoot<'_> {
@@ -75,7 +81,8 @@ impl LocalPartitionBoot<'_> {
     pub async fn open_wal(
         &self,
         bus: &impl MessageBus,
-    ) -> Result<Option<RecoveredPersistence>, ServerError> {
+        committed_frontier: u64,
+    ) -> Result<Option<RecoveredPartitionWal>, ServerError> {
         let directory = self.directory();
         recover_install(self.storage, &directory).await?;
         let wal = self.wal_directory(&directory);
@@ -116,7 +123,7 @@ impl LocalPartitionBoot<'_> {
                 .is_none_or(|head| head == 0);
         self.check_chain_history(&directory, unbuilt_learner)
             .await?;
-        self.open_verified_wal(&directory, &wal, bus)
+        self.open_verified_wal(&directory, &wal, bus, committed_frontier)
             .await
             .map(Some)
     }
@@ -131,10 +138,11 @@ impl LocalPartitionBoot<'_> {
         &self,
         partition: &mut IggyPartition<B, SB>,
         recovered_state: Option<&VsrState>,
-        recovered: RecoveredPersistence,
+        recovered: RecoveredPartitionWal,
         store_view: Option<&StoreView>,
     ) -> Result<(), ServerError> {
-        let unbuilt_learner = partition.consensus().is_learner() && recovered.0.head() == 0;
+        let unbuilt_learner =
+            partition.consensus().is_learner() && recovered.persistence.0.head() == 0;
         self.recover_copy(
             partition,
             &self.directory(),
@@ -152,8 +160,17 @@ impl LocalPartitionBoot<'_> {
         directory: &str,
         wal: &Path,
         bus: &impl MessageBus,
-    ) -> Result<RecoveredPersistence, ServerError> {
+        committed_frontier: u64,
+    ) -> Result<RecoveredPartitionWal, ServerError> {
         let wal_error = |source| prepare_wal_error(directory, self.namespace, wal, source);
+        let evidence = WalRecoveryEvidence::read_with_storage(
+            self.storage,
+            directory,
+            self.namespace,
+            self.metadata.created_revision,
+            committed_frontier,
+        )
+        .await?;
         if self
             .placement
             .requires_singleton_frontier(self.node, self.first_initialization)
@@ -176,7 +193,7 @@ impl LocalPartitionBoot<'_> {
             .await
             .map_err(wal_error)?;
         }
-        let recovered = PartitionPersistence::open_with_timer(
+        let recovered = PartitionPersistence::open_with_timer_and_recovery_chain(
             wal,
             self.namespace.inner(),
             self.metadata.created_revision,
@@ -185,6 +202,7 @@ impl LocalPartitionBoot<'_> {
             self.runtime
                 .preallocate_segments
                 .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+            Some(&evidence),
             |timeout| bus.sleep(timeout),
         )
         .await
@@ -199,7 +217,10 @@ impl LocalPartitionBoot<'_> {
                 created_view: self.metadata.created_view,
             });
         }
-        Ok(recovered)
+        Ok(RecoveredPartitionWal {
+            persistence: recovered,
+            evidence,
+        })
     }
 
     pub(super) async fn recover_copy<B: MessageBus + Clone + 'static, SB: SuperblockStore>(
@@ -207,15 +228,17 @@ impl LocalPartitionBoot<'_> {
         partition: &mut IggyPartition<B, SB>,
         directory: &str,
         recovered_state: Option<&VsrState>,
-        recovered: RecoveredPersistence,
+        recovered: RecoveredPartitionWal,
         unbuilt_learner: bool,
         store_view: Option<&StoreView>,
     ) -> Result<(Instant, Instant), ServerError> {
-        let wal = &recovered.0;
-        let history_published = !self.first_initialization
-            && wal.recovered_frontier()
-            && (!unbuilt_learner || wal.head() != 0);
-        self.restore_checkpoint(partition, wal.checkpoint_op())
+        let wal = &recovered.persistence.0;
+        // A published frontier proves an earlier life even when the
+        // initialization record is gone, as on a disk restored from before
+        // it was written.
+        let history_published = wal.recovered_frontier() && (!unbuilt_learner || wal.head() != 0);
+        let receipt_frontier = self
+            .restore_checkpoint(partition, wal.checkpoint_op())
             .await
             .map_err(|source| {
                 prepare_wal_error(
@@ -225,12 +248,28 @@ impl LocalPartitionBoot<'_> {
                     source,
                 )
             })?;
-        let lost_chain = recover_loaded_log(
+        let peer_end = recovered_peer_end(
+            self.peer_prefix,
+            partition.committed_peer_manifest(),
+            wal,
+            &recovered.persistence.1,
+            partition.consensus().replica_count(),
+            recovered_state,
+        )
+        .map_err(|source| {
+            prepare_wal_error(
+                directory,
+                self.namespace,
+                &self.wal_directory(directory),
+                source,
+            )
+        })?;
+        let (lost_chain, recovered) = recover_loaded_log(
             partition,
             self,
             directory,
-            recovered_state,
-            wal.segment_checkpoint(),
+            (recovered_state, receipt_frontier),
+            recovered,
             history_published,
         )
         .await?;
@@ -252,13 +291,31 @@ impl LocalPartitionBoot<'_> {
             None,
         )
         .await?;
-        if self.placement.replica_count() == 1 && !partition.durability().is_persisted() {
-            partition.reanchor_to_offset_frontier(self.config).await?;
+        if peer_end.is_none()
+            && partition.consensus().replica_count() == 1
+            && !partition.durability().is_persisted()
+        {
+            partition
+                .reanchor_to_offset_frontier(self.config)
+                .await
+                .map_err(reanchor_load_error)?;
         }
         // The ceiling must see replayed data and the re-anchored reservation.
-        clamp_consumer_offsets_with_storage(self.storage, partition, self.namespace)
-            .await
-            .inspect_err(|_| partition.stats.zero_out_all())?;
+        match peer_end {
+            Some(end) => {
+                clamp_peer_consumer_offsets_with_storage(
+                    self.storage,
+                    partition,
+                    self.namespace,
+                    end,
+                )
+                .await
+            }
+            None => {
+                clamp_consumer_offsets_with_storage(self.storage, partition, self.namespace).await
+            }
+        }
+        .inspect_err(|_| partition.stats.zero_out_all())?;
         Ok((log_loaded, replayed))
     }
 
@@ -266,9 +323,9 @@ impl LocalPartitionBoot<'_> {
         &self,
         partition: &mut IggyPartition<B, SB>,
         checkpoint_op: u64,
-    ) -> io::Result<()> {
-        partition
-            .restore_retry_checkpoint_with_storage(self.storage, checkpoint_op)
+    ) -> io::Result<ReceiptFrontier> {
+        let frontier = partition
+            .restore_retry_checkpoint_frontier_with_storage(self.storage, checkpoint_op)
             .await?;
         if self.placement.singleton_checkpoint_missing_cut(
             self.node,
@@ -280,7 +337,7 @@ impl LocalPartitionBoot<'_> {
                 "singleton checkpoint does not confirm the committed partition move",
             ));
         }
-        Ok(())
+        Ok(frontier)
     }
 
     // Check before opening the WAL, which can recreate its frontier's log.
@@ -295,15 +352,32 @@ impl LocalPartitionBoot<'_> {
             && !unbuilt_learner
             && holds_neither_chain_nor_log_with_storage(self.storage, self.config, self.namespace)
                 .await?
+            && !WalRecoveryEvidence::has_expired_wal_tail_with_storage(
+                self.storage,
+                directory,
+                self.namespace,
+                self.metadata.created_revision,
+            )
+            .await
+            .map_err(|source| {
+                prepare_wal_error(
+                    directory,
+                    self.namespace,
+                    &self.wal_directory(directory),
+                    source,
+                )
+            })?
         {
             let local = LocalFront {
                 front: None,
                 watermark: self.metadata.delete_watermark(),
                 floor: None,
                 stems_without_log: &[],
+                replica_count: self.placement.replica_count(),
+                front_gap_start: None,
             };
             if let ChainLoss::Refuse(lost) = chain_loss(&local) {
-                return Err(chain_lost(directory, self.namespace, lost));
+                return Err(refused_copy(directory, self.namespace, lost));
             }
         }
         Ok(())

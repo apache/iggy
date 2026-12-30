@@ -356,7 +356,10 @@ impl<B: MessageBus, SB: SuperblockStore> IggyPartition<B, SB> {
     /// producer state remains to transfer.
     #[must_use]
     pub fn durable_migration_seal(&self) -> Option<MigrationSealReceipt> {
-        if self.fatal.is_some() || self.requires_state_transfer() || !self.migration_producers_fit()
+        if self.fatal.is_some()
+            || self.requires_state_transfer()
+            || self.local_expiry_pending()
+            || !self.migration_producers_fit()
         {
             return None;
         }

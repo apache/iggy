@@ -414,7 +414,7 @@ where
     {
         let namespace = finished.namespace;
         let created_revision = finished.created_revision;
-        let stored = matches!(finished.outcome, Ok(Ok(())));
+        let stored = matches!(finished.outcome, Ok(Ok(_)));
         let _: bool = self.settle_segment_upload(finished, now).await;
         // A backlog drains without waiting for the timer. A failure waits for
         // it, so a store that refuses every upload is not asked in a loop.
@@ -452,7 +452,7 @@ where
             .and_then(|partition| {
                 let mut pacing = self.upload_pacing.borrow_mut();
                 match &finished.outcome {
-                    Ok(Ok(())) => pacing.upload_stored(finished.namespace),
+                    Ok(Ok(_)) => pacing.upload_stored(finished.namespace),
                     Ok(Err(failure)) => pacing.upload_failed(
                         finished.namespace,
                         finished.created_revision,
