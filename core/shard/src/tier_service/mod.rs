@@ -371,7 +371,7 @@ impl ClassState {
 
     /// Whether a live job waits. The front of the queue is live, see
     /// [`Self::drop_cancelled`].
-    fn waits(&self) -> bool {
+    const fn waits(&self) -> bool {
         !self.queue.is_empty()
     }
 

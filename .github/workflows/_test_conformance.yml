@@ -34,6 +34,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix: ${{ fromJSON(inputs.matrix) }}
+    # Concurrent suites bind the same ports on Infra's shared host network.
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
