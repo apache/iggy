@@ -35,6 +35,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
 
 import static org.apache.iggy.client.async.reader.ReaderSupport.expected;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -135,6 +136,39 @@ final class OffsetTracker {
             return recorded;
         }
 
+        /**
+         * Reads through the decoding read of the transport, on {@code decodeExecutor}, and records a committing read
+         * as {@link #read} does, from the decoded sections.
+         */
+        @Override
+        public CompletableFuture<List<DecodedSection>> readDecoded(
+                Map<Long, PollingStrategy> targets,
+                long count,
+                boolean commit,
+                DeferredPollOptions options,
+                Executor decodeExecutor) {
+            CompletableFuture<List<DecodedSection>> sent =
+                    transport.readDecoded(targets, count, commit, options, decodeExecutor);
+            if (!commit) {
+                return sent;
+            }
+            CompletableFuture<List<DecodedSection>> recorded = new CompletableFuture<>() {
+                @Override
+                public boolean cancel(boolean mayInterruptIfRunning) {
+                    return sent.cancel(mayInterruptIfRunning);
+                }
+            };
+            sent.whenComplete((sections, error) -> {
+                if (error == null) {
+                    recordDecoded(sections);
+                    recorded.complete(sections);
+                } else {
+                    recorded.completeExceptionally(error);
+                }
+            });
+            return recorded;
+        }
+
         @Override
         public CompletableFuture<PolledMessages> poll(
                 long partition, PollingStrategy strategy, long count, DeferredPollOptions options) {
@@ -221,6 +255,17 @@ final class OffsetTracker {
 
         private void recordRead(List<FetchedMessages> sections) {
             for (FetchedMessages section : sections) {
+                if (section.recoveryOperationId().isEmpty()
+                        && section.status() == FetchedMessages.STATUS_OK
+                        && section.count() > 0) {
+                    storedOffsets.put(
+                            section.partitionId(), section.nextOffset().subtract(BigInteger.ONE));
+                }
+            }
+        }
+
+        private void recordDecoded(List<DecodedSection> sections) {
+            for (DecodedSection section : sections) {
                 if (section.recoveryOperationId().isEmpty()
                         && section.status() == FetchedMessages.STATUS_OK
                         && section.count() > 0) {

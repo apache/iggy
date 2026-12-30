@@ -20,6 +20,7 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.client.async.reader.FakeTransport.Read;
+import org.apache.iggy.client.async.reader.ReaderTransport.DecodedSection;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.message.DeferredPollOptions;
@@ -77,9 +78,29 @@ class OffsetTrackerTest {
     }
 
     @Test
+    void shouldRecordTheEndOfACommittingDecodedRead() throws Exception {
+        CompletableFuture<List<DecodedSection>> read =
+                trackedTransport.readDecoded(FROM_NEXT, 10, true, DeferredPollOptions.defaults(), Runnable::run);
+        transport.nextRead().answer(section(1, 4, 5));
+        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(tracker.lastStoredOffset(1L)).contains(BigInteger.valueOf(5));
+    }
+
+    @Test
     void shouldRecordNothingForAReadThatDoesNotCommit() throws Exception {
         CompletableFuture<List<FetchedMessages>> read =
                 trackedTransport.read(FROM_NEXT, 10, false, DeferredPollOptions.defaults());
+        transport.nextRead().answer(section(1, 4, 5));
+        read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(tracker.lastStoredOffset(1L)).isEmpty();
+    }
+
+    @Test
+    void shouldRecordNothingForADecodedReadThatDoesNotCommit() throws Exception {
+        CompletableFuture<List<DecodedSection>> read =
+                trackedTransport.readDecoded(FROM_NEXT, 10, false, DeferredPollOptions.defaults(), Runnable::run);
         transport.nextRead().answer(section(1, 4, 5));
         read.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
 
