@@ -2242,6 +2242,7 @@ mod tests {
             adopt_unproven: false,
             accept_link_loss: false,
             origin: "dc-a".to_owned(),
+            broken_copies: RefCell::default(),
         };
         let both = record(vec![
             cutover(1, 1, 9, 0),

@@ -300,6 +300,7 @@ async fn given_two_recoveries_racing_the_record_when_one_loses_should_keep_the_w
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let winner = SUCCESSOR;
     let loser = 0x0c0c;
@@ -368,6 +369,7 @@ async fn given_a_won_record_when_the_retired_cluster_writes_before_the_retry_sho
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let topics = [topic];
     let first = recovery
@@ -471,6 +473,7 @@ async fn given_a_report_publish_that_failed_after_the_record_when_retrying_shoul
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let topics = [topic];
     let failed = recovery
@@ -569,6 +572,7 @@ async fn given_a_tombstoned_pinned_topic_with_an_object_of_its_plan_gone_when_re
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let first = recovery
         .plan_and_fence(
@@ -624,6 +628,7 @@ async fn given_a_won_report_that_names_no_moved_positions_when_retrying_should_r
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let mut published = serde_json::to_value(RecoveryReport {
         retired_cluster_uid: format!("{RETIRED:032x}"),
