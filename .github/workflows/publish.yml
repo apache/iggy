@@ -1076,6 +1076,11 @@ jobs:
           inputs.skip_tag_creation == false &&
           steps.ver.outputs.should_tag == 'true'
         uses: ./.github/actions/utils/create-git-tag # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: "!gh auth git-credential"
         with:
           tag: ${{ steps.ver.outputs.tag }}
           commit: ${{ needs.validate.outputs.commit }}
@@ -1390,6 +1395,11 @@ jobs:
           inputs.skip_tag_creation == false &&
           steps.ver.outputs.should_tag == 'true'
         uses: ./.github/actions/utils/create-git-tag # zizmor: ignore[self-repository] -- Release actions must run from the selected checkout.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: "!gh auth git-credential"
         with:
           tag: ${{ steps.ver.outputs.tag }}
           commit: ${{ needs.validate.outputs.commit }}

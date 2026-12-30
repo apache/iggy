@@ -102,7 +102,7 @@ jobs:
           exit "$failed"
       - name: Upload model trace logs on failure
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: handover-model-${{ matrix.slice.name }}
           path: handover-model-traces
@@ -120,7 +120,7 @@ jobs:
       issues: write
     steps:
       - name: Open or update the issue
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const title = 'Handover model nightly run failed';
