@@ -1238,7 +1238,8 @@ async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_t
         if restarted {
             consensus.fence_entry();
         }
-        let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, consensus, None);
+        let (learner, _learner_inbox) =
+            owner_of::<PingPongSuperblock>(bus, consensus, None, MuxStateMachine::default());
         learner.bus.links_down.set(links_down);
         learner.on_primary_rebalance(probe, Vec::new()).await;
         let reply = learner.bus.sent.borrow().last().unwrap().1;
@@ -1289,7 +1290,8 @@ async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_n
     .unwrap();
     group.set_view(METADATA_VIEW);
     group.fence_entry();
-    let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, group, None);
+    let (learner, _learner_inbox) =
+        owner_of::<PingPongSuperblock>(bus, group, None, MuxStateMachine::default());
     for (caught_up, expected) in [(false, 0b00011), (true, 0b01111)] {
         let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1, 2, 3, 4]));
         assert_eq!(futures::poll!(&mut round), Poll::Pending);
