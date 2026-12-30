@@ -949,7 +949,7 @@ fn answer_of_served(
             .map(|(_, reply)| reply)
     });
     let answer = answer_of(&read.partition, target, shadow);
-    if read.partition.status.is_err()
+    if matches!(&read.partition.status, Err(error) if !matches!(error, LinkError::NotRead))
         || matches!(reply, Some(Ok(ShadowPartitionResponse::Held { .. })))
     {
         return answer;
@@ -1856,6 +1856,74 @@ mod tests {
         let answers = [no_answer()];
         assert_eq!(choose(&answers, STORE_END, false), TailChoice::Wait);
         assert_eq!(choose(&answers, STORE_END, true), TailChoice::AcceptLoss);
+    }
+
+    /// While the backups of a peer's shadow partition withhold their
+    /// acknowledgements, its primary holds a batch at the store's end that
+    /// it prepared and did not commit. It leaves the section of the
+    /// recovery's read out of its reply, as nothing committed there, and
+    /// names the shadow unsettled. That batch can commit at offsets that a
+    /// partition restarting at the store's end takes again, so only a node
+    /// that named the shadow settled tells by a lost section that the shadow
+    /// holds nothing more.
+    #[test]
+    fn given_a_lost_section_at_a_node_that_did_not_name_the_shadow_settled_when_judging_should_answer_the_shadow_holds_at_least_the_store_end()
+     {
+        let primary = SocketAddr::from(([127, 0, 0, 1], 1));
+        let served = |status| ServedPartition {
+            partition: FetchedPartition {
+                status,
+                ..read_with(Vec::new(), 0)
+            },
+            node: Some(primary),
+        };
+        let unsettled_at_primary = [(primary, Ok(unsettled(SHADOW)))];
+
+        let answer = answer_of_served(
+            &unsettled_at_primary,
+            &served(Err(LinkError::NotRead)),
+            &target(),
+            SHADOW,
+        );
+
+        let PeerAnswer::HoldsAtLeast {
+            end,
+            shadow,
+            reason,
+        } = &answer
+        else {
+            panic!("{answer:?}");
+        };
+        assert_eq!((*end, *shadow), (STORE_END, SHADOW));
+        assert!(reason.contains(&primary.to_string()), "{reason}");
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, false),
+            TailChoice::Wait
+        );
+        assert_eq!(
+            choose(std::slice::from_ref(&answer), STORE_END, true),
+            TailChoice::AcceptLoss
+        );
+        assert_eq!(
+            answer_of_served(
+                &[(primary, Ok(held(SHADOW)))],
+                &served(Err(LinkError::NotRead)),
+                &target(),
+                SHADOW
+            ),
+            holds(STORE_END),
+            "a lost section at a node that named the shadow settled holds nothing more"
+        );
+        assert_eq!(
+            answer_of_served(
+                &unsettled_at_primary,
+                &served(Err(LinkError::Timeout)),
+                &target(),
+                SHADOW
+            ),
+            PeerAnswer::NoAnswer(LinkError::Timeout.to_string()),
+            "a failed section keeps its own reason"
+        );
     }
 
     #[test]
