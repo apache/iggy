@@ -100,6 +100,8 @@ The blocking and async TCP clients send the list as one batch to one partition. 
 
 Creation uses `StreamOptions` and `TopicOptions`. Updates use `StreamUpdate`, `TopicUpdate` and `UserUpdate`. Their builders send only named fields and explicit reset keys. Compression and other creation-only options cannot change later.
 
+> Unreleased: `Message.of` gives a new message the current time in microseconds as its origin timestamp, as in the Rust SDK. Over TCP the server stores that time. Over HTTP the server ignores it and sets the time at which it reads the request. `Message.of(id, payload, userHeaders)` creates a message with an id and a byte payload. In `0.10.0` the origin timestamp of a new message is 0, and the HTTP client sends the id where the server does not read it, so the server gives the message a new id.
+
 ### Consumer
 
 ```java
