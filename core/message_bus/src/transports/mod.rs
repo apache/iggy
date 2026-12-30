@@ -88,7 +88,7 @@ pub mod tls;
 pub mod ws;
 pub mod wss;
 
-use crate::lifecycle::{BusReceiver, FusedShutdown};
+use crate::lifecycle::{BusMessage, BusReceiver, FusedShutdown};
 use async_channel::Sender;
 use iggy_binary_protocol::GenericHeader;
 use server_common::Message;
@@ -212,6 +212,23 @@ pub trait TransportConn: 'static {
     /// internally; the join handle's `Result<()>` is the bus's only
     /// signal that the conn ended.
     async fn run(self, ctx: ActorContext);
+}
+
+/// Push `first` into `batch`, then greedily drain ready messages from `rx` up
+/// to `max_batch` without yielding.
+pub(in crate::transports) fn drain_batch(
+    rx: &BusReceiver,
+    first: BusMessage,
+    max_batch: usize,
+    batch: &mut Vec<BusMessage>,
+) {
+    batch.push(first);
+    while batch.len() < max_batch {
+        match rx.try_recv() {
+            Ok(msg) => batch.push(msg),
+            Err(_) => break,
+        }
+    }
 }
 
 /// Drives a pump into a failed write with more frames queued than one batch

@@ -46,7 +46,9 @@
 
 use super::tcp::reader_loop;
 use super::tls::{TlsRole, handshake};
-use super::{ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn};
+use super::{
+    ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn, drain_batch,
+};
 use crate::lifecycle::{BusMessage, BusReceiver, FusedShutdown};
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
 use compio::io::AsyncRead;
@@ -352,13 +354,7 @@ async fn write_replies(
                 }
             }
         };
-        batch.push(first);
-        while batch.len() < max_batch {
-            match rx.try_recv() {
-                Ok(msg) => batch.push(msg),
-                Err(_) => break,
-            }
-        }
+        drain_batch(rx, first, max_batch, &mut batch);
 
         write_receipts.extend(batch.iter_mut().filter_map(BusMessage::take_write_receipt));
         if write_batch(writer, &mut batch, label, peer).await.is_err() {

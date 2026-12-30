@@ -62,7 +62,7 @@
 //! queue, so the application code only needs to ignore Pings. No
 //! explicit Pong send required.
 
-use super::{ActorContext, DEFAULT_CLOSE_GRACE, TransportConn};
+use super::{ActorContext, DEFAULT_CLOSE_GRACE, TransportConn, drain_batch};
 use crate::lifecycle::BusMessage;
 use async_channel::Sender;
 use bytes::Bytes;
@@ -241,13 +241,7 @@ pub(in crate::transports) async fn run_pump(
                 // Drain mailbox up to `max_batch` and flush once.
                 // tungstenite buffers each `send` into its outbound queue;
                 // a single trailing `flush` coalesces the writev / TLS records.
-                batch.push(first);
-                while batch.len() < max_batch {
-                    match rx.try_recv() {
-                        Ok(m) => batch.push(m),
-                        Err(_) => break,
-                    }
-                }
+                drain_batch(&rx, first, max_batch, &mut batch);
                 write_receipts.extend(batch.iter_mut().filter_map(BusMessage::take_write_receipt));
                 if send_ws_batch(ws, &mut batch, log).await.is_break() {
                     return;

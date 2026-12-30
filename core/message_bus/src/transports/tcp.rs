@@ -34,7 +34,7 @@
 //! fills a buffer the framing layer then decodes many frames out of. The
 //! client plane keeps the bare read half.
 
-use super::{ActorContext, TransportConn, TransportListener};
+use super::{ActorContext, TransportConn, TransportListener, drain_batch};
 use crate::ReplicaReadStats;
 use crate::framing;
 use crate::lifecycle::BusMessage;
@@ -445,13 +445,7 @@ async fn writer_loop(
             }
         };
 
-        batch.push(first);
-        while batch.len() < max_batch {
-            match rx.try_recv() {
-                Ok(m) => batch.push(m),
-                Err(_) => break,
-            }
-        }
+        drain_batch(&rx, first, max_batch, &mut batch);
 
         let drained = batch.len();
         trace!(%label, %peer, batch = drained, "writev batch");
