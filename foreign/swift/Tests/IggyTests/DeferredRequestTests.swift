@@ -1697,6 +1697,7 @@ struct DeferredRequestTests {
             } else {
                 await expectCode(.transientNotAccepted) { _ = try await fetch() }
                 #expect(await requests(server, .fetchMessages).isEmpty)
+                #expect(await requests(server, .getPartitionRoute).count == 1, "the fetch was routed again with less than its reply margin left")
             }
             #expect(delayed.withLock { $0 })
             await client.shutdown()
