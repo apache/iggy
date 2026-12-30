@@ -110,7 +110,9 @@ Each segment has an accompanying `.index` file holding a **sparse index**: one 2
 
 Little-endian, no header, no padding. To serve a poll, the server binary-searches the index for the closest entry at or below the target offset (or timestamp), seeks to its `position`, and walks batch records from there. Because the index is a sparse hint, a lookup below the indexed range falls back to the segment start rather than failing.
 
-For an evicted segment of a tiered topic, the first poll that needs a missing local index checks the remote hint. If the hint is missing or belongs to an earlier log at that offset, the server scans the remote log to rebuild the index on disk. Concurrent polls share the fetch or rebuild. If the index fetch observes a change of object version, it returns a retryable error.
+For an evicted segment keyed by its start offset alone, the first poll that needs a missing local index checks the remote hint. If the hint is missing or belongs to an earlier log at that offset, the server scans the remote log to rebuild the index on disk. For long-term segments keyed by both offsets, the server fetches the index named by that range. Concurrent polls share the fetch or rebuild. If the index fetch observes a change of object version, it returns a retryable error.
+
+A state transfer may install an evicted segment whose remote index is missing if the full log matches its sealed record. The receiver checks the log version again before discarding a local backup.
 
 There is no index caching configuration: the in-memory index cache is an internal per-segment structure the server manages itself.
 
@@ -147,6 +149,8 @@ With `replicated`, completion does not wait for an additional stable-storage bar
 
 Under both policies, the partition WAL references message bodies in segment files and retains those files by hard link until reclamation. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
 
+Preserve hard links when backing up and restoring a stopped replica's data directory. Recovery may require the WAL's retained segment and the corresponding `.log` to be two names for the same file.
+
 ## Boot-time segment recovery
 
 At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because a crash can leave later writes intact while losing earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
@@ -154,6 +158,8 @@ At startup, recovery validates batch checksums, partition identity, and the segm
 Each shard loads existing copies one at a time during initial startup. During the boot reconciliation pass, it can load up to two deferred copies concurrently, or one if `sharding.partition_io_capacity` is 1.
 
 A missing or torn sparse index can be rebuilt from valid log data. An incomplete tail can be truncated, but an interior gap, intact records after damage, or a contradiction with durable history can require recovery refusal. Recovery does not blindly truncate at the first invalid batch.
+
+A crash after a tiered partition records a trim can leave retired segment files on disk. Recovery checks that the trim covers the whole log and that the retained segments agree with the WAL checkpoint. It removes the retired files only after opening the live chain. A log that crosses the trim boundary stays on disk for inspection.
 
 When a prepare WAL exists, recovery reconciles it with materialized segment and offset state. Unrecoverable partition data is fenced and repaired from peers when available. It must not be replaced by an empty healthy partition. A singleton has no peer copy to fetch.
 
@@ -202,6 +208,26 @@ interval = "1 m"          # default
 Both policies can be active at once. The cleaner removes only sealed segments. When deleting messages, it stops at the minimum committed consumer or consumer-group offset. When removing a local copy whose messages remain readable from long-term storage, it can proceed past that offset. A pending persistence checkpoint can defer either removal.
 
 For local storage, when the newest message in a nonempty active segment expires, the primary can replicate a request to seal it. This lets the cleaner remove expired messages even if the producer never sends again. The replacement active segment and the partition's consensus group remain. Expiring every message in many partitions can therefore cause a burst of writes and file deletions while the number of partitions stays the same.
+
+## Tiered segment repair
+
+A replica of a tiered topic evicts the local `.log` of an uploaded segment, whose messages stay readable from the object store, only after its `remote.chain` file records that the store holds the segment, and it evicts segments in offset order. This holds for local eviction only: message expiry and the topic size limit still delete segments whether or not the chain records them as stored. A replica can hold segments at or below the tiered floor without that record, for example when a full disk stopped a chain append before a restart, or under a chain file that boot started again after the old one was lost. No node uploads such a segment again. On each run of the message cleaner, the replica sends a HEAD for the `.log` and the `.index` of up to 64 such segments and confirms each one that the store holds as the replica recorded it. A node with `cleaner_enabled = false` checks none.
+
+A confirmed segment leaves the disk as the topic's local retention allows. Only the largest timestamp in the store's metadata may differ from the replica's. The replica records a larger one first, and checks the segment again when the check reaches it in turn, which can take more than one run when other segments wait too. An upload that finds the segment already in the store records a larger largest timestamp the same way before the primary tells the replicas that the store holds it. A replica that records a segment by hashing its `.log` takes the largest timestamp from the batch headers it reads, so an advance that confirms the segment by its hash evicts it with that value.
+
+A segment whose HEAD shows it missing, or with another size, CRC32C or metadata than the replica recorded, stays on disk with every later segment, and the server logs a warning with its start and end offsets. The check sees only what a HEAD reports. On the `fs` backend a HEAD reports the CRC32C that the backend computed when it stored the object, so bytes changed in place later still pass. To let the segments leave the disk, restore the segment in the store:
+
+1. Find the partition's segment objects under `tiered_storage.prefix`, the stream, topic and partition ids, and the revision of the partition. Each segment has a `.log` and an `.index` object, named by its start offset in 20 digits.
+2. Put back the `.log` from a backup of the store with the user metadata it was uploaded with: `metadata-version`, `start-offset`, `end-offset`, `start-timestamp`, `end-timestamp`, `max-timestamp`, `size`, `blake3` and, for a segment that starts after a gap, `after-gap`. Its size and BLAKE3 hash must match the segment that the replica holds.
+3. Put back its `.index`, which holds a whole number of index entries.
+
+The replica checks the segment again once the tiered floor moves, or otherwise after two cleaner runs. The wait doubles after each job that finds a segment missing or different, up to 64 runs. A segment that the store does not answer for ends its run's check, and the next run starts with the segment after it and asks for it again when the check comes around to it. Boot never waits for this check.
+
+### Trim point when tiering turns on
+
+Before a topic is tiered, retention trims each replica on its own and commits no truncation. When tiering turns on, each replica records the offset before its first segment as its trim point, and the primary commits its trim point as a truncation of every replica. A replica of a replicated partition whose `remote.chain` file is missing or records no trim point, while its log starts above the first offset that the committed truncation kept and nothing shows an eviction, cannot tell retention from a loss. Every replica that restarts after the tiering update and before its first chain write is in this state. Such a replica serves its log from where it starts and keeps the trim point out of its chain. While it is the primary, it commits no truncation and sends no floor advance, since an advance would declare offsets that its peers may still hold as stored, so it uploads nothing. It keeps this state across restarts and leaves it once a committed truncation or the tiered floor covers the offsets before its first segment. While a replica that is not in this state leads, uploads run as usual.
+
+If every replica is in this state, or the one that leads stays in it, uploads wait until retention of the topic commits a truncation that covers the offsets before the leader's first segment, as when that segment expires. To resume them sooner, run `iggy segment delete <stream> <topic> <partition> 1`. It deletes the oldest sealed segment of the primary on every replica, and the truncation it commits reaches past the primary's first segment. A replica whose log starts above that truncation stops the uploads again whenever it leads, until another truncation covers the offsets before its first segment.
 
 ## Metadata plane
 

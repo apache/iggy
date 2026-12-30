@@ -316,6 +316,40 @@ fn given_a_linked_segment_when_claiming_the_staging_name_should_keep_the_origina
 }
 
 #[test]
+fn given_a_linked_log_when_inspecting_should_isolate_recovery_writes_and_faults() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let injected = WalStorage::Injected(Rc::new(storage.clone()));
+        let log = Path::new("/segment.log");
+        let retained = Path::new("/retained");
+        let mut writer = injected.open(log, OpenMode::Create).await.unwrap();
+        writer.write(0, b"live".to_vec()).await.unwrap();
+        injected.hard_link(log, retained).await.unwrap();
+        storage
+            .fail_next(StorageOperation::Write, FaultMode::Before)
+            .unwrap();
+
+        let private = injected.inspection_copy().unwrap();
+        assert!(private.same_file(log, retained).await.unwrap());
+        assert_ne!(
+            private.writer_identity(log).unwrap(),
+            injected.writer_identity(log).unwrap()
+        );
+        let mut copy = private.open(retained, OpenMode::ReadWrite).await.unwrap();
+        assert_eq!(copy.read(0, 4).await.unwrap(), b"live");
+        copy.write(0, b"copy".to_vec()).await.unwrap();
+        let other_link = private.open(log, OpenMode::Read).await.unwrap();
+        assert_eq!(other_link.read(0, 4).await.unwrap(), b"copy");
+        private.remove_file(log).await.unwrap();
+        assert!(!private.exists(log).await.unwrap());
+
+        assert!(writer.write(0, b"fail".to_vec()).await.is_err());
+        assert!(injected.same_file(log, retained).await.unwrap());
+        assert_eq!(storage.file_bytes(log).unwrap(), b"live");
+    });
+}
+
+#[test]
 fn given_a_renamed_directory_when_syncing_its_handle_should_persist_only_its_entries() {
     block_on(async {
         let storage = SimStorage::default();

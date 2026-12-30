@@ -167,7 +167,7 @@ impl<R> HeldCommits<R> {
     }
 
     #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.partitions.is_empty()
     }
 
