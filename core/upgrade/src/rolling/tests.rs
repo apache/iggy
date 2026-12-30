@@ -520,14 +520,11 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
     // The search reports every restart that leaves the source, also the one
     // to the candidate, which does not reach the target.
     let candidate = candidate_identity().expect("candidate").key;
+    let from = &historical.key;
     let alternatives: Vec<RefusedRoute> = [&destination, &candidate]
         .into_iter()
         .map(|to| RefusedRoute {
-            steps: vec![(
-                historical.key.clone(),
-                to.clone(),
-                StepMode::CoordinatedRestart,
-            )],
+            steps: vec![(from.clone(), to.clone(), StepMode::CoordinatedRestart)],
             reason: RouteRefusal::ModeNotAccepted,
         })
         .collect();
