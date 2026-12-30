@@ -197,9 +197,10 @@ extension IggyClient {
         guard now < budget, core.racks.claimPrimary(key, partitionID: partitionID, fence: fence, learnedAfter: invalidated, now: now) else {
             return
         }
-        switch await lookUp(by: budget, {
+        let learned = await lookUp(by: budget) {
             try await router.sendContext(route, expectedPartitionsCount: nil, lineage: lineage, coordinator: core, deadline: deadline).primary
-        }) {
+        }
+        switch learned {
         case .found(let primary):
             core.racks.learnPrimary(key, partitionID: partitionID, primary: primary, fence: fence, now: .now)
         case .failed(let error):
