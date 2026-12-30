@@ -24,6 +24,7 @@
 //! the caller can answer with a fallback to TCP.
 
 use crate::stream::ChunkPublisher;
+use iceoryx2::config::internal::suffix;
 use iceoryx2::prelude::Config;
 use iceoryx2::service::Service;
 use nix::errno::Errno;
@@ -188,7 +189,7 @@ impl PoolSegment {
         Self {
             publisher: id,
             prefix: config.global.prefix.to_string(),
-            end: format!("_{id}{}", config.global.service.data_segment_suffix),
+            end: format!("_{id}{}", suffix::DATA_SEGMENT),
         }
     }
 

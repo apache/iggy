@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::Validatable;
+use crate::error::IggyError;
 use comfy_table::Table;
 use comfy_table::presets::ASCII_NO_BORDERS;
 use serde::{Deserialize, Serialize};
@@ -198,6 +200,26 @@ impl Permissions {
     }
 }
 
+impl Validatable<IggyError> for Permissions {
+    /// Stream and topic IDs are `u32` on the wire, so a wider key would be
+    /// truncated into a grant on another stream or topic.
+    fn validate(&self) -> Result<(), IggyError> {
+        for (&stream_id, stream) in self.streams.iter().flatten() {
+            validate_id(stream_id)?;
+            for &topic_id in stream.topics.iter().flat_map(BTreeMap::keys) {
+                validate_id(topic_id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_id(id: usize) -> Result<(), IggyError> {
+    u32::try_from(id)
+        .map(|_| ())
+        .map_err(|_| IggyError::InvalidIdentifier)
+}
+
 impl Display for Permissions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "manage_servers: {}", self.global.manage_servers)?;
@@ -342,5 +364,40 @@ impl From<&StreamPermissions> for Table {
         }
 
         table
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX_ID: usize = u32::MAX as usize;
+
+    fn permissions(stream_id: usize, topic_id: usize) -> Permissions {
+        Permissions {
+            global: GlobalPermissions::default(),
+            streams: Some(BTreeMap::from([(
+                stream_id,
+                StreamPermissions {
+                    topics: Some(BTreeMap::from([(topic_id, TopicPermissions::default())])),
+                    ..StreamPermissions::default()
+                },
+            )])),
+        }
+    }
+
+    #[test]
+    fn given_ids_within_u32_when_validating_should_accept() {
+        assert!(Permissions::root().validate().is_ok());
+        assert!(permissions(0, 0).validate().is_ok());
+        assert!(permissions(MAX_ID, MAX_ID).validate().is_ok());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn given_id_above_u32_when_validating_should_refuse() {
+        for wide in [permissions(MAX_ID + 1, 0), permissions(0, MAX_ID + 1)] {
+            assert!(matches!(wide.validate(), Err(IggyError::InvalidIdentifier)));
+        }
     }
 }

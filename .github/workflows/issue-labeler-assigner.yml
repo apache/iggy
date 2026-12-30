@@ -94,6 +94,7 @@ jobs:
       group: issue-labeler-assigner-${{ github.event.issue.number }}
       cancel-in-progress: false
       queue: max
+    # Keep LLMAO_API_KEY off the shared Infra runners.
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
@@ -271,7 +272,12 @@ jobs:
       !cancelled() &&
       (!contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) ||
        github.event.label.name == 'postponed' || github.event.label.name == 'needs-assignment')
-    runs-on: ubuntu-slim
+    runs-on: ${{
+      github.repository == 'apache/iggy' && vars.ASF_INFRA_RUNNER != 'false' &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.pull_requests[0].head.repo.id == github.event.repository.id) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-slim'
+      }}
     timeout-minutes: 5
     permissions:
       issues: write

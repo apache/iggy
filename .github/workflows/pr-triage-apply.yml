@@ -24,9 +24,9 @@ name: PR Triage Apply
 #   pr-triage-collect.yml runs on issue_comment / pull_request_review /
 #   pull_request with a read-only GITHUB_TOKEN (forced for cross-fork
 #   events) and uploads the raw event payload as artifact `triage-event`.
-#   This workflow then fires via workflow_run on the base ref, where the
-#   GITHUB_TOKEN has write perms, downloads the artifact, and applies the
-#   labels. This is the pattern ASF Infra requires in place of
+#   This workflow then fires via workflow_run on the base ref. The read-only
+#   resolver checks the artifact before the label jobs get write access.
+#   This is the pattern ASF Infra requires in place of
 #   pull_request_target (https://infra.apache.org/github-actions-policy.html).
 #
 # pr-triage-reconcile.yml also starts it through workflow_dispatch for a PR
@@ -122,9 +122,7 @@ name: PR Triage Apply
 # - The default GITHUB_TOKEN is never written to outputs, env files, or
 #   passed to user-supplied programs. The workflow only calls the GitHub
 #   REST API via actions/github-script.
-# - workflow_run runs against the base ref with a write token. It is safe
-#   because we never run fork code: no checkout, no exec of PR contents, no
-#   token export.
+# - Only the label jobs have write access. They run the base ref's code.
 # - The artifact from pr-triage-collect.yml is NOT trusted for identity. On
 #   the pull_request_review and pull_request paths collect runs the PR
 #   head's own copy of itself, so a fork can upload any payload. The
@@ -152,14 +150,21 @@ permissions:
   pull-requests: write
   issues: write
   contents: read
-  # Required for actions/download-artifact@v8 to fetch the triage-event
-  # artifact uploaded by the upstream PR Triage Collect run via run-id.
-  actions: read
 
 jobs:
   resolve:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-slim
+    permissions:
+      actions: read # Download triage-event from the upstream run.
+      issues: read
+      pull-requests: read
+    # For reviews, head_repository can be the base repo even on a fork PR.
+    runs-on: &triage_runner ${{
+      github.repository == 'apache/iggy' && vars.ASF_INFRA_RUNNER != 'false' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'issue_comment' ||
+       github.event.workflow_run.pull_requests[0].head.repo.id == github.event.repository.id) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-slim'
+      }}
     timeout-minutes: 5
     outputs:
       skip: ${{ steps.resolve.outputs.skip }}
@@ -175,7 +180,7 @@ jobs:
           name: triage-event
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: payload/
+          path: ${{ runner.temp }}/payload
 
       - name: Resolve the trigger from the API
         id: resolve
@@ -227,7 +232,7 @@ jobs:
           # A fixed path, not a glob: the fork chooses its artifact's file
           # names, and jq prints the file name in an error, where it can run
           # as a workflow command.
-          f=payload/event.json
+          f="$RUNNER_TEMP/payload/event.json"
           if [[ "$UPSTREAM_EVENT" != workflow_dispatch && ! -f "$f" ]]; then
             echo "triage payload ${f} not found" >&2
             exit 1
@@ -422,7 +427,7 @@ jobs:
   apply:
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
-    runs-on: ubuntu-slim
+    runs-on: *triage_runner
     timeout-minutes: 5
     # Shared with PR Skill Review Post and pr-triage-reconcile.yml: no
     # whole-label replacement may overwrite another writer's change. Held by
