@@ -30,8 +30,9 @@ use crate::long_term::{
 };
 use crate::state_machine::{Applied, MachineCommand};
 use crate::{
-    ExecutorLongTermMerger, LONG_TERM_MERGE_MIN_BYTES, LONG_TERM_SEGMENTS_PRESSURE, LongTermMerger,
-    LongTermWriter, MergeError, MergePass, MergeSettled, MergeStart, SegmentMerge, UploadError,
+    Divergence, ExecutorLongTermMerger, LONG_TERM_MERGE_MIN_BYTES, LONG_TERM_SEGMENTS_PRESSURE,
+    LongTermMerger, LongTermWriter, MergeError, MergePass, MergeSettled, MergeStart, SegmentMerge,
+    UploadError,
 };
 use iggy_object_store::{
     InlineTierExecutor, ManifestSegment, MemoryStore, ObjectStore, PutBody, PutOptions,
@@ -561,6 +562,7 @@ async fn given_the_merge_output_key_taken_when_merging_should_drop_the_registrat
 
     let outcome = Ok(Err(MergeError::Upload(UploadError::Diverged {
         key: long_term_key(taken.0, taken.1, SegmentObject::Log),
+        divergence: Divergence::Metadata,
     })));
     assert_eq!(partition.finish_segment_merge(id, outcome), None);
 
