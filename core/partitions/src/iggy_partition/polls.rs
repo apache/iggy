@@ -25,8 +25,8 @@ use crate::poll_plan::PollReadResult;
 use crate::producer_state::{ProducerAdmission, StampedBatch};
 use consensus::client_table::CachedReply;
 use consensus::{
-    AutoCommitRequestContext, Consensus, LocalRequestOrder, PlaneKind, Project, Sequencer,
-    build_reply_from_request,
+    AutoCommitRequestContext, Consensus, LocalRequestOrder, Pipeline, PlaneKind, Project,
+    Sequencer, build_reply_from_request,
 };
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
@@ -664,8 +664,23 @@ where
         Ok(batches)
     }
 
+    pub(super) fn local_pipeline_full(&self) -> bool {
+        if self.consensus.pipeline_is_full() {
+            return true;
+        }
+        if !(self.keeps_long_term_log()
+            || self.peer_log().is_some()
+            || self.linked
+            || self.runtime_options.geo_link_origin)
+        {
+            return false;
+        }
+        let depth = self.consensus.with_pipeline(Pipeline::prepare_queue_max);
+        depth > 1 && self.consensus.pipeline_len() + 1 == depth
+    }
+
     pub(crate) fn local_request_must_queue(&self) -> bool {
-        self.consensus.pipeline_is_full()
+        self.local_pipeline_full()
             || self
                 .consensus
                 .with_pipeline(|pipeline| !pipeline.request_queue_is_empty())
@@ -791,8 +806,7 @@ where
         let size = u32::try_from(total_size).map_err(|_| IggyError::InvalidConfiguration)?;
         // Reserve the owner trailer without exposing it to request decoders before projection.
         let mut message = Message::<RoutedRequestHeader>::new(
-            total_size
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE,
+            total_size + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OFFSET_OVERHEAD,
         );
         message.as_mut_slice()[header_size..total_size].copy_from_slice(&body);
         Ok(

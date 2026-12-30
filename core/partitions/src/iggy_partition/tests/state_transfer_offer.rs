@@ -19,6 +19,11 @@ use super::peer_log::ORIGIN_ROOT;
 use super::segment_chain::PREFIX;
 use super::*;
 use crate::PeerLogError;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+
+mod learner_handoffs;
+mod shadow_installs;
 
 /// An offer whose frontier sits below this replica's own offset counter is
 /// refused: installing it would rewind the counter, and the next replicated
@@ -49,6 +54,7 @@ async fn given_offer_below_local_counter_when_installed_should_refuse_rewind() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 50,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -106,6 +112,7 @@ async fn given_an_empty_chain_installed_at_a_frontier_when_a_stale_offer_arrives
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 1_000,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -1038,8 +1045,10 @@ async fn given_an_unsyncable_messages_writer_when_installing_should_refuse_the_b
     let directory = tempfile::tempdir().unwrap();
     let wal = directory.path().join("wal");
     let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let pipe_path = format!("/proc/self/fd/{}", writer.as_raw_fd());
     let messages_writer =
-        MessagesWriter::new("/dev/null", Rc::new(AtomicU64::new(0)), false, false, None)
+        MessagesWriter::new(&pipe_path, Rc::new(AtomicU64::new(0)), false, false, None)
             .await
             .unwrap();
     let index_path = directory.path().join("segment.index");

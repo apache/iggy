@@ -578,3 +578,324 @@ async fn given_an_overdue_probe_when_probing_again_should_withhold_evidence_unti
     assert_eq!(sent(4).0, 2);
     assert!(carries_evidence(4), "the reply restores the evidence");
 }
+
+/// The backup ages the evidence of a probe from its receipt of the probe
+/// before, so the primary ages it to the answer to that probe. An age taken
+/// at the send would count the time between the two probes twice.
+#[compio::test]
+async fn given_an_answered_probe_when_probing_again_later_should_age_the_evidence_to_the_answer() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, REPLICAS, 0);
+    let epoch = shard.bus.monotonic_now();
+    let advance = |millis| {
+        shard
+            .bus
+            .now
+            .set(Some(epoch + Duration::from_millis(millis)));
+    };
+    let sent = |index: usize| shard.bus.sent.borrow()[index];
+    let answer = |index: usize| {
+        let (replica, mut reply) = sent(index);
+        reply.replica = replica;
+        reply.kind = PrimaryRebalanceKind::MetadataReply;
+        reply
+    };
+    let age = |millis| u64::try_from(Duration::from_millis(millis).as_nanos()).unwrap();
+
+    shard.tick_primary_rebalance().await;
+    advance(10);
+    shard.on_primary_rebalance(answer(0), Vec::new()).await;
+    advance(400);
+    shard.tick_primary_rebalance().await;
+    let (replica, reprobe) = sent(2);
+    assert_eq!(replica, 1);
+    assert_eq!(
+        reprobe.quorum_age_ns,
+        age(10),
+        "the evidence of the probe sent at 0 ms is aged to its answer at 10 ms"
+    );
+
+    advance(450);
+    shard.on_primary_rebalance(answer(2), Vec::new()).await;
+    advance(1_400);
+    shard.tick_primary_rebalance().await;
+    let (replica, probe) = sent(3);
+    assert_eq!(replica, 1);
+    assert_eq!(
+        probe.quorum_age_ns,
+        age(50),
+        "the evidence of the probe sent at 400 ms is aged to its answer at 450 ms"
+    );
+}
+
+/// A probe carries the metadata configuration epoch of its primary. A backup
+/// that entered a newer epoch must not refresh its admission from a primary
+/// still in the old one, the direction a revoked user's write takes, or it
+/// keeps writing past the freshness window.
+#[compio::test]
+async fn given_a_metadata_probe_from_an_older_configuration_epoch_should_not_credit_admission() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    let epoch = shard.bus.monotonic_now();
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::all(3),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_min(1);
+    consensus.enter_configuration_in_place(target, 3).unwrap();
+    frontier.advance(1);
+
+    // The old primary, still in epoch 0, probes this backup, now in epoch 1.
+    let mut probe = probe_header(consensus, 100);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    probe.commit = 1;
+    probe.configuration_epoch = consensus.configuration_epoch() - 1;
+    let mut previous = probe;
+    previous.nonce -= 1;
+    shard.on_primary_rebalance(previous, Vec::new()).await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+    assert!(
+        !frontier.partition_requests_allowed(epoch),
+        "a probe from an older configuration epoch gives no freshness credit"
+    );
+
+    // A probe in this backup's own epoch opens admission on the same evidence.
+    probe.configuration_epoch = consensus.configuration_epoch();
+    probe.nonce += 10;
+    let mut matching_previous = probe;
+    matching_previous.nonce -= 1;
+    shard
+        .on_primary_rebalance(matching_previous, Vec::new())
+        .await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+    assert!(
+        frontier.partition_requests_allowed(epoch),
+        "the same evidence in this backup's epoch opens admission"
+    );
+}
+
+/// A reply carries the configuration epoch of the probe it answers. A primary
+/// that has entered a new epoch must not credit admission from a voter still
+/// in the old one.
+#[compio::test]
+async fn given_a_metadata_reply_from_another_configuration_epoch_should_not_credit_admission() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, REPLICAS, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    let epoch = shard.bus.monotonic_now();
+    shard.tick_primary_rebalance().await;
+    shard.bus.now.set(Some(epoch + Duration::from_secs(3)));
+    let now = shard.bus.monotonic_now();
+    let mut reply = shard.bus.sent.borrow()[0].1;
+    reply.replica = 1;
+    reply.kind = PrimaryRebalanceKind::MetadataReply;
+    reply.ready = 0;
+    reply.configuration_epoch = consensus.configuration_epoch() + 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        !frontier.partition_requests_allowed(now),
+        "a reply from another configuration epoch gives no freshness credit"
+    );
+
+    reply.configuration_epoch = consensus.configuration_epoch();
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+    assert!(
+        frontier.partition_requests_allowed(now),
+        "the same reply in this epoch opens admission"
+    );
+}
+
+/// A backup holds a probe whose commit it has not applied. Once that probe's
+/// evidence outruns the freshness window, a later probe of a higher commit
+/// takes its place instead of being thrown away, so admission reopens the
+/// moment the backup catches up.
+#[compio::test]
+async fn given_an_expired_held_probe_when_a_fresh_probe_arrives_should_credit_the_fresh_evidence() {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    let epoch = shard.bus.monotonic_now();
+    let mut probe = probe_header(consensus, 100);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    let mut previous = probe;
+    previous.nonce -= 1;
+    probe.commit = COMMITTED;
+    shard.on_primary_rebalance(previous, Vec::new()).await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+
+    // The held probe ages past the window while probes keep arriving for the
+    // commit the backup still cannot apply.
+    let stale = FRESHNESS_WINDOW + Duration::from_secs(1);
+    shard.bus.now.set(Some(epoch + stale));
+    probe.nonce += 1;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+
+    // The primary commits past it and probes for the new commit with fresh
+    // evidence, which replaces the expired held probe.
+    probe.nonce += 1;
+    probe.commit = COMMITTED + 1;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+
+    frontier.advance(COMMITTED + 1);
+    shard.tick_primary_rebalance().await;
+
+    let now = epoch + stale;
+    assert!(
+        frontier.partition_requests_allowed(
+            (now + FRESHNESS_WINDOW)
+                .checked_sub(Duration::from_nanos(1))
+                .unwrap()
+        ),
+        "the fresh probe replaces the expired held one and credits admission"
+    );
+    assert!(
+        !frontier.partition_requests_allowed(now + FRESHNESS_WINDOW),
+        "the credit is that of the fresh probe, not the expired held one"
+    );
+}
+
+/// A matching configuration epoch is not proof of a live quorum on its own. Two
+/// isolated source voters that hold the committed cut stay in the old epoch and
+/// probe each other with matching epochs, so a backup whose log holds the cut
+/// must withhold admission credit, or a revoked principal keeps writing past
+/// the freshness window.
+#[compio::test]
+async fn given_a_held_metadata_cut_when_probed_in_the_source_epoch_should_withhold_admission() {
+    // A backup with no open cut credits admission from a fresh, matching-epoch
+    // probe: the same evidence the sealed backup below receives.
+    let (healthy, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    prime_and_credit_backup(&healthy).await;
+    assert!(
+        healthy
+            .plane
+            .metadata()
+            .applied_frontier()
+            .partition_requests_allowed(healthy.bus.monotonic_now()),
+        "a fresh matching-epoch probe opens admission without a held cut"
+    );
+
+    // The same probe, to a backup whose log holds the committed cut out of its
+    // epoch, credits nothing: the epoch comparison cannot tell its stale quorum
+    // apart from a live one, so the seal of the source must close admission.
+    let (sealed, _inbox) =
+        owner_with_metadata_transition::<PingPongSuperblock>(1, 3, 0, source_cut_transition());
+    let consensus = sealed.plane.metadata().consensus.as_ref().unwrap();
+    assert!(
+        sealed.plane.metadata().source_sealed_by_cut(consensus),
+        "the held cut seals the source epoch"
+    );
+    prime_and_credit_backup(&sealed).await;
+    assert!(
+        !sealed
+            .plane
+            .metadata()
+            .applied_frontier()
+            .partition_requests_allowed(sealed.bus.monotonic_now()),
+        "a backup holding the cut must not credit admission from its stale epoch"
+    );
+}
+
+/// A probe of a configuration this node has not entered yet waits for the
+/// entry. The primary drops the answer to a probe past `PROBE_TIMEOUT`, so a
+/// probe kept longer than that is dropped on entry and answers nothing.
+#[test]
+fn given_a_kept_probe_of_a_newer_configuration_when_entered_past_the_probe_timeout_should_drop_it()
+{
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let received = Instant::now();
+    let mut probe = probe_header(consensus, 100);
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let entered = probe.configuration_epoch;
+
+    for (waited, kept) in [
+        (PROBE_TIMEOUT, true),
+        (PROBE_TIMEOUT + Duration::from_millis(1), false),
+    ] {
+        let mut state = PrimaryRebalance::default();
+        state.hold_early_probe(probe, Vec::new(), received);
+        let taken = state.take_entered_probe(entered, received + waited);
+        assert_eq!(
+            taken.map(|early| early.header.nonce),
+            kept.then_some(probe.nonce),
+            "a probe kept for {waited:?}"
+        );
+        assert!(state.early_probe.is_none(), "the entry takes the probe");
+    }
+}
+
+/// The primary drops the answer to a probe older than one this node accepted
+/// since, so a kept probe that a probe accepted after it outranks is dropped
+/// on entry and answers nothing.
+#[test]
+fn given_a_kept_probe_of_a_newer_configuration_when_a_newer_probe_was_accepted_since_should_drop_it()
+ {
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = Instant::now();
+    let mut probe = probe_header(consensus, 100);
+    probe.configuration_epoch = consensus.configuration_epoch() + 1;
+    let entered = probe.configuration_epoch;
+
+    for (accepted_nonce, kept) in [(99, true), (100, false), (101, false)] {
+        let mut state = PrimaryRebalance::default();
+        state.hold_early_probe(probe, Vec::new(), now);
+        let mut accepted = probe;
+        accepted.nonce = accepted_nonce;
+        let _: Option<Instant> = state.accept_probe(&accepted, now);
+        let taken = state.take_entered_probe(entered, now);
+        assert_eq!(
+            taken.map(|early| early.header.nonce),
+            kept.then_some(probe.nonce),
+            "a probe kept beside an accepted one of nonce {accepted_nonce}"
+        );
+        assert!(state.early_probe.is_none(), "the entry takes the probe");
+    }
+}
+
+/// Prime a backup with a first probe and credit it from a second, both fresh
+/// and in the backup's own epoch. The second carries the evidence.
+async fn prime_and_credit_backup(shard: &TestShard) {
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, 100);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    let mut previous = probe;
+    previous.nonce -= 1;
+    shard.on_primary_rebalance(previous, Vec::new()).await;
+    shard.on_primary_rebalance(probe, Vec::new()).await;
+}
+
+/// A committed cut of the metadata group out of epoch 0 toward epoch 1, as the
+/// log of a source voter holds it before the voter enters the target.
+fn source_cut_transition() -> MetadataTransitionRecord {
+    MetadataTransitionRecord {
+        operation_id: 20,
+        request_id: 1,
+        source: StoredConfiguration {
+            epoch: 0,
+            members: vec![0, 1, 2],
+            incarnations: Vec::new(),
+        },
+        target: StoredConfiguration {
+            epoch: 1,
+            members: vec![0, 1],
+            incarnations: [0x10, 0x11].map(StorageIncarnation::from).to_vec(),
+        },
+        primary_node: 0,
+        staged_nodes: 0,
+        phase: BootstrapPhase::Cut {
+            cut_op: 5,
+            cut_view: 0,
+            target_view: 1,
+        },
+        created_at_us: 0,
+        updated_op: 0,
+    }
+}

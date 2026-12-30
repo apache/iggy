@@ -153,7 +153,12 @@ async fn given_a_store_that_stalls_a_put_when_the_backoff_passes_should_store_th
     let finished = finished_upload(&owner).await;
 
     assert!(
-        matches!(finished.outcome, Ok(Ok(()))),
+        matches!(
+            finished.outcome,
+            Ok(Ok(partitions::StoredSegment {
+                larger_max_timestamp: None
+            }))
+        ),
         "{:?}",
         finished.outcome
     );
@@ -184,7 +189,12 @@ async fn given_a_store_that_takes_each_piece_slowly_when_uploading_should_store_
     let finished = finished_upload(&owner).await;
 
     assert!(
-        matches!(finished.outcome, Ok(Ok(()))),
+        matches!(
+            finished.outcome,
+            Ok(Ok(partitions::StoredSegment {
+                larger_max_timestamp: None
+            }))
+        ),
         "{:?}",
         finished.outcome
     );
