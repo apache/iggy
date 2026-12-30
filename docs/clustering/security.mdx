@@ -73,7 +73,7 @@ Two certificate modes exist:
 
 ## HTTP tokens across the cluster
 
-Follower nodes forward control-plane HTTP requests (stream, topic, user, and similar metadata operations) to the current metadata primary, so **any node can answer any control-plane request**. This requires JWT key material that every node can verify, from either of two sources:
+Follower nodes forward control-plane HTTP writes (stream, topic, user, and similar metadata operations) to the current metadata primary, so **any node can accept any control-plane write**. They answer control-plane reads from their own state, which can lag the primary, unless the request sets `consistency=linearizable` on a route that supports it. Forwarding requires JWT key material that every node can verify, from either of two sources:
 
 - explicitly configured `http.jwt` signing secrets, identical on every node, or
 - the cluster PSK: when HTTP is enabled, cluster auth is enabled, and no `http.jwt` secrets are configured, the signing key is derived from `shared_secret`.
