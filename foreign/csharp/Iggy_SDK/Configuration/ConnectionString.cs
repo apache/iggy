@@ -142,6 +142,7 @@ internal static class ConnectionString
             UseExponentialBackoff = false
         };
         var heartbeatInterval = TimeSpan.FromSeconds(5);
+        var validateCertificate = true;
         var maxPendingOperations = IggyClientConfigurator.DEFAULT_MAX_PENDING_OPERATIONS;
         var maxPendingOperationBytes = IggyClientConfigurator.DEFAULT_MAX_PENDING_OPERATION_BYTES;
 
@@ -159,7 +160,12 @@ internal static class ConnectionString
                 case "tls_ca_file":
                     tlsSettings.CertificatePath = value;
                     break;
+                case "tls_validate_certificate":
+                    validateCertificate = ParseBoolean(name, value);
+                    break;
+                case "reconnection_max_retries":
                 case "reconnection_retries":
+                    // reconnection_retries is the deprecated alias, and the last occurrence wins.
                     ApplyReconnectionRetries(reconnectionSettings, name, value);
                     break;
                 case "reconnection_interval":
@@ -199,6 +205,14 @@ internal static class ConnectionString
         if (tlsSettings.Enabled && string.IsNullOrEmpty(tlsSettings.CertificatePath))
         {
             throw new FormatException("Option \"tls\" requires \"tls_ca_file\".");
+        }
+
+        // The TCP client always checks the server certificate against tls_ca_file and has no
+        // setting to skip it, so refuse the request instead of connecting with checks still on.
+        if (tlsSettings.Enabled && !validateCertificate)
+        {
+            throw new FormatException(
+                "Option \"tls_validate_certificate\" must be true, because the C# SDK always validates the server certificate.");
         }
 
         return (tlsSettings, reconnectionSettings, heartbeatInterval, maxPendingOperations, maxPendingOperationBytes);

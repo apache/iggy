@@ -128,22 +128,23 @@ become the auto-login, either `username:password` or a personal access token alo
 
 ```swift
 let client = try IggyClient(connectionString: "iggy://iggy:iggy@localhost:8090?tls=true&tls_ca_file=/etc/iggy/ca.pem")
-let configuration = try ClientConfiguration(connectionString: "iggy+tcp://\(token)@[::1]:8090?reconnection_retries=5")
+let configuration = try ClientConfiguration(connectionString: "iggy+tcp://\(token)@[::1]:8090?reconnection_max_retries=5")
 ```
 
-The options are `tls`, `tls_domain`, `tls_ca_file`, `reconnection_retries` (a count or
-`unlimited`), `reconnection_interval`, `reestablish_after`, `heartbeat_interval`, `nodelay`,
-`max_pending_operations`, and `max_pending_operation_bytes`. Durations take the spellings
-of the Rust SDK, such as `500ms`, `5s`, or `1h 30m`. An unknown option or a malformed
-value fails with `invalidConnectionString`, and a bad retry count with
-`invalidNumberValue`. Only the `iggy://` and `iggy+tcp://` schemes are accepted.
+The options are `tls`, `tls_domain`, `tls_ca_file`, `tls_validate_certificate`,
+`reconnection_max_retries` (a count or `unlimited`), `reconnection_interval`,
+`reestablish_after`, `heartbeat_interval`, `nodelay`, `max_pending_operations`, and
+`max_pending_operation_bytes`. `reconnection_retries` is a deprecated alias of
+`reconnection_max_retries`. Durations take the spellings of the Rust SDK, such as `500ms`,
+`5s`, or `1h 30m`. An unknown option or a malformed value, including a bad retry count,
+fails with `invalidConnectionString`, as in Rust. A malformed value fails even when a
+later value of the same option is valid, and otherwise the last value wins. Only the
+`iggy://` and `iggy+tcp://` schemes are accepted.
 
-Swift does not yet accept the Rust TCP options `reconnection_max_retries` and
-`tls_validate_certificate`. Rust reports an invalid retry count as
-`InvalidConnectionString`. Cross-SDK connection-string compatibility is tracked
-in [#4883](https://github.com/apache/iggy/issues/4883).
-
-Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
+Swift and Rust both accept only `true` or `false` for `tls`, `tls_validate_certificate`
+and `nodelay`. `tls_validate_certificate` defaults to `true` and has no effect without
+`tls=true`. Setting it to `false` turns off the check of the server certificate, which
+exposes the connection to interception, so use it only for testing.
 
 Some options read differently than in Rust:
 

@@ -81,6 +81,42 @@ describe('parseConnectionString', () => {
     );
   });
 
+  it('maps tls_validate_certificate to rejectUnauthorized', () => {
+    assert.deepEqual(
+      parseConnectionString(
+        'iggy://iggy:secret@localhost:8090?tls=true&tls_validate_certificate=false'
+      ).options,
+      { host: 'localhost', port: 8090, rejectUnauthorized: false }
+    );
+    assert.deepEqual(
+      parseConnectionString(
+        'iggy://iggy:secret@localhost:8090?tls=true&tls_validate_certificate=true'
+      ).options,
+      { host: 'localhost', port: 8090, rejectUnauthorized: true }
+    );
+    // Left out, Node keeps its own default and checks the certificate.
+    assert.deepEqual(
+      parseConnectionString('iggy://iggy:secret@localhost:8090?tls=true').options,
+      { host: 'localhost', port: 8090 }
+    );
+  });
+
+  it('maps reconnection_max_retries and lets the last retry spelling win', () => {
+    const retries = (options: string) => parseConnectionString(
+      `iggy://iggy:secret@localhost:8090?${options}`
+    ).reconnect?.maxRetries;
+    assert.equal(retries('reconnection_max_retries=7'), 7);
+    assert.equal(retries('reconnection_max_retries=unlimited'), MAX_U32);
+    assert.equal(retries('reconnection_retries=3&reconnection_max_retries=5'), 5);
+    assert.equal(retries('reconnection_max_retries=5&reconnection_retries=3'), 3);
+    for (const value of ['three', '-1', '4294967296'])
+      assert.throws(
+        () => retries(`reconnection_max_retries=${value}`),
+        TypeError,
+        `accepted reconnection_max_retries=${value}`
+      );
+  });
+
   it('maps reconnection and heartbeat options', () => {
     assert.deepEqual(
       parseConnectionString(
@@ -242,6 +278,10 @@ describe('parseConnectionString', () => {
       'iggy://iggy:secret@localhost:8090?unknown=value',
       'iggy://iggy:secret@localhost:8090?tls=maybe',
       'iggy://iggy:secret@localhost:8090?reconnection_retries=three',
+      'iggy://iggy:secret@localhost:8090?reconnection_max_retries=three',
+      'iggy://iggy:secret@localhost:8090?reconnection_max_retries=3&reconnection_retries=x',
+      'iggy://iggy:secret@localhost:8090?tls_validate_certificate=maybe',
+      'iggy://iggy:secret@localhost:8090?tls_validate_certificate=TRUE',
       'iggy://iggy:secret@[::1:8090',
       'iggy://iggy:secret@[]:8090',
       'iggy://iggy:secret@[::1]x:8090',
@@ -262,6 +302,8 @@ describe('parseConnectionString', () => {
       'iggy://iggy:hunter2@localhost:8090?unknown=value',
       'iggy://iggy:hunter2@localhost:8090?tls=maybe',
       'iggy://iggy:hunter2@localhost:8090?reconnection_retries=three',
+      'iggy://iggy:hunter2@localhost:8090?reconnection_max_retries=three',
+      'iggy://iggy:hunter2@localhost:8090?tls_validate_certificate=maybe',
       'iggy://iggy:hunter2@localhost:8090?max_pending_operations=0',
       'iggy://iggy:hunter2@localhost:70000'
     ]) {

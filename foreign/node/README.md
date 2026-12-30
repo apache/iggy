@@ -782,10 +782,16 @@ const stats = await client.system.getStats();
 
 Supported schemes are `iggy://` (TCP, default) and `iggy+tcp://`. Credentials
 are `username:password` or a single personal access token. Options mirror the
-other SDKs: `tls`, `tls_domain`, `tls_ca_file`, `reconnection_retries`,
-`reconnection_interval`, `heartbeat_interval`, `nodelay`, `max_pending_operations`
-and `max_pending_operation_bytes`. `reestablish_after`
-is accepted for format compatibility but has no Node equivalent.
+other SDKs: `tls`, `tls_domain`, `tls_ca_file`, `tls_validate_certificate`,
+`reconnection_max_retries`, `reconnection_interval`, `heartbeat_interval`, `nodelay`,
+`max_pending_operations` and `max_pending_operation_bytes`. `reconnection_retries`
+is a deprecated alias of `reconnection_max_retries`, and the last of the two wins.
+`reestablish_after` is accepted for format compatibility but has no Node equivalent.
+
+`tls_validate_certificate=false` sets the Node TLS option `rejectUnauthorized` to
+`false`, so the client does not check the server certificate. It has no effect
+without `tls=true`. The connection is then open to interception, so use it only
+for testing.
 
 note: `SimpleClient` does not accept a connection string: it wraps an existing
 `RawClient` instance rather than building one from configuration. Pass the
@@ -796,7 +802,7 @@ resulting raw client to `SimpleClient` if needed.
 
 | option | limit |
 | --- | --- |
-| `reconnection_retries` | integer up to `4294967295` (u32 max). Larger values are rejected like Rust's u32 overflow, and `unlimited` maps to this ceiling. Defaults to unlimited |
+| `reconnection_max_retries`, `reconnection_retries` | integer up to `4294967295` (u32 max). Larger values are rejected like Rust's u32 overflow, and `unlimited` maps to this ceiling. Defaults to unlimited |
 | `heartbeat_interval` | duration up to `2147483647ms` (Node's largest timer delay). `0` disables heartbeats |
 | `reconnection_interval` | positive duration (`ms`, `s`, `m`, `h`) up to `2147483647ms` (Node's largest timer delay). Zero spellings are rejected. Defaults to `1s` |
 | port in the authority | decimal up to `65535` |

@@ -62,7 +62,9 @@ const (
 //	tls=true|false              enable TLS
 //	tls_domain=<name>           TLS server name indication (SNI)
 //	tls_ca_file=<path>          CA certificate file for verification
-//	reconnection_retries=<n|unlimited>
+//	tls_validate_certificate=true|false
+//	reconnection_max_retries=<n|unlimited>
+//	reconnection_retries=<n|unlimited>, a deprecated alias
 //	reconnection_interval=<non-zero duration>
 //	reestablish_after=<duration>
 //	heartbeat_interval=<non-zero duration>
@@ -76,6 +78,10 @@ const (
 // types them as non-zero durations whose wire format carries whole
 // microseconds; reestablish_after takes the zero spellings, which Rust
 // accepts there.
+// tls_validate_certificate defaults to true and takes effect only with
+// tls=true. Setting it to false turns off the check of the server
+// certificate, so use it only for testing.
+//
 // The Go client keeps its own reconnect pacing, so the reconnection
 // spellings are validated for compatibility and then ignored, and
 // a value the other SDKs would reject is still rejected here, so one
@@ -120,11 +126,7 @@ func ParseConnectionString(connectionString string) ([]tcp.Option, error) {
 		return nil, ierror.InvalidConnectionString{}
 	}
 
-	// The no-delay default lives here for the no-options path and in
-	// parseConnectionOptions for queries, so a query that leaves the
-	// spelling out keeps Nagle off.
-	var tlsConfig parsedTLS
-	tlsConfig.noDelay = true
+	tlsConfig := defaultParsedTLS()
 	if len(serverAndOptions) == 2 {
 		tlsConfig, err = parseConnectionOptions(serverAndOptions[1])
 		if err != nil {
@@ -157,6 +159,7 @@ func ParseConnectionString(connectionString string) ([]tcp.Option, error) {
 		if tlsConfig.caFile != "" {
 			tlsOpts = append(tlsOpts, tcp.WithTLSCAFile(tlsConfig.caFile))
 		}
+		tlsOpts = append(tlsOpts, tcp.WithTLSValidateCertificate(tlsConfig.validateCertificate))
 		options = append(options, tcp.WithTLS(tlsOpts...))
 	}
 	options = append(options, tcp.WithNoDelay(tlsConfig.noDelay))
@@ -201,20 +204,27 @@ func parseCredentials(userinfo string) (tcp.Credentials, error) {
 }
 
 type parsedTLS struct {
-	enabled bool
-	domain  string
-	caFile  string
-	noDelay bool
+	enabled             bool
+	domain              string
+	caFile              string
+	validateCertificate bool
+	noDelay             bool
 	// heartbeatIntervalNanos carries the parsed heartbeat_interval, zero
 	// when the spelling is absent so the client keeps its own pacing.
 	heartbeatIntervalNanos uint64
+}
+
+// defaultParsedTLS holds the values a connection string gets for the
+// spellings it leaves out: Nagle off and certificate checks on.
+func defaultParsedTLS() parsedTLS {
+	return parsedTLS{validateCertificate: true, noDelay: true}
 }
 
 // parseConnectionOptions validates the shared connection-string grammar,
 // keeping the tls and heartbeat options and ignoring the reconnect
 // spellings the Go client does not take from a connection string.
 func parseConnectionOptions(optionsString string) (parsedTLS, error) {
-	parsed := parsedTLS{noDelay: true}
+	parsed := defaultParsedTLS()
 	if optionsString == "" {
 		return parsed, ierror.InvalidConnectionString{}
 	}
@@ -233,10 +243,15 @@ func parseConnectionOptions(optionsString string) (parsedTLS, error) {
 			parsed.domain = value
 		case "tls_ca_file":
 			parsed.caFile = value
-		case "reconnection_retries":
+		case "tls_validate_certificate":
+			if value != "true" && value != "false" {
+				return parsed, ierror.InvalidConnectionString{}
+			}
+			parsed.validateCertificate = value == "true"
+		case "reconnection_max_retries", "reconnection_retries":
 			if value != "unlimited" {
 				if _, err := strconv.ParseUint(value, 10, 32); err != nil {
-					return parsed, ierror.InvalidNumberValue{}
+					return parsed, ierror.InvalidConnectionString{}
 				}
 			}
 		case "reconnection_interval", "heartbeat_interval":

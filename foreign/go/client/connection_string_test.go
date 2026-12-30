@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
 	. "github.com/apache/iggy/foreign/go/internal/fakevsr"
 	"github.com/apache/iggy/foreign/go/internal/vsr"
@@ -268,6 +269,67 @@ func TestParseConnectionString_TLSEnabledByQueryString(t *testing.T) {
 	assert.Equal(t, uint32(command.GetClusterMetadataCode), recorded[1].Code())
 }
 
+// TestParseConnectionString_SkipsTheCertificateCheckWhenValidationIsOff
+// connects to a server whose certificate no trusted CA signed, which only
+// works when tls_validate_certificate=false reaches the TLS config.
+func TestParseConnectionString_SkipsTheCertificateCheckWhenValidationIsOff(t *testing.T) {
+	certificate, _ := SelfSignedCert(t)
+	server := Listen(t, func(conn net.Conn) net.Conn {
+		return tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	})
+
+	opts, err := ParseConnectionString("iggy://iggy:iggy@" + server.Listener().Addr().String() +
+		"?tls=true&tls_validate_certificate=false")
+	require.NoError(t, err)
+	cli, err := NewIggyClient(WithTcp(opts...))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cli.Close() })
+
+	require.NoError(t, cli.Connect(context.Background()))
+	recorded := server.Recorded()
+	require.NotEmpty(t, recorded)
+	assert.Equal(t, vsr.OperationRegister, recorded[0].Operation())
+}
+
+// TestParseConnectionString_ChecksTheCertificateByDefault keeps the
+// default secure: without tls_validate_certificate and without a CA file
+// the same untrusted certificate must fail the handshake.
+func TestParseConnectionString_ChecksTheCertificateByDefault(t *testing.T) {
+	certificate, _ := SelfSignedCert(t)
+	server := Listen(t, func(conn net.Conn) net.Conn {
+		return tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	})
+
+	opts, err := ParseConnectionString("iggy://iggy:iggy@" + server.Listener().Addr().String() + "?tls=true")
+	require.NoError(t, err)
+	cli, err := NewIggyClient(WithTcp(opts...))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cli.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.Error(t, cli.Connect(ctx))
+	assert.Empty(t, server.Recorded())
+}
+
+// TestParseConnectionString_MalformedRetryCountIsAnInvalidConnectionString
+// pins the error the Rust SDK returns for a bad retry count under both
+// spellings, so callers can match one error in every SDK.
+func TestParseConnectionString_MalformedRetryCountIsAnInvalidConnectionString(t *testing.T) {
+	for _, options := range []string{
+		"reconnection_retries=three",
+		"reconnection_max_retries=three",
+		"reconnection_max_retries=4294967296",
+		"reconnection_max_retries=3&reconnection_retries=three",
+	} {
+		t.Run(options, func(t *testing.T) {
+			_, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?" + options)
+			require.ErrorIs(t, err, ierror.InvalidConnectionString{})
+			assert.NotErrorIs(t, err, ierror.InvalidNumberValue{})
+		})
+	}
+}
+
 // TestParseConnectionString_RejectsMalformedConnectionStrings pins every
 // malformed shape the Node SDK rejects, copied from its test table. The Rust
 // SDK is laxer about some of these shapes, so the Node table is the shared
@@ -289,6 +351,11 @@ func TestParseConnectionString_RejectsMalformedConnectionStrings(t *testing.T) {
 		"iggy://iggy:secret@localhost:8090?tls=maybe",
 		"iggy://iggy:secret@localhost:8090?reconnection_retries=three",
 		"iggy://iggy:secret@localhost:8090?reconnection_retries=4294967296",
+		"iggy://iggy:secret@localhost:8090?reconnection_max_retries=three",
+		"iggy://iggy:secret@localhost:8090?reconnection_max_retries=4294967296",
+		"iggy://iggy:secret@localhost:8090?reconnection_max_retries=-1",
+		"iggy://iggy:secret@localhost:8090?tls_validate_certificate=maybe",
+		"iggy://iggy:secret@localhost:8090?tls_validate_certificate=TRUE",
 		"iggy://iggy:secret@localhost:8090?reconnection_interval=5",
 		"iggy://iggy:secret@localhost:8090?reconnection_interval=garbage",
 		"iggy://iggy:secret@localhost:8090?reconnection_interval=-1s",
@@ -357,6 +424,12 @@ func TestParseConnectionString_AcceptsUnlimitedRetries(t *testing.T) {
 		"reconnection_retries=unlimited",
 		"reconnection_retries=3",
 		"reconnection_retries=4294967295",
+		"reconnection_max_retries=unlimited",
+		"reconnection_max_retries=0",
+		"reconnection_max_retries=4294967295",
+		"reconnection_retries=3&reconnection_max_retries=5",
+		"tls_validate_certificate=true",
+		"tls_validate_certificate=false",
 	} {
 		t.Run(options, func(t *testing.T) {
 			opts, err := ParseConnectionString("iggy://iggy:secret@localhost:8090?" + options)
@@ -376,6 +449,8 @@ func TestParseConnectionString_ErrorsNeverLeakTheSecret(t *testing.T) {
 		"iggy://iggy:hunter2@localhost:8090?unknown=value",
 		"iggy://iggy:hunter2@localhost:8090?tls=maybe",
 		"iggy://iggy:hunter2@localhost:8090?reconnection_retries=three",
+		"iggy://iggy:hunter2@localhost:8090?reconnection_max_retries=three",
+		"iggy://iggy:hunter2@localhost:8090?tls_validate_certificate=maybe",
 		"iggy://iggy:hunter2@localhost:70000",
 	} {
 		opts, err := ParseConnectionString(value)

@@ -179,32 +179,38 @@ await client.ConnectAsync();
 
 // A personal access token instead of a username and password, plus options
 using var tokenClient = IggyClientFactory.CreateClient(
-    "iggy+tcp://iggypat-your-token@127.0.0.1:8090?heartbeat_interval=10s&reconnection_retries=5");
+    "iggy+tcp://iggypat-your-token@127.0.0.1:8090?heartbeat_interval=10s&reconnection_max_retries=5");
 
 // Parse into a configurator to adjust the remaining settings
 var config = IggyClientConfigurator.FromConnectionString("iggy://iggy:iggy@127.0.0.1:8090");
 config.LoggerFactory = loggerFactory;
 ```
 
-| Option                  | Default     | Description                                                                    |
-|-------------------------|-------------|--------------------------------------------------------------------------------|
-| `tls`                   | `false`     | `true` or `false`                                                              |
-| `tls_domain`            | server host | Server name for the TLS handshake, used for every node the client dials        |
-| `tls_ca_file`           | empty       | CA certificate path, read when connecting, required with `tls=true`            |
-| `reconnection_retries`  | `unlimited` | Count or `unlimited`. `0` turns reconnection off, also after a lost connection |
-| `reconnection_interval` | `1s`        | Fixed delay between attempts and before the first redial, at least `1ms`       |
-| `heartbeat_interval`    | `5s`        | Between `1ms` and about 49 days                                                |
-| `reestablish_after`     | -           | Validated, then ignored. `reconnection_interval` paces the first redial        |
-| `nodelay`               | -           | Validated, then ignored. The client always disables Nagle                      |
+| Option                     | Default     | Description                                                                    |
+|----------------------------|-------------|--------------------------------------------------------------------------------|
+| `tls`                      | `false`     | `true` or `false`                                                              |
+| `tls_domain`               | server host | Server name for the TLS handshake, used for every node the client dials        |
+| `tls_ca_file`              | empty       | CA certificate path, read when connecting, required with `tls=true`            |
+| `tls_validate_certificate` | `true`      | Only `true` with `tls=true`. The client always validates the certificate       |
+| `reconnection_max_retries` | `unlimited` | Count or `unlimited`. `0` turns reconnection off, also after a lost connection |
+| `reconnection_retries`     | -           | Deprecated alias of `reconnection_max_retries`. The last of the two wins       |
+| `reconnection_interval`    | `1s`        | Fixed delay between attempts and before the first redial, at least `1ms`       |
+| `heartbeat_interval`       | `5s`        | Between `1ms` and about 49 days                                                |
+| `reestablish_after`        | -           | Validated, then ignored. `reconnection_interval` paces the first redial        |
+| `nodelay`                  | -           | Validated, then ignored. The client always disables Nagle                      |
 
 `reestablish_after` and `nodelay` are accepted so that strings shared with other SDKs keep parsing, but
 they change nothing. The client has no `reestablish_after` window after a lost connection, and it always opens
 sockets with `NoDelay`, so `nodelay=false` does not turn Nagle back on even though the Rust and Node.js SDKs leave
 Nagle on by default.
 
-`reconnection_retries=0` differs from the Rust SDK. After a lost connection, Rust still makes one reconnect
+`reconnection_max_retries=0` differs from the Rust SDK. After a lost connection, Rust still makes one reconnect
 attempt, but this client fails the request at once. It also differs from `ReconnectionSettings.MaxRetries`,
-where `0` means unlimited, so the parser maps `reconnection_retries=0` to `Enabled = false` instead.
+where `0` means unlimited, so the parser maps `reconnection_max_retries=0` to `Enabled = false` instead.
+
+The client has no setting to skip the certificate check, so `tls_validate_certificate=false` with `tls=true`
+throws `FormatException` instead of connecting with validation still on. Without `tls=true` the option has no
+effect, as in the Rust SDK.
 
 Reconnection uses no exponential backoff, and after each reconnect the client waits
 `ReconnectionSettings.WaitAfterReconnect` (1 second by default). Credentials are taken literally: they are
