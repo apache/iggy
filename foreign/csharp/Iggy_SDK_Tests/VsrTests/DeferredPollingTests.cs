@@ -452,6 +452,7 @@ public sealed class DeferredPollingTests
     [Theory]
     [InlineData(PollCode)]
     [InlineData(FetchCode)]
+    [InlineData(CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE)]
     [InlineData(CancelCode)]
     public async Task given_a_deferred_code_when_sent_raw_should_refuse_it_before_the_wire(int code)
     {

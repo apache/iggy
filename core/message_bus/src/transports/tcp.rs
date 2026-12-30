@@ -50,6 +50,7 @@ use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
+use std::pin::pin;
 use std::rc::Rc;
 use tracing::{debug, error, trace};
 
@@ -427,7 +428,7 @@ async fn writer_loop(
     // Sized by the first wide batch; most connections never need it.
     let mut scratch: Vec<Frozen<MESSAGE_ALIGN>> = Vec::new();
     let mut write_receipts = Vec::new();
-    let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+    let mut shutdown_fut = pin!(shutdown.wait().fuse());
 
     loop {
         let first = futures::select! {

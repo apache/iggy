@@ -285,6 +285,14 @@ impl DataFile {
         self.file().sync_data().await
     }
 
+    /// Flush data and all inode metadata.
+    ///
+    /// # Errors
+    /// Returns any synchronization error on the open descriptor.
+    pub async fn sync_all(&self) -> io::Result<()> {
+        self.file().sync_all().await
+    }
+
     const fn file(&self) -> &File {
         match self {
             Self::Buffered(file) => file,

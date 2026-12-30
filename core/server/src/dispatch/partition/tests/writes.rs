@@ -180,7 +180,7 @@ async fn given_a_moved_partition_when_a_client_routing_by_view_writes_should_ref
         (unmoved, view_routing),
         (moved, ClientOrigin::capture(&shard.bus, TRANSPORT)),
     ] {
-        let mut dispatched = Box::pin(write(namespace, origin));
+        let mut dispatched = std::pin::pin!(write(namespace, origin));
         assert!(futures::poll!(dispatched.as_mut()).is_pending());
         assert!(
             owner_inbox.try_recv().is_ok(),

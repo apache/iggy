@@ -93,6 +93,7 @@ where
             expected_release_floor: None,
             segment_chain: None,
             remote_segments: None,
+            eviction_check: None,
             read_policy: crate::remote_segments::ReadPolicy::default(),
             peer_copy: None,
             peer_log: None,
@@ -107,6 +108,7 @@ where
             upload_wanted: Cell::new(false),
             long_term_changed: Cell::new(false),
             committed_truncation: None,
+            untrimmed_trim_point: None,
             object_deletes: ObjectDeletes::default(),
             long_term_deletes: Box::default(),
             object_delete_jobs: 0,
@@ -227,6 +229,7 @@ where
             transfer_failures: 0,
             transfer_refusals: 0,
             transfer_waits_for_store: false,
+            append_restage: false,
             transfer_rearm: None,
             segment_checksum_cache: RefCell::new(std::collections::HashMap::new()),
             reuse_scan_memo: RefCell::new(None),
@@ -243,10 +246,31 @@ where
         partition
     }
 
+    /// A fixture for tests that exercise the journal without opening a partition directory.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub fn with_in_memory_storage(
+        stats: Arc<PartitionStats>,
+        consensus: VsrConsensus<B>,
+        segment_size: iggy_common::IggyByteSize,
+    ) -> Self {
+        let mut partition = Self::new(stats, consensus);
+        partition.log.add_persisted_segment(
+            crate::Segment::new(0, segment_size),
+            server_common::SegmentStorage::default(),
+            None,
+            None,
+        );
+        partition.set_offset_space_used(false);
+        partition.stats.increment_segments_count(1);
+        partition
+    }
+
     /// Record the metadata incarnation this partition was built for.
     pub fn set_created_revision(&mut self, created_revision: u64) {
         if created_revision != self.created_revision() {
             self.retirement_debt.set(0);
+            self.append_restage = false;
         }
         self.consensus.set_partition_incarnation(created_revision);
     }

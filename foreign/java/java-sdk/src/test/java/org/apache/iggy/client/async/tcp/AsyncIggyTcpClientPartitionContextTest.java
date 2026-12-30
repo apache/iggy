@@ -221,6 +221,85 @@ class AsyncIggyTcpClientPartitionContextTest {
     }
 
     @Test
+    void shouldAskMetadataPrimaryWhenRecreatedTopicHitsLaggingCoordinator() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket coordinatorSocket = new ServerSocket(0, 4, loopback);
+                ServerSocket metadataLeaderSocket = new ServerSocket(0, 4, loopback)) {
+            int coordinatorPort = coordinatorSocket.getLocalPort();
+            int leaderPort = metadataLeaderSocket.getLocalPort();
+            AtomicInteger currentLeaderPort = new AtomicInteger(coordinatorPort);
+            AtomicLong currentIncarnation = new AtomicLong(1);
+            List<Long> primarySentIncarnations = new CopyOnWriteArrayList<>();
+            AtomicInteger coordinatorLookups = new AtomicInteger();
+            AtomicInteger leaderLookups = new AtomicInteger();
+
+            CompletableFuture<Void> coordinatorServed = serve(coordinatorSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED,
+                            clusterMetadata(coordinatorPort, leaderPort, currentLeaderPort.get()));
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    coordinatorLookups.incrementAndGet();
+                    // Coordinator lags behind and still reports the old incarnation 1.
+                    return Response.success(OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, leaderPort, 1));
+                }
+                throw new IllegalStateException("Unexpected coordinator request: " + request);
+            });
+            CompletableFuture<Void> leaderServed = serve(metadataLeaderSocket, request -> {
+                if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, bindBody(request));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED,
+                            clusterMetadata(coordinatorPort, leaderPort, currentLeaderPort.get()));
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    leaderLookups.incrementAndGet();
+                    return Response.success(
+                            OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, leaderPort, currentIncarnation.get()));
+                }
+                if (request.operation() == OPERATION_SEND_MESSAGES) {
+                    primarySentIncarnations.add(request.incarnation());
+                    return request.incarnation() == currentIncarnation.get()
+                            ? Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER)
+                            : Response.error(OPERATION_SEND_MESSAGES, HISTORY_UNAVAILABLE);
+                }
+                throw new IllegalStateException("Unexpected metadata leader request: " + request);
+            });
+
+            AsyncIggyTcpClient client = client(coordinatorSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                // First send warms the route with incarnation 1 while coordinator leads.
+                send(client).get(5, TimeUnit.SECONDS);
+                assertThat(primarySentIncarnations).containsExactly(1L);
+
+                // Metadata leadership moves to the other node, which recreates the topic at incarnation 2.
+                currentLeaderPort.set(leaderPort);
+                client.findLeaderElsewhere(client.getConnectionInfo()).get(5, TimeUnit.SECONDS);
+                currentIncarnation.set(2);
+
+                // Send without caller context hits 87 for incarnation 1, must query metadata primary and store in 2.
+                send(client).get(5, TimeUnit.SECONDS);
+                assertThat(primarySentIncarnations).containsExactly(1L, 1L, 2L);
+                assertThat(leaderLookups).hasValue(1);
+                assertThat(coordinatorLookups).hasValue(1);
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            coordinatorServed.get(5, TimeUnit.SECONDS);
+            leaderServed.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void shouldRefreshHistoryOnceAndReturnARepeatedRefusal() throws Exception {
         InetAddress loopback = InetAddress.getLoopbackAddress();
         try (ServerSocket coordinatorSocket = new ServerSocket(0, 4, loopback)) {

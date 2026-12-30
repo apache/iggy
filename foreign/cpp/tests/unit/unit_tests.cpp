@@ -631,6 +631,17 @@ TEST(ReadExceptionTest, IsLastingRefusalFollowsTheBridgeFlag) {
     }
 }
 
+TEST(ReadExceptionTest, RevokedReadCanHaveAnUnknownOrZeroFirstMissingOffset) {
+    iggy::ffi::ReadErrorInfo read_error{};
+    read_error.revoked = true;
+    const auto unknown = iggy::ReadExceptionTestPeer::FromBridge(read_error);
+    EXPECT_TRUE(unknown.Revoked());
+    EXPECT_FALSE(unknown.FirstMissing().has_value());
+    read_error.has_first_missing = true;
+    const auto known             = iggy::ReadExceptionTestPeer::FromBridge(read_error);
+    EXPECT_EQ(known.FirstMissing(), 0U);
+}
+
 TEST(GeoReadExceptionTest, ErrorOfTheSearchIsAReadExceptionWithoutAnOrigin) {
     iggy::ffi::GeoReadErrorInfo read_error{};
     read_error.read.has_partition_id = true;
@@ -828,6 +839,19 @@ TEST(IggyBlockingClientBuilderTest, RejectsTlsCaFileWhenTlsIsDisabled) {
 
 TEST(IggyBlockingClientBuilderTest, RejectsTlsValidationWhenTlsIsDisabled) {
     EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithTlsCertificateValidation().Build(), iggy::IggyException);
+}
+
+TEST(IggyBlockingClientBuilderTest, BuildsWithClientRack) {
+    EXPECT_NO_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("zone-a").Build());
+}
+
+TEST(IggyBlockingClientBuilderTest, RejectsEmptyClientRack) {
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack(""), iggy::IggyException);
+}
+
+TEST(IggyBlockingClientBuilderTest, RejectsWhitespaceOnlyClientRack) {
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("   "), iggy::IggyException);
+    EXPECT_THROW((void)iggy::IggyBlockingClient::Builder().WithClientRack("\t\n"), iggy::IggyException);
 }
 
 TEST(IggyBlockingClientBuilderTest, RejectsEmptyTlsSettings) {

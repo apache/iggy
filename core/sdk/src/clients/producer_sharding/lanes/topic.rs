@@ -18,7 +18,9 @@
 use crate::clients::producer::SendTarget;
 use crate::clients::producer_sharding::ShardMessageWithPermit;
 use iggy_common::IggyError;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 /// The batches of one topic that a worker routed and did not finish.
 ///
@@ -38,10 +40,26 @@ pub(super) struct TopicLanes {
     alone: Alone,
     ready: Vec<Start>,
     refusals: Refusals,
+    /// The partitions that the balanced batches prefer, in id order, none for any.
+    preferred: Arc<[u32]>,
 }
 
-/// What the later batches of a partition fail with, because it takes no write any more.
-pub(super) type Refusals = HashMap<u32, IggyError>;
+/// What the later batches of a partition or later keyed counts fail with, because they take no
+/// write any more.
+#[derive(Default)]
+pub(super) struct Refusals {
+    partitions: HashMap<u32, IggyError>,
+    /// Refusal for keyed batches that saw a later partition count than a keyed write whose
+    /// outcome stayed unknown: `(failed_keyed_count_id, failed_partitions_count, error)`.
+    /// `failed_keyed_count_id == 0` marks a refusal restored after the topic went idle.
+    keyed: Option<(u64, u32, IggyError)>,
+}
+
+impl Refusals {
+    pub(super) fn is_empty(&self) -> bool {
+        self.partitions.is_empty() && self.keyed.is_none()
+    }
+}
 
 /// A write that can start once the worker has a slot for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +136,10 @@ impl Alone {
 }
 
 impl TopicLanes {
-    pub(super) fn with_refusals(refusals: Refusals) -> Self {
+    pub(super) fn with_refusals(mut refusals: Refusals) -> Self {
+        if let Some((failed_id, _, _)) = &mut refusals.keyed {
+            *failed_id = 0;
+        }
         Self {
             refusals,
             ..Self::default()
@@ -127,6 +148,25 @@ impl TopicLanes {
 
     pub(super) fn into_refusals(self) -> Refusals {
         self.refusals
+    }
+
+    /// Takes the partitions that the balanced batches of the topic prefer from now on, in id
+    /// order, none for any. A partition without a write that they did not prefer before takes a
+    /// waiting one at once, as no write of it ends to wake it.
+    pub(super) fn prefer(&mut self, preferred: Arc<[u32]>) {
+        if preferred == self.preferred {
+            return;
+        }
+        self.preferred = preferred;
+        let Some(&largest) = self.balanced.keys().next_back() else {
+            return;
+        };
+        for partition_id in 0..largest {
+            if let Entry::Vacant(idle) = self.lanes.entry(partition_id) {
+                let _: &mut Lane = idle.insert(Lane::default());
+                self.wake(partition_id);
+            }
+        }
     }
 
     /// Takes the place of batch `seq` while its target is looked up.
@@ -202,15 +242,52 @@ impl TopicLanes {
     /// Keeps the batches that can go to another partition away from `partition_id`, and gives the
     /// others `error` as their [`refusal`](Self::refusal).
     pub(super) fn refuse(&mut self, partition_id: u32, error: IggyError) {
-        let _: Option<IggyError> = self.refusals.insert(partition_id, error);
+        let _: Option<IggyError> = self.refusals.partitions.insert(partition_id, error);
+    }
+
+    /// Refuses keyed batches that saw a later partition count than the keyed write currently in
+    /// flight on `partition_id`, because its outcome stayed unknown and a later write for the same
+    /// key on another partition could land before it.
+    pub(super) fn refuse_later_keyed(&mut self, partition_id: u32, error: IggyError) {
+        if let Some(lane) = self.lanes.get(&partition_id)
+            && let LaneState::Writing {
+                target:
+                    SendTarget::Keyed {
+                        partitions_count, ..
+                    },
+                keyed_count: Some(id),
+            } = lane.state
+        {
+            let _: &mut (u64, u32, IggyError) =
+                self.refusals
+                    .keyed
+                    .get_or_insert((id, partitions_count, error));
+        }
     }
 
     /// The error that the batches of `start` fail with instead of a write.
     pub(super) fn refusal(&self, start: Start) -> Option<&IggyError> {
-        match start {
-            Start::Partition(partition_id) => self.refusals.get(&partition_id),
-            Start::Alone => None,
+        let Start::Partition(partition_id) = start else {
+            return None;
+        };
+        if let Some(error) = self.refusals.partitions.get(&partition_id) {
+            return Some(error);
         }
+        if let Some((failed_id, failed_count, error)) = &self.refusals.keyed
+            && let Some(lane) = self.lanes.get(&partition_id)
+            && let LaneState::Writing {
+                target:
+                    SendTarget::Keyed {
+                        partitions_count, ..
+                    },
+                keyed_count: Some(id),
+            } = lane.state
+            && id > *failed_id
+            && (*failed_id > 0 || partitions_count != *failed_count)
+        {
+            return Some(error);
+        }
+        None
     }
 
     /// Frees what the write of `start` held.
@@ -366,8 +443,8 @@ impl TopicLanes {
         self.wake(partition_id);
     }
 
-    /// The first of `partitions_count` partitions from `first` on that can take a batch now. One
-    /// with a lane holds older batches.
+    /// The first of the partitions that a balanced batch of `partitions_count` prefers, from
+    /// `first` on, that can take a batch now. One with a lane holds older batches.
     fn available(&self, first: u32, partitions_count: u32) -> Option<u32> {
         // A partition that becomes available goes to the batches that wait for one, so none is
         // left while some of them wait.
@@ -375,18 +452,47 @@ impl TopicLanes {
             return None;
         }
         let first = first % partitions_count;
-        (first..partitions_count)
-            .chain(0..first)
-            .find(|partition_id| {
-                !self.lanes.contains_key(partition_id)
-                    && self.takes_balanced(*partition_id, partitions_count)
-            })
+        let free = |partition_id: &u32| {
+            !self.lanes.contains_key(partition_id)
+                && self.takes_balanced(*partition_id, partitions_count)
+        };
+        self.preferred_among(partitions_count).map_or_else(
+            || (first..partitions_count).chain(0..first).find(free),
+            |preferred| {
+                let from = preferred.partition_point(|&id| id < first);
+                preferred[from..]
+                    .iter()
+                    .chain(&preferred[..from])
+                    .copied()
+                    .find(free)
+            },
+        )
+    }
+
+    /// The partitions below `partitions_count` that the balanced batches prefer, or `None` for
+    /// any: when they prefer none of them, or none of those takes balanced batches any more.
+    fn preferred_among(&self, partitions_count: u32) -> Option<&[u32]> {
+        let preferred =
+            &self.preferred[..self.preferred.partition_point(|&id| id < partitions_count)];
+        preferred
+            .iter()
+            .any(|&id| self.takes_balanced(id, partitions_count))
+            .then_some(preferred)
+    }
+
+    /// Whether `partition_id` can take the balanced batches that saw `partitions_count`
+    /// partitions now: [`Self::takes_balanced`], and one that they prefer.
+    fn takes_picked(&self, partition_id: u32, partitions_count: u32) -> bool {
+        self.takes_balanced(partition_id, partitions_count)
+            && self
+                .preferred_among(partitions_count)
+                .is_none_or(|preferred| preferred.binary_search(&partition_id).is_ok())
     }
 
     /// Whether `partition_id` can take the balanced batches that saw `partitions_count`
     /// partitions. One with a refusal takes them only when all of those partitions have one.
     fn takes_balanced(&self, partition_id: u32, partitions_count: u32) -> bool {
-        let refuses = |id| self.refusals.contains_key(&id);
+        let refuses = |id| self.refusals.partitions.contains_key(&id);
         !refuses(partition_id) || (0..partitions_count).all(refuses)
     }
 
@@ -428,7 +534,7 @@ impl TopicLanes {
     fn next_balanced(&self, partition_id: u32) -> Option<(u64, u32)> {
         self.balanced
             .range(partition_id.saturating_add(1)..)
-            .filter(|(partitions_count, _)| self.takes_balanced(partition_id, **partitions_count))
+            .filter(|(partitions_count, _)| self.takes_picked(partition_id, **partitions_count))
             .filter_map(|(partitions_count, batches)| {
                 let first = batches.front()?;
                 Some((first.numbered.seq, *partitions_count))

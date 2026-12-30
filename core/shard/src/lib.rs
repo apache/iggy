@@ -93,16 +93,18 @@ mod store_view_reads;
 mod test_support;
 pub mod tier_service;
 mod topic_object_checks;
+#[cfg(feature = "simulator")]
+pub mod transfer_history;
 mod upload_pacing;
 
 use bytes::Bytes;
 pub use config::CoordinatorConfig;
+#[cfg(feature = "simulator")]
+use consensus::ReplicaSet;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
     Sequencer, VsrAction, VsrConsensus, dvc_blank,
 };
-#[cfg(feature = "simulator")]
-use consensus::{LocalPipeline, ReplicaSet};
 use futures::FutureExt;
 pub use host::{NoopHost, ShardHost};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
@@ -231,10 +233,8 @@ where
     pub replica_count: u8,
     /// The bus that every group sends on.
     pub bus: B,
-    /// Time source handed to every partition consensus group built from
-    /// this config (`init_partition`, simulator-only). Production groups
-    /// are built by `partition_helpers::build_partition_fresh` on the
-    /// system-clock default instead.
+    /// Time source handed to every simulator partition consensus group.
+    /// Production groups use the system clock.
     pub clock: ConsensusClock,
 }
 
@@ -242,11 +242,13 @@ where
 /// materialisation. Named because both values are `u64`-compatible revision or
 /// view stamps and swapping positional arguments would compile.
 #[cfg(feature = "simulator")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PartitionMaterialisation {
     epoch: u64,
     created_view: u32,
     first_initialization: bool,
+    /// Resolved once before the WAL opens, shared by boot and replay.
+    pub runtime: server_common::PartitionRuntimeOptions,
     consumer_offsets_max: usize,
     /// `None` when every node stores the partition.
     members: Option<ReplicaSet>,
@@ -268,11 +270,17 @@ impl PartitionMaterialisation {
     /// `created_view`. `first_initialization` says that this replica builds it
     /// for the first time.
     #[must_use]
-    pub const fn new(epoch: u64, created_view: u32, first_initialization: bool) -> Self {
+    pub const fn new(
+        epoch: u64,
+        created_view: u32,
+        first_initialization: bool,
+        runtime: server_common::PartitionRuntimeOptions,
+    ) -> Self {
         Self {
             epoch,
             created_view,
             first_initialization,
+            runtime,
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             members: None,
             created_op: 0,
@@ -313,55 +321,6 @@ impl PartitionMaterialisation {
     ) -> Self {
         self.group = Some((configuration, view_floor, learners));
         self
-    }
-
-    fn consensus<B: MessageBus + Clone>(
-        self,
-        config: &PartitionConsensusConfig<B>,
-        namespace: IggyNamespace,
-    ) -> Result<(VsrConsensus<B>, u32, bool), consensus::ConfigurationInstallError> {
-        let bus = config.bus.clone();
-        let clock = config.clock.clone();
-        let group = namespace.inner();
-        let pipeline = LocalPipeline::new();
-        if let Some((configuration, view_floor, learners)) = self.group {
-            let stages = learners.is_some();
-            let constructor = if stages {
-                VsrConsensus::learner
-            } else {
-                VsrConsensus::voter
-            };
-            let vsr = constructor(
-                config.cluster_id,
-                config.self_replica_id,
-                configuration,
-                learners.unwrap_or_default(),
-                group,
-                bus,
-                pipeline,
-                clock,
-            )?;
-            let joins_history = self.first_initialization
-                && (configuration.epoch() != consensus::ConfigurationEpoch::STATIC || stages);
-            Ok((vsr, view_floor.unwrap_or(self.created_view), joins_history))
-        } else {
-            let members = self
-                .members
-                .unwrap_or_else(|| ReplicaSet::all(config.replica_count));
-            Ok((
-                VsrConsensus::with_members(
-                    config.cluster_id,
-                    config.self_replica_id,
-                    members,
-                    group,
-                    bus,
-                    pipeline,
-                    clock,
-                ),
-                self.created_view,
-                false,
-            ))
-        }
     }
 }
 
@@ -1837,8 +1796,8 @@ pub enum LifecycleFrame {
     /// The result of a publish that a [`Self::PublishManifest`] pass started,
     /// sent by the task that ran it.
     ManifestPublishFinished(Box<FinishedManifestPublish>),
-    /// The result of a verify job that a [`Self::DeleteObjects`] pass
-    /// started, sent by the task that ran it.
+    /// The result of a verify or floor repair job that a
+    /// [`Self::DeleteObjects`] pass started, sent by the task that ran it.
     SegmentVerifyFinished(Box<FinishedSegmentVerify>),
     /// The result of an attempt at the upload of a fresh object, sent by the
     /// task that ran it.
@@ -1946,25 +1905,17 @@ pub enum LifecycleFrame {
         max_bytes: Option<u64>,
     },
     /// Shard 0 asks the shard for the consumer group positions of its geo
-    /// and shadow partitions, for the round `round`, of the topics in
-    /// `scope` by stream and topic id, or of every log. The primaries here
-    /// propose to fold what their groups committed first.
-    ReportGeoPositions {
-        /// The round to answer.
-        round: u64,
-        /// The topics to report, by stream and topic id. `None` reports every log.
-        scope: Option<Vec<(usize, usize)>>,
-    },
+    /// and shadow partitions for a round. The primaries here propose to fold
+    /// what their groups committed first.
+    ReportGeoPositions(geo_positions::GeoReportRequest),
     /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
     /// the round with the partitions' positions now.
-    ReportGeoPositionsFolded {
-        /// The round to answer.
-        round: u64,
-        /// The topics to report, by stream and topic id. `None` reports every log.
-        scope: Option<Vec<(usize, usize)>>,
-    },
+    ReportGeoPositionsFolded(geo_positions::GeoReportRequest),
     /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
     GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),
+    /// Shard 0 accepted a shard's followed-partition report for these
+    /// `(namespace, followed_epoch, refresh_epoch)` markers.
+    GeoFollowedAccepted(Vec<(IggyNamespace, u64, u64)>),
     /// What the store took of a round's objects, sent to shard 0 by the task
     /// that stored them.
     GeoPositionsStored(Box<geo_positions::FinishedPositionsStore>),
@@ -2686,6 +2637,9 @@ where
     /// surface without going through consensus.
     pub bus: B,
 
+    #[cfg(feature = "simulator")]
+    transfer_history: std::cell::OnceCell<transfer_history::TransferHistory>,
+
     /// The process embedding this shard: serves client requests, runs
     /// metadata submits, answers the list-clients query. See [`ShardHost`].
     host: Rc<dyn ShardHost>,
@@ -3182,8 +3136,8 @@ where
     parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
     /// Retirements of lost voters shard 0 decided and has not persisted yet.
     retirement_changes: Cell<RetirementChanges>,
-    /// Nodes whose refused retirement this shard already logged.
-    retirement_refusals_logged: Cell<u32>,
+    /// What shard 0 noted about retirements in this boot.
+    retirement_notes: Cell<retirement::RetirementNotes>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -4929,8 +4883,15 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    let op_head = pending.map_or_else(
+        || partition.consensus().sequencer().current_sequence(),
+        |pending| pending.op_head,
+    );
+    // Nothing is cut for a head below the fence floor: a merged log that ends
+    // there is forfeited when its view would start (`start_pending_view`).
     if !partition.consensus().view_log_unproven()
         || partition.consensus().view_log_repair_op().is_some()
+        || op_head < partition.fence_floor()
     {
         return None;
     }
@@ -4938,12 +4899,6 @@ where
     let committed_floor = partition
         .fence_floor()
         .max(partition.log.journal().inner.evicted_through());
-    let op_head = pending.map_or_else(
-        || partition.consensus().sequencer().current_sequence(),
-        |pending| pending.op_head,
-    );
-    // An adopted head never omits a known commit (`handle_start_view`).
-    debug_assert!(op_head >= partition.fence_floor());
     let above_head = op_head.max(committed_floor).checked_add(1)?;
     partition
         .log

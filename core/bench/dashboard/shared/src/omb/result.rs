@@ -301,7 +301,7 @@ impl OmbResult {
     /// Whether the file records the publish delay. Older OMB versions don't write the
     /// `publishDelay*` fields.
     #[must_use]
-    pub fn has_publish_delay_latency(&self) -> bool {
+    pub const fn has_publish_delay_latency(&self) -> bool {
         !self.publish_delay_latency_avg.is_empty()
             || !self.aggregated_publish_delay_latency_quantiles.is_empty()
     }

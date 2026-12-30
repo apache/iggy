@@ -31,9 +31,9 @@ use iggy_binary_protocol::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::WalStorage;
 use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
 use partitions::{IggyPartition, PartitionsConfig};
-use server_common::disk_io::DiskIo;
 use server_common::sharding::{IggyNamespace, PartitionLocation};
 use server_common::{Message, MessageBag};
 use std::rc::Rc;
@@ -412,11 +412,12 @@ where
                     );
                 Some(offer)
             }
-            // Only the plan pin or the store's answer is missing, and
+            // Only the plan pin, its anchors or the store's answer is missing, and
             // each comes soon. The build slot stays claimed, as for any
             // resumable refusal, and the tick answers the request.
             Err(
                 partitions::state_transfer::PartitionTransferUnavailable::FlushPending
+                | partitions::state_transfer::PartitionTransferUnavailable::AnchorCheckPending
                 | partitions::state_transfer::PartitionTransferUnavailable::StoreCheckPending,
             ) if waited_ticks
                 < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
@@ -451,6 +452,10 @@ where
                         .remove(&header.group);
                 }
                 let transient = reason.transient();
+                #[cfg(feature = "simulator")]
+                if let Some(history) = self.transfer_history.get() {
+                    history.refused(partition.consensus(), requester, header.nonce, &reason);
+                }
                 tracing::info!(
                     target: "shard",
                     shard = self.id,
@@ -669,7 +674,7 @@ where
                                 entry,
                                 cache_whole,
                                 len,
-                                partition.disk_io(),
+                                partition.storage(),
                             ),
                         );
                         return;
@@ -927,10 +932,12 @@ where
     /// disk as they complete, so this bounds corruption, not memory.
     pub(super) const PARTITION_TRANSFER_TOTAL_LEN_MAX: u64 = 1 << 40;
 
-    /// Bound the buffered offset and dedup state plus one maximum-sized
-    /// checkpoint prepare and state-machine snapshot, each with its length
-    /// prefix, before allocating the artifact.
+    /// Bound offset and dedup state, the optional v15 anchor section, the
+    /// checkpoint prepare and the state-machine snapshot before allocation.
     pub(super) const CONSUMER_OFFSETS_ARTIFACT_LEN_MAX: u64 = (32 << 20)
+        + 5 // layout selector and anchor count
+        + partitions::state_transfer::CONSUMER_OFFSETS_ENTRIES_MAX as u64
+            * partitions::segment_anchor::ANCHOR_ENCODED_LEN as u64
         + journal::partition_journal::PREPARE_BYTES_MAX as u64
         + 4
         + partitions::state_machine::SNAPSHOT_BYTES_MAX as u64
@@ -1145,12 +1152,12 @@ async fn read_partition_chunk(
     entry: consensus::StateArtifact,
     cache_whole: bool,
     len: usize,
-    disk_io: DiskIo,
+    storage: WalStorage,
 ) -> LandedRead {
     let load = if cache_whole {
-        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, disk_io).await
+        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, storage).await
     } else {
-        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, disk_io).await
+        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, storage).await
     };
     LandedRead::Chunk {
         header,

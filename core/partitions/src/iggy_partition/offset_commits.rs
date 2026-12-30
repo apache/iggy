@@ -321,7 +321,9 @@ where
                 NoAckStep::Pending => return,
                 NoAckStep::Ready => match self.capture_no_ack_phase() {
                     Ok(job) => {
-                        let result = job.execute().await;
+                        let result = job
+                            .execute_with_storage(&self.storage(), self.consensus().message_bus())
+                            .await;
                         self.accept_no_ack_phase(result);
                     }
                     Err(error) => self.fail_no_ack(error, false),
@@ -677,7 +679,9 @@ where
         kind: ConsumerKind,
         consumer_id: u32,
     ) -> Result<(), IggyError> {
-        if self.durable_consumer_offsets.contains(kind, consumer_id) {
+        if self.durable_consumer_offsets.contains(kind, consumer_id)
+            || self.has_adopted_position_offset(kind, consumer_id)
+        {
             return Ok(());
         }
         // A local-only cursor is not a replicated key. Older replicas reject

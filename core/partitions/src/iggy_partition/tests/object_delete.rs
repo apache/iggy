@@ -565,7 +565,11 @@ async fn given_a_recovered_trim_with_its_log_when_retiring_after_the_sweep_shoul
     let (start, end) = SEALED[0];
     // Crash after the trim reached disk but before the log was unlinked.
     let job = partition.capture_segment_removal().unwrap();
-    job.trim.unwrap().execute().await.unwrap();
+    job.trim
+        .unwrap()
+        .execute(&partition.storage())
+        .await
+        .unwrap();
     drop(partition);
 
     let mut partition = Box::pin(reboot(&config)).await;
@@ -791,7 +795,11 @@ async fn given_an_index_put_after_its_log_was_deleted_when_the_successor_uploads
         expected_index.as_slice()
     );
     let advance = wide
-        .finish_segment_upload(attempt, &replacement.record, &Ok(Ok(())))
+        .finish_segment_upload(
+            attempt,
+            &replacement.record,
+            &Ok(Ok(crate::StoredSegment::default())),
+        )
         .unwrap();
     Box::pin(apply(&mut wide, 100, advance)).await;
     assert_eq!(wide.tiered_floor(), Some(SEALED[1].1));
@@ -917,6 +925,7 @@ async fn assert_cold_segment(
     expected: &[u8],
 ) {
     let (start, end) = (upload.record.start_offset, upload.record.end_offset);
+    attach(partition, store.inner.clone());
     confirm(partition, &[start]);
     Box::pin(evict(partition, end, KEEP_NOTHING)).await;
     assert_eq!(
@@ -931,7 +940,6 @@ async fn assert_cold_segment(
         .journal()
         .inner
         .release_ring_bodies(usize::MAX, None);
-    attach(partition, store.inner.clone());
     let count = u32::try_from(end - start + 1).unwrap();
     let args = PollingArgs::new(PollingStrategy::offset(start), count, false);
     let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, true);
@@ -1733,7 +1741,11 @@ async fn given_an_upload_that_lands_after_its_segment_was_removed_when_it_finish
     let landed = IggyTimestamp::now();
 
     assert_eq!(
-        partition.finish_segment_upload(attempt, &upload.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(
+            attempt,
+            &upload.record,
+            &Ok(Ok(crate::StoredSegment::default()))
+        ),
         None,
         "no advance over a segment that is gone"
     );
@@ -1779,6 +1791,7 @@ async fn given_segments_still_in_the_list_when_passes_run_should_never_delete_th
     }
     // The `.log` of the first two leaves the disk, and the third stays.
     confirm(&mut partition, &[0, 2]);
+    attach(&mut partition, Rc::clone(&store(&deleter).inner) as _);
     Box::pin(evict(&mut partition, 3, KEEP_NOTHING)).await;
     truncate(&mut partition, 1).await;
     assert_eq!(

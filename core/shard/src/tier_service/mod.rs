@@ -59,6 +59,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
@@ -110,7 +111,7 @@ pub struct TierServiceConfig {
     /// The caps of [`TierJobClass::SpeculativeFetch`], readahead and chunk
     /// hydration.
     pub speculative_fetch: ClassLimits,
-    /// The caps of [`TierJobClass::Delete`], object deletes.
+    /// The caps of [`TierJobClass::Delete`], object deletes and eviction checks.
     pub delete: ClassLimits,
     /// The caps of [`TierJobClass::Housekeeping`] jobs.
     pub housekeeping: ClassLimits,
@@ -129,7 +130,12 @@ impl TierServiceConfig {
             TierJobClass::Upload => self.upload,
             TierJobClass::FreshUpload => self.fresh_upload,
             TierJobClass::SpeculativeFetch => self.speculative_fetch,
-            TierJobClass::Delete => self.delete,
+            // Bound scans like deletes, with separate slots for each.
+            TierJobClass::Delete | TierJobClass::SegmentVerification => self.delete,
+            TierJobClass::SegmentVersion => ClassLimits {
+                jobs: 4,
+                bytes: None,
+            },
             TierJobClass::Housekeeping => self.housekeeping,
             TierJobClass::PeerCopy => self.peer_copy,
             TierJobClass::PeerCopyControl
@@ -269,6 +275,14 @@ where
 {
     type Store = TierStore<S, B>;
 
+    fn job_capacity(&self, class: TierJobClass) -> usize {
+        self.inner.classes.borrow()[slot(class)].limits.jobs
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.store().verification_read_budget(size)
+    }
+
     fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
     where
         T: 'static,
@@ -357,7 +371,7 @@ impl ClassState {
 
     /// Whether a live job waits. The front of the queue is live, see
     /// [`Self::drop_cancelled`].
-    fn waits(&self) -> bool {
+    const fn waits(&self) -> bool {
         !self.queue.is_empty()
     }
 
@@ -375,7 +389,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 11]>,
+    classes: RefCell<[ClassState; TierJobClass::ALL.len()]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -470,13 +484,15 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 11], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; TierJobClass::ALL.len()], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
         | TierJobClass::Delete
+        | TierJobClass::SegmentVerification
+        | TierJobClass::SegmentVersion
         | TierJobClass::PeerCopy
         | TierJobClass::PeerCopyControl
         | TierJobClass::PeerCopyVersion
@@ -505,5 +521,7 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::PeerCopyVersion => 8,
         TierJobClass::PeerCopyListing => 9,
         TierJobClass::PeerCopyMarker => 10,
+        TierJobClass::SegmentVerification => 11,
+        TierJobClass::SegmentVersion => 12,
     }
 }

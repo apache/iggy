@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::caps::{replace_partition, submit_send_of};
 use super::*;
 use crate::ConsumerAttachment;
 use consensus::build_reply_message_with;
@@ -82,17 +83,6 @@ fn placed_at(owner: &IoTestShard, offset: u64) -> bool {
         .find(|segment| segment.start_offset <= offset)
         .unwrap()
         .holds_placed
-}
-
-fn status(answer: &Receiver<Option<Message<GenericHeader>>>) -> u32 {
-    answer
-        .try_recv()
-        .unwrap()
-        .unwrap()
-        .try_into_typed::<iggy_binary_protocol::ReplyHeader>()
-        .unwrap()
-        .header()
-        .status
 }
 
 /// The topic switches to `geo_tiered` while a send waits for its upload.
@@ -455,6 +445,10 @@ async fn given_a_partition_that_does_not_place_when_its_backlog_passes_the_limit
         assert!(owner.holds_routed_sends(), "held, not handed over");
         assert_eq!(committed_end(&owner), 1);
         until(&owner, |owner| committed_end(owner) == 2).await;
+        // Released while the backlog still sits between one and two limits, the
+        // send is counted once, on arrival. Rechecking the refusal bound as it
+        // leaves must not record a second delayed send for the same send.
+        assert_eq!(owner.metrics().long_term_backlog_value().1, 1);
         let waited = Duration::from_micros(owner.bus.monotonic_micros() - sent);
         assert!(
             waited >= crate::rewrite_pacing::BACKLOG_DELAY_MIN,
@@ -471,6 +465,133 @@ async fn given_a_partition_that_does_not_place_when_its_backlog_passes_the_limit
 
     assert_eq!(status(&delayed), 0);
     assert!(not_accepted(&refused));
+}
+
+/// A send is held for the backlog while it is between one and two times the
+/// limit. The backlog then passes twice the limit while the send waits. On
+/// release it is checked again and answered as not accepted, rather than
+/// committed past the refusal bound its producer was promised.
+#[compio::test]
+async fn given_a_held_direct_send_when_the_backlog_passes_the_refusal_limit_should_refuse_it_on_release()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    give_publisher(&owner);
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+    switch(&owner, false);
+
+    let held = pumped(&owner, async {
+        until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        assert_eq!(status(&first), 0);
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        let backlog = |owner: &IoTestShard| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+        };
+        until(&owner, |owner| backlog(owner).is_some()).await;
+        let backlog = backlog(&owner).unwrap();
+        assert!(backlog > 2);
+
+        // The send arrives while the backlog sits near twice the limit, so it
+        // waits here with a deadline rather than committing or being refused.
+        owner.set_long_term_backlog_limit(backlog.div_ceil(2));
+        let held = submit_send(&owner, 2, 100);
+        until(&owner, IoTestShard::holds_routed_sends).await;
+        assert_eq!(committed_end(&owner), 1);
+
+        // The backlog passes twice the limit before the deadline is up.
+        owner.set_long_term_backlog_limit(1);
+        until(&owner, |_| !held.is_empty()).await;
+        assert_eq!(committed_end(&owner), 1, "the held send did not commit");
+        held
+    })
+    .await;
+
+    assert!(not_accepted(&held));
+}
+
+/// A send to a partition that does not place its batches waits here for the
+/// backlog, with no send waiting for its object, while the partition is
+/// deleted and created anew within one tick. The drop answers it as not
+/// accepted, so it does not reach the partition created in its place, whose
+/// first send commits.
+#[compio::test]
+async fn given_a_send_held_for_the_backlog_when_its_partition_is_replaced_within_a_tick_should_answer_it_at_once()
+ {
+    assert_replacement_answers_a_send_held_for_the_backlog(false).await;
+}
+
+/// The same for a partition that places its batches, whose send waits for
+/// the backlog among the delayed fresh sends.
+#[compio::test]
+async fn given_a_placed_send_delayed_for_the_backlog_when_its_partition_is_replaced_within_a_tick_should_answer_it_at_once()
+ {
+    assert_replacement_answers_a_send_held_for_the_backlog(true).await;
+}
+
+/// Hold a send of the partition [`namespace`] for its long-term backlog,
+/// with no send waiting for its object, then replace the partition.
+async fn assert_replacement_answers_a_send_held_for_the_backlog(places_batches: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let owner = Box::pin(placing_owner(directory.path())).await;
+    owner.set_fresh_uploader(Some(TestUploader::new()));
+    owner.set_long_term_writer(Some(Rc::new(HeldWriter)));
+    owner.set_long_term_backlog_limit(0);
+    if !places_batches {
+        give_publisher(&owner);
+        switch(&owner, false);
+    }
+
+    let replacing = pumped(&owner, async {
+        if !places_batches {
+            until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
+        }
+        let first = submit_send(&owner, 1, 100);
+        until(&owner, |owner| committed_end(owner) == 1).await;
+        assert_eq!(status(&first), 0);
+        owner.request_rewrite_segments(namespace(), staged_revision(&owner));
+        let backlog = |owner: &IoTestShard| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .unwrap()
+                .long_term_backlog()
+        };
+        until(&owner, |owner| backlog(owner).is_some()).await;
+        let backlog = backlog(&owner).unwrap();
+
+        // Near twice the limit, the send waits close to the longest delay.
+        owner.set_long_term_backlog_limit(backlog.div_ceil(2));
+        let held = submit_send(&owner, 2, 100);
+        until(&owner, |owner| {
+            owner.metrics().long_term_backlog_value().1 == 1
+        })
+        .await;
+        let created_revision = Box::pin(replace_partition(&owner, replacement.path())).await;
+        assert!(!held.is_empty(), "the drop answers the held send");
+        assert!(not_accepted(&held));
+
+        let replacing = submit_send_of(&owner, created_revision, 3, 100).await;
+        until(&owner, |_| !replacing.is_empty()).await;
+        replacing
+    })
+    .await;
+
+    assert_eq!(
+        status(&replacing),
+        0,
+        "the first send of the new partition commits"
+    );
 }
 
 /// [`placing_owner`] with an uploader and a rewrite that never ends, so a
@@ -921,6 +1042,9 @@ async fn given_a_send_held_for_the_backlog_behind_an_upload_when_its_delay_is_ov
         assert!(owner.holds_routed_sends(), "still behind the upload");
         assert_eq!(committed_end(&owner), 1);
 
+        // Lift the backlog gate so the released send is not refused for a
+        // backlog that only the stalled rewrite would relieve.
+        owner.set_long_term_backlog_limit(0);
         uploader.settle(1, true);
         until(&owner, |owner| committed_end(owner) == 3).await;
         assert!(!owner.holds_routed_sends());

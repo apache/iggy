@@ -19,7 +19,7 @@
 //! that left the partition releases its copy, and a copy left behind in the
 //! source is loaded again for the target.
 
-use crate::{SimReplica, disk_incarnation, partition_wal, transition_report_due};
+use crate::{SimReplica, disk_incarnation, transition_report_due};
 use consensus::{MetadataHandle, PartitionsHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::MoveRecord;
@@ -101,18 +101,13 @@ pub fn reload_stranded_copies(replica: &SimReplica, static_nodes: u8, now: u64) 
 /// server waits for them, and an open store refuses the next mount.
 fn unmount_partition_copy(replica: &SimReplica, namespace: IggyNamespace) -> bool {
     let partitions = replica.partition_shard(namespace).plane.partitions();
-    let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+    let Some(partition) = partitions.get_by_ns(&namespace) else {
         return false;
     };
     if !partition.writers_idle() {
         return false;
     }
-    let retained = partition.take_retained_state();
     partitions.remove(&namespace);
-    replica
-        .partition_logs
-        .borrow_mut()
-        .insert(namespace, retained);
     true
 }
 
@@ -124,17 +119,13 @@ fn drop_partition_copy(replica: &SimReplica, namespace: IggyNamespace) {
         .plane
         .partitions()
         .remove(&namespace);
-    if let Some((incarnation, _)) = replica
+    if replica
         .partition_superblocks
         .borrow_mut()
         .remove(&namespace)
+        .is_some()
     {
-        partition_wal::remove(&replica.partition_storage, namespace, incarnation);
+        replica.remove_partition_files(namespace);
     }
-    replica.partition_logs.borrow_mut().remove(&namespace);
-    replica
-        .unsynced_partition_logs
-        .borrow_mut()
-        .remove(&namespace);
     replica.pending_history.borrow_mut().remove(&namespace);
 }

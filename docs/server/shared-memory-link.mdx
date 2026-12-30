@@ -61,17 +61,17 @@ A setup needs the pool and 1 MiB more as free space in `/dev/shm`. If the space 
 
 The check and the setup are two steps, and another process can use the free space between them. iceoryx2 writes the small objects of a connection, under 100 KiB, as it creates them, and it cannot reserve their memory first. If `/dev/shm` is full at such a write, the kernel stops the writing process, server or client, with `SIGBUS`. So keep spare room in `/dev/shm` above the sum of the pools, also for many clients that connect at the same time.
 
-Each shard serves at most 256 connections over the link at one time. One link counts as 15 connections in `message_bus.connections_max`, because the server holds 15 file descriptors for each link.
+Each shard serves at most 256 connections over the link at one time. Each link counts as one connection in `message_bus.connections_max` because the server keeps one wake socket open per link.
 
 ### Files
 
-The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_10_1_`. A server that dies without a clean stop leaves its files behind. A client process leaves files behind at each exit, also at a clean one.
+The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_11_0_`. A server that dies without a clean stop leaves its files behind. A client process leaves files behind at each exit, also at a clean one.
 
 - At boot, a server with the link on removes what dead processes of the same iceoryx2 release left.
 - While the link is on, the server looks for dead client processes once a second and removes what they left.
 - If files of an Iggy build with another iceoryx2 release exist, the server logs a warning that lists them at boot. It does not use or remove them. Remove them after the last process of that release stopped.
 
-iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never removes it, for example `iggy_0_10_1_<hash>_node.0_10_1.global_mgmt`. Remove it only after every Iggy server and client on the host that uses the link stopped.
+iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never removes it, for example `iggy_0_11_0_<hash>_node.0_11_0.global_mgmt`. Remove it only after every Iggy server and client on the host that uses the link stopped.
 
 ### systemd
 

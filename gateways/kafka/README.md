@@ -1262,17 +1262,16 @@ an operator has to.
 | Limit | Default | Where |
 | ------- | --------- | ------- |
 | Consumer offset keys per partition, per consumer kind | 4096, ceiling 262144 | `partition.consumer_offsets_max` |
+| Geo position table entries per partition, per holder kind | 4096 | fixed, `POSITIONS_PER_KIND_MAX` (geo and shadow topics) |
 | Partitions of one node, all streams and topics | 0, no cap | `metadata.partitions_max` |
 | Free space each node keeps on its data disk | 1 GiB | `node.free_space_reserve` |
 | One user header name, and one header value | 255 bytes | fixed, `user_headers.rs` |
 | All user headers of one message | 100 KB | fixed, `MAX_USER_HEADERS_SIZE` |
 | Message payload | 64 MB | fixed, `MAX_PAYLOAD_SIZE` |
 
-Only the first two are configurable. A Kafka consumer group commits one offset key per partition
-it holds, so `partition.consumer_offsets_max` is what bounds the number of groups that can commit
-against one partition. Passing it returns `TooManyConsumerOffsets` (3024), which reaches the
-client as `UNKNOWN_SERVER_ERROR` because Kafka has no code for the condition. The gateway logs
-the real Iggy error, so the server log is where an operator diagnoses it.
+The rows with a config key are configurable. Each Kafka consumer group uses one local offset key per partition. On geo and shadow partitions, external groups also share a fixed table of 4,096 positions per partition. Raising `partition.consumer_offsets_max` does not raise this limit.
+
+A commit waiting for bucket upload can return `TooManyConsumerOffsets` (3024) before admission or after a local commit if the table fills before publication. Kafka clients see `UNKNOWN_SERVER_ERROR` in both cases. Check `OffsetFetch` for the local offset. The gateway logs the Iggy error and keeps the topic for `DeleteGroups` because the commit may have landed.
 
 A `CreateTopics` or `CreatePartitions` that would take the node past `metadata.partitions_max`
 returns `PartitionsLimitReached` (2022), which reaches the client as `POLICY_VIOLATION` (44). The

@@ -148,6 +148,7 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
                     namespace,
                     partition_stats: Arc::new(PartitionStats::default()),
                     partition_metadata: &metadata,
+                    peer_prefix: None,
                     topic_runtime: TopicRuntimeOptions {
                         tiered_storage,
                         ..TopicRuntimeOptions::default()
@@ -475,6 +476,7 @@ async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_stag
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: INCOMING,

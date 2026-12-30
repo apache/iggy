@@ -25,6 +25,7 @@ use super::metadata_membership::{
 use super::placement_operations::{ClusterAction, assert_removed, run};
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
+use super::tiered_storage_fs::wait_for_identity_checks;
 use crate::server::geo_shadow_fs as shadow;
 use crate::server::http_client::{HttpClient, node_url};
 use crate::server::tiered_storage_fs::{
@@ -436,7 +437,7 @@ async fn given_a_geo_origin_partition_when_it_moves_should_keep_its_objects_and_
     let mut harness = cluster(envs);
     harness.start().await.expect("the cluster boots");
     let client = harness.tcp_root_client().await.expect("tcp root client");
-    let stored = seed_geo_origin(&client, GEO_STREAM, store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, GEO_STREAM, store.path()).await;
     let stream = Identifier::named(GEO_STREAM).expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
     move_geo_origin(&harness, &client, (&stream, &topic), store.path(), &stored).await;
@@ -462,7 +463,7 @@ async fn audit_fixed_count_origin_move() {
         origin.assert_running(node, slot);
     }
     let client = harness.tcp_root_client().await.expect("origin client");
-    let stored = seed_geo_origin(&client, "orders", store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, "orders", store.path()).await;
     let stream = Identifier::named("orders").expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
 
@@ -506,7 +507,13 @@ async fn audit_fixed_count_origin_move() {
     .await;
 }
 
-async fn seed_geo_origin(client: &IggyClient, stream_name: &str, store: &Path) -> Vec<String> {
+async fn seed_geo_origin(
+    harness: &TestHarness,
+    client: &IggyClient,
+    stream_name: &str,
+    store: &Path,
+) -> Vec<String> {
+    wait_for_identity_checks(harness, [true; NODES]).await;
     client
         .create_stream(stream_name, &StreamCreateOptions::default())
         .await
@@ -906,7 +913,7 @@ async fn expect_records(
 
 async fn read_within(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
     let deadline = Instant::now() + MOVE_DEADLINE;
-    while let Err(error) = read_every_message(client, stream, topic).await {
+    while let Err(error) = read_every_message(client, stream, topic, MESSAGES).await {
         assert!(
             Instant::now() < deadline,
             "within {MOVE_DEADLINE:?} the moved tiered partition did not serve every message: \
@@ -1060,9 +1067,9 @@ async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 22 edge.16 and wire 27 edge.17 server builds"]
-async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((16, 27))).await;
+#[ignore = "requires wire 22 edge.16 and wire 28 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 28))).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1165,7 +1172,7 @@ fn pin_restart_builds(
     let destination_edge = match wire {
         18 => 12,
         23 => 16,
-        27 => 17,
+        28 => 17,
         _ => panic!("unexpected destination wire revision {wire}"),
     };
     (

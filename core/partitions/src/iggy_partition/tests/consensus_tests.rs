@@ -68,6 +68,7 @@ async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle
         commit_op: 0,
         artifacts: Vec::new(),
         target_accepted: false,
+        hash_seals: false,
         idle_ticks: 0,
         scan: None,
         spill: None,
@@ -165,6 +166,36 @@ async fn given_a_fenced_direct_partition_when_opening_should_enable_only_an_empt
         let wal = partition.persistence.as_ref().unwrap();
         assert_eq!(wal.head(), 0);
         assert_eq!(wal.segment_checkpoint().map(|pos| pos.length), expected);
+    }
+}
+
+#[compio::test]
+async fn given_fenced_buffered_storage_when_opening_should_enable_the_wal_if_it_owns_the_empty_segment()
+ {
+    for (wal_owned, expected) in [(true, Some(0)), (false, None)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = offsets_config(&root);
+        let mut partition = Box::new(partition_at_view(0, 0));
+        let namespace = partition.namespace();
+        let directory = config.get_partition_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        partition.set_partition_dir(directory);
+        partition.log.retire_front().unwrap();
+        crate::ensure_initial_segment(&mut partition, &config, namespace, wal_owned, None)
+            .await
+            .unwrap();
+        partition.consensus.set_recovery_election_allowed(false);
+        partition.open_persistence().await.unwrap();
+        assert!(partition.requires_state_transfer());
+        let wal = partition.persistence.as_ref().unwrap();
+        assert_eq!(
+            wal.segment_checkpoint().map(|position| position.length),
+            expected
+        );
     }
 }
 
@@ -664,6 +695,7 @@ async fn given_an_acked_op_above_the_known_commit_when_installing_a_lower_offer_
         prepare_checksum: Some(first.header().checksum),
         checkpoint_prepare: first.as_slice().to_vec(),
         next_offset: 1,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -987,6 +1019,110 @@ async fn given_unflushed_wal_when_reporting_replication_progress_should_honor_to
             "the unsynced tail cannot hide the durable prefix"
         );
     }
+}
+
+#[compio::test]
+async fn given_a_committed_send_the_wal_has_not_synced_when_reporting_replication_progress_should_not_count_it_received()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.runtime_options.durability = iggy_common::Durability::Persisted;
+    backup.open_persistence().await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"committed");
+    let header = *prepare.header();
+    backup.consensus().sequencer().set_sequence(header.op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(prepare.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(backup.submit_prepare_persistence(prepare.into_frozen(), Operation::SendMessages));
+    backup.consensus().advance_commit_max(header.op);
+    backup.consensus().advance_commit_min(header.op);
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: header.op,
+            received_op: 0,
+        }),
+        "a committed op the WAL has not synced is held but not received"
+    );
+
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(persistence.is_durable(&header));
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: header.op,
+            received_op: header.op,
+        })
+    );
+}
+
+#[compio::test]
+async fn given_a_duplicate_of_a_synced_prepare_when_reporting_replication_progress_should_keep_later_unsynced_ops_unreceived()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.runtime_options.durability = iggy_common::Durability::Persisted;
+    backup.open_persistence().await.unwrap();
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    let first = checksummed_segment_prepare(1, 0, 0, b"synced");
+    let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"unsynced");
+    backup
+        .consensus()
+        .sequencer()
+        .set_sequence(first.header().op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(first.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(
+        backup.submit_prepare_persistence(first.clone().into_frozen(), Operation::SendMessages)
+    );
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(persistence.is_durable(first.header()));
+    let op = second.header().op;
+    backup.consensus().sequencer().set_sequence(op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(second.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(backup.submit_prepare_persistence(second.into_frozen(), Operation::SendMessages));
+    backup.consensus().advance_commit_max(op);
+    backup.consensus().advance_commit_min(first.header().op);
+    backup.consensus().advance_commit_min(op);
+    let expected = Some(consensus::BackupPrefix {
+        held_op: op,
+        received_op: first.header().op,
+    });
+    assert_eq!(backup.replication_progress(), expected);
+
+    assert!(backup.submit_prepare_persistence(first.into_frozen(), Operation::SendMessages));
+
+    assert_eq!(persistence.durable_op(), 1);
+    assert_eq!(
+        backup.replication_progress(),
+        expected,
+        "a retransmitted prepare the WAL already held cannot count a later unsynced op received"
+    );
 }
 
 #[compio::test]
@@ -1559,7 +1695,7 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     let temporary = directory
         .path()
         .join(format!("prepares-0/receipts-{}.checkpoint.tmp", header.op));
-    std::fs::create_dir(temporary).unwrap();
+    std::fs::create_dir(&temporary).unwrap();
     persistence.request_checkpoint();
     partition.checkpoint_persistence(&repair_config()).await;
     assert!(
@@ -1573,6 +1709,10 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     );
     assert_eq!(persistence.head(), header.op);
     assert_eq!(std::fs::read(&frontier).unwrap(), before);
+    assert!(
+        !temporary.with_extension("spill.staging").exists(),
+        "failed receipt publication left a scratch file that recovery cannot reclaim"
+    );
     assert!(
         !directory
             .path()

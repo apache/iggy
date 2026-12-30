@@ -53,10 +53,15 @@ extension IggyClient {
     }
 
     /// ``createStream(name:options:)`` for a call pinned to `captured`.
-    func createStream(name: String, options: StreamCreateOptions = StreamCreateOptions(), lineage captured: UInt64?) async throws -> StreamDetails {
+    func createStream(
+        name: String, options: StreamCreateOptions = StreamCreateOptions(), lineage captured: UInt64?, beforeWrite: PreWriteFence? = nil
+    ) async throws -> StreamDetails {
         let payload = try Requests.createStream(name: name, options: try options.encode())
         let lineage = try await requireAuthenticated(under: captured)
-        return try Responses.streamDetails(try await send(.createStream, payload, lineage: lineage)[...])
+        let body = try await core.exchangeWrite(
+            code: CommandCode.createStream.rawValue, body: .encoded(payload, beforeWrite: beforeWrite), context: .empty,
+            deadline: .now + core.configuration.requestTimeout, lineage: lineage, lane: .metadata)
+        return try Responses.streamDetails(body[...])
     }
 
     /// Updates a stream: renames it today. Unmentioned keys keep their values.
@@ -85,14 +90,19 @@ extension IggyClient {
     /// ``getTopic(streamID:topicID:)`` as a request of a call that started
     /// under `lineage`.
     func getTopic(streamID: Identifier, topicID: Identifier, lineage: UInt64) async throws -> TopicDetails? {
-        let body = try await send(.getTopic, Requests.streamAndTopic(streamID, topicID), lineage: lineage)
+        let key = core.groupState.refreshKey(.init(stream: streamID, topic: topicID), lineage: lineage)
+        return try await getTopic(key)
+    }
+
+    func getTopic(_ key: ConsumerGroupState.RefreshKey) async throws -> TopicDetails? {
+        let body = try await send(.getTopic, Requests.streamAndTopic(key.topic.stream, key.topic.topic), lineage: key.lineage)
         guard !body.isEmpty else {
             return nil
         }
         let details = try Responses.topicDetails(body[...])
         // Client-side partitioning and the sends that follow read the count
         // and the partition contexts from here.
-        core.groupState.setTopicPartitions(.init(stream: streamID, topic: topicID), partitions: details.partitions)
+        core.groupState.setTopicPartitions(key.topic, partitions: details.partitions, generation: key.generation)
         return details
     }
 
@@ -130,13 +140,17 @@ extension IggyClient {
 
     /// ``createTopic(streamID:name:options:)`` for a call pinned to `captured`.
     func createTopic(
-        streamID: Identifier, name: String, options: TopicCreateOptions = TopicCreateOptions(), lineage captured: UInt64?
+        streamID: Identifier, name: String, options: TopicCreateOptions = TopicCreateOptions(), lineage captured: UInt64?,
+        beforeWrite: PreWriteFence? = nil
     ) async throws -> TopicDetails {
         let lineage = try await requireAuthenticated(under: captured)
         let payload = try Requests.createTopic(
             streamID: streamID, partitionsCount: options.partitionsCount ?? TopicCreateOptions.defaultPartitionsCount,
             name: name, options: try options.encode())
-        return try Responses.topicDetails(try await send(.createTopic, payload, lineage: lineage)[...])
+        let body = try await core.exchangeWrite(
+            code: CommandCode.createTopic.rawValue, body: .encoded(payload, beforeWrite: beforeWrite), context: .empty,
+            deadline: .now + core.configuration.requestTimeout, lineage: lineage, lane: .metadata)
+        return try Responses.topicDetails(body[...])
     }
 
     /// Renames a topic, sets its updatable options, or resets them to their
@@ -338,13 +352,16 @@ extension IggyClient {
     /// Reads the whole list that `code` answers one page at a time, in
     /// ascending id order and in pages of ``PageQuery/maxLimit``, until a page
     /// has no next cursor. The walk is one call: it keeps the lineage it
-    /// started with, and one request timeout covers every page. A page can be
-    /// empty and still have a next cursor. A next that equals the cursor
-    /// just sent can never end the walk, so it fails as a malformed reply.
+    /// started with, and one request timeout covers every page, or `limit`
+    /// when it comes first. A page can be empty and still have a next cursor.
+    /// A next that equals the cursor just sent can never end the walk, so it
+    /// fails as a malformed reply.
     func readWholeList<Item: Sendable & Hashable>(
-        _ code: CommandCode, item: (inout ByteReader) throws -> Item, payload: (PageQuery) throws -> [UInt8]
+        _ code: CommandCode, deadline limit: ContinuousClock.Instant? = nil, item: (inout ByteReader) throws -> Item,
+        payload: (PageQuery) throws -> [UInt8]
     ) async throws -> [Item] {
-        let deadline = ContinuousClock.now + core.configuration.requestTimeout
+        let timeout = ContinuousClock.now + core.configuration.requestTimeout
+        let deadline = limit.map { min($0, timeout) } ?? timeout
         let lineage = try await requireAuthenticated(within: deadline)
         var query = PageQuery(limit: PageQuery.maxLimit)
         var items: [Item] = []
