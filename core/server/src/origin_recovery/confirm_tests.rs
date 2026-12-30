@@ -246,6 +246,63 @@ fn given_a_peer_whose_loss_the_operator_accepts_when_asking_again_should_store_t
     }
 }
 
+/// A pull of this attempt found the copy of `dc-c` broken. The second
+/// question reads only the start of its shadow, which goes on whole past the
+/// cutover, so without the break it knows it would stop the attempt, and every
+/// attempt after it, as one whose shadow moved. With the loss accepted it
+/// stores the record and reports the loss.
+#[test]
+fn given_a_copy_that_a_pull_found_broken_when_asking_again_should_keep_the_break_and_store_the_record_once_the_loss_is_accepted()
+ {
+    let first = CUTOVER - 10;
+    let end = CUTOVER + 20;
+    for (accept_link_loss, stored) in [(false, None), (true, Some(CUTOVER))] {
+        let recovery = recovery(accept_link_loss);
+        recovery.broken_copies.borrow_mut().note(
+            (prefix(0), "dc-c"),
+            SHADOW,
+            (0, first),
+            Instant::now(),
+        );
+        let store = MemoryStore::new();
+        let layout = KeyLayout::new("iggy").unwrap();
+        let mut linked = [linked_of(
+            0,
+            vec![
+                (PEER.to_owned(), holds(CUTOVER)),
+                ("dc-c".to_owned(), PeerAnswer::Gap { first, end }),
+            ],
+        )];
+
+        let confirmed = block_on(recovery.confirm_and_fence(
+            (&store, &layout),
+            (SUCCESSOR, IggyTimestamp::from(1)),
+            (&FreshScan::default(), &[]),
+            (&[], &mut linked),
+            async |origin: &str, _: &TailTarget| {
+                ProbeOutcome::answered(if origin == PEER {
+                    holds(CUTOVER)
+                } else {
+                    holds(end)
+                })
+            },
+        ));
+
+        if accept_link_loss {
+            let report = confirmed.unwrap();
+            let partition = &report.linked_partitions[0];
+            assert!(partition.link_loss_accepted);
+            assert_eq!(partition.peers[1].end, Some(end));
+        } else {
+            assert!(
+                matches!(confirmed, Err(OriginRecoveryError::LinkTailMoved { .. })),
+                "{confirmed:?}"
+            );
+        }
+        assert_eq!(stored_cutover(&store), stored);
+    }
+}
+
 #[test]
 fn given_a_peer_whose_gap_past_the_cutover_the_operator_accepted_when_it_gives_no_answer_again_should_report_where_its_shadow_ends()
  {

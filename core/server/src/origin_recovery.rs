@@ -1457,7 +1457,10 @@ impl OriginRecovery {
     /// A loss that the operator accepts now and that the probe did not see
     /// is reported as accepted, with the answer that tells why, and one
     /// that the probe saw keeps the answer that told where the shadow ends.
-    /// The peers are asked at once, through `asked`.
+    /// The peers are asked at once, through `asked`. A copy that a pull
+    /// found broken holds a gap here too, see [`BrokenCopies`]: the question
+    /// reads only the start of a shadow, so it would take that copy as one
+    /// that moved past the cutover at every attempt.
     ///
     /// # Errors
     /// [`OriginRecoveryError::LinkTailMoved`] when a shadow ends past the
@@ -1480,6 +1483,12 @@ impl OriginRecovery {
         .await;
         let mut moved = Vec::new();
         for ((origin, first), answer) in linked.peers.iter_mut().zip(answers) {
+            let answer = self.broken_copies.borrow_mut().judge(
+                (linked.plan.prefix, origin),
+                target.store_end,
+                answer,
+                Instant::now(),
+            );
             match link_tail::confirmation(&answer, cutover, self.accept_link_loss) {
                 Confirmation::Holds => {}
                 Confirmation::LossAccepted => {

@@ -209,6 +209,21 @@ impl PeerAnswer {
             Self::Holds { shadow: None, .. } | Self::Gap { .. } | Self::NoAnswer(_) => None,
         }
     }
+
+    /// This answer once a pull found the copy of its shadow broken at
+    /// `first`, where the shadow held up to `end`: a gap, see
+    /// [`PullError::Break`]. A shadow that may hold batches that commit past
+    /// `end` gives no answer instead, since a gap up to `end` would settle
+    /// the partition at a cutover those batches can pass, see
+    /// [`Self::HoldsAtLeast`].
+    fn broken_at(self, first: u64, end: u64) -> Self {
+        match self {
+            Self::HoldsAtLeast { reason, .. } => Self::NoAnswer(format!(
+                "its shadow's copy breaks at {first} and gives no tail, and {reason}"
+            )),
+            Self::Holds { .. } | Self::Gap { .. } | Self::NoAnswer(_) => Self::Gap { first, end },
+        }
+    }
 }
 
 /// Where a recovery takes the tail of a partition from.
@@ -267,14 +282,14 @@ pub(super) fn choose(answers: &[PeerAnswer], store_end: u64, accept_link_loss: b
 
 /// [`choose`] once the pull from the peer at index `peer` of `peers`, which
 /// held up to `end` when the probe asked, found its copy broken at `first`:
-/// that peer holds a gap, see [`PullError::Break`].
+/// that peer holds a gap, see [`PeerAnswer::broken_at`].
 pub(super) fn choose_after_break(
     peers: &mut [(String, PeerAnswer)],
     (peer, first, end): (usize, u64, u64),
     store_end: u64,
     accept_link_loss: bool,
 ) -> TailChoice {
-    peers[peer].1 = PeerAnswer::Gap { first, end };
+    peers[peer].1 = peers[peer].1.clone().broken_at(first, end);
     let answers: Vec<PeerAnswer> = peers.iter().map(|(_, answer)| answer.clone()).collect();
     choose(&answers, store_end, accept_link_loss)
 }
@@ -320,10 +335,11 @@ impl BrokenCopies {
 
     /// `answer`, what the peer `origin` answered at `now` of its shadow of
     /// `prefix` past `store_end`, as a gap where a pull found that copy
-    /// broken less than [`BREAK_MEMORY`] before. A break is forgotten once
-    /// the peer answers for another shadow or incarnation, once the shadow
-    /// ends at or below it, and once the store ends elsewhere, since the
-    /// copy a pull reads may be whole then.
+    /// broken less than [`BREAK_MEMORY`] before, see
+    /// [`PeerAnswer::broken_at`]. A break is forgotten once the peer answers
+    /// for another shadow or incarnation, once the shadow ends at or below
+    /// it, and once the store ends elsewhere, since the copy a pull reads may
+    /// be whole then.
     pub(super) fn judge(
         &mut self,
         (prefix, origin): (ObjectPrefix, &str),
@@ -331,11 +347,7 @@ impl BrokenCopies {
         answer: PeerAnswer,
         now: Instant,
     ) -> PeerAnswer {
-        let PeerAnswer::Holds {
-            end,
-            shadow: Some(shadow),
-        } = answer
-        else {
+        let Some((end, shadow)) = answer.tail() else {
             return answer;
         };
         let key = (prefix, origin.to_owned());
@@ -347,10 +359,7 @@ impl BrokenCopies {
             && known.first < end
             && now.saturating_duration_since(known.found_at) < BREAK_MEMORY
         {
-            return PeerAnswer::Gap {
-                first: known.first,
-                end,
-            };
+            return answer.broken_at(known.first, end);
         }
         let _: Option<KnownBreak> = self.breaks.remove(&key);
         answer
@@ -2290,6 +2299,72 @@ mod tests {
             holds(STORE_END + 50),
             "a break is known for the peer whose copy broke only"
         );
+    }
+
+    /// A shadow whose node did not name it settled may hold batches that
+    /// commit past what its read took. Once a pull found its copy broken,
+    /// it gives no tail and its end stays unknown, so it holds the recovery
+    /// back like a peer that gave no answer. A gap up to the end that its
+    /// read took would settle the partition at a cutover those batches can
+    /// pass, and the attempts after the break would pull the broken copy
+    /// again.
+    #[test]
+    fn given_a_break_in_a_shadow_that_may_hold_more_when_choosing_again_should_take_it_as_no_answer()
+     {
+        let found_at = Instant::now();
+        let mut broken = BrokenCopies::default();
+        broken.note(
+            (PREFIX, "dc-b"),
+            SHADOW,
+            (STORE_END, STORE_END + 30),
+            found_at,
+        );
+
+        let answer = broken.judge(
+            (PREFIX, "dc-b"),
+            STORE_END,
+            holds_at_least(STORE_END + 50),
+            found_at,
+        );
+
+        let PeerAnswer::NoAnswer(reason) = &answer else {
+            panic!("{answer:?}");
+        };
+        assert!(
+            reason.contains(&format!("breaks at {}", STORE_END + 30)),
+            "{reason}"
+        );
+        let answers = [answer.clone(), holds(STORE_END + 40)];
+        assert_eq!(choose(&answers, STORE_END, false), TailChoice::Wait);
+        assert_eq!(
+            choose(&answers, STORE_END, true),
+            TailChoice::Pull {
+                peer: 1,
+                end: STORE_END + 40,
+                loss_accepted: true
+            },
+            "the attempt pulls the whole copy, not the broken one"
+        );
+
+        let mut peers = vec![
+            ("dc-b".to_owned(), holds_at_least(STORE_END + 40)),
+            ("dc-c".to_owned(), holds(STORE_END + 40)),
+        ];
+        assert_eq!(
+            choose_after_break(
+                &mut peers,
+                (0, STORE_END + 10, STORE_END + 40),
+                STORE_END,
+                true
+            ),
+            TailChoice::Pull {
+                peer: 1,
+                end: STORE_END + 40,
+                loss_accepted: true
+            },
+            "batches of the broken shadow can still commit past the cutover"
+        );
+        assert!(matches!(peers[0].1, PeerAnswer::NoAnswer(_)), "{peers:?}");
     }
 
     #[test]
