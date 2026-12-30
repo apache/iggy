@@ -66,7 +66,7 @@ const DOWN_TICKS: u64 = 5;
 const GRANT_TICKS: u64 = 300;
 
 thread_local! {
-    /// `(from, group, heartbeat)` of each Commit and CommitReply entry that a
+    /// `(from, group, heartbeat)` of each `Commit` and `CommitReply` entry that a
     /// recorded link delivered. A link hook is a bare `fn` and cannot capture.
     static DELIVERED: RefCell<Vec<(u8, u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
