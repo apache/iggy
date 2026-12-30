@@ -98,7 +98,7 @@ impl ForcedHandoffs {
 
     /// The partitions that a lapse handed to a member that declined them.
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(super) const fn len(&self) -> usize {
         self.partitions.len()
     }
 }
