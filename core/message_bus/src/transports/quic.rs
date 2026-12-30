@@ -633,7 +633,7 @@ impl QuicTransportConn {
 
     /// Unwrap the raw [`Connection`]. Used by
     /// [`crate::client_listener::quic`] when installing an accepted
-    /// connection and by tests that drive the connection directly.
+    /// connection.
     #[must_use]
     pub fn into_inner(self) -> Connection {
         self.connection

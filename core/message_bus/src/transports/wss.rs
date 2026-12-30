@@ -39,12 +39,9 @@
 //!
 //! # Cancel safety
 //!
-//! The pump drops a `ws.read()` that loses its `select!`. As in
-//! `super::ws`, that loses no message: `compio_ws` 0.4 keeps a decoded
-//! `Message` in the stream until a read returns it. A canceled TLS read
-//! loses no bytes either: `futures-rustls` copies plaintext out only on
-//! the poll that returns `Ready`, and `tests/tls_cancel_safe.rs` pins
-//! that.
+//! The shared pump `super::ws::run_pump` drops a `ws.read()` that loses its
+//! `select!`. That loses no message and no TLS bytes, for the reasons in the
+//! doc of `run_pump`.
 //!
 //! Sends are run to completion outside any `select!`. The token signals
 //! the *start* of close, never cancels an in-flight send.

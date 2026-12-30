@@ -213,11 +213,13 @@ macro_rules! pump_event {
 /// Cancel safety: `compio_ws::WebSocketStream::read` (0.4) is cancel-safe:
 /// it lifts the decoded `Message` into the stream's `next_item` buffer
 /// before any flush await, and the underlying `compio-io >= 0.10`
-/// `SyncStream` restores its read buffer on drop. Dropping the read
-/// future when the `recv`/`shutdown` arm wins therefore neither loses a
-/// decoded frame nor poisons the buffer. `rx.recv()` and the shutdown
-/// future are likewise cancel-safe. Sends run to completion outside the
-/// `select!`.
+/// `SyncStream` restores its read buffer on drop. Under WSS a dropped TLS
+/// read loses no bytes either: `futures-rustls` copies plaintext out only
+/// on the poll that returns `Ready`, and `tests/tls_cancel_safe.rs` pins
+/// that. Dropping the read future when the `recv`/`shutdown` arm wins
+/// therefore neither loses a decoded frame nor poisons the buffer or the
+/// TLS session. `rx.recv()` and the shutdown future are likewise
+/// cancel-safe. Sends run to completion outside the `select!`.
 pub(in crate::transports) async fn run_pump(
     ws: &mut WebSocketStream<TcpStream>,
     ctx: ActorContext,
