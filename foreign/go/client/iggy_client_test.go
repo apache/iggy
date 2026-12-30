@@ -140,3 +140,43 @@ func tcpHeartbeatInterval(t *testing.T, cli iggcon.Client) time.Duration {
 	}
 	return time.Duration(interval.Int())
 }
+
+func TestWithPartitioner_ReachesTheTcpClientWhateverTheOptionOrder(t *testing.T) {
+	partitioner := func(_, _ iggcon.Identifier, _ []iggcon.IggyMessage, _ uint32) (uint32, error) { return 0, nil }
+	tests := []struct {
+		name    string
+		options []Option
+		want    bool
+	}{
+		{name: "none", want: false},
+		{name: "alone", options: []Option{WithPartitioner(partitioner)}, want: true},
+		{name: "before WithTcp", options: []Option{WithPartitioner(partitioner), WithTcp(tcp.WithNoDelay(true))}, want: true},
+		{name: "after WithTcp", options: []Option{WithTcp(tcp.WithNoDelay(true)), WithPartitioner(partitioner)}, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cli, err := NewIggyClient(test.options...)
+			if err != nil {
+				t.Fatalf("unexpected error creating client: %v", err)
+			}
+			if got := tcpHasPartitioner(t, cli); got != test.want {
+				t.Errorf("tcp client has a partitioner: %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// tcpHasPartitioner reads the partitioner through reflection, because the tcp
+// package keeps its configuration unexported.
+func tcpHasPartitioner(t *testing.T, cli iggcon.Client) bool {
+	t.Helper()
+	transport, ok := cli.(*IggyClient).Client.(*tcp.IggyTcpClient)
+	if !ok {
+		t.Fatalf("expected *tcp.IggyTcpClient, got %T", cli.(*IggyClient).Client)
+	}
+	partitioner := reflect.ValueOf(transport).Elem().FieldByName("config").FieldByName("partitioner")
+	if !partitioner.IsValid() {
+		t.Fatal("tcp client has no config.partitioner field")
+	}
+	return !partitioner.IsNil()
+}

@@ -33,10 +33,11 @@ import (
 )
 
 type Options struct {
-	protocol   iggcon.Protocol
-	tcpOptions []tcp.Option
-	logger     *slog.Logger
-	encryptor  iggcon.Encryptor
+	protocol    iggcon.Protocol
+	tcpOptions  []tcp.Option
+	logger      *slog.Logger
+	encryptor   iggcon.Encryptor
+	partitioner iggcon.PartitionerFunc
 }
 
 func GetDefaultOptions() Options {
@@ -83,6 +84,16 @@ func WithLogger(logger *slog.Logger) Option {
 func WithEncryptor(encryptor iggcon.Encryptor) Option {
 	return func(opts *Options) {
 		opts.encryptor = encryptor
+	}
+}
+
+// WithPartitioner sets the function that picks the partition of each
+// SendMessages call with iggcon.Custom partitioning. See iggcon.PartitionerFunc
+// for what the function receives and must return. It works in any order with
+// WithTcp and replaces a tcp.WithPartitioner given there.
+func WithPartitioner(partitioner iggcon.PartitionerFunc) Option {
+	return func(opts *Options) {
+		opts.partitioner = partitioner
 	}
 }
 
@@ -146,7 +157,11 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	var cli *tcp.IggyTcpClient
 	switch opts.protocol {
 	case iggcon.Tcp:
-		cli = tcp.NewIggyTcpClient(opts.logger, opts.tcpOptions...)
+		tcpOptions := opts.tcpOptions
+		if opts.partitioner != nil {
+			tcpOptions = append(slices.Clone(tcpOptions), tcp.WithPartitioner(opts.partitioner))
+		}
+		cli = tcp.NewIggyTcpClient(opts.logger, tcpOptions...)
 	default:
 		return nil, fmt.Errorf("unknown protocol type: %v", opts.protocol)
 	}
