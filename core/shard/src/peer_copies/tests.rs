@@ -28,6 +28,7 @@ mod writers;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2492,7 +2493,7 @@ fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
     let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR, FromPeer::Both)) else {
         panic!("nobody probes now");
     };
-    let mut waiting = Box::pin(probe.ask(HOUR, FromPeer::Both));
+    let mut waiting = pin!(probe.ask(HOUR, FromPeer::Both));
     assert!(waiting.as_mut().now_or_never().is_none());
     assert!(probe.refuse(CopyFallback::Refused, HOUR, SERVER_SIDE_COPY_RETRY));
     drop(claim);
@@ -2513,7 +2514,7 @@ fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_on
     };
     let mut cancelled = Box::pin(probe.ask(HOUR, FromPeer::Both));
     let mut next = Box::pin(probe.ask(HOUR, FromPeer::Both));
-    let mut last = Box::pin(probe.ask(HOUR, FromPeer::Both));
+    let mut last = pin!(probe.ask(HOUR, FromPeer::Both));
     for waiting in [&mut cancelled, &mut next] {
         assert!(waiting.as_mut().now_or_never().is_none());
     }

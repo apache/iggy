@@ -34,7 +34,7 @@ DX_VERSION="0.7.10"
 # wasm-bindgen must match Cargo.lock. dx 0.7.10 hardcodes the binaryen and
 # esbuild versions (packages/cli/src/wasm_opt.rs and esbuild.rs), so re-read
 # them there whenever DX_VERSION changes.
-WASM_BINDGEN_VERSION="0.2.130"
+WASM_BINDGEN_VERSION="0.2.131"
 BINARYEN_VERSION="127"
 ESBUILD_VERSION="0.27.3"
 
@@ -48,7 +48,7 @@ case "$(uname -s)-$(uname -m)" in
     DX_TARGET="x86_64-unknown-linux-gnu"
     DX_SHA256="4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7"
     WASM_BINDGEN_TARGET="x86_64-unknown-linux-musl"
-    WASM_BINDGEN_SHA256="9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+    WASM_BINDGEN_SHA256="98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862"
     BINARYEN_TARGET="x86_64-linux"
     BINARYEN_SHA256="c8ebe5d00c978601086bcad33b2c80fcfe33d6a8b87b754ba4ea86a9a16cc316"
     ESBUILD_TARGET="linux-x64"
@@ -58,7 +58,7 @@ case "$(uname -s)-$(uname -m)" in
     DX_TARGET="aarch64-unknown-linux-gnu"
     DX_SHA256="8f1a17d3218700ffbe15e6540d936a178b2556fc801121a31082e3ba4ab9ef55"
     WASM_BINDGEN_TARGET="aarch64-unknown-linux-musl"
-    WASM_BINDGEN_SHA256="99ffc93ce80081b91632e2b539b782821a8f3439ab0fddc645287462b2f55d3d"
+    WASM_BINDGEN_SHA256="7fee020e871fe4dc66dbda572e7a12f3d7d8178e026f7f287802d0c44daf5b42"
     BINARYEN_TARGET="aarch64-linux"
     BINARYEN_SHA256="1589778bcedde5ba5ed6b7107f902c4ec6bc4c94147daa79157d778ca08300a2"
     ESBUILD_TARGET="linux-arm64"
