@@ -150,7 +150,7 @@ async fn given_more_partitions_on_one_endpoint_than_a_fetch_holds_when_grouping_
 
     let groups = f
         .driver
-        .readiness_groups(&f.stream_id, &f.topic_id, &partitions)
+        .readiness_groups(&f.stream_id, &f.topic_id, &partitions, false)
         .await
         .unwrap();
 
@@ -170,7 +170,7 @@ async fn given_partitions_without_routes_when_grouping_should_look_up_a_bounded_
 
     let (groups, ()) = tokio::join!(
         f.driver
-            .readiness_groups(&f.stream_id, &f.topic_id, &partitions),
+            .readiness_groups(&f.stream_id, &f.topic_id, &partitions, false),
         async {
             eventually("the lookups fill the bound", || {
                 f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
@@ -1383,6 +1383,37 @@ async fn given_a_lost_fetch_reply_when_retrying_should_resend_only_a_fetch_that_
                 );
             }
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_group_fetch_of_offset_targets_when_its_link_is_lost_should_resend_it() {
+    for failure in [
+        Answer::HangUp,
+        Answer::Refuse(IggyError::TransientNotCommitted),
+    ] {
+        let f = Fixture::new().await;
+        f.cluster.script(
+            &endpoint(PRIMARY),
+            FETCH_MESSAGES_CODE,
+            [failure, fetched_body(&[])],
+        );
+        let request = FetchMessagesRequest {
+            consumer: WireConsumer::consumer_group(WireIdentifier::numeric(1)),
+            ..fetch(
+                [STAYED, PARTITION_ID],
+                false,
+                &WirePollingStrategy::offset(0),
+            )
+        };
+
+        f.driver.fetch_messages(&request).await.unwrap();
+
+        assert_eq!(
+            f.cluster.received(FETCH_MESSAGES_CODE).len(),
+            2,
+            "a group fetch that stores and reads no offset goes out again"
+        );
     }
 }
 

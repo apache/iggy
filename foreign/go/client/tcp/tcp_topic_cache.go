@@ -55,7 +55,7 @@ type cachedPartitionCount struct {
 	// lookup must respect it; only a count change advances countOp to
 	// invalidate sibling routes.
 	metadataOp uint64
-	// countOp and evicted are read by consumerRoute under polls.mu only. That
+	// countOp and evicted are read under polls.mu only. That
 	// is race-free because the sole writer, setPartitionsCount via
 	// acceptLookup, holds both c.mtx and polls.mu in addition to topics.mtx.
 	countOp uint64
@@ -252,6 +252,12 @@ func (c *topicCache) dropStream(stream string) {
 // nextBalanced returns the partition a balanced send targets and advances the
 // round-robin cursor of the topic.
 func (c *topicCache) nextBalanced(key topicKey, partitionsCount uint32) uint32 {
+	return c.nextBalancedAmong(key, partitionsCount, nil)
+}
+
+// nextBalancedAmong is nextBalanced over preferred, or over every partition
+// when preferred is empty. Both share the cursor of the topic.
+func (c *topicCache) nextBalancedAmong(key topicKey, partitionsCount uint32, preferred []uint32) uint32 {
 	if partitionsCount == 0 {
 		return 0
 	}
@@ -267,9 +273,12 @@ func (c *topicCache) nextBalanced(key topicKey, partitionsCount uint32) uint32 {
 			break
 		}
 	}
-	partition := c.balancedCursors[wireKey] % partitionsCount
+	cursor := c.balancedCursors[wireKey]
 	c.balancedCursors[wireKey]++
-	return partition
+	if len(preferred) == 0 {
+		return cursor % partitionsCount
+	}
+	return preferred[cursor%uint32(len(preferred))]
 }
 
 // nextBalancedBytes is nextBalanced without allocating a string key on hit.

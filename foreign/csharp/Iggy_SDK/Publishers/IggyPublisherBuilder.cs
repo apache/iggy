@@ -344,6 +344,7 @@ public class IggyPublisherBuilder
                 SendBufferSize = Config.SendBufferSize,
                 ReconnectionSettings = Config.ReconnectionSettings ?? new ReconnectionSettings(),
                 HeartbeatInterval = Config.HeartbeatInterval,
+                ClientRack = Config.ClientRack,
                 AutoLoginSettings = AutoLogin(),
                 LoggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance,
                 MessageEncryptor = _encryptor
@@ -447,6 +448,11 @@ public class IggyPublisherBuilder
         if (Config.SendBufferSize is <= 0)
         {
             throw new InvalidOperationException("SendBufferSize must be greater than 0 when set.");
+        }
+
+        if (Config.ClientRack is not null && string.IsNullOrWhiteSpace(Config.ClientRack))
+        {
+            throw new InvalidOperationException("ClientRack must not be empty or blank when set.");
         }
 
         if (Config.EnableBackgroundSending)
