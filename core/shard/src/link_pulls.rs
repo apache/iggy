@@ -29,10 +29,15 @@
 //! linked request, which appends it at the offsets it carries.
 //!
 //! A pull stops for a partition once this replica no longer leads its log,
-//! once the partition is another incarnation, and once the origin fences
-//! the read. Two pulls of one partition, such as the pull of an old primary
-//! that has not seen its demotion yet, append nothing twice: the partition
-//! refuses a batch whose offsets its log holds.
+//! and once the partition is another incarnation. A read that the origin
+//! fences backs off and goes again, since the origin node that served it
+//! may only lag the create of a recreated topic: the link then asks the
+//! other origin nodes for the route first, and passes over a route of
+//! another incarnation than the read names while another node may name it.
+//! The pull of a topic that was created again stops once the scan no longer
+//! finds its partitions. Two pulls of one partition, such as the pull of an
+//! old primary that has not seen its demotion yet, append nothing twice: the
+//! partition refuses a batch whose offsets its log holds.
 //!
 //! Each pull also stores the shadow's committed offset on the origin, as the
 //! offset of the external group [`iggy_common::link_group_name`] of this
@@ -82,7 +87,7 @@ use iggy_binary_protocol::PrepareHeader;
 
 pub use bucket::PeerBucket;
 pub(crate) use follow::PullState;
-pub use follow::{Handover, HandoverGap};
+pub use follow::{Handover, HandoverGap, Skip, SkipReason};
 
 // A fetched batch becomes a linked request in place: the request header
 // goes into the room in front of the batch.
@@ -205,6 +210,8 @@ pub struct Proposed {
     pub origin_timestamp: u64,
     /// Encoded length of the batch in bytes.
     pub bytes: u64,
+    /// The skips of the batch's handover, which count once it commits.
+    pub skips: Vec<Skip>,
     /// Resolves when the partition answers the proposed append.
     pub reply: consensus::Receiver<Message<ReplyHeader>>,
 }
@@ -514,14 +521,15 @@ where
                     HandoverGap::AfterGap { .. } | HandoverGap::Next => LinkedGap::Refuse,
                 }
             };
-            let end_offset = handover.batch.end_offset();
-            let origin_timestamp = handover.batch.header().base_timestamp;
-            let bytes = handover.batch.bytes().len() as u64;
+            let Handover { batch, skips, .. } = handover;
+            let end_offset = batch.end_offset();
+            let origin_timestamp = batch.header().base_timestamp;
+            let bytes = batch.bytes().len() as u64;
             let Ok(request) = linked_request_in(
                 namespace,
                 created_revision,
                 metadata_op,
-                handover.batch.into_buffer(),
+                batch.into_buffer(),
             ) else {
                 break Some(HandoverStop::Malformed);
             };
@@ -538,6 +546,7 @@ where
                 end_offset,
                 origin_timestamp,
                 bytes,
+                skips,
                 reply,
             });
         };
