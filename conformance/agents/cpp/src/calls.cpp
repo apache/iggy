@@ -18,8 +18,9 @@
  */
 
 // The methods: decode the arguments, call the SDK through its generated bridge, and return the
-// canonical form of the result. The agent uses the bridge, iggy::ffi, because the IggyBlockingClient
-// of iggy.hpp has no SendMessages, Ping or raw requests, and the two cannot share a connection.
+// canonical form of the result. Each test client uses one iggy::ffi::Client so every bridge call
+// shares its connection and reports structured errors through ErrorInfo. IggyBlockingClient also
+// supports sends, pings and raw requests, but its bridge handle is private.
 
 #include <iomanip>
 #include <limits>
@@ -384,8 +385,8 @@ Json StoreConsumerOffset(const ClientCall &call, Args &args) {
     const auto offset    = WireUnsigned(args.Required("offset"), "offset");
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.store_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
-                                          std::move(consumer.id), offset, info);
+        call.client.store_consumer_offset(std::move(stream), std::move(topic), partition, std::move(consumer), offset,
+                                          info);
     });
     return nullptr;
 }
@@ -397,8 +398,8 @@ Json GetConsumerOffset(const ClientCall &call, Args &args) {
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
     const auto found = Sdk([&](ffi::ErrorInfo &info) {
-        return call.client.get_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
-                                               std::move(consumer.id), info);
+        return call.client.get_consumer_offset(std::move(stream), std::move(topic), partition, std::move(consumer),
+                                               info);
     });
     return found.empty() ? Json(nullptr) : ConsumerOffsetJson(found[0]);
 }
@@ -410,8 +411,7 @@ Json DeleteConsumerOffset(const ClientCall &call, Args &args) {
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.delete_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
-                                           std::move(consumer.id), info);
+        call.client.delete_consumer_offset(std::move(stream), std::move(topic), partition, std::move(consumer), info);
     });
     return nullptr;
 }
@@ -435,8 +435,8 @@ Json StoreConsumerPosition(const ClientCall &call, Args &args) {
     const auto checkpoint = CheckpointOf(call, args.Required("checkpoint"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.store_consumer_position(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
-                                            *checkpoint, info);
+        call.client.store_consumer_position(std::move(stream), std::move(topic), std::move(consumer), *checkpoint,
+                                            info);
     });
     return nullptr;
 }
@@ -448,8 +448,8 @@ Json DeleteConsumerPosition(const ClientCall &call, Args &args) {
     const auto checkpoint = CheckpointOf(call, args.Required("checkpoint"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.delete_consumer_position(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
-                                             *checkpoint, info);
+        call.client.delete_consumer_position(std::move(stream), std::move(topic), std::move(consumer), *checkpoint,
+                                             info);
     });
     return nullptr;
 }

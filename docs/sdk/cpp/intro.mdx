@@ -9,7 +9,7 @@ This SDK isn't published to any package registry. Consume it from the monorepo a
 
 ## Building from source
 
-The project builds with the Bazel version pinned in `foreign/cpp/.bazelversion`, and requires Java 21 or newer. Its Rust bridge uses the Cargo and Rust toolchain provisioned by `rules_rust`, with a separate target directory in the Bazel output tree.
+The project builds with the Bazel version pinned in `foreign/cpp/.bazelversion`, and requires Java 21 or newer and a compiler supporting C++20. Its Rust bridge uses the Cargo and Rust toolchain provisioned by `rules_rust`, with a separate target directory in the Bazel output tree.
 
 ```bash
 cd foreign/cpp
@@ -28,7 +28,9 @@ The `//:unit` suite runs both `//:cpp_unit` and `//:rust_unit`. To run only the 
 
 ## Quick start
 
-The example uses the public API from `foreign/cpp/include/iggy.hpp`. Build the SDK and a [local server](/docs/introduction/getting-started) from the same checkout. Start the server on `127.0.0.1:8090` with the `iggy`/`iggy` credentials first. The stream name must not already exist.
+> Unreleased: This example requires `SendMessages` and `Partitioning`, which are unavailable in `server-0.10.0`. Build the C++ SDK and server from the same `master` checkout containing these APIs.
+
+The example uses the public API from `foreign/cpp/include/iggy.hpp`. Start a [local server](/docs/introduction/getting-started) on `127.0.0.1:8090` with the `iggy`/`iggy` credentials first. The stream name must not already exist.
 
 ```cpp
 #include "iggy.hpp"
@@ -88,9 +90,23 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `IggyBlockingClient::FromConnectionString()` accepts these strings. `IggyBlockingClient::Builder().Build()` instead selects TCP at `127.0.0.1:8090` without automatic login. Use `WithServerAddress()` to change that address. Binary clients authenticate from their connection string during `Connect()`. HTTP requires an explicit `Login()` or `LoginWithPersonalAccessToken()` call. See [connection strings](/docs/sdk/connection-strings) for the supported options and credential syntax.
 
+`Ping()` contacts the server to check connectivity. `HeartbeatInterval()` reads the configured heartbeat interval locally and returns it as `std::chrono::microseconds` without contacting the server.
+
 ## Helper types
 
 `foreign/cpp/include/iggy.hpp` provides typed values for identifiers, consumers, messages, partitioning and polling strategies. Resource options use `StreamCreateOptions`, `TopicCreateOptions` and update patches. Helpers such as `CompressionAlgorithm`, `MaxTopicSize`, `Expiry`, `SnapshotCompression` and `SystemSnapshotType` select values without raw kind strings.
+
+## Migrating direct bridge callers
+
+If you use the generated `iggy::ffi` API directly, rename references to the old opaque `ffi::Consumer` handle to `ffi::IggyConsumer`. The new `ffi::Consumer` is a value containing a consumer kind and identifier.
+
+Where a poll or consumer-offset call previously took separate kind and ID arguments, pass one `ffi::Consumer` value instead:
+
+```cpp
+iggy::ffi::Consumer consumer{iggy::ffi::ConsumerKind::Consumer, std::move(id)};
+```
+
+Pass `std::move(consumer)` in place of the two old arguments. Use `ffi::ConsumerKind::ConsumerGroup` for a consumer group. This also applies to consumer-position calls. These changes concern the generated bridge API; the typed consumer identity remains `iggy::Consumer`.
 
 ## Current status
 

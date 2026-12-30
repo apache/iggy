@@ -608,11 +608,15 @@ TEST_F(E2E_Client, CreatedUserCanReadOnlyTopicGrantedByPermissions) {
             .value();
     EXPECT_EQ(fetched_topic.Id(), allowed_topic.Id());
     EXPECT_EQ(fetched_topic.Name(), allowed_topic_name);
-    ASSERT_THROW(
-        user_client
-            .GetTopic(iggy::Identifier::Numeric(denied_stream.Id()), iggy::Identifier::Numeric(denied_topic.Id()))
-            .value(),
-        std::exception);
+    try {
+        user_client.GetTopic(iggy::Identifier::Numeric(denied_stream.Id()),
+                             iggy::Identifier::Numeric(denied_topic.Id()));
+        FAIL() << "Reading a topic without permission must be rejected";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t unauthorized_code = 41;
+        EXPECT_EQ(error.Code(), unauthorized_code) << error.what();
+        EXPECT_EQ(error.Kind(), "unauthorized");
+    }
 }
 
 TEST_F(E2E_Client, CreateUserDuplicateStreamPermissionIdsCollapseToSingleEntry) {

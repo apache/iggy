@@ -1678,8 +1678,9 @@ class IggyMessagePolled final {
 
     /**
      * @brief Returns the stored message ID.
-     * @return Supplied message ID, or a generated ID when a binary send
-     *         replaced a zero ID.
+     * @return Supplied message ID, or a generated ID when a zero ID was
+     *         replaced by the Rust SDK for a binary send or by the server
+     *         for an HTTP send. The original C++ input object is not modified.
      */
     [[nodiscard]] absl::uint128 Id() const noexcept { return id_; }
 
@@ -10041,8 +10042,9 @@ class IggyBlockingClient final {
      *
      * The partitioning strategy selects one destination for the entire batch.
      * Message and partitioning constraints are validated before the request is
-     * sent. The Rust SDK assigns generated IDs to messages whose ID is zero;
-     * the C++ input objects are not modified.
+     * sent. Zero message IDs are replaced with generated IDs by the Rust SDK
+     * for binary sends and by the server for HTTP sends. The generated IDs
+     * can be read back by polling; the C++ input objects are not modified.
      *
      * Delivery is at least once. A failed or unknown transport outcome can
      * leave the batch committed, so retrying may append duplicates. Successful
@@ -10088,12 +10090,13 @@ class IggyBlockingClient final {
      * sections. The server runs only one snapshot collection at a time; a
      * concurrent request fails. A section that cannot be captured can be
      * omitted while the remaining archive is still returned.
+     * The caller must be root or have the global manage_servers permission.
      *
      * @param compression Compression method used for ZIP entries.
      * @param types Non-empty collection of diagnostic sections to capture.
      * @return Complete ZIP archive bytes owned by the caller.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the caller lacks read-servers or manage-servers permission; the
+     *         the caller is not root and lacks global manage_servers permission; the
      *         requested types are invalid; another snapshot is in progress;
      *         archive creation fails; or the request fails.
      */

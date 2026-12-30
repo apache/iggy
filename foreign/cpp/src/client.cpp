@@ -76,7 +76,7 @@ rust::Vec<rust::String> ToFfiRawResetKeys(const std::set<std::string> &keys) {
 }
 
 rust::Vec<std::uint8_t> ToFfiBytes(const std::vector<std::uint8_t> &bytes) {
-    return ffi::copy_bytes(rust::Slice<const std::uint8_t>(bytes.data(), bytes.size()));
+    return ffi::copy_bytes(rust::Slice<const std::uint8_t>(bytes.data(), bytes.size()), false);
 }
 
 void SetGeoTopicDuration(bool &has_value, std::uint64_t &micros, std::optional<std::chrono::microseconds> duration) {

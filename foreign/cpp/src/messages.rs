@@ -19,7 +19,7 @@ use iggy::prelude::{
     Checkpoint as RustCheckpoint, PartitionContext, PollOptions,
     PolledMessages as RustPolledMessages, PollingStrategy,
 };
-use iggy_common::ReaderStamp;
+use iggy_common::{IggyError, MAX_PAYLOAD_SIZE, ReaderStamp};
 
 use crate::ffi;
 
@@ -42,8 +42,14 @@ pub struct BatchPositions {
     continuation: PollingStrategy,
 }
 
-pub fn copy_bytes(bytes: &[u8]) -> Vec<u8> {
-    bytes.to_vec()
+pub fn copy_bytes(bytes: &[u8], check_payload_size: bool) -> Result<Vec<u8>, String> {
+    if check_payload_size && bytes.len() > MAX_PAYLOAD_SIZE as usize {
+        return Err(format!(
+            "Could not convert message: {}",
+            IggyError::TooBigMessagePayload
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
 pub const fn make_message(

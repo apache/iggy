@@ -642,9 +642,12 @@ mod ffi {
     }
 
     /// The consumer a poll or a consumer-offset call names. It carries both the
-    /// kind and the identifier the server keys the stored offset on. Two callers
-    /// sharing one identifier share one offset, so under the `next` strategy with
-    /// auto-commit each of them reads only what the other has not read yet.
+    /// kind and the identifier the server keys the stored offset on. Individual
+    /// consumers sharing one identifier share an offset on each partition. When
+    /// polling one partition with `Next` and `OnRead`, they advance the shared
+    /// offset as they read, so successive polls read successive batches. Failover
+    /// before offset replication can repeat a batch. Consumer-group members can
+    /// poll only partitions assigned to them.
     struct Consumer {
         kind: ConsumerKind,
         id: Identifier,
@@ -1999,7 +2002,7 @@ mod ffi {
         /// without `close` moves no offset back.
         fn close(self: &PartitionReader, error_info: &mut ErrorInfo) -> Result<()>;
 
-        fn copy_bytes(bytes: &[u8]) -> Vec<u8>;
+        fn copy_bytes(bytes: &[u8], check_payload_size: bool) -> Result<Vec<u8>>;
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
         fn send_messages(
