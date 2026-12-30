@@ -1065,7 +1065,7 @@ async fn given_a_dropped_floor_read_when_waiters_remain_should_send_the_next_rea
 async fn given_a_full_forward_budget_when_reading_the_metadata_floor_should_still_wait_for_it() {
     let state = read_state_on(None, Some(KEY_MATERIAL));
     state.forward.in_flight.set(MAX_IN_FLIGHT_FORWARDS);
-    let mut waiting = Box::pin(metadata_floor(
+    let mut waiting = pin!(metadata_floor(
         &state,
         Instant::now() + PARTITION_REQUEST_DEADLINE,
     ));
