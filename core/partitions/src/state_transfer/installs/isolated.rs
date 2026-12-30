@@ -21,7 +21,7 @@ use crate::IggyPartition;
 use crate::iggy_partition::PendingPartitionTransition;
 use crate::state_transfer::{
     InstallDisposition, InstallPhase, PartitionInstallError, PartitionInstallOutcome,
-    StagedSegmentMeta,
+    PendingInstall, StagedSegmentMeta,
 };
 use crate::types::PartitionsConfig;
 use journal::superblock::SuperblockStore;
@@ -177,46 +177,13 @@ where
                 install.recovery.disposition = InstallDisposition::Prepared;
                 InstallPhase::DiscardOffsets(0)
             };
-        } else {
-            let settle = match install.phase {
-                InstallPhase::OldOffsets(_)
-                | InstallPhase::CommitOffsets(_)
-                | InstallPhase::OffsetDirectories => protected_swap || install.isolated,
-                InstallPhase::Publish
-                | InstallPhase::RetryCheckpoint
-                | InstallPhase::WalReset
-                | InstallPhase::ResetDraining
-                | InstallPhase::WalCertify
-                | InstallPhase::CertifyDraining
-                | InstallPhase::ReclaimRetry
-                | InstallPhase::FinalFrontier
-                | InstallPhase::Recheck(_)
-                | InstallPhase::FinishBackup
-                | InstallPhase::ClearMissing => protected_swap || install.failure.is_none(),
-                InstallPhase::DiscardOffsets(_) | InstallPhase::Done => true,
-                InstallPhase::StageOffsets(_)
-                | InstallPhase::Drain
-                | InstallPhase::Backup
-                | InstallPhase::Preflight(_)
-                | InstallPhase::Frontier
-                | InstallPhase::RemoveSegments
-                | InstallPhase::Sweep
-                | InstallPhase::RenameIndexes(_)
-                | InstallPhase::IndexDirectory
-                | InstallPhase::RenameLogs(_)
-                | InstallPhase::OpenSegments(_)
-                | InstallPhase::EmptyDirectory
-                | InstallPhase::Converge
-                | InstallPhase::Submitted(_) => false,
+        } else if !should_settle_phase(install, protected_swap) {
+            return if protected_swap {
+                self.require_settled_install()
+            } else {
+                // Keep the old backup and floor until the replacement validates.
+                self.require_recoverable_install()
             };
-            if !settle {
-                return if protected_swap {
-                    self.require_settled_install()
-                } else {
-                    // Keep the old backup and floor until the replacement validates.
-                    self.require_recoverable_install()
-                };
-            }
         }
         let swap_started = matches!(install.recovery.disposition, InstallDisposition::Mutating);
         let outcome = self.finish_isolated_install(config).await;
@@ -236,69 +203,8 @@ where
             }
             match self.drive_install_io().await {
                 crate::PartitionIoStep::Progress => {}
-                crate::PartitionIoStep::Ready(_) => {
-                    match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config)
-                    {
-                        Ok(Some(job)) => {
-                            let storage = self.storage();
-                            #[cfg(test)]
-                            let storage = self
-                                .io_active
-                                .install_disk_io
-                                .get()
-                                .map_or(storage, crate::WalStorage::new);
-                            let runtime = self
-                                .persistence
-                                .as_ref()
-                                .and_then(|wal| wal.group_commit_runtime())
-                                .cloned();
-                            self.io_active.start_inline(
-                                crate::io::InlineIoKind::Install,
-                                Box::pin(async move {
-                                    let runtime = runtime
-                                        .as_deref()
-                                        .unwrap_or(&crate::read_runtime::CompioRuntime);
-                                    job.execute_with_storage(&storage, runtime).await
-                                }),
-                            );
-                            self.settle_inline_install_io().await;
-                        }
-                        Ok(None) => {}
-                        Err(error) => self.fail_install_capture(error),
-                    }
-                }
-                crate::PartitionIoStep::Pending => {
-                    // Await only after storing the transition on the partition.
-                    if let Some(PendingPartitionTransition::Install(install)) = &mut self.transition
-                    {
-                        if let InstallPhase::Preflight(Some(check)) = &mut install.phase {
-                            check.wait().await;
-                            continue;
-                        }
-                        if let InstallPhase::Recheck(Some(check)) = &mut install.phase {
-                            check.wait().await;
-                            continue;
-                        }
-                    }
-                    if let Some(persistence) = &self.persistence {
-                        if let Err(source) = persistence
-                            .drain_with_timeout(|timeout| {
-                                self.consensus().message_bus().sleep(timeout)
-                            })
-                            .await
-                            && let Some(PendingPartitionTransition::Install(mut install)) =
-                                self.transition.take()
-                        {
-                            let error = install.swap_io_error(source);
-                            self.fail_install(&mut install, error);
-                            self.transition = Some(PendingPartitionTransition::Install(install));
-                        }
-                    } else {
-                        return Err(self.install_swap_io_error(std::io::Error::other(
-                            "isolated install has an unresolved phase",
-                        )));
-                    }
-                }
+                crate::PartitionIoStep::Ready(_) => self.run_isolated_install_io(config).await,
+                crate::PartitionIoStep::Pending => self.wait_isolated_install_pending().await?,
                 crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
                 crate::PartitionIoStep::WireActions(_)
                 | crate::PartitionIoStep::Transition(_)
@@ -310,6 +216,66 @@ where
                 }
             }
         }
+    }
+
+    async fn run_isolated_install_io(&mut self, config: &PartitionsConfig) {
+        match self.capture_install_io::<journal::superblock::PingPongSuperblock>(config) {
+            Ok(Some(job)) => {
+                let storage = self.storage();
+                #[cfg(test)]
+                let storage = self
+                    .io_active
+                    .install_disk_io
+                    .get()
+                    .map_or(storage, crate::WalStorage::new);
+                let runtime = self
+                    .persistence
+                    .as_ref()
+                    .and_then(|wal| wal.group_commit_runtime())
+                    .cloned();
+                self.io_active.start_inline(
+                    crate::io::InlineIoKind::Install,
+                    Box::pin(async move {
+                        let runtime = runtime
+                            .as_deref()
+                            .unwrap_or(&crate::read_runtime::CompioRuntime);
+                        job.execute_with_storage(&storage, runtime).await
+                    }),
+                );
+                self.settle_inline_install_io().await;
+            }
+            Ok(None) => {}
+            Err(error) => self.fail_install_capture(error),
+        }
+    }
+
+    async fn wait_isolated_install_pending(&mut self) -> Result<(), PartitionInstallError> {
+        // Await only after storing the transition on the partition.
+        if let Some(PendingPartitionTransition::Install(install)) = &mut self.transition {
+            if let InstallPhase::Preflight(Some(check)) = &mut install.phase {
+                check.wait().await;
+                return Ok(());
+            }
+            if let InstallPhase::Recheck(Some(check)) = &mut install.phase {
+                check.wait().await;
+                return Ok(());
+            }
+        }
+        let Some(persistence) = &self.persistence else {
+            return Err(self.install_swap_io_error(std::io::Error::other(
+                "isolated install has an unresolved phase",
+            )));
+        };
+        if let Err(source) = persistence
+            .drain_with_timeout(|timeout| self.consensus().message_bus().sleep(timeout))
+            .await
+            && let Some(PendingPartitionTransition::Install(mut install)) = self.transition.take()
+        {
+            let error = install.swap_io_error(source);
+            self.fail_install(&mut install, error);
+            self.transition = Some(PendingPartitionTransition::Install(install));
+        }
+        Ok(())
     }
 
     pub(crate) fn inline_install_io_pending(&self) -> bool {
@@ -337,5 +303,39 @@ where
                 self.accept_install_io(result);
             }
         }
+    }
+}
+
+const fn should_settle_phase(install: &PendingInstall, protected_swap: bool) -> bool {
+    match install.phase {
+        InstallPhase::OldOffsets(_)
+        | InstallPhase::CommitOffsets(_)
+        | InstallPhase::OffsetDirectories => protected_swap || install.isolated,
+        InstallPhase::Publish
+        | InstallPhase::RetryCheckpoint
+        | InstallPhase::WalReset
+        | InstallPhase::ResetDraining
+        | InstallPhase::WalCertify
+        | InstallPhase::CertifyDraining
+        | InstallPhase::ReclaimRetry
+        | InstallPhase::FinalFrontier
+        | InstallPhase::Recheck(_)
+        | InstallPhase::FinishBackup
+        | InstallPhase::ClearMissing => protected_swap || install.failure.is_none(),
+        InstallPhase::DiscardOffsets(_) | InstallPhase::Done => true,
+        InstallPhase::StageOffsets(_)
+        | InstallPhase::Drain
+        | InstallPhase::Backup
+        | InstallPhase::Preflight(_)
+        | InstallPhase::Frontier
+        | InstallPhase::RemoveSegments
+        | InstallPhase::Sweep
+        | InstallPhase::RenameIndexes(_)
+        | InstallPhase::IndexDirectory
+        | InstallPhase::RenameLogs(_)
+        | InstallPhase::OpenSegments(_)
+        | InstallPhase::EmptyDirectory
+        | InstallPhase::Converge
+        | InstallPhase::Submitted(_) => false,
     }
 }
