@@ -417,10 +417,11 @@ impl PartitionFollow {
             .end
             .unwrap_or_else(|| answer.current_offset.saturating_add(1));
         self.origin_end = Some(origin_end);
-        let lost = answer.end.map_or_else(
-            || !answer.found && answer.current_offset < probed,
-            |end| end <= probed,
-        );
+        let lost = answer
+            .end
+            .map_or(!answer.found && answer.current_offset < probed, |end| {
+                end <= probed
+            });
         if lost {
             return self.lost_tail();
         }
