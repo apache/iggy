@@ -60,10 +60,6 @@ use crate::http::jwt::SsoTokenError;
 use crate::http::reads::await_recovery_barrier;
 use crate::http::state::{HttpInner, HttpState};
 
-pub(in crate::http) const LOGIN_PATH: &str = "/auth/login";
-pub(in crate::http) const CALLBACK_PATH: &str = "/auth/callback";
-pub(in crate::http) const SESSION_PATH: &str = "/auth/session";
-
 /// The page of the UI that calls [`take_session`].
 const UI_SSO_PATH: &str = "/ui/auth/sso";
 const UI_SIGN_IN_PATH: &str = "/ui/auth/sign-in";

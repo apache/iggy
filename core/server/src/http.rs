@@ -383,6 +383,13 @@ impl cyper_axum::Listener for CappedListener {
 
 const PING_PATH: &str = "/ping";
 const READY_PATH: &str = "/ready";
+const OIDC_LOGIN_PATH: &str = "/auth/login";
+const OIDC_CALLBACK_PATH: &str = "/auth/callback";
+const OIDC_SESSION_PATH: &str = "/auth/session";
+
+/// The metrics of one node of the cluster, relayed when another node gets the
+/// request ([`forward::relay_node_metrics`]).
+const NODE_METRICS_PATH: &str = "/cluster/nodes/{replica_id}/metrics";
 
 /// Assemble the shard-0 router: unauthenticated health + login routes plus the
 /// authenticated REST surface.
@@ -436,45 +443,12 @@ fn router(
         .then(|| state.metrics.request_counter());
     let oidc = state.oidc.clone();
     let has_oidc_redirects = oidc.is_some();
-    let forwardable = forwardable_routes(state.clone());
-    let partitions = partition_routes(state.clone());
-    let local = Router::new()
-        .route(PING_PATH, get(ping))
-        .route(READY_PATH, get(ready))
-        .route("/users/login", post(login_user))
-        .route("/users/refresh-token", post(refresh_token))
-        .route(
-            "/personal-access-tokens/login",
-            post(login_with_personal_access_token),
-        )
-        .route("/stats", get(get_stats))
-        .route("/options/{scope}", get(describe_options))
-        .route("/snapshot", post(get_snapshot))
-        .route("/metadata/changes", get(get_metadata_changes))
-        .route("/cluster/metadata", get(get_cluster_metadata))
-        .route("/cluster/identity", get(get_cluster_identity))
-        .route("/cluster/migrations/attest", post(attest_cluster_migration))
-        .route(
-            forward::METADATA_FLOOR_PATH,
-            get(forward::answer_metadata_floor),
-        )
-        .route("/clients", get(get_clients))
-        .route("/clients/{client_id}", get(get_client));
-    let local = match metrics_endpoint {
-        Some(endpoint) => local.route(endpoint, get(handlers::get_metrics)).route(
-            forward::NODE_METRICS_PATH,
-            get(node_metrics::get_node_metrics),
-        ),
-        None => local,
-    };
-    let local = match &oidc {
-        Some(oidc) => local.merge(oidc_routes(Arc::clone(oidc))),
-        None => local,
-    };
     let router = Router::new()
-        .merge(forwardable)
-        .merge(partitions)
-        .merge(local)
+        .merge(forwardable_routes(state.clone()))
+        .merge(partition_routes(state.clone()))
+        .merge(local_routes())
+        .merge(metrics_routes(metrics_endpoint))
+        .merge(oidc_routes(oidc.clone()))
         .with_state(state)
         .layer(DefaultBodyLimit::max(max_request_size))
         .layer(from_fn(move |request: Request, next: Next| {
@@ -484,7 +458,7 @@ fn router(
             // one, their paths are free for the metrics endpoint.
             let suppress_view = match request.uri().path() {
                 PING_PATH | READY_PATH => true,
-                oidc::LOGIN_PATH | oidc::CALLBACK_PATH => has_oidc_redirects,
+                OIDC_LOGIN_PATH | OIDC_CALLBACK_PATH => has_oidc_redirects,
                 _ => false,
             };
             async move {
@@ -519,14 +493,64 @@ fn router(
     merge_web_ui(router, web_ui, metrics_endpoint, oidc.as_deref()).with_state(())
 }
 
-/// The single sign-on of the web UI. The browser navigates to the first two
-/// routes, and the UI calls the third.
-fn oidc_routes(oidc: Arc<OidcLogin>) -> Router<HttpState> {
+/// The single sign-on of the web UI, or no route when it is off. The browser
+/// navigates to the first two routes, and the UI calls the third.
+#[expect(
+    clippy::option_if_let_else,
+    reason = "tests/openapi_routes.rs reads a merged router only as a `match` or a chain on `Router::new()`"
+)]
+fn oidc_routes(oidc: Option<Arc<OidcLogin>>) -> Router<HttpState> {
+    match oidc {
+        Some(oidc) => Router::new()
+            .route(OIDC_LOGIN_PATH, get(oidc::start_login))
+            .route(OIDC_CALLBACK_PATH, get(oidc::finish_login))
+            .route(OIDC_SESSION_PATH, post(oidc::take_session))
+            .layer(Extension(oidc)),
+        None => Router::new(),
+    }
+}
+
+/// The routes that never need a primary: health, the login and refresh flows,
+/// node-local reads and the metadata floor.
+fn local_routes() -> Router<HttpState> {
     Router::new()
-        .route(oidc::LOGIN_PATH, get(oidc::start_login))
-        .route(oidc::CALLBACK_PATH, get(oidc::finish_login))
-        .route(oidc::SESSION_PATH, post(oidc::take_session))
-        .layer(Extension(oidc))
+        .route(PING_PATH, get(ping))
+        .route(READY_PATH, get(ready))
+        .route("/users/login", post(login_user))
+        .route("/users/refresh-token", post(refresh_token))
+        .route(
+            "/personal-access-tokens/login",
+            post(login_with_personal_access_token),
+        )
+        .route("/stats", get(get_stats))
+        .route("/options/{scope}", get(describe_options))
+        .route("/snapshot", post(get_snapshot))
+        .route("/metadata/changes", get(get_metadata_changes))
+        .route("/cluster/metadata", get(get_cluster_metadata))
+        .route("/cluster/identity", get(get_cluster_identity))
+        .route("/cluster/migrations/attest", post(attest_cluster_migration))
+        .route(
+            forward::METADATA_FLOOR_PATH,
+            get(forward::answer_metadata_floor),
+        )
+        .route("/clients", get(get_clients))
+        .route("/clients/{client_id}", get(get_client))
+}
+
+/// The scrape route at `metrics_endpoint` and the route that names the node to
+/// scrape, or no route when metrics are off. The first is a local route: a
+/// scrape describes the serving node.
+#[expect(
+    clippy::option_if_let_else,
+    reason = "tests/openapi_routes.rs reads a merged router only as a `match` or a chain on `Router::new()`"
+)]
+fn metrics_routes(metrics_endpoint: Option<&str>) -> Router<HttpState> {
+    match metrics_endpoint {
+        Some(endpoint) => Router::new()
+            .route(endpoint, get(handlers::get_metrics))
+            .route(NODE_METRICS_PATH, get(node_metrics::get_node_metrics)),
+        None => Router::new(),
+    }
 }
 
 /// Every request of a partition runs on the primary of its partition group,

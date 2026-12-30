@@ -37,7 +37,7 @@ use server_common::{DISK_USAGE, DiskUsage};
 use shard::metrics::{LongTermLag, ShardMetrics};
 use tracing::error;
 
-use crate::http::oidc::{CALLBACK_PATH, LOGIN_PATH};
+use crate::http::{OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH};
 
 /// Exports the process-wide clamped-rollup count as a counter series, read at
 /// encode time rather than mirrored into one.
@@ -551,7 +551,12 @@ pub(in crate::http) fn validated_endpoint(
         );
         return Err(IggyError::InvalidConfiguration);
     }
-    if oidc_enabled && matches!(config.endpoint.as_str(), LOGIN_PATH | CALLBACK_PATH) {
+    if oidc_enabled
+        && matches!(
+            config.endpoint.as_str(),
+            OIDC_LOGIN_PATH | OIDC_CALLBACK_PATH
+        )
+    {
         error!(
             endpoint = %config.endpoint,
             "invalid http.metrics.endpoint: http.oidc serves the single sign-on at this path"
@@ -1062,7 +1067,7 @@ mod tests {
 
     #[test]
     fn given_single_sign_on_path_when_validating_the_endpoint_should_only_reject_it_with_oidc() {
-        for path in [LOGIN_PATH, CALLBACK_PATH] {
+        for path in [OIDC_LOGIN_PATH, OIDC_CALLBACK_PATH] {
             let config = metrics_config(true, path);
             assert!(matches!(
                 validated_endpoint(&config, true),

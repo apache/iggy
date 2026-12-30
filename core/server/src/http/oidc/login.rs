@@ -25,8 +25,8 @@ use tracing::{info, warn};
 
 use super::claims::ClaimPolicy;
 use super::provider::Provider;
-use super::{CALLBACK_PATH, LOGIN_PATH, SESSION_PATH};
 use crate::external_auth::get_http_client;
+use crate::http::{OIDC_CALLBACK_PATH, OIDC_LOGIN_PATH, OIDC_SESSION_PATH};
 use crate::server_error::ServerError;
 
 /// Time to sign in at the provider, which can include a second factor.
@@ -107,9 +107,9 @@ impl OidcLogin {
         );
         Ok(Some(Self {
             display_name: config.display_name.clone(),
-            login_url: format!("{origin}{LOGIN_PATH}"),
+            login_url: format!("{origin}{OIDC_LOGIN_PATH}"),
             secure_cookies: origin.starts_with("https://"),
-            provider: Provider::new(http, format!("{origin}{CALLBACK_PATH}")),
+            provider: Provider::new(http, format!("{origin}{OIDC_CALLBACK_PATH}")),
             policy: ClaimPolicy::new(config),
             callbacks: Semaphore::new(MAX_CONCURRENT_CALLBACKS),
             origin,
@@ -173,8 +173,8 @@ impl StepCookie {
     /// The only route that reads the cookie.
     const fn route(self) -> &'static str {
         match self {
-            Self::Login => CALLBACK_PATH,
-            Self::Session => SESSION_PATH,
+            Self::Login => OIDC_CALLBACK_PATH,
+            Self::Session => OIDC_SESSION_PATH,
         }
     }
 
