@@ -36,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
 import static org.apache.iggy.client.async.reader.ReaderSupport.expected;
 import static org.apache.iggy.client.async.reader.ReaderSupport.unknownOutcome;
@@ -116,24 +117,7 @@ final class OffsetTracker {
         public CompletableFuture<List<FetchedMessages>> read(
                 Map<Long, PollingStrategy> targets, long count, boolean commit, DeferredPollOptions options) {
             CompletableFuture<List<FetchedMessages>> sent = transport.read(targets, count, commit, options);
-            if (!commit) {
-                return sent;
-            }
-            CompletableFuture<List<FetchedMessages>> recorded = new CompletableFuture<>() {
-                @Override
-                public boolean cancel(boolean mayInterruptIfRunning) {
-                    return sent.cancel(mayInterruptIfRunning);
-                }
-            };
-            sent.whenComplete((sections, error) -> {
-                if (error == null) {
-                    recordRead(sections);
-                    recorded.complete(sections);
-                } else {
-                    recorded.completeExceptionally(error);
-                }
-            });
-            return recorded;
+            return commit ? recordThenComplete(sent, this::recordRead) : sent;
         }
 
         /**
@@ -149,24 +133,7 @@ final class OffsetTracker {
                 Executor decodeExecutor) {
             CompletableFuture<List<DecodedSection>> sent =
                     transport.readDecoded(targets, count, commit, options, decodeExecutor);
-            if (!commit) {
-                return sent;
-            }
-            CompletableFuture<List<DecodedSection>> recorded = new CompletableFuture<>() {
-                @Override
-                public boolean cancel(boolean mayInterruptIfRunning) {
-                    return sent.cancel(mayInterruptIfRunning);
-                }
-            };
-            sent.whenComplete((sections, error) -> {
-                if (error == null) {
-                    recordDecoded(sections);
-                    recorded.complete(sections);
-                } else {
-                    recorded.completeExceptionally(error);
-                }
-            });
-            return recorded;
+            return commit ? recordThenComplete(sent, this::recordDecoded) : sent;
         }
 
         @Override
@@ -192,18 +159,14 @@ final class OffsetTracker {
 
         /**
          * Forgets the offset once the delete completes, unless the server refused it, since a delete
-         * with an unknown outcome or a cancel can have landed. Only the value tracked when the delete
-         * was sent is forgotten. A value recorded while the delete was in flight stays, because it
-         * came from a later read.
+         * with an unknown outcome or a cancel can have landed. The reader starts no committing read of
+         * the partition while its delete is in flight, so no later value can be lost.
          */
         @Override
         public CompletableFuture<Void> delete(long partition, PartitionContext context) {
-            BigInteger before = storedOffsets.get(partition);
             return transport.delete(partition, context).whenComplete((ignored, error) -> {
-                boolean mayHaveLanded =
-                        error == null || unknownOutcome(error) || unwrap(error) instanceof CancellationException;
-                if (mayHaveLanded && before != null) {
-                    storedOffsets.remove(partition, before);
+                if (error == null || unknownOutcome(error) || unwrap(error) instanceof CancellationException) {
+                    storedOffsets.remove(partition);
                 }
             });
         }
@@ -251,6 +214,28 @@ final class OffsetTracker {
         @Override
         public Optional<TopicDirectory> directory() {
             return transport.directory();
+        }
+
+        /**
+         * A future that completes with the reply of {@code sent} after {@code record} saw it. Its cancel goes to
+         * {@code sent}, so the transport decides whether the cancel won.
+         */
+        private <T> CompletableFuture<T> recordThenComplete(CompletableFuture<T> sent, Consumer<T> record) {
+            CompletableFuture<T> recorded = new CompletableFuture<>() {
+                @Override
+                public boolean cancel(boolean mayInterruptIfRunning) {
+                    return sent.cancel(mayInterruptIfRunning);
+                }
+            };
+            sent.whenComplete((reply, error) -> {
+                if (error == null) {
+                    record.accept(reply);
+                    recorded.complete(reply);
+                } else {
+                    recorded.completeExceptionally(error);
+                }
+            });
+            return recorded;
         }
 
         private void recordRead(List<FetchedMessages> sections) {
