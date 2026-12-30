@@ -15,12 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
-ARG RUST_VERSION=1.100
+ARG RUST_VERSION=1.101
 ARG ALPINE_VERSION=3.23
 
-FROM --platform=$BUILDPLATFORM lukemathwalker/cargo-chef:latest-rust-${RUST_VERSION}-alpine${ALPINE_VERSION} AS chef
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS rust-alpine
 WORKDIR /app
-RUN apk add --no-cache musl-dev pkgconfig
+
+FROM --platform=$BUILDPLATFORM rust-alpine AS chef
+RUN apk add --no-cache musl-dev pkgconfig && \
+    cargo install cargo-chef --version '=0.1.79' --locked
 
 FROM --platform=$BUILDPLATFORM chef AS planner
 COPY . .

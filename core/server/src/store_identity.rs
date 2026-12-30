@@ -682,11 +682,7 @@ impl IdentityCheck {
     ) -> Self {
         let identity = StoreIdentity { cluster_uid };
         let read = async {
-            let claimed = if claim {
-                identity.claim(store, layout).await?
-            } else {
-                false
-            };
+            let claimed = claim && identity.claim(store, layout).await?;
             StoreIdentity::read(store, layout)
                 .await
                 .map(|read| (claimed, read))
