@@ -60,6 +60,7 @@ use std::collections::VecDeque;
 use std::future;
 use std::io;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Instant;
 use thiserror::Error;
@@ -566,7 +567,7 @@ async fn writer_loop(
     let mut packer = ChunkPacker::new(chunk);
     let mut cursor = FragmentCursor::default();
     let mut queue: VecDeque<(NonZeroUsize, BusMessage)> = VecDeque::with_capacity(max_batch);
-    let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+    let mut shutdown_fut = pin!(shutdown.wait().fuse());
     let mut budget = WRITE_BUDGET;
 
     while !shutdown.is_triggered() {
