@@ -41,8 +41,8 @@ use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::sharding::IggyNamespace;
 
 use super::{
-    GroupPlacement, RecoveredPartitionWal, chain_lost, keeps_chain, open_partition_persistence,
-    prepare_wal_error, reanchor_load_error, recover_loaded_log, recovered_peer_end,
+    GroupPlacement, RecoveredPartitionWal, keeps_chain, open_partition_persistence,
+    prepare_wal_error, reanchor_load_error, recover_loaded_log, recovered_peer_end, refused_copy,
     settle_lost_chain,
 };
 use crate::server_error::ServerError;
@@ -234,9 +234,10 @@ impl LocalPartitionBoot<'_> {
         store_view: Option<&StoreView>,
     ) -> Result<(Instant, Instant), ServerError> {
         let wal = &recovered.persistence.0;
-        let history_published = !self.first_initialization
-            && wal.recovered_frontier()
-            && (!unbuilt_learner || wal.head() != 0);
+        // A published frontier proves an earlier life even when the
+        // initialization record is gone, as on a disk restored from before
+        // it was written.
+        let history_published = wal.recovered_frontier() && (!unbuilt_learner || wal.head() != 0);
         let receipt_frontier = self
             .restore_checkpoint(partition, wal.checkpoint_op())
             .await
@@ -373,9 +374,11 @@ impl LocalPartitionBoot<'_> {
                 watermark: self.metadata.delete_watermark(),
                 floor: None,
                 stems_without_log: &[],
+                replica_count: self.placement.replica_count(),
+                front_gap_start: None,
             };
             if let ChainLoss::Refuse(lost) = chain_loss(&local) {
-                return Err(chain_lost(directory, self.namespace, lost));
+                return Err(refused_copy(directory, self.namespace, lost));
             }
         }
         Ok(())

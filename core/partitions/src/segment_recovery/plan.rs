@@ -18,6 +18,7 @@
 //! Recovery layout shared by writable boot and stopped-disk inspection.
 
 use super::directory::{SweptDirectory, sweep_scratch_files_and_collect_offsets};
+use super::front::check_planted_front;
 use super::trimmed::{verify_trimmed_front, verify_trimmed_prefix, verify_trimmed_records};
 use super::{
     PartitionIdentity, PartitionRecoveryError, PartitionRecoveryRefusal, PlannedSegment,
@@ -141,6 +142,7 @@ pub(super) async fn plan_segments<S: DurableStorage>(
     } else {
         None
     };
+    check_planted_front(identity, trim_point, &planned, load.checkpoint)?;
 
     // Pass B: the chain guard reads the planned bounds and, for a gap, the
     // anchor beside it, so it can refuse BEFORE anything is truncated.
