@@ -244,7 +244,7 @@ async fn logout_in_mid_commit_window_commits_instead_of_rejecting() {
     // every production NotCaughtUp line was emitted from.
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    let mut driver = Box::pin(md.on_ack(ack));
+    let mut driver = std::pin::pin!(md.on_ack(ack));
     assert!(
         driver.as_mut().poll(&mut cx).is_pending(),
         "driver must park at the journal read inside the commit"

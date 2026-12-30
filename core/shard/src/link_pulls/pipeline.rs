@@ -103,14 +103,14 @@ impl ReadPipeline {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.reads.is_empty()
     }
 
     /// Where [`Self::extend`] starts a read while none is out: the end of
     /// the answer taken last.
     #[must_use]
-    pub fn resumes_at(&self) -> Option<u64> {
+    pub const fn resumes_at(&self) -> Option<u64> {
         if self.reads.is_empty() {
             self.last_end
         } else {
@@ -127,7 +127,7 @@ impl ReadPipeline {
 
     /// Whether another read may go out now.
     #[must_use]
-    pub fn wants_read(&self) -> bool {
+    pub const fn wants_read(&self) -> bool {
         !self.draining && self.reads.len() < self.depth && (self.grows || self.reads.is_empty())
     }
 
