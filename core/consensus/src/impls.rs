@@ -779,18 +779,18 @@ impl LocalPipeline {
     }
 
     #[must_use]
-    pub(crate) fn prepare_count(&self) -> usize {
+    pub(crate) const fn prepare_count(&self) -> usize {
         self.prepare_queue.len()
     }
 
     #[must_use]
-    pub(crate) fn prepare_queue_full(&self) -> bool {
+    pub(crate) const fn prepare_queue_full(&self) -> bool {
         self.prepare_queue.len() >= self.prepare_queue_max
     }
 
     /// Requests parked behind a full prepare queue.
     #[must_use]
-    pub fn request_queue_len(&self) -> usize {
+    pub const fn request_queue_len(&self) -> usize {
         self.request_queue.len()
     }
 
@@ -814,13 +814,13 @@ impl LocalPipeline {
 
     /// Whether the request queue is at its depth bound.
     #[must_use]
-    pub fn request_queue_full(&self) -> bool {
+    pub const fn request_queue_full(&self) -> bool {
         self.request_queue.len() >= self.request_queue_max
     }
 
     /// Whether no request is parked.
     #[must_use]
-    pub fn request_queue_is_empty(&self) -> bool {
+    pub const fn request_queue_is_empty(&self) -> bool {
         self.request_queue.is_empty()
     }
 
@@ -906,13 +906,13 @@ impl LocalPipeline {
     /// True iff `prepare_queue` is full (NOT including `request_queue`).
     /// Callers branch on this between direct push and [`Self::push_request`].
     #[must_use]
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.prepare_queue_full()
     }
 
     /// Whether both queues are empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.prepare_queue.is_empty() && self.request_queue.is_empty()
     }
 

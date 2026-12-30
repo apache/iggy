@@ -1589,7 +1589,7 @@ fn warn_of_unheld_cut<B: MessageBus, SB: SuperblockStore>(
     let warn_at = handovers
         .unheld_cuts
         .entry(record.operation_id)
-        .or_insert(Some(now + LEARNER_CUT_WAIT));
+        .or_insert_with(|| Some(now + LEARNER_CUT_WAIT));
     if warn_at.take_if(|warn_at| now >= *warn_at).is_some() {
         warn!(
             operation_id = record.operation_id,
