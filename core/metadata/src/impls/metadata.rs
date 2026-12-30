@@ -3820,6 +3820,7 @@ const fn is_admission_refusal(error: &IggyError) -> bool {
             | IggyError::InvalidConfiguration
             | IggyError::TooBigMessagePayload
             | IggyError::PartitionsLimitReached
+            | IggyError::InvalidPersonalAccessTokenName
             | IggyError::PersonalAccessTokensLimitReached(..)
     )
 }

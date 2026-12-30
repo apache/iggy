@@ -371,9 +371,9 @@ where
         admitted
     }
 
-    /// `[personal_access_token] max_tokens_per_user` admission for a
-    /// `CreatePersonalAccessToken`. Other operations pass, so a user at the
-    /// cap can still delete a token to free a slot.
+    /// Check the token name and `max_tokens_per_user` after deduplication.
+    /// A replay may refer to a name an older server accepted. Deletes pass
+    /// so users can still revoke those tokens and free a slot at the cap.
     ///
     /// Checked where and how [`Self::admit_partitions`] checks its cap: the
     /// user's committed tokens plus the user's creates in the prepare
@@ -392,15 +392,20 @@ where
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Result<(), IggyError> {
-        let max_tokens_per_user = self.max_tokens_per_user.get();
-        if max_tokens_per_user == 0
-            || message.header().operation != Operation::CreatePersonalAccessToken
-        {
+        if message.header().operation != Operation::CreatePersonalAccessToken {
             return Ok(());
         }
         let Ok(request) = CreatePersonalAccessTokenRequest::decode_from(message.body()) else {
             return Ok(());
         };
+        // URL parsers resolve these names as dot segments in the HTTP delete path.
+        if matches!(request.name.as_str(), "." | "..") {
+            return Err(IggyError::InvalidPersonalAccessTokenName);
+        }
+        let max_tokens_per_user = self.max_tokens_per_user.get();
+        if max_tokens_per_user == 0 {
+            return Ok(());
+        }
         let consensus = self
             .consensus
             .as_ref()

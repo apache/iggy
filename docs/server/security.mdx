@@ -38,6 +38,8 @@ The root user **cannot be deleted**, and its permissions are fixed: it always ho
 
 PATs provide programmatic access with optional expiry. Each user can have up to `max_tokens_per_user` (default 100) stored tokens, including expired tokens until the cleaner removes them. Tokens are **hashed before storage** and can be revoked at any time.
 
+The server rejects `.` and `..` as names for new tokens. To delete an existing token with either name, use `iggy --transport tcp pat delete <name>`.
+
 ```bash
 # Create a PAT via CLI
 IGGY_TOKEN=$(iggy --quiet -u iggy -p my-secret-password pat create my-token 7d)

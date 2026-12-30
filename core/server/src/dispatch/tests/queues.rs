@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::dispatch::test_support::journaled_shard;
+use iggy_binary_protocol::requests::personal_access_tokens::DeletePersonalAccessTokenRequest as WireDeletePersonalAccessTokenRequest;
 
 /// A non-replicated frame counts under the code in its header, a
 /// replicated one under its operation, a login or a logout under its
@@ -572,6 +574,63 @@ async fn given_a_metadata_write_in_flight_when_logout_arrives_should_wait_for_th
     );
 }
 
+#[compio::test]
+async fn given_legacy_dot_segment_pat_when_deleted_in_a_tcp_session_should_revoke_it() {
+    for name in [".", ".."] {
+        let directory = tempfile::tempdir().unwrap();
+        let bus = SpyBus::default();
+        let shard = Rc::new(journaled_shard(&bus, directory.path()).await);
+        commit_root_session(&shard);
+        let metadata = shard.plane.metadata();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        consensus.restore_commit_state(ROOT_SESSION, ROOT_SESSION);
+        consensus.sequencer().set_sequence(ROOT_SESSION);
+
+        // Apply the old server's committed create without admitting a new one.
+        let token = CreatePersonalAccessTokenRequest {
+            user_id: DEFAULT_ROOT_USER_ID,
+            name: WireName::new(name).unwrap(),
+            expiry: 0,
+            token_hash: [b'a'; PAT_TOKEN_HASH_BYTES],
+        };
+        let created = metadata
+            .mux_stm
+            .update(prepare_message(
+                Operation::CreatePersonalAccessToken,
+                0,
+                0,
+                &token.to_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(created.code, 0);
+
+        let shard_handle = Rc::new(RefCell::new(Some(Rc::downgrade(&shard))));
+        let host = ServerHost::new(&bus, &shard_handle, Arc::new(ServerConfig::default()));
+        bind_root_session(&shard, host.sessions()).await;
+        let delete = WireDeletePersonalAccessTokenRequest { name: token.name };
+        let request = wire_request(
+            Operation::DeletePersonalAccessToken,
+            ROOT_CLIENT,
+            ROOT_SESSION,
+            1,
+            &delete.to_bytes(),
+        );
+        host.on_client_request(ROOT_TRANSPORT, request.into_generic());
+        await_replies(&bus, 1).await;
+
+        let replies = bus.client_replies.borrow();
+        let body = &replies[0].1[size_of::<ReplyHeader>()..];
+        assert_eq!(iggy_binary_protocol::result_code(body), Some(0));
+        assert_eq!(
+            metadata
+                .mux_stm
+                .users()
+                .read(|users| users.pat_count_of(DEFAULT_ROOT_USER_ID)),
+            0
+        );
+    }
+}
+
 /// A create that took the caller's last allowed token comes back as a
 /// same-id replay when its reply is lost. A deny at the token cap proves
 /// nothing about the create, so the client could never settle it. The
@@ -579,86 +638,89 @@ async fn given_a_metadata_write_in_flight_when_logout_arrives_should_wait_for_th
 #[compio::test]
 async fn given_committed_pat_create_at_token_cap_when_replayed_should_prove_the_commit() {
     const REQUEST: u64 = 1;
-    const TOKEN_NAME: &str = "token";
     const TOKEN_CAP: u32 = 1;
-    let (bus, shard, host) = root_host(ServerConfig::default());
-    bind_root_session(&shard, host.sessions()).await;
-    let metadata = shard.plane.metadata();
-    metadata.set_max_tokens_per_user(TOKEN_CAP);
-    let token = CreatePersonalAccessTokenRequest {
-        user_id: DEFAULT_ROOT_USER_ID,
-        name: WireName::new(TOKEN_NAME).unwrap(),
-        expiry: 0,
-        token_hash: [b'a'; PAT_TOKEN_HASH_BYTES],
-    };
-    let prepare = prepare_message(
-        Operation::CreatePersonalAccessToken,
-        ROOT_CLIENT,
-        REQUEST,
-        &token.to_bytes(),
-    )
-    .transmute_header(|old, header: &mut PrepareHeader| {
-        *header = old;
-        header.op = UNAPPLIED_OP;
-    });
-    let created = metadata::apply_committed_prepare(
-        &*metadata.mux_stm,
-        &metadata.client_table,
-        true,
-        |_| {},
-        prepare,
-    )
-    .reply;
-    assert_eq!(iggy_binary_protocol::result_code(created.body()), Some(0));
-    let create = |request, name| {
-        let body = WireCreatePersonalAccessTokenRequest {
-            name: WireName::new(name).unwrap(),
+
+    // Older servers accepted ".", so its replay must also reach the cache.
+    for token_name in ["token", "."] {
+        let (bus, shard, host) = root_host(ServerConfig::default());
+        bind_root_session(&shard, host.sessions()).await;
+        let metadata = shard.plane.metadata();
+        metadata.set_max_tokens_per_user(TOKEN_CAP);
+        let token = CreatePersonalAccessTokenRequest {
+            user_id: DEFAULT_ROOT_USER_ID,
+            name: WireName::new(token_name).unwrap(),
             expiry: 0,
-        }
-        .to_bytes();
-        wire_request(
+            token_hash: [b'a'; PAT_TOKEN_HASH_BYTES],
+        };
+        let prepare = prepare_message(
             Operation::CreatePersonalAccessToken,
             ROOT_CLIENT,
-            ROOT_SESSION,
-            request,
-            &body,
+            REQUEST,
+            &token.to_bytes(),
         )
-        .into_generic()
-    };
+        .transmute_header(|old, header: &mut PrepareHeader| {
+            *header = old;
+            header.op = UNAPPLIED_OP;
+        });
+        let created = metadata::apply_committed_prepare(
+            &*metadata.mux_stm,
+            &metadata.client_table,
+            true,
+            |_| {},
+            prepare,
+        )
+        .reply;
+        assert_eq!(iggy_binary_protocol::result_code(created.body()), Some(0));
+        let create = |request, name| {
+            let body = WireCreatePersonalAccessTokenRequest {
+                name: WireName::new(name).unwrap(),
+                expiry: 0,
+            }
+            .to_bytes();
+            wire_request(
+                Operation::CreatePersonalAccessToken,
+                ROOT_CLIENT,
+                ROOT_SESSION,
+                request,
+                &body,
+            )
+            .into_generic()
+        };
 
-    host.on_client_request(ROOT_TRANSPORT, create(REQUEST, TOKEN_NAME));
-    await_replies(&bus, 1).await;
-    host.on_client_request(ROOT_TRANSPORT, create(REQUEST + 1, "other"));
-    await_replies(&bus, 2).await;
+        host.on_client_request(ROOT_TRANSPORT, create(REQUEST, token_name));
+        await_replies(&bus, 1).await;
+        host.on_client_request(ROOT_TRANSPORT, create(REQUEST + 1, "other"));
+        await_replies(&bus, 2).await;
 
-    let replies = bus.client_replies.borrow();
-    assert_eq!(replies.len(), 2, "both creates must be answered");
-    let (client, reply) = &replies[0];
-    assert_eq!(*client, ROOT_TRANSPORT);
-    assert_eq!(
-        reply_status(reply),
-        0,
-        "a deny at the token cap cannot prove that the create committed"
-    );
-    let (header, body) = reply.split_at(size_of::<ReplyHeader>());
-    let header = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(header).unwrap();
-    assert!(header.has_committed_result());
-    assert_eq!(
-        (header.op, header.commit, header.request),
-        (UNAPPLIED_OP, UNAPPLIED_OP, REQUEST)
-    );
-    assert_eq!(
-        iggy_binary_protocol::result_code(body),
-        Some(IggyError::PersonalAccessTokenAlreadyExists(String::new(), 0).as_code())
-    );
-    let (header, body) = replies[1].1.split_at(size_of::<ReplyHeader>());
-    let header = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(header).unwrap();
-    assert!(!header.has_committed_result());
-    assert_eq!(
-        iggy_binary_protocol::result_code(body),
-        Some(IggyError::PersonalAccessTokensLimitReached(0, 0).as_code()),
-        "a new create at the cap must be denied"
-    );
+        let replies = bus.client_replies.borrow();
+        assert_eq!(replies.len(), 2, "both creates must be answered");
+        let (client, reply) = &replies[0];
+        assert_eq!(*client, ROOT_TRANSPORT);
+        assert_eq!(
+            reply_status(reply),
+            0,
+            "a deny at the token cap cannot prove that the create committed"
+        );
+        let (header, body) = reply.split_at(size_of::<ReplyHeader>());
+        let header = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(header).unwrap();
+        assert!(header.has_committed_result());
+        assert_eq!(
+            (header.op, header.commit, header.request),
+            (UNAPPLIED_OP, UNAPPLIED_OP, REQUEST)
+        );
+        assert_eq!(
+            iggy_binary_protocol::result_code(body),
+            Some(IggyError::PersonalAccessTokenAlreadyExists(String::new(), 0).as_code())
+        );
+        let (header, body) = replies[1].1.split_at(size_of::<ReplyHeader>());
+        let header = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(header).unwrap();
+        assert!(!header.has_committed_result());
+        assert_eq!(
+            iggy_binary_protocol::result_code(body),
+            Some(IggyError::PersonalAccessTokensLimitReached(0, 0).as_code()),
+            "a new create at the cap must be denied"
+        );
+    }
 }
 
 /// After a transient, the HTTP write path resends the PAT create it
