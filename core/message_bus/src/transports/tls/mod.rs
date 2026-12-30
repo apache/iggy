@@ -18,11 +18,10 @@
 //! Shared TLS plumbing for the in-process TCP-TLS and WSS transports.
 //!
 //! Hosts the credentials newtypes, PEM loaders, the idempotent
-//! rustls/aws-lc-rs crypto provider initializer, and the read and write
-//! buffers of a TLS stream. The hand-rolled `UnbufferedConnection` driver
-//! was retired in favour of `compio-tls`; the per-transport handshake +
-//! steady-state pump now lives directly in `transports/tcp_tls.rs` and
-//! `transports/wss.rs`.
+//! rustls/aws-lc-rs crypto provider initializer, the shared TLS
+//! handshake helper ([`handshake`]), and the read and write buffers of
+//! a TLS stream. The steady-state pumps live in `transports/tcp_tls.rs`
+//! and `transports/ws.rs` (shared by WS and WSS).
 //!
 //! # Why an explicit `install_default_crypto_provider`
 //!
@@ -60,8 +59,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 pub const REPLICA_ALPN: &[u8] = b"iggy-replica";
 
 /// Local-end role on a TLS connection. Selects which rustls state
-/// machine the per-transport handshake helper drives and is shared by
-/// the in-process TCP-TLS and WSS transports.
+/// machine [`handshake`] drives and is shared by the in-process TCP-TLS
+/// and WSS transports.
 pub enum TlsRole {
     /// Server side: drives the rustls server state machine against the
     /// supplied [`rustls::ServerConfig`].
@@ -370,7 +369,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             message,
             cert,
             dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            &default_crypto_provider().signature_verification_algorithms,
         )
     }
 
@@ -384,12 +383,12 @@ impl ServerCertVerifier for AcceptAnyServerCert {
             message,
             cert,
             dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            &default_crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
+        default_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
