@@ -36,7 +36,7 @@ use server_common::iobuf::Owned;
 use server_common::sharding::IggyNamespace;
 
 use super::follow::{
-    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, SkipReason, Step,
+    AfterHandover, NextRead, PartitionFollow, PositionPacer, Probed, Skip, SkipReason, Step,
 };
 use super::task::{plain_reads_for, probed};
 use super::{Handover, HandoverGap, HandoverStop, LinkedLogView, LinkedLogs, PullState};
@@ -148,7 +148,7 @@ fn given_batches_at_the_shadows_end_when_read_should_hand_them_over_in_order() {
         spans(&step),
         [(10, 12, HandoverGap::Next), (12, 15, HandoverGap::Next)]
     );
-    assert_eq!(step.skips, []);
+    assert_eq!(step.skipped(), 0);
     assert_eq!(step.next, NextRead::Now);
     assert_eq!(follow.state(), PullState::Pulling);
     assert_eq!(follow.origin_end(), Some(15));
@@ -162,7 +162,7 @@ fn given_a_shadow_at_the_origins_end_when_the_read_comes_back_empty_should_read_
     let step = read(&mut follow, 15, reply(Vec::new(), 14, 15));
 
     assert!(step.handovers.is_empty());
-    assert_eq!(step.skips, []);
+    assert_eq!(step.skipped(), 0);
     assert_eq!(step.starts_at, None);
     assert_eq!(step.next, NextRead::Now);
     assert_eq!(follow.state(), PullState::Pulling);
@@ -185,7 +185,7 @@ fn given_a_batch_that_a_read_cut_when_the_rest_arrives_should_hand_over_the_join
     assert!(!joined.is_head_cut());
     assert_eq!(joined.header().message_count, 3);
     assert_eq!(joined.bytes(), record(0, 10, 0, 3));
-    assert_eq!(step.skips, []);
+    assert_eq!(step.skipped(), 0);
 }
 
 #[test]
@@ -331,19 +331,195 @@ fn given_a_gap_in_the_middle_when_the_origin_proves_it_gone_should_continue_afte
 
     let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
     assert!(step.handovers.is_empty());
-    assert_eq!(step.skips.len(), 1);
-    let skip = step.skips[0];
+    assert_eq!(step.skipped(), 0, "no batch skips the gap yet");
+    assert_eq!(follow.fetch_from(50), 80);
+
+    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
+    assert_eq!(step.handovers[0].skips.len(), 1);
+    let skip = step.handovers[0].skips[0];
     assert_eq!(
         (skip.from, skip.to, skip.reason),
         (50, 80, SkipReason::Gone)
     );
     assert_eq!(step.skipped(), 30);
-    assert_eq!(follow.fetch_from(50), 80);
-
-    let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
-    assert_eq!(spans(&step), [(80, 84, HandoverGap::AfterGap { from: 50 })]);
-    assert_eq!(step.skips, [], "each offset is reported once");
     assert_eq!(follow.fetch_from(84), 84);
+}
+
+/// The offsets that the skips of the first `committed` handovers of `step`
+/// count: the pull reports a skip once its batch commits.
+fn counted(step: &Step, committed: usize) -> u64 {
+    step.handovers
+        .iter()
+        .take(committed)
+        .flat_map(|handover| &handover.skips)
+        .map(Skip::offsets)
+        .sum()
+}
+
+#[test]
+fn given_a_post_gap_batch_that_did_not_commit_when_read_again_should_count_the_skip_once_at_the_commit()
+ {
+    // The origin proves offsets 50..80 gone with a reply of no records
+    // before the batch past the gap, or with that batch as the first of the
+    // reply that hands it over.
+    for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
+        let mut follow = PartitionFollow::new();
+        if proven_alone {
+            let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+            assert_eq!(step.skipped(), 0, "{case}");
+        }
+        let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+        assert_eq!(
+            spans(&step),
+            [(80, 84, HandoverGap::AfterGap { from: 50 })],
+            "{case}"
+        );
+        assert_eq!(step.skipped(), 30, "{case}: the batch carries the skip");
+
+        // The partition did not commit the batch, so the shadow stays at 50
+        // and reads the same batch again, past the gap it remembers or from
+        // the shadow's end.
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        assert_eq!(from, if proven_alone { 80 } else { 50 }, "{case}");
+        let again = follow.on_fetched(50, from, reply(vec![batch(80, 4)], 83, 84));
+
+        assert_eq!(
+            spans(&again),
+            [(80, 84, HandoverGap::AfterGap { from: 50 })],
+            "{case}"
+        );
+        assert_eq!(
+            counted(&step, 0) + counted(&again, 1),
+            30,
+            "{case}: only the batch that commits counts the skip"
+        );
+    }
+}
+
+#[test]
+fn given_a_gap_proven_again_after_the_batch_past_it_did_not_commit_when_read_should_log_the_range_once()
+ {
+    for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
+        let mut follow = PartitionFollow::new();
+        let mut logged = Vec::new();
+        if proven_alone {
+            logged.extend(read(&mut follow, 50, reply(Vec::new(), 99, 80)).proven);
+        }
+        let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+        logged.extend(step.proven);
+
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        let again = follow.on_fetched(50, from, reply(vec![batch(80, 4)], 83, 84));
+        assert_eq!(again.skipped(), 30, "{case}: the batch carries the skip");
+        logged.extend(again.proven);
+        // The origin removed more in the meantime, which the next proof
+        // logs from where the last one ended.
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        let further = follow.on_fetched(50, from, reply(vec![batch(90, 4)], 93, 94));
+        logged.extend(further.proven);
+
+        assert_eq!(
+            logged
+                .iter()
+                .map(|skip| (skip.from, skip.to, skip.reason))
+                .collect::<Vec<_>>(),
+            [(50, 80, SkipReason::Gone), (80, 90, SkipReason::Gone)],
+            "{case}: the proof logs each range once, whether its batch commits or not"
+        );
+    }
+}
+
+#[test]
+fn given_a_denied_post_gap_batch_and_a_refused_next_one_when_read_again_should_count_the_skip_once_at_the_commit()
+ {
+    for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
+        let mut follow = PartitionFollow::new();
+        if proven_alone {
+            let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+            assert_eq!(step.skipped(), 0, "{case}");
+        }
+        let step = read(
+            &mut follow,
+            50,
+            reply(vec![batch(80, 4), batch(84, 2)], 85, 86),
+        );
+        assert_eq!(
+            spans(&step),
+            [
+                (80, 84, HandoverGap::AfterGap { from: 50 }),
+                (84, 86, HandoverGap::Next)
+            ],
+            "{case}"
+        );
+        assert_eq!(
+            step.skipped(),
+            30,
+            "{case}: the first batch carries the skip"
+        );
+
+        // The free-space reserve denies the first batch, so the second does
+        // not continue the log and the partition refuses it.
+        let refused = Some(HandoverStop::Refused(LinkedAppendError::SkipsOffsets {
+            base_offset: 84,
+            next_offset: 50,
+        }));
+        assert!(matches!(
+            follow.after_handover(refused, step.next),
+            AfterHandover::Read(NextRead::AfterBackoff)
+        ));
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        assert_eq!(from, 50, "{case}: the refusal forgets the gap");
+        let again = follow.on_fetched(50, from, reply(vec![batch(80, 4), batch(84, 2)], 85, 86));
+
+        assert_eq!(spans(&again), spans(&step), "{case}");
+        assert_eq!(
+            counted(&step, 0) + counted(&again, 2),
+            30,
+            "{case}: only the batch that commits counts the skip"
+        );
+    }
+}
+
+#[test]
+fn given_a_proposed_post_gap_batch_that_rolls_back_when_read_again_should_count_the_skip_once_at_the_commit()
+ {
+    for (case, proven_alone) in [("a reply of no records", true), ("the handover", false)] {
+        let mut follow = PartitionFollow::new();
+        if proven_alone {
+            let step = read(&mut follow, 50, reply(Vec::new(), 99, 80));
+            assert_eq!(step.skipped(), 0, "{case}");
+        }
+        let step = read(&mut follow, 50, reply(vec![batch(80, 4)], 83, 84));
+        assert_eq!(step.skipped(), 30, "{case}: the batch carries the skip");
+        assert!(matches!(
+            follow.after_handover(None, step.next),
+            AfterHandover::Read(NextRead::Now)
+        ));
+
+        // The proposed batch moves the shadow's next offset to 84, where the
+        // next read starts, and then a view change rolls it back.
+        assert_eq!(follow.fetch_from(84), 84, "{case}");
+        follow.on_not_committed();
+        let from = follow.fetch_from(50);
+        assert_eq!(from, 50, "{case}: the read past the batch forgot the gap");
+        let again = follow.on_fetched(50, from, reply(vec![batch(80, 4)], 83, 84));
+
+        assert_eq!(
+            spans(&again),
+            [(80, 84, HandoverGap::AfterGap { from: 50 })],
+            "{case}"
+        );
+        assert_eq!(
+            counted(&step, 0) + counted(&again, 1),
+            30,
+            "{case}: only the batch that commits counts the skip"
+        );
+    }
 }
 
 #[test]
@@ -377,7 +553,7 @@ fn given_a_hole_between_batches_of_one_reply_when_read_should_hand_over_up_to_it
     );
 
     assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
-    assert_eq!(step.skips, [], "nothing proves 12..20 gone");
+    assert_eq!(step.skipped(), 0, "nothing proves 12..20 gone");
     assert_eq!(step.next, NextRead::Now);
     assert_eq!(follow.fetch_from(12), 12);
 }
@@ -393,7 +569,7 @@ fn given_a_batch_inside_which_the_shadow_ends_when_read_should_skip_the_batch_an
     );
 
     assert_eq!(spans(&step), [(15, 16, HandoverGap::AfterGap { from: 12 })]);
-    let skip = step.skips[0];
+    let skip = step.handovers[0].skips[0];
     assert_eq!(
         (skip.from, skip.to, skip.reason),
         (12, 15, SkipReason::InsideBatch)
@@ -407,7 +583,7 @@ fn given_an_origin_that_lost_its_tail_when_read_should_pull_nothing_until_it_pas
     // The shadow holds up to 99. The origin's log ends at 49.
     let step = read(&mut follow, 100, reply(Vec::new(), 49, 100));
     assert!(step.handovers.is_empty());
-    assert_eq!(step.skips, [], "the shadow is never truncated");
+    assert_eq!(step.skipped(), 0, "the shadow is never truncated");
     assert_eq!(step.next, NextRead::AfterPause);
     assert_eq!(follow.state(), PullState::OriginLostTail);
 
@@ -427,8 +603,74 @@ fn given_a_wait_that_brought_nothing_at_the_shadows_end_when_handled_should_prob
     let step = read(&mut follow, 100, failed(LinkError::NotRead));
 
     assert!(step.handovers.is_empty());
-    assert_eq!(step.skips, []);
+    assert_eq!(step.skipped(), 0);
     assert_eq!(step.next, NextRead::Probe);
+}
+
+#[test]
+fn given_a_held_cut_piece_when_a_wait_brought_nothing_should_drop_it_and_probe() {
+    let mut follow = PartitionFollow::new();
+
+    // A read stopped inside the batch 10..13, so the assembler holds its
+    // first piece and the next read goes on from 11.
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    assert!(step.handovers.is_empty());
+    assert_eq!(
+        follow.fetch_from(10),
+        11,
+        "the piece of 10.. waits for its rest"
+    );
+
+    // The read from 11 waited out its wait and brought nothing, which hints
+    // that the origin lost the tail it cut. The piece is dropped, and the
+    // probe of the shadow's last offset decides.
+    let from = follow.fetch_from(10);
+    let step = follow.on_not_read(10, from, true);
+
+    assert_eq!(step.next, NextRead::Probe);
+    assert_eq!(follow.fetch_from(10), 10, "the held cut piece is dropped");
+}
+
+#[test]
+fn given_a_held_cut_piece_of_an_empty_shadow_when_a_wait_brought_nothing_should_drop_it_and_read_from_the_start()
+ {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 0, reply(vec![piece(0, 0, 1)], 20, 1));
+    assert!(step.handovers.is_empty());
+    assert_eq!(
+        follow.fetch_from(0),
+        1,
+        "the piece of 0.. waits for its rest"
+    );
+
+    let step = follow.on_not_read(0, 1, true);
+
+    assert_eq!(
+        step.next,
+        NextRead::Now,
+        "an empty shadow has no offset to probe"
+    );
+    assert_eq!(
+        follow.fetch_from(0),
+        0,
+        "the held cut piece is dropped, so the read does not wait past it"
+    );
+}
+
+#[test]
+fn given_a_held_cut_piece_when_another_partition_ended_the_wait_should_keep_it() {
+    let mut follow = PartitionFollow::new();
+    let step = read(&mut follow, 10, reply(vec![piece(10, 0, 1)], 20, 11));
+    assert!(step.handovers.is_empty());
+
+    let step = follow.on_not_read(10, 11, false);
+
+    assert_eq!(step.next, NextRead::Now);
+    assert_eq!(
+        follow.fetch_from(10),
+        11,
+        "the read did not wait for the rest, so the piece waits for it"
+    );
 }
 
 #[test]
@@ -549,14 +791,32 @@ fn given_poll_replies_to_a_probe_when_read_should_prove_a_lost_tail_only_from_th
 }
 
 #[test]
-fn given_a_fenced_partition_when_read_should_stop_for_good() {
+fn given_a_fenced_read_when_the_origin_may_be_lagging_should_back_off_and_read_again() {
+    let (min, max) = (Duration::from_millis(50), Duration::from_millis(300));
     let mut follow = PartitionFollow::new();
 
+    // An origin node whose metadata lags the create of a recreated topic
+    // fences a read of the new incarnation, though its history is only
+    // behind, not gone. One fence can no longer stop the pull for good: it
+    // backs off and reads again until the origin serves it, or the scan
+    // drops the member once the origin retires it.
     let step = read(&mut follow, 10, failed(LinkError::Fenced));
-
     assert!(step.handovers.is_empty());
-    assert_eq!(step.next, NextRead::Never);
-    assert_eq!(follow.state(), PullState::Fenced);
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(
+        follow.state(),
+        PullState::Fenced,
+        "the state tells a fence apart from a link that does not answer"
+    );
+    let step = read(&mut follow, 10, failed(LinkError::Fenced));
+    assert_eq!(step.next, NextRead::AfterBackoff);
+    assert_eq!(follow.backoff(min, max), Duration::from_millis(100));
+
+    // The origin node knows the create now and serves the read.
+    let step = read(&mut follow, 10, reply(vec![batch(10, 2)], 11, 12));
+
+    assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
+    assert_eq!(follow.state(), PullState::Pulling);
 }
 
 #[test]
@@ -631,7 +891,7 @@ fn given_a_damaged_first_record_that_claims_a_later_offset_when_read_should_skip
     let step = read(&mut follow, 10, reply(vec![damaged(10, 1, 50)], 60, 51));
 
     assert!(step.handovers.is_empty());
-    assert_eq!(step.skips, []);
+    assert_eq!(step.skipped(), 0);
     assert_eq!(step.starts_at, None);
     assert_eq!(step.next, NextRead::AfterBackoff);
     assert_eq!(follow.fetch_from(10), 10);
@@ -649,7 +909,7 @@ fn given_a_damaged_record_that_claims_an_earlier_offset_after_a_good_one_when_re
     );
 
     assert_eq!(spans(&step), [(10, 12, HandoverGap::Next)]);
-    assert_eq!(step.skips, []);
+    assert_eq!(step.skipped(), 0);
     assert_eq!(step.next, NextRead::AfterBackoff);
     assert_eq!(follow.fetch_from(12), 12);
 }
@@ -678,6 +938,7 @@ fn given_the_pumps_answer_to_a_handover_when_handled_should_stop_only_once_prima
     let rest = vec![Handover {
         batch: batch(3, 1),
         gap: HandoverGap::Next,
+        skips: Vec::new(),
     }];
     assert!(matches!(
         follow.after_handover(Some(HandoverStop::NoRoom(rest)), NextRead::Now),
@@ -778,14 +1039,21 @@ async fn given_pulled_batches_when_the_pump_takes_their_handover_should_propose_
     let (shard, inbox) = shard_with_linked_partition(0);
     let namespace = IggyNamespace::new(0, 0, 0);
     assert_eq!(next_offset(&shard), 0);
+    let skip = Skip {
+        from: 2,
+        to: 5,
+        reason: SkipReason::Gone,
+    };
     let handovers = vec![
         Handover {
             batch: batch(0, 2),
             gap: HandoverGap::Next,
+            skips: Vec::new(),
         },
         Handover {
             batch: batch(5, 3),
             gap: HandoverGap::AfterGap { from: 2 },
+            skips: vec![skip],
         },
     ];
 
@@ -805,6 +1073,12 @@ async fn given_pulled_batches_when_the_pump_takes_their_handover_should_propose_
         .map(|proposed| proposed.end_offset)
         .collect();
     assert_eq!(ends, [2, 8]);
+    assert_eq!(outcome.proposed[0].skips, []);
+    assert_eq!(
+        outcome.proposed[1].skips,
+        [skip],
+        "the skip goes with its batch, to count once it commits"
+    );
     assert_eq!(next_offset(&shard), 8);
 }
 
@@ -814,13 +1088,21 @@ async fn given_a_gap_that_the_log_no_longer_starts_at_when_handed_over_should_re
     let handovers = vec![Handover {
         batch: batch(5, 1),
         gap: HandoverGap::AfterGap { from: 3 },
+        skips: vec![Skip {
+            from: 3,
+            to: 5,
+            reason: SkipReason::Gone,
+        }],
     }];
 
     let outcome = shard
         .propose_linked(IggyNamespace::new(0, 0, 0), 7, handovers)
         .await;
 
-    assert!(outcome.proposed.is_empty());
+    assert!(
+        outcome.proposed.is_empty(),
+        "a refused batch counts no skip"
+    );
     assert!(matches!(
         outcome.stop,
         Some(HandoverStop::Refused(LinkedAppendError::SkipsOffsets {
@@ -845,6 +1127,7 @@ async fn given_a_replica_that_is_not_the_primary_when_handed_over_should_propose
             vec![Handover {
                 batch: batch(0, 1),
                 gap: HandoverGap::Next,
+                skips: Vec::new(),
             }],
         )
         .await;
@@ -866,6 +1149,7 @@ async fn given_another_incarnation_when_handed_over_should_propose_nothing() {
             vec![Handover {
                 batch: batch(0, 1),
                 gap: HandoverGap::Next,
+                skips: Vec::new(),
             }],
         )
         .await;

@@ -211,6 +211,21 @@ impl ProducerCore {
             .map_err(|error| self.make_failed_error(error, Vec::new(), 0, Vec::new()))
     }
 
+    /// See [`ProducerCoreBackend::preferred_partitions`](super::ProducerCoreBackend::preferred_partitions).
+    pub(super) async fn preferred_send_partitions(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions_count: u32,
+    ) -> Arc<[u32]> {
+        let preferred = crate::clients::with_client!(self, client => {
+            client
+                .preferred_send_partitions(stream, topic, partitions_count)
+                .await
+        });
+        preferred.unwrap_or_else(|| Arc::from([]))
+    }
+
     /// [`Self::counted_target`], asked again after each refusal until the write retries end.
     async fn settled_target(
         &self,
@@ -260,9 +275,11 @@ impl ProducerCore {
                     .await?
             }
         };
-        let partition_id =
-            self.client
-                .select_counted_partition(stream, topic, partitioning, partitions_count)?;
+        let partition_id = crate::clients::with_client!(self, client => {
+            client
+                .select_counted_partition(stream, topic, partitioning, partitions_count)
+                .await
+        })?;
         Ok(if partitioning.kind == PartitioningKind::Balanced {
             SendTarget::Picked {
                 partition_id,

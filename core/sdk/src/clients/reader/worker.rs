@@ -737,7 +737,12 @@ impl Worker {
             } else {
                 match config
                     .client
-                    .readiness_groups(&config.stream, &config.topic, &partitions)
+                    .readiness_groups_of(
+                        &config.stream,
+                        &config.topic,
+                        &partitions,
+                        config.is_group() || config.on_read(),
+                    )
                     .await
                 {
                     Ok(groups) => Some(groups),

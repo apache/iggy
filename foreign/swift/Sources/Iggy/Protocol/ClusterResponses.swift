@@ -68,6 +68,29 @@ extension Responses {
                 metadata: metadata, activation: activation, groups: groups)
         }
     }
+
+    /// The reply to `GetNodeRacks`, `[count:u8]` then
+    /// `[node_id:u8][rack_len:u8][rack]` per node with a rack, in strictly
+    /// ascending node id order.
+    static func nodeRacks(_ body: ArraySlice<UInt8>) throws -> [UInt8: String] {
+        try decode(body) { reader in
+            let count = try reader.readUInt8()
+            var racks: [UInt8: String] = [:]
+            var previous: UInt8?
+            for _ in 0..<count {
+                let node = try reader.readUInt8()
+                guard previous.map({ node > $0 }) ?? true else {
+                    throw WireError.validation("node \(node) of the racks does not follow node \(previous ?? 0)")
+                }
+                previous = node
+                racks[node] = try reader.readName()
+            }
+            guard reader.isAtEnd else {
+                throw WireError.validation("\(reader.remaining) trailing bytes after the racks")
+            }
+            return racks
+        }
+    }
 }
 
 private extension ByteReader {

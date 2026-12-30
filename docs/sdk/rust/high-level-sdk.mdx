@@ -54,6 +54,8 @@ If a binary connection succeeds but automatic sign-in fails temporarily, call `c
 
 On TCP, WebSocket and QUIC, losing the logout reply or cancelling logout after sending the request signs the client out locally. Calling `connect()` on the live connection keeps it signed out. Log in explicitly to start another session.
 
+`client_rack=eu-west-1a` in a connection string, or `with_client_rack("eu-west-1a")` on the TCP, QUIC or WebSocket builder, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty rack fails with `InvalidConfiguration` when the configuration is built or the client created.
+
 Unless you need client-side encryption, a custom `Partitioner`, or other settings outside the connection-string options, you should be good to go with the connection string. On the other hand, you can always make use of `IggyClientBuilder::from_connection_string()` to extend the options on top of the provided connection string.
 
 The `IggyClient` shares its transport with the producers, consumers and readers that it builds, but the client itself does not implement `Clone`. To use it from several tasks, share an `Arc<IggyClient>`. Cloning that `Arc` keeps the same client and connection. Typically, it's a good idea to create a separate connection for producing and consuming, but it's not a requirement.

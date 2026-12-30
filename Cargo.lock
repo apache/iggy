@@ -12070,6 +12070,7 @@ dependencies = [
  "blake3",
  "bytes",
  "clap",
+ "consensus",
  "dotenvy",
  "fs2",
  "futures-util",
