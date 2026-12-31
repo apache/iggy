@@ -85,6 +85,8 @@ use std::cmp::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+pub const PRIOR_CONFIGURATION_END: &str = "prior-configuration-end";
+
 /// The shortest time between the starts of two stores of the manifest of a
 /// partition that places its batches.
 ///
@@ -189,6 +191,18 @@ pub trait ManifestPublisher {
         base: ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome>;
+
+    /// Publish with an upper bound on the committed offsets of earlier
+    /// configurations. Without the bound, former holders keep their batches.
+    fn publish_with_frontier(
+        &self,
+        manifest: PartitionManifest,
+        base: ManifestBase,
+        scope: TierScopeToken,
+        _prior_end: Option<u64>,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish(manifest, base, scope)
+    }
 }
 
 /// Publishes through a tier executor, in its upload class.
@@ -222,6 +236,16 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
         base: ManifestBase,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
+        self.publish_with_frontier(manifest, base, scope, None)
+    }
+
+    fn publish_with_frontier(
+        &self,
+        manifest: PartitionManifest,
+        base: ManifestBase,
+        scope: TierScopeToken,
+        prior_end: Option<u64>,
+    ) -> LocalBoxFuture<'static, ManifestPublishOutcome> {
         let layout = self.layout.clone();
         let key = layout.manifest_key(&manifest.prefix);
         let writer = manifest.writer;
@@ -230,7 +254,7 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
-                put_manifest((&*store, &layout), &key, body, writer, base).await
+                put_with_frontier((&*store, &layout), &key, body, writer, base, prior_end).await
             })
             .boxed_local()
     }
@@ -265,7 +289,18 @@ pub async fn put_manifest<S: ObjectStore>(
     key: &str,
     body: Bytes,
     writer: ManifestWriter,
+    base: ManifestBase,
+) -> Result<ManifestPublished, ManifestPublishError> {
+    put_with_frontier((store, layout), key, body, writer, base, None).await
+}
+
+async fn put_with_frontier<S: ObjectStore>(
+    (store, layout): (&S, &KeyLayout),
+    key: &str,
+    body: Bytes,
+    writer: ManifestWriter,
     mut base: ManifestBase,
+    prior_end: Option<u64>,
 ) -> Result<ManifestPublished, ManifestPublishError> {
     let crc32c = crc32c::crc32c(&body);
     let own = PartitionManifest::decode(&body).ok();
@@ -298,11 +333,16 @@ pub async fn put_manifest<S: ObjectStore>(
             ManifestBase::Absent => PutMode::IfAbsent,
             ManifestBase::Etag(etag) => PutMode::IfMatch(etag),
         };
-        let options = PutOptions {
+        let mut options = PutOptions {
             mode,
             crc32c: Some(crc32c),
             ..PutOptions::default()
         };
+        if let Some(end) = prior_end {
+            let _: Option<String> = options
+                .metadata
+                .insert(PRIOR_CONFIGURATION_END.to_owned(), end.to_string());
+        }
         match store
             .put(key, PutBody::from_bytes(body.clone()), &options)
             .await
@@ -475,6 +515,9 @@ pub struct ManifestPublishes {
     /// The view this state belongs to, `None` until the replica acts as the
     /// primary.
     view: Option<u32>,
+    /// The configuration epoch this state belongs to.
+    configuration_epoch: u64,
+    prior_configuration_end: Option<u64>,
     /// What the last manifest this view stored holds.
     published: Option<ManifestProgress>,
     /// Where the mark of unpublished whole batches stands in this view.
@@ -797,10 +840,17 @@ where
         let marked = manifest.may_hold_unpublished_whole_batches;
         let paced = self.keeps_long_term_log();
         let view = self.consensus().view();
+        let configuration_epoch = manifest.writer.configuration_epoch;
+        let prior_configuration_end =
+            (paced && configuration_epoch != 0).then(|| self.offset_frontier());
         let publishes = self.manifest_publishes.get_or_insert_default();
-        if publishes.view != Some(view) {
+        if publishes.view != Some(view) || publishes.configuration_epoch != configuration_epoch {
+            // Reset whenever either the view or the configuration epoch moves.
+            // The first committed frontier bounds every placement before the move.
             **publishes = ManifestPublishes {
                 view: Some(view),
+                configuration_epoch,
+                prior_configuration_end,
                 ..ManifestPublishes::default()
             };
         }
@@ -832,6 +882,14 @@ where
         publishes.started_at = Some(now);
         publishes.marks.in_store &= marked;
         Some((id, manifest, publishes.base.clone(), token))
+    }
+
+    /// Exclusive upper bound on offsets committed before the current
+    /// configuration, captured by the first manifest pass of this view.
+    #[must_use]
+    pub fn prior_configuration_end(&self) -> Option<u64> {
+        self.manifest_publishes_in_current_view()?
+            .prior_configuration_end
     }
 
     /// Take the result of the publish numbered `id`. A result of a job this
@@ -989,9 +1047,10 @@ where
     }
 
     fn manifest_publishes_in_current_view(&self) -> Option<&ManifestPublishes> {
-        self.manifest_publishes
-            .as_deref()
-            .filter(|publishes| publishes.view == Some(self.consensus().view()))
+        self.manifest_publishes.as_deref().filter(|publishes| {
+            publishes.view == Some(self.consensus().view())
+                && publishes.configuration_epoch == self.consensus().configuration_epoch()
+        })
     }
 }
 

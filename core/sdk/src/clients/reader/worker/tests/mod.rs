@@ -160,11 +160,14 @@ fn polled(
     let commits = worker.config.on_read()
         && kind == FetchKind::Alone
         && worker.catching_up(partition).is_none();
+    let catching_up = worker.catching_up_state(partition);
+    let count = worker.poll_options(partition, &strategy, catching_up).count;
     Completed::Poll(CompletedPoll {
         epoch: worker.epoch,
         kind,
         partition,
         strategy,
+        count,
         generation: worker.generation(partition),
         fetch: worker
             .active
@@ -183,7 +186,8 @@ fn looked_up(worker: &Worker, partition: u32, stored: Result<bool, IggyError>) -
         epoch: worker.epoch,
         partition,
         generation: worker.generation(partition),
-        stored,
+        verify_seq: None,
+        stored: stored.map(|found| found.then_some(0)),
     })
 }
 

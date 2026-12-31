@@ -17,6 +17,8 @@
 
 use super::*;
 
+mod cancelled_install;
+
 #[compio::test]
 async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_should_remove_old_files()
  {
@@ -50,6 +52,7 @@ async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_sho
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 0,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: vec![(7, 5)],
         groups: vec![(8, 5)],
@@ -258,6 +261,216 @@ async fn given_receiver_at_the_emptied_op_when_offered_nothing_should_refuse() {
         receiver.external_group_offset(MESSAGE_LESS_EXTERNAL_GROUP_ID),
         Some(MESSAGE_LESS_EXTERNAL_OFFSET)
     );
+}
+
+#[compio::test]
+async fn given_a_paused_emptied_marker_when_retrying_should_require_delete_proof() {
+    const EMPTIED_AT: u64 = 2;
+    const COMMIT_OP: u64 = 3;
+    let directory = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let mut receiver = external_offset_receiver(directory.path(), 1).await;
+    assert!(!receiver.has_io_dispatcher());
+    assert!(receiver.persistence.is_none());
+    let mut offer = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: receiver.dedup().capacity(),
+        emptied_at: EMPTIED_AT,
+        ..Default::default()
+    };
+    receiver
+        .queue_state_transfer_install(COMMIT_OP, Vec::new(), &offer.encode(), 0)
+        .unwrap();
+    Box::pin(pause_install_after(&mut receiver, &config, |job| {
+        matches!(job, crate::io::TransferFileJob::EmptiedMarker { .. })
+    }))
+    .await;
+    assert_eq!(emptied_marker_op(directory.path()), Some(EMPTIED_AT));
+    assert_eq!(receiver.consensus().commit_min(), 1);
+    assert_eq!(
+        receiver.external_group_offset(MESSAGE_LESS_EXTERNAL_GROUP_ID),
+        None
+    );
+
+    offer.emptied_at = 0;
+    let rejected =
+        Box::pin(receiver.install_state_transfer(&config, COMMIT_OP, Vec::new(), &offer.encode()))
+            .await;
+    assert!(matches!(
+        rejected,
+        Err(
+            crate::state_transfer::PartitionInstallError::OfferErasesDurableOffsets {
+                local_offsets: 1
+            }
+        )
+    ));
+    assert_eq!(emptied_marker_op(directory.path()), Some(EMPTIED_AT));
+
+    offer.emptied_at = EMPTIED_AT;
+    Box::pin(receiver.install_state_transfer(&config, COMMIT_OP, Vec::new(), &offer.encode()))
+        .await
+        .unwrap();
+    assert_eq!(emptied_marker_op(directory.path()), Some(EMPTIED_AT));
+    assert_eq!(receiver.consensus().commit_min(), COMMIT_OP);
+}
+
+#[compio::test]
+async fn given_failed_install_convergence_when_retried_should_require_delete_proof() {
+    const EMPTIED_AT: u64 = 2;
+    const COMMIT_OP: u64 = 3;
+    let directory = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let mut receiver = external_offset_receiver(directory.path(), 1).await;
+    let marker = receiver.emptied_marker_path().unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let mut offer = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: receiver.dedup().capacity(),
+        emptied_at: EMPTIED_AT,
+        ..Default::default()
+    };
+    let failure =
+        Box::pin(receiver.install_state_transfer(&config, COMMIT_OP, Vec::new(), &offer.encode()))
+            .await;
+    assert!(
+        matches!(
+            failure,
+            Err(crate::state_transfer::PartitionInstallError::ConvergeFailed { .. })
+        ),
+        "{failure:?}"
+    );
+    assert!(receiver.transition.is_none());
+    assert_eq!(
+        receiver.external_group_offset(MESSAGE_LESS_EXTERNAL_GROUP_ID),
+        None
+    );
+    assert_eq!(receiver.consensus().commit_min(), 1);
+    std::fs::remove_dir(&marker).unwrap();
+
+    offer.emptied_at = 0;
+    assert!(matches!(
+        Box::pin(receiver.install_state_transfer(&config, COMMIT_OP, Vec::new(), &offer.encode()))
+            .await,
+        Err(
+            crate::state_transfer::PartitionInstallError::OfferErasesDurableOffsets {
+                local_offsets: 1
+            }
+        )
+    ));
+
+    offer.emptied_at = EMPTIED_AT;
+    Box::pin(receiver.install_state_transfer(&config, COMMIT_OP, Vec::new(), &offer.encode()))
+        .await
+        .unwrap();
+    assert_eq!(receiver.consensus().commit_min(), COMMIT_OP);
+}
+
+#[compio::test]
+async fn given_a_new_offset_after_install_convergence_when_offered_empty_state_should_keep_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let (mut receiver, _) = recording_partition();
+    receiver.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut receiver, directory.path());
+    let mut offer = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: receiver.dedup().capacity(),
+        external_groups: vec![(41, 10)],
+        ..Default::default()
+    };
+    receiver
+        .queue_state_transfer_install(1, Vec::new(), &offer.encode(), 0)
+        .unwrap();
+    Box::pin(pause_install_after(&mut receiver, &config, |job| {
+        matches!(job, crate::io::TransferFileJob::StageOffsets(_))
+    }))
+    .await;
+    // Lose the staged file before rename so the install must converge.
+    std::fs::remove_file(directory.path().join("offsets/external_groups/41.tmp")).unwrap();
+    assert!(Box::pin(finish_install_io(&mut receiver)).await.is_err());
+    assert!(!receiver.requires_state_transfer());
+
+    Box::pin(receiver.on_request(
+        store_offset_request(42, 1, ConsumerKind::ExternalGroup, 77, 800, AckLevel::NoAck),
+        None,
+    ))
+    .await;
+    let path = directory.path().join("offsets/external_groups/77");
+    assert_eq!(receiver.external_group_offset(77), Some(800));
+    let stored = std::fs::read(&path).unwrap();
+    offer.external_groups.clear();
+    let commit_op = receiver.consensus().commit_min() + 1;
+    let result =
+        Box::pin(receiver.install_state_transfer(&config, commit_op, Vec::new(), &offer.encode()))
+            .await;
+    assert!(matches!(
+        result,
+        Err(
+            crate::state_transfer::PartitionInstallError::OfferErasesDurableOffsets {
+                local_offsets: 1
+            }
+        )
+    ));
+    assert_eq!(receiver.external_group_offset(77), Some(800));
+    assert_eq!(std::fs::read(path).unwrap(), stored);
+}
+
+#[compio::test]
+async fn given_unpublished_replacement_offsets_when_retried_should_use_the_original_empty_table() {
+    const COMMIT_OP: u64 = 1;
+    let (_directory, mut receiver) = transfer_receiver();
+    let config = repair_config();
+    let mut offer = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: receiver.dedup().capacity(),
+        external_groups: vec![(MESSAGE_LESS_EXTERNAL_GROUP_ID, MESSAGE_LESS_EXTERNAL_OFFSET)],
+        ..Default::default()
+    };
+    receiver
+        .queue_state_transfer_install(COMMIT_OP, Vec::new(), &offer.encode(), 0)
+        .unwrap();
+    Box::pin(pause_install_after(&mut receiver, &config, |job| {
+        matches!(job, crate::io::TransferFileJob::CommitOffsets(_))
+    }))
+    .await;
+    assert_eq!(
+        receiver.external_group_offset(MESSAGE_LESS_EXTERNAL_GROUP_ID),
+        Some(MESSAGE_LESS_EXTERNAL_OFFSET)
+    );
+    assert_eq!(receiver.consensus().commit_min(), 0);
+
+    offer.external_groups.clear();
+    Box::pin(receiver.install_state_transfer(&config, COMMIT_OP, Vec::new(), &offer.encode()))
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver.external_group_offset(MESSAGE_LESS_EXTERNAL_GROUP_ID),
+        None
+    );
+    assert_eq!(receiver.consensus().commit_min(), COMMIT_OP);
+}
+
+async fn pause_install_after(
+    receiver: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+    pause_after: impl Fn(&crate::io::TransferFileJob) -> bool,
+) {
+    for _ in 0..64 {
+        let step = Box::pin(receiver.resume_io(config)).await;
+        if matches!(step, crate::PartitionIoStep::Progress) {
+            continue;
+        }
+        let crate::PartitionIoStep::Ready(plan) = step else {
+            panic!("install stopped before reaching the requested phase");
+        };
+        let work = receiver.capture_io(plan, config).unwrap().unwrap();
+        let reached = matches!(&work.job, crate::PartitionIoJob::Transfer(job) if pause_after(job));
+        let result = work.job.execute().await;
+        receiver.accept_io(work.identity, result).unwrap();
+        if let Some(gate) = work.gate {
+            gate.release();
+        }
+        if reached {
+            return;
+        }
+    }
+    panic!("install never reached the requested phase");
 }
 
 /// An emptied op past the offer's own op is not one its donor applied, so it
@@ -580,8 +793,10 @@ async fn given_table_emptied_by_a_delete_when_the_donor_restarts_should_offer_th
         EMPTIED_AT,
     ))
     .await;
+    assert_eq!(donor.durable_consumer_offsets.emptied_at(), EMPTIED_AT);
     // A view change makes the restarted replica the primary.
     donor.consensus.set_view(1);
+    donor.consensus.mark_superblock_durable(1, 0);
 
     let offer = donor.state_transfer_offer(&config).await.unwrap();
 
@@ -628,6 +843,7 @@ async fn given_donor_that_lost_its_offset_files_when_it_deletes_an_absent_offset
         commit_replicated_through(&mut donor, &origin, &config, DELETE_OP).await;
         // A view change makes the restarted replica the primary.
         donor.consensus.set_view(1);
+        donor.consensus.mark_superblock_durable(1, 0);
         let offer = donor.state_transfer_offer(&config).await.unwrap();
         let (receiver_directory, mut receiver) = transfer_receiver();
         for op in 1..=CHECKPOINT_OP {
@@ -711,19 +927,6 @@ async fn given_donor_that_lost_one_of_two_offset_files_when_it_deletes_that_offs
         None
     );
     assert_eq!(donor.durable_consumer_offsets.emptied_at(), 0);
-}
-
-/// The simulator's restart image keeps the emptied-at op, as boot reads the
-/// marker back from disk.
-#[compio::test]
-async fn given_emptied_table_when_retained_across_a_restart_should_keep_the_emptied_op() {
-    let (_directory, mut origin) = emptied_external_origin().await;
-    let retained = origin.take_retained_state();
-    let (mut restarted, _) = recording_partition_at(0, 3);
-
-    restarted.adopt_retained_log(retained);
-
-    assert_eq!(restarted.durable_consumer_offsets.emptied_at(), 2);
 }
 
 /// A crash that beats the directory sync can bring back an offset file the

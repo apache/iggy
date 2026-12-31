@@ -24,10 +24,15 @@
 
 use super::{
     ABANDON_MOVE, AppliedAbandon, AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupAbandon, GroupConfirm,
-    GroupCut, HANDOVER_MACHINE, Handover,
+    GroupCut, HANDOVER_DRAIN_DEADLINE, HANDOVER_MACHINE, Handover, HandoverCutError,
+    HandoverStoreProbe, HandoverVersions,
 };
-use crate::IggyPartition;
-use crate::iggy_partition::tests::{test_partition_on_shared_bus, test_partition_with_replicas};
+use crate::iggy_partition::tests::{
+    build_segment_record, checksummed_segment_prepare, repair_config, test_partition_on_shared_bus,
+    test_partition_with_replicas,
+};
+use crate::read_runtime::ReadRuntime;
+use crate::segment_chain::{HashSource, SegmentRecord};
 use crate::state_machine::tests::{commit_all, head, partition_path, refusal};
 use crate::state_machine::{Applied, MachineCommand, PartitionStateMachine};
 use crate::state_transfer::{
@@ -35,17 +40,277 @@ use crate::state_transfer::{
     ConsumerOffsetsWireError,
 };
 use crate::tiered_floor::AdvanceTieredFloor;
-use consensus::{ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, target_view_after};
-use iggy_binary_protocol::{Operation, PrepareHeader};
-use iggy_common::{IggyError, StorageIncarnation};
+use crate::{
+    IggyPartition, ManifestBase, ManifestPublishOutcome, ManifestPublished, PartitionIoStep,
+    RemoteObjects, RemoteSegments,
+};
+use consensus::{
+    ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, VsrAction, target_view_after,
+};
+use futures::FutureExt;
+use futures::channel::oneshot;
+use futures::future::LocalBoxFuture;
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, StartViewChangeHeader};
+use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
+use iggy_object_store::{
+    KeyLayout, ManifestWriter, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
+    ObjectStoreError, PutBody, PutOptions, SegmentKey, SegmentObject,
+};
 use journal::Journal;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
+use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const AUTHORIZED_OP: u64 = 41;
+/// The member of the source `[0, 1, 2]` that the target `[0, 1, 3]` drops.
+const OUTGOING_MEMBER: u8 = 2;
 /// Magic, group, incarnation and op ahead of the offsets artifact in a receipt checkpoint.
 const RETRY_CHECKPOINT_IDENTITY_LEN: usize = 4 + 3 * size_of::<u64>();
+
+#[test]
+fn given_a_large_evicted_prefix_when_cutting_should_budget_for_a_single_metadata_slot() {
+    // The verification lane may have only one slot available at 40 ms per pair.
+    let records: Vec<_> = (0..2_000)
+        .map(|start_offset| record_for_cut(start_offset, &[]))
+        .collect();
+    let elapsed = Duration::from_millis(40) * 2_000;
+    assert!(HandoverVersions::default().recheck_budget(&records) > elapsed);
+}
+
+struct CutClock {
+    now: Cell<Instant>,
+    timers: RefCell<Vec<(Instant, oneshot::Sender<()>)>>,
+}
+
+impl CutClock {
+    fn advance(&self, elapsed: Duration) {
+        let now = self.now() + elapsed;
+        self.now.set(now);
+        for (_, wake) in self
+            .timers
+            .borrow_mut()
+            .extract_if(.., |(at, _)| *at <= now)
+        {
+            let _expired = wake.send(());
+        }
+    }
+}
+
+impl ReadRuntime for CutClock {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        let (wake, timer) = oneshot::channel();
+        self.timers.borrow_mut().push((self.now() + duration, wake));
+        timer.map(drop).boxed_local()
+    }
+
+    fn spawn(&self, _future: LocalBoxFuture<'static, ()>) {
+        panic!("cut verification does not spawn work on the read runtime");
+    }
+}
+
+struct SlowCutStore {
+    objects: MemoryStore,
+    clock: Rc<CutClock>,
+    head_delay: Cell<Duration>,
+}
+
+impl RemoteObjects for SlowCutStore {
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        RemoteObjects::get_range(&self.objects, key, range)
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        async move {
+            let delay = self.head_delay.get();
+            if !delay.is_zero() {
+                self.clock.sleep(delay).await;
+            }
+            ObjectStore::head(&self.objects, key).await
+        }
+        .boxed_local()
+    }
+}
+
+async fn store_for_version_pass(
+    count: u64,
+    indexed: u64,
+) -> (
+    Rc<RemoteSegments>,
+    Rc<SlowCutStore>,
+    ObjectPrefix,
+    Vec<SegmentRecord>,
+) {
+    let clock = Rc::new(CutClock {
+        now: Cell::new(Instant::now()),
+        timers: RefCell::default(),
+    });
+    let store = Rc::new(SlowCutStore {
+        objects: MemoryStore::new(),
+        clock: Rc::clone(&clock),
+        head_delay: Cell::default(),
+    });
+    let layout = KeyLayout::new("handover").unwrap();
+    let prefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 2,
+        partition_id: 3,
+        created_revision: 1,
+    };
+    let namespace = IggyNamespace::new(1, 2, 3);
+    let mut records = Vec::new();
+    for start_offset in 0..count {
+        let log = build_segment_record(namespace, start_offset);
+        records.push(record_for_cut(start_offset, &log));
+        let key = |object| {
+            layout.segment_key(&SegmentKey {
+                prefix,
+                start_offset,
+                object,
+            })
+        };
+        store
+            .objects
+            .put(
+                &key(SegmentObject::Log),
+                PutBody::from_bytes(log),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        if start_offset < indexed {
+            let index: Vec<u8> = [start_offset, 0, 0]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            store
+                .objects
+                .put(
+                    &key(SegmentObject::Index),
+                    PutBody::from_bytes(index),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let remote = Rc::new(RemoteSegments::new(store.clone(), layout).with_runtime(clock));
+    (remote, store, prefix, records)
+}
+
+#[compio::test]
+async fn given_slow_healthy_remote_heads_when_cutting_should_allow_all_batches_to_finish() {
+    let (remote, store, prefix, records) = store_for_version_pass(5, 4).await;
+    let clock = &store.clock;
+    let probe = HandoverStoreProbe {
+        remote: Some(Rc::clone(&remote)),
+        prefix: Some(prefix),
+        records: Ok(records),
+    };
+    let mut versions = HandoverVersions::default();
+    assert!(
+        remote
+            .check_handover(prefix, probe.records.as_ref().unwrap(), &mut versions, true)
+            .await
+            .is_none()
+    );
+
+    let head_delay = Duration::from_secs(4);
+    store.head_delay.set(head_delay);
+    {
+        let mut cut = pin!(probe.check_for_cut(&mut versions, || clock.now()));
+        for _ in 0..3 {
+            assert_eq!(futures::poll!(cut.as_mut()), Poll::Pending);
+            clock.advance(head_delay);
+        }
+        assert_eq!(
+            futures::poll!(cut.as_mut()),
+            Poll::Ready(Ok(clock.now() + HANDOVER_DRAIN_DEADLINE))
+        );
+    }
+
+    {
+        let mut check = pin!(remote.recheck_handover(
+            prefix,
+            probe.records.as_ref().unwrap(),
+            &mut versions,
+            3 * head_delay,
+        ));
+        for _ in 0..3 {
+            assert_eq!(futures::poll!(check.as_mut()), Poll::Pending);
+            clock.advance(head_delay);
+        }
+        assert_eq!(
+            futures::poll!(check.as_mut()),
+            Poll::Ready(Err(HandoverCutError::Retry))
+        );
+    }
+
+    store.head_delay.set(Duration::from_secs(6));
+    let mut cut = pin!(probe.check_for_cut(&mut versions, || clock.now()));
+    assert_eq!(futures::poll!(cut.as_mut()), Poll::Pending);
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(
+        futures::poll!(cut.as_mut()),
+        Poll::Ready(Err(HandoverCutError::Retry))
+    );
+}
+
+#[compio::test]
+async fn given_twenty_indexless_segments_when_rechecking_replacements_should_allow_all_heads() {
+    let (remote, store, prefix, records) = store_for_version_pass(20, 0).await;
+    let versions = remote
+        .validate_replacements(prefix, records.iter())
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 20);
+    let delay = Duration::from_secs(4);
+    store.head_delay.set(delay);
+    let clock = &store.clock;
+    let started = clock.now();
+    let mut recheck = pin!(remote.recheck_replacements(prefix, 0, versions));
+    for _ in 0..10 {
+        assert_eq!(futures::poll!(recheck.as_mut()), Poll::Pending);
+        clock.advance(delay);
+    }
+    assert_eq!(
+        futures::poll!(recheck.as_mut()),
+        Poll::Ready(Ok(started + Duration::from_secs(40)))
+    );
+}
+
+fn record_for_cut(start_offset: u64, log: &[u8]) -> SegmentRecord {
+    SegmentRecord {
+        start_offset,
+        end_offset: start_offset,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        size: log.len() as u64,
+        incarnation: 1,
+        hash: *blake3::hash(log).as_bytes(),
+        crc32c: crc32c::crc32c(log),
+        source: HashSource::CommitPath,
+        starts_after_gap: false,
+    }
+}
 
 #[test]
 fn given_a_cut_and_its_confirmation_when_encoded_and_decoded_should_round_trip() {
@@ -340,6 +605,9 @@ async fn given_a_committed_abandonment_when_checkpointed_should_write_version_11
     );
     assert_eq!(CONSUMER_OFFSETS_HANDOVER_VERSION, 11);
     let decoded = ConsumerOffsetsWire::decode(wire).expect("version 11 decodes");
+    let prepare_checksum = source.consensus().last_prepare_checksum();
+    assert_eq!(decoded.next_offset, 0);
+    assert_eq!(decoded.prepare_checksum, Some(prepare_checksum));
     assert_eq!(
         decoded.encode(),
         wire,
@@ -421,6 +689,20 @@ fn abandon_of<B: MessageBus>(partition: &IggyPartition<B>) -> GroupAbandon {
         incarnation: partition.created_revision(),
         target_digest: 77,
     }
+}
+
+fn start_view_change(view: u32, replica: u8) -> MessageBag {
+    MessageBag::StartViewChange(
+        Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>()).transmute_header(
+            |_, header: &mut StartViewChangeHeader| {
+                header.command = Command::StartViewChange;
+                header.size =
+                    u32::try_from(size_of::<StartViewChangeHeader>()).expect("header size");
+                header.view = view;
+                header.replica = replica;
+            },
+        ),
+    )
 }
 
 fn cut(source: u64, target: u64, nodes: &[u8], designated: u8) -> GroupCut {
@@ -548,6 +830,26 @@ async fn given_a_cut_when_asked_for_placed_sends_should_take_none_until_the_targ
 }
 
 #[compio::test]
+async fn given_a_primary_when_its_move_drains_or_cuts_should_refuse_a_transfer_until_the_move_goes_on()
+ {
+    let mut partition = with_handover(test_partition_with_replicas(1));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    assert!(!partition.move_refuses_transfer(), "no move");
+
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    assert!(partition.move_refuses_transfer(), "the drain runs");
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    partition.end_handover_drain();
+    assert!(partition.move_refuses_transfer(), "the cut is journaled");
+    commit_all(&mut partition).await;
+    assert!(partition.move_refuses_transfer(), "the cut is committed");
+
+    partition.consensus().init_as_backup();
+    assert!(!partition.move_refuses_transfer(), "no primary to transfer");
+}
+
+#[compio::test]
 async fn given_a_draining_source_when_it_enters_the_target_should_end_the_drain_and_stay_sealed() {
     let mut partition = with_handover(test_partition_on_shared_bus(1));
     let first = cut(0, 1, &[0, 1, 3], 0);
@@ -606,6 +908,104 @@ async fn given_a_cut_journaled_in_an_earlier_view_when_entering_at_the_recorded_
 }
 
 #[compio::test]
+async fn given_deferred_source_votes_when_entering_the_target_should_drop_incoming_and_outgoing_votes()
+ {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    // Source view changes can climb past the target's first view before this
+    // copy learns the cut.
+    partition.consensus_mut().set_view(target_view);
+    partition.consensus().set_log_view(target_view);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    partition.defer_wire_actions(vec![VsrAction::SendStartViewChange {
+        view: target_view,
+        group: partition.namespace().inner(),
+    }]);
+    partition.defer_view_transition(start_view_change(target_view + 1, OUTGOING_MEMBER));
+
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+
+    assert!(
+        !matches!(
+            partition.resume_io(&repair_config()).await,
+            PartitionIoStep::Transition(_) | PartitionIoStep::WireActions(_)
+        ),
+        "a vote of the source group replayed into the target"
+    );
+    assert!(!partition.read_history_is_changing());
+}
+
+#[compio::test]
+async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view_should_drop_it() {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    partition.set_places_batches(true);
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let request = partition.cut_request(&first, 1).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    commit_all(&mut partition).await;
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    // A source view change made this copy the source primary in the view that
+    // has the number of the target's first view.
+    partition.consensus_mut().set_view(target_view);
+    let now = IggyTimestamp::now();
+    let (job, ..) = partition
+        .begin_manifest_publish(now)
+        .expect("the source primary publishes");
+    assert_eq!(partition.prior_configuration_end(), None);
+
+    partition
+        .enter_cut_target(target_view)
+        .expect("enters the target");
+    assert!(partition.manifest_awaits_first_pass());
+    let deposed: ManifestPublishOutcome = Ok(Ok(ManifestPublished::Deposed {
+        by: ManifestWriter {
+            cluster_uid: 0,
+            configuration_epoch: 0,
+            view: target_view + 1,
+        },
+    }));
+    partition.finish_manifest_publish(job, &deposed, now);
+
+    let (_, manifest, base, _) = partition
+        .begin_manifest_publish(now)
+        .expect("the target primary stores its first manifest");
+    assert_eq!(
+        partition.prior_configuration_end(),
+        Some(partition.offset_frontier())
+    );
+    assert_eq!(
+        (manifest.writer.configuration_epoch, manifest.writer.view),
+        (first.target.epoch().into(), target_view)
+    );
+    assert_eq!(
+        base,
+        ManifestBase::Unread,
+        "a new primary reads the store first"
+    );
+}
+
+#[compio::test]
 async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_commit_only_over_a_suffix_chained_to_it()
  {
     let first = cut(0, 1, &[0, 1, 3], 0);
@@ -616,10 +1016,10 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
 
     let holes = test_partition_on_shared_bus(3);
     assert!(
-        holes.commit_through_cut(2, cut_checksum),
-        "repair fills the holes from the source"
+        holes.commit_through_cut(u64::MAX, cut_checksum),
+        "an empty journal can repair from the source regardless of the gap"
     );
-    assert_eq!(holes.consensus().commit_max(), 2);
+    assert_eq!(holes.consensus().commit_max(), u64::MAX);
 
     let chained = test_partition_on_shared_bus(3);
     for (_, entry) in &canonical {
@@ -633,12 +1033,16 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
     }
     assert!(!chained.commit_through_cut(2, cut_checksum ^ 1));
     assert!(
-        !chained.commit_through_cut(3, cut_checksum),
+        !chained.commit_through_cut(u64::MAX, cut_checksum),
         "an op journaled below a hole is unproven"
     );
     assert_eq!(chained.consensus().commit_max(), 0);
     assert!(chained.commit_through_cut(2, cut_checksum));
     assert_eq!(chained.consensus().commit_max(), 2);
+    assert!(
+        chained.commit_through_cut(u64::MAX, cut_checksum),
+        "already committed headers below the gap need no further proof"
+    );
 
     let forked = test_partition_on_shared_bus(3);
     for (_, entry) in [&divergent[0], &canonical[1]] {
@@ -673,6 +1077,32 @@ fn given_a_confirmed_copy_when_its_history_is_quarantined_should_witness_nothing
 
     partition.begin_quarantine(partition.consensus().commit_min());
     assert_eq!(partition.witnessed_cut(), None);
+}
+
+#[compio::test]
+async fn given_an_applied_cut_when_the_wal_has_not_synced_it_should_not_count_on_it_after_a_restart()
+ {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut copy = test_partition_with_replicas(3);
+    copy.set_partition_dir(partition_path(&directory));
+    copy.open_persistence().await.expect("opens");
+    let mut handover = Handover::default();
+    apply_cut(&mut handover, 1, &cut(0, 1, &[0, 1, 3], 0));
+    copy.register_state_machine(Box::new(handover))
+        .expect("registers");
+    let persistence = Rc::clone(copy.persistence.as_ref().expect("opened"));
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"cut");
+    persistence
+        .append(prepare.into_frozen(), false)
+        .expect("appends");
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(!copy.cut_survives_restart(), "written but not synced");
+
+    persistence.sync();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(copy.cut_survives_restart());
 }
 
 #[compio::test]
@@ -713,10 +1143,10 @@ async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_i
 }
 
 #[compio::test]
-async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_staged_until_an_op_commits()
+async fn given_an_empty_group_when_a_learner_confirms_it_should_count_it_staged_until_an_op_commits()
  {
     let mut partition = with_handover(test_partition_with_replicas(1));
-    partition.note_view_served(3);
+    partition.note_staged(3, 0);
     assert!(
         partition.learner_staged(3, 0),
         "nothing committed is all the history"
@@ -732,9 +1162,10 @@ async fn given_an_empty_group_when_a_learner_takes_its_view_should_count_it_stag
         .expect("advance request");
     Box::pin(partition.on_request(write, None)).await;
     commit_all(&mut partition).await;
-    assert!(!partition.learner_staged(3, 0), "the view holds no op");
-    partition.note_view_served(4);
-    assert!(!partition.learner_staged(4, 0), "the view holds no op");
+    assert!(
+        !partition.learner_staged(3, 1),
+        "an empty prefix holds no op"
+    );
 }
 
 /// Registered the way every builder does it. Boxed: a partition is large.

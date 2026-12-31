@@ -1715,7 +1715,7 @@ func (e CannotOpenConsumerOffsetsFile) Is(target error) bool {
 type TooManyConsumerOffsets struct{}
 
 func (e TooManyConsumerOffsets) Error() string {
-	return "consumer offset limit reached for partition, raise [partition] consumer_offsets_max"
+	return "consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind"
 }
 func (e TooManyConsumerOffsets) Code() Code { return 3024 }
 func (e TooManyConsumerOffsets) Is(target error) bool {
@@ -2405,6 +2405,17 @@ func (e CannotModifyRootUser) Error() string { return "cannot modify root user" 
 func (e CannotModifyRootUser) Code() Code    { return 4108 }
 func (e CannotModifyRootUser) Is(target error) bool {
 	_, ok := target.(CannotModifyRootUser)
+	return ok
+}
+
+type FreeSpaceReserveReached struct{}
+
+func (e FreeSpaceReserveReached) Error() string {
+	return "free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
+}
+func (e FreeSpaceReserveReached) Code() Code { return 4109 }
+func (e FreeSpaceReserveReached) Is(target error) bool {
+	_, ok := target.(FreeSpaceReserveReached)
 	return ok
 }
 
@@ -3657,6 +3668,7 @@ var (
 	ErrStreamEncryptionUnavailable                = StreamEncryptionUnavailable{}
 	ErrUnsupportedCriticalOption                  = UnsupportedCriticalOption{}
 	ErrCannotModifyRootUser                       = CannotModifyRootUser{}
+	ErrFreeSpaceReserveReached                    = FreeSpaceReserveReached{}
 	ErrConsumerGroupIdNotFound                    = ConsumerGroupIdNotFound{}
 	ErrInvalidConsumerGroupId                     = InvalidConsumerGroupId{}
 	ErrConsumerGroupNameNotFound                  = ConsumerGroupNameNotFound{}
@@ -3973,6 +3985,7 @@ const (
 	StreamEncryptionUnavailableCode                Code = 4106
 	UnsupportedCriticalOptionCode                  Code = 4107
 	CannotModifyRootUserCode                       Code = 4108
+	FreeSpaceReserveReachedCode                    Code = 4109
 	ConsumerGroupIdNotFoundCode                    Code = 5000
 	InvalidConsumerGroupIdCode                     Code = 5002
 	ConsumerGroupNameNotFoundCode                  Code = 5003
@@ -4503,6 +4516,8 @@ func (c Code) String() string {
 		return "UnsupportedCriticalOption"
 	case CannotModifyRootUserCode:
 		return "CannotModifyRootUser"
+	case FreeSpaceReserveReachedCode:
+		return "FreeSpaceReserveReached"
 	case ConsumerGroupIdNotFoundCode:
 		return "ConsumerGroupIdNotFound"
 	case InvalidConsumerGroupIdCode:
@@ -5132,6 +5147,8 @@ func FromCode(code Code) IggyError {
 		return ErrUnsupportedCriticalOption
 	case CannotModifyRootUserCode:
 		return ErrCannotModifyRootUser
+	case FreeSpaceReserveReachedCode:
+		return ErrFreeSpaceReserveReached
 	case ConsumerGroupIdNotFoundCode:
 		return ErrConsumerGroupIdNotFound
 	case InvalidConsumerGroupIdCode:

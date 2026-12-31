@@ -24,23 +24,29 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::mem;
-use std::ops::{Deref, Range};
+use std::ops::{ControlFlow, Deref, Range};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
+use compio::buf::{self, IntoInner};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use futures::channel::oneshot;
+use futures::future::select_all;
 use futures::lock::Mutex;
 use futures::{Stream, StreamExt};
 
 use crate::error::ObjectStoreError;
+use crate::indexed_log::IndexWalk;
+#[cfg(unix)]
+use crate::store::FilesystemRevision;
 use crate::store::{
-    DeleteFailure, DeleteOutcome, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN, ObjectMeta,
-    ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome, validate_delete,
-    validate_key, validate_metadata, validate_prefix, validate_range,
+    DeleteFailure, DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, MAX_KEY_SEGMENT_LEN,
+    ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode, PutOptions, PutOutcome,
+    VerificationProgress, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 
 use header::{Etag, Header, HeaderError, MAX_HEADER_LEN, PendingHeader};
@@ -57,6 +63,16 @@ const SYNC_INTERVAL: u64 = 8 * 1024 * 1024;
 /// memory comes in small pieces, for the deadlines of a remote store, which
 /// would otherwise cost one write each.
 const WRITE_LEN: usize = 1024 * 1024;
+/// A large verification gets time to read a slow disk without keeping a
+/// cleanup slot forever if its filesystem hangs.
+const VERIFICATION_BYTES_PER_SECOND: u64 = 64 * 1024 * 1024;
+
+type Mutation = Box<dyn FnOnce() + Send>;
+type MutationWorker = Mutex<Option<mpsc::SyncSender<Mutation>>>;
+
+// Shared across stores and shards, including retries that reopen the store.
+static MUTATION_WORKERS: [MutationWorker; 4] = [const { Mutex::new(None) }; 4];
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 // A scratch name adds two dots and the 32 hex digits of an etag to the last
 // segment of a key, and a file name holds 255 bytes.
@@ -70,13 +86,10 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - A put writes a scratch file, a dot-name next to the object, and syncs
 ///   it. Then it renames it over the object, or links it for
 ///   [`PutMode::IfAbsent`]. A crash never leaves a torn object.
-/// - A [`PutMode::IfMatch`] put compares the etag and renames while it holds
-///   an exclusive `flock` of the lock file of its key, `.{name}.lock` next
-///   to the object, on a thread of its own. Every such put of the key takes
-///   the same lock, in any process, and NFS takes the lock at its server, so
-///   of two puts that read the same object, one replaces it and the other
-///   fails. An overwrite or a delete of the key takes no lock, so it is not
-///   ordered against one. The lock file stays after its object goes.
+/// - Replaces and deletes take an exclusive file lock in the object's
+///   directory, so checking an etag and mutating the key is atomic across
+///   processes. Create-only puts link into an absent name atomically.
+///   A directory holds one lock file regardless of how many keys it retires.
 /// - A head or a read of a file without a valid header fails with
 ///   [`ObjectStoreError::Malformed`]. Reads do not check the body, so a
 ///   damaged body reads back as it is. A head gives the CRC32C of the put.
@@ -91,8 +104,9 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 /// - `root` must be the mounted store itself. A failed mount leaves an empty
 ///   mountpoint that looks like an empty bucket: puts land on the local
 ///   disk, and reads find nothing.
-/// - Calls go through `io_uring` and never block the shard. A listing reads
-///   directories on a thread of its own, one listing at a time.
+/// - Locked mutations share up to four worker threads across all stores.
+///   Listings read directories on their own threads, one listing per store
+///   at a time. Other file operations use `io_uring` on Linux.
 /// - Calls run on a compio runtime, and panic outside one.
 #[derive(Debug)]
 pub struct FsStore {
@@ -122,6 +136,21 @@ struct OpenObject<'a> {
     /// The first bytes of the file: the header, then the start of the body.
     start: Bytes,
     last_modified: SystemTime,
+    #[cfg(unix)]
+    revision: FilesystemRevision,
+}
+
+#[cfg(unix)]
+impl FilesystemRevision {
+    fn of(metadata: &compio::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 /// A file opened for a read. Dropped, it joins the leftovers, whose task
@@ -350,6 +379,8 @@ impl FsStore {
             header,
             start: Bytes::from(start),
             last_modified,
+            #[cfg(unix)]
+            revision: FilesystemRevision::of(&metadata),
         })
     }
 
@@ -455,22 +486,126 @@ impl ObjectStore for FsStore {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         validate_key(key)?;
-        let head = self.open_object(key).await.map(
-            |OpenObject {
-                 header,
-                 last_modified,
-                 ..
-             }| ObjectMeta {
-                size: header.body_len,
-                etag: header.etag.to_string(),
-                last_modified,
-                metadata: header.metadata,
-                crc32c: Some(header.crc32c),
-            },
-        );
+        let head = self.open_object(key).await.map(OpenObject::into_meta);
         // The read left its file for the cleanup to close.
         self.clean_up();
         head
+    }
+
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        validate_key(key)?;
+        let result = async {
+            let object = self.open_object(key).await?;
+            if object.header.body_len != size {
+                return Err(ObjectStoreError::Malformed(format!(
+                    "{key:?}: unexpected body length"
+                )));
+            }
+            object.verify_body(key).await?;
+            // Keep the verified file open until the new name resolves, so
+            // replacement cannot recycle its inode during the comparison.
+            let current = self.open_object(key).await?;
+            if !object.same_version(&current) {
+                return Err(ObjectStoreError::Contended {
+                    key: key.to_owned(),
+                });
+            }
+            Ok(current.into_meta())
+        }
+        .await;
+        self.clean_up();
+        result
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        Duration::from_secs(size.div_ceil(VERIFICATION_BYTES_PER_SECOND))
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log_key: &str,
+        index_key: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+        progress: &VerificationProgress,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        validate_key(log_key)?;
+        validate_key(index_key)?;
+        let result = async {
+            let (log, index) =
+                futures::try_join!(self.open_object(log_key), self.open_object(index_key))?;
+            if log.header.body_len != size {
+                return Err(ObjectStoreError::Malformed(format!(
+                    "{log_key:?}: unexpected body length"
+                )));
+            }
+            let mut walk = IndexWalk::new(
+                index_key,
+                index.header.body_len,
+                Some(index.header.crc32c),
+                check,
+                size,
+            )?;
+            log.verify_body_chunks(log_key, async |offset, bytes| {
+                walk.accept(offset, bytes, async |range| {
+                    index.read(index_key, range).await
+                })
+                .await?;
+                progress.read_through(offset + bytes.len() as u64);
+                Ok(())
+            })
+            .await?;
+            walk.finish()?;
+            // Resolve both names again, holding both original files open.
+            let (current_log, current_index) =
+                futures::try_join!(self.open_object(log_key), self.open_object(index_key))?;
+            for (key, original, current) in [
+                (log_key, &log, &current_log),
+                (index_key, &index, &current_index),
+            ] {
+                if !original.same_version(current) {
+                    return Err(ObjectStoreError::Contended {
+                        key: key.to_owned(),
+                    });
+                }
+            }
+            Ok(Some((current_log.into_meta(), current_index.into_meta())))
+        }
+        .await;
+        self.clean_up();
+        result
+    }
+
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        let path = self.root.join(key);
+        let expected = etag.to_owned();
+        let removed = locked(&path, move |path| {
+            if let Some(held) = object_etag(path)? {
+                if held != expected {
+                    return Ok(false);
+                }
+                std::fs::remove_file(path)?;
+            }
+            Ok(true)
+        })
+        .await;
+        match removed {
+            Ok(true) => sync_dir(self.directory_of(&path))
+                .await
+                .map_err(|error| unavailable(key, "syncing the directory of", &error)),
+            Ok(false) => Err(ObjectStoreError::PreconditionFailed {
+                key: key.to_owned(),
+            }),
+            Err(error) if is_missing(&error) => {
+                if self.root_is_missing().await {
+                    Err(bucket_not_found(&self.root))
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(io_error(key, "deleting", &error)),
+        }
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -534,6 +669,80 @@ impl ObjectStore for FsStore {
 }
 
 impl OpenObject<'_> {
+    fn same_version(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        if self.revision != other.revision {
+            return false;
+        }
+        self.header == other.header && self.last_modified == other.last_modified
+    }
+
+    fn into_meta(self) -> ObjectMeta {
+        ObjectMeta {
+            size: self.header.body_len,
+            etag: self.header.etag.to_string(),
+            last_modified: self.last_modified,
+            #[cfg(unix)]
+            filesystem_revision: Some(self.revision),
+            #[cfg(not(unix))]
+            filesystem_revision: None,
+            metadata: self.header.metadata,
+            crc32c: Some(self.header.crc32c),
+        }
+    }
+
+    /// The checksum in the header describes the upload. Verify the body of
+    /// this same file, in bounded reads, before a caller relies on it.
+    async fn verify_body(&self, key: &str) -> Result<(), ObjectStoreError> {
+        self.verify_body_chunks(key, async |_, _| Ok(())).await
+    }
+
+    async fn verify_body_chunks(
+        &self,
+        key: &str,
+        mut accept: impl AsyncFnMut(u64, &[u8]) -> Result<(), ObjectStoreError>,
+    ) -> Result<(), ObjectStoreError> {
+        let mut checksum = 0;
+        let body_len = self.header.body_len;
+        let cached = usize::try_from(self.header.len)
+            .ok()
+            .and_then(|start| self.start.get(start..));
+        if let Some(bytes) = cached
+            && bytes.len() as u64 == body_len
+        {
+            checksum = crc32c::crc32c(bytes);
+            accept(0, bytes).await?;
+        } else {
+            let capacity = usize::try_from(body_len)
+                .unwrap_or(WRITE_LEN)
+                .min(WRITE_LEN);
+            let mut buffer = Vec::with_capacity(capacity);
+            let mut offset = 0;
+            while offset < body_len {
+                let len = usize::try_from(body_len - offset)
+                    .unwrap_or(WRITE_LEN)
+                    .min(WRITE_LEN);
+                let (read, bytes) = self
+                    .file
+                    .read_exact_at(buf::IoBuf::slice(buffer, ..len), self.header.len + offset)
+                    .await
+                    .into();
+                read.map_err(|error| io_error(key, "reading", &error))?;
+                checksum = crc32c::crc32c_append(checksum, &bytes);
+                accept(offset, &bytes).await?;
+                buffer = bytes.into_inner();
+                buffer.clear();
+                offset += len as u64;
+            }
+        }
+        if checksum != self.header.crc32c {
+            return Err(ObjectStoreError::Malformed(format!(
+                "{key:?}: stored body does not match its CRC32C"
+            )));
+        }
+        Ok(())
+    }
+
     /// The body's bytes in `range`, which lies inside the body.
     async fn read(&self, key: &str, range: Range<u64>) -> Result<Bytes, ObjectStoreError> {
         let start = self.header.len + range.start;
@@ -718,29 +927,85 @@ fn coalesced(
     }))
 }
 
-// Keep the key locked through the mutation even if the submitting task is cancelled.
+/// Only the worker releases its slot, even if the caller drops an in-flight
+/// mutation. A contended lock returns the unstarted work to the caller.
 async fn locked<T: Send + 'static>(
     target: &Path,
-    work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+    mut work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let path = target.to_owned();
-    on_thread(move || {
-        let directory = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing parent directory"))?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("missing file name"))?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(format!(".{}.lock", name.to_string_lossy())))?;
-        lock.lock()?;
-        work(&path)
-    })
-    .await?
+    let mut path = target.to_owned();
+    loop {
+        let (mut slot, _, _) = select_all(MUTATION_WORKERS.iter().map(Mutex::lock)).await;
+        let worker = match slot.take() {
+            Some(worker) => worker,
+            None => start_mutation_worker()?,
+        };
+        let dispatch = worker.clone();
+        let (sender, receiver) = oneshot::channel();
+        dispatch
+            .try_send(Box::new(move || {
+                let result = try_mutate(path, || sender.is_canceled(), work);
+                *slot = Some(worker);
+                drop(slot);
+                drop(sender.send(result));
+            }))
+            .map_err(|_| io::Error::other("mutation worker stopped"))?;
+        match receiver
+            .await
+            .map_err(|_| io::Error::other("mutation worker stopped"))??
+        {
+            ControlFlow::Break(value) => return Ok(value),
+            ControlFlow::Continue(retry) => (path, work) = retry,
+        }
+        compio::time::sleep(LOCK_RETRY_INTERVAL).await;
+    }
+}
+
+fn start_mutation_worker() -> io::Result<mpsc::SyncSender<Mutation>> {
+    let (sender, jobs) = mpsc::sync_channel::<Mutation>(1);
+    drop(
+        std::thread::Builder::new()
+            .name("iggy-fs-mutation".to_owned())
+            .spawn(move || {
+                for job in jobs {
+                    job();
+                }
+            })?,
+    );
+    Ok(sender)
+}
+
+fn try_mutate<T, F>(
+    path: PathBuf,
+    canceled: impl Fn() -> bool,
+    work: F,
+) -> io::Result<ControlFlow<T, (PathBuf, F)>>
+where
+    F: FnOnce(&Path) -> io::Result<T>,
+{
+    let canceled_error = || io::Error::new(io::ErrorKind::Interrupted, "mutation canceled");
+    if canceled() {
+        return Err(canceled_error());
+    }
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent directory"))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".iggy-mutations.lock"))?;
+    match lock.try_lock() {
+        Ok(()) if canceled() => Err(canceled_error()),
+        Ok(()) => work(&path).map(ControlFlow::Break),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            tests::note_lock_wait(&path);
+            Ok(ControlFlow::Continue((path, work)))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
 }
 
 async fn replace(
@@ -749,31 +1014,21 @@ async fn replace(
     target: &Path,
     mode: &PutMode,
 ) -> Result<(), ObjectStoreError> {
-    let replaced = match mode {
-        PutMode::IfMatch(expected) => {
-            let (scratch, expected) = (scratch.to_owned(), expected.clone());
-            locked(target, move |path| {
-                let file = match std::fs::File::open(path) {
-                    Ok(file) => file,
-                    Err(error) if is_missing(&error) => return Ok(false),
-                    Err(error) => return Err(error),
-                };
-                let mut prefix = Vec::new();
-                let _: usize = file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
-                let header = Header::try_from(prefix.as_slice())
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                if header.etag.to_string() != expected {
-                    return Ok(false);
-                }
-                std::fs::rename(scratch, path)?;
-                Ok(true)
-            })
-            .await
+    let expected = match mode {
+        PutMode::IfMatch(expected) => Some(expected.clone()),
+        PutMode::Overwrite | PutMode::IfAbsent => None,
+    };
+    let scratch = scratch.to_owned();
+    let replaced = locked(target, move |path| {
+        if let Some(expected) = expected
+            && object_etag(path)?.as_ref() != Some(&expected)
+        {
+            return Ok(false);
         }
-        PutMode::Overwrite | PutMode::IfAbsent => {
-            compio::fs::rename(scratch, target).await.map(|()| true)
-        }
-    }
+        std::fs::rename(scratch, path)?;
+        Ok(true)
+    })
+    .await
     .map_err(|error| {
         if matches!(
             error.kind(),
@@ -793,10 +1048,22 @@ async fn replace(
     Ok(())
 }
 
-/// Unlinks the object file at `path`. Returns `false` when nothing, or only a
-/// directory, is under the key.
+fn object_etag(path: &Path) -> io::Result<Option<String>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut prefix = Vec::new();
+    let _: usize = file.take(MAX_HEADER_LEN as u64).read_to_end(&mut prefix)?;
+    let header = Header::try_from(prefix.as_slice())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some(header.etag.to_string()))
+}
+
+/// Unlinks the object under the same lock as conditional deletes and replaces.
 async fn remove_object(path: &Path) -> io::Result<bool> {
-    match compio::fs::remove_file(path).await {
+    match locked(path, |path| std::fs::remove_file(path)).await {
         Ok(()) => {
             note(|| format!("remove {}", path.display()));
             Ok(true)
@@ -804,7 +1071,6 @@ async fn remove_object(path: &Path) -> io::Result<bool> {
         Err(error) if is_missing(&error) || error.kind() == io::ErrorKind::IsADirectory => {
             Ok(false)
         }
-        // macOS refuses to unlink a directory with EPERM.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             match compio::fs::symlink_metadata(path).await {
                 Ok(metadata) if metadata.is_dir() => Ok(false),

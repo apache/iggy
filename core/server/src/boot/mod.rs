@@ -74,7 +74,7 @@ use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_links::NodeLinks;
 use crate::geo_peers::PeerAuth;
-use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::join::{JoinError, JoinRecord, ServerJoinAuthority};
 use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
@@ -115,6 +115,8 @@ use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::{BootstrappedIdentity, MetadataRecoveryIdentity, recover};
 use metadata::{AppliedFrontier, ReplicaIdentity};
+#[cfg(test)]
+pub(crate) use partition_preflight::inspect_fixture_wal;
 use partitions::{FatalCommit, StoreViewRequest};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
@@ -510,9 +512,8 @@ pub fn bootstrap(
     // any shard's bus reads the same atomic slots that the owning
     // shard's installer / disconnect path writes.
     let owner_table = replica_owner_table(&config, total_shards)?;
-    let owning_shards = partition_shards.owner_count();
-    check_repair_ring_share(&config.partition, owning_shards)?;
-    check_wal_reload_share(&config.partition, owning_shards)?;
+    check_partition_budgets(&config.partition, partition_shards.owner_count())
+        .map_err(ServerError::Config)?;
     // Single-shot bundle handoff (see `MetadataHandoff`): shard 0 sends
     // one cloned `ServerMetadataBundle` per peer; each peer drains
     // exactly one. Bounded to the peer count so shard 0's broadcast
@@ -1380,6 +1381,7 @@ async fn recover_owner_metadata(
         None => {
             storage_identity::load_or_mint(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
+                .identity
         }
     };
     let storage_incarnation = disk_identity.storage_incarnation;
@@ -1837,30 +1839,30 @@ async fn wire_metadata_owner(
             node: admission.slot,
             incarnation: admission.storage_incarnation,
         });
+        let seed_directory: learners::SharedSeedDirectory = Rc::new(RefCell::new(
+            topology.admission.as_ref().and_then(|record| {
+                record.configuration.as_ref().map(|group| {
+                    learners::SeedDirectory::new(record.directory_revision, group, |slot| {
+                        record.voters.iter().any(|(voter, _)| *voter == slot)
+                    })
+                })
+            }),
+        ));
         learners::spawn_learner_sync(
             shard,
             bus,
-            learners::LearnerSync::new(
-                own,
-                topology.admission.as_ref().and_then(|record| {
-                    record.configuration.as_ref().map(|group| {
-                        (
-                            record.directory_revision,
-                            group.released_slots,
-                            group
-                                .members
-                                .iter()
-                                .filter(|peer| {
-                                    !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
-                                })
-                                .cloned()
-                                .collect(),
-                        )
-                    })
-                }),
-            ),
+            learners::LearnerSync::new(own, Rc::clone(&seed_directory)),
             Arc::clone(shutdown_flag),
         );
+        let join_seeds = if config.cluster.join.enabled {
+            config
+                .cluster
+                .join
+                .seed_addresses()
+                .map_err(JoinError::Config)?
+        } else {
+            Vec::new()
+        };
         let storage =
             storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
                 .await?
@@ -1899,6 +1901,14 @@ async fn wire_metadata_owner(
                 static_endpoints,
                 recorded,
                 PathBuf::from(config.get_system_path()),
+            )
+            .with_seeds(
+                topology
+                    .admission
+                    .as_ref()
+                    .map(|admission| admission.endpoint.clone()),
+                join_seeds,
+                seed_directory,
             ),
             config.cluster.nodes.clone(),
             Arc::clone(shutdown_flag),
@@ -2471,12 +2481,13 @@ const fn partition_frames_cross_shard_zero(
         && links < total_shards
 }
 
-/// Every shard that owns partitions sheds its repair rings against an equal
-/// share of the node budget, so their count decides what the budget is worth.
-fn check_repair_ring_share(
+/// # Errors
+/// Reject a budget that leaves a partition owner with no bytes for repair
+/// rings or forces it to checkpoint after every operation.
+pub fn check_partition_budgets(
     config: &PartitionConfig,
     owning_shards: u16,
-) -> Result<(), ServerError> {
+) -> Result<(), configs::ConfigurationError> {
     let share = config.journal_memory_shard_bytes_max(owning_shards);
     let ring = config.evicted_ring_bytes_max.as_bytes_u64();
     if share == 0 {
@@ -2484,9 +2495,7 @@ fn check_repair_ring_share(
             "partition.journal_memory_node_bytes_max ({}) leaves no bytes for each of {owning_shards} partition shards",
             config.journal_memory_node_bytes_max
         );
-        return Err(ServerError::Config(
-            configs::ConfigurationError::InvalidConfigurationValue,
-        ));
+        return Err(configs::ConfigurationError::InvalidConfigurationValue);
     }
     if share < ring {
         warn!(
@@ -2498,24 +2507,16 @@ fn check_repair_ring_share(
             "each of {owning_shards} partition shards gets {share} bytes of partition.journal_memory_node_bytes_max"
         );
     }
-    Ok(())
-}
-
-/// A share of nothing queues a checkpoint for every op, so the node refuses
-/// to start with it.
-fn check_wal_reload_share(config: &PartitionConfig, owning_shards: u16) -> Result<(), ServerError> {
-    let share = config.wal_reload_shard_bytes_max(owning_shards);
-    if share == 0 {
+    let reload_share = config.wal_reload_shard_bytes_max(owning_shards);
+    if reload_share == 0 {
         error!(
             "partition.wal_reload_node_bytes_max ({}) leaves no bytes for each of {owning_shards} partition shards",
             config.wal_reload_node_bytes_max
         );
-        return Err(ServerError::Config(
-            configs::ConfigurationError::InvalidConfigurationValue,
-        ));
+        return Err(configs::ConfigurationError::InvalidConfigurationValue);
     }
     info!(
-        "each of {owning_shards} partition shards gets {share} bytes of partition.wal_reload_node_bytes_max"
+        "each of {owning_shards} partition shards gets {reload_share} bytes of partition.wal_reload_node_bytes_max"
     );
     Ok(())
 }
@@ -2911,9 +2912,9 @@ mod tests {
             journal_memory_node_bytes_max: iggy_common::IggyByteSize::from(bytes),
             ..PartitionConfig::default()
         };
-        assert!(check_repair_ring_share(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
-        assert!(check_repair_ring_share(&config(u64::from(SHARDS)), SHARDS).is_ok());
-        assert!(check_repair_ring_share(&PartitionConfig::default(), SHARDS).is_ok());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS)), SHARDS).is_ok());
+        assert!(check_partition_budgets(&PartitionConfig::default(), SHARDS).is_ok());
     }
 
     #[test]
@@ -2923,9 +2924,9 @@ mod tests {
             wal_reload_node_bytes_max: iggy_common::IggyByteSize::from(bytes),
             ..PartitionConfig::default()
         };
-        assert!(check_wal_reload_share(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
-        assert!(check_wal_reload_share(&config(u64::from(SHARDS)), SHARDS).is_ok());
-        assert!(check_wal_reload_share(&PartitionConfig::default(), SHARDS).is_ok());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS) - 1), SHARDS).is_err());
+        assert!(check_partition_budgets(&config(u64::from(SHARDS)), SHARDS).is_ok());
+        assert!(check_partition_budgets(&PartitionConfig::default(), SHARDS).is_ok());
     }
 
     #[test]

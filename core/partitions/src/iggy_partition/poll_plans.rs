@@ -18,8 +18,8 @@
 use super::{IggyPartition, PendingConsumerOffsetCommit, walked_segments};
 use crate::journal::MessageLookup;
 use crate::poll_plan::{
-    DiskReadPlan, DiskSegment, PeerSegmentRun, PollContext, PollPlan, PollTier, REPLY_TARGET,
-    ResidentTailSnapshot, SegmentSource,
+    DiskReadPlan, DiskSegment, LocalReads, PeerSegmentRun, PollContext, PollPlan, PollTier,
+    REPLY_TARGET, ResidentTailSnapshot, SegmentSource,
 };
 use crate::remote_blocks::LocalSegment;
 use crate::remote_segments::RemoteRange;
@@ -30,6 +30,7 @@ use iggy_object_store::{SegmentKey, SegmentObject};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
+use server_common::poll::PollHistoryId;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -173,7 +174,13 @@ where
         // is fully synchronous, so the single load cannot drift mid-plan.
         let commit_offset = self.offsets().commit_offset;
         let mut context = self.poll_context(consumer, args.auto_commit);
-        if !self.offset_space.committed_seeded || args.count == 0 {
+        let awaiting_peer = self.peer_log_awaiting_replay();
+        if !self.offset_space.committed_seeded || args.count == 0 || awaiting_peer {
+            if awaiting_peer {
+                // This read has no serviceable history, even if replay catches
+                // up before completion. Keep the owner's live I/O identity.
+                context.history = PollHistoryId::default();
+            }
             return PollPlan {
                 commit_offset,
                 context,
@@ -379,8 +386,10 @@ where
                 .segments()
                 .get(start_segment)
                 .map(|segment| segment.start_offset);
-            context.peer_segments =
-                PeerSegmentRun::of(&self.log.segments()[start_segment..start_segment + walked]);
+            context.peer_segments = PeerSegmentRun::of(
+                &self.log.segments()[start_segment..start_segment + walked],
+                remote.is_some(),
+            );
         }
         let keyed_by_both_offsets = self.reads_segments_keyed_by_both_offsets();
         let cut = start_segment + walked < self.log.segments().len();
@@ -424,8 +433,13 @@ where
                 next.location == SegmentLocation::Remote || self.disk_io() == DiskIo::Direct
             })
             .map(|_| snapshot(start_segment + walked));
+        let remote_store = if remote.is_some() {
+            crate::remote_segments::RemoteStoreKind::PeerCopy
+        } else {
+            crate::remote_segments::RemoteStoreKind::Primary
+        };
         let disk = DiskReadPlan {
-            disk_io: self.disk_io(),
+            local: self.local_reads(),
             cache: self.log.read_cache(),
             partition_dir: self.partition_dir_resolution(),
             remote: remote.or_else(|| self.remote_segments.clone()),
@@ -433,7 +447,7 @@ where
                 (self.disk_io() == DiskIo::Direct)
                     .then(|| crate::object_prefix(self.namespace(), self.created_revision()))
             }),
-            index_fetches: self.index_fetches.fence(),
+            index_fetches: self.index_fetches.fence_for(remote_store),
             segments,
             next_segment,
             cut,
@@ -609,7 +623,7 @@ where
             .resident_message_snapshot(poll.filter(|_| self.disk_io() == DiskIo::Direct));
         crate::placed_read::PlacedReadPlan {
             cache: self.log.read_cache(),
-            disk_io: self.disk_io(),
+            local: self.local_reads(),
             partition_dir: self.partition_dir_resolution(),
             segments,
             resident,
@@ -623,6 +637,15 @@ where
             long_term_floor: self.long_term_floor(),
             long_term_next,
             read_settings: self.read_policy.clone(),
+        }
+    }
+
+    fn local_reads(&self) -> LocalReads {
+        LocalReads {
+            storage: self.storage(),
+            disk_io: self.disk_io(),
+            #[cfg(feature = "simulator")]
+            runtime: None,
         }
     }
 

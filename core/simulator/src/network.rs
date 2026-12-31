@@ -136,6 +136,10 @@ impl Network {
         self.simulator.is_link_enabled(from, to)
     }
 
+    pub(crate) fn transfer_route_open(&self, receiver: u8, donor: u8) -> bool {
+        self.simulator.transfer_route_open(receiver, donor)
+    }
+
     /// Start fault injection: see [`PacketSimulator::set_faults`].
     pub fn set_faults(&mut self, options: &PacketSimulatorOptions) {
         self.simulator.set_faults(options);
@@ -167,6 +171,26 @@ impl Network {
         to: ProcessId,
     ) -> &mut Option<fn(&Packet) -> bool> {
         self.simulator.link_drop_packet_fn(from, to)
+    }
+
+    /// Returns a mutable reference to the link's optional capture predicate.
+    /// See [`PacketSimulator::link_capture_packet_fn`].
+    pub fn link_capture_packet_fn(
+        &mut self,
+        from: ProcessId,
+        to: ProcessId,
+    ) -> &mut Option<fn(&Packet) -> bool> {
+        self.simulator.link_capture_packet_fn(from, to)
+    }
+
+    /// The packets held back so far. See [`PacketSimulator::take_captured`].
+    pub fn take_captured(&mut self) -> Vec<Packet> {
+        self.simulator.take_captured()
+    }
+
+    /// Deliver a held packet late. See [`PacketSimulator::resubmit`].
+    pub fn resubmit(&mut self, packet: Packet) {
+        self.simulator.resubmit(packet);
     }
 
     /// Returns a mutable reference to the link's extra one-way delay, in ticks.

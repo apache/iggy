@@ -46,6 +46,8 @@ pub trait ConsumerOffsetClient {
     /// Returns [`IggyError::HistoryUnavailable`] (87) for a deleted or replaced incarnation,
     /// [`IggyError::ConsumerGroupPartitionNotOwned`] (5009) for a lost owner,
     /// or [`IggyError::TooManyConsumerOffsets`] (3024) at the new-key limit.
+    /// On geo and shadow partitions, a quorum store waiting for upload can return 3024 before admission if the fixed table of 4,096 positions per kind has no free slot, or after a local commit if the table fills before publication. `NoAck` stores and stores with uploads disabled can still commit locally when that table is full.
+    /// During adoption or binding, retry [`IggyError::TransientNotAccepted`] (58) with the same request ID.
     async fn store_consumer_position(
         &self,
         consumer: &Consumer,
@@ -58,6 +60,8 @@ pub trait ConsumerOffsetClient {
     ///
     /// Authentication is required, and the permission to poll the messages.
     /// A new key at the per-partition limit returns [`IggyError::TooManyConsumerOffsets`] (3024).
+    /// On geo and shadow partitions, a quorum store waiting for upload can return 3024 before admission if the fixed table of 4,096 positions per kind has no free slot, or after a local commit if the table fills before publication. `NoAck` stores and stores with uploads disabled can still commit locally when that table is full.
+    /// During adoption or binding, retry [`IggyError::TransientNotAccepted`] (58) with the same request ID.
     async fn store_consumer_offset(
         &self,
         consumer: &Consumer,
@@ -71,6 +75,7 @@ pub trait ConsumerOffsetClient {
     /// Authentication is required, and the permission to poll the messages.
     /// An absent offset key returns `Ok(None)` when its stream, topic, and consumer group resolve.
     /// A replica unable to admit the request returns [`IggyError::TransientNotAccepted`].
+    /// A named external group can return an adopted offset before the group exists locally.
     /// A local auto-commit cursor can be visible before its durable store commits.
     /// In a cluster the node the client is connected to answers from its own replica of the partition.
     /// That replica can be a backup that lags the partition's primary, so a read right after a store can return the previous offset.
@@ -84,10 +89,13 @@ pub trait ConsumerOffsetClient {
     /// Delete the consumer offset for a specific consumer or consumer group for the given stream and topic by unique IDs or names.
     ///
     /// Authentication is required, and the permission to poll the messages.
-    /// A missing durable key returns [`IggyError::ConsumerOffsetNotFound`] (3021).
+    /// A missing durable key returns [`IggyError::ConsumerOffsetNotFound`] (3021), except on a
+    /// geo or shadow partition where the consumer holds an offset adopted from another datacenter,
+    /// in which case the delete resets that adopted position instead.
     /// Missing numeric and named groups return codes 5000 and 5003 respectively.
     /// A replica unable to admit the request returns [`IggyError::TransientNotAccepted`].
     /// Deletion does not allocate a new key and is allowed at the offset limit.
+    /// For an adopted external offset, create the named group locally before deleting its offset. A missing group name returns [`IggyError::ConsumerGroupNameNotFound`] (5003). During adoption or binding, retry [`IggyError::TransientNotAccepted`] (58) with the same request ID.
     async fn delete_consumer_offset(
         &self,
         consumer: &Consumer,
@@ -102,9 +110,12 @@ pub trait ConsumerOffsetClient {
     /// Authentication and permission to poll messages are required.
     /// Returns [`IggyError::HistoryUnavailable`] (87) for a deleted or replaced incarnation,
     /// [`IggyError::ConsumerGroupPartitionNotOwned`] (5009) for a lost owner,
-    /// or [`IggyError::ConsumerOffsetNotFound`] (3021) for a missing key.
+    /// or [`IggyError::ConsumerOffsetNotFound`] (3021) for a missing key (except on a geo or
+    /// shadow partition where the consumer holds an offset adopted from another datacenter, in
+    /// which case the delete resets that adopted position instead).
     /// HTTP cannot send a context with a delete, so there the server deletes the offset of
     /// the incarnation that it holds.
+    /// For an adopted external offset, create the named group locally before deleting its offset. A missing group name returns [`IggyError::ConsumerGroupNameNotFound`] (5003). During adoption or binding, retry [`IggyError::TransientNotAccepted`] (58) with the same request ID.
     async fn delete_consumer_position(
         &self,
         consumer: &Consumer,

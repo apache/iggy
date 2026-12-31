@@ -118,7 +118,7 @@ func TestIggyError_TooManyConsumerOffsets(t *testing.T) {
 	if err.Code() != TooManyConsumerOffsetsCode {
 		t.Errorf("Code() = %v, want %v", err.Code(), TooManyConsumerOffsetsCode)
 	}
-	if err.Error() != "consumer offset limit reached for partition, raise [partition] consumer_offsets_max" {
+	if err.Error() != "consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind" {
 		t.Errorf("Error() = %q", err.Error())
 	}
 	if !errors.Is(err, ErrTooManyConsumerOffsets) {
@@ -161,6 +161,22 @@ func TestIggyError_ReplyTooLarge(t *testing.T) {
 	}
 	if resolved := FromCode(Code(97)); !errors.Is(resolved, ErrReplyTooLarge) {
 		t.Errorf("FromCode(97) = %v, want ErrReplyTooLarge", resolved)
+	}
+}
+
+func TestIggyError_FreeSpaceReserveReached(t *testing.T) {
+	err := FreeSpaceReserveReached{}
+	if err.Code() != Code(4109) || FreeSpaceReserveReachedCode != Code(4109) {
+		t.Errorf("Code() = %v, FreeSpaceReserveReachedCode = %v, want 4109", err.Code(), FreeSpaceReserveReachedCode)
+	}
+	if err.Error() != "free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica" {
+		t.Errorf("Error() = %q", err.Error())
+	}
+	if FreeSpaceReserveReachedCode.String() != "FreeSpaceReserveReached" {
+		t.Errorf("String() = %q", FreeSpaceReserveReachedCode.String())
+	}
+	if resolved := FromCode(Code(4109)); !errors.Is(resolved, ErrFreeSpaceReserveReached) {
+		t.Errorf("FromCode(4109) = %v, want ErrFreeSpaceReserveReached", resolved)
 	}
 }
 

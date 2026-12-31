@@ -30,11 +30,12 @@
 //! `COORDINATOR_LOAD_IN_PROGRESS` (14) for the whole group, which the Java admin client retries.
 //! Deleting an offset twice does no harm. v1 is not in a Kafka release, so only v0 is advertised.
 //!
-//! A group with no members here exists while it holds offsets. Unless the last scan of the groups
-//! that hold offsets found it (`IggyBridge::offset_groups`), the gateway asks each requested topic
-//! whether it holds the group. That also finds a group that another gateway committed for since
-//! the scan. Only a group that no requested topic holds waits for a scan, which tells whether it
-//! holds offsets on another topic.
+//! With the coordinator log, the deletions go to the log first, and to Iggy once the log holds them.
+//! When the log refuses them, as after another gateway took the group over, Iggy still holds each
+//! offset, and the group gets the code of the log. The Java admin client then asks the new
+//! coordinator.
+//!
+//! A group with no members here exists while it holds offsets. The gateway checks the requested partitions for adopted offsets on geo and shadow topics. Both `OffsetDelete` and a negative `OffsetCommit` can create the local Iggy group to reset an adopted offset. The group remains empty after its last offset is deleted. If the requested topics hold no offsets, the group listing covers the other topics.
 //!
 //! While the deletion runs, the group takes no join and no commit: both get 14, which clients
 //! retry. So no member subscribes to a topic between the check and the deletions, and a commit
@@ -52,16 +53,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::join_all;
-use iggy_kafka_wire::consumer_offsets::offset_commit_record;
 use kafka_protocol::messages::offset_delete_response::{
     OffsetDeleteResponsePartition, OffsetDeleteResponseTopic,
 };
 use kafka_protocol::messages::{OffsetDeleteRequest, OffsetDeleteResponse};
-use kafka_protocol::records::Record;
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::bridge::{BridgeError, IggyBridge, OffsetCalls, ScannedGroups, TopicTarget};
-use crate::coordinator::unix_millis;
+use crate::bridge::{
+    BridgeError, IggyBridge, OffsetCalls, OffsetWrite, ScannedGroups, TopicTarget,
+};
 use crate::error::Result;
 use crate::group::{OffsetDeletion, Subscribed, is_valid_group_id};
 use crate::protocol::api::{
@@ -163,7 +163,7 @@ async fn delete_offsets(
     let subscribed = match subscribed {
         Some(subscribed) => subscribed,
         // No members here, so the group exists only while it holds offsets.
-        None if logged || holds_offsets(bridge, group, &topics, &calls).await? => {
+        None if logged || holds_offsets(bridge, group, request, &topics, &calls).await? => {
             Subscribed::Topics(HashSet::new())
         }
         None => return Err(ERROR_GROUP_ID_NOT_FOUND),
@@ -171,29 +171,114 @@ async fn delete_offsets(
     // Each delete keeps the group fenced until it can no longer land, also past the deadline, so
     // no commit lands while a delete can still land.
     let calls = calls.keeping(deletion);
-    let mut deleted = Vec::new();
-    let mut topics =
-        delete_unsubscribed(bridge, request, &topics, &subscribed, &calls, &mut deleted).await?;
+    let (mut answers, deletions) = plan(request, &topics, &subscribed);
     if let Some(coordination) = &state.coordination {
-        let keys = deleted
+        let keys = deletions
             .iter()
-            .map(|(topic_at, partition_at)| {
-                let topic = &request.topics[*topic_at];
+            .map(|planned| {
+                let (topic_at, partition_at) = planned.at;
+                let topic = &request.topics[topic_at];
                 (
                     topic.name.0.to_string(),
-                    topic.partitions[*partition_at].partition_index,
+                    topic.partitions[partition_at].partition_index,
                 )
             })
             .collect();
-        if let Err(code) = coordination.delete_offsets(group, keys).await {
-            for (topic_at, partition_at) in deleted {
-                topics[topic_at].partitions[partition_at].error_code = code;
-            }
+        coordination.delete_offsets(group, keys).await?;
+    }
+    delete_in_iggy(bridge, group, &deletions, &calls, &mut answers).await?;
+    // Still fenced by `calls`, so a later commit of the group queues after the deletions.
+    append_deletions(bridge, group, &answers);
+    Ok(answers)
+}
+
+/// One offset to delete.
+struct Deletion<'a> {
+    /// Where its code goes: (topic, partition) in the answer.
+    at: (usize, usize),
+    write: OffsetWrite<'a>,
+}
+
+/// The answer for each requested partition as long as each deletion works, and the deletions: one
+/// for each partition that exists and whose topic no member subscribes to.
+fn plan<'a>(
+    request: &OffsetDeleteRequest,
+    requested: &'a HashMap<&str, core::result::Result<(TopicTarget, u32), i16>>,
+    subscribed: &Subscribed,
+) -> (Vec<OffsetDeleteResponseTopic>, Vec<Deletion<'a>>) {
+    let mut answers = same_code(request, ERROR_NONE);
+    let mut deletions = Vec::new();
+    for (topic_at, topic) in request.topics.iter().enumerate() {
+        let name = topic.name.0.as_str();
+        let found = match requested.get(name) {
+            Some(Ok(found)) => Ok(found),
+            Some(Err(code)) => Err(*code),
+            None => Err(ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+        };
+        for (partition_at, partition) in topic.partitions.iter().enumerate() {
+            let code = match (found, u32::try_from(partition.partition_index)) {
+                (Err(code), _) => code,
+                (Ok((target, count)), Ok(index)) if index < *count => {
+                    if subscribed.contains(name) {
+                        ERROR_GROUP_SUBSCRIBED_TO_TOPIC
+                    } else {
+                        deletions.push(Deletion {
+                            at: (topic_at, partition_at),
+                            write: OffsetWrite::new(target, index, -1),
+                        });
+                        continue;
+                    }
+                }
+                (Ok(_), _) => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+            };
+            answers[topic_at].partitions[partition_at].error_code = code;
         }
     }
-    // Still fenced by `calls`, so a later commit of the group queues after the deletions.
-    append_deletions(bridge, group, &topics);
-    Ok(topics)
+    (answers, deletions)
+}
+
+/// Deletes the offset of each of `deletions` in Iggy, and puts each failure's code in `answers`.
+///
+/// # Errors
+///
+/// `COORDINATOR_LOAD_IN_PROGRESS` when a retry can fix a deletion that failed.
+async fn delete_in_iggy(
+    bridge: &IggyBridge,
+    group: &str,
+    deletions: &[Deletion<'_>],
+    calls: &OffsetCalls,
+    answers: &mut [OffsetDeleteResponseTopic],
+) -> core::result::Result<(), i16> {
+    let writes: Vec<OffsetWrite<'_>> = deletions.iter().map(|deletion| deletion.write).collect();
+    let results = bridge.commit_group_offsets(group, &writes, calls).await;
+    let mut first_refusal = None;
+    for (deletion, result) in deletions.iter().zip(results) {
+        let Err(error) = result else {
+            continue;
+        };
+        let code = error.to_offset_error_code();
+        if code == ERROR_COORDINATOR_LOAD_IN_PROGRESS {
+            return Err(code);
+        }
+        let (topic_at, partition_at) = deletion.at;
+        let answer = &mut answers[topic_at];
+        answer.partitions[partition_at].error_code = code;
+        // One line per request, as in `OffsetCommit`.
+        if code == ERROR_UNKNOWN_SERVER_ERROR && first_refusal.is_none() {
+            first_refusal = Some((answer.name.0.clone(), deletion.write.partition, error));
+        }
+    }
+    if let Some((kafka_topic, partition, error)) = first_refusal {
+        tracing::error!(
+            group,
+            kafka_topic = kafka_topic.as_str(),
+            partition,
+            %error,
+            cause = offset_refusal_cause(&error),
+            "Iggy refused to delete Kafka offsets"
+        );
+    }
+    Ok(())
 }
 
 /// Appends a deletion to `__consumer_offsets` for each partition that `topics` answers 0, when
@@ -202,28 +287,24 @@ fn append_deletions(bridge: &IggyBridge, group: &str, topics: &[OffsetDeleteResp
     if !bridge.serves_consumer_offsets() {
         return;
     }
-    let timestamp_ms = unix_millis();
-    let records: Vec<Record> = topics
+    let deleted: Vec<(String, i32)> = topics
         .iter()
         .flat_map(|topic| {
             topic
                 .partitions
                 .iter()
                 .filter(|partition| partition.error_code == ERROR_NONE)
-                .map(move |partition| (topic.name.0.as_str(), partition.partition_index))
-        })
-        // Kafka names fit an `int16` length, so each record encodes.
-        .filter_map(|(topic, partition)| {
-            offset_commit_record(group, topic, partition, None, timestamp_ms).ok()
+                .map(|partition| (topic.name.0.to_string(), partition.partition_index))
         })
         .collect();
-    bridge.append_consumer_offsets(records);
+    bridge.append_partition_deletions(group, &deleted);
 }
 
 /// Whether `group`, which has no members here, holds offsets in Iggy. The last scan answers when
 /// it found the group. Otherwise each requested topic of `topics` is asked, which also finds
-/// offsets that another gateway committed since that scan. A group that none of them holds waits
-/// for a scan, which tells whether it holds offsets on another topic.
+/// offsets that another gateway committed since that scan, and each requested partition is read by
+/// name to catch geo offsets adopted without a local Iggy group. A group that none of them holds
+/// waits for a scan, which tells whether it holds offsets on another topic.
 ///
 /// # Errors
 ///
@@ -232,6 +313,7 @@ fn append_deletions(bridge: &IggyBridge, group: &str, topics: &[OffsetDeleteResp
 async fn holds_offsets(
     bridge: &Arc<IggyBridge>,
     group: &str,
+    request: &OffsetDeleteRequest,
     topics: &HashMap<&str, core::result::Result<(TopicTarget, u32), i16>>,
     calls: &OffsetCalls,
 ) -> core::result::Result<bool, i16> {
@@ -255,6 +337,36 @@ async fn holds_offsets(
             Ok(false) => {}
             Err(error) => {
                 unanswered |= error.to_offset_error_code() == ERROR_COORDINATOR_LOAD_IN_PROGRESS;
+            }
+        }
+    }
+    // Geo and shadow topics can hold an adopted offset for `group` before any local Iggy group
+    // exists on the topic. Read the requested partitions by name so `OffsetDelete` finds it.
+    let reads: Vec<(&TopicTarget, u32)> = request
+        .topics
+        .iter()
+        .filter_map(|topic| {
+            let (target, count) = topics.get(topic.name.0.as_str())?.as_ref().ok()?;
+            Some((target, *count, &topic.partitions))
+        })
+        .flat_map(|(target, count, partitions)| {
+            partitions.iter().filter_map(move |partition| {
+                u32::try_from(partition.partition_index)
+                    .ok()
+                    .filter(|&index| index < count)
+                    .map(|index| (target, index))
+            })
+        })
+        .collect();
+    if !reads.is_empty() {
+        for read in bridge.fetch_group_offsets(group, &reads, calls).await {
+            match read {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => {}
+                Err(error) => {
+                    unanswered |=
+                        error.to_offset_error_code() == ERROR_COORDINATOR_LOAD_IN_PROGRESS;
+                }
             }
         }
     }
@@ -305,77 +417,6 @@ async fn requested_topics<'a>(
         let _: Option<core::result::Result<(TopicTarget, u32), i16>> = found.insert(name, topic);
     }
     Ok(found)
-}
-
-/// Deletes the offset of each requested partition that exists and whose topic no member
-/// subscribes to.
-async fn delete_unsubscribed(
-    bridge: &IggyBridge,
-    request: &OffsetDeleteRequest,
-    requested: &HashMap<&str, core::result::Result<(TopicTarget, u32), i16>>,
-    subscribed: &Subscribed,
-    calls: &OffsetCalls,
-    deleted: &mut Vec<(usize, usize)>,
-) -> core::result::Result<Vec<OffsetDeleteResponseTopic>, i16> {
-    let group = request.group_id.0.as_str();
-    let mut topics = same_code(request, ERROR_NONE);
-    let mut deletions = Vec::new();
-    // Where each deletion's code goes: (topic, partition) in `topics`.
-    let mut positions = Vec::new();
-    for (topic_at, topic) in request.topics.iter().enumerate() {
-        let name = topic.name.0.as_str();
-        let found = match requested.get(name) {
-            Some(Ok(found)) => Ok(found),
-            Some(Err(code)) => Err(*code),
-            None => Err(ERROR_UNKNOWN_TOPIC_OR_PARTITION),
-        };
-        for (partition_at, partition) in topic.partitions.iter().enumerate() {
-            let code = match (found, u32::try_from(partition.partition_index)) {
-                (Err(code), _) => code,
-                (Ok((target, count)), Ok(index)) if index < *count => {
-                    if subscribed.contains(name) {
-                        ERROR_GROUP_SUBSCRIBED_TO_TOPIC
-                    } else {
-                        deletions.push((target, index, -1));
-                        positions.push((topic_at, partition_at));
-                        continue;
-                    }
-                }
-                (Ok(_), _) => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            };
-            topics[topic_at].partitions[partition_at].error_code = code;
-        }
-    }
-
-    let results = bridge.commit_group_offsets(group, &deletions, calls).await;
-    let mut first_refusal = None;
-    for ((topic_at, partition_at), result) in positions.into_iter().zip(results) {
-        let Err(error) = result else {
-            deleted.push((topic_at, partition_at));
-            continue;
-        };
-        let code = error.to_offset_error_code();
-        if code == ERROR_COORDINATOR_LOAD_IN_PROGRESS {
-            return Err(code);
-        }
-        topics[topic_at].partitions[partition_at].error_code = code;
-        if code == ERROR_UNKNOWN_SERVER_ERROR && first_refusal.is_none() {
-            first_refusal = Some((topic_at, partition_at, error));
-        }
-    }
-    // One line per request, as in `OffsetCommit`.
-    if let Some((topic_at, partition_at, error)) = first_refusal {
-        let topic = &topics[topic_at];
-        tracing::error!(
-            group,
-            kafka_topic = topic.name.0.as_str(),
-            partition = topic.partitions[partition_at].partition_index,
-            %error,
-            cause = offset_refusal_cause(&error),
-            "Iggy refused to delete Kafka offsets"
-        );
-    }
-    Ok(topics)
 }
 
 /// Every requested topic and partition, in request order, with `code`.

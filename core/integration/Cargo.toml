@@ -98,18 +98,23 @@ jsonwebtoken = { workspace = true }
 keyring-core = { workspace = true }
 peer_link = { workspace = true }
 predicates = { workspace = true }
+rustls = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serial_test = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+tokio-rustls = { workspace = true }
 twox-hash = { workspace = true }
 upgrade = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dev-dependencies]
 zbus-secret-service-keyring-store = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+iggy_ipc = { workspace = true }
 
 [lints]
 workspace = true

@@ -204,6 +204,7 @@ async fn recover(
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
     let topic = topic(geo_mode);
     let scan = scan_fresh_objects(store, &layout(), RETIRED).await.unwrap();
@@ -276,6 +277,7 @@ async fn given_a_root_another_cluster_claimed_when_reading_the_claim_should_refu
         adopt_unproven: true,
         accept_link_loss: false,
         origin: "dc-a".to_owned(),
+        broken_copies: RefCell::default(),
     };
 
     let claimed = recovery(RETIRED).claimed_at(&store, &layout()).await;

@@ -199,6 +199,9 @@ pub struct SharedPeerStatus {
     /// reads, and asks shard 0 to check the peer at once. Shard 0 alone
     /// moves the status, so a pass on any shard sees one writer's view.
     check_requested: Arc<AtomicBool>,
+    /// A shard's poll of a live shadow hit a missing remote object, and asks
+    /// shard 0 to list that peer stream's manifests at once without backoff.
+    manifest_refresh_streams: Arc<Mutex<std::collections::BTreeSet<u64>>>,
 }
 
 /// What the two reads of a peer's identity object around one pass found.
@@ -282,13 +285,12 @@ where
         self.reads.get_range_if(key, range, wanted)
     }
 
-    /// No poll asks for it, so the node sends it only while it runs jobs on
-    /// the peer.
+    /// A poll checks the binding of a cold index under the same gate as its GETs.
     fn head<'a>(
         &'a self,
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
-        if let Some(unread) = unread(&self.origin, &self.status, false) {
+        if let Some(unread) = unread(&self.origin, &self.status, self.polls) {
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.head(key)
@@ -614,6 +616,28 @@ impl SharedPeerStatus {
         self.check_requested.swap(false, Ordering::AcqRel)
     }
 
+    /// Ask shard 0 to list the manifests of `peer_stream_id` at once without
+    /// waiting for backoff or the regular interval.
+    pub fn request_manifest_refresh(&self, peer_stream_id: u64) {
+        let _: bool = self
+            .manifest_refresh_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer_stream_id);
+    }
+
+    /// Drain every peer stream ID for which a shard asked for an immediate
+    /// manifest listing since the last call.
+    #[must_use]
+    pub fn take_manifest_refresh_streams(&self) -> std::collections::BTreeSet<u64> {
+        std::mem::take(
+            &mut *self
+                .manifest_refresh_streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     /// Whether a pass may commit what it read between the two reads of
     /// `bracket`: both named the cluster that the node reads the peer as.
     /// A pass that found another claim while the node still reads the peer
@@ -656,7 +680,7 @@ where
             layout,
             service: TierService::new(store, bus, config),
             status,
-            index_files: Rc::new(DiskIndexFiles),
+            index_files: Rc::new(DiskIndexFiles::default()),
             keep_copy: false,
             copy_source: None,
         }
@@ -769,9 +793,10 @@ where
             .filter(|cache| cache.keeps_fetched())
             .map_or_else(
                 || {
-                    RemoteSegments::new(
+                    RemoteSegments::uncached(
                         Rc::new(self.objects(TierJobClass::DemandFetch)),
                         self.layout.clone(),
+                        cache.map(Rc::as_ref),
                     )
                 },
                 |cache| {
@@ -1905,7 +1930,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(polled.bytes.as_ref(), b"bytes");
-        assert_eq!(calls.all().len(), 1);
+        let head = peer
+            .objects(TierJobClass::DemandFetch)
+            .head(&key)
+            .await
+            .unwrap();
+        assert_eq!(head.etag, polled.etag);
+        assert_eq!(calls.all().len(), 2);
     }
 
     #[test]

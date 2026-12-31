@@ -53,11 +53,11 @@ inputs:
   helm-docs-version:
     description: "helm-docs release version"
     required: false
-    default: "v1.14.2"
+    default: "v1.15.1"
   helm-docs-checksum:
     description: "SHA256 checksum for the helm-docs tarball"
     required: false
-    default: "a8cf72ada34fad93285ba2a452b38bdc5bd52cc9a571236244ec31022928d6cc"
+    default: "cf91a800baa3da3443ffb0842317b0f9d2ecffb2deb598ddefd2bc53cd634b88"
   helmfmt-checksum:
     description: "SHA256 checksum for the helmfmt Linux x86_64 tarball"
     required: false

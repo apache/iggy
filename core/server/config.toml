@@ -186,8 +186,8 @@ enabled = true
 # Specifies the endpoint for accessing metrics, e.g., "/metrics".
 # This route requires authentication like every other read: scrapers must
 # present a bearer credential (JWT or personal access token). Any
-# authenticated user gets the aggregate gauges; the per-topic series are
-# exported only to users with the read_servers or manage_servers permission.
+# authenticated user gets the aggregate gauges; the per-topic and disk series
+# are exported only to users with the read_servers or manage_servers permission.
 endpoint = "/metrics"
 
 # Export the per-topic series (`topic_size_bytes`, `topic_messages` and
@@ -244,6 +244,31 @@ cert_file = "core/certs/iggy_cert.pem"
 
 # Path to the TLS key file. Read together with cert_file.
 key_file = "core/certs/iggy_key.pem"
+
+# Client certificate checks of the TCP TLS listener. Any mode other than
+# `disabled` needs tcp.enabled = true, tcp.tls.enabled = true and a ca_file,
+# or the server does not start.
+[tcp.tls.client_auth]
+# Whether to ask clients for a certificate.
+# `disabled` requests none.
+# `optional` lets a client present one. A certificate that does not verify
+# against ca_file ends the connection, and a client without one connects as
+# before.
+# `required` refuses a client that has no certificate verifying against
+# ca_file. The Rust SDK cannot present one, so anything built on it cannot
+# connect: the Kafka bridge, iggy-upgrade and direct geo links, which dial this
+# listener. Origin recovery that needs those links then waits.
+# Revocation lists are not checked and open connections stay open. To stop
+# trusting a CA, replace ca_file with a bundle that is not empty and has no
+# path left to the retired issuer, then restart the server. A single
+# certificate cannot be revoked, so use short-lived certificates or a
+# dedicated issuing CA per trust group. Resumed TLS sessions are not checked
+# against the certificate again, so expiry applies to full handshakes only.
+mode = "disabled"
+
+# Path to the PEM file with the CA certificates that client certificates must
+# chain to. Needed unless mode is "disabled".
+ca_file = ""
 
 # QUIC protocol configuration.
 [quic]
@@ -724,6 +749,7 @@ voter_certificate_sha256 = []
 enabled = false
 
 # Replica addresses of running members, tried in order. Use host:port or [IPv6]:port.
+# An admitted node that reaches no voter it knows asks them for the current voters.
 seeds = []
 
 # Id of the admission operation created for this node.
@@ -1590,10 +1616,10 @@ handshake_grace = "10 s"
 # Cap on open client sockets of the node: TCP, TCP-TLS, WebSocket, WSS, HTTP
 # and HTTPS together. Shard 0 closes a connection past the cap at accept, so
 # clients cannot take the file descriptors that storage writes need. QUIC does
-# not count, because its connections share one UDP socket. One shared memory
-# link counts as 15 connections, because the server holds 15 file descriptors
-# for each link. When unset, the cap is half the soft RLIMIT_NOFILE that the
-# server has after it raises the limit at boot. 0 means no cap.
+# not count, because its connections share one UDP socket. Each shared memory
+# link counts as one connection for its wake socket. When unset, the cap is
+# half the soft RLIMIT_NOFILE that the server has after it raises the limit
+# at boot. 0 means no cap.
 #
 # The server always raises the soft RLIMIT_NOFILE to the hard limit at boot
 # (on macOS, to at most 10240), and no setting turns this off. To keep a lower
@@ -1601,11 +1627,18 @@ handshake_grace = "10 s"
 # or with ulimit -Hn.
 #connections_max = 10000
 
-# External authentication callout. When enabled, login attempts for usernames
-# not found in the local user store are forwarded to an external HTTP service.
-# The service maps the caller to a pre-provisioned Iggy username or denies the
-# login. Local users authenticate through the built-in path and never hit the
-# callout.
+# External authentication callout. When enabled, login attempts whose
+# credential is not known locally are forwarded to an external HTTP service:
+# usernames not found in the local user store and non-empty personal access
+# tokens that do not validate locally, each only when 'credential_types' lists
+# its type.
+# Unknown and expired tokens are both forwarded, so callout latency does not
+# tell them apart. An Iggy token that expired or was deleted therefore reaches
+# the service in cleartext, and the service must not accept it. Deactivating a
+# user deletes its tokens, so they are forwarded too. The service maps the
+# caller to a pre-provisioned Iggy username or denies the login. Local users
+# and valid local tokens authenticate through the built-in path and never hit
+# the callout.
 #
 # ── Callout contract ────────────────────────────────────────────────────
 #
@@ -1622,14 +1655,22 @@ handshake_grace = "10 s"
 #     }
 #   }
 #
+# A personal access token login sends this credentials object instead:
+#
+#     "credentials": {
+#       "type":  "personal_access_token",
+#       "token": "<cleartext>"
+#     }
+#
 # transport is one of: tcp, tcp_tls, ws, wss, quic, ipc, http. ipc is the
 # shared memory link of a client on the host of the server. Its
 # client_address is the address that the server saw on the TCP connection
 # of that client, and its connection_id identifies the link.
 #
-# connection_id on TCP/QUIC/WS is the client's persistent connection id
-# (stable across reconnect retries). On HTTP it is a fresh UUIDv7 per
-# login request because each REST call is stateless.
+# connection_id on TCP/QUIC/WS identifies the current connection (stable
+# across retries on the same connection; a reconnect gets a fresh id). On
+# HTTP it is a fresh UUIDv7 per login request because each REST call is
+# stateless.
 #
 # The service must return 2xx JSON. Any non-2xx status is treated as an
 # error (5xx and 429 are retryable; other 4xx are terminal). A 2xx body
@@ -1642,22 +1683,32 @@ handshake_grace = "10 s"
 #     {"decision": "deny", "reason": "<optional reason>"}
 #
 # The mapped username must exist as an active, non-root user. The
-# credential (password) is forwarded so the external service can verify
+# credential (password or token) is forwarded so the external service can verify
 # the requester; use TLS ('url' starting with https://) to protect it.
 #
-# Callouts fire only on the normal-status primary. Backup nodes and
-# nodes in a view change return a retryable error so the SDK reconnects
-# to the primary. The SDK replays logins after transient failures, so
-# the external service must be idempotent. One-time passwords will not
-# survive a replay.
+# Callouts fire only on the metadata primary, once it applied the log it
+# inherited. Other nodes return a retryable error. A client that is not
+# signed in cannot look up the primary, so it replays at the same node:
+# external logins must dial the primary. The SDK replays logins after
+# transient failures, so the external service must be idempotent. One-time
+# passwords will not survive a replay.
 #[external_auth]
 #enabled = false
 #url = "https://auth.example.com/iggy/verify"
 #timeout = "5 s"
-# Per-shard cap on concurrent callouts. Each shard thread gets its own
-# counter, so the external service can see up to shards * this value
-# requests in flight.
+# Per-shard cap on concurrent callouts of each credential type. Each shard
+# thread counts each type apart, so the external service can see up to
+# shards * this value requests in flight per type. With
+# "personal_access_token" forwarded, a flood of random tokens can fill the
+# token cap and delay real external token logins, so rate limit token logins
+# at the network or service boundary.
 #max_concurrent_callouts = 64
+# Credential types forwarded to the service: "username_password" and
+# "personal_access_token". Tokens are opt-in so an existing service never
+# receives a credential type it does not expect. TCP, QUIC and WebSocket
+# carry tokens of at most 255 bytes. HTTP forwards up to 8192 bytes, which
+# most JWT and OAuth tokens need.
+#credential_types = ["username_password"]
 
 # Tiered storage: an object store for the sealed segments of tiered topics and
 # for the messages of geo topics. Without this section, the backend is "none":
@@ -1674,13 +1725,15 @@ handshake_grace = "10 s"
 #backend = "none"
 # The key prefix of this cluster's objects. Two clusters can share a bucket
 # under different prefixes, but never under the same one. The cluster claims
-# its prefix with the object "<prefix>/meta/identity". Replica 0 writes it
-# while it is the caught-up metadata primary and no topic keeps data in the
-# store. While another replica leads metadata, nothing claims the prefix:
-# restart the leader until replica 0 leads. A node uploads and deletes
+# its prefix with the object "<prefix>/meta/identity". The lowest numbered
+# metadata voter that no pending voter change removes writes it while it is
+# the caught-up metadata primary and no topic keeps data in the store. While
+# another voter leads metadata, nothing claims the prefix, and each node logs
+# the voter it waits for. Restart the leader until that voter leads, each time
+# after the cluster reports the leader safe to stop. A node uploads and deletes
 # objects only while it reads that claim back through its own store, which
 # the gauge object_store_identity_verified shows. Give every node the same
-# store and prefix: the check cannot tell two stores apart when replica 0
+# store and prefix: the check cannot tell two stores apart when that voter
 # reaches an empty one and the other nodes reach one that holds an earlier
 # claim of this cluster. At boot the server reads the claim once, and only a
 # missing bucket, rejected credentials or a store that ignores conditional
@@ -1710,8 +1763,11 @@ handshake_grace = "10 s"
 #access_key_id = ""
 #secret_access_key = ""
 # The tuning values below are provisional.
-# The longest wait for one attempt at a store call other than a put, from
-# 1 s to 1 h.
+# The base timeout for one attempt at a store call other than a put, from
+# 1 s to 1 h. On the fs backend, a verified head adds one second per 64 MiB
+# it may scan, rounded up. A combined log and index check budgets both
+# reads and renews its window when it has verified new log bytes. Time
+# queued for a scan counts toward the caller's first window.
 #request_timeout = "30 s"
 # If the store takes no piece of the body of a put that streams from a file,
 # a sealed segment, for this long, or gives no answer for this long after the
@@ -1842,16 +1898,20 @@ handshake_grace = "10 s"
 # longer wait for every producer. Up to 10 s.
 # A geo topic can set its own with the topic option of the same name.
 #fresh_upload_interval = "10 ms"
-# The bytes of messages one partition that stores them in fresh objects may
-# have committed that its primary has not yet rewritten into long-term
-# segments. Past it, the primary slows the sends to that partition and never
-# refuses them: each send waits before it is taken, 10 ms just past the limit
-# and longer the further past it is, up to 250 ms at twice the limit. A
-# producer that waits for each answer then sends less, and the rewrites catch
-# up. Sends to other partitions are not slowed. The next rewrite of a
-# partition past the limit does not wait out its usual interval, only the
-# shortest one, 1 s after its last rewrite. "0" turns the delay off.
-# Otherwise at least 64 MiB, what one long-term segment holds.
+# The bytes of messages one partition of a geo topic may have committed that
+# its primary has not yet rewritten into long-term segments. Past it, the
+# primary slows the sends to that partition: each send waits before it is
+# taken, 10 ms just past the limit and longer the further past it is, up to
+# 250 ms at twice the limit. A producer that waits for each answer then sends
+# less, and the rewrites catch up. Sends to other partitions are not slowed.
+# A `geo` partition is never refused for its backlog. A `geo_tiered` partition
+# keeps those messages only on local disk, so past twice the limit its sends
+# are refused with TransientNotAccepted (58), and so is a delayed send that
+# finds the backlog there when its wait ends, with the sends queued behind it.
+# The next rewrite of a partition past the limit does not wait out its usual
+# interval, only the shortest one, 1 s after its last rewrite. "0" turns the
+# delay and the refusal off. Otherwise at least 64 MiB, what one long-term
+# segment holds.
 #long_term_backlog_limit = "1 GiB"
 # The most bytes of messages one shard holds for sends to geo topics that have
 # not reached their partitions yet: in the open upload window, in the fresh
@@ -2012,12 +2072,7 @@ handshake_grace = "10 s"
 # rewrites every second.
 # A geo topic can set its own with the topic option of the same name.
 #long_term_rewrite_max_interval = "10 s"
-# How often a node stores the positions of the consumer groups of its geo and
-# shadow topics in its bucket, one object per log in which it leads a
-# partition, when they changed. It carries the commits of polls with
-# auto_commit: a group that fails over reads again at most this long, plus the
-# poll interval of the other datacenter.
-# A geo topic can set its own with the topic option of the same name.
+# How often a node publishes changed consumer positions for geo and shadow partitions. After failover, auto_commit can replay the last publish interval plus the peer's poll interval. A full table at either end can block publication or adoption for longer. A crowded partition can also wait for missing peer views up to positions_resume_timeout. A geo topic can override this interval.
 #positions_publish_interval = "1 s"
 # The shortest time between two stores of positions for the offsets that
 # consumer groups store themselves (StoreConsumerOffset). Such a store is
@@ -2032,9 +2087,7 @@ handshake_grace = "10 s"
 # How often a node lists the consumer group positions that each peer stores,
 # and takes the ones that win over its own.
 #positions_poll_interval = "1 s"
-# How long, after a node starts, the group polls of its geo and shadow
-# partitions wait for the positions of every peer.
-# A geo topic can set its own with the topic option of the same name.
+# How long polls and offset reads wait for peer positions at startup. This also bounds the wait for missing peer views before a crowded partition accepts unknown holders. A topic override applies at the next startup for reads and the next pass for a crowded partition.
 #positions_resume_timeout = "10 s"
 # How the link pulls the geo_link topics of the peers in [geo.peers.link], the
 # same for every peer. Each shard reads, with FetchMessages, the partitions of
@@ -2096,13 +2149,22 @@ handshake_grace = "10 s"
 # messages the store proves committed and drops the rest.
 #recover_unproven = true
 # Whether the recovery takes the geo_link topics back while a linked peer
-# gives no answer. Only the shadow topics of the peers hold the messages a
-# geo_link topic committed past its last sealed segment in the store, and any
-# peer may hold the most. With false, the default, the recovery waits: it
-# restores nothing, retries every 5 s and logs why, until every peer answers.
-# With true it takes the longest tail of the peers that answered, or restarts
-# at the end of the store, and the shadows that hold more report
-# "origin_lost_tail". Set it only once those peers cannot come back.
+# gives no answer, or holds a shadow whose copy breaks, so that it gives no
+# tail. Only the shadow topics of the peers hold the messages a geo_link topic
+# committed past its last sealed segment in the store, and any peer may hold
+# the most. With false, the default, the recovery waits: it restores nothing,
+# retries every 5 s and logs why, until every peer answers. A broken copy
+# holds it back only while that copy goes on past the longest whole tail of
+# the other peers, else the recovery takes that tail. After a walk of the
+# store's segments that stopped before a segment the store still lists, a
+# shadow that holds nothing past the segments the walk took counts as no
+# answer too, since its peer may still take the rest from the store.
+# With true it takes the longest tail of the peers that answered whole, or
+# restarts at the end of the store, and the shadows that hold more report
+# "origin_lost_tail". A broken copy gives nothing, so what that peer holds
+# past the cutover is lost. Set it only once those peers cannot come back,
+# their copies cannot be repaired, or, after a walk that stopped early, no
+# peer can take the segment where the walk stopped.
 #recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
@@ -2262,9 +2324,18 @@ handshake_grace = "10 s"
 # no declaration.
 #advertised_address = "broker-1.example.com"
 
-# Free space this node keeps on the disk of its data directory. While less is
-# free, the node refuses new messages for the partitions it leads with a
-# transient error that SDKs retry, and accepts them again once space returns.
+# Free space this node keeps on the disk of its data directory. The node
+# refuses a batch of new messages for a partition it leads when less would be
+# free once the batch is written, so a large batch can be refused while a
+# smaller one still fits. The refusal is FreeSpaceReserveReached (4109), HTTP
+# 507 over HTTP, and the node accepts the batch again once space returns.
+# The partition commits nothing of a refused send, so binary SDK clients send
+# it again to the same node until the request deadline, and then return 4109.
+# HTTP clients send it again only when the 507 carries 4109, because a proxy
+# can answer 507 after the node stored the send. A topic in the geo mode stores
+# the batch in the object store before the node checks the reserve, so an
+# origin recovery with '[geo] recover_unproven' can take back the refused batch
+# and its resend.
 # Retention, segment deletion and consumer offsets keep working, so the node
 # can still free space. Without the reserve a full disk fails a WAL write and
 # stops the node.

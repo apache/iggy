@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader, WireIdentifier};
-use iggy_common::{IggyError, PollingStrategy};
+use iggy_common::{IggyError, IggyExpiry, IggyTimestamp, MaxTopicSize, PollingStrategy};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::shadow::shadow_stream_name;
 use partitions::{PollingArgs, PollingConsumer};
@@ -42,7 +42,7 @@ use server_common::sharding::IggyNamespace;
 use crate::Simulator;
 use crate::bucket::{BucketFaults, ClusterId, SimBucket};
 use crate::client::SimClient;
-use crate::geo::SimGeo;
+use crate::geo::{PositionsPace, SimGeo};
 use crate::packet::PacketSimulatorOptions;
 
 /// The origin names of the clusters, by cluster index.
@@ -78,6 +78,9 @@ pub struct GeoWorldOptions {
     /// `deleted_at` with its own clock, so a skew moves when it retires a
     /// shadow.
     pub clock_skews_micros: [i64; 2],
+    /// How the nodes exchange the positions of consumers, `None` when they
+    /// exchange none.
+    pub positions: Option<PositionsPace>,
     /// The network of each cluster, by cluster index. The world fills in the
     /// node count, the client count and the seed.
     pub networks: [PacketSimulatorOptions; 2],
@@ -99,6 +102,7 @@ impl GeoWorldOptions {
                 .tombstone_grace
                 .get_duration(),
             clock_skews_micros: [0, 0],
+            positions: None,
             networks: [
                 PacketSimulatorOptions::default(),
                 PacketSimulatorOptions::default(),
@@ -193,6 +197,9 @@ impl GeoWorld {
                     if peer != index {
                         geo = geo.with_peer(ORIGINS[peer], bucket.clone());
                     }
+                }
+                if let Some(pace) = options.positions {
+                    geo = geo.with_positions(pace);
                 }
                 sim.set_clock_skew_micros(options.clock_skews_micros[index]);
                 sim.enable_geo(geo);
@@ -538,6 +545,61 @@ impl GeoWorld {
                     .expect("the geo topic is committed")
             })
             .collect()
+    }
+
+    /// Stage the server segment cleaner's four long-term passes on every live
+    /// replica of `cluster` for each partition whose topic keeps a long-term
+    /// log, mirroring `server::segment_cleaner::stage_long_term_passes`.
+    pub fn run_segment_cleaner(&self, cluster: usize) {
+        let sim = self.sim(cluster);
+        let now = IggyTimestamp::from(sim.realtime_micros());
+        for replica in 0..sim.replica_count {
+            if sim.is_crashed(replica) || sim.executor.replica_paused(replica) {
+                continue;
+            }
+            let replica_node = &sim.replicas[usize::from(replica)];
+            let Some(first) = replica_node.shards.first() else {
+                continue;
+            };
+            let targets: Vec<(IggyNamespace, u64, IggyExpiry, Option<u64>)> =
+                first.plane.metadata().mux_stm.streams().read(|inner| {
+                    let mut list = Vec::new();
+                    for (stream_id, stream) in &inner.items {
+                        for (topic_id, topic) in &stream.topics {
+                            if !topic.resolved.runtime.keeps_long_term_log() {
+                                continue;
+                            }
+                            let count = u64::try_from(topic.partitions.len().max(1)).unwrap_or(1);
+                            let max_bytes = match topic.resolved.max_topic_size {
+                                MaxTopicSize::Custom(size) => Some(size.as_bytes_u64() / count),
+                                MaxTopicSize::ServerDefault | MaxTopicSize::Unlimited => None,
+                            };
+                            for partition in &topic.partitions {
+                                list.push((
+                                    IggyNamespace::new(stream_id, topic_id, partition.id),
+                                    partition.created_revision,
+                                    topic.resolved.message_expiry,
+                                    max_bytes,
+                                ));
+                            }
+                        }
+                    }
+                    list
+                });
+            for (namespace, created_revision, message_expiry, max_bytes) in targets {
+                let shard = replica_node.partition_shard(namespace);
+                shard.request_rewrite_segments(namespace, created_revision);
+                shard.request_retain_long_term(
+                    namespace,
+                    created_revision,
+                    now,
+                    message_expiry,
+                    max_bytes,
+                );
+                shard.request_publish_manifest(namespace, created_revision, now);
+                shard.request_delete_objects(namespace, created_revision, now, None);
+            }
+        }
     }
 
     fn verify_peers(&mut self) {

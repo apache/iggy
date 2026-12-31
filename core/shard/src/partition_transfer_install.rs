@@ -27,6 +27,8 @@ use super::{
 use crate::metadata_transfer::StateChunkRequest;
 use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
+#[cfg(feature = "simulator")]
+use crate::transfer_history::InstallResult;
 use consensus::{
     ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
     StateTransferStage,
@@ -63,9 +65,7 @@ where
         &self,
         partition: &mut IggyPartition<B, SB>,
         peer: u8,
-    ) where
-        B: MessageBus,
-    {
+    ) {
         if self.shutting_down.get() || partition.is_shutting_down() {
             return;
         }
@@ -114,6 +114,7 @@ where
             partitions.try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX)
         };
         let Some(slot) = slot else {
+            let consensus = partition.consensus();
             if partition
                 .transfer_rearm
                 .is_none_or(|pending| pending.peer != peer)
@@ -125,13 +126,10 @@ where
                 };
                 partition.schedule_transfer_rearm(peer, delay);
             } else if !partition.requires_state_transfer()
-                && partition.consensus().state_transfer_stage()
-                    == StateTransferStage::AwaitingTarget
+                && consensus.state_transfer_stage() == StateTransferStage::AwaitingTarget
             {
                 // Live prepares can still fill the gap while this retry keeps its turn.
-                partition
-                    .consensus()
-                    .set_state_transfer_stage(StateTransferStage::Idle);
+                consensus.set_state_transfer_stage(StateTransferStage::Idle);
             }
             self.note_transfer_slot_deferral(partition);
             return;
@@ -139,16 +137,25 @@ where
         if partition.consensus().state_transfer_stage() == StateTransferStage::Idle {
             partition.consensus().begin_state_transfer_await();
         }
+        #[cfg(not(feature = "simulator"))]
+        let nonce = iggy_common::random_id::get_uuid();
+        #[cfg(feature = "simulator")]
+        let nonce = self
+            .transfer_history
+            .get()
+            .map_or_else(iggy_common::random_id::get_uuid, |history| {
+                history.start(partition, peer)
+            });
         partition.transfer_rearm = None;
         partition.set_repair(None);
         partition.restart_repair_budget();
-        let nonce = iggy_common::random_id::get_uuid();
         partition.set_transfer(Some(partitions::state_transfer::PartitionTransferSession {
             nonce,
             peer,
             commit_op: 0,
             artifacts: Vec::new(),
             target_accepted: false,
+            hash_seals: false,
             idle_ticks: 0,
             spill: None,
             scan: None,
@@ -194,6 +201,10 @@ where
             .saturating_add(partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX);
         if session.reserve_missing(buffer_limit) {
             return true;
+        }
+        #[cfg(feature = "simulator")]
+        if let Some(history) = self.transfer_history.get() {
+            history.record_staging_refusal(session.staging_bytes());
         }
         let peer = session.peer;
         tracing::info!(
@@ -628,14 +639,16 @@ where
         ) {
             return;
         }
-        if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
-            return;
-        }
+        // Ahead of the deferral, which cancels a planned primary transfer: a
+        // descriptor of no session changes nothing.
         let session_matches = partition
             .transfer()
             .is_some_and(|session| session.nonce == header.nonce);
         if !session_matches {
+            return;
+        }
+        if partition.history_is_busy() {
+            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
             return;
         }
         // Offers only: a refusal is sent by whoever was asked, primary or not,
@@ -672,6 +685,9 @@ where
             return;
         };
         session.target_accepted = true;
+        session.hash_seals = entries
+            .iter()
+            .any(|entry| entry.kind == consensus::artifact_kind::SEGMENT_CHAIN);
         session.commit_op = header.commit_op;
         session.scan = Some(scan);
         // No reservation here: the manifest's total is bounded only by
@@ -695,6 +711,10 @@ where
             })
             .collect();
         session.idle_ticks = 0;
+        #[cfg(feature = "simulator")]
+        if let Some(mut record) = self.transfer_record(partition) {
+            record.accepted_target = Some(header.commit_op);
+        }
         let consensus = partition.consensus();
         if consensus.state_transfer_stage() == consensus::StateTransferStage::AwaitingTarget {
             consensus.set_state_transfer_stage(consensus::StateTransferStage::Fetching);
@@ -932,6 +952,10 @@ where
             }
             session.idle_ticks = 0;
             session.pulled_len += payload.len() as u64;
+            #[cfg(feature = "simulator")]
+            if let Some(mut record) = self.transfer_record(partition) {
+                record.fetched_bytes += payload.len() as u64;
+            }
             self.metrics
                 .record_partition_state_chunk_received(payload.len() as u64);
         }
@@ -950,7 +974,7 @@ where
         let planes = self.plane.inner();
         let config = planes.1.0.config().clone();
         let target_namespace = IggyNamespace::from_raw(namespace);
-        let Some(partition) = planes.1.0.get_mut_by_ns(&target_namespace) else {
+        let Some(partition) = planes.1.0.get_mut_with_remote(&target_namespace) else {
             return;
         };
         if self.shutting_down.get() || partition.is_shutting_down() {
@@ -1073,6 +1097,10 @@ where
                         .slot
                         .staged(meta.size.saturating_add(meta.index_size));
                     session.artifacts[index] = TransferArtifact::Staged(meta);
+                    #[cfg(feature = "simulator")]
+                    if let Some(mut record) = self.transfer_record(partition) {
+                        record.spilled(seeded);
+                    }
                 }
                 true
             }
@@ -1150,6 +1178,13 @@ where
         partition
             .consensus()
             .set_state_transfer_stage(consensus::StateTransferStage::Installing);
+        #[cfg(feature = "simulator")]
+        if let Some(history) = self.transfer_history.get()
+            && let Some(mut record) =
+                history.record(namespace, partition.consensus().node_id(), session.nonce)
+        {
+            record.install = Some(InstallResult::Installing);
+        }
         let outcome = if partition.has_io_dispatcher() {
             match partition.queue_state_transfer_install_with_chain(
                 commit_op,
@@ -1270,9 +1305,13 @@ where
         let Some(partition) = partitions.get_mut_by_ns(&IggyNamespace::from_raw(namespace)) else {
             return;
         };
-        partition
-            .consensus()
-            .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        let consensus = partition.consensus();
+        consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        #[cfg(feature = "simulator")]
+        if let Some(history) = self.transfer_history.get() {
+            let applied_op = outcome.is_ok().then(|| consensus.commit_min());
+            history.finish(consensus, peer, applied_op);
+        }
         match outcome {
             Ok(outcome) => {
                 // The installed chain can start below the committed delete
@@ -1527,12 +1566,17 @@ where
                 consensus.members(),
             )
         };
-        if let Some((nonce, peer, artifact, offset, len)) = request {
+        if let Some((nonce, peer, artifact, offset, len)) = request
+            && let Some(node) = consensus_ids.2.node(peer)
+        {
+            #[cfg(feature = "simulator")]
+            if let Some(mut record) = self.transfer_record(partition) {
+                record.request(artifact, offset, len);
+            }
             self.send_request_state_chunk(StateChunkRequest {
                 cluster: consensus_ids.0,
                 self_id: consensus_ids.1,
-                members: consensus_ids.2,
-                target: peer,
+                node,
                 nonce,
                 namespace,
                 partition_incarnation: partition.created_revision(),

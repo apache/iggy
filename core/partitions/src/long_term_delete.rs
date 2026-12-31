@@ -295,7 +295,7 @@ impl DeadObjects {
     /// How many objects are queued, with a manifest that leaves them out
     /// or without one.
     #[must_use]
-    pub fn queued(&self) -> usize {
+    pub const fn queued(&self) -> usize {
         self.unpublished.len() + self.waiting.len()
     }
 }
@@ -342,7 +342,7 @@ impl LongTermDeletes {
     }
 
     /// Forget what waits and cancel the job in flight.
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Self {
             jobs: self.jobs,
             ..Self::default()

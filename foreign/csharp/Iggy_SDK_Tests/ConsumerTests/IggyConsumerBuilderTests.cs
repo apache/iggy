@@ -55,6 +55,17 @@ public class IggyConsumerBuilderTests
     }
 
     [Fact]
+    public void Build_WithNumericConsumerGroupIdWithoutName_ThrowsEvenWhenAutoCreateIsDisabled()
+    {
+        var builder = IggyConsumerBuilder.Create(new Mock<IIggyClient>().Object, StreamId, TopicId, Consumer.Group(1));
+        builder.Config.CreateConsumerGroupIfNotExists = false;
+
+        var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        Assert.Contains("ConsumerGroupName", error.Message);
+    }
+
+    [Fact]
     public void Build_WithDefaultSocketBufferSizes_CreatesTheClient()
     {
         var builder = IggyConsumerBuilder
@@ -81,6 +92,36 @@ public class IggyConsumerBuilderTests
                 receiveBufferSize: receiveBufferSize, sendBufferSize: sendBufferSize);
 
         Assert.Throws<InvalidOperationException>(() => builder.Build());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t\n")]
+    public void Build_WithAnEmptyOrBlankClientRack_Throws(string clientRack)
+    {
+        var builder = IggyConsumerBuilder
+            .Create(StreamId, TopicId, Consumer.New(1))
+            .WithPartitions(1)
+            .WithConnection(Protocol.Tcp, "127.0.0.1:8090", "user", "pass")
+            .WithClientRack(clientRack);
+
+        var error = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        Assert.Contains("ClientRack", error.Message);
+    }
+
+    [Fact]
+    public void Build_WithAClientRack_CreatesTheClientInTheRack()
+    {
+        var builder = IggyConsumerBuilder
+            .Create(StreamId, TopicId, Consumer.New(1))
+            .WithPartitions(1)
+            .WithConnection(Protocol.Tcp, "127.0.0.1:8090", "user", "pass")
+            .WithClientRack("zone-a");
+
+        Assert.Equal("zone-a", builder.Config.ClientRack);
+        Assert.NotNull(builder.Build());
     }
 
     [Fact]

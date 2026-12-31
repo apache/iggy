@@ -563,7 +563,10 @@ impl PeerLink {
             if let Some(Err(error)) = &roster {
                 visit(target, Err(error.clone()));
             } else {
-                visit(target, self.lookup_route(&key, deadline, &refreshed).await);
+                visit(
+                    target,
+                    self.lookup_route(&key, None, deadline, &refreshed).await,
+                );
             }
         }
     }
@@ -604,7 +607,9 @@ impl PeerLink {
                     topic_id: request.topic_id.clone(),
                     partition_id: target.partition_id,
                 };
-                let route = self.lookup_route(&key, deadline, &refreshed).await;
+                let route = self
+                    .lookup_route(&key, target.incarnation, deadline, &refreshed)
+                    .await;
                 if let Ok(resolved) = &route
                     && self.replica_node(resolved.primary_replica).is_none()
                 {
@@ -887,7 +892,9 @@ impl PeerLink {
     ) -> Result<Payload, LinkError> {
         let refreshed = Mutex::new(RosterRefresh::for_batch(self.inner.nodes_known.get()));
         self.ensure_nodes(deadline).await?;
-        let route = self.lookup_route(&target.key, deadline, &refreshed).await?;
+        let route = self
+            .lookup_route(&target.key, target.incarnation, deadline, &refreshed)
+            .await?;
         let replica = route.primary_replica;
         if *refreshed.lock().await == RosterRefresh::Available
             && self.replica_node(replica).is_none()
@@ -934,16 +941,25 @@ impl PeerLink {
         }
         self.ensure_nodes(deadline).await?;
         let refreshed = Mutex::new(RosterRefresh::Available);
-        self.lookup_route(key, deadline, &refreshed).await
+        self.lookup_route(key, None, deadline, &refreshed).await
     }
 
+    /// The route of `key`, from the cache or from the nodes in the order of
+    /// [`Self::route_candidates`]. With `incarnation`, a route of another
+    /// history is passed over while a later node may name that one, since a
+    /// node whose metadata lags the create of a recreated topic names the
+    /// old one. When no node names it, the first route of another history is
+    /// taken, so the request goes out and the peer fences it.
     async fn lookup_route(
         &self,
         key: &PartitionKey,
+        incarnation: Option<u64>,
         deadline: Instant,
         refreshed: &Mutex<RosterRefresh>,
     ) -> Result<PartitionRoute, LinkError> {
-        if let Some(route) = self.cached_route(key) {
+        let names_history =
+            |route: &PartitionRoute| incarnation.is_none_or(|named| named == route.incarnation);
+        if let Some(route) = self.cached_route(key).filter(names_history) {
             return Ok(route);
         }
         let request = GetPartitionRouteRequest {
@@ -961,6 +977,7 @@ impl PeerLink {
         // No node named a primary that the link can use: the route settles.
         let mut last = LinkError::NotPrimary;
         let mut unconfirmed_miss = false;
+        let mut other_histories = Vec::new();
         for node in candidates {
             let connection = match self.connection(&node).await {
                 Ok(connection) => connection,
@@ -997,20 +1014,16 @@ impl PeerLink {
                     } else {
                         PartitionEpochRouteResponse::decode_from(payload.bytes())?.into()
                     };
-                    let session = self.inner.session.borrow();
                     // Zero is the answer of a node that does not serve the
                     // partition yet.
-                    if route.incarnation != 0
-                        && session.fence() == fence
-                        && source == node.replica_id.get()
-                        && route.metadata_op >= session.metadata_watermark()
-                        && let Some(merged) =
-                            self.inner
-                                .routes
-                                .borrow_mut()
-                                .merge(key, fence, route, confirmation)
-                    {
-                        return Ok(merged);
+                    if route.incarnation != 0 && source == node.replica_id.get() {
+                        if !names_history(&route) {
+                            other_histories.push((fence, route, confirmation));
+                        } else if let Some(merged) =
+                            self.merge_route(key, fence, route, confirmation)
+                        {
+                            return Ok(merged);
+                        }
                     }
                 }
                 // A backup can miss a new topic, so only the node with the
@@ -1038,6 +1051,25 @@ impl PeerLink {
                 Err(error) => last = error,
             }
         }
+        self.settle_lookup(key, other_histories, unconfirmed_miss, last)
+    }
+
+    /// How a lookup ends that no node answered with a route of the history
+    /// it names: with the first of `other_histories`, the answers of another
+    /// history each with its session fence and confirmation, that the cache
+    /// takes, else with `last`.
+    fn settle_lookup(
+        &self,
+        key: &PartitionKey,
+        other_histories: Vec<(u64, PartitionRoute, Option<u64>)>,
+        unconfirmed_miss: bool,
+        last: LinkError,
+    ) -> Result<PartitionRoute, LinkError> {
+        for (fence, route, confirmation) in other_histories {
+            if let Some(merged) = self.merge_route(key, fence, route, confirmation) {
+                return Ok(merged);
+            }
+        }
         if !unconfirmed_miss
             && matches!(
                 last,
@@ -1047,6 +1079,26 @@ impl PeerLink {
             self.inner.nodes_known.set(false);
         }
         Err(last)
+    }
+
+    /// Merge the route a node answered in the session `fence`, while that
+    /// session lasts and the answer is not older than the newest metadata
+    /// reply the link has seen. `None` when the cache does not take it.
+    fn merge_route(
+        &self,
+        key: &PartitionKey,
+        fence: u64,
+        route: PartitionRoute,
+        confirmation: Option<u64>,
+    ) -> Option<PartitionRoute> {
+        let session = self.inner.session.borrow();
+        if session.fence() != fence || route.metadata_op < session.metadata_watermark() {
+            return None;
+        }
+        self.inner
+            .routes
+            .borrow_mut()
+            .merge(key, fence, route, confirmation)
     }
 
     async fn refresh_once(
@@ -1383,9 +1435,8 @@ impl PeerLink {
             | LinkError::Transient(IggyError::TransientNotAccepted) => {
                 routes.failed(key, fence, replica);
             }
-            LinkError::Fenced | LinkError::Rejected(IggyError::EpochRoutesRequired) => {
-                routes.invalidate(key, fence);
-            }
+            LinkError::Fenced => routes.fenced(key, fence, replica),
+            LinkError::Rejected(IggyError::EpochRoutesRequired) => routes.invalidate(key, fence),
             LinkError::Transient(_)
             | LinkError::NotCommitted
             | LinkError::NotRead

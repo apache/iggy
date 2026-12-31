@@ -54,6 +54,12 @@ use kafka_protocol::messages::incremental_alter_configs_request::{
     AlterConfigsResource, AlterableConfig,
 };
 use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
+use kafka_protocol::messages::offset_commit_request::{
+    OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+};
+use kafka_protocol::messages::offset_delete_request::{
+    OffsetDeleteRequestPartition, OffsetDeleteRequestTopic,
+};
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
@@ -61,7 +67,8 @@ use kafka_protocol::messages::{
     CreateTopicsResponse, DeleteTopicsRequest, DeleteTopicsResponse, DescribeConfigsRequest,
     DescribeConfigsResponse, DescribeLogDirsRequest, DescribeLogDirsResponse, GroupId,
     IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, ListOffsetsRequest,
-    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetFetchRequest,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetCommitRequest,
+    OffsetCommitResponse, OffsetDeleteRequest, OffsetDeleteResponse, OffsetFetchRequest,
     OffsetFetchResponse, ProduceRequest, ProduceResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
@@ -78,7 +85,8 @@ use iggy_gateway_kafka::bridge::{MAX_GEO_KAFKA_TOPIC_NAME_LEN, TopicMapping, Top
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS, API_KEY_DELETE_TOPICS,
     API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_LOG_DIRS, API_KEY_INCREMENTAL_ALTER_CONFIGS,
-    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_FETCH, API_KEY_PRODUCE,
+    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
+    API_KEY_OFFSET_FETCH, API_KEY_PRODUCE, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
     ERROR_INVALID_CONFIG, ERROR_INVALID_PARTITIONS, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
     ERROR_POLICY_VIOLATION, ERROR_TOPIC_ALREADY_EXISTS,
 };
@@ -806,6 +814,105 @@ async fn given_a_geo_topic_of_another_datacenter_should_list_its_shadow_as_the_o
         Some(5),
         "no refused write reached the shadow"
     );
+
+    dcs.stop().await;
+}
+
+async fn commit_offset(gateway: SocketAddr, group: &str, topic: &str, offset: i64) -> i16 {
+    let request = OffsetCommitRequest::default()
+        .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+        .with_generation_id_or_member_epoch(-1)
+        .with_topics(vec![
+            OffsetCommitRequestTopic::default()
+                .with_name(name(topic))
+                .with_partitions(vec![
+                    OffsetCommitRequestPartition::default()
+                        .with_partition_index(0)
+                        .with_committed_offset(offset),
+                ]),
+        ]);
+    let response: OffsetCommitResponse = call(gateway, API_KEY_OFFSET_COMMIT, 8, &request).await;
+    response.topics[0].partitions[0].error_code
+}
+
+async fn delete_offset(gateway: SocketAddr, group: &str, topic: &str) -> Result<i16, i16> {
+    let request = OffsetDeleteRequest::default()
+        .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+        .with_topics(vec![
+            OffsetDeleteRequestTopic::default()
+                .with_name(name(topic))
+                .with_partitions(vec![
+                    OffsetDeleteRequestPartition::default().with_partition_index(0),
+                ]),
+        ]);
+    let response: OffsetDeleteResponse = call(gateway, API_KEY_OFFSET_DELETE, 0, &request).await;
+    if response.error_code != ERROR_NONE {
+        return Err(response.error_code);
+    }
+    let partition_code = response
+        .topics
+        .iter()
+        .find(|response_topic| response_topic.name == name(topic))
+        .and_then(|response_topic| {
+            response_topic
+                .partitions
+                .iter()
+                .find(|partition| partition.partition_index == 0)
+        })
+        .expect("OffsetDelete must return the requested topic and partition")
+        .error_code;
+    Ok(partition_code)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_a_group_committed_in_one_datacenter_when_offset_deleted_in_the_other_should_fetch_minus_one_in_both()
+ {
+    let dcs = Datacenters::start().await;
+    create_geo_topic(dcs.a.addr(), TOPIC, 1).await;
+    let (code, _, _) = produce(dcs.a.addr(), TOPIC, &["a0", "a1", "a2", "a3", "a4"]).await;
+    assert_eq!(code, ERROR_NONE);
+
+    eventually(SETTLE, "dc-b serves the shadow of dc-a's topic", || async {
+        (end_offset(dcs.b.addr(), SHADOW_OF_A).await == Some(5)).then_some(())
+    })
+    .await;
+
+    assert_eq!(
+        commit_offset(dcs.a.addr(), GROUP, TOPIC, 3).await,
+        ERROR_NONE
+    );
+    eventually(
+        SETTLE,
+        "dc-b adopts the group's committed offset without a local Iggy group",
+        || async { (committed(dcs.b.addr(), GROUP, &[SHADOW_OF_A]).await == [3]).then_some(()) },
+    )
+    .await;
+
+    // Delete the adopted offset in dc-b, retrying coordinator load while the
+    // newly created local group binds to the adopted entry.
+    eventually(SETTLE, "OffsetDelete succeeds in dc-b", || async {
+        match delete_offset(dcs.b.addr(), GROUP, SHADOW_OF_A).await {
+            Ok(ERROR_NONE) => Some(()),
+            Ok(ERROR_COORDINATOR_LOAD_IN_PROGRESS) | Err(ERROR_COORDINATOR_LOAD_IN_PROGRESS) => {
+                None
+            }
+            other => panic!("unexpected OffsetDelete result in dc-b: {other:?}"),
+        }
+    })
+    .await;
+
+    assert_eq!(
+        committed(dcs.b.addr(), GROUP, &[SHADOW_OF_A]).await,
+        [-1],
+        "OffsetFetch in dc-b must return -1 after OffsetDelete"
+    );
+    eventually(
+        SETTLE,
+        "dc-a adopts the reset so OffsetFetch returns -1 there too",
+        || async { (committed(dcs.a.addr(), GROUP, &[TOPIC]).await == [-1]).then_some(()) },
+    )
+    .await;
 
     dcs.stop().await;
 }

@@ -175,6 +175,46 @@ class AsyncIggyTcpClientSessionRulesTest {
         }
     }
 
+    @ParameterizedTest(name = "refusalCode={0}")
+    @ValueSource(ints = {58, 88})
+    void shouldFailWith40InsteadOfNotRetainedWhenCallerLogsOutDuringRetryPause(int refusalCode) throws Exception {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            CompletableFuture<Void> refusalSent = new CompletableFuture<>();
+            var server = serve(socket, request -> {
+                if (request.operation() == VsrOperation.REGISTER) {
+                    return Response.success(VsrOperation.REGISTER, registerBody(FIRST_SESSION));
+                }
+                if (request.operation() == VsrOperation.LOGOUT) {
+                    return Response.success(VsrOperation.LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                if (request.operation() == VsrOperation.DELETE_STREAM) {
+                    refusalSent.complete(null);
+                    return Response.error(VsrOperation.DELETE_STREAM, refusalCode);
+                }
+                return metadata(socket, request);
+            });
+            AsyncIggyTcpClient client = client(socket);
+            try {
+                client.connect().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.users().login("alice", "alice-password").get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                var write = client.sendBinaryRequest(DELETE_STREAM_CODE, DELETE_STREAM_BODY);
+                refusalSent.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.users().logout().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                assertThatThrownBy(() -> write.get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                        .cause()
+                        .isInstanceOfSatisfying(
+                                IggyServerException.class,
+                                error -> assertThat(error.getRawErrorCode())
+                                        .isEqualTo(IggyErrorCode.UNAUTHENTICATED.getCode()));
+            } finally {
+                client.close().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            assertThat(server).isNotCompletedExceptionally();
+        }
+    }
+
     /**
      * The caller signs in as another user while signed in. The sign-in ends the lineage once, as it begins, and the
      * reply to the logout that it sends first keeps that lineage. So a wait for a session in that lineage lasts until
@@ -1055,6 +1095,133 @@ class AsyncIggyTcpClientSessionRulesTest {
                 client.sendBinaryRequest(GET_STATS_CODE, new byte[0]).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
                 assertThat(reads).hasValue(1);
             } finally {
+                client.close().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+            assertThat(server).isNotCompletedExceptionally();
+        }
+    }
+
+    @Test
+    void shouldNotRememberLoginOrReRegisterWhenLogoutCompletesWhileLoginWaitsForMetadata() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket followerSocket = new ServerSocket(0, 4, loopback);
+                ServerSocket leaderSocket = new ServerSocket(0, 4, loopback)) {
+            int followerPort = followerSocket.getLocalPort();
+            int leaderPort = leaderSocket.getLocalPort();
+            AtomicInteger registers = new AtomicInteger();
+            CompletableFuture<Void> releaseLeaderBind = new CompletableFuture<>();
+            AtomicInteger heartbeats = new AtomicInteger();
+            MockNode follower = MockNode.serve(followerSocket, request -> {
+                if (request.commandCode() == CommandCode.System.PING.getValue()) {
+                    heartbeats.incrementAndGet();
+                }
+                if (request.operation() == VsrOperation.REGISTER) {
+                    return Response.success(
+                            VsrOperation.REGISTER, registerBody(FIRST_SESSION + registers.getAndIncrement()));
+                }
+                if (request.operation() == VsrOperation.LOGOUT) {
+                    return Response.success(VsrOperation.LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                if (request.commandCode() == CommandCode.System.GET_CLUSTER_METADATA.getValue()) {
+                    return Response.success(
+                            VsrOperation.NON_REPLICATED,
+                            AsyncIggyTcpClientTransientFailoverTest.clusterMetadata(
+                                    followerPort, leaderPort, leaderPort));
+                }
+                return Response.success(VsrOperation.NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+            });
+            MockNode leader = MockNode.serve(leaderSocket, request -> {
+                if (request.commandCode() == CommandCode.System.PING.getValue()) {
+                    heartbeats.incrementAndGet();
+                }
+                if (request.operation() == VsrOperation.REGISTER) {
+                    return Response.success(
+                            VsrOperation.REGISTER, registerBody(FIRST_SESSION + registers.getAndIncrement()));
+                }
+                if (request.commandCode() == CommandCode.System.GET_CLUSTER_METADATA.getValue()) {
+                    return Response.success(
+                            VsrOperation.NON_REPLICATED,
+                            AsyncIggyTcpClientTransientFailoverTest.clusterMetadata(
+                                    followerPort, leaderPort, leaderPort));
+                }
+                return Response.success(VsrOperation.NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+            });
+            leader.bindingHold = releaseLeaderBind;
+            AsyncIggyTcpClient client = AsyncIggyTcpClient.builder()
+                    .host(loopback.getHostAddress())
+                    .port(followerPort)
+                    .requestTimeout(Duration.ofSeconds(TIMEOUT_SECONDS))
+                    .heartbeatInterval(Duration.ofMillis(80))
+                    .shutdownQuietPeriod(Duration.ZERO)
+                    .build();
+            try {
+                client.connect().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                var login = client.users().login("alice", "alice-password");
+                AsyncIggyTcpClientEventLoopGroupTest.await(
+                        () -> leader.bindings.get() > 0, "leader bind during login settlement", Duration.ofSeconds(3));
+
+                // Logout completes on follower while login is still settling on leader.
+                client.users().logout().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                releaseLeaderBind.complete(null);
+                login.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                int before = heartbeats.get();
+                await(() -> heartbeats.get() >= before + 2, "heartbeats after logout", Duration.ofSeconds(3));
+                assertThat(client.hasRememberedLogin()).isFalse();
+                assertThat(registers).as("no Register after logout").hasValue(1);
+                assertSignedOut(client);
+            } finally {
+                releaseLeaderBind.complete(null);
+                client.close().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                follower.close();
+                leader.close();
+            }
+        }
+    }
+
+    @Test
+    void shouldSucceedWhenLoginStartsWhileLogoutIsInFlight() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
+            AtomicInteger registers = new AtomicInteger();
+            CompletableFuture<Void> firstLogoutArrived = new CompletableFuture<>();
+            CompletableFuture<Void> releaseFirstLogout = new CompletableFuture<>();
+            AtomicInteger logouts = new AtomicInteger();
+            var server = serve(socket, 2, request -> {
+                if (request.operation() == VsrOperation.REGISTER) {
+                    return Response.success(
+                            VsrOperation.REGISTER, registerBody(FIRST_SESSION + registers.getAndIncrement()));
+                }
+                if (request.operation() == VsrOperation.LOGOUT) {
+                    if (logouts.incrementAndGet() == 1) {
+                        firstLogoutArrived.complete(null);
+                        releaseFirstLogout.join();
+                    }
+                    return Response.success(VsrOperation.LOGOUT, Unpooled.EMPTY_BUFFER);
+                }
+                if (request.commandCode() == GET_STATS_CODE) {
+                    return Response.success(VsrOperation.NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+                }
+                return metadata(socket, request);
+            });
+            AsyncIggyTcpClient client = client(socket);
+            try {
+                client.connect().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                client.users().login("alice", "alice-password").get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                var logout = client.users().logout();
+                firstLogoutArrived.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+                // Start Bob's login before the server answers Alice's logout.
+                var login = client.users().login("bob", "bob-password");
+                assertThat(login).isNotDone();
+                releaseFirstLogout.complete(null);
+
+                logout.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                login.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                assertThat(registers).hasValue(2);
+                client.sendBinaryRequest(GET_STATS_CODE, new byte[0]).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } finally {
+                releaseFirstLogout.complete(null);
                 client.close().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             }
             assertThat(server).isNotCompletedExceptionally();

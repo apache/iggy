@@ -87,7 +87,7 @@ class AsyncTcpConnectionConcurrencyTest {
     void shouldFailTheResponseFutureWhenTheDecoderThrowsAnError() {
         var frame = Unpooled.buffer().writeByte(1);
         var failure = new OutOfMemoryError("Cannot allocate the response");
-        var result = AsyncTcpConnection.mapResponse(CompletableFuture.completedFuture(frame), response -> {
+        var result = TcpConnectionSupport.mapResponse(CompletableFuture.completedFuture(frame), response -> {
             response.release();
             throw failure;
         });

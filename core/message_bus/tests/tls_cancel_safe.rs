@@ -15,26 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Counterpart to `cancel_unsafe.rs` for the TCP-TLS plane.
+//! Counterpart to `cancel_unsafe.rs` for TLS streams.
 //!
 //! ## Why this test must never be deleted
 //!
-//! `core/message_bus/src/transports/tcp_tls.rs` `select!`s a single
-//! `tls.read` future against the bus shutdown token and the framing
-//! reserve step. The pump is only sound because
-//! `compio_tls::TlsStream::read` resolves through `futures-rustls`'s
-//! `Stream::poll_read`. On a poll that returns `Pending`, that adapter
-//! registers wakers and returns without copying bytes into the
-//! caller-supplied buffer. A `Pending`-state cancel therefore leaves
-//! the underlying TLS session intact: the next `tls.read` on the same
-//! stream observes whatever ciphertext subsequently arrives, fully
-//! decrypts it, and delivers the plaintext.
+//! `ws::run_pump` in `core/message_bus/src/transports/ws.rs` drives WS and
+//! WSS. It `select!`s `ws.read()`, which reads the TLS stream under WSS,
+//! against the bus shutdown token and the outbound mailbox. The pump is
+//! only sound under WSS because that read ends in the `Stream::poll_read`
+//! of `futures-rustls`, as does the `compio_tls::TlsStream::read` of this
+//! test. On a poll that returns `Pending`, that adapter registers wakers
+//! and returns without copying bytes into the caller-supplied buffer, so
+//! a `Pending`-state cancel leaves the underlying TLS session intact: the
+//! next `tls.read` on the same stream observes whatever ciphertext
+//! subsequently arrives, fully decrypts it, and delivers the plaintext.
 //!
 //! That property is library-version-sensitive. This test pins it in
 //! CI: if a `compio` / `futures-rustls` bump introduces a code path
 //! where a cancelled-while-Pending `tls.read` poisons the stream
 //! (state corrupted, bytes silently dropped, future bytes misdecoded),
-//! the assertion below trips and the `tcp_tls` pump must be re-audited
+//! the assertion below trips and `ws::run_pump` must be re-audited
 //! before the bump is merged.
 //!
 //! Mechanics, mirroring the pump's `select!`-over-`read` shape:
@@ -154,15 +154,15 @@ async fn tls_read_pending_cancel_does_not_poison_stream() {
     let phase2_inner = phase2.expect(
         "phase 2 timed out: TLS read hung after a Pending-state cancel. \
          compio_tls / futures-rustls cancel semantics changed; re-audit the \
-         tcp_tls pump's `select!`-over-read invariant before relaxing the \
-         exact-pin on `compio` in the workspace Cargo.toml.",
+         `select!`-over-read invariant of `ws::run_pump` before merging the \
+         `compio` / `futures-rustls` bump.",
     );
     let (read_res, buf) = (phase2_inner.0, phase2_inner.1);
     let n_read = read_res.expect(
         "phase 2 returned an error: TLS session was poisoned by the Pending-state \
          cancel. compio_tls / futures-rustls cancel semantics changed; re-audit \
-         the tcp_tls pump's `select!`-over-read invariant before relaxing the \
-         exact-pin on `compio` in the workspace Cargo.toml.",
+         the `select!`-over-read invariant of `ws::run_pump` before merging the \
+         `compio` / `futures-rustls` bump.",
     );
     assert_eq!(
         n_read, N,
@@ -171,7 +171,7 @@ async fn tls_read_pending_cancel_does_not_poison_stream() {
     assert!(
         buf.as_slice()[..N].iter().all(|&b| b == b'A'),
         "phase 2 plaintext misdecoded; expected {N} 'A' bytes, got {:?}",
-        &buf.as_slice()[..N.min(buf.as_slice().len())]
+        &buf[..N.min(buf.len())]
     );
 
     let _ = sender.await;

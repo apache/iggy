@@ -15,27 +15,36 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::KEEP_NOTHING;
+use super::eviction::{
+    KEEP_NOTHING, chain_records, evict, reboot, reboot_at, reboot_with, store_for_eviction,
+    tiered_partition_on_disk,
+};
 use super::floor_eviction::apply;
+use super::linked_append::hand_over;
+use super::migration_import::{client_send, commit_all, fence_import, import_partition};
 use super::remote_poll::{attach, layout, polled_all};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::state_transfer::ChunkHasher;
-use crate::tiered_floor::AdvanceTieredFloor;
+use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, AdvanceTieredFloor};
 use crate::{
-    ExecutorUploader, LocalEnvelope, SegmentLocation, SegmentUpload, SegmentUploader, UploadDemand,
-    UploadError, UploadPace, upload_segment,
+    Divergence, ExecutorUploader, LinkedGap, LocalEnvelope, SegmentLocation, SegmentUpload,
+    SegmentUploader, StoredSegment, UploadDemand, UploadError, UploadPace, upload_segment,
 };
 use futures::future::LocalBoxFuture;
+use iggy_binary_protocol::batch::BatchHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
-    InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutOptions,
-    PutOutcome, SegmentKey, SegmentMetadata, SegmentObject, TierJobCancelled,
+    FsStore, InlineTierExecutor, MemoryStore, ObjectStore, ObjectStoreError, PutBody, PutMode,
+    PutOptions, PutOutcome, RecordingStore, SegmentKey, SegmentMetadata, SegmentObject, StoreCall,
+    TierJobCancelled, UserMetadata,
 };
 use server_common::disk_io::{BLOCK_SIZE, DataFile, DiskIo, direct_test_supported};
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
+
+mod local_index;
 
 fn key(start_offset: u64, object: SegmentObject) -> String {
     layout().segment_key(&SegmentKey {
@@ -54,14 +63,14 @@ async fn object(store: &MemoryStore, key: &str) -> Vec<u8> {
         .to_vec()
 }
 
-async fn put(store: &MemoryStore, key: &str, bytes: Vec<u8>) {
+async fn put(store: &impl ObjectStore, key: &str, bytes: Vec<u8>) {
     store
         .put(key, PutBody::from_bytes(bytes), &PutOptions::default())
         .await
         .unwrap();
 }
 
-async fn upload(store: &MemoryStore, upload: &SegmentUpload) -> Result<(), UploadError> {
+async fn upload(store: &MemoryStore, upload: &SegmentUpload) -> Result<StoredSegment, UploadError> {
     upload_segment(store, &layout(), upload).await
 }
 
@@ -70,6 +79,24 @@ fn flip_last_byte(path: &str) {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     std::fs::write(path, bytes).unwrap();
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_an_injected_read_fault_when_uploading_a_healthy_segment_should_leave_the_store_empty()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (upload, scope, _) = partition.begin_segment_upload().unwrap();
+    let uploader = uploader(MemoryStore::new());
+    for path in [&upload.index_path, &upload.log_path] {
+        let storage = crate::WalStorage::Injected(Rc::new(FailingPathStorage(path.into())));
+        let result = uploader
+            .upload(upload.clone(), scope.clone(), storage)
+            .await;
+        assert!(matches!(result, Ok(Err(UploadError::Io(_)))), "{result:?}");
+        assert!(uploader.executor().store().is_empty());
+    }
 }
 
 #[compio::test]
@@ -139,16 +166,16 @@ async fn given_sealed_segments_when_the_primary_uploads_should_store_each_oldest
                 next.record.hash
             )
         );
-        uploaded.push(partition.note_segment_uploaded(&next.record).unwrap());
+        uploaded.push(partition.note_segment_uploaded(&next.record));
     }
 
-    // The active segment is not sealed, so it stays out. Both advances start
-    // at zero, because the floor has not moved between them.
-    let starts: Vec<_> = uploaded
+    // The active segment is not sealed, so it stays out. The second segment
+    // has no advance while the first one's has not moved the floor.
+    let advances: Vec<_> = uploaded
         .iter()
-        .map(|advance| (advance.start, advance.up_to))
+        .map(|advance| advance.map(|advance| (advance.start, advance.up_to)))
         .collect();
-    assert_eq!(starts, [(0, 1), (0, 3)]);
+    assert_eq!(advances, [Some((0, 1)), None]);
     assert_eq!(store.len(), 4);
     assert_eq!(
         partition
@@ -383,21 +410,51 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
     upload(&store, &next).await.unwrap();
     upload(&store, &next).await.unwrap();
 
-    // Another uploader's index only has to hold whole entries.
+    // Whole entries alone cannot identify the log behind a legacy hint.
     let store = MemoryStore::new();
     put(&store, &index_key, vec![0; IGGY_INDEX_SIZE * 3]).await;
     upload(&store, &next).await.unwrap();
+    let expected = std::fs::read(&next.index_path).unwrap();
+    assert_eq!(object(&store, &index_key).await, expected);
+    let hint = store.head(&index_key).await.unwrap();
     assert_eq!(
-        object(&store, &index_key).await,
-        vec![0; IGGY_INDEX_SIZE * 3]
+        SegmentMetadata::try_from(&hint.metadata).unwrap(),
+        SegmentMetadata::from(&next.record)
     );
+
+    // A replica may use a different index stride for the same log.
+    let sparse = expected[..IGGY_INDEX_SIZE].to_vec();
+    store
+        .put(
+            &index_key,
+            PutBody::from_bytes(sparse.clone()),
+            &PutOptions {
+                metadata: hint.metadata,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = store.head(&index_key).await.unwrap();
+    upload(&store, &next).await.unwrap();
+    assert_eq!(store.head(&index_key).await.unwrap(), before);
+    assert_eq!(object(&store, &index_key).await, sparse);
 
     let store = MemoryStore::new();
     put(&store, &index_key, vec![0; IGGY_INDEX_SIZE + 1]).await;
-    assert!(matches!(
-        upload(&store, &next).await,
-        Err(UploadError::Diverged { key }) if key == index_key
-    ));
+    let failure = upload(&store, &next).await.unwrap_err();
+    let divergence = Divergence::IndexEntries {
+        stored: IGGY_INDEX_SIZE as u64 + 1,
+    };
+    assert!(
+        matches!(&failure, UploadError::Diverged { key, divergence: held }
+            if *key == index_key && *held == divergence),
+        "{failure}"
+    );
+    assert_eq!(
+        failure.to_string(),
+        format!("the store holds a different object under {index_key:?}: {divergence}")
+    );
 
     // Other bytes under the log key, of the same size or not, are a divergence.
     let log = std::fs::read(&next.log_path).unwrap();
@@ -408,13 +465,346 @@ async fn given_objects_in_the_store_when_uploading_should_accept_its_own_and_ref
         put(&store, &log_key, other.clone()).await;
         let failure = upload(&store, &next).await.unwrap_err();
         assert!(
-            matches!(&failure, UploadError::Diverged { key } if *key == log_key),
+            matches!(&failure, UploadError::Diverged { key, .. } if *key == log_key),
             "{failure}"
         );
         assert!(!failure.is_transient());
         assert_eq!(object(&store, &log_key).await, other);
         assert_eq!(store.len(), 1, "the index did not follow a refused log");
     }
+
+    // The same bytes under metadata that describes the segment otherwise are
+    // a divergence too, except for the largest timestamp, which replicas can
+    // recover otherwise.
+    let recorded = SegmentMetadata::from(&next.record);
+    let described = [
+        (
+            "max_timestamp",
+            SegmentMetadata {
+                max_timestamp: recorded.max_timestamp + 1,
+                ..recorded
+            },
+        ),
+        (
+            "size",
+            SegmentMetadata {
+                size: recorded.size + 1,
+                ..recorded
+            },
+        ),
+        (
+            "start_timestamp",
+            SegmentMetadata {
+                start_timestamp: recorded.start_timestamp + 1,
+                ..recorded
+            },
+        ),
+        (
+            "end_timestamp",
+            SegmentMetadata {
+                end_timestamp: recorded.end_timestamp + 1,
+                ..recorded
+            },
+        ),
+        (
+            "starts_after_gap",
+            SegmentMetadata {
+                starts_after_gap: !recorded.starts_after_gap,
+                ..recorded
+            },
+        ),
+    ];
+    let recorded_log = log[..usize::try_from(next.record.size).unwrap()].to_vec();
+    for (field, metadata) in described {
+        let store = MemoryStore::new();
+        let options = PutOptions {
+            metadata: UserMetadata::from(&metadata),
+            crc32c: Some(next.record.crc32c),
+            ..PutOptions::default()
+        };
+        store
+            .put(
+                &log_key,
+                PutBody::from_bytes(recorded_log.clone()),
+                &options,
+            )
+            .await
+            .unwrap();
+
+        let outcome = upload(&store, &next).await;
+
+        if field == "max_timestamp" {
+            assert!(outcome.is_ok(), "{field}: {outcome:?}");
+            // A reader takes the index only under the metadata of its log.
+            let index = store.head(&index_key).await.unwrap();
+            assert_eq!(SegmentMetadata::try_from(&index.metadata), Ok(metadata));
+        } else {
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(UploadError::Diverged {
+                        key,
+                        divergence: Divergence::Metadata,
+                    }) if *key == log_key
+                ),
+                "{field}: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_fresh_upload_when_storing_both_objects_should_confirm_the_log_after_publishing_its_hint()
+ {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let store = RecordingStore::new(MemoryStore::new());
+
+    upload_segment(&store, &layout(), &next).await.unwrap();
+
+    let log = key(0, SegmentObject::Log);
+    let index = key(0, SegmentObject::Index);
+    assert!(matches!(store.calls().all().as_slice(), [
+        StoreCall::Put { key: put_log, .. }, StoreCall::Head { key: head_index },
+        StoreCall::Put { key: put_index, .. }, StoreCall::Head { key: head_log },
+    ] if [put_log, head_log] == [&log; 2] && [head_index, put_index] == [&index; 2]));
+}
+
+#[compio::test]
+async fn given_a_stale_bound_index_when_uploading_should_replace_it_and_advance_the_floor() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let uploader = uploader(RecordingStore::new(MemoryStore::new()));
+    let store = uploader.executor().store();
+    let (next, scope, attempt) = partition.begin_segment_upload().unwrap();
+    upload_segment(store, &layout(), &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let log = store.head(&log_key).await.unwrap();
+    let stale = store_stale_bound_index(store, &next).await;
+    let before = store.calls().all().len();
+
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
+    assert!(matches!(&outcome, Ok(Ok(_))), "{outcome:?}");
+    let advance = partition
+        .finish_segment_upload(attempt, &next.record, &outcome)
+        .unwrap();
+    assert_eq!((advance.start, advance.up_to), (0, 1));
+    Box::pin(apply(&mut partition, 100, advance)).await;
+    assert_eq!(partition.tiered_floor(), Some(1));
+
+    let calls = store.calls().all();
+    let calls = &calls[before..];
+    let repair = calls
+        .iter()
+        .position(|call| {
+            matches!(call, StoreCall::Put { key, mode: PutMode::IfMatch(etag) }
+            if key == &index_key && etag == &stale.etag)
+        })
+        .expect("missing conditional index repair");
+    let pair_read = calls[..repair]
+        .iter()
+        .position(|call| matches!(call, StoreCall::GetRange { key, .. } if key == &index_key))
+        .expect("missing stale index read");
+    assert!(
+        calls[pair_read + 1..repair].iter().any(|call| {
+            matches!(call, StoreCall::GetRange { key, range }
+            if key == &log_key && *range == (0..next.record.size))
+        }),
+        "missing independent full log read: {calls:?}"
+    );
+    assert!(
+        calls[repair + 1..]
+            .iter()
+            .any(|call| { matches!(call, StoreCall::Head { key } if key == &log_key) }),
+        "missing log confirmation after the repair: {calls:?}"
+    );
+    assert_eq!(store.head(&log_key).await.unwrap(), log);
+    let expected = std::fs::read(&next.index_path).unwrap();
+    assert_eq!(
+        store
+            .get_range(&index_key, 0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes
+            .as_ref(),
+        expected
+    );
+}
+
+async fn store_stale_bound_index(
+    store: &impl ObjectStore,
+    upload: &SegmentUpload,
+) -> iggy_object_store::ObjectMeta {
+    let log = std::fs::read(&upload.log_path).unwrap();
+    let position = BatchHeader::decode(&log).unwrap().total_size();
+    let second = BatchHeader::decode(&log[position..]).unwrap();
+    let stale = IggyIndexCache::serialize(&IggyIndex::new(
+        second.base_offset,
+        second.base_timestamp ^ 1,
+        position as u64,
+    ));
+    let index_key = key(upload.record.start_offset, SegmentObject::Index);
+    let _put = store
+        .put(
+            &index_key,
+            PutBody::from_bytes(stale),
+            &PutOptions {
+                metadata: iggy_object_store::UserMetadata::from(&SegmentMetadata::from(
+                    &upload.record,
+                )),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    store.head(&index_key).await.unwrap()
+}
+
+#[compio::test]
+async fn given_a_matching_sparse_index_when_uploading_should_accept_it_without_replacing_it() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (next, scope, attempt) = partition.begin_segment_upload().unwrap();
+    let log = std::fs::read(&next.log_path).unwrap();
+    let position = BatchHeader::decode(&log).unwrap().total_size();
+    let second = BatchHeader::decode(&log[position..]).unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let sparse = IggyIndexCache::serialize(&IggyIndex::new(
+        second.base_offset,
+        second.base_timestamp,
+        position as u64,
+    ));
+    assert_ne!(sparse, std::fs::read(&next.index_path).unwrap());
+
+    let uploader = uploader(RecordingStore::new(MemoryStore::new()));
+    let store = uploader.executor().store();
+    let binding = PutOptions {
+        metadata: iggy_object_store::UserMetadata::from(&SegmentMetadata::from(&next.record)),
+        ..PutOptions::default()
+    };
+    upload_segment(store, &layout(), &next).await.unwrap();
+    let _put = store
+        .put(&index_key, PutBody::from_bytes(sparse.clone()), &binding)
+        .await
+        .unwrap();
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
+    let advance = partition
+        .finish_segment_upload(attempt, &next.record, &outcome)
+        .unwrap();
+    assert_eq!((advance.start, advance.up_to), (0, 1));
+
+    let calls = store.calls().all();
+    let verification = calls
+        .rsplit(|call| matches!(call, StoreCall::Put { .. }))
+        .next()
+        .unwrap();
+    assert!(matches!(verification, [
+        StoreCall::Head { key: initial_log }, StoreCall::Head { key: binding_index },
+        StoreCall::GetRange { key: read_log, range: log_range },
+        StoreCall::GetRange { key: read_index, range: index_range },
+        StoreCall::Head { key: final_log }, StoreCall::Head { key: final_index },
+    ] if [initial_log, read_log, final_log] == [&log_key; 3]
+        && [binding_index, read_index, final_index] == [&index_key; 3]
+        && *log_range == (0..next.record.size) && *index_range == (0..sparse.len() as u64)));
+    assert_eq!(
+        store
+            .get_range(&index_key, 0..sparse.len() as u64)
+            .await
+            .unwrap()
+            .bytes
+            .as_ref(),
+        sparse
+    );
+}
+
+#[compio::test]
+async fn given_a_damaged_filesystem_log_when_retrying_an_upload_should_refuse_the_stored_pair() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(FsStore::new(bucket.path()));
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    let held = store.head(&log_key).await.unwrap();
+    // The stored CRC in the file header survives an in-place change to the body.
+    flip_last_byte(bucket.path().join(&log_key).to_str().unwrap());
+    assert_eq!(store.head(&log_key).await.unwrap().crc32c, held.crc32c);
+
+    assert!(matches!(
+        upload_segment(&store, &layout(), &next).await,
+        Err(UploadError::Store(ObjectStoreError::Malformed(_)))
+    ));
+    assert!(
+        !store
+            .calls()
+            .all()
+            .iter()
+            .any(|call| matches!(call, StoreCall::GetRange { .. }))
+    );
+}
+
+#[compio::test]
+async fn given_a_stale_hint_and_a_damaged_remote_log_when_uploading_should_keep_the_hint() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(FsStore::new(bucket.path()));
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    let log_key = key(next.record.start_offset, SegmentObject::Log);
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let stale = store_stale_bound_index(&store, &next).await;
+    flip_last_byte(bucket.path().join(&log_key).to_str().unwrap());
+    let before = store.calls().mutations().len();
+
+    assert!(matches!(
+        upload_segment(&store, &layout(), &next).await,
+        Err(UploadError::Diverged { key, divergence: Divergence::Hash }) if key == log_key
+    ));
+    assert_eq!(store.head(&index_key).await.unwrap(), stale);
+    assert_eq!(
+        store.calls().mutations()[before..],
+        [StoreCall::Put {
+            key: log_key,
+            mode: PutMode::IfAbsent,
+        }]
+    );
+}
+
+#[compio::test]
+async fn given_a_stale_bound_index_in_a_filesystem_store_when_uploading_should_replace_it() {
+    let (_directory, partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let next = partition.next_segment_upload().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let store = RecordingStore::new(FsStore::new(bucket.path()));
+    upload_segment(&store, &layout(), &next).await.unwrap();
+    let index_key = key(next.record.start_offset, SegmentObject::Index);
+    let stale = store_stale_bound_index(&store, &next).await;
+
+    upload_segment(&store, &layout(), &next).await.unwrap();
+
+    assert_eq!(
+        store.calls().mutations().last(),
+        Some(&StoreCall::Put {
+            key: index_key.clone(),
+            mode: PutMode::IfMatch(stale.etag),
+        })
+    );
+    let repaired = store.get_range(&index_key, 0..u64::MAX).await.unwrap();
+    assert_eq!(
+        repaired.bytes.as_ref(),
+        std::fs::read(&next.index_path).unwrap()
+    );
 }
 
 #[compio::test]
@@ -549,8 +939,15 @@ async fn given_a_primary_when_uploads_run_should_keep_one_in_flight_and_yield_ea
         partition.begin_segment_upload().is_none(),
         "one upload at a time"
     );
-    let outcome = uploader.upload(first.clone(), scope).await;
-    assert!(matches!(outcome, Ok(Ok(()))));
+    let outcome = uploader
+        .upload(first.clone(), scope, partition.storage())
+        .await;
+    assert!(matches!(
+        outcome,
+        Ok(Ok(StoredSegment {
+            larger_max_timestamp: None
+        }))
+    ));
 
     let advance = partition
         .finish_segment_upload(attempt, &first.record, &outcome)
@@ -563,6 +960,11 @@ async fn given_a_primary_when_uploads_run_should_keep_one_in_flight_and_yield_ea
         None
     );
 
+    assert!(
+        partition.begin_segment_upload().is_none(),
+        "the next upload waits for the first advance"
+    );
+    Box::pin(apply(&mut partition, 100, advance)).await;
     let (second, _scope, _attempt) = partition.begin_segment_upload().unwrap();
     assert_eq!(second.record.start_offset, 2);
 }
@@ -574,7 +976,9 @@ async fn given_an_upload_that_fails_when_it_finishes_should_offer_the_segment_ag
     let uploader = uploader(Refusing::default());
 
     let (first, scope, attempt) = partition.begin_segment_upload().unwrap();
-    let outcome = uploader.upload(first.clone(), scope).await;
+    let outcome = uploader
+        .upload(first.clone(), scope, partition.storage())
+        .await;
     assert!(matches!(&outcome, Ok(Err(failure)) if failure.is_transient()));
 
     assert_eq!(
@@ -596,13 +1000,15 @@ async fn given_a_cancelled_upload_when_its_result_arrives_should_not_advance() {
 
     assert!(scope.is_cancelled());
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
 
     // A job submitted under the cancelled scope does not end as an upload.
-    let outcome = uploader(MemoryStore::new()).upload(first, scope).await;
+    let outcome = uploader(MemoryStore::new())
+        .upload(first, scope, partition.storage())
+        .await;
     assert!(outcome.is_err());
 }
 
@@ -623,7 +1029,7 @@ async fn given_a_replica_that_lost_primacy_when_scanned_should_cancel_its_upload
         "the scan stops the demoted replica's job"
     );
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
@@ -639,10 +1045,157 @@ async fn given_an_upload_that_ends_after_primacy_moved_when_it_finishes_should_n
 
     // No scan ran in between, so the result is still the awaited one.
     assert_eq!(
-        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
         None
     );
     assert_eq!(local_starts(&partition), [0, 2]);
+}
+
+/// Make the fixture's primary, of three, the primary of view 3. The log of
+/// that view ends with `advance`, which the primary of view 1 prepared and
+/// the other replicas committed. This replica holds it but has not applied
+/// it.
+async fn lead_behind_view_start(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    advance: AdvanceTieredFloor,
+) {
+    const BACKUP_VIEW: u32 = 1;
+    const LEADING_VIEW: u32 = 3;
+    partition.register_builtin_state_machines().unwrap();
+    let head = partition.consensus.sequencer().current_sequence();
+    let op = head + 1;
+    let parent = partition.consensus.last_prepare_checksum();
+    let incarnation = partition.created_revision();
+    let prepare = command_prepare_of(op, parent, ADVANCE_TIERED_FLOOR.0, &advance.encode())
+        .transmute_header(|mut header, next: &mut PrepareHeader| {
+            header.view = BACKUP_VIEW;
+            header.replica = 1;
+            header.commit = head;
+            header.timestamp = op;
+            header.partition_incarnation = incarnation;
+            header.checksum = header.identity_checksum();
+            *next = header;
+        });
+    partition.consensus.set_view(BACKUP_VIEW);
+    partition.consensus.set_log_view(BACKUP_VIEW);
+    Box::pin(partition.on_replicate(prepare.clone())).await;
+    assert_eq!(partition.consensus.sequencer().current_sequence(), op);
+
+    let suffix = bytemuck::bytes_of(prepare.header()).to_vec();
+    let size = size_of::<iggy_binary_protocol::DoViewChangeHeader>() + suffix.len();
+    let mut dvc = Message::<iggy_binary_protocol::GenericHeader>::new(size);
+    dvc.as_mut_slice()[size_of::<iggy_binary_protocol::DoViewChangeHeader>()..]
+        .copy_from_slice(&suffix);
+    let group = partition.consensus.group();
+    let dvc = dvc.transmute_header(|_, header: &mut iggy_binary_protocol::DoViewChangeHeader| {
+        header.command = Command::DoViewChange;
+        header.size = u32::try_from(size).unwrap();
+        header.group = group;
+        header.cluster = TEST_CLUSTER;
+        header.view = LEADING_VIEW;
+        header.log_view = BACKUP_VIEW;
+        header.replica = 1;
+        header.op = op;
+        header.commit = op;
+        header.present_bitset = 0b1;
+    });
+    partition.consensus.handle_do_view_change(
+        consensus::PlaneKind::Partitions,
+        dvc.header(),
+        &dvc.as_slice()[size_of::<iggy_binary_protocol::DoViewChangeHeader>()..],
+    );
+    assert!(partition.consensus.is_primary_elect());
+    partition.consensus.settle_view_log_proof();
+    let _ = partition
+        .consensus
+        .start_pending_view(consensus::PlaneKind::Partitions);
+    assert!(partition.consensus.is_primary() && partition.consensus.is_normal());
+    assert_eq!(partition.consensus.commit_min(), head);
+    assert_eq!(partition.consensus.commit_max(), op);
+    assert!(!partition.state_machines_current());
+}
+
+/// The advance that tells every replica the store holds the segment in
+/// `record`, as the primary that stored it builds it.
+fn stored_by_another_primary(record: &crate::segment_chain::SegmentRecord) -> AdvanceTieredFloor {
+    AdvanceTieredFloor {
+        start: record.start_offset,
+        up_to: record.end_offset,
+        hash: record.hash,
+    }
+}
+
+/// A primary acts on the floor only once it applied every command committed
+/// before its view started: its own floor is stale until then.
+#[compio::test]
+async fn given_a_primary_behind_its_view_start_when_beginning_an_upload_should_start_none_until_applied()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let first = partition.sealed_segment_record(0).unwrap();
+    Box::pin(lead_behind_view_start(
+        &mut partition,
+        stored_by_another_primary(&first),
+    ))
+    .await;
+
+    assert_eq!(
+        partition
+            .begin_segment_upload()
+            .map(|(upload, _, _)| upload.record.start_offset),
+        None
+    );
+
+    Box::pin(partition.commit_journal(&repair_config())).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert!(partition.state_machines_current());
+    assert_eq!(partition.tiered_floor(), Some(first.end_offset));
+    let (next, _scope, _attempt) = partition.begin_segment_upload().unwrap();
+    assert_eq!(next.record.start_offset, 2);
+}
+
+/// The upload ran on while this replica lost primacy and led again, and no
+/// pass in between cancelled it.
+#[compio::test]
+async fn given_a_primary_behind_its_view_start_when_its_upload_finishes_should_not_advance() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (first, _scope, attempt) = partition.begin_segment_upload().unwrap();
+    Box::pin(lead_behind_view_start(
+        &mut partition,
+        stored_by_another_primary(&first.record),
+    ))
+    .await;
+
+    assert_eq!(
+        partition.finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default()))),
+        None
+    );
+    assert_eq!(local_starts(&partition), [0, 2]);
+}
+
+/// The advance of a stored upload was lost, and another primary committed
+/// the same one before this replica led again. A timed pass that resends it
+/// from the floor held before the view start applies resends a stale one,
+/// which the command handler refuses.
+#[compio::test]
+async fn given_a_stored_upload_when_its_primary_leads_again_behind_the_view_start_should_owe_no_advance()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let (first, _scope, attempt) = partition.begin_segment_upload().unwrap();
+    let lost = partition
+        .finish_segment_upload(attempt, &first.record, &Ok(Ok(StoredSegment::default())))
+        .unwrap();
+    Box::pin(lead_behind_view_start(&mut partition, lost)).await;
+
+    assert_eq!(partition.pending_floor_advance(), None);
+
+    Box::pin(partition.commit_journal(&repair_config())).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert!(partition.state_machines_current());
+    assert_eq!(partition.tiered_floor(), Some(first.record.end_offset));
+    assert_eq!(partition.pending_floor_advance(), None);
 }
 
 fn regain_primacy(partition: &mut IggyPartition<IggyMessageBus>) {
@@ -669,7 +1222,7 @@ async fn given_a_replaced_upload_when_the_cancelled_one_finishes_should_leave_th
     assert_ne!(replacement, cancelled);
     assert!(cancelled_scope.is_cancelled());
 
-    for late in [Err(TierJobCancelled), Ok(Ok(()))] {
+    for late in [Err(TierJobCancelled), Ok(Ok(StoredSegment::default()))] {
         assert_eq!(
             partition.finish_segment_upload(cancelled, &first.record, &late),
             None
@@ -680,7 +1233,11 @@ async fn given_a_replaced_upload_when_the_cancelled_one_finishes_should_leave_th
     }
 
     let advance = partition
-        .finish_segment_upload(replacement, &again.record, &Ok(Ok(())))
+        .finish_segment_upload(
+            replacement,
+            &again.record,
+            &Ok(Ok(StoredSegment::default())),
+        )
         .unwrap();
     assert_eq!((advance.start, advance.up_to), (0, 1));
 }
@@ -697,7 +1254,10 @@ async fn given_stored_segments_above_a_floor_that_trails_when_asking_for_the_nex
     partition.note_segment_uploaded(&first.record);
 
     assert_eq!(partition.tiered_floor(), None);
-    assert_eq!(partition.upload_cursor, Some(first.record.end_offset + 1));
+    assert_eq!(
+        partition.upload_cursor.map(u64::from),
+        Some(first.record.end_offset + 1)
+    );
     assert_eq!(partition.slot_after_uploaded(), 1);
     let second = partition.next_segment_upload().unwrap();
     assert_eq!(second.record.start_offset, 2);
@@ -794,6 +1354,66 @@ async fn given_uploaded_segments_when_the_floor_trails_should_owe_the_oldest_adv
     assert_eq!(partition.pending_floor_advance(), None);
 }
 
+/// An advance carries the hash of one segment. One that also covered an
+/// earlier stored segment would move the floor past it unconfirmed, and no
+/// replica could ever evict it or anything after it.
+#[compio::test]
+async fn given_an_uploaded_segment_whose_advance_was_refused_when_a_later_upload_finishes_should_build_no_advance_over_it()
+ {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    partition.set_local_envelope(Some(KEEP_NOTHING));
+    let first = partition.next_segment_upload().unwrap().record;
+    let refused = partition.note_segment_uploaded(&first).unwrap();
+    let second = partition.sealed_segment_record(2).unwrap();
+
+    assert_eq!(
+        partition
+            .begin_segment_upload()
+            .map(|(upload, _, _)| upload.record.start_offset),
+        None,
+        "the next upload waits for the advance the first segment owes"
+    );
+    assert_eq!(partition.note_segment_uploaded(&second), None);
+
+    assert_eq!(partition.pending_floor_advance(), Some(refused));
+    Box::pin(store_for_eviction(
+        &mut partition,
+        &[first.start_offset, second.start_offset],
+    ))
+    .await;
+    Box::pin(apply(&mut partition, 100, refused)).await;
+    let second_advance = partition.pending_floor_advance().unwrap();
+    assert_eq!(
+        (second_advance.start, second_advance.up_to),
+        (second.start_offset, second.end_offset)
+    );
+    Box::pin(apply(&mut partition, 101, second_advance)).await;
+
+    assert_eq!(
+        partition
+            .log
+            .segments()
+            .iter()
+            .map(|segment| segment.location)
+            .collect::<Vec<_>>(),
+        [
+            SegmentLocation::Remote,
+            SegmentLocation::Remote,
+            SegmentLocation::Local
+        ]
+    );
+    let manifest = partition.manifest(IggyTimestamp::now()).unwrap();
+    assert_eq!(
+        manifest
+            .segments
+            .iter()
+            .map(|segment| segment.start_offset)
+            .collect::<Vec<_>>(),
+        [first.start_offset, second.start_offset]
+    );
+}
+
 /// An advance starts right after the floor, so one sent for a segment behind
 /// a local one would tell every replica the store holds both.
 #[compio::test]
@@ -873,9 +1493,14 @@ async fn given_an_upload_when_submitted_should_name_the_upload_class_and_the_seg
         layout(),
     );
 
-    let outcome = uploader.upload(first, scope).await;
+    let outcome = uploader.upload(first, scope, partition.storage()).await;
 
-    assert!(matches!(outcome, Ok(Ok(()))));
+    assert!(matches!(
+        outcome,
+        Ok(Ok(StoredSegment {
+            larger_max_timestamp: None
+        }))
+    ));
     assert_eq!(
         uploader.executor().requests.take(),
         [(iggy_object_store::TierJobClass::Upload, size)]
@@ -920,9 +1545,19 @@ async fn given_a_pace_when_uploading_should_ask_it_for_each_byte_of_the_log_once
     let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
         .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
 
-    let outcome = uploader.upload(next.clone(), scope).await;
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
 
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(StoredSegment {
+                larger_max_timestamp: None
+            }))
+        ),
+        "{outcome:?}"
+    );
     let asked = pace.asked.take();
     assert!(asked.len() > 1, "the log takes several reads");
     assert_eq!(asked.iter().sum::<u64>(), next.record.size);
@@ -949,9 +1584,19 @@ async fn given_direct_io_and_a_pace_when_uploading_should_pace_each_read_and_cac
     let uploader = ExecutorUploader::new(InlineTierExecutor::new(MemoryStore::new()), layout())
         .with_pace(Rc::clone(&pace) as Rc<dyn UploadPace>);
 
-    let outcome = uploader.upload(next.clone(), scope).await;
+    let outcome = uploader
+        .upload(next.clone(), scope, partition.storage())
+        .await;
 
-    assert!(matches!(outcome, Ok(Ok(()))), "{outcome:?}");
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(StoredSegment {
+                larger_max_timestamp: None
+            }))
+        ),
+        "{outcome:?}"
+    );
     let asked = pace.asked.take();
     assert!(asked.len() > 1, "the log takes several reads");
     assert_eq!(asked.iter().sum::<u64>(), next.record.size);
@@ -1063,6 +1708,22 @@ async fn given_a_primary_whose_segments_sealed_when_asked_should_want_an_upload_
     assert!(!partition.take_upload_wanted());
 }
 
+/// The next upload waits for the advance of the one before it, so an
+/// applied advance has to start it rather than leave it for a timed pass.
+#[compio::test]
+async fn given_a_primary_when_an_advance_applies_should_want_an_upload() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let _: bool = partition.take_upload_wanted();
+    let first = partition.next_segment_upload().unwrap().record;
+    let advance = partition.note_segment_uploaded(&first).unwrap();
+    assert!(!partition.take_upload_wanted());
+
+    Box::pin(apply(&mut partition, 100, advance)).await;
+
+    assert!(partition.take_upload_wanted());
+}
+
 #[compio::test]
 async fn given_a_backup_when_a_segment_becomes_uploadable_should_want_no_upload() {
     let (_directory, mut partition) =
@@ -1094,12 +1755,12 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
     let twice = "two wait, so twice the rate";
     assert_eq!(partition.upload_demand(sealed_at), demand(200), "{twice}");
 
-    let oldest = partition.next_segment_upload().unwrap().record;
+    let oldest = partition.sealed_segment_record(0).unwrap();
     partition.note_segment_uploaded(&oldest).unwrap();
     assert_eq!(partition.upload_demand(sealed_at), demand(100));
 
-    let newest = partition.next_segment_upload().unwrap().record;
-    partition.note_segment_uploaded(&newest).unwrap();
+    let newest = partition.sealed_segment_record(2).unwrap();
+    partition.note_segment_uploaded(&newest);
     let same = "the next segment fills as this one did";
     assert_eq!(partition.upload_demand(sealed_at), demand(100), "{same}");
 
@@ -1113,10 +1774,13 @@ async fn given_sealed_segments_when_asked_for_the_upload_demand_should_follow_th
     );
 }
 
-/// Marks the two sealed segments of the fixture as stored.
+/// Marks the two sealed segments of the fixture as stored. Their records
+/// are taken from the chain, since a fill set in memory no longer matches
+/// them, and the upload path offers no record that does not.
 fn store_sealed_segments(partition: &mut IggyPartition<IggyMessageBus>) {
-    while let Some(upload) = partition.next_segment_upload() {
-        partition.note_segment_uploaded(&upload.record).unwrap();
+    for start_offset in [0, 2] {
+        let record = partition.sealed_segment_record(start_offset).unwrap();
+        partition.note_segment_uploaded(&record);
     }
 }
 
@@ -1160,7 +1824,7 @@ async fn given_no_segment_that_waits_when_the_next_seal_is_late_should_lower_the
         bytes_per_sec,
         segment_bytes,
     };
-    let oldest = partition.next_segment_upload().unwrap().record;
+    let oldest = partition.sealed_segment_record(0).unwrap();
     partition.note_segment_uploaded(&oldest).unwrap();
     let waits = "a segment waits";
     let late = after(8_000);
@@ -1321,4 +1985,419 @@ async fn given_segments_sealed_before_tiering_when_their_records_are_hashed_shou
     assert!(partition.take_upload_wanted());
     assert!(partition.upload_lag(now).is_some());
     assert!(partition.eviction_awaits_upload(now));
+}
+
+/// Uploads every segment the primary offers, oldest first, into an empty
+/// store, and applies the advance of each before the next upload starts, as
+/// its commit does. Returns the advances. Fails at the first upload that
+/// does not succeed.
+async fn upload_every_segment(
+    partition: &mut IggyPartition<IggyMessageBus>,
+) -> Vec<AdvanceTieredFloor> {
+    let uploader = uploader(MemoryStore::new());
+    let mut advances = Vec::new();
+    let mut op = 100;
+    while let Some((next, scope, attempt)) = partition.begin_segment_upload() {
+        let outcome = uploader
+            .upload(next.clone(), scope, partition.storage())
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(Ok(StoredSegment {
+                    larger_max_timestamp: None
+                }))
+            ),
+            "the upload of segment {} failed: {outcome:?}",
+            next.record.start_offset
+        );
+        let advance = partition
+            .finish_segment_upload(attempt, &next.record, &outcome)
+            .unwrap();
+        Box::pin(apply(partition, op, advance)).await;
+        op += 1;
+        advances.push(advance);
+    }
+    advances
+}
+
+/// A power loss after a seal synced the second segment's record but not its
+/// bytes: boot cuts the segment back to its first batch, where the WAL
+/// checkpoint stands, drops the segment planted after it, and seals the
+/// shorter segment again. `cut` says whether the power loss cut the segment.
+async fn reseal_after_a_power_loss(
+    config: &PartitionsConfig,
+    partition: IggyPartition<IggyMessageBus>,
+    cut: bool,
+) -> IggyPartition<IggyMessageBus> {
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let planted = partition.log.active_segment().start_offset;
+    drop(partition);
+    for extension in ["log", "index"] {
+        std::fs::remove_file(directory.join(format!("{planted:020}.{extension}"))).unwrap();
+    }
+    let checkpoint = cut.then(|| {
+        let log = directory.join(format!("{:020}.log", 2));
+        let bytes = std::fs::read(&log).unwrap();
+        let first_batch = batch_length(&bytes, 0);
+        std::fs::write(&log, &bytes[..usize::try_from(first_batch).unwrap()]).unwrap();
+        // Boot verifies a seal against the bytes the checkpoint covers, and
+        // the WAL owns the rest of the cursor's segment.
+        journal::partition_journal::SegmentPosition {
+            start_offset: 2,
+            length: first_batch,
+            next_offset: 3,
+            first_timestamp: 0,
+        }
+    });
+    let mut partition = Box::pin(reboot_at(config, false, checkpoint)).await;
+    assert_eq!(partition.log.active_segment().start_offset, 2);
+    Box::pin(partition.rotate_segment(config)).await.unwrap();
+    Box::pin(settle_partition_io(&mut partition, config)).await;
+    partition
+}
+
+#[compio::test]
+async fn given_a_sealed_record_a_power_loss_outlived_when_the_shorter_segment_seals_should_upload_it()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let mut partition = Box::pin(reseal_after_a_power_loss(&config, partition, true)).await;
+    let segment = partition.log.segments()[1].clone();
+    assert_eq!((segment.start_offset, segment.end_offset), (2, 2));
+
+    let advances = Box::pin(upload_every_segment(&mut partition)).await;
+
+    let ends: Vec<_> = advances.iter().map(|advance| advance.up_to).collect();
+    assert_eq!(ends, [1, 2]);
+    let record = partition.sealed_segment_record(2).unwrap();
+    assert_eq!(
+        (record.end_offset, record.size),
+        (segment.end_offset, segment.size.as_bytes_u64()),
+        "the record describes the segment on disk"
+    );
+    assert_eq!(advances[1].hash, record.hash);
+}
+
+#[compio::test]
+async fn given_a_sealed_record_that_still_matches_when_the_segment_seals_again_should_keep_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let recorded = partition.sealed_segment_record(2).unwrap();
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let records = chain_records(&directory).await;
+
+    let mut partition = Box::pin(reseal_after_a_power_loss(&config, partition, false)).await;
+
+    assert_eq!(partition.sealed_segment_record(2), Some(recorded));
+    assert_eq!(
+        chain_records(&directory).await,
+        records,
+        "nothing is hashed again"
+    );
+    let advances = Box::pin(upload_every_segment(&mut partition)).await;
+    let ends: Vec<_> = advances.iter().map(|advance| advance.up_to).collect();
+    assert_eq!(ends, [1, 3]);
+}
+
+/// A batch of one message that another cluster stored at offset 0, stamped
+/// `timestamp` by that cluster's clock.
+fn imported_batch(timestamp: u64) -> Vec<u8> {
+    let payload = Bytes::from_static(b"imported");
+    let mut messages = IggyMessages::with_capacity(1);
+    messages.push(IggyMessage {
+        header: IggyMessageHeader {
+            payload_length: u32::try_from(payload.len()).unwrap(),
+            ..Default::default()
+        },
+        payload,
+        user_headers: None,
+    });
+    let mut owned =
+        SendMessagesOwned::from_messages(IggyNamespace::new(1, 1, 0), &messages).unwrap();
+    owned.header.base_timestamp = timestamp;
+    owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
+    let mut batch = vec![0; COMMAND_HEADER_SIZE];
+    owned.header.encode_into(&mut batch);
+    batch.extend_from_slice(&owned.blob);
+    batch
+}
+
+/// An import partition under `root` whose first segment holds a batch
+/// imported from a cluster whose clock is `skew_micros` from this one, and
+/// then a client batch, sealed by a roll. Tiering is not enabled yet.
+async fn imported_then_sent(
+    root: &Path,
+    skew_micros: i64,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(1, 1, 0);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut partition = import_partition(test_partition_with_replicas(3));
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_partition_dir(directory);
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let source_now = IggyTimestamp::now()
+        .as_micros()
+        .checked_add_signed(skew_micros)
+        .unwrap();
+    assert_eq!(
+        hand_over(
+            &mut partition,
+            &imported_batch(source_now),
+            LinkedGap::Refuse
+        )
+        .await,
+        Ok(())
+    );
+    commit_all(&mut partition).await;
+    fence_import(&mut partition, 1).await;
+    partition
+        .on_request(client_send(partition.namespace()), None)
+        .await;
+    commit_all(&mut partition).await;
+    partition.flush_committed_messages(&config).await.unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    (config, partition)
+}
+
+/// Copies the partition files under `from` to where `to` names them.
+fn copy_partition_files(from: &PartitionsConfig, to: &PartitionsConfig) {
+    let source = PathBuf::from(from.get_partition_path(1, 1, 0));
+    let target = PathBuf::from(to.get_partition_path(1, 1, 0));
+    std::fs::create_dir_all(&target).unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// Records the sealed segments of `partition`, then returns its upload of
+/// the first one.
+async fn first_upload(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+) -> SegmentUpload {
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(partition, config)).await;
+    let upload = partition.next_segment_upload().unwrap();
+    assert_eq!(upload.record.start_offset, 0);
+    upload
+}
+
+/// Two replicas hold the same bytes of a segment whose last batch is not
+/// its newest one: a batch imported from a source whose clock ran ahead,
+/// then a client batch stamped by the local clock. One replica rebooted
+/// before it recorded the segment. Whichever replica stores the segment
+/// first, the other one meets its own bytes in the store.
+#[compio::test]
+async fn given_an_import_from_a_clock_ahead_when_a_rebooted_replica_repeats_the_upload_should_accept_the_stored_log()
+ {
+    for durable_segments in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, mut first) =
+            Box::pin(imported_then_sent(&root.path().join("first"), 1_000_000)).await;
+        let sealed = first.log.segments()[0].clone();
+        assert!(
+            sealed.max_timestamp > sealed.end_timestamp,
+            "the client batch is older than the imported one"
+        );
+        let mut second_config = config.clone();
+        second_config.path_layout.streams_root =
+            root.path().join("second").to_string_lossy().into_owned();
+        copy_partition_files(&config, &second_config);
+        let mut second = Box::pin(reboot_with(&second_config, durable_segments)).await;
+        let store = MemoryStore::new();
+
+        let stored = Box::pin(first_upload(&mut first, &config)).await;
+        upload(&store, &stored).await.unwrap();
+        let repeated = Box::pin(first_upload(&mut second, &second_config)).await;
+        assert_eq!(
+            (repeated.record.size, repeated.record.hash),
+            (stored.record.size, stored.record.hash),
+            "durable segments {durable_segments}"
+        );
+        let outcome = upload(&store, &repeated).await;
+
+        assert!(
+            outcome.is_ok(),
+            "durable segments {durable_segments}: {outcome:?}"
+        );
+        let advance = second.note_segment_uploaded(&repeated.record).unwrap();
+        assert_eq!((advance.up_to, advance.hash), (1, stored.record.hash));
+    }
+}
+
+#[compio::test]
+async fn given_an_import_from_a_clock_behind_when_a_rebooted_replica_repeats_the_upload_should_accept_the_stored_log()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut first) =
+        Box::pin(imported_then_sent(&root.path().join("first"), -1_000_000)).await;
+    let sealed = first.log.segments()[0].clone();
+    assert_eq!(sealed.max_timestamp, sealed.end_timestamp);
+    let mut second_config = config.clone();
+    second_config.path_layout.streams_root =
+        root.path().join("second").to_string_lossy().into_owned();
+    copy_partition_files(&config, &second_config);
+    let mut second = Box::pin(reboot(&second_config)).await;
+    let store = MemoryStore::new();
+
+    let stored = Box::pin(first_upload(&mut first, &config)).await;
+    upload(&store, &stored).await.unwrap();
+    let repeated = Box::pin(first_upload(&mut second, &second_config)).await;
+    assert_eq!(repeated.record, stored.record);
+
+    upload(&store, &repeated).await.unwrap();
+}
+
+/// A replica that rebooted can record a smaller largest timestamp for bytes
+/// that another primary stored with the newest message's. Every replica
+/// evicts the segment once its advance applies and keeps only its record, so
+/// the primary records the store's value before it sends the advance, or
+/// after a restart retention could expire the segment early and a poll from
+/// a timestamp could skip its newest messages.
+#[compio::test]
+async fn given_a_stored_log_with_a_larger_largest_timestamp_when_the_upload_finishes_should_record_it_before_the_advance()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let (next, scope, attempt) = partition.begin_segment_upload().unwrap();
+    let record = next.record;
+    let stored = SegmentMetadata {
+        max_timestamp: record.max_timestamp + 1,
+        ..SegmentMetadata::from(&record)
+    };
+    let store = MemoryStore::new();
+    let log = std::fs::read(&next.log_path).unwrap();
+    store
+        .put(
+            &key(record.start_offset, SegmentObject::Log),
+            PutBody::from_bytes(log[..usize::try_from(record.size).unwrap()].to_vec()),
+            &PutOptions {
+                metadata: UserMetadata::from(&stored),
+                crc32c: Some(record.crc32c),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let outcome = uploader(store)
+        .upload(next, scope, partition.storage())
+        .await;
+
+    assert!(
+        matches!(
+            outcome,
+            Ok(Ok(StoredSegment {
+                larger_max_timestamp: Some(larger),
+            })) if larger == stored.max_timestamp
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        partition.finish_segment_upload(attempt, &record, &outcome),
+        None,
+        "the advance waits for the store's largest timestamp"
+    );
+    assert_eq!(partition.pending_floor_advance(), None);
+
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    let raised = crate::segment_chain::SegmentRecord {
+        max_timestamp: stored.max_timestamp,
+        ..record
+    };
+    assert_eq!(
+        partition.sealed_segment_record(record.start_offset),
+        Some(raised)
+    );
+    assert_eq!(
+        partition.log.segments()[0].max_timestamp,
+        stored.max_timestamp
+    );
+    let advance = partition.pending_floor_advance().unwrap();
+    assert_eq!(
+        (advance.up_to, advance.hash),
+        (record.end_offset, record.hash)
+    );
+    Box::pin(store_for_eviction(&mut partition, &[record.start_offset])).await;
+    Box::pin(apply(&mut partition, 100, advance)).await;
+    Box::pin(evict(&mut partition, record.end_offset, KEEP_NOTHING)).await;
+    assert_eq!(
+        partition.log.segments()[0].location,
+        SegmentLocation::Remote
+    );
+    drop(partition);
+
+    let rebooted = Box::pin(reboot(&config)).await;
+    let front = &rebooted.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (SegmentLocation::Remote, stored.max_timestamp)
+    );
+}
+
+/// A follower can hold a segment whose last batch is not its newest one
+/// with the last batch's timestamp as the largest, as boot recovered it
+/// before 0.10.1-edge.17 and as a transfer from such a replica installs it.
+/// Its hash from disk reads every batch header, so the record it keeps when
+/// the advance confirms the segment by its hash and evicts it holds the
+/// newest message's timestamp, or after a restart retention could expire
+/// the segment early and a poll from a timestamp could skip its newest
+/// messages.
+#[compio::test]
+async fn given_a_follower_with_a_smaller_largest_timestamp_when_it_evicts_a_segment_hashed_from_disk_should_keep_the_newest()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut primary) =
+        Box::pin(imported_then_sent(&root.path().join("primary"), 1_000_000)).await;
+    let sealed = primary.log.segments()[0].clone();
+    assert!(sealed.max_timestamp > sealed.end_timestamp);
+    let mut follower_config = config.clone();
+    follower_config.path_layout.streams_root =
+        root.path().join("follower").to_string_lossy().into_owned();
+    copy_partition_files(&config, &follower_config);
+    let mut follower = Box::pin(reboot(&follower_config)).await;
+    let view = follower.consensus.view() + 1;
+    follower.consensus.set_view(view);
+    follower.log.segments_mut()[0].max_timestamp = sealed.end_timestamp;
+    let stored = Box::pin(first_upload(&mut primary, &config)).await;
+    let advance = primary.note_segment_uploaded(&stored.record).unwrap();
+
+    follower.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut follower, &follower_config)).await;
+    let record = follower.sealed_segment_record(0).unwrap();
+    assert_eq!(record.source, crate::segment_chain::HashSource::Disk);
+    assert_eq!(
+        (record.hash, record.max_timestamp),
+        (stored.record.hash, sealed.max_timestamp)
+    );
+    Box::pin(store_for_eviction(&mut follower, &[record.start_offset])).await;
+    Box::pin(apply(&mut follower, 100, advance)).await;
+    Box::pin(evict(&mut follower, advance.up_to, KEEP_NOTHING)).await;
+
+    let front = &follower.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (SegmentLocation::Remote, sealed.max_timestamp)
+    );
+    drop(follower);
+    let rebooted = Box::pin(reboot(&follower_config)).await;
+    let front = &rebooted.log.segments()[0];
+    assert_eq!(
+        (front.location, front.max_timestamp),
+        (SegmentLocation::Remote, sealed.max_timestamp)
+    );
 }

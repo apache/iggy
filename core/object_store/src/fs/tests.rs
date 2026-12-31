@@ -25,10 +25,12 @@
 
 use std::fmt::Debug;
 use std::future;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
-use futures::future::{Either, select};
+use futures::FutureExt;
+use futures::future::{Either, join_all, select};
 use futures::stream;
 use tempfile::TempDir;
 
@@ -40,6 +42,22 @@ use crate::store::UserMetadata;
 thread_local! {
     /// What `note` saw on this thread, see [`steps`].
     pub(super) static NOTED_STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+static LOCK_WAITS: std::sync::Mutex<BTreeMap<PathBuf, oneshot::Sender<()>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn wait_for_contention(path: PathBuf) -> oneshot::Receiver<()> {
+    let (sender, receiver) = oneshot::channel();
+    assert!(LOCK_WAITS.lock().unwrap().insert(path, sender).is_none());
+    receiver
+}
+
+pub(super) fn note_lock_wait(path: &Path) {
+    let waiting = LOCK_WAITS.lock().unwrap().remove(path);
+    if let Some(ready) = waiting {
+        let _ = ready.send(());
+    }
 }
 
 fn store() -> (TempDir, FsStore) {
@@ -296,7 +314,10 @@ fn given_failed_puts_when_reading_directory_should_find_no_scratch_files() {
         ));
     });
 
-    assert_eq!(names(&directory.path().join("a")), ["kept"]);
+    assert_eq!(
+        names(&directory.path().join("a")),
+        [".iggy-mutations.lock", "kept"]
+    );
 }
 
 #[test]
@@ -367,7 +388,7 @@ fn given_runtime_dropped_with_put_in_flight_when_calling_again_should_remove_scr
 }
 
 #[test]
-fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
+fn given_overwrites_and_deletes_when_done_should_leave_only_the_directory_lock() {
     let (directory, store) = store();
     shard_runtime().block_on(async {
         put(&store, "a/object", b"first").await;
@@ -377,7 +398,177 @@ fn given_overwrites_and_deletes_when_done_should_leave_an_empty_directory() {
         assert!(deleted.is_ok(), "{deleted:?}");
     });
 
-    assert_eq!(names(&directory.path().join("a")), Vec::<String>::new());
+    assert_eq!(names(&directory.path().join("a")), [".iggy-mutations.lock"]);
+}
+
+#[test]
+fn given_busy_mutation_workers_when_callers_cancel_should_hold_slots_until_work_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let kept = directory.path().join("kept");
+    std::fs::write(&kept, b"kept").unwrap();
+    let targets: Vec<_> = (0..MUTATION_WORKERS.len())
+        .map(|index| {
+            let parent = directory.path().join(index.to_string());
+            std::fs::create_dir(&parent).unwrap();
+            parent.join("object")
+        })
+        .collect();
+
+    shard_runtime().block_on(async {
+        let mut threads = HashSet::new();
+        let mut releases = Vec::new();
+        for target in &targets {
+            let (release, held) = mpsc::channel::<()>();
+            let (started, running) = oneshot::channel();
+            let mut call = Box::pin(locked(target, move |_| {
+                started.send(std::thread::current().id()).unwrap();
+                held.recv_timeout(Duration::from_secs(10))
+                    .map_err(io::Error::other)
+            }));
+            let Either::Right((thread, _)) = select(&mut call, running).await else {
+                panic!("mutation ended before it was released");
+            };
+            threads.insert(thread.unwrap());
+            releases.push(release);
+            drop(call);
+        }
+        assert_eq!(threads.len(), MUTATION_WORKERS.len());
+        assert!(
+            MUTATION_WORKERS
+                .iter()
+                .all(|slot| slot.try_lock().is_none())
+        );
+
+        let waiting = Arc::new(());
+        for _ in 0..32 {
+            let captured = Arc::clone(&waiting);
+            let retry = locked(&kept, move |path| {
+                drop(captured);
+                std::fs::remove_file(path)
+            });
+            assert!(retry.now_or_never().is_none());
+        }
+        assert_eq!(Arc::strong_count(&waiting), 1, "canceled retries piled up");
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        let reused = locked(&kept, |_| Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert!(threads.contains(&reused));
+        assert_eq!(std::fs::read(kept).unwrap(), b"kept");
+    });
+}
+
+#[test]
+fn given_a_locked_directory_when_deleting_should_let_another_store_progress() {
+    const TEST_NAME: &str =
+        "fs::tests::given_a_locked_directory_when_deleting_should_let_another_store_progress";
+    const CHILD_ROOT: &str = "IGGY_FS_LOCK_TEST_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let lock = std::fs::File::create(root.join(".iggy-mutations.lock")).unwrap();
+        lock.lock().unwrap();
+        std::fs::write(root.join("ready"), b"").unwrap();
+        // The parent closes the pipe to release the lock, even on panic.
+        assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
+        return;
+    }
+
+    let (directory, busy) = store();
+    let (elsewhere, other) = store();
+    let root = directory.path();
+    let targets: Vec<_> = (0..MUTATION_WORKERS.len())
+        .map(|index| [index.to_string()])
+        .collect();
+    for [key] in &targets {
+        std::fs::write(root.join(key), b"original").unwrap();
+    }
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST_NAME])
+        .env(CHILD_ROOT, root)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    shard_runtime().block_on(async {
+        compio::time::timeout(Duration::from_secs(5), async {
+            while !root.join("ready").exists() {
+                assert!(holder.try_wait().unwrap().is_none(), "lock holder exited");
+                compio::time::sleep(LOCK_RETRY_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("child did not acquire the directory lock");
+        let waiting = join_all(
+            targets
+                .iter()
+                .map(|[key]| wait_for_contention(root.join(key))),
+        );
+        let mut deletes = Box::pin(join_all(targets.iter().map(|keys| busy.delete(keys))));
+        let reached = compio::time::timeout(Duration::from_secs(5), select(waiting, &mut deletes))
+            .await
+            .expect("deletes did not reach the shared lock");
+        let Either::Left((attempts, _)) = reached else {
+            panic!("deletes completed while the other process held the lock");
+        };
+        assert!(attempts.into_iter().all(|attempt| attempt.is_ok()));
+        let replace_elsewhere = async {
+            put(&other, "free", b"other store").await;
+            assert!(elsewhere.path().join("free").is_file());
+            for [key] in &targets {
+                assert_eq!(std::fs::read(root.join(key)).unwrap(), b"original");
+            }
+            // Closing stdin lets the lock holder exit and the deletes retry.
+            drop(holder.stdin.take());
+        };
+        let (results, ()) = compio::time::timeout(
+            Duration::from_secs(5),
+            futures::future::join(deletes, replace_elsewhere),
+        )
+        .await
+        .expect("contended directory prevented progress");
+        assert!(holder.wait().unwrap().success());
+        for result in results {
+            assert!(result.unwrap().is_complete());
+        }
+        for [key] in &targets {
+            assert!(!root.join(key).exists());
+        }
+    });
+}
+
+#[test]
+fn given_a_delete_timed_out_waiting_for_a_directory_lock_should_spare_the_replacement() {
+    let (directory, store) = store();
+    let target = directory.path().join("object");
+    std::fs::write(&target, b"original").unwrap();
+    let lock = std::fs::File::create(directory.path().join(".iggy-mutations.lock")).unwrap();
+    lock.lock().unwrap();
+
+    shard_runtime().block_on(async {
+        let keys = keys(&["object"]);
+        let waiting = wait_for_contention(target.clone());
+        let mut deleting = Box::pin(store.delete(&keys));
+        let reached_lock =
+            compio::time::timeout(Duration::from_secs(5), select(waiting, &mut deleting)).await;
+        assert!(matches!(reached_lock, Ok(Either::Left((Ok(()), _)))));
+        let timed_out = compio::time::timeout(LOCK_RETRY_INTERVAL, deleting).await;
+        assert!(timed_out.is_err());
+        std::fs::write(&target, b"replacement").unwrap();
+        // All dispatched work must be able to finish even while this process holds the lock.
+        compio::time::timeout(Duration::from_secs(5), async {
+            for slot in &MUTATION_WORKERS {
+                drop(slot.lock().await);
+            }
+        })
+        .await
+        .expect("canceled lock wait kept a worker");
+        drop(lock);
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+        assert!(store.delete(&keys).await.unwrap().is_complete());
+        assert!(!target.exists());
+    });
 }
 
 #[test]
@@ -435,7 +626,10 @@ fn given_file_without_header_when_calling_should_refuse_it_and_list_it() {
         assert!(deleted.expect("delete").is_complete());
     });
 
-    assert_eq!(names(&directory.path().join("a")), ["object"]);
+    assert_eq!(
+        names(&directory.path().join("a")),
+        [".iggy-mutations.lock", "object"]
+    );
 }
 
 #[test]
@@ -543,6 +737,145 @@ fn given_damaged_body_when_reading_should_return_it_as_it_is() {
 
     assert_eq!(&read.bytes[..], b"bodx");
     assert_eq!(head.crc32c, Some(crc32c::crc32c(b"body")));
+}
+
+#[test]
+fn given_a_body_with_a_short_final_chunk_when_verifying_should_check_its_exact_bytes() {
+    let (directory, store) = store();
+    let key = "a/object";
+    let mut body = vec![1; 2 * WRITE_LEN + 7];
+    body[WRITE_LEN..2 * WRITE_LEN].fill(2);
+    body[2 * WRITE_LEN..].fill(3);
+    let checksum = crc32c::crc32c(&body);
+    let size = body.len() as u64;
+
+    shard_runtime().block_on(async {
+        store
+            .put(key, PutBody::from_bytes(body), &PutOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.head_verified(key, size).await.unwrap().crc32c,
+            Some(checksum)
+        );
+
+        let path = directory.path().join(key);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(store.head(key).await.unwrap().crc32c, Some(checksum));
+        assert!(is_malformed(&store.head_verified(key, size).await));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_split_indexed_header_when_verifying_should_recheck_the_index_file() {
+    struct Check {
+        replace: std::cell::Cell<Option<(PathBuf, PathBuf)>>,
+    }
+
+    impl IndexedLogCheck for Check {
+        fn entry_len(&self) -> usize {
+            size_of::<u64>()
+        }
+
+        fn header_len(&self) -> usize {
+            2
+        }
+
+        fn position(&self, _previous: Option<&[u8]>, entry: &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(entry.try_into().ok()?))
+        }
+
+        fn batch_len(&self, header: &[u8], entry: Option<&[u8]>) -> Option<u64> {
+            match (header, entry) {
+                (b"CD", None) => Some((WRITE_LEN - 1) as u64),
+                (b"AB", Some(_)) => {
+                    if let Some((replacement, original)) = self.replace.take() {
+                        std::fs::rename(replacement, original).unwrap();
+                    }
+                    Some(2)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let (directory, store) = store();
+    let (log, index) = ("a/log", "a/index");
+    let mut body = vec![0; WRITE_LEN + 1];
+    body[..2].copy_from_slice(b"CD");
+    body[WRITE_LEN - 1..].copy_from_slice(b"AB");
+    let size = body.len() as u64;
+    let position = (WRITE_LEN - 1) as u64;
+    let check = Check {
+        replace: std::cell::Cell::new(None),
+    };
+    shard_runtime().block_on(async {
+        store
+            .put(log, PutBody::from_bytes(body), &PutOptions::default())
+            .await
+            .unwrap();
+        store
+            .put(
+                index,
+                PutBody::from_bytes(position.to_le_bytes().to_vec()),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .head_verified_indexed(log, index, size, &check, &VerificationProgress::default())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let path = directory.path().join(index);
+        let replacement = directory.path().join("a/replacement");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        check.replace.set(Some((replacement, path)));
+        assert!(matches!(
+            store.head_verified_indexed(log, index, size, &check, &VerificationProgress::default()).await,
+            Err(ObjectStoreError::Contended { key }) if key == index
+        ));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_replaced_file_with_preserved_header_and_mtime_should_refuse_the_old_revision() {
+    let (directory, store) = store();
+    let path = directory.path().join("a/object");
+    shard_runtime().block_on(async {
+        put(&store, "a/object", b"body").await;
+        let verified = store.open_object("a/object").await.unwrap();
+        verified.verify_body("a/object").await.unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let temporary = directory.path().join("a/replacement");
+        std::fs::write(&temporary, bytes).unwrap();
+        std::fs::File::open(&temporary)
+            .unwrap()
+            .set_modified(verified.last_modified)
+            .unwrap();
+        std::fs::rename(temporary, &path).unwrap();
+
+        let current = store.open_object("a/object").await.unwrap();
+        assert_eq!(
+            current.header.etag.to_string(),
+            verified.header.etag.to_string()
+        );
+        assert_eq!(current.last_modified, verified.last_modified);
+        assert!(!verified.same_version(&current));
+    });
 }
 
 /// A put syncs the directories of its key once per store, then its scratch
@@ -696,8 +1029,11 @@ fn given_key_clashing_with_another_when_calling_should_refuse_or_find_nothing() 
         assert_eq!(list_keys(&store, "", 1000).await, ["a", "c/d"]);
     });
 
-    assert_eq!(names(directory.path()), ["a", "c"]);
-    assert_eq!(names(&directory.path().join("c")), ["d"]);
+    assert_eq!(names(directory.path()), [".iggy-mutations.lock", "a", "c"]);
+    assert_eq!(
+        names(&directory.path().join("c")),
+        [".iggy-mutations.lock", "d"]
+    );
 }
 
 /// A continuation inside one directory must skip the directories before it
@@ -799,6 +1135,7 @@ fn given_stale_scratch_file_when_listing_should_remove_only_it() {
         [
             format!(".fresh.{etag}"),
             ".hidden".to_owned(),
+            ".iggy-mutations.lock".to_owned(),
             "object".to_owned()
         ]
     );
@@ -818,7 +1155,14 @@ fn given_stale_scratch_file_when_a_foreign_store_lists_should_keep_it() {
     let listed = shard_runtime().block_on(list_keys(&foreign, "a/", 1000));
 
     assert_eq!(listed, ["a/object"]);
-    assert_eq!(names(&parent), [scratch, "object".to_owned()]);
+    assert_eq!(
+        names(&parent),
+        [
+            ".iggy-mutations.lock".to_owned(),
+            scratch,
+            "object".to_owned()
+        ]
+    );
 }
 
 #[cfg(unix)]

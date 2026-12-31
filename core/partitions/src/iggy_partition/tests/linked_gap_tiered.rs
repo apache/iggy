@@ -37,7 +37,9 @@ use crate::chain_rebuild::{
     rebuild_front,
 };
 use crate::object_delete::ObjectDeleteWork;
-use crate::segment_chain::{Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, write_chain};
+use crate::segment_chain::{
+    Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE, chain_path, create_chain, write_chain,
+};
 use crate::segment_upload::upload_segment;
 use crate::state_transfer::PartitionStateTransferOffer;
 use crate::tiered_floor::AdvanceTieredFloor;
@@ -45,6 +47,8 @@ use crate::{RemoteObjects, RemoteSegments, SegmentLocation};
 use iggy_common::PollingStrategy;
 use iggy_object_store::{MemoryStore, ObjectStore, SegmentKey, SegmentMetadata, SegmentObject};
 use std::collections::BTreeMap;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 
 pub(super) const REMOTE: SegmentLocation = SegmentLocation::Remote;
 pub(super) const LOCAL: SegmentLocation = SegmentLocation::Local;
@@ -98,13 +102,17 @@ async fn tiered_linked_primary(
 }
 
 /// Upload up to `count` sealed segments oldest first, as the primary does,
-/// and commit the floor advance of each, which evicts it. Returns the first
-/// and last offset of each advance.
+/// and commit the floor advance of each, which evicts it. The truncation the
+/// primary offers is committed first, as its timed pass commits it. Returns
+/// the first and last offset of each advance.
 async fn tier<S: ObjectStore>(
     partition: &mut IggyPartition<IggyMessageBus>,
     store: &S,
     count: usize,
 ) -> Vec<(u64, u64)> {
+    if let Some(trim_point) = partition.trim_point_to_commit(None) {
+        partition.note_committed_truncation(Some(trim_point));
+    }
     let mut advanced = Vec::new();
     while advanced.len() < count {
         let Some(upload) = partition.next_segment_upload() else {
@@ -234,10 +242,14 @@ async fn given_a_linked_log_above_zero_when_its_segments_are_tiered_should_mark_
         ]
     );
 
+    // Nothing tells a gap the log never held from one below which retention
+    // removed segments, so the first advance from zero waits for the
+    // truncation of the gap.
+    assert_eq!(partition.chain_trim_point(), Some(99));
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+
     let advanced = Box::pin(tier(&mut partition, &*store, usize::MAX)).await;
 
-    // The log never held the offsets below its first segment, so its first
-    // advance needs no committed truncation to start at zero.
     assert_eq!(advanced, [(0, 104), (105, 201)]);
     assert_eq!(partition.tiered_floor(), Some(201));
     assert_eq!(
@@ -445,6 +457,8 @@ async fn given_a_removed_segment_below_a_gap_when_deletes_run_should_delete_its_
         pass(&mut partition, &deleter, later, committed).await,
         Some(ObjectDeleteWork::Delete {
             start_offsets: vec![100],
+            retry_etags: BTreeMap::new(),
+            bound: committed,
         })
     );
 
@@ -541,6 +555,124 @@ async fn given_an_empty_front_left_by_retention_when_a_batch_continues_after_a_g
     );
 }
 
+/// This replica's own retention removed 0..=2 before the topic was tiered,
+/// and another replica can still hold them. The chain holds only its
+/// header, as a build that appended the trim point after creating the chain
+/// left it. That append fails, and the log goes on above a gap before it is
+/// retried.
+#[compio::test]
+async fn given_a_failed_trim_append_when_the_log_continues_after_a_gap_should_wait_for_the_committed_truncation()
+ {
+    const READ_ONLY: u32 = 0o444;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    Box::pin(commit_linked(
+        &mut partition,
+        &config,
+        &[origin_batch(0, 3)],
+    ))
+    .await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    Box::pin(partition.remove_sealed_segments_up_to(2)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(shape(&partition), [(3, 3, LOCAL, false)]);
+    let directory = config.get_partition_path(1, 1, 0);
+    create_chain(&directory, &PREFIX).await.unwrap();
+    Box::pin(partition.open_segment_chain(PREFIX))
+        .await
+        .unwrap();
+    let chain = chain_path(&directory);
+    let mode = std::fs::metadata(&chain).unwrap().permissions().mode();
+    std::fs::set_permissions(&chain, Permissions::from_mode(READ_ONLY)).unwrap();
+    // Root ignores the mode, so the append cannot be made to fail.
+    if std::fs::OpenOptions::new().write(true).open(&chain).is_ok() {
+        return;
+    }
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    std::fs::set_permissions(&chain, Permissions::from_mode(mode)).unwrap();
+    assert_eq!(partition.chain_trim_point(), None);
+    assert_eq!(partition.pending_tiering(), Some(PREFIX));
+
+    Box::pin(commit_linked(
+        &mut partition,
+        &config,
+        &[origin_batch(100, 2)],
+    ))
+    .await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    let stored = partition.next_segment_upload().unwrap().record;
+    assert_eq!((stored.start_offset, stored.end_offset), (100, 101));
+
+    assert_eq!(
+        stored_advance(&mut partition),
+        None,
+        "an advance covers 0..=2 before their delete"
+    );
+    assert_eq!(partition.chain_trim_point(), Some(99));
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+    partition.note_committed_truncation(Some(99));
+    assert_eq!(
+        stored_advance(&mut partition),
+        Some(AdvanceTieredFloor {
+            start: 0,
+            up_to: 101,
+            hash: stored.hash,
+        })
+    );
+}
+
+/// A build that retired an empty front above a gap without moving the trim
+/// point left a chain with none below the new front.
+#[compio::test]
+async fn given_a_gap_front_left_without_a_trim_point_when_its_segment_is_stored_should_record_it_first()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let store = Rc::new(MemoryStore::new());
+    let (config, mut partition) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = [origin_batch(0, 3), origin_batch(100, 2)];
+    Box::pin(commit_linked(&mut partition, &config, &batches[..1])).await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    Box::pin(partition.remove_sealed_segments_up_to(2)).await;
+    Box::pin(commit_linked(&mut partition, &config, &batches[1..])).await;
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    drop(partition);
+    let directory = config.get_partition_path(1, 1, 0);
+    let records: Vec<_> = chain_records(Path::new(&directory))
+        .await
+        .into_iter()
+        .filter(|record| !matches!(record, ChainRecord::TrimPoint(_)))
+        .collect();
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    };
+    write_chain(&directory, &chain).await.unwrap();
+    let mut partition = Box::pin(rebooted(&config, store)).await;
+    assert_eq!(partition.chain_trim_point(), None);
+    assert_eq!(shape(&partition)[0], (100, 101, LOCAL, true));
+
+    assert_eq!(stored_advance(&mut partition), None);
+    assert_eq!(partition.pending_tiering(), Some(PREFIX));
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.chain_trim_point(), Some(99));
+    assert_eq!(partition.trim_point_to_commit(None), Some(99));
+}
+
+/// The advance a primary sends once the store holds its next segment.
+fn stored_advance(partition: &mut IggyPartition<IggyMessageBus>) -> Option<AdvanceTieredFloor> {
+    let (upload, _scope, attempt) = partition.begin_segment_upload()?;
+    partition.finish_segment_upload(
+        attempt,
+        &upload.record,
+        &Ok(Ok(crate::StoredSegment::default())),
+    )
+}
+
 #[compio::test]
 async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store_should_restore_each_gap()
  {
@@ -562,6 +694,7 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
     let recovered = crate::segment_recovery::load_tiered_segments(
         &config,
         IggyNamespace::new(1, 1, 0),
+        PREFIX.created_revision,
         config.segment_size,
         false,
         &PartitionStats::default(),
@@ -577,6 +710,14 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
         watermark: None,
         floor,
         stems_without_log: &recovered.stems_without_log,
+        replica_count: 3,
+        front_gap_start: crate::segment_recovery::read_gap_start(
+            &config.get_messages_path(1, 1, 0, front.start_offset),
+            front,
+            config.disk_io,
+        )
+        .await
+        .unwrap(),
     };
     assert!(matches!(chain_loss(&local), ChainLoss::Rebuild));
     let request = StoreViewRequest {
@@ -594,13 +735,6 @@ async fn given_a_lost_chain_of_an_evicted_linked_log_when_rebuilt_from_the_store
             anchors: &BTreeMap::new(),
             local_sealed: &[],
             checkpoint_start: None,
-            front_gap_start: crate::segment_recovery::read_gap_start(
-                &config.get_messages_path(1, 1, 0, front.start_offset),
-                front,
-                config.disk_io,
-            )
-            .await
-            .unwrap(),
         },
     )
     .unwrap();
@@ -762,7 +896,7 @@ async fn given_a_gap_between_the_last_remote_and_the_first_local_segment_when_tr
 
 /// Stage every segment `offer` carries on `receiver`.
 async fn staged_segments<B: MessageBus>(
-    receiver: &IggyPartition<B>,
+    receiver: &mut IggyPartition<B>,
     offer: &PartitionStateTransferOffer,
 ) -> Vec<crate::state_transfer::StagedSegmentMeta> {
     let mut staged = Vec::with_capacity(offer.segments.len());
@@ -780,6 +914,186 @@ async fn staged_segments<B: MessageBus>(
 }
 
 #[compio::test]
+async fn given_a_linked_gap_after_an_empty_tiered_checkpoint_when_reopening_should_replay_the_new_segment()
+ {
+    Box::pin(replay_gap_after_empty_tiered_checkpoint(true)).await;
+}
+
+#[compio::test]
+async fn given_an_empty_tiered_checkpoint_without_a_private_link_when_reopening_should_replay_the_gap()
+ {
+    Box::pin(replay_gap_after_empty_tiered_checkpoint(false)).await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the offer, disk writes, WAL reopen, and readback are one recovery scenario"
+)]
+async fn replay_gap_after_empty_tiered_checkpoint(keep_private_link: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let store = Rc::new(MemoryStore::new());
+    let (origin_config, mut origin) = Box::pin(tiered_linked_primary(
+        &root.path().join("origin"),
+        store.clone(),
+    ))
+    .await;
+    origin.log.journal().inner.set_repair_retention(true);
+    let first = origin_batch(0, 9);
+    Box::pin(commit_linked(&mut origin, &origin_config, &[first])).await;
+    Box::pin(origin.rotate_segment(&origin_config))
+        .await
+        .unwrap();
+    Box::pin(store_and_evict(&mut origin, &store, 1)).await;
+    let offer = Box::pin(serve_offer(&mut origin)).await;
+    assert!(offer.segments.is_empty());
+
+    let (config, mut receiver) = Box::pin(linked_backup(&root.path().join("receiver"))).await;
+    Box::pin(receiver.install_state_transfer_with_chain(
+        &config,
+        offer.commit_op,
+        Vec::new(),
+        &offer.offsets.1,
+        offer.chain.as_ref().map(|chain| chain.1.as_slice()),
+    ))
+    .await
+    .unwrap();
+    let wal = Rc::clone(receiver.persistence.as_ref().unwrap());
+    let cursor = wal.segment_checkpoint().unwrap();
+    assert_eq!(
+        (cursor.start_offset, cursor.length, cursor.next_offset),
+        (9, 0, 9)
+    );
+    assert_eq!(
+        shape(&receiver),
+        [(0, 8, REMOTE, false), (9, 9, LOCAL, false)]
+    );
+    let log9 = config.get_messages_path(1, 1, 0, 9);
+    let log20 = config.get_messages_path(1, 1, 0, 20);
+    assert_eq!(file_len(Path::new(&log9)), 0);
+
+    Box::pin(commit_linked(
+        &mut origin,
+        &origin_config,
+        &[origin_batch(20, 2)],
+    ))
+    .await;
+    let next = std::fs::read(origin_config.get_messages_path(1, 1, 0, 20)).unwrap();
+    let op = origin.consensus.commit_min();
+    Box::pin(receiver.on_replicate(retained_prepare(&origin, op))).await;
+    Box::pin(commit_held_through(&mut receiver, &config, op)).await;
+    assert!(
+        Box::pin(receiver.flush_committed_messages(&config))
+            .await
+            .unwrap()
+    );
+    wal.sync();
+    receiver.start_persistence();
+    wal.drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(wal.durable_op(), op);
+    assert_eq!(wal.checkpoint_op(), offer.commit_op);
+    assert_eq!(wal.segment_reference(op).unwrap().start_offset, 20);
+    assert!(!Path::new(&log9).exists());
+    assert_eq!(std::fs::read(&log20).unwrap(), next);
+    drop(wal);
+    drop(receiver);
+
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let wal_dir = directory.join("prepares-0");
+    let retained = std::fs::read_dir(&wal_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("segment-") && name.ends_with("-9.log")
+        })
+        .unwrap();
+    assert_eq!(file_len(&retained), 0);
+    // An install links the empty segment. A regular roll can publish the
+    // same boundary without a private inode because no body was appended.
+    if !keep_private_link {
+        std::fs::remove_file(retained).unwrap();
+    }
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (wal, prepares) = PartitionPersistence::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    let reopened = wal.segment_checkpoint().unwrap();
+    assert_eq!(reopened, cursor);
+    let entry = prepares
+        .iter()
+        .find(|prepare| prepare.header().op == op)
+        .unwrap();
+    assert_eq!(&entry.as_slice()[size_of::<PrepareHeader>()..], next);
+    assert_eq!(std::fs::read(&log20).unwrap(), next);
+    assert_eq!(file_len(Path::new(&log9)), 0);
+
+    let (mut receiver, _) = recording_partition_at(1, 3);
+    let recovered = Box::pin(crate::load_tiered_segments(
+        &config,
+        namespace,
+        0,
+        receiver.effective_segment_size(),
+        true,
+        &PartitionStats::default(),
+        Some(reopened),
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("tiered boot after WAL open: {error:?}"));
+    receiver.set_linked(true);
+    receiver.set_partition_dir(directory.to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut receiver, &directory);
+    receiver
+        .restore_retry_checkpoint(wal.checkpoint_op())
+        .await
+        .unwrap();
+    receiver.log.retire_front().unwrap();
+    Box::pin(crate::partition_storage::hydrate_partition_log(
+        &mut receiver,
+        directory.to_str().unwrap(),
+        1,
+        1,
+        0,
+        recovered,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        shape(&receiver),
+        [(0, 8, REMOTE, false), (9, 9, LOCAL, false)]
+    );
+    commit_to_last_segment(&mut receiver);
+    assert_eq!(receiver.offset_frontier(), 9);
+    Box::pin(receiver.open_persistence_with_recovered(
+        journal::partition_journal::PARTITION_WAL_BYTES_MAX,
+        std::time::Duration::ZERO,
+        Some((wal, prepares)),
+    ))
+    .await
+    .unwrap();
+    Box::pin(commit_held_through(&mut receiver, &config, op)).await;
+    assert!(
+        Box::pin(receiver.flush_committed_messages(&config))
+            .await
+            .unwrap()
+    );
+    receiver.set_remote_segments(Rc::new(RemoteSegments::new(store, layout())));
+    assert_eq!(
+        shape(&receiver),
+        [(0, 8, REMOTE, false), (20, 21, LOCAL, true)]
+    );
+    assert!(std::fs::read(&log20).unwrap() == next);
+    let mut expected_poll = next;
+    iggy_binary_protocol::linked::clear_linked(&mut expected_poll).unwrap();
+    assert_eq!(
+        Box::pin(polled(&mut receiver, PollingStrategy::offset(20), 2)).await,
+        (Some(21), 2, expected_poll)
+    );
+    assert!(!Path::new(&log9).exists());
+}
+
+#[compio::test]
 async fn given_a_receiver_whose_wal_owns_its_segments_when_a_linked_log_with_gaps_is_installed_should_continue_and_boot_into_it()
  {
     let store = Rc::new(MemoryStore::new());
@@ -791,7 +1105,7 @@ async fn given_a_receiver_whose_wal_owns_its_segments_when_a_linked_log_with_gap
     let remote_segments = || Rc::new(RemoteSegments::new(store.clone(), layout()));
     receiver.set_remote_segments(remote_segments());
 
-    let staged = Box::pin(staged_segments(&receiver, &offer)).await;
+    let staged = Box::pin(staged_segments(&mut receiver, &offer)).await;
     Box::pin(receiver.install_state_transfer_with_chain(
         &config,
         offer.commit_op,

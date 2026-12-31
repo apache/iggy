@@ -739,7 +739,24 @@ async fn given_a_ready_cluster_when_the_metadata_view_is_contested_should_refuse
     shard.tick_primary_rebalance().await;
     assert!(probe_round(&shard, [1, 1]).await);
 
-    shard.fence_rebalance_authority(&suspect_primary(METADATA_GROUP, 1));
+    let heartbeat_of_a_newer_view = MessageBag::Commit(
+        encode_commit_batch(
+            CLUSTER,
+            1,
+            &[CommitEntry::new(
+                METADATA_GROUP,
+                0,
+                1,
+                0,
+                0,
+                HeartbeatState::Busy,
+                1,
+                0,
+            )],
+        )
+        .unwrap(),
+    );
+    shard.fence_rebalance_authority(&heartbeat_of_a_newer_view);
     assert!(
         !metadata.tiered_storage_cluster_ready(),
         "the fence drops the verdict with the authority"
@@ -993,7 +1010,7 @@ fn coordinator_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<Shard
         .register_learners(LearnerSet::new(&members, &learners).expect("learners"))
         .expect("registers");
     consensus.init();
-    owner_of(bus, consensus, None)
+    owner_of(bus, consensus, None, MuxStateMachine::default())
 }
 
 async fn answer_probe_of(shard: &TestShard, node: u8) {

@@ -22,7 +22,7 @@
 
 use std::sync::Arc;
 
-use consensus::{LocalPipeline, Sequencer, VsrConsensus, oneshot_channel};
+use consensus::{LocalPipeline, PlaneKind, Sequencer, VsrConsensus, oneshot_channel};
 use futures::FutureExt;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::requests::partitions::{
@@ -99,6 +99,7 @@ pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
         LocalPipeline::new(),
     );
     consensus.init();
+    grant_quorum_lease(&consensus);
     let mut partition = Box::new(IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,
@@ -116,6 +117,11 @@ pub(super) async fn partition_with_messages_at_revision<B: MessageBus + Clone>(
     assert_eq!(partition.offsets().commit_offset, payloads.len() as u64 - 1);
 
     (*partition, config)
+}
+
+/// Grant a fresh heartbeat quorum lease to a multi-voter primary fixture.
+pub(super) fn grant_quorum_lease<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    crate::test_support::grant_quorum_lease(consensus, PlaneKind::Partitions);
 }
 
 /// Replica 0 of three as the primary of a view whose superblock write has
@@ -138,6 +144,24 @@ pub(super) fn primary_with_pending_view_write<B: MessageBus>(
     );
     consensus.set_view(view);
     consensus.set_log_view(view);
+    consensus.init();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        partitions_config().segment_size,
+    );
+    partition.set_created_revision(created_revision);
+    partition
+}
+
+/// Replica 1 of three as a normal backup of view 0, which still hears its
+/// primary.
+pub(super) fn normal_backup<B: MessageBus>(
+    bus: B,
+    namespace: IggyNamespace,
+    created_revision: u64,
+) -> IggyPartition<B> {
+    let consensus = VsrConsensus::new(1, 1, 3, namespace.inner(), bus, LocalPipeline::new());
     consensus.init();
     let mut partition = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),

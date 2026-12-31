@@ -23,7 +23,7 @@ use futures::channel::oneshot;
 use futures::lock::Mutex;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use tracing::warn;
 
 use crate::fatal::NoteDescriptorExhaustion;
@@ -328,28 +328,45 @@ pub async fn truncate_file(file: &fs::File, length: u64) -> io::Result<()> {
 ///
 /// # Errors
 /// Returns thread creation, operation, or interrupted-worker errors.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the worker owns the permit until the filesystem operation ends, even on cancellation"
+)]
 pub async fn run_blocking<T: Send + 'static>(
     name: &'static str,
     operation: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    // TODO: Separate bounded bulk cleanup from short calls without releasing
-    // either permit before its filesystem operation has actually completed.
-    // Cancellation must not admit another operation while this one owns filesystem state.
+    type Job = Box<dyn FnOnce() + Send>;
     thread_local! {
-        static WORKER: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        static WORKER: Arc<Mutex<Option<mpsc::Sender<Job>>>> = Arc::default();
     }
-    let permit = WORKER.with(Arc::clone).lock_owned().await;
+    let mut permit = WORKER.with(Arc::clone).lock_owned().await;
+    let worker = if let Some(worker) = permit.as_ref() {
+        worker.clone()
+    } else {
+        let (worker, jobs) = mpsc::channel::<Job>();
+        drop(
+            std::thread::Builder::new()
+                .name("iggy-fs".into())
+                .spawn(move || {
+                    for job in jobs {
+                        // A panicking job closes its reply channel; the worker can
+                        // still service later filesystem operations.
+                        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+                    }
+                })?,
+        );
+        *permit = Some(worker.clone());
+        worker
+    };
     let (sender, receiver) = oneshot::channel();
-    // Detached: the operation finishes even if the caller is dropped.
-    drop(
-        std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                let _permit = permit;
-                // A dropped caller no longer waits for the result.
-                let _: Option<()> = sender.send(operation()).ok();
-            })?,
-    );
+    worker
+        .send(Box::new(move || {
+            let result = operation();
+            drop(permit);
+            drop(sender.send(result));
+        }))
+        .map_err(|_| io::Error::other(format!("{name} stopped")))?;
     receiver
         .await
         .map_err(|_| io::Error::other(format!("{name} stopped")))?
@@ -368,6 +385,28 @@ mod tests {
     use crate::executor::create_shard_executor;
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::FileExt;
+
+    #[compio::test]
+    async fn given_repeated_blocking_calls_when_one_is_cancelled_should_reuse_the_worker_in_order()
+    {
+        let (started, wait_started) = oneshot::channel();
+        let (release, wait_release) = mpsc::channel();
+        let mut first = Box::pin(run_blocking("first", move || {
+            started.send(std::thread::current().id()).unwrap();
+            wait_release.recv().unwrap();
+            Ok(())
+        }));
+        let futures::future::Either::Left((Ok(thread), _)) =
+            futures::future::select(wait_started, first.as_mut()).await
+        else {
+            panic!("the first operation must wait for release");
+        };
+        drop(first);
+        let mut next = Box::pin(run_blocking("next", || Ok(std::thread::current().id())));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        release.send(()).unwrap();
+        assert_eq!(next.await.unwrap(), thread);
+    }
 
     #[test]
     fn given_nested_directory_with_symlink_when_removing_should_preserve_external_target() {

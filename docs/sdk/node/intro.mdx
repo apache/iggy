@@ -30,7 +30,8 @@ docker run --rm \
 cargo run --bin iggy-server -- --fresh --with-default-root-credentials
 ```
 
-The environment variables make the server reachable through the published port (it binds to `127.0.0.1` inside the container by default) and set the root credentials the samples log in with. Without `--with-default-root-credentials` (or the `IGGY_ROOT_USERNAME` / `IGGY_ROOT_PASSWORD` variables), a fresh server refuses to start. For source runs, `--fresh` deletes existing local server data. Explicit credential environment variables take precedence over the default-root flag. Bootstrap settings do not replace credentials already stored in recovered data.
+The environment variables make the server reachable through the published port (it binds to `127.0.0.1` inside the container by default) and set the root credentials the samples log in with. Without `--with-default-root-credentials` (or the `IGGY_ROOT_USERNAME` / `IGGY_ROOT_PASSWORD` variables), a fresh server refuses to start.
+For source runs, `--fresh` deletes existing local server data. Explicit credential environment variables take precedence over the default-root flag. Bootstrap settings do not replace credentials already stored in recovered data.
 
 Save the following snippets as `producer.mjs` and `consumer.mjs` in the project where you installed the SDK. Run `node producer.mjs` before `node consumer.mjs`. A consumer group sample follows them.
 
@@ -178,7 +179,8 @@ try {
 
 The other parameters are those of `client.consumerGroup` and apply to the reader of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer creates a missing group. With `createGroup: false` it still creates the ones on shadow topics.
 
-`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadError`. Pass its `origin` to `seek` to move that partition, and start the loop again. `origin` is `undefined` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. An error that stops a partition ends the loop with a `GeoReadError`. Pass its `origin` to `seek` to move that partition, and start the loop again.
+`origin` is `undefined` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ### Running the samples again
 
@@ -196,9 +198,17 @@ The client constructor accepts a few options:
 
 - **reconnect**: automatic reconnection with `{ enabled, interval, maxRetries }`.
 - **heartbeatInterval**: the client pings the server every 5 seconds by default. `0` disables heartbeats. When server heartbeat eviction is enabled, silent consumer-group members can be evicted, so keep it well below the server's heartbeat timeout.
+
+  > Unreleased: while heartbeats are enabled, the client also checks on each heartbeat tick whether a replica link has received no bytes for 30 seconds and closes it so half-open connections fail over. Detection follows `heartbeatInterval`, and setting `heartbeatInterval` to `0` disables this silence check as well.
 - **maxResponseFrameSize**: response frames larger than this limit (default 64 MiB) are rejected and close the connection. Raise it when polling very large batches.
+- **clientRack**: the rack, or zone, of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The connection string key is `client_rack`. An empty rack throws `TypeError`.
 - **poolSize**: the client currently supports exactly one pooled connection. `min`/`max` above 1 throw.
 - **TLS**: set `transport: 'TLS'` and pass Node `tls.ConnectionOptions` in `options`. See the [tcp-tls example](https://github.com/apache/iggy/tree/server-0.10.0/examples/node/src/tcp-tls).
+
+> Unreleased: `RawClient` replaces the `sessionReset` event with `session`. Its `SessionChange` payload contains `state` and `signedIn`. Ignore `state === 'active'` to handle resets only. On `active`, `signedIn` is always true. Otherwise it indicates whether a signed-in session ended.
+> Read `sessionState` for the current state. `canAuthenticate` is true while the client is signed in, is signing in or has credentials to sign in again. Custom `RawClient` implementations that emit `partitionRoute` must also include `metadataOp: bigint` in the event payload so stale routes cannot replace newer partition counts.
+>
+> After `client.disconnect()`, a pending `reader.next()` stays paused without signing the client back in; a fresh `next()`, `commit()`, `seek()` or sign-in resumes reads. With `CommitPolicy.Manual` or `CommitPolicy.Auto` in a consumer group, a partition whose stored offset was moved by another member restarts at the reader's `start` strategy, so use `PollingStrategy.Next` instead of `PollingStrategy.First` when you want to avoid replaying from offset 0 after a rebalance.
 
 ## Beyond the basics
 
@@ -208,11 +218,23 @@ The client constructor accepts a few options:
 - **Errors**: the package exports `ResponseError`, `DeserializeError`, `ProtocolFrameError`, and `VsrEvictionError` for precise error handling.
   For example, `client.client.list()` returns `[]` for an empty list and rejects with `DeserializeError` if the reply ends partway through a client record.
 
+> Unreleased: `client.offset.get()` accepts an optional `signal` (`AbortSignal`) in the request object to cancel the lookup.
+
+```javascript
+const offset = await client.offset.get({
+  streamId,
+  topicId,
+  consumer: Consumer.Group('my-group'),
+  partitionId: 0,
+  signal: AbortSignal.timeout(2000),
+});
+```
+
 > Unreleased: `client.stream.get()` and `client.topic.get()` reject with `DeserializeError` the same way when the reply ends partway through a stream or topic record. On `0.11.0` a reply cut in the fixed part or the name throws `RangeError`, and one cut inside an options block throws a plain `Error`, so catching `RangeError` alone misses it.
-
-> Unreleased: `client.client.getMe()` and `client.client.get({ clientId })` return the consumer groups of the client in `consumerGroups`, in group id order, each with its `streamId`, `topicId` and `groupId`. `client.client.get({ clientId })` returns `null` for an id that no connected client has. The `userId` of a client info is `null` for a client that has not signed in. `0.11.0` returns no consumer groups and gives a client that has not signed in the user id 4294967295.
-
-> Unreleased: `client.user.updatePermissions({ userId })` without `permissions` removes every permission of the user, as the Rust SDK does for `None`. `0.11.0` requires `permissions`.
+>
+> `client.client.getMe()` and `client.client.get({ clientId })` return the consumer groups of the client in `consumerGroups`, in group id order, each with its `streamId`, `topicId` and `groupId`. `client.client.get({ clientId })` returns `null` for an id that no connected client has. The `userId` of a client info is `null` for a client that has not signed in. `0.11.0` returns no consumer groups and gives a client that has not signed in the user id 4294967295.
+>
+> `client.user.updatePermissions({ userId })` without `permissions` removes every permission of the user, as the Rust SDK does for `None`. `0.11.0` requires `permissions`.
 
 See the [foreign/node README](https://github.com/apache/iggy/tree/server-0.10.0/foreign/node) for the full API walkthrough.
 
@@ -224,6 +246,8 @@ stream emits an `error` event before `close`. An existing stream error, includin
 one passed to `destroy(error)`, takes precedence. A shutdown rejection that is
 not an `Error` is available as the emitted error's `cause`.
 
+> Unreleased (breaking change): an early stream end caused by `break` out of a `for await` loop or `stream/promises` `pipeline` (`ABORT_ERR` or `ERR_STREAM_PREMATURE_CLOSE`) does not hide a failed shutdown. `singleConsumerStream` and `groupConsumerStream` now also emit failed closes and offset rewinds on `error` before `close` (including closing without a session or timing out before rewinding offsets), while keeping refused group leaves silent; attach an `error` listener before destroying the stream.
+
 ```javascript
 const readable = consumer.toReadable();
 
@@ -234,6 +258,34 @@ readable.on('error', (error) => {
 // When you are done consuming messages:
 readable.destroy();
 ```
+
+### Connection events
+
+> Unreleased: `Client` and `SingleClient` report their connection lifecycle through `on`, `once`, `off` and `removeListener`. `0.11.0` has no such methods.
+
+Register listeners before the first command. The client dials lazily when the first command runs, and it announces `connecting` on the next tick.
+
+```javascript
+const onError = (error) => console.error('Connection error:', error);
+
+client
+  .on('connecting', () => console.log('Dialing the server'))
+  .once('connected', () => console.log('Connected'))
+  .on('error', onError)
+  .on('end', () => console.log('Client destroyed'));
+
+try {
+  await client.system.ping();
+} catch (error) {
+  console.error('Ping failed:', error);
+} finally {
+  // Stop reporting errors. Pass the same function that you registered.
+  client.off('error', onError);
+  await client.destroy();
+}
+```
+
+`off` and `removeListener` remove one registration of the function per call. `end` fires once, after `destroy()` has closed every link, and no event follows it. `await client.destroy()` resolves after `end`.
 
 ## Examples
 

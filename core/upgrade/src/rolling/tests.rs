@@ -30,6 +30,10 @@ use iggy::prelude::ClusterOperationBlocker;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+mod activation;
+mod cancel_after_stop;
+mod maintenance_window;
+
 const SOURCE: Digest = TARGET;
 const TARGET: Digest = Digest([2; 32]);
 const HISTORICAL: Digest = Digest([3; 32]);
@@ -477,12 +481,25 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
         .into_iter()
         .find(|identity| identity.key.wire == WireRevision(17))
         .expect("wire revision 17");
+    let matrix = compiled_matrix().expect("catalog");
+    let destination = ReleaseKey::parse("0.10.1-edge.16", 23).expect("target release");
+    let target = SelectedExecutable {
+        identity: matrix
+            .identity(&destination)
+            .expect("target identity")
+            .clone(),
+        ..target()
+    };
+    let request = AssessmentRequest {
+        target: destination.clone(),
+        ..request()
+    };
     let world = FakeWorld::new(
         3,
         HISTORICAL,
         BTreeMap::from([
             (HISTORICAL, historical.clone()),
-            (TARGET, candidate_identity().expect("candidate")),
+            (TARGET, target.identity.clone()),
         ]),
     );
     let directory = TempDir::new().expect("journal directory");
@@ -490,21 +507,20 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
     let mut executor = world.clone();
     let survey = survey(&world, &mut executor).await.expect("survey");
     let assessment = assess(
-        &compiled_matrix().expect("catalog"),
-        &request(),
+        &matrix,
+        &request,
         &deployment_observation(&survey),
         &exclusive(),
     )
     .expect("assessment");
-    let plan = rolling_plan(&survey, target(), None).expect("plan");
+    let plan = rolling_plan(&survey, target, None).expect("plan");
 
     let refused = controller.accept(plan, &assessment);
 
-    let candidate = candidate_identity().expect("candidate").key;
     let alternative = RefusedRoute {
         steps: vec![(
             historical.key.clone(),
-            candidate.clone(),
+            destination.clone(),
             StepMode::CoordinatedRestart,
         )],
         reason: RouteRefusal::ModeNotAccepted,
@@ -522,7 +538,7 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
             .filter(|line| line.starts_with("Refused: ") || line.starts_with("Feasible: "))
             .collect::<Vec<_>>(),
         vec![format!(
-            "Refused: {} to {candidate} by coordinated_restart: the operator does not accept this mode.",
+            "Refused: {} to {destination} by coordinated_restart: the operator does not accept this mode.",
             historical.key
         )],
         "{explanation}"

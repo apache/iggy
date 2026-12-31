@@ -55,7 +55,7 @@ public sealed partial class NativeRecoveryTests
                 waiting = Task.Run(async () =>
                 {
                     var operation = client.Mutations.EnterAsync(MutationLane.Metadata, CommandCodes.CREATE_STREAM_CODE,
-                        ReadOnlyMemory<byte>.Empty, default, true, generation, cancellation.Token);
+                        ReadOnlyMemory<byte>.Empty, default, true, generation, cancellation.Token).AsTask();
                     admitted.Set();
                     await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
                 }, cancellation.Token);
@@ -235,13 +235,23 @@ public sealed partial class NativeRecoveryTests
     [InlineData("malformed roster")]
     public async Task given_a_bound_recovery_sign_in_when_its_roster_read_fails_should_keep_the_session(string failure)
     {
-        // A lost link ends the roster read only at its 30 s deadline.
         using var cluster = new RecoveryCluster(TimeSpan.FromSeconds(45));
         using var client = await cluster.ConnectAsync();
+        // The first session binds its second node in the background, and that bind must not count as one of the recovery.
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
         const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
         var malformed = failure == "malformed roster";
         var corrupt = malformed;
         var lost = 0;
+        var rebound = Signal();
+        cluster.OnBind = request =>
+        {
+            if (Volatile.Read(ref lost) != 0)
+            {
+                rebound.TrySetResult();
+            }
+            return Answer(request);
+        };
         var registrations = new ConcurrentQueue<MockRequest>();
         cluster.OnRegister = request =>
         {
@@ -269,22 +279,25 @@ public sealed partial class NativeRecoveryTests
         cluster.PingEviction = EvictionReason.SessionError;
         await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync(cluster.Token));
         await cluster.UntilAsync(() => !registrations.IsEmpty);
-        var binds = Binds(cluster);
 
         if (malformed)
         {
             // The roster stays malformed, so a recovery that read it again would not end.
             await ((Task)typeof(TcpMessageStream).GetField("_sessionRecovery", fields)!.GetValue(client)!)
                 .WaitAsync(cluster.Token);
-            Assert.Equal(binds, Binds(cluster));
+            Assert.Equal(1, Binds(cluster));
             Assert.Equal(ConnectionState.Disconnected,
                 (ConnectionState)(int)typeof(TcpMessageStream).GetField("_stateValue", fields)!.GetValue(client)!);
+            using var fastCheck = CancellationTokenSource.CreateLinkedTokenSource(cluster.Token);
+            fastCheck.CancelAfter(TimeSpan.FromSeconds(2));
+            await Assert.ThrowsAsync<NotConnectedException>(() => StoreAsync(client, fastCheck.Token));
+            Assert.False(fastCheck.IsCancellationRequested);
             Volatile.Write(ref corrupt, false);
             await client.ConnectAsync(cluster.Token);
         }
         else
         {
-            await cluster.UntilAsync(() => Binds(cluster) > binds);
+            await rebound.Task.WaitAsync(cluster.Token);
         }
         await StoreAsync(client, cluster.Token);
 
@@ -363,6 +376,8 @@ public sealed partial class NativeRecoveryTests
     {
         using var cluster = new RecoveryCluster(TimeSpan.FromSeconds(45));
         using var client = await cluster.ConnectAsync();
+        // The first session binds its second node in the background, and that bind must not count as one of the attempt.
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
         var roster = Signal();
         var release = Signal();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cluster.Token);
@@ -565,6 +580,212 @@ public sealed partial class NativeRecoveryTests
     }
 
     [Fact]
+    public async Task given_a_pending_auto_login_when_another_connect_starts_should_share_the_open_connection()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = ConfiguredClient(cluster);
+        var registering = Signal();
+        var release = Signal();
+        cluster.HoldReply = request => request.Operation == (byte)VsrOperation.Register
+            ? Hold(registering, release) : Task.CompletedTask;
+        var first = client.ConnectAsync(cluster.Token);
+        await registering.Task.WaitAsync(cluster.Token);
+        var second = client.ConnectAsync(cluster.Token);
+        release.SetResult();
+
+        await Task.WhenAll(first, second).WaitAsync(cluster.Token);
+        Assert.Equal(1, cluster.Coordinator.Registrations + cluster.Primary.Registrations);
+        Assert.Equal(ConnectionState.Authenticated, client.State);
+    }
+
+    [Fact]
+    public async Task given_a_send_starting_during_an_explicit_login_when_the_new_user_binds_should_fail_unauthenticated_and_not_send_under_new_user()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
+        var logoutReached = Signal();
+        var releaseLogout = Signal();
+        cluster.HoldReply = request => request.Operation == (byte)VsrOperation.Logout
+            ? Hold(logoutReached, releaseLogout) : Task.CompletedTask;
+
+        var loginTask = client.LoginUserAsync("other", "secret", cluster.Token);
+        await logoutReached.Task.WaitAsync(cluster.Token);
+
+        var sendTask = client.SendMessagesAsync(Identifier.Numeric(10), Identifier.Numeric(20),
+            Apache.Iggy.Kinds.Partitioning.EntityIdString("key"),
+            [new Apache.Iggy.Messages.Message(Guid.NewGuid(), new byte[] { 1, 2, 3 })], cluster.Token);
+
+        releaseLogout.TrySetResult();
+
+        await loginTask;
+        var error = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => sendTask);
+        Assert.Equal(VsrError.UNAUTHENTICATED, error.StatusCode);
+        Assert.Empty(cluster.Sends);
+    }
+
+    [Fact]
+    public async Task given_an_explicit_login_when_authenticated_event_fires_should_allow_immediate_calls()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{cluster.Coordinator.Port}",
+            Protocol = Protocol.Tcp,
+            HeartbeatInterval = TimeSpan.FromHours(1)
+        }, NullLoggerFactory.Instance);
+        await client.ConnectAsync(cluster.Token);
+
+        var rosterHeld = Signal();
+        var releaseRoster = Signal();
+        cluster.HoldReply = request => request.Code == CommandCodes.GET_CLUSTER_METADATA_CODE
+            ? Hold(rosterHeld, releaseRoster) : Task.CompletedTask;
+
+        var handlerCall = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.SubscribeConnectionEvents(async change =>
+        {
+            if (change.CurrentState == ConnectionState.Authenticated)
+            {
+                try
+                {
+                    await StoreAsync(client, cluster.Token);
+                    handlerCall.TrySetResult(null);
+                }
+                catch (Exception ex)
+                {
+                    handlerCall.TrySetResult(ex);
+                }
+            }
+        });
+
+        var loginTask = client.LoginUserAsync("user", "secret", cluster.Token);
+        await rosterHeld.Task.WaitAsync(cluster.Token);
+        Assert.NotEqual(ConnectionState.Authenticated, client.State);
+        releaseRoster.TrySetResult();
+
+        await loginTask;
+        var error = await handlerCall.Task.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token);
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task given_an_overlapping_login_during_a_logout_when_the_connection_drops_should_log_out_once_and_succeed()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = await cluster.ConnectAsync();
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
+
+        var logoutCount = 0;
+        var logoutReached = Signal();
+        var releaseLogout = Signal();
+        cluster.OnCoordinator = request =>
+        {
+            if (request.Operation == (byte)VsrOperation.Logout)
+            {
+                if (Interlocked.Increment(ref logoutCount) == 1)
+                {
+                    logoutReached.TrySetResult();
+                    releaseLogout.Task.Wait(TimeSpan.FromSeconds(5));
+                    throw new IOException("connection dropped during logout");
+                }
+            }
+            return null;
+        };
+
+        var logoutTask = client.LogoutUserAsync(cluster.Token);
+        await logoutReached.Task.WaitAsync(cluster.Token);
+
+        var loginTask = client.LoginUserAsync("other", "secret", cluster.Token);
+        Assert.False(loginTask.IsCompleted);
+        releaseLogout.TrySetResult();
+
+        await Record.ExceptionAsync(() => logoutTask);
+        await loginTask.WaitAsync(TimeSpan.FromSeconds(5), cluster.Token);
+        Assert.Equal(1, Volatile.Read(ref logoutCount));
+        await StoreAsync(client, cluster.Token);
+    }
+
+    [Fact]
+    public async Task given_session_recovery_with_unreachable_nodes_when_connect_is_called_should_fail_after_max_retries()
+    {
+        using var cluster = new RecoveryCluster();
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{cluster.Coordinator.Port}",
+            Protocol = Protocol.Tcp,
+            HeartbeatInterval = TimeSpan.FromMilliseconds(250),
+            ReconnectionSettings = new ReconnectionSettings
+            {
+                Enabled = true,
+                MaxRetries = 1,
+                InitialDelay = TimeSpan.FromMilliseconds(5),
+                MaxDelay = TimeSpan.FromMilliseconds(10),
+                WaitAfterReconnect = TimeSpan.Zero
+            }
+        }, NullLoggerFactory.Instance);
+        await client.ConnectAsync(cluster.Token);
+        await client.LoginUserAsync("user", "secret", cluster.Token);
+        await cluster.UntilAsync(() => Binds(cluster) == 1);
+
+        cluster.PingEviction = EvictionReason.SessionError;
+        await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync(cluster.Token));
+        cluster.Coordinator.Kill();
+        cluster.Primary.Kill();
+
+        await cluster.UntilAsync(() => client.State == ConnectionState.Disconnected);
+        using var connectLimit = CancellationTokenSource.CreateLinkedTokenSource(cluster.Token);
+        connectLimit.CancelAfter(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAnyAsync<Exception>(() => client.ConnectAsync(connectLimit.Token));
+        Assert.False(connectLimit.IsCancellationRequested,
+            "ConnectAsync must not be blocked forever by session recovery retries.");
+    }
+
+    [Fact]
+    public async Task given_session_recovery_when_ca_file_is_invalid_should_stop_recovery_and_fail_calls()
+    {
+        var badCaPath = Path.Combine(Path.GetTempPath(), $"iggy-bad-ca-{Guid.NewGuid():N}.pem");
+        await File.WriteAllTextAsync(badCaPath, "not-a-valid-pem-certificate", TestContext.Current.CancellationToken);
+        try
+        {
+            using var cluster = new RecoveryCluster();
+            var config = new IggyClientConfigurator
+            {
+                BaseAddress = $"127.0.0.1:{cluster.Coordinator.Port}",
+                Protocol = Protocol.Tcp,
+                HeartbeatInterval = TimeSpan.FromMilliseconds(25),
+                ReconnectionSettings = new ReconnectionSettings
+                {
+                    Enabled = true,
+                    MaxRetries = 1,
+                    InitialDelay = TimeSpan.FromMilliseconds(5),
+                    MaxDelay = TimeSpan.FromMilliseconds(10),
+                    WaitAfterReconnect = TimeSpan.Zero
+                }
+            };
+            using var client = new TcpMessageStream(config, NullLoggerFactory.Instance);
+            await client.ConnectAsync(cluster.Token);
+            await client.LoginUserAsync("user", "secret", cluster.Token);
+            await cluster.UntilAsync(() => Binds(cluster) == 1);
+
+            config.TlsSettings.CertificatePath = badCaPath;
+            config.TlsSettings.Enabled = true;
+
+            cluster.PingEviction = EvictionReason.SessionError;
+            await Assert.ThrowsAnyAsync<Exception>(() => client.PingAsync(cluster.Token));
+
+            await cluster.UntilAsync(() => client.State == ConnectionState.Disconnected);
+            using var callLimit = CancellationTokenSource.CreateLinkedTokenSource(cluster.Token);
+            callLimit.CancelAfter(TimeSpan.FromSeconds(2));
+            await Assert.ThrowsAsync<InvalidCertificatePathException>(() => StoreAsync(client, callLimit.Token));
+            Assert.False(callLimit.IsCancellationRequested);
+        }
+        finally
+        {
+            File.Delete(badCaPath);
+        }
+    }
+
+    [Fact]
     public async Task given_a_coordinator_eviction_during_another_links_metadata_call_when_redial_fails_should_keep_recovery_running()
     {
         using var cluster = new RecoveryCluster { PrimaryLeads = true };
@@ -575,7 +796,7 @@ public sealed partial class NativeRecoveryTests
                 Moq.It.IsAny<Moq.It.IsAnyType>(), Moq.It.IsAny<Exception?>(), Moq.It.IsAny<Func<Moq.It.IsAnyType, Exception?, string>>()))
             .Callback(new Moq.InvocationAction(invocation =>
             {
-                if (invocation.Arguments[3] is InvalidCertificatePathException)
+                if (invocation.Arguments[3] is VsrRequestOutcomeUnknownException or IOException)
                 {
                     retry.TrySetResult();
                 }
@@ -601,6 +822,7 @@ public sealed partial class NativeRecoveryTests
         await cluster.UntilAsync(() => Binds(cluster) == 1);
         var metadata = Signal();
         var repaired = false;
+        var dropRegister = false;
         var primaryMetadata = 0;
         var coordinatorMetadata = 0;
         cluster.OnPrimary = request =>
@@ -626,16 +848,19 @@ public sealed partial class NativeRecoveryTests
                 ? Reply(request.Operation, [.. new byte[4], .. BinaryFactory.CreateStreamPayload(1, 0, "created", 0, 0, 0)])
                 : Reply(request.Operation, [], VsrError.TRANSIENT_NOT_ACCEPTED);
         };
+        cluster.OnRegister = request => Volatile.Read(ref dropRegister)
+            ? throw new IOException("Transient connection drop during redial.")
+            : Answer(request);
         var create = client.CreateStreamAsync("created", token: cluster.Token);
         await metadata.Task.WaitAsync(cluster.Token);
         Assert.Equal(0, Volatile.Read(ref coordinatorMetadata));
         Assert.True(Volatile.Read(ref primaryMetadata) > 0);
-        config.TlsSettings.Enabled = true;
+        Volatile.Write(ref dropRegister, true);
         var evicted = 0;
         cluster.OnCoordinator = request => request.Code == CommandCodes.PING_CODE && Interlocked.Exchange(ref evicted, 1) == 0
             ? Eviction(EvictionReason.SessionError) : null;
         await retry.Task.WaitAsync(cluster.Token);
-        config.TlsSettings.Enabled = false;
+        Volatile.Write(ref dropRegister, false);
         Volatile.Write(ref repaired, true);
         Assert.NotNull(await create.WaitAsync(cluster.Token));
         Assert.True(cluster.Coordinator.Registrations + cluster.Primary.Registrations >= 2);

@@ -25,17 +25,18 @@ use crate::links::{
     committing_cancelled, lost_link, pause_before_retry, read_reply,
 };
 use crate::session_owner::{
-    FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner,
+    FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner, SignOut,
 };
 use crate::vsr::{decode_reply_for, reply_commit, reply_view};
 use bytes::Bytes;
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
-    DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE,
-    LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
+    DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+    LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
+    SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, RequestHeader, operation_for_code};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -61,17 +62,20 @@ use iggy_binary_protocol::{
 use iggy_common::{
     BinaryOperationLineage, ClientState, CommitErrorScope, Credentials, DeferredPollOptions,
     DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, Partitioning,
-    PartitioningKind, RoutedCount, calculate_32,
+    PartitioningKind, RoutedCount, calculate_32, with_binary_lineage,
 };
+use racks::{RackCache, reads_on_primary};
 use route_cache::RouteCache;
 use std::future::pending;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
 
+mod racks;
 mod route_cache;
 
 pub const MAX_DEFERRED_REQUESTS: usize = 64;
@@ -90,9 +94,13 @@ const ROUTE_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
     pub(crate) static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
+    /// Optional shutdown drain deadline for background auto-commit offset stores.
+    /// Ending the store inside the driver at this deadline ensures `OperationUncertain` is
+    /// returned cleanly so the caller abandons the operation instead of leaking a lane block.
+    pub(crate) static STORE_DEADLINE: watch::Receiver<Option<Instant>>;
 }
 
-pub use route_cache::PartitionKey;
+pub use route_cache::{PartitionKey, ROUTE_IDLE_MAX};
 
 pub use iggy_common::{
     binary_operation_deadline as operation_deadline, with_binary_deadline as with_deadline,
@@ -160,8 +168,13 @@ pub struct OperationDriver {
     session: Arc<SessionOwner>,
     links: ReplicaLinks,
     routes: Mutex<RouteCache>,
+    incarnation_changes: AtomicU64,
     discovery: Mutex<Weak<OnceCell<bool>>>,
     deferred_requests: tokio::sync::Semaphore,
+    /// The rack of the client, which reads from the replicas and sends to
+    /// the primaries in it.
+    client_rack: Option<String>,
+    racks: Mutex<RackCache>,
 }
 
 impl OperationDriver {
@@ -171,9 +184,27 @@ impl OperationDriver {
             session: Arc::clone(links.session()),
             links,
             routes: Mutex::default(),
+            incarnation_changes: AtomicU64::new(0),
             discovery: Mutex::default(),
             deferred_requests: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
+            client_rack: None,
+            racks: Mutex::default(),
         }
+    }
+
+    /// The driver of a client in `client_rack`, `None` for one that reads
+    /// and sends through the primaries only.
+    pub(crate) fn with_client_rack(self, client_rack: Option<String>) -> Self {
+        Self {
+            client_rack,
+            ..self
+        }
+    }
+
+    /// Whether this client names a rack, so a balanced send prefers the
+    /// partitions whose primary is in it.
+    pub(crate) const fn has_client_rack(&self) -> bool {
+        self.client_rack.is_some()
     }
 
     pub(crate) const fn links(&self) -> &ReplicaLinks {
@@ -203,6 +234,20 @@ impl OperationDriver {
         )
     }
 
+    pub(crate) fn observe_partition_count(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        details: &iggy_common::TopicDetails,
+    ) {
+        self.routes()
+            .observe_partition_count(stream_id, topic_id, details, self.session.fence());
+    }
+
+    pub(crate) fn incarnation_changes(&self) -> u64 {
+        self.incarnation_changes.load(Ordering::Acquire)
+    }
+
     /// The partition count of a topic once the route of `partition_id` is usable. The write to
     /// that partition needs the same lookup, and finds the route in the cache.
     pub(crate) async fn count_by_route(
@@ -218,7 +263,7 @@ impl OperationDriver {
             partition_id,
         };
         let lineage = self.session.operation_lineage().lineage();
-        let route = self.route(&key, lineage, deadline).await?;
+        let route = self.route(&key, lineage, deadline, false).await?;
         let newest = self.routes().partition_count(
             stream_id,
             topic_id,
@@ -229,7 +274,9 @@ impl OperationDriver {
     }
 
     /// The incarnation of the first partition of a topic, which no other topic has, or `None`
-    /// without such a topic. Every name of the topic leads to the same one.
+    /// without such a topic. Every name of the topic leads to the same one. Always queries a
+    /// replica rather than returning a cached route so a topic recreated by another client does
+    /// not match its old incarnation.
     pub(crate) async fn topic_incarnation(
         &self,
         stream_id: &Identifier,
@@ -241,17 +288,24 @@ impl OperationDriver {
             topic_id: topic_id.clone(),
             partition_id: 0,
         };
+        let fence = self.session.fence();
         let lineage = self.session.operation_lineage().lineage();
-        match self.route(&key, lineage, deadline).await {
+        match self.lookup(&key, fence, lineage, deadline).await {
             Ok(route) => Ok(Some(route.incarnation)),
-            Err(error) if is_namespace_miss(&error) => Ok(None),
+            Err(error) if is_namespace_miss(&error) => {
+                self.routes()
+                    .invalidate_partitions(stream_id, topic_id, &[0]);
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
 
     pub(crate) fn begin_sign_in(&self) -> Result<ExplicitSignIn<'_>, IggyError> {
-        let (lineage, owed) = self.session.begin_sign_in()?;
-        if owed {
+        let (lineage, needs_fresh_link) = self.session.begin_sign_in()?;
+        if needs_fresh_link
+            || (!self.session.epoch().bound && self.links.state() == ClientState::Authenticating)
+        {
             self.session
                 .in_lineage(lineage.lineage(), || self.links.disconnect());
         }
@@ -289,8 +343,9 @@ impl OperationDriver {
     }
 
     /// An `auto_commit` poll whose outcome is unknown after it left the client
-    /// ends with `FetchProgressUncertain` and blocks its partition until an
-    /// abandon, because the server can still store its offset.
+    /// ends with `FetchProgressUncertain` and blocks its partition until a
+    /// definitive late binary reply arrives or the caller abandons it, because
+    /// the server can still store its offset.
     pub(crate) async fn poll_with_options(
         &self,
         request: &PollMessagesRequest,
@@ -367,32 +422,50 @@ impl OperationDriver {
         .await
     }
 
-    /// The partitions grouped by primary endpoint and split to fit one wait
-    /// request each. Each group keeps the order of `partitions`, and the first
+    /// The partitions grouped by primary and by the node that reads them,
+    /// and split to fit one wait request each. That node is the primary
+    /// without a client rack, and for a reader whose fetches all need the
+    /// primary (`on_primary`), such as a consumer group's, which so skips the
+    /// rack lookups. Each group keeps the order of `partitions`, and the first
     /// failed lookup in that order is the error.
     pub(crate) async fn readiness_groups(
         &self,
         stream_id: &Identifier,
         topic_id: &Identifier,
         partitions: &[u32],
+        on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
         let lineage = self.session.operation_lineage().lineage();
+        let rack = self.client_rack.as_deref().filter(|_| !on_primary);
+        // A reader in a rack groups by primary only to size and place
+        // requests, and reads each partition in its rack, so an idle cached
+        // route serves.
         let routes = self
             .routes_of(
                 stream_id,
                 topic_id,
                 partitions,
                 lineage,
-                operation_deadline(),
+                (operation_deadline(), rack.is_some()),
             )
             .await?;
-        let mut endpoints = std::collections::BTreeMap::<u8, Vec<u32>>::new();
+        if rack.is_some() {
+            self.refresh_racks(stream_id, topic_id).await;
+        }
+        let mut endpoints = std::collections::BTreeMap::<(u8, u8), Vec<u32>>::new();
+        let racks = self.racks();
+        let reads = rack.map(|rack| racks.reads(rack, stream_id, topic_id, Instant::now()));
         for (&partition_id, route) in partitions.iter().zip(routes) {
+            let primary = route.primary_replica;
+            let reader = reads
+                .as_ref()
+                .map_or(primary, |reads| reads.node(partition_id, primary));
             endpoints
-                .entry(route.primary_replica)
+                .entry((primary, reader))
                 .or_default()
                 .push(partition_id);
         }
+        drop(racks);
         let mut groups = Vec::with_capacity(endpoints.len());
         for replica_partitions in endpoints.into_values() {
             groups.extend(
@@ -433,6 +506,11 @@ impl OperationDriver {
         Ok(sections)
     }
 
+    /// A fetch that stores no offset and reads no stored one goes to the
+    /// replica in the rack of the client that [`Self::replica_for`] names.
+    /// After a failure there the primary reads, in the same slot, by the same
+    /// deadline and with the same fences, and [`Self::read_on_replica`] tells
+    /// which failures pause the replica.
     async fn fetch_response(&self, request: &FetchMessagesRequest) -> Result<CallReply, IggyError> {
         DeferredPollOptions::from(request).validate_fetch(request.count)?;
         let started = Instant::now();
@@ -450,29 +528,70 @@ impl OperationDriver {
         if let Some(limit) = self.links.reply_body_limit() {
             fit_fetch_reply(&mut request, limit)?;
         }
+        // A group fetch needs the primary, but moves and reads no stored
+        // offset, so it goes out again after a lost reply.
         let progress_poll = request.auto_commit
             || request
                 .targets
                 .iter()
                 .any(|target| target.strategy.kind == WirePollingStrategy::next().kind);
         with_deadline(deadline, async {
+            if !reads_on_primary(&request) {
+                self.refresh_racks(&stream_id, &topic_id).await;
+            }
+            // The choice of the replica follows the wait for the slot, so it
+            // sees the pauses that other reads set meanwhile.
             let _lease = self.deferred_lease().await?;
-            let call = Call::new(
-                FETCH_MESSAGES_CODE,
-                request.to_bytes(),
-                RequestTarget::Partition(PartitionTarget {
-                    stream_id: &stream_id,
-                    topic_id: &topic_id,
-                    partition_id,
-                    context: Some(self.read_context()),
-                }),
-                operation_deadline(),
-            );
-            self.drive_reply(Call {
-                started,
-                progress_poll,
-                fetch: Some(request),
-                ..call
+            let mut replica = self.replica_for(&stream_id, &topic_id, &request);
+            if replica.is_some()
+                && let Err(error) = self
+                    .fence_rack_read(&stream_id, &topic_id, &mut request)
+                    .await
+            {
+                debug!(
+                    "Failed to look up the routes of a read in the rack of the client: {error}. The primary reads instead."
+                );
+                replica = None;
+            }
+            // The read on the primary continues the caller's read on the
+            // replica, so it fails as that read would once the caller signed
+            // in or out meanwhile.
+            with_binary_lineage(Some(self.session.operation_lineage()), async {
+                let call = |code| {
+                    Call::new(
+                        code,
+                        request.to_bytes(),
+                        RequestTarget::Partition(PartitionTarget {
+                            stream_id: &stream_id,
+                            topic_id: &topic_id,
+                            partition_id,
+                            context: Some(self.read_context()),
+                        }),
+                        operation_deadline(),
+                    )
+                };
+                if let Some(replica) = replica {
+                    let call = Call {
+                        started,
+                        replica: Some(replica),
+                        fetch: Some(request.clone()),
+                        ..call(FETCH_MESSAGES_FROM_REPLICA_CODE)
+                    };
+                    if let Some(reply) = self
+                        .read_on_replica(call, replica, (&stream_id, &topic_id), &request)
+                        .await?
+                    {
+                        return Ok(reply);
+                    }
+                }
+                let primary_call = call(FETCH_MESSAGES_CODE);
+                self.drive_reply(Call {
+                    started,
+                    progress_poll,
+                    fetch: Some(request),
+                    ..primary_call
+                })
+                .await
             })
             .await
         })
@@ -485,6 +604,34 @@ impl OperationDriver {
         DeferredLease::acquire(&self.deferred_requests, operation_deadline()).await
     }
 
+    pub(crate) async fn send_messages(
+        &self,
+        payload: Bytes,
+        partitioning: PartitioningKind,
+        context: Option<PartitionContext>,
+    ) -> Result<Bytes, IggyError> {
+        let (metadata_length, body) = payload
+            .split_first_chunk()
+            .ok_or(IggyError::InvalidCommand)?;
+        let request = body
+            .get(..u32::from_le_bytes(*metadata_length) as usize)
+            .and_then(|metadata| SendMessagesHeader::decode_from(metadata).ok())
+            .ok_or(IggyError::InvalidCommand)?;
+        let WirePartitioning::PartitionId(partition_id) = request.partitioning else {
+            return Err(IggyError::FeatureUnavailable);
+        };
+        let target = RequestTarget::Partition(PartitionTarget {
+            stream_id: &Identifier::try_from(&request.stream_id)?,
+            topic_id: &Identifier::try_from(&request.topic_id)?,
+            partition_id,
+            context,
+        });
+        let mut call = Call::new(SEND_MESSAGES_CODE, payload, target, operation_deadline());
+        // Only the caller knows the key or balancing cursor and can order the batch in another partition.
+        call.retry_history = partitioning == PartitioningKind::PartitionId;
+        self.drive(call).await
+    }
+
     pub(crate) async fn send_raw(
         &self,
         code: u32,
@@ -493,17 +640,9 @@ impl OperationDriver {
     ) -> Result<Bytes, IggyError> {
         let (stream, topic, partition_id) = match code {
             SEND_MESSAGES_CODE => {
-                let (metadata_length, body) = payload
-                    .split_first_chunk()
-                    .ok_or(IggyError::InvalidCommand)?;
-                let request = body
-                    .get(..u32::from_le_bytes(*metadata_length) as usize)
-                    .and_then(|metadata| SendMessagesHeader::decode_from(metadata).ok())
-                    .ok_or(IggyError::InvalidCommand)?;
-                let WirePartitioning::PartitionId(partition_id) = request.partitioning else {
-                    return Err(IggyError::FeatureUnavailable);
-                };
-                (request.stream_id, request.topic_id, partition_id)
+                return self
+                    .send_messages(payload, PartitioningKind::PartitionId, context)
+                    .await;
             }
             POLL_MESSAGES_CODE => {
                 let request = PollMessagesRequest::decode_from(&payload)
@@ -518,7 +657,8 @@ impl OperationDriver {
                     .await;
             }
             // Each target carries its own fence, and a zero one takes the route.
-            FETCH_MESSAGES_CODE => {
+            // The driver picks the replica of a read from one.
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 let request = FetchMessagesRequest::decode_from(&payload)
                     .map_err(|_| IggyError::InvalidCommand)?;
                 return self.fetch_messages(&request).await;
@@ -606,6 +746,7 @@ impl OperationDriver {
                 POLL_MESSAGES_CODE
                     | POLL_MESSAGES_DEFERRED_CODE
                     | FETCH_MESSAGES_CODE
+                    | FETCH_MESSAGES_FROM_REPLICA_CODE
                     | CANCEL_DEFERRED_REQUEST_CODE
                     | GET_CONSUMER_OFFSET_CODE
             )
@@ -699,18 +840,57 @@ impl OperationDriver {
         attempts: Attempts,
     ) -> Result<CallReply, CallFailure> {
         let lineage = self.session.operation_lineage().lineage();
-        let started = SessionEpoch {
-            lineage,
-            ..self.session.epoch()
+        if call.code != iggy_binary_protocol::codes::LOGOUT_USER_CODE {
+            let started = SessionEpoch {
+                lineage,
+                ..self.session.epoch()
+            };
+            return self.drive_attempts(&mut call, attempts, started).await;
+        }
+        let SignOut::Started(started) = self
+            .session
+            .begin_sign_out(lineage, || self.links.signed_out())?
+        else {
+            return Ok(CallReply {
+                body: Bytes::new(),
+                uncertain_fetch: None,
+                commit: 0,
+            });
         };
+        let mut guard = SignOutGuard {
+            driver: self,
+            lineage,
+            call: &mut call,
+            status: SignOutStatus::Unfinished,
+        };
+        let result = self.drive_attempts(guard.call, attempts, started).await;
+        guard.status = match &result {
+            Ok(_) => SignOutStatus::Completed,
+            Err(failure) if failure.error == IggyError::Unauthenticated => {
+                SignOutStatus::AlreadySignedOut
+            }
+            Err(_) => SignOutStatus::Unfinished,
+        };
+        drop(guard);
+        result
+    }
+
+    async fn drive_attempts(
+        &self,
+        call: &mut Call,
+        attempts: Attempts,
+        started: SessionEpoch,
+    ) -> Result<CallReply, CallFailure> {
         loop {
-            let next = match self.attempt(&mut call, started).await {
+            let next = match self.attempt(call, started).await {
                 Ok(body) => {
                     let uncertain_fetch = match call.accept_fetch_reply(&body) {
                         Ok(uncertain) => uncertain,
-                        Err(error) => return Err(call.end(error).into()),
+                        Err(error) => {
+                            return Err(call.end(error).into());
+                        }
                     };
-                    self.refresh_sign_in(&call);
+                    self.refresh_sign_in(call);
                     call.complete(Ok(()));
                     return Ok(CallReply {
                         body,
@@ -728,7 +908,9 @@ impl OperationDriver {
                     return Err(call.expire().into());
                 }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
-                Next::Again => return Err(call.expire().into()),
+                Next::Again => {
+                    return Err(call.expire().into());
+                }
                 // The reader of the call cancelled it, so its refusal is the answer.
                 Next::Pause | Next::AwaitLink(_)
                     if call.committing() && committing_cancel_requested() =>
@@ -752,6 +934,7 @@ impl OperationDriver {
                     });
                 }
                 Next::Committed(error) => {
+                    call.uncertain = false;
                     call.complete(Err(error.clone()));
                     return Err(error.into());
                 }
@@ -772,7 +955,11 @@ impl OperationDriver {
                 if let Ok(request) = ChangePasswordRequest::decode_from(&frame.body)
                     && let Ok(user) = Identifier::try_from(&request.user_id)
                 {
-                    self.session.refresh_password(&user, &request.new_password);
+                    self.session.refresh_password_matching(
+                        &user,
+                        &request.current_password,
+                        &request.new_password,
+                    );
                 }
             }
             UPDATE_RESOURCE_CODE => {
@@ -808,6 +995,7 @@ impl OperationDriver {
             Some(error) => return Err(Next::Fail(error)),
             None => {}
         }
+        Self::apply_store_deadline(call);
         if Instant::now() >= call.attempt_deadline() {
             return Err(Next::Again);
         }
@@ -828,21 +1016,7 @@ impl OperationDriver {
         // The lane comes first, so a blocked lane ends the call at once, also
         // while no link is ready.
         let mut ticket = self.ticket(call, &context).await?;
-        if call.committing()
-            && let Err(error) = ticket.reserve_fetch(call.deadline).await
-        {
-            call.ticket = Some(ticket);
-            return Err(Next::Fail(error));
-        }
-        let body_len = call
-            .frame
-            .as_ref()
-            .map_or(call.payload.len(), |frame| frame.body.len());
-        if let Err(error) = ticket.reserve(call.code, body_len, call.deadline).await {
-            call.ticket = Some(ticket);
-            return Err(Next::Fail(error));
-        }
-        let hop = match self.hop(call, route).await {
+        let hop = match self.prepare_hop(call, route, &mut ticket).await {
             Ok(hop) => hop,
             Err(next) => {
                 call.ticket = Some(ticket);
@@ -852,15 +1026,16 @@ impl OperationDriver {
         let deadline = call.deadline;
         let fetch = call.fetch.is_some();
         let committing = call.committing();
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
         let watched = self.watched_route(call, &hop);
         let (frame, ticket, partition) = call.frame(ticket, context, started.lineage)?;
         let request = frame.header;
         // An unbound link closes once a request leaves it unanswered.
         let watched = partition.zip(watched).filter(|_| request.session != 0);
         // A committing request whose caller leaves gets one reply to its cancel, which settles it.
-        let late = ticket
-            .settlement()
-            .filter(|_| committing)
+        let late = committing
+            .then(|| ticket.settlement(Arc::downgrade(&hop.link)))
+            .flatten()
             .map(|settlement| late_settlement(settlement, &request, fetch, Arc::clone(&hop.link)));
         let answered = self
             .reply_or_move(
@@ -869,10 +1044,12 @@ impl OperationDriver {
                 watched,
                 started.lineage,
                 deadline,
+                is_store,
             )
             .await;
         let sent = *ticket.sent_flag();
         let Some(result) = answered else {
+            Self::apply_store_deadline(call);
             // The new primary answers the same frame from its log: with the
             // receipt of a committed op, as not committed while the op waits
             // in its pipeline, or by admitting it, since an op that the old
@@ -890,12 +1067,20 @@ impl OperationDriver {
                 ControlFlow::Continue(reply_result) => reply_result,
             },
             // A detached link can still belong to a live session. Its next bind
-            // decides whether the frozen request can be replayed safely.
+            // decides whether the frozen request can be replayed safely. A read
+            // in the rack of the client keeps the refusal and goes to the
+            // primary instead, without a pause of its replica.
             Err(IggyError::Unauthenticated)
-                if request.session != 0 && hop.link.no_session_eviction() =>
+                if request.session != 0
+                    && hop.link.no_session_eviction()
+                    && !call.reads_in_rack() =>
             {
                 Err(IggyError::Disconnected)
             }
+            // A StaleClient eviction removed only the binding of the link, so the
+            // session goes on over a new link, as after a lost one. A read in the
+            // rack of the client keeps the session error, as above.
+            Err(IggyError::StaleClient) if !call.reads_in_rack() => Err(IggyError::Disconnected),
             Err(error) => {
                 call.uncertain |= sent
                     && !lost_link(&error)
@@ -905,6 +1090,69 @@ impl OperationDriver {
             }
         };
         self.settle(call, &hop, result, sent).await
+    }
+
+    async fn prepare_hop(
+        &self,
+        call: &mut Call,
+        route: Option<PartitionEpochRouteResponse>,
+        ticket: &mut LaneTicket,
+    ) -> Result<Hop, Next> {
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        if call.committing() {
+            ticket
+                .reserve_fetch(call.deadline)
+                .await
+                .map_err(Next::Fail)?;
+        }
+        let body_len = call
+            .frame
+            .as_ref()
+            .map_or(call.payload.len(), |frame| frame.body.len());
+        let reserved = tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                return Err(Next::Again);
+            }
+            result = ticket.reserve(call.code, body_len, call.deadline) => result,
+        };
+        reserved.map_err(Next::Fail)?;
+        tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                Err(Next::Again)
+            }
+            result = self.hop(call, route) => result,
+        }
+    }
+
+    fn apply_store_deadline(call: &mut Call) {
+        if call.code == STORE_CONSUMER_OFFSET_CODE
+            && let Some(store_deadline) = Self::current_store_deadline()
+        {
+            call.deadline = call.deadline.min(store_deadline);
+        }
+    }
+
+    fn current_store_deadline() -> Option<Instant> {
+        STORE_DEADLINE.try_with(|rx| *rx.borrow()).ok().flatten()
+    }
+
+    pub(crate) async fn store_deadline_reached() {
+        let Ok(mut rx) = STORE_DEADLINE.try_with(Clone::clone) else {
+            return pending().await;
+        };
+        let deadline = rx
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|guard| *guard);
+        let Some(deadline) = deadline else {
+            return pending().await;
+        };
+        tokio::time::sleep_until(deadline).await;
     }
 
     /// The route that [`Self::watch_route`] follows while `call` waits for
@@ -921,20 +1169,26 @@ impl OperationDriver {
     }
 
     /// The reply that `send` waits for, or `None` once [`Self::watch_route`]
-    /// finds a newer primary of the partition of `watched`.
+    /// finds a newer primary of the partition of `watched` or a store drain
+    /// deadline fires.
     async fn reply_or_move(
         &self,
         send: impl Future<Output = Result<Reply, IggyError>>,
         watched: Option<(&PartitionKey, PartitionEpochRouteResponse)>,
         lineage: u64,
         deadline: Instant,
+        is_store: bool,
     ) -> Option<Result<Reply, IggyError>> {
-        let Some((key, route)) = watched else {
-            return Some(send.await);
+        let has_watch = watched.is_some();
+        let watch = async {
+            if let Some((key, route)) = watched {
+                self.watch_route(key, route, lineage, deadline).await;
+            }
         };
         tokio::select! {
             result = send => Some(result),
-            () = self.watch_route(key, route, lineage, deadline) => None,
+            () = watch, if has_watch => None,
+            () = Self::store_deadline_reached(), if is_store => None,
         }
     }
 
@@ -1010,8 +1264,12 @@ impl OperationDriver {
             if self.session.fence() == fence
                 && routes.merge_lookup(key, answer, fence, None).is_some()
             {
+                self.incarnation_changes
+                    .store(routes.incarnation_changes(), Ordering::Release);
+                drop(routes);
                 return true;
             }
+            drop(routes);
         }
         false
     }
@@ -1069,9 +1327,12 @@ impl OperationDriver {
                 && request.operation == Operation::NonReplicated
                 && !call.committing_fetch()
                 && !is_sign_in(call.code)
+                && !call.reads_in_rack()
                 && outcome.result == Err(IggyError::Unauthenticated)
             {
-                // A detached link refused the read before admission.
+                // A detached link refused the read before admission. A read in
+                // the rack of the client keeps the refusal, so the primary reads
+                // it without a pause of the replica.
                 Err(IggyError::TransientNotAccepted)
             } else if call.uncertain
                 && !matches!(
@@ -1113,8 +1374,8 @@ impl OperationDriver {
             return Err(Next::Fail(IggyError::Unauthenticated));
         }
         let requires_session = started.bound || started.sign_in_owed;
-        if self.session.sign_in_credentials().is_none() {
-            return if requires_session {
+        if self.session.sign_in_target().is_none() {
+            return if requires_session || self.session.sign_in_credentials().is_some() {
                 Err(Next::Fail(IggyError::Unauthenticated))
             } else {
                 Ok(())
@@ -1134,7 +1395,15 @@ impl OperationDriver {
                 || epoch.bound
                 || (requires_session && !epoch.sign_in_owed)
         });
-        match timeout_at(call.deadline, ready).await {
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        let waited = tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                return Err(Next::Fail(IggyError::TransientNotAccepted));
+            }
+            result = timeout_at(call.deadline, ready) => result,
+        };
+        match waited {
             Ok(Ok(epoch)) if epoch.bound && epoch.lineage == started.lineage => Ok(()),
             // The old caller lineage ended or its automatic sign-in was refused.
             Ok(_) => Err(Next::Fail(IggyError::Unauthenticated)),
@@ -1153,7 +1422,17 @@ impl OperationDriver {
         let Some(partition) = &call.partition else {
             return Ok(None);
         };
-        match self.route(&partition.key, lineage, call.deadline).await {
+        let accept_idle = call.replica.is_some();
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        let looked_up = tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                return Err(Next::Again);
+            }
+            result = self.route(&partition.key, lineage, call.deadline, accept_idle) => result,
+        };
+        match looked_up {
             Ok(route) => Ok(Some(route)),
             Err(error) => Err(call.lookup_failed(error)),
         }
@@ -1183,7 +1462,7 @@ impl OperationDriver {
                 &partition.key.topic_id,
                 &unfenced,
                 lineage,
-                call.deadline,
+                (call.deadline, call.replica.is_some()),
             )
             .await;
         let routes = match routes {
@@ -1243,78 +1522,123 @@ impl OperationDriver {
     }
 
     /// The lane ticket of `call`. The call enters its lane on its first
-    /// attempt and keeps the ticket until it ends.
+    /// attempt and keeps the ticket until it ends, unless it must freeze a
+    /// fresh frame under a new partition incarnation.
     async fn ticket(
         &self,
         call: &mut Call,
         context: &PartitionContext,
     ) -> Result<LaneTicket, Next> {
-        match call.ticket.take() {
-            Some(ticket) => Ok(ticket),
-            None if call.progress_poll && (call.fetch.is_some() || call.committing_poll) => {
-                // A ticket blocks only the progress lanes that it holds besides
-                // its own, so a committing poll enters its lane as a fetch
-                // target does. A fetch that commits nothing guards only the
-                // stored offsets that its `Next` targets read.
-                let partitions: Vec<_> = call.fetch.as_ref().map_or_else(
-                    || vec![(call.partition_id(), context.incarnation)],
-                    |request| {
-                        request
-                            .targets
-                            .iter()
-                            .filter(|target| {
-                                request.auto_commit
-                                    || target.strategy.kind == WirePollingStrategy::next().kind
-                            })
-                            .map(|target| (target.partition_id, target.incarnation))
-                            .collect()
-                    },
-                );
-                self.session
-                    .enter_progress_lanes(&partitions, call.deadline)
-                    .await
-                    .map_err(Next::Fail)
+        if call.frame.is_some()
+            && let Some(ticket) = call.ticket.take()
+        {
+            return Ok(ticket);
+        }
+        if call.progress_poll && (call.fetch.is_some() || call.committing_poll) {
+            // A ticket blocks only the progress lanes that it holds besides
+            // its own, so a committing poll enters its lane as a fetch
+            // target does. A fetch that commits nothing guards only the
+            // stored offsets that its `Next` targets read.
+            let mut partitions: Vec<_> = call.fetch.as_ref().map_or_else(
+                || vec![(call.partition_id(), context.incarnation)],
+                |request| {
+                    request
+                        .targets
+                        .iter()
+                        .filter(|target| {
+                            request.auto_commit
+                                || target.strategy.kind == WirePollingStrategy::next().kind
+                        })
+                        .map(|target| (target.partition_id, target.incarnation))
+                        .collect()
+                },
+            );
+            if let Some(ticket) = call.ticket.take() {
+                partitions.sort_unstable();
+                let expected =
+                    partitions
+                        .iter()
+                        .map(|&(partition_id, incarnation)| LaneKey::Progress {
+                            incarnation,
+                            partition_id,
+                        });
+                if ticket.matches_lanes(None, expected) {
+                    return Ok(ticket);
+                }
+                drop(ticket);
             }
-            None => {
-                let key = LaneKey::of(call.code, context, call.partition_id());
-                if call.code == GET_CONSUMER_OFFSET_CODE {
-                    return self
-                        .session
-                        .enter_progress_inspection(
-                            LaneKey::Progress {
-                                incarnation: context.incarnation,
-                                partition_id: call.partition_id(),
-                            },
-                            call.deadline,
-                        )
-                        .await
-                        .map_err(Next::Fail);
+            return self
+                .session
+                .enter_progress_lanes(&partitions, call.deadline)
+                .await
+                .map_err(Next::Fail);
+        }
+        let key = LaneKey::of(call.code, context, call.partition_id());
+        if call.code == GET_CONSUMER_OFFSET_CODE {
+            let progress = LaneKey::Progress {
+                incarnation: context.incarnation,
+                partition_id: call.partition_id(),
+            };
+            if let Some(ticket) = call.ticket.take() {
+                if ticket.matches_lanes(Some(progress), []) {
+                    return Ok(ticket);
                 }
-                if call.progress_poll
-                    || matches!(
-                        call.code,
-                        GET_CONSUMER_OFFSET_CODE
-                            | STORE_CONSUMER_OFFSET_CODE
-                            | DELETE_CONSUMER_OFFSET_CODE
-                    )
-                {
-                    self.session
-                        .enter_progress_lane(
-                            LaneKey::Progress {
-                                incarnation: context.incarnation,
-                                partition_id: call.partition_id(),
-                            },
-                            key,
-                            call.deadline,
-                        )
-                        .await
-                        .map_err(Next::Fail)
-                } else {
-                    self.session
-                        .enter_lane(key, call.deadline)
-                        .await
-                        .map_err(Next::Fail)
-                }
+                drop(ticket);
+            }
+            return self
+                .session
+                .enter_progress_inspection(progress, call.deadline)
+                .await
+                .map_err(Next::Fail);
+        }
+        if call.progress_poll
+            || matches!(
+                call.code,
+                STORE_CONSUMER_OFFSET_CODE | DELETE_CONSUMER_OFFSET_CODE
+            )
+        {
+            return self.progress_lane_ticket(call, context, key).await;
+        }
+        if let Some(ticket) = call.ticket.take() {
+            if ticket.matches_lanes(key, []) {
+                return Ok(ticket);
+            }
+            drop(ticket);
+        }
+        self.session
+            .enter_lane(key, call.deadline)
+            .await
+            .map_err(Next::Fail)
+    }
+
+    async fn progress_lane_ticket(
+        &self,
+        call: &mut Call,
+        context: &PartitionContext,
+        key: Option<LaneKey>,
+    ) -> Result<LaneTicket, Next> {
+        let progress = LaneKey::Progress {
+            incarnation: context.incarnation,
+            partition_id: call.partition_id(),
+        };
+        if let Some(ticket) = call.ticket.take() {
+            if match key {
+                Some(_) => ticket.matches_lanes(key, [progress]),
+                None => ticket.matches_lanes(Some(progress), []),
+            } {
+                return Ok(ticket);
+            }
+            drop(ticket);
+        }
+        let is_store = call.code == STORE_CONSUMER_OFFSET_CODE;
+        tokio::select! {
+            biased;
+            () = Self::store_deadline_reached(), if is_store => {
+                Self::apply_store_deadline(call);
+                Err(Next::Again)
+            }
+            result = self.session.enter_progress_lane(progress, key, call.deadline) => {
+                result.map_err(Next::Fail)
             }
         }
     }
@@ -1366,14 +1690,19 @@ impl OperationDriver {
     }
 
     /// The link of the replica the caller chose. A replica without a ready
-    /// link is waited for. One the roster does not name is looked up in a
-    /// fresh roster once, and then refused.
+    /// link is waited for, except by a read in the rack of the client. One
+    /// the roster does not name is looked up in a fresh roster once, and then
+    /// refused.
     async fn replica_hop(&self, call: &mut Call, replica: u8) -> Result<Hop, Next> {
         let ready_links = match self.links.link_or_wait(Target::Replica(replica)) {
             Ok(link) => return Ok(Hop { link, route: None }),
             Err(ready_links) => ready_links,
         };
         call.refusal = IggyError::TransientNotAccepted;
+        // The primary serves the read at once, so its one attempt ends here.
+        if call.reads_in_rack() {
+            return Err(Next::AwaitLink(ready_links));
+        }
         if call.roster_read {
             return Err(if self.links.has_replica(replica) {
                 Next::AwaitLink(ready_links)
@@ -1432,6 +1761,9 @@ impl OperationDriver {
                 call.uncertain = true;
                 Err(Next::Pause)
             }
+            // The replica answered, so the refusal ends the read there rather
+            // than expiring it, and the primary reads at once.
+            IggyError::TransientNotAccepted if call.reads_in_rack() => Err(Next::Fail(error)),
             IggyError::TransientNotAccepted => {
                 call.refusal = error;
                 call.settle_sent();
@@ -1441,9 +1773,10 @@ impl OperationDriver {
             }
             // The caller chose the replica, so its refusal is the answer.
             IggyError::NotPrimary if call.replica.is_some() => Err(Next::Fail(error)),
-            IggyError::DeferredPollCapacityExceeded => {
+            // The replica is the right one and can take the request later, so
+            // the route stays.
+            IggyError::DeferredPollCapacityExceeded | IggyError::FreeSpaceReserveReached => {
                 call.refusal = error;
-                call.settle_sent();
                 Err(Next::Pause)
             }
             // The refusal does not name the moved target, so the caller regroups.
@@ -1489,10 +1822,15 @@ impl OperationDriver {
                 let Some(route) = hop.route else {
                     return Err(Next::Fail(error));
                 };
-                if self
-                    .is_metadata_primary(&hop.link, route.primary_replica, call.deadline)
-                    .await
-                {
+                Self::apply_store_deadline(call);
+                let primary = tokio::select! {
+                    biased;
+                    () = Self::store_deadline_reached(), if call.code == STORE_CONSUMER_OFFSET_CODE => {
+                        return Err(Next::Fail(IggyError::TransientNotAccepted));
+                    }
+                    primary = self.is_metadata_primary(&hop.link, route.primary_replica, call.deadline) => primary,
+                };
+                if primary {
                     return Err(Next::Fail(error));
                 }
                 // A backup can miss metadata that the metadata primary
@@ -1519,8 +1857,14 @@ impl OperationDriver {
                     iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN,
                     u32::from_le_bytes,
                 );
+                let client_id = call
+                    .frame
+                    .as_ref()
+                    .ok_or(Next::Fail(IggyError::InvalidFormat))?
+                    .header
+                    .client;
                 self.links
-                    .bind_registered(&hop.link, fence, &registered, declared)
+                    .bind_registered(&hop.link, fence, client_id, &registered, declared)
                     .await
                     .map_err(Next::Fail)?;
             }
@@ -1555,12 +1899,19 @@ impl OperationDriver {
         }
     }
 
-    /// Keeps the routes of the primary that answered `call` on `hop` usable.
+    /// Keeps the routes of the primary that answered `call` on `hop` usable,
+    /// and, for a client with a rack, whose balanced sends read it, the route
+    /// of the partition of the call a fresh hint.
     fn confirm_route(&self, call: &Call, hop: &Hop) {
-        if call.partition.is_some()
+        if let Some(partition) = &call.partition
             && let Some(route) = &hop.route
         {
-            self.routes().confirm(route.primary_replica);
+            let now = Instant::now();
+            let mut routes = self.routes();
+            routes.confirm(route.primary_replica, now);
+            if self.client_rack.is_some() {
+                routes.confirm_partition(&partition.key, route.primary_replica, now);
+            }
         }
     }
 
@@ -1610,9 +1961,21 @@ impl OperationDriver {
         let Ok(sections) = FetchMessagesSectionIterator::new(body) else {
             return;
         };
+        let (stream_id, topic_id) = (&partition.key.stream_id, &partition.key.topic_id);
+        let refused = sections.filter(|section| section.header.status != STATUS_OK);
+        if call.replica.is_some() {
+            // A replica refuses what it cannot serve fresh, and the primary
+            // still serves it, so its route stays.
+            let refused: Vec<u32> = refused.map(|section| section.header.partition_id).collect();
+            if !refused.is_empty() {
+                self.racks()
+                    .pause_partitions(stream_id, topic_id, &refused, Instant::now());
+            }
+            return;
+        }
         let mut moved = Vec::new();
         let mut invalid = Vec::new();
-        for section in sections.filter(|section| section.header.status != STATUS_OK) {
+        for section in refused {
             let partition_id = section.header.partition_id;
             match IggyError::from_code(section.header.status) {
                 IggyError::NotPrimary => moved.push(partition_id),
@@ -1626,7 +1989,6 @@ impl OperationDriver {
         if moved.is_empty() && invalid.is_empty() {
             return;
         }
-        let (stream_id, topic_id) = (&partition.key.stream_id, &partition.key.topic_id);
         let mut routes = self.routes();
         routes.may_have_moved(stream_id, topic_id, &moved);
         routes.invalidate_partitions(stream_id, topic_id, &invalid);
@@ -1641,7 +2003,7 @@ impl OperationDriver {
         topic_id: &Identifier,
         partitions: &[u32],
         lineage: u64,
-        deadline: Instant,
+        (deadline, accept_idle): (Instant, bool),
     ) -> Result<Vec<PartitionEpochRouteResponse>, IggyError> {
         stream::iter(partitions.iter().copied())
             .map(|partition_id| {
@@ -1650,24 +2012,31 @@ impl OperationDriver {
                     topic_id: topic_id.clone(),
                     partition_id,
                 };
-                async move { self.route(&key, lineage, deadline).await }
+                async move { self.route(&key, lineage, deadline, accept_idle).await }
             })
             .buffered(MAX_ROUTE_LOOKUPS_IN_FLIGHT)
             .try_collect()
             .await
     }
 
-    /// The route of `key`: the cached one if it is usable, else a lookup.
+    /// The route of `key`: the cached one if it is usable, else a lookup. A
+    /// read that goes to a replica also takes an idle cached route, so it does
+    /// not look the route up on the metadata primary while the primary of the
+    /// route, which it never reads from, stays silent.
     async fn route(
         &self,
         key: &PartitionKey,
         lineage: u64,
         deadline: Instant,
+        accept_idle: bool,
     ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let fence = self.session.fence();
-        let cached = self
-            .routes()
-            .usable(key, fence, self.session.metadata_watermark());
+        let watermark = self.session.metadata_watermark();
+        let cached = if accept_idle {
+            self.routes().usable_for_replica(key, fence, watermark)
+        } else {
+            self.routes().usable(key, fence, watermark)
+        };
         match cached {
             Some(route) => Ok(route),
             None => self.lookup(key, fence, lineage, deadline).await,
@@ -1701,7 +2070,7 @@ impl OperationDriver {
             if let Some(error) = self.stopped() {
                 return Err(error);
             }
-            if !self.session.epoch().bound && self.session.sign_in_credentials().is_none() {
+            if !self.session.epoch().bound && self.session.sign_in_target().is_none() {
                 return Err(IggyError::Unauthenticated);
             }
         }
@@ -1749,6 +2118,8 @@ impl OperationDriver {
                         return Err(IggyError::TransientNotAccepted);
                     }
                     let merged = routes.merge_lookup(key, answer, fence, confirmation);
+                    self.incarnation_changes
+                        .store(routes.incarnation_changes(), Ordering::Release);
                     drop(routes);
                     if let Some(route) = merged {
                         return Ok(route);
@@ -1897,6 +2268,11 @@ impl OperationDriver {
     fn routes(&self) -> MutexGuard<'_, RouteCache> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Taken after [`Self::routes`] when a caller holds both.
+    fn racks(&self) -> MutexGuard<'_, RackCache> {
+        self.racks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// One call and what its attempts saw so far.
@@ -1931,8 +2307,8 @@ struct Call {
     retries: u32,
     /// The last attempt got `NotPrimary`. Another one in a row pauses first.
     not_primary: bool,
-    /// A send that got `HistoryUnavailable` started over once.
-    restarted: bool,
+    /// An explicit send may retry its partition once under a new history.
+    retry_history: bool,
     /// The request of a fetch. Its targets name the progress lanes and the
     /// routes of the call, and a refusal of the fetch concerns all of them.
     fetch: Option<FetchMessagesRequest>,
@@ -2016,7 +2392,9 @@ pub struct CallFailure {
 }
 
 impl CallFailure {
-    /// The refusal that a later replay of the same request meets again.
+    /// The refusal that a later replay of the same request meets again. One of a batch out of the
+    /// sequence of its producer, `ProducerSequenceOutOfOrder` or `ProducerUnknown`, can end once
+    /// the batch before it arrived.
     pub(crate) fn refusal(&self) -> Option<&IggyError> {
         self.cause.as_deref().filter(|cause| {
             !matches!(
@@ -2084,6 +2462,40 @@ impl Drop for ExplicitSignIn<'_> {
     }
 }
 
+/// Keeps `signing_out` active while a `LogoutUser` request is in flight and
+/// ends the session without an owed sign-in if its outcome stays unknown.
+struct SignOutGuard<'a> {
+    driver: &'a OperationDriver,
+    lineage: u64,
+    call: &'a mut Call,
+    status: SignOutStatus,
+}
+
+enum SignOutStatus {
+    Unfinished,
+    Completed,
+    AlreadySignedOut,
+}
+
+impl Drop for SignOutGuard<'_> {
+    fn drop(&mut self) {
+        if matches!(self.status, SignOutStatus::Completed) {
+            return;
+        }
+        let reset = matches!(self.status, SignOutStatus::AlreadySignedOut)
+            || self.call.uncertain
+            || self
+                .call
+                .ticket
+                .as_mut()
+                .is_some_and(|ticket| *ticket.sent_flag());
+        self.driver.session.end_sign_out(self.lineage, reset, || {
+            self.driver.links.signed_out();
+            self.driver.links.disconnect();
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Attempts {
     Once,
@@ -2109,6 +2521,13 @@ enum Failure {
 }
 
 impl Call {
+    /// A read on the replica in the rack of the client. It never waits for
+    /// that replica, and it leaves a session refusal for its caller, which
+    /// reads from the primary instead.
+    const fn reads_in_rack(&self) -> bool {
+        self.code == FETCH_MESSAGES_FROM_REPLICA_CODE
+    }
+
     fn committing_fetch(&self) -> bool {
         self.fetch
             .as_ref()
@@ -2201,7 +2620,7 @@ impl Call {
             refusal: IggyError::TransientNotAccepted,
             retries: 0,
             not_primary: false,
-            restarted: false,
+            retry_history: code == SEND_MESSAGES_CODE,
             fetch: None,
             reply_commit: 0,
             reply_view: None,
@@ -2311,7 +2730,7 @@ impl Call {
                     remaining(request.wait_us, request.request_timeout_us)?;
                 Ok(Some(request.to_bytes()))
             }
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 let mut request = self.fetch.clone().ok_or(IggyError::InvalidCommand)?;
                 (request.wait_us, request.request_timeout_us) =
                     remaining(request.wait_us, request.request_timeout_us)?;
@@ -2329,13 +2748,12 @@ impl Call {
     /// next route. Only a send without a captured context starts over, and
     /// only once.
     fn restarts_on_new_history(&self) -> bool {
-        self.code == SEND_MESSAGES_CODE
+        self.retry_history
             && self
                 .partition
                 .as_ref()
                 .is_some_and(|partition| partition.context.is_none())
             && !self.uncertain
-            && !self.restarted
     }
 
     /// Starts the call over as a new operation, in the lane of the next
@@ -2345,7 +2763,7 @@ impl Call {
             ticket.complete();
         }
         self.frame = None;
-        self.restarted = true;
+        self.retry_history = false;
     }
 
     /// Between attempts, the ticket counts the frame as sent only while an
@@ -2371,8 +2789,10 @@ impl Call {
     /// Fetches and deferred-poll retries leave time for the reply. The resend after a first
     /// `NotPrimary` is a retry too, although it does not pause.
     fn attempt_deadline(&self) -> Instant {
-        if self.code == FETCH_MESSAGES_CODE
-            || (self.code == POLL_MESSAGES_DEFERRED_CODE && (self.retries > 0 || self.not_primary))
+        if matches!(
+            self.code,
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE
+        ) || (self.code == POLL_MESSAGES_DEFERRED_CODE && (self.retries > 0 || self.not_primary))
         {
             self.deadline
                 .checked_sub(Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US))
@@ -2390,11 +2810,13 @@ impl Call {
         self.retries = retry.saturating_add(1);
         let deadline = self.attempt_deadline();
         let committing = self.committing();
+        let is_store = self.code == STORE_CONSUMER_OFFSET_CODE;
         tokio::select! {
             biased;
             // The refusal of a cancelled call is its answer. The cancel is
             // first, so no attempt starts after it.
             () = committing_cancelled(), if committing => false,
+            () = OperationDriver::store_deadline_reached(), if is_store => false,
             resumed = pause_before_retry(retry, deadline, rand::random()) => resumed,
             () = wake => Instant::now() < deadline,
         }
@@ -2409,7 +2831,7 @@ impl Call {
 
     /// Ends the call with `error`. A call that can have taken effect ends
     /// with its uncertainty instead.
-    fn end(mut self, error: IggyError) -> IggyError {
+    fn end(&mut self, error: IggyError) -> IggyError {
         match self.ticket.take() {
             Some(ticket) if self.uncertain => ticket.retain(),
             Some(ticket) => {
@@ -2422,7 +2844,7 @@ impl Call {
 
     /// Ends the call at its deadline with its last refusal. A sign-in that no
     /// primary answered was not accepted, also after it was sent.
-    fn expire(mut self) -> IggyError {
+    fn expire(&mut self) -> IggyError {
         let refusal = std::mem::replace(&mut self.refusal, IggyError::TransientNotAccepted);
         if is_sign_in(self.code) {
             self.uncertain = false;

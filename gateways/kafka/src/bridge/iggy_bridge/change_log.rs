@@ -79,6 +79,9 @@ pub struct TopicShape {
     /// The op of Iggy's metadata log that created the Iggy topic. A topic created again under the
     /// name gets another.
     pub incarnation: u64,
+    /// When Iggy created the topic, in microseconds since the Unix epoch. A read of the topic
+    /// returns the same time.
+    pub(crate) created_at: u64,
     pub(crate) partitions: u32,
     /// Iggy's numeric ids of the stream and the topic, which permission grants name.
     pub stream_id: u32,
@@ -149,9 +152,10 @@ struct Users {
     /// Per username, the revision of the last revoke of a user of that name. A rename counts,
     /// since a connection that knows only the old name loses its user there.
     revoked_names: HashMap<String, u64>,
-    /// The revision of the last rebuild that dropped revokes. A connection that looked before it
-    /// cannot tell whether one was of its user.
-    dropped: u64,
+    /// The revision of the last read of the current state. It lists no deleted user, so a
+    /// connection that looked before it, and whose user the board does not hold, cannot tell
+    /// whether that user still exists.
+    replaced: u64,
 }
 
 #[derive(Debug)]
@@ -189,6 +193,16 @@ impl PermissionBoard {
         self.missed.load(Ordering::Acquire) > seen
     }
 
+    /// Whether a read that started at `at` or later reached the end of the log, with no gap in the
+    /// log since. The board then holds each user that existed at `at` and still exists, as the
+    /// node it read shows it.
+    #[must_use]
+    pub fn read_since(&self, at: Instant) -> bool {
+        let fresh_until = self.fresh_until.load(Ordering::Acquire);
+        // An `at` from long before the board counts as 0 too, and so would match no read at all.
+        fresh_until != 0 && fresh_until >= self.since_start(at + FRESH_FOR)
+    }
+
     /// Records a read that started at `started` and reached the end of the log.
     fn reached_the_end(&self, started: Instant) {
         self.fresh_until
@@ -215,6 +229,10 @@ impl PermissionBoard {
     /// A revoke after `seen` shows even when a later change undid it, so the connection closes.
     /// Without `user`, only a revoke of any user named `username` shows: which user of that name
     /// it is was never read, so no permission change can apply.
+    ///
+    /// A read of the current state after `seen` shows as a revoke too for a user that it left out,
+    /// and without `user`. The user can have signed in and been deleted before the board ever held
+    /// it.
     pub fn changed_since(
         &self,
         user: Option<UserKey>,
@@ -230,6 +248,15 @@ impl PermissionBoard {
         changed
     }
 
+    /// What the change log last said of Iggy user `user`. `None` when the board does not hold it.
+    #[must_use]
+    pub fn access_of(&self, user: UserKey) -> Option<UserAccess> {
+        lock(&self.users)
+            .by_key
+            .get(&user)
+            .map(|entry| entry.access.clone())
+    }
+
     /// What the change log last said of the newest user named `username`. `None` before it said
     /// anything.
     #[must_use]
@@ -243,9 +270,15 @@ impl PermissionBoard {
     }
 
     /// The newest user named `username` and its grants, while the change log shows it active.
+    /// `None` too when [`Self::changed_since`] shows a revoke of that name after `seen`, since a
+    /// new user can have the name then.
     #[must_use]
-    pub fn active_user(&self, username: &str) -> Option<(UserKey, Grants)> {
-        lock(&self.users)
+    pub fn active_user(&self, username: &str, seen: u64) -> Option<(UserKey, Grants)> {
+        let users = lock(&self.users);
+        if users.changed_since(None, username, seen).is_some() {
+            return None;
+        }
+        users
             .by_key
             .iter()
             .filter(|(_, entry)| entry.username == username)
@@ -289,14 +322,12 @@ impl PermissionBoard {
     /// [`Self::missed_changes_since`] past every revision before it.
     fn replace(&self, current: HashMap<UserKey, (String, UserAccess)>) {
         let mut users = lock(&self.users);
-        let held = users.by_key.len();
         users.by_key.retain(|user, entry| {
             current.contains_key(user) || entry.access != UserAccess::Revoked
         });
-        if users.by_key.len() < held || !users.revoked_names.is_empty() {
-            users.revoked_names.clear();
-            users.dropped = self.next_revision();
-        }
+        // This revision stands in for the names of every revoke before the read.
+        users.revoked_names.clear();
+        users.replaced = self.next_revision();
         let mut changes: Vec<(UserKey, String, UserAccess)> = users
             .by_key
             .iter()
@@ -391,10 +422,10 @@ impl Users {
                 .get(username)
                 .copied()
                 .unwrap_or_default();
-            return revoked(named.max(self.dropped));
+            return revoked(named.max(self.replaced));
         };
         self.by_key.get(&user).map_or_else(
-            || revoked(self.dropped),
+            || revoked(self.replaced),
             |entry| {
                 revoked(entry.revoked)
                     .or_else(|| (entry.changed > seen).then(|| entry.access.clone()))
@@ -795,6 +826,7 @@ struct StreamEntry {
 #[derive(Debug)]
 struct TopicEntry {
     key: TopicKey,
+    created_at: u64,
     name: String,
     partitions: u32,
     geo: bool,
@@ -887,6 +919,7 @@ impl Mirror {
             MetadataChange::TopicCreated(topic) | MetadataChange::TopicUpdated(topic) => {
                 self.put_topic(
                     topic_key!(topic),
+                    topic.created_at,
                     &topic.name,
                     Some(topic.partitions_count),
                     geo_of(&topic.options),
@@ -958,7 +991,13 @@ impl Mirror {
                 );
             }
             MetadataCurrentItem::Topic(topic) => {
-                self.put_topic(topic_key!(topic), &topic.name, None, geo_of(&topic.options));
+                self.put_topic(
+                    topic_key!(topic),
+                    topic.created_at,
+                    &topic.name,
+                    None,
+                    geo_of(&topic.options),
+                );
             }
             MetadataCurrentItem::Partitions(partitions) => {
                 self.set_partitions(topic_key!(partitions), partitions.partitions_count);
@@ -1013,6 +1052,7 @@ impl Mirror {
                 let kafka_topic = self.kafka_topic_of(topic.key, mapping, &shadows)?;
                 let shape = TopicShape {
                     incarnation: topic.key.topic_created_op,
+                    created_at: topic.created_at,
                     partitions: topic.partitions,
                     stream_id: topic.key.stream_id,
                     topic_id: topic.key.topic_id,
@@ -1039,8 +1079,7 @@ impl Mirror {
     }
 
     /// The Kafka name of topic `key`, when the mirror holds that incarnation and `mapping` lists
-    /// it. A topic of a shadow stream goes by `TopicMapping::shadow_kafka_topic`. A topic whose
-    /// name a shadow of `shadows` takes is not listed.
+    /// it. See [`TopicMapping::listed_kafka_topic`].
     fn kafka_topic_of<'a>(
         &'a self,
         key: TopicKey,
@@ -1055,14 +1094,7 @@ impl Mirror {
             .topics
             .get(&(key.stream_id, key.topic_id))
             .filter(|topic| topic.key == key)?;
-        if let Some(origin) = &stream.shadow_origin {
-            return mapping
-                .shadow_kafka_topic(&stream.name, origin, &topic.name)
-                .map(Cow::Owned);
-        }
-        let kafka_topic = mapping.kafka_topic_of(&stream.name, &topic.name)?;
-        let shadowed = mapping.resolve_name(kafka_topic, shadows).origin.is_some();
-        (!shadowed).then_some(Cow::Borrowed(kafka_topic))
+        mapping.listed_kafka_topic(&stream.name, &topic.name, shadows)
     }
 
     /// The shadow streams that the mirror holds, with their topics.
@@ -1147,6 +1179,7 @@ impl Mirror {
     fn put_topic(
         &mut self,
         key: TopicKey,
+        created_at: u64,
         name: &str,
         given_partitions: Option<u32>,
         given_geo: Option<bool>,
@@ -1167,6 +1200,7 @@ impl Mirror {
             slot,
             TopicEntry {
                 key,
+                created_at,
                 name: name.to_owned(),
                 partitions: given_partitions.unwrap_or(known_partitions),
                 geo: given_geo.unwrap_or(known_geo),
@@ -1663,12 +1697,13 @@ mod tests {
         );
     }
 
-    /// The coordinator log checks commits against the partition count, and tags each with the
-    /// incarnation.
+    /// A commit needs the partition count and the creation time to know its topic, and the
+    /// coordinator log tags it with the incarnation.
     #[test]
     fn given_topic_and_partition_changes_should_keep_each_kafka_topic_shape() {
         let (mut mirror, _) = seeded();
         let mut grown = topic(KAFKA, 1, 10, "orders");
+        grown.created_at = 1_700;
         grown.partitions_count = 3;
         apply_all(&mut mirror, &[MetadataChange::TopicUpdated(grown)]);
         apply_all(
@@ -1690,6 +1725,7 @@ mod tests {
             mirror.kafka_topic_shapes(&mapping()).get("orders"),
             Some(&TopicShape {
                 incarnation: 10,
+                created_at: 1_700,
                 partitions: 5,
                 stream_id: KAFKA,
                 topic_id: 1,
@@ -2008,7 +2044,7 @@ mod tests {
             "a sign-in after the change stays"
         );
         assert_eq!(board.access("alice"), Some(reads_nothing()));
-        assert!(board.active_user("alice").is_some());
+        assert!(board.active_user("alice", board.revision()).is_some());
     }
 
     #[test]
@@ -2148,11 +2184,49 @@ mod tests {
             ],
         );
 
-        let (found, grants) = board.active_user("alice").expect("alice is active");
+        let seen = board.revision();
+
+        let (found, grants) = board.active_user("alice", seen).expect("alice is active");
         assert_eq!(found, ALICE_AGAIN, "the newest");
         assert_eq!(UserAccess::Active(grants), manages_topics());
-        assert_eq!(board.active_user("bob"), None, "inactive");
-        assert_eq!(board.active_user("carol"), None, "never shown");
+        assert_eq!(board.active_user("bob", seen), None, "inactive");
+        assert_eq!(board.active_user("carol", seen), None, "never shown");
+    }
+
+    /// Iggy gives the name of a deleted user to new users. The new one is then not the user that
+    /// signed in, whether the log showed the deletion or a read of the current state left it out.
+    #[test]
+    fn given_a_name_with_a_new_user_since_the_sign_in_should_not_find_it() {
+        let shown_by_the_log = PermissionBoard::default();
+        shown_by_the_log.set(ALICE, "alice", reads_nothing());
+        let left_out = PermissionBoard::default();
+        let (before_the_log, before_the_read) = (shown_by_the_log.revision(), left_out.revision());
+
+        apply_users(
+            &shown_by_the_log,
+            &[
+                user_deleted(ALICE, "alice"),
+                MetadataChange::UserCreated(user(ALICE_AGAIN, "alice", UserStatus::Active, true)),
+            ],
+        );
+        left_out.replace(HashMap::from([(
+            ALICE_AGAIN,
+            ("alice".to_owned(), manages_topics()),
+        )]));
+
+        for (board, signed_in) in [
+            (&shown_by_the_log, before_the_log),
+            (&left_out, before_the_read),
+        ] {
+            assert_eq!(board.active_user("alice", signed_in), None);
+            assert_eq!(
+                board
+                    .active_user("alice", board.revision())
+                    .map(|(user, _)| user),
+                Some(ALICE_AGAIN),
+                "a sign-in after the change"
+            );
+        }
     }
 
     /// A connection whose permission read failed knows only its username.
@@ -2274,6 +2348,39 @@ mod tests {
             board.changed_since(Some(BOB), "bob", &mut bob_seen),
             None,
             "a user the board still holds"
+        );
+    }
+
+    /// A user can sign in and be deleted while the board misses the log, at the start of the
+    /// gateway and in a gap. The board then never held it, and no later change names it.
+    #[test]
+    fn given_a_user_the_board_never_held_when_a_current_state_leaves_it_out_should_close_it() {
+        let board = PermissionBoard::default();
+        board.set(BOB, "bob", reads_nothing());
+        let signed_in = board.revision();
+        let (mut by_user, mut by_name, mut bob_seen) = (signed_in, signed_in, signed_in);
+
+        board.replace(HashMap::from([(BOB, ("bob".to_owned(), reads_nothing()))]));
+        let mut signed_in_after = board.revision();
+
+        assert_eq!(
+            board.changed_since(Some(ALICE), "alice", &mut by_user),
+            Some(UserAccess::Revoked)
+        );
+        assert_eq!(
+            board.changed_since(None, "alice", &mut by_name),
+            Some(UserAccess::Revoked),
+            "a connection that knows only its name"
+        );
+        assert_eq!(
+            board.changed_since(Some(BOB), "bob", &mut bob_seen),
+            None,
+            "a user the state lists"
+        );
+        assert_eq!(
+            board.changed_since(Some(ALICE), "alice", &mut signed_in_after),
+            None,
+            "a sign-in after the read"
         );
     }
 
@@ -2624,6 +2731,41 @@ mod tests {
 
         assert!(followed.permissions.follows());
         followed.task.abort();
+    }
+
+    /// Only a read that started after a sign-in shows each user as of that sign-in.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_read_to_the_end_should_cover_only_the_time_before_its_start() {
+        let board = PermissionBoard::default();
+        let before = Instant::now();
+        let never_read = board.read_since(before);
+        sleep(FOLLOW_INTERVAL).await;
+        board.reached_the_end(Instant::now());
+        sleep(FOLLOW_INTERVAL).await;
+
+        assert!(!never_read);
+        assert!(board.read_since(before));
+        assert!(!board.read_since(Instant::now()));
+        board.stop_following();
+        assert!(!board.read_since(before), "a gap");
+    }
+
+    /// The board counts time from its start, so a time from long before it is 0, as is the mark of
+    /// a board without a read.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_board_without_a_read_should_cover_no_time_from_before_its_start() {
+        let long_before = Instant::now();
+        sleep(FRESH_FOR * 2).await;
+        let board = PermissionBoard::default();
+
+        let never_read = board.read_since(long_before);
+        board.reached_the_end(Instant::now());
+        let read = board.read_since(long_before);
+        board.stop_following();
+
+        assert!(!never_read);
+        assert!(read);
+        assert!(!board.read_since(long_before), "a gap");
     }
 
     /// A node behind the position is no gap: the board misses no change, and only stops following.

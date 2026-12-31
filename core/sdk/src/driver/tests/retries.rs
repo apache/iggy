@@ -190,12 +190,62 @@ async fn given_58_89_and_a_dropped_link_when_retrying_should_resend_the_same_hea
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_primary_below_its_free_space_reserve_when_space_returns_should_resend_the_same_frame_to_it()
+ {
+    let f = Fixture::new().await;
+    f.script_sends(repeat_n(
+        Answer::Refuse(IggyError::FreeSpaceReserveReached),
+        2,
+    ));
+
+    f.send_messages().await.unwrap();
+
+    let sends = f.sends();
+    assert_eq!(endpoints(&sends), vec![endpoint(PRIMARY); 3]);
+    for send in &sends {
+        assert_eq!(
+            bytemuck::bytes_of(&send.header),
+            bytemuck::bytes_of(&sends[0].header)
+        );
+        assert_eq!(send.body, PAYLOAD);
+    }
+    assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_primary_below_its_free_space_reserve_when_the_deadline_passes_should_return_4109()
+{
+    let f = Fixture::new().await;
+    f.script_sends(repeat_n(
+        Answer::Refuse(IggyError::FreeSpaceReserveReached),
+        ENDLESS,
+    ));
+    let started = Instant::now();
+
+    let result = f.send_messages().await;
+
+    assert_eq!(result.unwrap_err(), IggyError::FreeSpaceReserveReached);
+    assert!(started.elapsed() <= OPERATION_TIMEOUT);
+    let sends = f.sends();
+    assert!(sends.len() > 1, "the call retries before its deadline");
+    assert!(
+        endpoints(&sends)
+            .iter()
+            .all(|sent| *sent == endpoint(PRIMARY))
+    );
+    let op = sends[0].header.request;
+    assert!(ops(&sends).iter().all(|sent| *sent == op));
+    assert!(!f.driver.session.retains_operation(op));
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_an_uncertain_57_when_later_attempts_fail_should_return_operation_uncertain() {
-    // 58 and 89 keep the call going until its deadline. Every other
+    // 58, 89 and 4109 keep the call going until its deadline. Every other
     // refusal ends it at once.
     let refusals = [
         IggyError::TransientNotAccepted,
         IggyError::NotPrimary,
+        IggyError::FreeSpaceReserveReached,
         IggyError::HistoryUnavailable,
         IggyError::ConsumerGroupPartitionNotOwned(1, 1),
         IggyError::InvalidCredentials,
@@ -623,6 +673,49 @@ async fn given_87_on_a_send_when_refreshed_should_start_one_new_operation_under_
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_recreated_topic_and_new_session_when_a_send_becomes_uncertain_should_block_the_new_incarnation_lane()
+ {
+    let f = Fixture::new().await;
+    let fence = f.driver.session.fence();
+    f.cluster.script(
+        &endpoint(0),
+        GET_PARTITION_EPOCH_ROUTE_CODE,
+        [route_body(ROUTE)],
+    );
+    f.script_sends([Answer::Refuse(IggyError::NotPrimary), Answer::HangUp]);
+    let send = f.send_messages();
+    tokio::pin!(send);
+    tokio::select! {
+        result = &mut send => panic!("first send ended early: {result:?}"),
+        () = eventually("first send got NotPrimary under old incarnation", || {
+            f.sends().len() == 1
+        }) => {}
+    }
+
+    // Topic is recreated under RECREATED incarnation and the session resets.
+    *f.cluster.route.lock().unwrap() = Some(RECREATED);
+    *f.cluster.session.lock().unwrap() = None;
+    for id in 0..REPLICAS {
+        f.cluster.drop_connections(&endpoint(id));
+    }
+    tokio::select! {
+        result = &mut send => panic!("first send ended before hanging up on recreated topic: {result:?}"),
+        () = eventually("second attempt sent under new session and recreated incarnation", || {
+            f.driver.session.fence() > fence && f.sends().len() == 2
+        }) => {}
+    }
+    f.cluster.down.lock().unwrap().insert(endpoint(PRIMARY));
+    let first = send.await;
+    let op = f.sends()[1].header.request;
+    assert_eq!(first.unwrap_err(), IggyError::OperationUncertain(op));
+    assert_eq!(stamped_context(&f.sends()[1]), RECREATED.context());
+
+    f.cluster.down.lock().unwrap().clear();
+    let second = f.send_messages().await;
+    assert_eq!(second.unwrap_err(), IggyError::LaneBlocked(op));
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_send_that_cannot_start_over_when_its_history_is_gone_should_fail_with_history_unavailable()
  {
     // Without a context, a send starts over once. A captured context
@@ -700,14 +793,17 @@ async fn given_the_only_voter_retires_when_lookup_is_refused_should_discover_its
     let deadline = Instant::now() + TEST_BUDGET;
     let lineage = driver.session.epoch().lineage;
     assert_eq!(
-        driver.route(&key, lineage, deadline).await,
+        driver.route(&key, lineage, deadline, false).await,
         Err(IggyError::TransientNotAccepted)
     );
     eventually("successor connects", || {
         driver.links.ready_replicas() == [PRIMARY]
     })
     .await;
-    assert_eq!(driver.route(&key, lineage, deadline).await.unwrap(), ROUTE);
+    assert_eq!(
+        driver.route(&key, lineage, deadline, false).await.unwrap(),
+        ROUTE
+    );
     assert_eq!(cluster.count(GET_CLUSTER_METADATA_CODE), reads + 1);
 }
 

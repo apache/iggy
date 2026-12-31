@@ -61,8 +61,12 @@ it('translates the shadow stream write refusal', () => {
   );
 });
 
+it('translates the free-space reserve refusal', () => {
+  assert.equal(translateErrorCode(4109), 'Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica');
+});
+
 it('translates the consumer-offset capacity error', () => {
-  assert.equal(translateErrorCode(3024), 'Consumer offset limit reached for partition, raise [partition] consumer_offsets_max');
+  assert.equal(translateErrorCode(3024), 'Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind');
 });
 
 it('translates a partition history change', () => {

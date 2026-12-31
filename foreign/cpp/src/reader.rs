@@ -188,6 +188,9 @@ impl ffi::ReadErrorInfo {
         let lost = error.lost.as_ref().map(|lost| (*lost.start(), *lost.end()));
         self.has_lost = lost.is_some();
         (self.lost_first, self.lost_last) = lost.unwrap_or_default();
+        self.revoked = error.revoked;
+        self.has_first_missing = error.first_missing.is_some();
+        self.first_missing = error.first_missing.unwrap_or_default();
         self.lasting_refusal = error.is_lasting_refusal();
     }
 }
@@ -333,6 +336,21 @@ mod tests {
             info.skip.is_empty(),
             "a later error must not keep the skip of an earlier one"
         );
+    }
+
+    #[test]
+    fn given_a_revoked_read_when_recording_should_distinguish_offset_zero_from_unknown() {
+        let mut info = ffi::ReadErrorInfo::default();
+        let mut read = ReadError::new(Some(PARTITION), IggyError::FetchProgressUncertain(42));
+        read.revoked = true;
+        read.first_missing = Some(0);
+        info.record(&read);
+        assert!(info.revoked);
+        assert!(info.has_first_missing);
+        assert_eq!(info.first_missing, 0);
+        info.record(&ReadError::new(None, IggyError::ClientShutdown));
+        assert!(!info.revoked);
+        assert!(!info.has_first_missing);
     }
 
     #[test]

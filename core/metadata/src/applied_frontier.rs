@@ -62,6 +62,7 @@ pub struct AppliedFrontier {
     store_identity_verified: AtomicBool,
     store_claimed_by_another: AtomicBool,
     store_mutations: AtomicU64,
+    applied_settled_primary_hint: AtomicBool,
 }
 
 const STORE_MUTATIONS_FENCED: u64 = 1 << 63;
@@ -141,6 +142,7 @@ impl AppliedFrontier {
             store_identity_verified: AtomicBool::new(false),
             store_claimed_by_another: AtomicBool::new(false),
             store_mutations: AtomicU64::new(0),
+            applied_settled_primary_hint: AtomicBool::new(false),
         }
     }
 
@@ -249,6 +251,21 @@ impl AppliedFrontier {
         self.store_claimed_by_another.load(Ordering::Acquire)
     }
 
+    /// Record shard 0's current `is_applied_settled_primary` answer so peer
+    /// shards can reject non-primary logins locally without messaging shard 0.
+    pub fn set_applied_settled_primary_hint(&self, primary: bool) {
+        self.applied_settled_primary_hint
+            .store(primary, Ordering::Release);
+    }
+
+    /// Fast-path hint published by shard 0. `false` lets peer shards reject
+    /// non-primary logins locally; `true` still confirms authoritatively on
+    /// shard 0.
+    #[must_use]
+    pub fn applied_settled_primary_hint(&self) -> bool {
+        self.applied_settled_primary_hint.load(Ordering::Acquire)
+    }
+
     /// Arm admission for a multi-node process. `epoch` must use the bus clock;
     /// a newly constructed frontier has no credit, including after recovery.
     #[must_use]
@@ -306,6 +323,16 @@ impl AppliedFrontier {
             Ordering::Release,
         );
         previous <= duration_ns(elapsed)
+    }
+
+    /// The oldest evidence [`Self::credit_partition_freshness`] still accepts.
+    /// `None` on an unarmed frontier, which needs no network evidence. Shard 0
+    /// uses it to drop freshness evidence that outran the window.
+    #[must_use]
+    pub fn partition_freshness_window(&self) -> Option<Duration> {
+        self.partition_freshness
+            .as_ref()
+            .map(|freshness| freshness.window)
     }
 
     /// Drop the quorum credit, so partition requests stay closed until the
@@ -791,6 +818,18 @@ mod tests {
             "the next credit opens the closed admission again"
         );
         assert!(frontier.partition_requests_allowed(now));
+    }
+
+    #[test]
+    fn given_new_frontier_when_toggling_applied_settled_primary_hint_should_reflect_latest_value() {
+        let frontier = AppliedFrontier::default();
+        assert!(!frontier.applied_settled_primary_hint());
+
+        frontier.set_applied_settled_primary_hint(true);
+        assert!(frontier.applied_settled_primary_hint());
+
+        frontier.set_applied_settled_primary_hint(false);
+        assert!(!frontier.applied_settled_primary_hint());
     }
 
     /// Stands in for a woken reader: waking takes the frontier's waiter lock,

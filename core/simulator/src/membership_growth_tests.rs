@@ -16,14 +16,16 @@
 // under the License.
 
 use crate::client::SimClient;
-use crate::metadata_read_frontier_tests::commit_write;
+use crate::metadata_read_frontier_tests::{commit_write, partition_fresh, ticks_in};
 use crate::packet::PacketSimulatorOptions;
 use crate::replica::read_bootstrap;
 use crate::workload::ops::manage_cluster::{self, admission};
 use crate::workload::options::WorkloadOptions;
 use crate::workload::shadow::Shadow;
 use crate::{Simulator, disk_incarnation};
-use consensus::{BootstrapEndpoint, Consensus, Learner, LearnerSet, MetadataHandle};
+use consensus::{
+    BootstrapEndpoint, Consensus, HistoryCertificate, Learner, LearnerSet, MetadataHandle, VsrState,
+};
 use iggy_binary_protocol::primitives::cluster::WireClusterActionKind;
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, WireClusterAction, WirePromoteMetadataVoters,
@@ -38,6 +40,7 @@ use rand_xoshiro::{Xoshiro256PlusPlus, rand_core::SeedableRng};
 use server::boot::metadata_transition::MetadataTransitionDriver;
 use server::metadata_bootstrap::{self, MetadataBootstrapFileError};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -107,6 +110,159 @@ fn given_three_voters_when_two_new_processes_join_should_promote_and_recover_the
     });
 }
 
+/// The disk of a voter that journaled in the target configuration while its
+/// superblock kept the source, at a source view above every view of the target.
+/// Its log must not outrank the logs of the voters that committed there.
+#[test]
+fn given_a_lost_entry_record_when_a_target_voter_restarts_should_rejoin_at_the_view_it_entered() {
+    const RESTARTED: u8 = 2;
+    let (mut sim, client) = initial_voters(24602);
+    let _admission = admit_and_bind(&mut sim, &client, 3);
+    sim.start_replica(1, None, false);
+    drive_membership(&sim, 3);
+    let source_record = sim
+        .metadata_consensus(usize::from(RESTARTED))
+        .expect("source voter")
+        .vsr_state(0, 0);
+    manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+    );
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.configuration_epoch() == 1 && group.is_normal())
+        })
+    });
+    let committed = commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("in-the-target"),
+    );
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.commit_min() >= committed)
+        })
+    });
+    let target_view = sim.metadata_consensus(0).expect("target voter").view();
+
+    sim.replica_crash(RESTARTED);
+    let source_view = target_view + 2;
+    let lost_entry = VsrState {
+        view: source_view,
+        log_view: source_view,
+        ..source_record
+    };
+    let certificate = lost_entry
+        .history_certificate()
+        .expect("a source voter certifies its log");
+    sim.replicas[usize::from(RESTARTED)].superblock.write_sync(
+        lost_entry
+            .with_history_certificate(Some(HistoryCertificate {
+                view: source_view,
+                ..certificate
+            }))
+            .to_bytes(),
+    );
+    sim.replica_restart(RESTARTED);
+
+    let restarted = sim
+        .metadata_consensus(usize::from(RESTARTED))
+        .expect("restarted voter");
+    assert_eq!(restarted.configuration_epoch(), 1);
+    assert_eq!(
+        (restarted.view(), restarted.log_view()),
+        (target_view, target_view)
+    );
+    drive_membership(&sim, RESTARTED);
+    let after = commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("after-the-restart"),
+    );
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(RESTARTED))
+            .is_some_and(|group| group.commit_min() >= after)
+    });
+}
+
+/// Node 1 runs no transition driver, so it holds the cut in epoch 0 while
+/// the others promote learner 3. Node 2 is then lost, and node 1 restarts
+/// with `--lost-voter 2`. When its driver enters epoch 1, its recovery probe
+/// must still ask to retire node 2, or it waits for node 2 forever.
+#[test]
+fn given_a_lost_voter_request_when_the_restarted_voter_enters_a_configuration_should_bind_and_commit()
+ {
+    const LAGGING: u8 = 1;
+    const LOST: u8 = 2;
+    const LEARNER: u8 = 3;
+    let (mut sim, client) = undriven_voters(24602);
+    for node in [0, LOST] {
+        drive_membership(&sim, node);
+    }
+    let _admission = admit_and_bind(&mut sim, &client, LEARNER);
+    sim.start_replica(1, None, false);
+    drive_membership(&sim, LEARNER);
+    let cut = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: 0,
+        }),
+    );
+    wait(&mut sim, |sim| {
+        [0, LEARNER].iter().all(|&node| {
+            sim.metadata_consensus(usize::from(node))
+                .is_some_and(|group| group.configuration_epoch() == 1)
+        }) && sim
+            .metadata_consensus(usize::from(LAGGING))
+            .is_some_and(|group| group.configuration_epoch() == 0 && group.commit_min() >= cut)
+    });
+
+    sim.replica_crash(LOST);
+    sim.replica_crash(LAGGING);
+    sim.replica_restart_retiring(LAGGING, &[LOST]);
+    drive_membership(&sim, LAGGING);
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(LAGGING))
+            .is_some_and(|group| group.configuration_epoch() == 1)
+    });
+    assert_eq!(
+        sim.metadata_consensus(usize::from(LAGGING))
+            .map(consensus::VsrConsensus::retirement_requests),
+        Some(1 << LOST),
+        "the probe of epoch 1 no longer asks to retire node {LOST}"
+    );
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(LAGGING))
+            .is_some_and(|group| !group.awaits_recovery_view() && group.is_normal())
+    });
+    sim.replica_crash(LEARNER);
+    let leader = (0..10_000)
+        .find_map(|_| {
+            sim.step();
+            sim.metadata_leader()
+        })
+        .expect("nodes 0 and 1 never elected");
+    let committed = commit_write(
+        &mut sim,
+        client.client_id(),
+        leader,
+        client.create_stream("after-the-retirement"),
+    );
+    assert!(committed > cut);
+}
+
 pub fn streams(sim: &Simulator, node: usize) -> &Streams {
     sim.replicas[node].shards[0]
         .plane
@@ -121,7 +277,8 @@ pub fn manage(
     request_id: u128,
     action: WireClusterAction,
 ) -> u64 {
-    let expected_revision = streams(sim, 0).cluster_revision();
+    let primary = sim.metadata_primary_index().unwrap_or(0);
+    let expected_revision = streams(sim, usize::from(primary)).cluster_revision();
     let request = ManageClusterRequest {
         request_id,
         expected_revision,
@@ -130,7 +287,7 @@ pub fn manage(
     commit_write(
         sim,
         client.client_id(),
-        0,
+        primary,
         client.build_request(Operation::ManageCluster, &request.to_bytes()),
     )
 }
@@ -143,6 +300,19 @@ pub fn wait(sim: &mut Simulator, condition: impl Fn(&Simulator) -> bool) {
         sim.step();
     }
     panic!("membership did not advance");
+}
+
+impl Simulator {
+    /// Stop every replica whose transition driver left the metadata group.
+    pub(super) fn stop_departed_replicas(&mut self) {
+        for replica_index in 0..self.replica_count {
+            if self.replicas[usize::from(replica_index)].departed.take()
+                && !self.is_crashed(replica_index)
+            {
+                self.replica_kill(replica_index);
+            }
+        }
+    }
 }
 
 pub fn drive_membership(sim: &Simulator, node: u8) {
@@ -169,6 +339,7 @@ pub fn drive_membership(sim: &Simulator, node: u8) {
         directory,
     );
     let bus = Rc::clone(&sim.outboxes[usize::from(node)]);
+    let departed = Rc::clone(&replica.departed);
     bus.spawn(async move {
         loop {
             let metadata = shard.plane.metadata();
@@ -193,13 +364,17 @@ pub fn drive_membership(sim: &Simulator, node: u8) {
             consensus
                 .register_learners(LearnerSet::new(&members, &learners).expect("bound learners"))
                 .expect("install learners");
-            let _: bool = driver
+            let left = driver
                 .advance(&shard, async |directory, record| {
                     let path = directory.join(metadata_bootstrap::METADATA_BOOTSTRAP_FILE);
                     std::fs::write(&path, record.to_bytes())
                         .map_err(|source| MetadataBootstrapFileError::Io { path, source })
                 })
                 .await;
+            if left {
+                departed.set(true);
+                return;
+            }
             consensus
                 .message_bus()
                 .sleep(Duration::from_millis(100))
@@ -209,25 +384,56 @@ pub fn drive_membership(sim: &Simulator, node: u8) {
 }
 
 pub fn initial_voters(seed: u64) -> (Simulator, SimClient) {
+    let (sim, client) = undriven_voters(seed);
+    drive_voters(&sim);
+    (sim, client)
+}
+
+/// [`initial_voters`] whose membership changes stay authorized until
+/// [`drive_voters`] runs.
+pub fn undriven_voters(seed: u64) -> (Simulator, SimClient) {
     let client = SimClient::new(4321);
-    let mut sim = Simulator::new(
+    let sim = Simulator::new(3, [client.client_id()].into_iter(), growth_network(seed));
+    bind_voters(sim, client)
+}
+
+pub fn drive_voters(sim: &Simulator) {
+    for node in 0..3 {
+        drive_membership(sim, node);
+    }
+}
+
+/// [`initial_voters`] that checkpoint their metadata into `directory` and drop
+/// the journal prefix below it.
+pub fn checkpointing_voters(seed: u64, directory: &Path) -> (Simulator, SimClient) {
+    let client = SimClient::new(4321);
+    let sim = Simulator::with_checkpoints(
         3,
         [client.client_id()].into_iter(),
-        PacketSimulatorOptions {
-            node_count: 5,
-            client_count: 1,
-            seed,
-            ..PacketSimulatorOptions::default()
-        },
+        growth_network(seed),
+        false,
+        directory,
     );
+    let (sim, client) = bind_voters(sim, client);
+    drive_voters(&sim);
+    (sim, client)
+}
+
+fn growth_network(seed: u64) -> PacketSimulatorOptions {
+    PacketSimulatorOptions {
+        node_count: 5,
+        client_count: 1,
+        seed,
+        ..PacketSimulatorOptions::default()
+    }
+}
+
+fn bind_voters(mut sim: Simulator, client: SimClient) -> (Simulator, SimClient) {
     sim.bind_static_disks();
     sim.register_client_with_primary(&client);
     wait(&mut sim, |sim| {
         (0..3).all(|node| streams(sim, 0).static_binding(node).is_some())
     });
-    for node in 0..3 {
-        drive_membership(&sim, node);
-    }
     (sim, client)
 }
 
@@ -340,6 +546,105 @@ fn given_an_unstaged_promotion_when_cancellation_commits_should_keep_the_source_
     }
 }
 
+/// Each node enters a new metadata group when its own driver finds it, so the
+/// nodes that stay enter one after another. One that enters after the primary
+/// probed it in the new group must not wait out the probe timeout before it
+/// admits partition requests again.
+#[test]
+fn given_four_voters_when_one_is_removed_should_keep_each_voter_that_stays_closed_no_longer_than_a_probe_interval()
+ {
+    let closed = remove_a_voter(24606);
+    for (node, closed) in (0..).zip(closed) {
+        assert!(
+            closed <= ticks_in(shard::PARTITION_REPORT_INTERVAL),
+            "node {node} refused partition requests for {} ms",
+            closed * shard::CONSENSUS_TICK_INTERVAL.as_millis()
+        );
+    }
+}
+
+/// Remove node 3 of four static voters, each driving its membership 30 ms
+/// after the one before, and return the longest time, in ticks, that each
+/// voter that stays refused partition requests until it entered the new
+/// group and held admission for a while.
+fn remove_a_voter(seed: u64) -> [u128; 3] {
+    let client = SimClient::new(4321);
+    let mut sim = Simulator::new(
+        4,
+        [client.client_id()].into_iter(),
+        PacketSimulatorOptions {
+            node_count: 4,
+            client_count: 1,
+            seed,
+            ..PacketSimulatorOptions::default()
+        },
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| streams(sim, 0).static_binding(node).is_some())
+    });
+    for node in 0..4 {
+        drive_membership(&sim, node);
+        for _ in 0..ticks_in(Duration::from_millis(30)) {
+            sim.step();
+        }
+    }
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| partition_fresh(sim, node))
+    });
+    let _removal = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 3,
+            primary_node: 0,
+        },
+    );
+    let entered = |sim: &Simulator| {
+        (0..3).all(|node| {
+            sim.metadata_consensus(node).is_some_and(|group| {
+                group.configuration_epoch() == 1 && group.members().nodes() == [0, 1, 2]
+            })
+        })
+    };
+    assert!(
+        (0..3).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.configuration_epoch() == 0)
+        }),
+        "the measure starts before any node enters"
+    );
+    let mut closed = [0_u128; 3];
+    let mut longest = [0_u128; 3];
+    let mut settle = ticks_in(Duration::from_secs(6));
+    for _ in 0..ticks_in(Duration::from_secs(60)) {
+        sim.step();
+        for (node, (closed, longest)) in (0..).zip(closed.iter_mut().zip(&mut longest)) {
+            *closed = if partition_fresh(&sim, node) {
+                0
+            } else {
+                *closed + 1
+            };
+            *longest = (*longest).max(*closed);
+        }
+        if entered(&sim) {
+            settle -= 1;
+            if settle == 0 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        settle, 0,
+        "the voters that stay never entered the new group"
+    );
+    for node in 0..3 {
+        assert!(partition_fresh(&sim, node), "node {node} ends closed");
+    }
+    longest
+}
 #[test]
 fn given_an_unavailable_member_of_a_two_voter_target_when_cutting_should_keep_the_source_committing()
  {
