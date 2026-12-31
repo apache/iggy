@@ -968,12 +968,26 @@ fn awaits_recovery(
     retired: Option<u128>,
     streams: &Streams,
 ) -> Option<bool> {
-    // A refusal, such as a credential the store rejects, says nothing of
-    // the identity object either.
-    if let IdentityCheck::Unreachable(_) | IdentityCheck::Refused(_) = check {
-        return None;
-    }
-    Some(check.foreign_uid().is_some_and(|found| {
+    let found = match check {
+        // A refusal, such as a credential the store rejects, says nothing of
+        // the identity object either.
+        IdentityCheck::Unreachable(_) | IdentityCheck::Refused(_) => return None,
+        // The root names `found`, and only the probe before the record of the
+        // recovery did not pass. A retry can get past an outage, so the
+        // recovery still waits. A store that ignores a condition waits for an
+        // operator, as a refused recovery does.
+        IdentityCheck::ForeignUnprobed { found, error }
+            if matches!(error.class(), ErrorClass::Transient) =>
+        {
+            Some(*found)
+        }
+        IdentityCheck::ForeignUnprobed { .. }
+        | IdentityCheck::Foreign(_)
+        | IdentityCheck::Verified { .. }
+        | IdentityCheck::Missing
+        | IdentityCheck::NoConditionalWrites(_) => check.foreign_uid(),
+    };
+    Some(found.is_some_and(|found| {
         retired == Some(found) || streams.read(|inner| restores_from(inner, found))
     }))
 }
@@ -2003,6 +2017,32 @@ mod tests {
             awaits_recovery(&theirs, None, streams),
             Some(true),
             "a node holding restored topics waits for the claimer too"
+        );
+    }
+
+    /// A probe outage on the root of the retired cluster keeps cluster changes
+    /// held off while the recovery waits, and a store that ignores a
+    /// condition admits them again, as a refused recovery does.
+    #[test]
+    fn given_a_failed_probe_of_the_retired_root_when_deciding_whether_a_recovery_waits_should_wait_through_an_outage_only()
+     {
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 1, 3, 1);
+        let streams = shard.plane.metadata().mux_stm.streams();
+        let unprobed = |error| IdentityCheck::ForeignUnprobed {
+            found: THEIRS,
+            error,
+        };
+        let outage = unprobed(ObjectStoreError::Transport("timed out".to_owned()));
+        let ignored = unprobed(ObjectStoreError::Unsupported(
+            "conditional creates".to_owned(),
+        ));
+
+        assert_eq!(awaits_recovery(&outage, Some(THEIRS), streams), Some(true));
+        assert_eq!(awaits_recovery(&outage, Some(OURS), streams), Some(false));
+        assert_eq!(
+            awaits_recovery(&ignored, Some(THEIRS), streams),
+            Some(false)
         );
     }
 
