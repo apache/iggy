@@ -49,6 +49,9 @@ pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
+mod link_generation;
+pub use link_generation::LinkGeneration;
+pub mod link_trim;
 mod linked_append;
 pub use linked_append::{
     LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
@@ -219,9 +222,10 @@ pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
     BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
-    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
-    PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
-    UploadDemand, copy_has_prior_life,
+    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LINK_NOTHING_PULLED, LinkHold,
+    LinkHoldCap, LocalEnvelope, PartitionSizeBudget, PrimaryTenure, RetirementDebtStatus,
+    RetirementSlice, SegmentRemoval, TenureReading, UploadDemand, copy_has_prior_life,
+    partition_size_budget,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;

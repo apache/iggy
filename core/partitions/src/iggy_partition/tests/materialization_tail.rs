@@ -600,6 +600,7 @@ async fn given_installed_history_when_flushing_the_next_ops_should_write_them() 
     }
     let last = prepares.last().unwrap();
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         dedup_capacity: consensus::CLIENTS_TABLE_MAX,
         required_metadata_frontier: 0,

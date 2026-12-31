@@ -16,9 +16,9 @@
 // under the License.
 
 use super::{
-    ConsumerOffsetAction, ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep,
-    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body,
-    keyed_by_group, upsert_committed_offset,
+    ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep, PendingConsumerOffsetCommit,
+    PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body, keyed_by_group,
+    upsert_committed_offset,
 };
 use crate::PollingConsumer;
 use crate::consumer_offset_capacity::{ConsumerOffsetCapacity, ConsumerOffsetCapacityError};
@@ -236,6 +236,45 @@ where
             .map(|state| state.committed_offset)
     }
 
+    /// Whether an external group whose id is `first_group_id` or higher
+    /// stored an offset here, or has a store of one on its way to commit.
+    #[must_use]
+    pub fn stores_external_group_from(&self, first_group_id: u64) -> bool {
+        self.durable_consumer_offsets
+            .with_entries(ConsumerKind::ExternalGroup, |entries| {
+                entries.keys().any(|&id| u64::from(id) >= first_group_id)
+            })
+            || self.consumer_offset_op_in_flight(|kind, consumer_id| {
+                kind == ConsumerKind::ExternalGroup && u64::from(consumer_id) >= first_group_id
+            })
+    }
+
+    /// Whether a store or a delete of an offset that `names` matches is
+    /// staged for its commit, waits in the `no_ack` FIFO or is queued as a
+    /// request.
+    pub(super) fn consumer_offset_op_in_flight(
+        &self,
+        names: impl Fn(ConsumerKind, u32) -> bool,
+    ) -> bool {
+        self.pending_consumer_offset_commits
+            .values()
+            .any(|pending| names(pending.kind, pending.consumer_id))
+            || self
+                .no_ack
+                .iter()
+                .any(|pending| names(pending.pending.kind, pending.pending.consumer_id))
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline.pending_requests().any(|entry| {
+                    let operation = entry.message.header().operation;
+                    matches!(
+                        operation,
+                        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+                    ) && Self::parse_consumer_offset_request(operation, &entry.message)
+                        .is_ok_and(|(kind, consumer_id, _, _)| names(kind, consumer_id))
+                })
+            })
+    }
+
     /// Cooperative-rebalance classification: a group's `(last_polled, committed)`
     /// offsets on this partition, so the join enrichment can tell an in-flight
     /// partition (committed < last-polled) from a never-polled/drained one.
@@ -253,13 +292,16 @@ where
         (last_polled, committed)
     }
 
-    /// The FIFO owns capacity and replies until the local mutation's barrier settles.
+    /// The FIFO owns capacity and replies until the local mutation's barrier
+    /// settles. `link_revision` is the revision that a link's store names
+    /// after its body.
     pub(super) async fn apply_consumer_offset_no_ack(
         &mut self,
         request_header: Box<RoutedRequestHeader>,
         kind: ConsumerKind,
         consumer_id: u32,
         offset: Option<u64>,
+        link_revision: Option<u64>,
         waiter: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
         let admission = self.reserve_no_ack(kind, consumer_id);
@@ -277,7 +319,11 @@ where
                 return;
             }
         };
-        let pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
+        let mut pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
+        if kind == ConsumerKind::ExternalGroup {
+            pending.owner_generation = request_header.owner_generation;
+            pending.link_revision = link_revision;
+        }
         self.no_ack.push_back(PendingNoAck {
             request_header,
             pending,
@@ -382,7 +428,7 @@ where
                     tracked,
                     self.durable_consumer_offsets.emptied_at(),
                 );
-                if let ConsumerOffsetAction::Ready(effect) = plan.action {
+                if let Some(effect) = plan.ready_effect() {
                     self.publish_no_ack_effect(effect);
                 } else {
                     self.no_ack.front_mut().expect("no_ack head exists").phase =

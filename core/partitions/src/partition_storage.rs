@@ -35,8 +35,8 @@ use crate::segment_recovery::{
 };
 use crate::state_transfer::OFFSET_PERSIST_CONCURRENCY;
 use crate::{
-    ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, MessagesWriter,
-    PartitionsConfig, Segment,
+    ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, LinkGeneration,
+    MessagesWriter, PartitionsConfig, Segment,
 };
 use iggy_common::{ConsumerKind, ConsumerOffset, IggyError};
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
@@ -405,6 +405,9 @@ pub async fn recover_consumer_offsets_with_storage<
     for (_, offset) in &recovered_external.entries {
         seed_recovered_offset(partition, ConsumerKind::ExternalGroup, offset);
     }
+    for &(group_id, generation) in &recovered_external.link_generations {
+        partition.seed_recovered_link_generation(group_id, generation);
+    }
 
     // Offset files have their own knob, not the topic's `persisted`: that
     // one gates message and index writes, and syncing a 16-byte cursor on every
@@ -715,6 +718,7 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus, SB: Superblock
         offset.kind,
         offset.consumer_id,
         last_offset,
+        LinkGeneration::NONE,
         offset.path.clone(),
     );
     Ok(())
