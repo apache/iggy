@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +30,7 @@ use iggy::prelude::*;
 use iggy_binary_protocol::Command;
 use iggy_binary_protocol::consensus::{GenericHeader, PrepareOkHeader};
 use iggy_binary_protocol::namespace::METADATA_GROUP;
-use integration::harness::{TestHarness, TestServerConfig, resolve_config_paths};
+use integration::harness::{TestHarness, TestServerConfig, disk, resolve_config_paths};
 use serial_test::parallel;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -44,6 +45,8 @@ const LAGGING_NODE: usize = 2;
 const ISOLATED_SENDS: u32 = 100;
 const REARM_MARKER: &str = "partition transfer did not land; scheduling a re-arm";
 const FETCHING_MARKER: &str = "from=AwaitingTarget to=Fetching";
+const INSTALL_MARKER: &str = "partition state transfer installed";
+const IGNORED_START_VIEW_MARKER: &str = "ignoring StartView that omits known committed entries";
 const PRIMARY_ELECTED_MARKER: &str = "sim_event=\"PrimaryElected\" plane=\"partitions\"";
 /// The namespace of the only partition, as the shard logs it.
 const PARTITION_NAMESPACE: &str = "namespace_raw=0 ";
@@ -70,6 +73,9 @@ const ACK_HOLD: Duration = Duration::from_secs(1);
 /// The election, the stall of the pull from the dead primary and the
 /// retransmits of the new primary, with room to spare.
 const STALL_BUDGET: Duration = Duration::from_secs(60);
+/// The recovery of the restarted pair, its election and one transfer of a
+/// small partition, with room to spare.
+const IDLE_INSTALL_BUDGET: Duration = Duration::from_secs(60);
 
 /// A replica whose transfers failed against the old primary must not keep the
 /// backoff those failures earned once a live primary takes over.
@@ -98,7 +104,7 @@ async fn given_transfers_that_failed_against_a_dead_primary_when_a_new_primary_t
         .root_client_for_node(0)
         .await
         .expect("connect a root client to node 0");
-    seed_topic(&client, None).await;
+    seed_topic(&client, None, Durability::Persisted).await;
     produce(&client, 0..10).await;
 
     harness.isolate_node(LAGGING_NODE).expect("cut node 2 off");
@@ -160,7 +166,7 @@ async fn given_an_open_transfer_from_a_dead_primary_when_the_lagging_replica_is_
         .root_client_for_node(0)
         .await
         .expect("connect a root client to node 0");
-    seed_topic(&client, None).await;
+    seed_topic(&client, None, Durability::Persisted).await;
     produce(&client, 0..10).await;
 
     harness.isolate_node(ELECTED_NODE).expect("cut node 1 off");
@@ -218,7 +224,12 @@ async fn given_a_merged_log_source_that_compacted_the_window_when_the_primary_el
         .root_client_for_node(0)
         .await
         .expect("connect a root client to node 0");
-    seed_topic(&client, Some(u32::try_from(NODES).expect("node count"))).await;
+    seed_topic(
+        &client,
+        Some(u32::try_from(NODES).expect("node count")),
+        Durability::Persisted,
+    )
+    .await;
     produce(&client, 0..10).await;
 
     harness.isolate_node(ELECTED_NODE).expect("cut node 1 off");
@@ -278,7 +289,7 @@ async fn given_a_transfer_that_ended_without_an_install_after_a_view_change_when
         .root_client_for_node(0)
         .await
         .expect("connect a second root client to node 0");
-    seed_topic(&client, None).await;
+    seed_topic(&client, None, Durability::Persisted).await;
     produce(&client, 0..10).await;
 
     harness.isolate_node(LAGGING_NODE).expect("cut node 2 off");
@@ -314,6 +325,100 @@ async fn given_a_transfer_that_ended_without_an_install_after_a_view_change_when
     drop(client);
     drop(second);
     first_acked_send(&harness, NEW_PRIMARY, STALL_BUDGET).await;
+}
+
+/// A copy that lost its partition files and heard of commits the group then
+/// lost must join the view the others start, and install a copy from it while
+/// the group stays idle.
+///
+/// Node 2 returns without its partition directory and adopts view 0 at op 9,
+/// whose last three ops no WAL has published yet. Every chunk is dropped, so
+/// its transfer stays open. Nodes 0 and 1 then lose power, recover through op
+/// 6 and start the next view there.
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_a_copy_without_files_that_heard_of_lost_commits_when_the_group_stays_idle_should_install_from_the_next_view()
+ {
+    const WIPED_NODE: usize = 2;
+    const PUBLISHED_SENDS: u32 = 5;
+    const SENDS: u32 = 8;
+    let chunks_held = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&chunks_held);
+    let mut harness = relayed_cluster(
+        3,
+        &[("cluster.commit_idle_heartbeat_timeout", "5s")],
+        move |frame| !held.load(Ordering::Acquire) || frame[COMMAND] != Command::StateChunk as u8,
+    );
+    harness.start().await.expect("start the cluster");
+    let client = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a root client to node 0");
+    seed_topic(&client, None, Durability::Replicated).await;
+    produce(&client, 0..PUBLISHED_SENDS).await;
+    // A durable op publishes the WAL frontier, the sends after it stay above.
+    client
+        .store_consumer_offset(
+            &Consumer::new(Identifier::numeric(1).expect("consumer identifier")),
+            &Identifier::named(STREAM_NAME).expect("stream identifier"),
+            &Identifier::named(TOPIC_NAME).expect("topic identifier"),
+            Some(PARTITION_ID),
+            u64::from(PUBLISHED_SENDS - 1),
+        )
+        .await
+        .expect("store a durable consumer offset");
+    produce(&client, PUBLISHED_SENDS..SENDS).await;
+    let partition_directory = partition_directory(&client).await;
+    drop(client);
+    sleep(Duration::from_secs(1)).await;
+
+    harness.stop_node(WIPED_NODE).expect("stop node 2");
+    std::fs::remove_dir_all(
+        harness
+            .node(WIPED_NODE)
+            .data_path()
+            .join(&partition_directory),
+    )
+    .expect("remove the partition directory of node 2");
+    chunks_held.store(true, Ordering::Release);
+    harness.restart_node(WIPED_NODE).expect("restart node 2");
+    await_line(&harness, WIPED_NODE, |line| {
+        line.contains(FETCHING_MARKER) && line.contains(PARTITION_NAMESPACE)
+    })
+    .await;
+
+    for node in [0, 1] {
+        harness.kill_node(node).expect("kill a holder");
+    }
+    for node in [0, 1] {
+        let data_path = harness.node(node).data_path();
+        let frontier = disk::read_partition_wal_frontier(&data_path);
+        assert!(
+            frontier.is_some_and(|frontier| frontier < u64::from(SENDS)),
+            "node {node} published its WAL through every send, frontier {frontier:?}"
+        );
+        disk::drop_unpublished_partition_wal_tail(&data_path).expect("cut the unpublished tail");
+    }
+    chunks_held.store(false, Ordering::Release);
+    let installs_before = harness.node(WIPED_NODE).stdout_occurrences(INSTALL_MARKER);
+    for node in [0, 1] {
+        harness.restart_node(node).expect("restart a holder");
+    }
+
+    let deadline = Instant::now() + IDLE_INSTALL_BUDGET;
+    while harness.node(WIPED_NODE).stdout_occurrences(INSTALL_MARKER) == installs_before {
+        assert!(
+            Instant::now() < deadline,
+            "node 2 installed no copy within {IDLE_INSTALL_BUDGET:?} of the restarts; it ignored \
+             {} StartView messages below its known commit",
+            harness
+                .node(WIPED_NODE)
+                .stdout_occurrences(IGNORED_START_VIEW_MARKER)
+        );
+        sleep(MARKER_POLL).await;
+    }
+    harness.kill_node(0).expect("kill node 0");
+    first_acked_send(&harness, 1, SETUP_BUDGET).await;
 }
 
 /// A cluster of `nodes` with relayed replica links that forward only the
@@ -379,7 +484,7 @@ impl FrameHolds {
 
 /// `messages_required_to_save = 1` flushes and ring-evicts each commit, which
 /// moves the repair window past a replica that misses more than 64 ops.
-async fn seed_topic(client: &IggyClient, replication_factor: Option<u32>) {
+async fn seed_topic(client: &IggyClient, replication_factor: Option<u32>, durability: Durability) {
     client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
         .await
@@ -392,7 +497,7 @@ async fn seed_topic(client: &IggyClient, replication_factor: Option<u32>) {
                 partitions_count: Some(1),
                 message_expiry: Some(IggyExpiry::NeverExpire),
                 messages_required_to_save: Some(1),
-                durability: Durability::Persisted,
+                durability,
                 consumer_offset_durability: Durability::Persisted,
                 replication_factor,
                 ..TopicCreateOptions::default()
@@ -400,6 +505,27 @@ async fn seed_topic(client: &IggyClient, replication_factor: Option<u32>) {
         )
         .await
         .expect("create topic with one partition");
+}
+
+/// The directory of the only partition, relative to a node's data path.
+async fn partition_directory(client: &IggyClient) -> PathBuf {
+    let stream = client
+        .get_stream(&Identifier::named(STREAM_NAME).expect("stream identifier"))
+        .await
+        .expect("read the stream")
+        .expect("the stream exists");
+    let topic = client
+        .get_topic(
+            &Identifier::named(STREAM_NAME).expect("stream identifier"),
+            &Identifier::named(TOPIC_NAME).expect("topic identifier"),
+        )
+        .await
+        .expect("read the topic")
+        .expect("the topic exists");
+    PathBuf::from(format!(
+        "streams/{}/topics/{}/partitions/{PARTITION_ID}",
+        stream.id, topic.id
+    ))
 }
 
 /// One message per send, so each send is one op.

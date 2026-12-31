@@ -1124,11 +1124,24 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// view than the log's can drop it: within one view the primary's log only
     /// grows, so a `StartView` of the log's own view below a known commit is
     /// a late one.
+    ///
+    /// A replica that waits for a transfer holds nothing above its commit
+    /// point that the view could drop. The install replaces its log, and a
+    /// copy that lost its files never held the ops its sequencer names: that
+    /// is the head of a view it adopted without them.
     fn may_adopt_below_known_commit(&self, msg_view: u32, msg_op: u64) -> bool {
+        let held_head = if matches!(
+            self.state_transfer_stage(),
+            StateTransferStage::AwaitingTarget | StateTransferStage::Fetching
+        ) {
+            self.commit_min()
+        } else {
+            self.sequencer.current_sequence()
+        };
         msg_view > self.log_view.get()
             && !self.recovered_log_complete.get()
             && msg_op >= self.commit_min()
-            && msg_op >= self.commit_max().min(self.sequencer.current_sequence())
+            && msg_op >= self.commit_max().min(held_head)
     }
 
     /// Adopt the view of a `StartView` whose evidence passed: install its log,
