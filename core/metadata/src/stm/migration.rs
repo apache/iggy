@@ -697,13 +697,15 @@ impl MigrationState {
             })
     }
 
-    /// Aborted export groups matching `local` copies whose unseal `node`
-    /// (running `disk`) has not yet acknowledged to metadata, capped at `limit`.
+    /// Aborted export groups matching `local` copies whose unseal `node` has
+    /// not yet acknowledged to metadata, capped at `limit`. A frozen
+    /// participant is matched by its replica slot, so a node that swapped disks
+    /// after the abort still owns the unseal its slot froze, as a replacement
+    /// disk cannot inherit the frozen disk's identity.
     #[must_use]
     pub fn pending_unseal_acks_for(
         &self,
         node: u8,
-        disk: StorageIncarnation,
         local: &[LocalUnseal],
         limit: usize,
     ) -> Vec<(u64, ActivationGroupKey, u64)> {
@@ -737,10 +739,7 @@ impl MigrationState {
                         break;
                     }
                     if group.unsealed_slots & bit == 0
-                        && group
-                            .participants
-                            .iter()
-                            .any(|member| (member.slot, member.disk) == (node, disk))
+                        && group.participants.iter().any(|member| member.slot == node)
                     {
                         pending.push((operation_id, key, entry.op));
                         if pending.len() >= limit {

@@ -1633,14 +1633,14 @@ fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_uns
         inner
             .cluster
             .migration
-            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 1),
+            .pending_unseal_acks_for(backup.slot, &local, 1),
         vec![(export, first_key, 40)]
     );
     assert_eq!(
         inner
             .cluster
             .migration
-            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 0),
+            .pending_unseal_acks_for(backup.slot, &local, 0),
         Vec::new()
     );
 
@@ -1663,7 +1663,7 @@ fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_uns
         inner
             .cluster
             .migration
-            .pending_unseal_acks_for(moved.slot, moved.disk, &local, 16),
+            .pending_unseal_acks_for(moved.slot, &local, 16),
         Vec::new()
     );
 }

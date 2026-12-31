@@ -62,15 +62,28 @@ use zeroize::Zeroizing;
 
 const KEY: &str = "IGGY_CLUSTER_MIGRATION_ATTESTATION_KEY_FILE";
 const POLL: Duration = Duration::from_millis(100);
+const GRANT_CHECK_BACKOFF: Duration = Duration::from_millis(250);
+const GRANT_CHECK_BACKOFF_LIMIT: Duration = Duration::from_secs(4);
 
 pub(super) trait World {
     fn source_only(&self) -> bool {
         false
     }
+    /// The data directories of the source voters, next to which a grant is recorded.
+    fn source_directories(&self) -> Vec<PathBuf>;
     fn release_target(&mut self, _plan: &Plan) -> Result<()> {
         Ok(())
     }
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64>;
+    /// Reach the destination before the journal records a Close dispatch, so a
+    /// connection that fails leaves the Close unsent and no revocation owed.
+    async fn connect_destination(&mut self, _plan: &Plan) -> Result<()> {
+        Ok(())
+    }
+    /// Deliver a signed destination revocation that is still pending.
+    async fn deliver_revocation(&self, _plan: &Plan) -> Result<()> {
+        Ok(())
+    }
     /// Repeat prefix catch-up and pause estimation before preparing the first seal intent.
     async fn prepare_seal(&mut self, _plan: &Plan) -> Result<()> {
         Ok(())
@@ -80,6 +93,74 @@ pub(super) trait World {
     /// The decision the source committed for this transfer, `None` while undecided.
     async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>>;
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
+}
+
+/// Whether a destination check at the grant step failed only to reach the
+/// destination, so a later attempt within the write pause can still pass. Any
+/// other failure cannot clear by waiting: a membership or profile change, such
+/// as a learner joining or a voter dropping, surfaces as `InvalidProfile`, a
+/// changed preparation as `Changed`, and a destination that lost the import as
+/// a client error. Those withhold the grant at once.
+pub(super) const fn grant_target_unreachable(error: &MigrationError) -> bool {
+    matches!(
+        error,
+        MigrationError::Unreachable { .. }
+            | MigrationError::Pending
+            | MigrationError::Client(
+                IggyError::Disconnected
+                    | IggyError::NotConnected
+                    | IggyError::CannotEstablishConnection
+                    | IggyError::ConnectionClosed
+                    | IggyError::StaleClient
+                    | IggyError::TcpError
+                    | IggyError::NotPrimary
+                    | IggyError::TransientNotCommitted
+                    | IggyError::TransientNotAccepted
+                    | IggyError::TaskTimeout
+            )
+    )
+}
+
+/// Run the destination check of a grant until it passes or fails for a cause
+/// that cannot clear, and return whether it passed. A destination that cannot
+/// be reached is retried with bounded backoff. The grant runs under the pause
+/// deadline, whose expiry requests the abort, so the retries end there.
+pub(super) async fn check_grant_target<T>(mut check: impl AsyncFnMut() -> Result<T>) -> bool {
+    let mut delay = GRANT_CHECK_BACKOFF;
+    loop {
+        match check().await {
+            Ok(_) => return true,
+            Err(error) if grant_target_unreachable(&error) => {
+                tracing::warn!(%error, "The destination is unreachable at the grant step. Retrying until the pause deadline");
+                sleep(delay).await;
+                delay = delay.saturating_mul(2).min(GRANT_CHECK_BACKOFF_LIMIT);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Withholding the grant: the destination no longer matches the transfer");
+                return false;
+            }
+        }
+    }
+}
+
+/// Translate a failed destination lookup of the import during revocation. A
+/// not-found operation is not proof the Close will never commit, so the
+/// revocation stays pending and keeps its signing key for a later resume to
+/// deliver, rather than recording a false delivery. The not-found case
+/// surfaces as a dedicated halted error naming the missing Close, so an
+/// operator can tell it from a non-primary reply or an unconfirmed abort and
+/// knows to run `migrate --discard-revocation` when the Close can never be
+/// delivered; any other error propagates.
+pub(super) fn close_operation_missing(error: impl Into<MigrationError>) -> MigrationError {
+    let error = error.into();
+    if matches!(
+        error,
+        MigrationError::Client(IggyError::ClusterOperationNotFound)
+    ) {
+        MigrationError::CloseMissing
+    } else {
+        error
+    }
 }
 
 pub(super) struct Destination<'a> {
@@ -103,6 +184,13 @@ impl World for Deployments<'_> {
     fn source_only(&self) -> bool {
         self.destination.is_none()
     }
+    fn source_directories(&self) -> Vec<PathBuf> {
+        self.source
+            .slots
+            .iter()
+            .map(|slot| slot.data_directory.clone())
+            .collect()
+    }
     fn release_target(&mut self, plan: &Plan) -> Result<()> {
         let target = self
             .destination
@@ -110,6 +198,15 @@ impl World for Deployments<'_> {
             .and_then(|side| side.lock.as_mut())
             .ok_or(MigrationError::Missing)?;
         control::release_target(&self.directory, plan, target)
+    }
+
+    async fn connect_destination(&mut self, plan: &Plan) -> Result<()> {
+        let _client = self.target_client(plan).await?;
+        Ok(())
+    }
+
+    async fn deliver_revocation(&self, plan: &Plan) -> Result<()> {
+        self.revoke_target(plan).await
     }
 
     async fn capture_revision(&mut self, plan: &Plan) -> Result<u64> {
@@ -354,19 +451,7 @@ impl<'a> Deployments<'a> {
             .await
         {
             Ok(operation) => operation,
-            Err(IggyError::ClusterOperationNotFound) => {
-                control::write_close_revocation(
-                    &self.directory,
-                    plan,
-                    close_request,
-                    None,
-                    RevocationState::Delivered,
-                    None,
-                )?;
-                control::remove_signing_key(&self.directory, plan.plan.id)?;
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(close_operation_missing(error)),
         };
         if operation.observation.observer_role != ClusterObserverRole::Primary {
             return Err(MigrationError::Pending);
@@ -411,7 +496,11 @@ impl<'a> Deployments<'a> {
         control::check_guard(&self.directory, plan, &target.journal, plan.plan.target.uid)?;
         let (client, identity, _) = primary(&target).await?;
         check_retirement_uid(plan, identity.cluster_uid)?;
-        let status = migration_status(&client, operation_id, plan, Side::Target).await?;
+        // Map a missing import here, not in `migration_status`, which the
+        // source lookups share.
+        let status = migration_status(&client, operation_id, plan, Side::Target)
+            .await
+            .map_err(close_operation_missing)?;
         if status.phase == Phase::Aborted {
             return Ok(());
         }
@@ -799,8 +888,10 @@ impl<'a> Deployments<'a> {
                 if plan.cancel_requested
                     || status.phase != Phase::Sealed
                     || status.manifest != plan.seal()?
-                    || self.prepared_target(plan).await.is_err()
                 {
+                    return Ok(Outcome::Withheld);
+                }
+                if !check_grant_target(async || self.prepared_target(plan).await).await {
                     return Ok(Outcome::Withheld);
                 }
                 drop(control::signing_key(&self.directory, &plan.plan)?);
@@ -1880,5 +1971,100 @@ mod tests {
         assert!(check_partition_count(2, 1).is_err());
         assert!(check_partition_count(1, 1).is_ok());
         assert!(check_partition_count(0, 0).is_ok());
+    }
+
+    #[test]
+    fn given_a_destination_check_at_grant_should_retry_only_a_failure_to_reach_it() {
+        assert!(grant_target_unreachable(&MigrationError::Unreachable {
+            deployment: PathBuf::from("destination"),
+            reason: "connection reset".into(),
+        }));
+        assert!(grant_target_unreachable(&MigrationError::Pending));
+        assert!(grant_target_unreachable(&MigrationError::Client(
+            IggyError::Disconnected
+        )));
+        assert!(!grant_target_unreachable(&MigrationError::Changed(
+            "inventory"
+        )));
+        assert!(!grant_target_unreachable(&MigrationError::InvalidProfile(
+            "a destination voter dropped"
+        )));
+        assert!(!grant_target_unreachable(&MigrationError::Client(
+            IggyError::ClusterOperationNotFound
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_destination_that_answers_late_at_grant_should_retry_and_pass() {
+        let mut failures = vec![
+            MigrationError::Pending,
+            MigrationError::Client(IggyError::Disconnected),
+            MigrationError::Unreachable {
+                deployment: PathBuf::from("destination"),
+                reason: "connection reset".into(),
+            },
+        ];
+        let mut attempts = 0;
+        assert!(
+            check_grant_target(async || {
+                attempts += 1;
+                failures.pop().map_or(Ok(()), Err)
+            })
+            .await
+        );
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_destination_that_changed_at_grant_should_withhold_without_waiting() {
+        let mut failures = vec![
+            MigrationError::Changed("destination preparation no longer matches the transfer"),
+            MigrationError::Client(IggyError::Disconnected),
+        ];
+        let mut attempts = 0;
+        assert!(
+            !check_grant_target(async || {
+                attempts += 1;
+                failures.pop().map_or(Ok(()), Err)
+            })
+            .await
+        );
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_destination_that_never_answers_at_grant_should_retry_until_the_pause_deadline()
+    {
+        let mut attempts = 0;
+        let checked = timeout(
+            control::PAUSE_BUDGET,
+            check_grant_target(async || {
+                attempts += 1;
+                Err::<(), _>(MigrationError::Pending)
+            }),
+        )
+        .await;
+        assert!(checked.is_err(), "only the pause deadline ends the retries");
+        assert!(attempts > 1);
+    }
+
+    #[test]
+    fn given_a_missing_close_operation_when_revoking_should_halt_and_name_discard_revocation() {
+        let missing = close_operation_missing(IggyError::ClusterOperationNotFound);
+        assert!(matches!(missing, MigrationError::CloseMissing));
+        assert!(missing.to_string().contains("migrate --discard-revocation"));
+        assert!(missing.to_string().contains("has no record"));
+        assert!(matches!(
+            close_operation_missing(MigrationError::Client(IggyError::ClusterOperationNotFound)),
+            MigrationError::CloseMissing
+        ));
+        assert!(matches!(
+            close_operation_missing(IggyError::Disconnected),
+            MigrationError::Client(IggyError::Disconnected)
+        ));
+        assert!(matches!(
+            close_operation_missing(MigrationError::Pending),
+            MigrationError::Pending
+        ));
     }
 }

@@ -527,12 +527,34 @@ async fn verify_interruption(point: MigrationInterruption) {
         .await;
         return;
     }
+    verify_fenced_destination_loss(
+        &mut target,
+        &source_path,
+        &source_client,
+        (&stream, &topic),
+        &key,
+    )
+    .await;
+}
+
+async fn verify_fenced_destination_loss(
+    target: &mut TestHarness,
+    source_path: &Path,
+    source_client: &IggyClient,
+    (stream, topic): (&Identifier, &Identifier),
+    key: &Path,
+) {
     target
         .kill_cluster()
         .expect("stop every destination process");
-    let resumed = migrate::execute(&source_path, Action::Resume).await;
-    assert_eq!(resumed.unwrap(), Terminal::Cancelled);
-    write()
+    // The grant step retries a destination it cannot reach until the seal
+    // pause deadline, which requests the abort, so the first resume cancels
+    // the transfer instead of granting it.
+    assert_eq!(
+        migrate::execute(source_path, Action::Resume).await.unwrap(),
+        Terminal::Cancelled
+    );
+    probe_write(source_client, stream, topic)
         .await
         .expect("the source resumes after destination loss");
     assert!(!key.exists());
