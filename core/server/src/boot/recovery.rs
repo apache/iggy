@@ -530,7 +530,7 @@ async fn load_owned_partitions(
             None,
         );
         let loaded = progress
-            .wait(load, namespace, store.partitions.len(), unbuilt.len())
+            .wait(load, namespace, &store.partitions, unbuilt.len())
             .await;
         if let Ok((_, ChainRecovery::Refused)) = &loaded {
             metrics.record_chain_rebuild_refusal();
@@ -555,18 +555,14 @@ async fn load_owned_partitions(
             PartitionLocation::new(ShardId::new(shard_id), partition_metadata.created_revision),
         );
     }
-    info!(
-        target: "iggy.recovery",
-        shard_id, total = progress.total, loaded = store.partitions.len(), deferred = unbuilt.len(),
-        elapsed_ms = progress.started.elapsed().as_millis(),
-        "Finished partition recovery"
-    );
+    progress.finish(store.partitions.len(), unbuilt.len());
     Ok((unbuilt, chain_rebuilds))
 }
 
 struct RecoveryProgress {
     shard_id: u16,
     total: usize,
+    awaiting_metadata: usize,
     started: Instant,
     next: Instant,
 }
@@ -578,28 +574,47 @@ impl RecoveryProgress {
         Self {
             shard_id,
             total,
+            awaiting_metadata: 0,
             started,
             next: started + RECOVERY_PROGRESS_INTERVAL,
         }
+    }
+
+    const fn deferred(&self, unbuilt: usize) -> usize {
+        unbuilt + self.awaiting_metadata
+    }
+
+    fn finish(self, loaded: usize, unbuilt: usize) {
+        info!(
+            target: "iggy.recovery",
+            shard_id = self.shard_id, total = self.total, loaded, deferred = self.deferred(unbuilt),
+            elapsed_ms = self.started.elapsed().as_millis(),
+            "Finished partition recovery"
+        );
     }
 
     async fn wait(
         &mut self,
         load: impl Future<Output = Result<LoadedPartition, ServerError>>,
         namespace: IggyNamespace,
-        loaded: usize,
-        deferred: usize,
+        partitions: &IggyPartitions<Rc<IggyMessageBus>>,
+        unbuilt: usize,
     ) -> Result<LoadedPartition, ServerError> {
         // A timeout drops only the borrow. Never restart a partially completed load.
         let mut load = pin!(load);
         loop {
             if let Ok(result) = compio::time::timeout_at(self.next, load.as_mut()).await {
+                // A newer incarnation waits for metadata catch-up and must stay out of cleanup.
+                if matches!(result, Ok((None, _))) && !partitions.is_tombstoned(&namespace) {
+                    self.awaiting_metadata += 1;
+                }
                 return result;
             }
             let now = Instant::now();
             info!(
                 target: "iggy.recovery",
-                shard_id = self.shard_id, total = self.total, loaded, deferred,
+                shard_id = self.shard_id, total = self.total,
+                loaded = partitions.len(), deferred = self.deferred(unbuilt),
                 stream_id = namespace.stream_id(), topic_id = namespace.topic_id(),
                 partition_id = namespace.partition_id(),
                 elapsed_secs = (now - self.started).as_secs(),
