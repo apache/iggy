@@ -99,7 +99,7 @@ async def main() -> None:
             len(accepted.confirmations),
         )
 
-    logger.info("Shutdown flushed every accepted message")
+    logger.info("Background workers finished their write attempts")
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@
 //! - **Batch ordering**: each transport drains the per-peer
 //!   `BusReceiver` in FIFO order, but the dispatch shape differs:
 //!     * **TCP (vectored batch)** assembles up to `max_batch` frames
-//!       (every fragment of each [`BusMessage`](crate::BusMessage), chunked at `IOV_MAX`
+//!       (every fragment of each [`BusMessage`], chunked at `IOV_MAX`
 //!       iovecs) into `write_vectored_all` calls. The kernel may
 //!       short-write the iovec set (so `writev` is not atomic), but FIFO
 //!       order across the batch is preserved and any short or failed
@@ -77,7 +77,7 @@
 //!   crossfire channel via [`crate::ReplicaForwardFn`].
 //!
 //! Per-transport impls live in
-//! `transports/{tcp,tcp_tls,ws,wss,quic}.rs`.
+//! `transports/{tcp,tcp_tls,ws,wss,quic,ipc}.rs`.
 
 #[cfg(target_os = "linux")]
 pub mod ipc;
@@ -88,12 +88,23 @@ pub mod tls;
 pub mod ws;
 pub mod wss;
 
-use crate::lifecycle::{BusReceiver, FusedShutdown};
+use crate::lifecycle::{BusMessage, BusReceiver, FusedShutdown};
 use async_channel::Sender;
 use iggy_binary_protocol::GenericHeader;
 use server_common::Message;
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
+
+/// Default wall-clock bound on a transport's cooperative close sequence.
+/// Mirrors [`crate::MessageBusConfig::close_grace`]; single-connection callers
+/// and tests that bypass the installer get the same default.
+pub(in crate::transports) const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Default wall-clock bound on a transport's pre-pump handshake. Mirrors
+/// [`crate::MessageBusConfig::handshake_grace`]; single-connection callers and
+/// tests that bypass the installer get the same DoS-hardening default.
+pub(in crate::transports) const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// Inbound listener. The accept loops in [`crate::replica::listener`]
 /// and [`crate::client_listener`] invoke `accept` inside a `select!`
@@ -136,7 +147,7 @@ pub struct ActorContext {
     /// message to the bus's per-plane handler (`MessageHandler` /
     /// `RequestHandler`).
     pub in_tx: Sender<Message<GenericHeader>>,
-    /// Outbound channel: the bus's `send_to_*` path pushes [`BusMessage`](crate::BusMessage)
+    /// Outbound channel: the bus's `send_to_*` path pushes [`BusMessage`]
     /// frames into the matching `Sender`; the transport drains here.
     pub rx: BusReceiver,
     /// Cooperative cancellation. Fires on bus shutdown OR on
@@ -203,6 +214,23 @@ pub trait TransportConn: 'static {
     async fn run(self, ctx: ActorContext);
 }
 
+/// Push `first` into `batch`, then greedily drain ready messages from `rx` up
+/// to `max_batch` without yielding.
+pub(in crate::transports) fn drain_batch(
+    rx: &BusReceiver,
+    first: BusMessage,
+    max_batch: usize,
+    batch: &mut Vec<BusMessage>,
+) {
+    batch.push(first);
+    while batch.len() < max_batch {
+        match rx.try_recv() {
+            Ok(msg) => batch.push(msg),
+            Err(_) => break,
+        }
+    }
+}
+
 /// Drives a pump into a failed write with more frames queued than one batch
 /// holds, so the `batch_len` of the failure warning shows the batch size.
 #[cfg(test)]
@@ -262,12 +290,77 @@ pub(crate) mod batch_test_support {
         assert_eq!(rc, 0, "SHUT_WR: {}", std::io::Error::last_os_error());
     }
 
-    /// The `batch_len` of every warning about a failed write.
-    pub fn failed_write_batch_lens(events: &[LoggedEvent]) -> Vec<&str> {
+    /// The target and the `batch_len` of every warning about a failed write.
+    pub fn failed_writes(events: &[LoggedEvent]) -> Vec<(&str, &str)> {
         events
             .iter()
             .filter(|event| event.level == tracing::Level::WARN)
-            .filter_map(|event| event.field("batch_len"))
+            .filter_map(|event| Some((event.target, event.field("batch_len")?)))
             .collect()
+    }
+}
+
+/// Shared loopback test helpers for transport unit tests.
+#[cfg(test)]
+pub(in crate::transports) mod test_support {
+    use super::{ActorContext, TransportConn};
+    use crate::framing;
+    use crate::lifecycle::{BusMessage, FusedShutdown, Shutdown};
+    use async_channel::{Receiver, Sender, bounded};
+    use compio::net::{TcpListener, TcpStream};
+    use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
+    use server_common::iobuf::Frozen;
+    use server_common::{MESSAGE_ALIGN, Message};
+
+    pub type DrivenConn = (
+        Sender<BusMessage>,
+        Receiver<Message<GenericHeader>>,
+        Shutdown,
+        compio::runtime::JoinHandle<()>,
+    );
+
+    pub fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
+        padded(command, HEADER_SIZE)
+    }
+
+    pub fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
+        Message::<GenericHeader>::new(total_size)
+            .transmute_header(|_, h: &mut GenericHeader| {
+                h.command = command;
+                h.size = u32::try_from(total_size).expect("test frame size fits u32");
+            })
+            .into_frozen()
+    }
+
+    pub async fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let connect = TcpStream::connect(addr);
+        let accept = listener.accept();
+        let (client_res, accept_res) = futures::join!(connect, accept);
+        let (server, _peer) = accept_res.expect("accept");
+        (client_res.expect("connect"), server)
+    }
+
+    pub fn drive<C: TransportConn>(conn: C) -> DrivenConn {
+        drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
+    }
+
+    pub fn drive_with_cap<C: TransportConn>(conn: C, max_message_size: usize) -> DrivenConn {
+        let (out_tx, out_rx) = bounded::<BusMessage>(16);
+        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
+        let (shutdown, token) = Shutdown::new();
+        let ctx = ActorContext {
+            in_tx,
+            rx: out_rx,
+            shutdown: FusedShutdown::single(token),
+            conn_shutdown: shutdown.clone(),
+            max_batch: 16,
+            max_message_size,
+            label: "test",
+            peer: "localhost".to_owned(),
+        };
+        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
+        (out_tx, in_rx, shutdown, handle)
     }
 }

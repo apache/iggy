@@ -4154,6 +4154,8 @@ class IggyClient:
 
         This method only registers the current client as a group member. To consume messages
         as a group, use `consumer_group()`, which enables auto-join by default.
+        This call waits for an open of the same group on this client to finish, including
+        initialization retries and cleanup after cancellation.
 
         Args:
             `stream_id`: Stream identifier as `str | int`.
@@ -4175,6 +4177,9 @@ class IggyClient:
     ) -> collections.abc.Awaitable[None]:
         r"""
         Leave a consumer group for a stream and topic.
+
+        This call waits for an open of the same group on this client to finish, including
+        initialization retries and cleanup after cancellation.
 
         Args:
             `stream_id`: Stream identifier as `str | int`.
@@ -4372,7 +4377,7 @@ class IggyClient:
         options: PollOptions | None = None,
         prefetch_bytes: builtins.int | None = None,
         prefetch_messages: builtins.int | None = None,
-    ) -> collections.abc.Awaitable[PartitionReader]:
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, PartitionReader]:
         r"""
         Builds a `PartitionReader` of `topic` in `stream` that reads as `consumer`.
 
@@ -4395,6 +4400,10 @@ class IggyClient:
         error of the group join. A join with an unknown outcome raises `PendingOperationError`
         after `reader()` abandoned it on the client, so the next `reader()` joins again. A join
         that landed keeps its member in the group until the session ends.
+
+        The coroutine starts when awaited. After cancellation the open finishes in the
+        background. If it succeeds, the SDK attempts to leave a newly joined group and
+        preserves an existing membership.
         """
     def consumer_group(
         self,
@@ -4412,7 +4421,7 @@ class IggyClient:
         init_retry_interval: datetime.timedelta | None = None,
         offset_drain_timeout: datetime.timedelta | None = None,
         allow_replay: builtins.bool = False,
-    ) -> collections.abc.Awaitable[IggyConsumer]:
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]:
         r"""
         Creates a new consumer group consumer, which joins the group before it returns.
         The member reads the partitions the server assigns to it. `stream` and `topic` are an
@@ -4440,6 +4449,10 @@ class IggyClient:
 
         Consumer groups are not available over HTTP: this call raises `FeatureUnavailable`.
         Use `Consumer.Single(...)` with `poll_messages(...)` or `reader(...)` there.
+
+        The coroutine starts when awaited. After cancellation the open finishes in the
+        background. If it succeeds, the SDK attempts to leave a newly joined group and
+        preserves an existing membership. A lost join reply can leave a member until session end.
         """
     def geo_consumer_group(
         self,
@@ -4468,8 +4481,9 @@ class IggyClient:
         `sources` says which of these topics it reads, `GeoSources.Both` by default, and
         `discovery_interval` how often it looks for shadow topics that appeared or went away,
         five seconds by default. The other arguments are those of `consumer_group()` and apply to
-        the consumer of each topic. The call waits for the group of the topic in this cluster and
-        not for those of the shadow topics: each is read from the moment its consumer joins. It
+        the consumer of each topic. The call waits for the group of the topic in this cluster
+        if selected. The first read starts shadow discovery. The consumer reads each shadow
+        topic as soon as it joins its group. It
         always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
         decides about the one on the topic in this cluster.
         Call `shutdown()` before dropping the consumer.
@@ -4494,15 +4508,17 @@ class IggyClient:
         init_retries: builtins.int | None = None,
         init_retry_interval: datetime.timedelta | None = None,
         allow_replay: builtins.bool = False,
-    ) -> collections.abc.Awaitable[IggyConsumer]:
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]:
         r"""
         Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it
         stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
         stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
 
         The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
-        Call `shutdown()` before dropping the consumer. Raises `IggyError` with
-        `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
+        Call `shutdown()` before dropping the consumer. Returns a coroutine that starts when
+        awaited, and cleans up in the background if cancelled before completion. Raises
+        `IggyError` with `InvalidCommand` (3) without partitions, and the errors of
+        `poll_options`.
         """
     def send_binary_request(
         self, code: builtins.int, payload: builtins.bytes
@@ -4649,7 +4665,10 @@ class IggyConsumer:
         an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
         partition has an unknown outcome (resolve any offset write first), the errors of the read,
         lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
-        also from its callback: seek after the run ends.
+        including from its callback: seek after the run ends. `seek()` can run while another task
+        waits for the next item from `iter_messages()` on an idle topic.
+        Once `shutdown()` starts, `seek()` raises `IggyError` with `InvalidConfiguration` (2).
+        An `OnRead` store or delete already sent can still change the stored position.
         """
     def delete_offset(
         self, partition_id: builtins.int | None
@@ -4667,7 +4686,9 @@ class IggyConsumer:
         closes the reader and leaves the consumer group. With `CommitPolicy.OnRead()`, it moves
         the offset back to the last yielded message, which a dropped consumer does not do.
         It ends a parked iteration at once, which then raises `StopAsyncIteration`, and it waits
-        for a running `consume_messages()` to end. Repeated calls are safe.
+        for a running `consume_messages()` to end. Concurrent and repeated calls await the same
+        shutdown and share its outcome, including any error. If a call is cancelled or times out,
+        shutdown continues in the background. Await `shutdown()` again to observe completion.
         Raises `IggyError` for a failed auto-commit drain store (with a non-zero
         `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
         `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another consumer starts. Use `abandon_operation()` for an unresolved poll. Raises `RuntimeError` in a
@@ -4722,7 +4743,10 @@ class IggyConsumer:
         `consume_messages()` again without abandoning or seeking.
         For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
         Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
-        the callback.
+        the callback. The callback must return an awaitable. Use `async def` or return a
+        coroutine from a plain function. A plain function runs on a worker thread, so set the
+        shutdown event in the coroutine. Both inherit the active run's context. Tasks started
+        in a callback can call `shutdown()` once that run ends.
         """
 
 class IggyError(builtins.RuntimeError):
@@ -4904,7 +4928,9 @@ class IggyProducer:
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
         Waits for active sends and closes the producer. Repeated calls are safe.
-        Background shutdown flushes every accepted buffered message before returning.
+        Background shutdown waits for the workers to finish their flush attempts. A failed
+        write can still be discarded. If a call is cancelled or times out, shutdown continues
+        in the background. Await `shutdown()` again to observe the same result.
         """
     def __aenter__(self) -> collections.abc.Awaitable[IggyProducer]: ...
     def __aexit__(
@@ -6468,15 +6494,22 @@ class PartitionReader:
         """
     def close(self) -> collections.abc.Awaitable[None]:
         r"""
-        Stops the reader. It waits at most until the deadlines of the reads in flight. With
+        Stops the reader. Every close waits for pending `next()` and `commit()` calls, which
+        can wait indefinitely. Cancel them first, including any pending `async for` step.
+        Read deadlines bound only the wait for in-flight `OnRead` replies. Offset writes and
+        leaving the group can take longer. With
         `CommitPolicy.Manual()` it commits nothing. With `CommitPolicy.Auto`, it counts the last
         batch under `CommitAfter.Processing` and stores the latest counted position of each
-        partition. A group reader then leaves its group. Repeated calls are safe.
+        partition. A group reader then leaves its group.
 
         With `CommitPolicy.OnRead()`, it moves the offset of each partition with undelivered
         batches back to its last delivered message. A partition that delivered nothing and
         started at `Next` gets the offset before its first undelivered message, or no offset at
         offset 0.
+
+        Concurrent and repeated calls await the same close and share its outcome, including any
+        error. If a call is cancelled or times out, the close continues in the background.
+        Await `close()` again to observe completion.
 
         Raises `IggyError` for the first failed store of the `OnRead` or the `Auto` close, or else
         `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another reader starts. Use `abandon_operation()` for an unresolved poll.
@@ -7150,7 +7183,7 @@ class SendMessage:
     """
     def __new__(
         cls,
-        data: builtins.str | bytes,
+        data: builtins.str | builtins.bytes,
         user_headers: dict | None = None,
         id: builtins.int | None = None,
     ) -> SendMessage:
@@ -7158,6 +7191,16 @@ class SendMessage:
         Constructs a new `SendMessage` instance from a string or bytes.
         This method allows for the creation of a `SendMessage` instance
         directly from Python using the provided string or bytes data.
+        """
+    @staticmethod
+    def batch(
+        payloads: collections.abc.Sequence[builtins.str | builtins.bytes],
+    ) -> list[SendMessage]:
+        r"""
+        Constructs a list of `SendMessage` instances from a sequence of `bytes` or `str`
+        payloads in a single call, sharing one contiguous backing allocation and one timestamp.
+        Keeping one message keeps the entire batch allocation alive. Sending only part of the
+        batch copies the selected payloads so the queue retains only the bytes it counts.
         """
 
 @typing.final
