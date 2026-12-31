@@ -590,6 +590,7 @@ async fn given_an_append_point_above_every_message_when_an_offer_arrives_should_
     );
 
     let offer = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

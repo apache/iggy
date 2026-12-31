@@ -230,6 +230,7 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
         FETCH_MESSAGES_FROM_REPLICA_CODE,
         "message.fetch_from_replica",
     ),
+    CommandMeta::non_replicated(GET_PARTITION_END_CODE, "partition.end"),
 ];
 
 /// Lookup command metadata by command code.
@@ -317,6 +318,7 @@ pub const fn command_index(code: u32) -> Option<usize> {
         GET_IPC_KEY_CODE => 63,
         GET_NODE_RACKS_CODE => 64,
         FETCH_MESSAGES_FROM_REPLICA_CODE => 65,
+        GET_PARTITION_END_CODE => 66,
         _ => return None,
     };
     Some(idx)

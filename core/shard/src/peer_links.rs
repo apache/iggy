@@ -501,6 +501,13 @@ impl VerifiedLink {
         &self.recovery
     }
 
+    /// The session that was checked. Answers kept from one session need
+    /// not continue those of another, which can reach another node.
+    #[must_use]
+    pub const fn session(&self) -> PeerSession {
+        self.session
+    }
+
     /// Whether the link still holds the session that was checked. A caller
     /// asks after the calls whose answers it is about to keep: `true` says
     /// that the checked cluster gave every one of them.

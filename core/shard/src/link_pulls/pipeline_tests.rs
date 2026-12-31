@@ -21,6 +21,7 @@
 )]
 
 use iggy_binary_protocol::PartitionContext;
+use peer_link::testing::peer_session;
 use peer_link::{FetchStart, FetchedPartition, LinkError};
 
 use super::pipeline::{Answer, ReadPipeline, Taken, continues_at};
@@ -55,6 +56,7 @@ fn answered(partition: FetchedPartition) -> Answer {
     Answer::Fetched {
         fetched: partition,
         waited: false,
+        session: peer_session(1, 1),
     }
 }
 
