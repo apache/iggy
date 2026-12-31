@@ -17,6 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -677,6 +678,16 @@ pub enum PrimaryTransferOrigin {
     Shutdown,
 }
 
+impl fmt::Display for PrimaryTransferOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Coordinator => "coordinator",
+            Self::Overload => "overload",
+            Self::Shutdown => "shutdown",
+        })
+    }
+}
+
 /// A coordinator grant issued only after fresh target readiness.
 ///
 /// The source node sets the deadline on its own clock when the grant arrives,
@@ -695,6 +706,9 @@ pub struct PreparedPrimaryTransfer {
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
     /// What asked for this transfer, so two that coincide otherwise differ.
+    /// The source rechecks a handoff of an overloaded primary by the
+    /// heartbeat answers of the shedding pass that made it, and keeps the
+    /// partition once that pass ended or the node recovered.
     pub origin: PrimaryTransferOrigin,
 }
 

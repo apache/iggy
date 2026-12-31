@@ -238,6 +238,7 @@ where
         eligible: &[bool],
         after: Option<IggyNamespace>,
         inflight: &MovesInflight,
+        receivable: Option<&[bool]>,
     ) -> Option<PartitionPrimaryTransfer> {
         self.placement.borrow_mut().primary_rebalance_candidate(
             self.mux_stm.streams(),
@@ -245,6 +246,7 @@ where
             eligible,
             after,
             inflight,
+            receivable,
         )
     }
 

@@ -548,7 +548,8 @@ name = "iggy-cluster"
 #   4294967295ms (about 49.7 days).
 
 # Interval between grid ticks (duration). Heartbeats join a batch only on grid
-# ticks.
+# ticks, except one that a partition primary sends at once before it hands the
+# partition to another node, so that its backups answer sooner.
 commit_heartbeat_grid = "100ms"
 
 # Interval between the heartbeats of a busy group (duration). A group is busy

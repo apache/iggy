@@ -20,17 +20,12 @@
 //! Each is a view change through the partition I/O lane, as a failover is, so
 //! they start at the pace of failover votes and leave room for those.
 
-use super::REBALANCE_MOVES_INFLIGHT_MAX;
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
-use consensus::PartitionsHandle;
 use iggy_binary_protocol::PrepareHeader;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use partitions::PreparedPrimaryTransfer;
 use server_common::Message;
-use server_common::sharding::IggyNamespace;
-use std::collections::VecDeque;
 
 /// Groups in view change below which a shard starts a primary transfer, of
 /// its own handoff or of a coordinator grant. The rest of
@@ -48,17 +43,13 @@ pub(super) const VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX: usize =
 pub(super) const MEMBER_MOVES_PER_SHARD_MAX: usize = crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX / 2;
 
 /// The groups of a shard in view change, as its last partition sweep counted
-/// them plus the primary transfers started since, the transfers started since
-/// its last tick, and the grants that wait for a later tick.
+/// them plus the primary transfers started since, and the transfers started
+/// since its last tick. A coordinator grant over the limits waits for a later
+/// tick with the grants of the shard, see `Handoffs`.
 #[derive(Debug, Default)]
 pub struct ViewMoves {
     inflight: usize,
     started: usize,
-    /// The coordinator grants the moves of a round at once, and refusing all
-    /// but a few would hold each of them until `TRANSFER_TIMEOUT`. A grant
-    /// expires `GRANT_TIMEOUT` after it arrived, and the moves a round gives
-    /// one node start within a fraction of that.
-    granted: VecDeque<(IggyNamespace, PreparedPrimaryTransfer)>,
 }
 
 impl ViewMoves {
@@ -105,48 +96,10 @@ where
     M: RestorableMetadataStm,
     T: ShardsTable,
 {
-    /// Starts the transfer of a coordinator grant at the pace of the limits.
-    /// A grant that the partition refuses leaves it as it is, and the move of
-    /// the coordinator expires after `TRANSFER_TIMEOUT`.
-    pub(super) fn on_granted_transfer(
-        &self,
-        namespace: IggyNamespace,
-        request: PreparedPrimaryTransfer,
-    ) {
-        let mut moves = self.partition_view_moves.borrow_mut();
-        if moves.granted.len() < REBALANCE_MOVES_INFLIGHT_MAX {
-            moves.granted.push_back((namespace, request));
-        }
-        drop(moves);
-        self.start_granted_transfers();
-    }
-
     /// Opens the budget of transfers for this tick, and spends it on the
     /// grants that waited first.
     pub(super) fn begin_primary_transfer_tick(&self) {
         self.partition_view_moves.borrow_mut().started = 0;
-        self.start_granted_transfers();
-    }
-
-    fn start_granted_transfers(&self) {
-        while self.admits_primary_transfer() {
-            let Some((namespace, request)) =
-                self.partition_view_moves.borrow_mut().granted.pop_front()
-            else {
-                return;
-            };
-            // A replica move may have started while the grant waited its turn.
-            // A transfer mid-move would send the move's staging back to the
-            // start, so the grant lapses with the move instead.
-            if self.replicas_move(namespace, request.created_revision) {
-                continue;
-            }
-            if self.rebalance_incarnation_current(namespace, request.created_revision)
-                && let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
-            {
-                let _: bool =
-                    self.start_primary_transfer(|| partition.defer_primary_transfer(request));
-            }
-        }
+        self.tick_granted_transfers();
     }
 }

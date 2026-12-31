@@ -282,13 +282,15 @@ pub(super) fn wait_for_primary(
     );
 }
 
+/// The source starts the drain only once fresh heartbeat answers confirm the
+/// target and a view change quorum, as for a grant of a coordinator round.
 pub(super) fn grant_primary(sim: &Simulator, namespace: IggyNamespace, target: u8) {
     const GRANT_TIMEOUT: Duration = Duration::from_secs(1);
     let source = sim
         .primary_index(namespace)
         .expect("a primary grants the handoff");
     let shard = sim.replicas[usize::from(source)].partition_shard(namespace);
-    let copy = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    let copy = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     let grant = PreparedPrimaryTransfer {
         origin: PrimaryTransferOrigin::Coordinator,
         created_revision: copy.created_revision(),
@@ -298,7 +300,7 @@ pub(super) fn grant_primary(sim: &Simulator, namespace: IggyNamespace, target: u
         expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
     };
     assert!(
-        copy.defer_primary_transfer(grant),
+        shard.receive_primary_transfer_grant(namespace, grant),
         "source {source} rejected the handoff to {target}"
     );
 }

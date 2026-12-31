@@ -71,7 +71,7 @@ Each shard therefore measures how late the 10ms consensus ticks of its message p
 - It stays a backup of every partition it stores, so durability does not change.
 - It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
 
-The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+While the node stays in the cluster, a handoff that its overload started and that still drains when the node recovers ends without moving the partition. A move that the rebalancer granted, and the handoff of a node that starts to leave, still go ahead. The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
 
 These settings live under `[cluster.overload]`.
 
