@@ -1868,9 +1868,10 @@ pub enum LifecycleFrame {
         /// The size limit of the topic in the peer, `None` for no limit.
         max_bytes: Option<u64>,
     },
-    /// Shard 0 asks the shard for the consumer group positions of its geo
-    /// and shadow partitions for a round. The primaries here propose to fold
-    /// what their groups committed first.
+    /// The round shard, see [`IggyShard::geo_round_shard`], asks the shard
+    /// for the consumer group positions of its geo and shadow partitions for
+    /// a round. The primaries here propose to fold what their groups
+    /// committed first.
     ReportGeoPositions(geo_positions::GeoReportRequest),
     /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
     /// the round with the partitions' positions now.
@@ -1881,14 +1882,22 @@ pub enum LifecycleFrame {
         /// at round start or folded with a committed reply in this round.
         folded: std::collections::BTreeSet<geo_positions::FoldedPrimary>,
     },
-    /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
+    /// A shard's answer to [`Self::ReportGeoPositions`], sent to the round
+    /// shard.
     GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),
-    /// Shard 0 accepted a shard's followed-partition report for these
+    /// The round shard accepted a shard's followed-partition report for these
     /// `(namespace, followed_epoch, refresh_epoch)` markers.
     GeoFollowedAccepted(Vec<(IggyNamespace, u64, u64)>),
-    /// What the store took of a round's objects, sent to shard 0 by the task
-    /// that stored them.
+    /// What the store took of a round's objects, sent to the round shard by
+    /// the task that stored them.
     GeoPositionsStored(Box<geo_positions::FinishedPositionsStore>),
+    /// Shard 0 hands the round shard, when that is another shard, the
+    /// node's own objects that it listed in the bucket, with their etags, see
+    /// [`IggyShard::seed_own_positions`].
+    OwnGeoPositionsListed(Vec<(String, iggy_object_store::PositionsObject)>),
+    /// The round shard, when that is not shard 0, hands shard 0 the crowded
+    /// partitions of the node, see [`IggyShard::crowded_geo_partitions`].
+    GeoCrowdedPartitions(std::collections::BTreeSet<IggyNamespace>),
     /// Shard 0 hands the shard the positions that a geo peer publishes for
     /// the partitions it owns. The primaries here commit those that win.
     PeerPositionsListed(Box<geo_positions::PeerPositions>),
@@ -1902,14 +1911,14 @@ pub enum LifecycleFrame {
     /// partition here: hold its reply until the node's store holds its
     /// position. Sent by the task that waited for the commit.
     GeoCommitHeld(Box<geo_commits::HeldGeoCommit>),
-    /// A shard holds commits of `topics`, by stream and topic id: shard 0
-    /// starts a round of them when it may.
+    /// A shard holds commits of `topics`, by stream and topic id: the round
+    /// shard starts a round of them when it may.
     GeoCommitsWaiting {
         /// The topics with held commits.
         topics: Vec<(usize, usize)>,
     },
-    /// Shard 0 tells a shard whose report to `round` carried held commits
-    /// which logs' objects the store took in that round.
+    /// The round shard tells a shard whose report to `round` carried held
+    /// commits which logs' objects the store took in that round.
     GeoPositionsPublished {
         /// The round of the report.
         round: u64,
