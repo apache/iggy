@@ -69,7 +69,7 @@ The files of the link in `/dev/shm` have names that start with `iggy_`, followed
 
 - At boot, a server with the link on removes what dead processes of the same iceoryx2 release left.
 - While the link is on, the server looks for dead client processes once a second and removes what they left.
-- If files of an Iggy build with another iceoryx2 release exist, the server logs a warning that lists them at boot. It does not use or remove them. Remove them after the last process of that release stopped.
+- If files of an Apache Iggy build with another iceoryx2 release exist, the server logs a warning that lists them at boot. It does not use or remove them. Remove them after the last process of that release stopped.
 
 iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never removes it, for example `iggy_0_11_0_<hash>_node.0_11_0.global_mgmt`. Remove it only after every Iggy server and client on the host that uses the link stopped.
 

@@ -3,7 +3,7 @@ title: Cluster Durability
 description: "Quorum completion, persisted prepare history, and the failures each topic policy covers."
 ---
 
-Iggy uses [Viewstamped Replication](/docs/clustering/vsr) to commit partition operations. The topic's `durability` and `consumer_offset_durability` options select the storage guarantee required for message production and explicit offset changes, respectively. Both default independently to `replicated`. Both continue to write data to disk.
+Apache Iggy uses [Viewstamped Replication](/docs/clustering/vsr) to commit partition operations. The topic's `durability` and `consumer_offset_durability` options select the storage guarantee required for message production and explicit offset changes, respectively. Both default independently to `replicated`. Both continue to write data to disk.
 
 For the creation options and single-node behavior, see [Durability](/docs/server/durability).
 

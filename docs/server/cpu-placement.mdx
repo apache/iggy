@@ -1,11 +1,11 @@
 ---
 title: CPU placement
-description: "Keep network interrupts and other processes off the CPUs that run Iggy shards, on Linux hosts, bare metal, AWS, Google Cloud and Azure."
+description: "Keep network interrupts and other processes off the CPUs that run Apache Iggy shards, on Linux hosts, bare metal, AWS, Google Cloud and Azure."
 ---
 
 This guide is for operators who run `iggy-server` on a host of its own, a VM or bare metal, and want steady tail latency. It complements [Linux tuning](/docs/server/linux-tuning), which covers the build, process limits, memory, writeback, storage and socket buffers. This guide covers CPU placement: which CPUs run the server, which CPUs take interrupts and everything else, and how to keep it that way across restarts, reboots and device changes.
 
-Every Iggy setting named here comes from the server's `config.toml` and its [configuration reference](/docs/server/configuration). Check the `config.toml` of the release you deploy, since settings move between releases.
+Every Apache Iggy setting named here comes from the server's `config.toml` and its [configuration reference](/docs/server/configuration). Check the `config.toml` of the release you deploy, since settings move between releases.
 
 ## Why tune a dedicated host
 

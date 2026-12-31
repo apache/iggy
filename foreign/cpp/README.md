@@ -6,7 +6,7 @@
   </picture>
 </div>
 
-# Iggy C++ Client
+# Apache Iggy C++ Client
 
 C++ client for [Apache Iggy](https://iggy.apache.org) message streaming.
 

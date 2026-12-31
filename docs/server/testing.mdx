@@ -1,9 +1,9 @@
 ---
-title: Testing with Iggy
-description: "Run the Iggy Docker image from your own test suite, with examples for Rust, Python and Node.js."
+title: Testing with Apache Iggy
+description: "Run the Apache Iggy Docker image from your own test suite, with examples for Rust, Python and Node.js."
 ---
 
-Iggy has no embedded, in-process test server. The server ships as a binary, not a library, so a test suite can't start it in-process. To test against a real server, start the published Docker image when your tests start and stop it when they finish. The examples below use each language's `testcontainers` library to do that.
+Apache Iggy has no embedded, in-process test server. The server ships as a binary, not a library, so a test suite can't start it in-process. To test against a real server, start the published Docker image when your tests start and stop it when they finish. The examples below use each language's `testcontainers` library to do that.
 
 ## Local development
 
