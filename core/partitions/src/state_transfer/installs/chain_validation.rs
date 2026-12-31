@@ -17,6 +17,7 @@
 
 //! Validate the transferred segment chain before an install.
 
+use super::has_protected_history;
 use crate::IggyPartition;
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, LiveChain, SegmentHashes, SegmentRecord, decode_chain};
@@ -47,13 +48,10 @@ where
             .map(|bytes| self.check_transferred_chain(bytes, staged, next_offset))
             .transpose()?;
         Self::check_segment_gaps(chain.as_ref(), staged, &proofs.anchors)?;
-        if (!proofs.anchors.is_empty()
-            || proofs.local_expiry.is_some()
+        if (has_protected_history(proofs, offsets_wire, chain.as_ref())
             || (chain.is_none()
                 && staged.is_empty()
-                && self.expiry_frontier(next_offset).is_some())
-            || offsets_wire.reserved_append_offset.is_some()
-            || chain.as_ref().is_some_and(|chain| !chain.remote.is_empty()))
+                && self.expiry_frontier(next_offset).is_some()))
             && self
                 .protected_install_retry(isolated_retry)
                 .is_some_and(|previous| {

@@ -104,6 +104,13 @@ impl InstallSidecarSweep {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SweepOptions<'a> {
+    untracked_logs: bool,
+    reject_untracked_data: bool,
+    sidecar_targets: &'a [u64],
+}
+
 /// Best-effort cleanup of retired sidecars, except at the exact names the
 /// install will reuse. A stale anchor at one of those names can vouch for
 /// the wrong history at boot.
@@ -116,30 +123,13 @@ pub async fn remove_public_segment_files(
     mut sidecars: InstallSidecarSweep,
 ) -> std::io::Result<InstallSidecarSweep> {
     if is_injected(storage) {
-        let directory = Path::new(partition_dir);
-        let mut entries = storage.entries_with_links(directory).await?;
-        loop {
-            for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
-                let Some(entry) = entries.try_next().await? else {
-                    return Ok(sidecars);
-                };
-                let name = directory.join(entry.name);
-                if !sweep_candidate(&name, untracked_logs, || Ok(entry.directory))? {
-                    continue;
-                }
-                if reject_untracked_data && !is_segment_sidecar(&name) {
-                    match storage.metadata(&name).await {
-                        Ok(metadata) => check_untracked_log(&name, metadata.length)?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error),
-                    }
-                }
-                if let Err(error) = remove_if_present(storage, &name).await {
-                    sidecars.unlink_failed(&name, &sidecar_targets, error)?;
-                }
-            }
-            yield_between_chunks().await;
-        }
+        let options = SweepOptions {
+            untracked_logs,
+            reject_untracked_data,
+            sidecar_targets: &sidecar_targets,
+        };
+        return remove_injected_segment_files(storage, Path::new(partition_dir), options, sidecars)
+            .await;
     }
     let mut entries = None;
     let mut targets = sidecar_targets;
@@ -147,13 +137,12 @@ pub async fn remove_public_segment_files(
         let directory = PathBuf::from(partition_dir);
         (entries, targets, sidecars) = run_blocking("iggy-segment-sweep", move || {
             let entries = entries.map_or_else(|| std::fs::read_dir(directory), Ok)?;
-            let next = sweep_public_segment_batch(
-                entries,
+            let options = SweepOptions {
                 untracked_logs,
                 reject_untracked_data,
-                &targets,
-                &mut sidecars,
-            )?;
+                sidecar_targets: &targets,
+            };
+            let next = sweep_public_segment_batch(entries, options, &mut sidecars)?;
             Ok((next, targets, sidecars))
         })
         .await?;
@@ -166,35 +155,93 @@ pub async fn remove_public_segment_files(
     }
 }
 
+async fn remove_injected_segment_files(
+    storage: &WalStorage,
+    directory: &Path,
+    options: SweepOptions<'_>,
+    mut sidecars: InstallSidecarSweep,
+) -> std::io::Result<InstallSidecarSweep> {
+    let mut entries = storage.entries_with_links(directory).await?;
+    loop {
+        for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
+            let Some(entry) = entries.try_next().await? else {
+                return Ok(sidecars);
+            };
+            sweep_injected_segment_entry(
+                storage,
+                &directory.join(entry.name),
+                entry.directory,
+                options,
+                &mut sidecars,
+            )
+            .await?;
+        }
+        yield_between_chunks().await;
+    }
+}
+
+async fn sweep_injected_segment_entry(
+    storage: &WalStorage,
+    name: &Path,
+    is_directory: bool,
+    options: SweepOptions<'_>,
+    sidecars: &mut InstallSidecarSweep,
+) -> std::io::Result<()> {
+    if !sweep_candidate(name, options.untracked_logs, || Ok(is_directory))? {
+        return Ok(());
+    }
+    if options.reject_untracked_data
+        && !is_segment_sidecar(name)
+        && !check_untracked_log_length(
+            name,
+            storage.metadata(name).await.map(|metadata| metadata.length),
+        )?
+    {
+        return Ok(());
+    }
+    if let Err(error) = remove_if_present(storage, name).await {
+        sidecars.unlink_failed(name, options.sidecar_targets, error)?;
+    }
+    Ok(())
+}
+
 fn sweep_public_segment_batch(
     mut entries: std::fs::ReadDir,
-    untracked_logs: bool,
-    reject_untracked_data: bool,
-    sidecar_targets: &[u64],
+    options: SweepOptions<'_>,
     sidecars: &mut InstallSidecarSweep,
 ) -> std::io::Result<Option<std::fs::ReadDir>> {
     for _ in 0..SEGMENT_SWEEP_ENTRIES_PER_BATCH {
         let Some(entry) = entries.next().transpose()? else {
             return Ok(None);
         };
-        let name = entry.path();
-        if !sweep_candidate(&name, untracked_logs, || Ok(entry.file_type()?.is_dir()))? {
-            continue;
-        }
-        if reject_untracked_data && !is_segment_sidecar(&name) {
-            match entry.metadata() {
-                Ok(metadata) => check_untracked_log(&name, metadata.len())?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        if let Err(error) = std::fs::remove_file(&name)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            sidecars.unlink_failed(&name, sidecar_targets, error)?;
-        }
+        sweep_host_segment_entry(&entry, options, sidecars)?;
     }
     Ok(Some(entries))
+}
+
+fn sweep_host_segment_entry(
+    entry: &std::fs::DirEntry,
+    options: SweepOptions<'_>,
+    sidecars: &mut InstallSidecarSweep,
+) -> std::io::Result<()> {
+    let name = entry.path();
+    if !sweep_candidate(&name, options.untracked_logs, || {
+        Ok(entry.file_type()?.is_dir())
+    })? {
+        return Ok(());
+    }
+    if options.reject_untracked_data
+        && !is_segment_sidecar(&name)
+        && !check_untracked_log_length(&name, entry.metadata().map(|metadata| metadata.len()))?
+    {
+        return Ok(());
+    }
+    if let Err(error) = std::fs::remove_file(&name)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        sidecars.unlink_failed(&name, options.sidecar_targets, error)?;
+    }
+    Ok(())
 }
 
 fn sweep_candidate(
@@ -213,19 +260,22 @@ fn sweep_candidate(
             .is_some_and(|stem| stem.parse::<u64>().is_ok()))
 }
 
-fn check_untracked_log(path: &Path, length: u64) -> std::io::Result<()> {
+/// Returns `Ok(false)` when the file disappeared before its length could be read.
+fn check_untracked_log_length(path: &Path, length: std::io::Result<u64>) -> std::io::Result<bool> {
     // The offset range was checked against mounted segments. A log still
     // present here has no verified bounds.
-    if length != 0 {
-        return Err(std::io::Error::new(
+    match length {
+        Ok(0) => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "unverified nonempty log {} remains after expiry install",
                 path.display()
             ),
-        ));
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 pub fn is_segment_sidecar(path: &Path) -> bool {

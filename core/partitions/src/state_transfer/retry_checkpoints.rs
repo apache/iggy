@@ -66,8 +66,7 @@ impl ReceiptFrontier {
     pub fn confirmed(self, wal_checksum: Option<u128>) -> std::io::Result<Option<u64>> {
         if let Some(checksum) = self.prepare_checksum {
             if Some(checksum) != wal_checksum {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                return Err(invalid_data(
                     "receipt checkpoint prepare checksum differs from the WAL",
                 ));
             }
@@ -79,6 +78,10 @@ impl ReceiptFrontier {
 
 fn peer_next_offset(manifest: &PartitionManifest) -> u64 {
     manifest.floor.map_or(0, |floor| floor.saturating_add(1))
+}
+
+fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
 }
 
 impl<B, SB> IggyPartition<B, SB>
@@ -136,16 +139,11 @@ where
             through,
         )?;
         let _table =
-            checked_retry_table(&wire, through, self.dedup().capacity()).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?;
+            checked_retry_table(&wire, through, self.dedup().capacity()).map_err(invalid_data)?;
         if through == self.consensus().commit_min()
             && wire.dedup != self.dedup().watermarks_sorted()
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stale checkpoint receipts",
-            ));
+            return Err(invalid_data("stale checkpoint receipts"));
         }
         Ok(())
     }
@@ -178,8 +176,7 @@ where
     /// it is captured while the applied frontier is exactly there.
     pub(crate) fn encode_retry_checkpoint(&self, through_op: u64) -> std::io::Result<Vec<u8>> {
         if through_op != self.consensus().commit_min() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "receipt frontier differs from the applied frontier",
             ));
         }
@@ -196,7 +193,7 @@ where
             producers: self.producer_entries(),
             machines: self
                 .machines_snapshot_at(through_op)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+                .map_err(invalid_data)?,
             ..Default::default()
         };
         Ok(retry_checkpoint_bytes(
@@ -263,7 +260,7 @@ where
                 if through_op == 0 && open_error.kind() == std::io::ErrorKind::NotFound =>
             {
                 self.restore_machines(None, through_op)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                    .map_err(invalid_data)?;
                 if let Ok(path) = self.retry_checkpoint_path(through_op)
                     && let Err(error) = reclaim_retry_checkpoint_files(storage, &path, true).await
                 {
@@ -274,34 +271,20 @@ where
             Err(error) => return Err(error),
         };
         let bytes = read_retry_checkpoint(&file).await?;
-        let wire = decode_retry_checkpoint(
+        let mut wire = decode_retry_checkpoint(
             &bytes,
             self.consensus().group(),
             self.created_revision(),
             through_op,
         )?;
         let table = checked_retry_table(&wire, through_op, self.dedup().capacity())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            .map_err(invalid_data)?;
         self.restore_machines(wire.machines.as_ref(), through_op)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            .map_err(invalid_data)?;
         self.follow_committed_peer_manifest();
         *self.dedup_mut() = table;
         let frontier = ReceiptFrontier::from_wire(&wire, self.committed_peer_manifest());
-        self.restore_producers(wire.producers);
-        self.history_transition = wire.history_transition;
-        self.owner_retirement = wire.owner_retirement;
-        self.consumer_group_polls.clear();
-        self.consumer_group_owners = wire
-            .owners
-            .iter()
-            .map(|installed| (installed.installation.group_id, *installed))
-            .collect();
-        self.required_metadata_frontier = self
-            .required_metadata_frontier
-            .max(wire.required_metadata_frontier);
-        self.retirement_paid_through = self
-            .retirement_paid_through
-            .max(wire.retirement_paid_through);
+        self.restore_offsets_wire_metadata(&mut wire);
         if let Err(error) =
             reclaim_retry_checkpoint_files(storage, &self.retry_checkpoint_path(through_op)?, true)
                 .await
@@ -309,6 +292,24 @@ where
             tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
         }
         Ok(frontier)
+    }
+
+    pub(super) fn restore_offsets_wire_metadata(&mut self, wire: &mut ConsumerOffsetsWire) {
+        self.restore_producers(std::mem::take(&mut wire.producers));
+        self.required_metadata_frontier = self
+            .required_metadata_frontier
+            .max(wire.required_metadata_frontier);
+        self.retirement_paid_through = self
+            .retirement_paid_through
+            .max(wire.retirement_paid_through);
+        self.consumer_group_owners = wire
+            .owners
+            .iter()
+            .map(|installed| (installed.installation.group_id, *installed))
+            .collect();
+        self.consumer_group_polls.clear();
+        self.history_transition = wire.history_transition;
+        self.owner_retirement = std::mem::take(&mut wire.owner_retirement);
     }
 
     // Call only after publication or validated recovery, under the partition owner.
@@ -323,14 +324,13 @@ where
 }
 
 async fn read_retry_checkpoint(file: &impl DurableFile) -> std::io::Result<Vec<u8>> {
-    let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let length = file.length().await?;
     if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
-        return Err(invalid(
-            "receipt checkpoint exceeds the allocation limit".to_owned(),
+        return Err(invalid_data(
+            "receipt checkpoint exceeds the allocation limit",
         ));
     }
-    let length = usize::try_from(length).map_err(|error| invalid(error.to_string()))?;
+    let length = usize::try_from(length).map_err(invalid_data)?;
     file.read(0, length).await
 }
 
@@ -378,7 +378,6 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
     expected: Option<PartitionReleaseFloor>,
     machines: &mut StateMachines,
 ) -> std::io::Result<Option<ReceiptFrontier>> {
-    let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let path = wal_directory.join(format!(
         "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
     ));
@@ -391,8 +390,8 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
     let file = storage.open(&path, OpenMode::Read).await?;
     let bytes = read_retry_checkpoint(&file).await?;
     let wire = decode_retry_checkpoint(&bytes, group, created_revision, through_op)?;
-    let _table = checked_retry_table(&wire, through_op, wire.dedup_capacity.max(1))
-        .map_err(|error| invalid(error.to_string()))?;
+    let _table =
+        checked_retry_table(&wire, through_op, wire.dedup_capacity.max(1)).map_err(invalid_data)?;
     crate::release_activation::validate_release_snapshot(
         wire.machines.as_ref(),
         through_op,
@@ -406,17 +405,15 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
             None,
         ],
     )
-    .map_err(|error| invalid(error.to_string()))?;
+    .map_err(invalid_data)?;
     let manifest = if let Some(snapshot) = &wire.machines {
         if snapshot.op() != through_op {
-            return Err(invalid(format!(
+            return Err(invalid_data(format!(
                 "receipt checkpoint carries machine state of op {} for op {through_op}",
                 snapshot.op()
             )));
         }
-        machines
-            .restore(snapshot)
-            .map_err(|error| invalid(error.to_string()))?;
+        machines.restore(snapshot).map_err(invalid_data)?;
         machines
             .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
             .and_then(PeerManifests::applied)
@@ -432,12 +429,8 @@ fn decode_retry_checkpoint(
     created_revision: u64,
     through_op: u64,
 ) -> std::io::Result<ConsumerOffsetsWire> {
-    let content = split_verified_trailer(bytes).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "receipt checkpoint checksum mismatch",
-        )
-    })?;
+    let content = split_verified_trailer(bytes)
+        .map_err(|_| invalid_data("receipt checkpoint checksum mismatch"))?;
     let mut cursor = LeCursor::new(content);
     let identity = (|| -> Result<bool, Truncated> {
         Ok(
@@ -454,15 +447,11 @@ fn decode_retry_checkpoint(
         )
     })?;
     if !identity {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "receipt checkpoint identity mismatch",
-        ));
+        return Err(invalid_data("receipt checkpoint identity mismatch"));
     }
-    let wire = ConsumerOffsetsWire::decode(cursor.remaining())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let wire = ConsumerOffsetsWire::decode(cursor.remaining()).map_err(invalid_data)?;
     wire.validate_owners(created_revision, through_op)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        .map_err(invalid_data)?;
     Ok(wire)
 }
 pub async fn write_retry_checkpoint(

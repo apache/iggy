@@ -18,6 +18,7 @@
 //! Capture an install phase as a file I/O job for the partition lane.
 
 use crate::IggyPartition;
+use crate::iggy_partition::PendingPartitionTransition;
 use crate::io::InstallLocalExpiry;
 use crate::state_transfer::{
     InstallFilePhase, InstallPhase, OFFSET_PERSIST_CONCURRENCY, PendingInstall, final_paths,
@@ -41,21 +42,18 @@ where
         if self.refuse_backup_retirement() {
             return Ok(None);
         }
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
-            self.transition.as_ref()
-        else {
+        let Some(PendingPartitionTransition::Install(pending)) = self.transition.as_ref() else {
             return Err(iggy_common::IggyError::CannotWriteToFile);
         };
         if matches!(pending.phase, InstallPhase::RetryCheckpoint) {
             return self.capture_retry_checkpoint(pending.commit_op).map(Some);
         }
-        let file_job = |job| crate::PartitionIoJob::Transfer(job);
         let (job, phase) = match &pending.phase {
             InstallPhase::StageOffsets(cursor) | InstallPhase::DiscardOffsets(cursor) => {
                 Self::offset_writes_job(pending, *cursor)
             }
             InstallPhase::Backup => (
-                file_job(crate::io::TransferFileJob::Backup {
+                crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::Backup {
                     directory: pending.partition_dir.clone(),
                     begin: true,
                     synced_files: pending.synced_files.clone(),
@@ -69,7 +67,7 @@ where
             InstallPhase::Sweep => self.sweep_job(pending),
             InstallPhase::RenameIndexes(cursor) => Self::rename_index_job(pending, *cursor),
             InstallPhase::IndexDirectory => (
-                file_job(crate::io::TransferFileJob::IndexDirectory(
+                crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::IndexDirectory(
                     pending.partition_dir.clone(),
                 )),
                 InstallFilePhase::IndexDirectory,
@@ -87,7 +85,7 @@ where
             InstallPhase::CommitOffsets(cursor) => Self::commit_offsets_job(pending, *cursor),
             InstallPhase::OffsetDirectories => self.offset_directories_job(pending)?,
             InstallPhase::FinishBackup => (
-                file_job(crate::io::TransferFileJob::Backup {
+                crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::Backup {
                     directory: pending.partition_dir.clone(),
                     begin: false,
                     synced_files: BTreeSet::new(),
@@ -96,7 +94,7 @@ where
                 InstallFilePhase::FinishBackup,
             ),
             InstallPhase::ClearMissing => (
-                file_job(crate::io::TransferFileJob::ClearMissing(
+                crate::PartitionIoJob::Transfer(crate::io::TransferFileJob::ClearMissing(
                     pending.partition_dir.clone(),
                 )),
                 InstallFilePhase::ClearMissing,
@@ -118,9 +116,7 @@ where
             | InstallPhase::Done => return Err(iggy_common::IggyError::CannotWriteToFile),
         };
         let now = self.consensus().message_bus().monotonic_micros();
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
-            self.transition.as_mut()
-        else {
+        let Some(PendingPartitionTransition::Install(install)) = self.transition.as_mut() else {
             unreachable!("install exists");
         };
         install.last_progress_micros = now;
@@ -136,9 +132,7 @@ where
             .retry_checkpoint_path(commit_op)
             .map_err(|_| iggy_common::IggyError::CannotWriteToFile)?;
         let now = self.consensus().message_bus().monotonic_micros();
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(install)) =
-            self.transition.as_mut()
-        else {
+        let Some(PendingPartitionTransition::Install(install)) = self.transition.as_mut() else {
             unreachable!("install exists");
         };
         install.last_progress_micros = now;
