@@ -27,12 +27,14 @@ use crate::{
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
+use iggy_binary_protocol::requests::consumer_offsets::{
+    PREPARED_OFFSET_OVERHEAD, PREPARED_OFFSET_TAG,
+};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
-    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, frame_body,
+    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
 };
 use iggy_common::IggyTimestamp;
-use iggy_common::calculate_checksum;
 use message_bus::{ClientKind, IggyMessageBus, MessageBus};
 use server_common::Message;
 use server_common::poll::AutoCommitReservation;
@@ -555,19 +557,70 @@ where
             return true;
         }
         let capacity = self.retry_capacity(table);
-        let pipeline = self.pipeline.borrow();
-        // Queue lengths bound distinct reservations without scanning either queue.
-        if pipeline.len() + pipeline.request_queue_len() < capacity.saturating_sub(table.count()) {
+        {
+            let pipeline = self.pipeline.borrow();
+            // Queue lengths bound distinct reservations without scanning either queue.
+            if pipeline.len() + pipeline.request_queue_len()
+                < capacity.saturating_sub(table.count())
+            {
+                return true;
+            }
+        }
+        self.retry_slots(table).admit(table, client)
+    }
+
+    /// The slots of retry protection that the requests in either queue
+    /// reserve, beside those of `table`, for a caller that predicts which of
+    /// the requests that reach the queues later get one.
+    #[must_use]
+    pub fn retry_slots(&self, table: &crate::ClientTable) -> RetrySlots {
+        let capacity = self.retry_capacity(table);
+        let reserved = self
+            .pipeline
+            .borrow()
+            .pending_client_ids()
+            .filter(|candidate| RetrySlots::reserves(table, *candidate))
+            .collect();
+        RetrySlots { capacity, reserved }
+    }
+}
+
+/// The slots of retry protection of a client table and the clients that hold
+/// a reservation of one, see [`VsrConsensus::retry_slots`].
+#[derive(Debug, Clone)]
+pub struct RetrySlots {
+    capacity: usize,
+    reserved: HashSet<u128>,
+}
+
+impl RetrySlots {
+    /// Whether a new request of `client` gets retry protection from
+    /// `table`, as [`VsrConsensus::has_retry_capacity`] decides it once the
+    /// requests that took a slot here are queued. One that gets it keeps its
+    /// reservation here, so the next client finds that slot taken.
+    pub fn admit(&mut self, table: &crate::ClientTable, client: u128) -> bool {
+        if table.contains(client)
+            || message_bus::is_auto_commit_client(client)
+            || self.reserved.contains(&client)
+        {
             return true;
         }
-        let pending: HashSet<_> = pipeline
-            .pending_client_ids()
-            .filter(|candidate| match ClientKind::of(*candidate) {
-                ClientKind::Reserved | ClientKind::Shared => false,
-                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
-            })
-            .collect();
-        pending.contains(&client) || table.count() + pending.len() < capacity
+        if table.count() + self.reserved.len() >= self.capacity {
+            return false;
+        }
+        if Self::reserves(table, client) {
+            let _: bool = self.reserved.insert(client);
+        }
+        true
+    }
+
+    /// Whether a queued request of `client` holds a slot that `table` does
+    /// not hold already.
+    fn reserves(table: &crate::ClientTable, client: u128) -> bool {
+        match ClientKind::of(client) {
+            ClientKind::Reserved | ClientKind::Shared => false,
+            ClientKind::External | ClientKind::Completion => !table.contains(client),
+        }
     }
 }
 
@@ -726,18 +779,18 @@ impl LocalPipeline {
     }
 
     #[must_use]
-    pub(crate) fn prepare_count(&self) -> usize {
+    pub(crate) const fn prepare_count(&self) -> usize {
         self.prepare_queue.len()
     }
 
     #[must_use]
-    pub(crate) fn prepare_queue_full(&self) -> bool {
+    pub(crate) const fn prepare_queue_full(&self) -> bool {
         self.prepare_queue.len() >= self.prepare_queue_max
     }
 
     /// Requests parked behind a full prepare queue.
     #[must_use]
-    pub fn request_queue_len(&self) -> usize {
+    pub const fn request_queue_len(&self) -> usize {
         self.request_queue.len()
     }
 
@@ -761,13 +814,13 @@ impl LocalPipeline {
 
     /// Whether the request queue is at its depth bound.
     #[must_use]
-    pub fn request_queue_full(&self) -> bool {
+    pub const fn request_queue_full(&self) -> bool {
         self.request_queue.len() >= self.request_queue_max
     }
 
     /// Whether no request is parked.
     #[must_use]
-    pub fn request_queue_is_empty(&self) -> bool {
+    pub const fn request_queue_is_empty(&self) -> bool {
         self.request_queue.is_empty()
     }
 
@@ -853,13 +906,13 @@ impl LocalPipeline {
     /// True iff `prepare_queue` is full (NOT including `request_queue`).
     /// Callers branch on this between direct push and [`Self::push_request`].
     #[must_use]
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.prepare_queue_full()
     }
 
     /// Whether both queues are empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.prepare_queue.is_empty() && self.request_queue.is_empty()
     }
 
@@ -1012,6 +1065,18 @@ impl LocalPipeline {
                 .request_queue
                 .iter()
                 .any(|r| r.message.header().client == client)
+    }
+
+    /// True if either queue holds an entry of `operation`.
+    #[must_use]
+    pub fn holds_operation(&self, operation: Operation) -> bool {
+        self.prepare_queue
+            .iter()
+            .any(|entry| entry.header.operation == operation)
+            || self
+                .request_queue
+                .iter()
+                .any(|entry| entry.message.header().operation == operation)
     }
 
     /// Verify pipeline invariants.
@@ -1874,6 +1939,10 @@ where
     /// only a safeguard: each runs at boot, before anything but `join` sets
     /// the flag, and `join` sets it after `init_as_backup` returns.
     rejoined_on_recovered_log: Cell<bool>,
+    /// This replica began its view probe from normal status on a log it has
+    /// kept since: every op in it was acknowledged in `log_view`, so a late
+    /// `StartView` of that view must not rewind it.
+    probing_acknowledged_log: Cell<bool>,
     /// This replica left `Recovering` through the probe-exhaustion election
     /// on a log read back after a restart (see
     /// [`Self::rejoined_on_recovered_log`]) while
@@ -1893,7 +1962,7 @@ where
     /// holds. See [`Self::begin_storage_recovery`].
     storage_recovering: Cell<bool>,
     storage_recovering_durable: Cell<bool>,
-    recovery_view: Cell<Option<RecoveryView>>,
+    recovery_view: RefCell<Option<Box<RecoveryView>>>,
     /// This learner's disk may be an old copy of one that already voted, so it
     /// enters a configuration as a recovering voter.
     entry_fenced: Cell<bool>,
@@ -1929,12 +1998,12 @@ where
     /// replica's log, and silently retracting one lets the new primary assemble a
     /// quorum that never simultaneously existed.
     ///
-    /// Tagged by `(op, commit, journal_mutations)`, not by view, because that is
-    /// what the suffix describes: a view advance leaves the log alone so the
-    /// snapshot survives, while anything moving the head, the commit point or the
-    /// journal's contents makes the tag mismatch, which reads as no snapshot at
-    /// all.
-    local_dvc_suffix: RefCell<Option<(u64, u64, u64, DvcSuffix)>>,
+    /// Tagged by `(op, commit, journal_mutations, log_view)`, not by view,
+    /// because that is what the suffix describes: a view advance leaves the log
+    /// alone so the snapshot survives, while anything moving the head, the
+    /// commit point, the journal's contents or the view of the log makes the tag
+    /// mismatch, which reads as no snapshot at all.
+    local_dvc_suffix: RefCell<Option<(LocalDvcSuffixTag, DvcSuffix)>>,
 
     /// Counts mutations of the journal this replica's suffix is read from.
     ///
@@ -2031,6 +2100,9 @@ where
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.
     heartbeat_due: Cell<bool>,
+    /// A caller asked for a heartbeat off the grid; see
+    /// [`Self::request_heartbeat`].
+    heartbeat_requested: Cell<bool>,
     /// The commit point of this partition group did not move for the busy
     /// timeout. The metadata group is never idle.
     group_idle: Cell<bool>,
@@ -2132,6 +2204,16 @@ pub enum ConfigurationInstallError {
     },
 }
 
+/// What a cached `DoViewChange` suffix was built from. A snapshot whose tag no
+/// longer matches the replica reads as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalDvcSuffixTag {
+    op: u64,
+    commit: u64,
+    journal_mutations: u64,
+    log_view: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct RecoveryView {
     responders: u32,
@@ -2141,8 +2223,15 @@ struct RecoveryView {
     /// Voters whose copy is gone from a disk that began after the partition.
     gone: u32,
     highest: u32,
-    /// Nodes every counted responder reported retired as lost.
+    /// Nodes that every responder of the current round reported retired as
+    /// lost.
     retired_reports: u32,
+    /// The responders whose answers the current round holds. A round restarts
+    /// when this node retires a node the round's intersection lacks, or when an
+    /// answer names such a node. That answer is newer than the round, or it
+    /// predates the lift of a retirement, which only makes the round ask its
+    /// responders again.
+    retired_round: u32,
     /// Members whose latest reply said they retired this node.
     retired_by: u32,
     established: bool,
@@ -2323,21 +2412,17 @@ pub struct FreshGroupStart {
     pub seed_view: Option<u32>,
 }
 
-/// Decide how a group being materialised should join, and the floor and seed
-/// it feeds into the [`VsrConsensus::restore_view`] ladder.
+/// Choose the join mode and supply the floor and seed for
+/// [`VsrConsensus::restore_view`].
 ///
-/// One function because there are two materialisation paths and they must not
-/// drift: `build_partition_fresh` on the server, and the simulator's
-/// `init_partition`, which cannot call it (that builder does real filesystem
-/// work, and the simulator runs on in-memory storage). Both previously decided
-/// this for themselves, which is how the simulator came to exercise neither
-/// the seed nor the split it closes.
+/// The server and simulator set `restarted` when a voter must probe as
+/// a backup. For a group with multiple replicas, the
+/// simulator's `PartitionMaterialisation::restored_consensus` sets it if
+/// the copy recovered its log, completed an earlier initialization or joins
+/// an existing history.
 ///
-/// `restarted` is the caller's own evidence of a prior life, since the two
-/// paths read it differently: a partition directory already on disk for the
-/// server, a retained in-memory log for the simulator. `created_view` is the
-/// view the metadata plane created the group in; see
-/// [`VsrRestore::seed_view`].
+/// `created_view` is the view in which the metadata plane created the
+/// group. See [`VsrRestore::seed_view`].
 #[must_use]
 pub const fn fresh_group_start(
     restarted: bool,
@@ -2371,7 +2456,7 @@ where
 
     #[expect(
         clippy::expect_used,
-        reason = "an admitted request is within the message size limit, so 8 more bytes fit a `u32`"
+        reason = "an admitted request is within the message size limit, so the offset context fits a `u32`"
     )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareHeader> {
         let message = if matches!(
@@ -2379,20 +2464,24 @@ where
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             let header = *self.header();
+            let body_start = size_of::<RoutedRequestHeader>();
             let payload_end = header.size as usize;
-            let total_size = payload_end
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE;
+            let total_size = payload_end + PREPARED_OFFSET_OVERHEAD;
             let mut prepared = if message_bus::is_auto_commit_client(header.client)
                 && self.as_slice().len() == total_size
             {
-                self
+                let mut prepared = self;
+                prepared
+                    .as_mut_slice()
+                    .copy_within(body_start..payload_end, body_start + 1);
+                prepared
             } else {
                 let mut prepared = Self::new(total_size);
-                prepared.as_mut_slice()[size_of::<RoutedRequestHeader>()..payload_end]
-                    .copy_from_slice(self.body());
+                prepared.as_mut_slice()[body_start + 1..=payload_end].copy_from_slice(self.body());
                 prepared
             };
-            prepared.as_mut_slice()[payload_end..total_size]
+            prepared.as_mut_slice()[body_start] = PREPARED_OFFSET_TAG;
+            prepared.as_mut_slice()[payload_end + 1..total_size]
                 .copy_from_slice(&header.owner_generation.to_le_bytes());
             prepared.transmute_header(|_, expanded: &mut RoutedRequestHeader| {
                 *expanded = header;
@@ -2411,49 +2500,14 @@ where
         // `VsrConsensus::next_monotonic_timestamp`.
         let timestamp = consensus.next_monotonic_timestamp();
 
-        // Seal the body integrity field over the payload past the 256-byte header
-        // (the client request bytes, carried through the transmute unchanged).
-        // Computed once by the primary and replicated verbatim, so every backup
-        // stores the same value and the scan verifies it after a crash. The body is
-        // never re-stamped (`restamp_prepare_view` patches only `view`), so this
-        // survives view-change retransmits. The header `checksum` and its `parent`
-        // chain are sealed too, for both planes, by `seal_prepare_checksum` below;
-        // they exclude `view`, which is what lets a restamp leave them valid.
-        //
-        // A partition produce prepare already carries a verified
-        // `batch_checksum` over the same bytes, so a second full-payload pass is pure
-        // cost on the produce path, and it would describe the WRONG bytes:
-        // `stamp_prepare_for_persistence` rewrites the command header INSIDE this
-        // sealed region before the entry is journaled. Leaving those prepares at `0`
-        // is the designed "nothing to verify" sentinel for produce. Offset and
-        // control bodies include their fencing identities in this checksum.
-        //
-        // TODO(consensus): a partition prepare's `checksum` covers its header alone,
-        // so two at one op with matching header fields are indistinguishable however
-        // far their batch bytes diverge. The merge then counts a divergent replica as
-        // holding a servable copy, and the partition repair ingest (no merged-log
-        // identity gate) short-circuits `verify_prepare_integrity`'s body branch on
-        // the zero. Two closures, both larger than they look:
-        //
-        // 1. The batch checksum, recomputed after `stamp_prepare_for_persistence`.
-        //    But stamping runs after this projection and folds `base_offset` in,
-        //    so identity would change at stamp time and the journaled entry would
-        //    no longer match the pipeline entry `handle_prepare_ok` compares.
-        // 2. The stamp-invariant cover: everything past the 256-byte command header,
-        //    which stamping never touches. Identical on every replica, safe to seal
-        //    here, but costs a produce-path pass and retires the "0 means nothing to
-        //    verify" sentinel that lets an existing WAL replay.
-        //
-        // Bounded by `size`, the range every verifier re-reads; the prepare
-        // inherits it verbatim below.
-        let checksum_body = if message.header().operation == Operation::SendMessages {
-            0
-        } else {
-            u128::from(calculate_checksum(frame_body(
-                message.as_slice(),
-                message.header().size,
-            )))
-        };
+        // Admission already checked each message. Bind its checksum into the
+        // identity before the primary stamps the local offsets and time.
+        let checksum_body = prepare_body_checksum(
+            message.header().operation,
+            message.header().client,
+            message.as_slice(),
+            message.header().size,
+        );
 
         let prepared = message.transmute_header(|old, new| {
             *new = PrepareHeader {

@@ -22,12 +22,13 @@ use std::sync::Arc;
 use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE;
 use iggy_binary_protocol::{HEADER_SIZE, MAX_RECORD_SIZE};
 use iggy_common::IggyError;
+use server_common::MESSAGE_ALIGN;
 use server_common::disk_io::BytePermit;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::IMMEDIATE_REPLY_BYTES;
-use server_common::{MESSAGE_ALIGN, yield_to_reactor};
 
 use super::{PollReadResult, REPLY_COPY_STRIDE, REPLY_TARGET, charge_allocations};
+use crate::read_runtime::yield_between_chunks;
 use crate::{Fragment, PollFragments};
 
 /// A large copy must run off the pump while its sources and destination are charged.
@@ -73,7 +74,7 @@ impl ReservedPollReply {
 pub async fn extend_reply(records: &mut Owned<MESSAGE_ALIGN>, mut source: &[u8], room: &mut usize) {
     while !source.is_empty() {
         if *room == 0 {
-            yield_to_reactor().await;
+            yield_between_chunks().await;
             *room = REPLY_COPY_STRIDE;
         }
         let (piece, rest) = source.split_at(source.len().min(*room));

@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.async.tcp;
 
+import io.netty.buffer.ByteBuf;
 import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.client.async.reader.TopicDirectory;
 import org.apache.iggy.consumergroup.Consumer;
@@ -34,6 +35,7 @@ import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.BytesSerializer;
 
 import java.math.BigInteger;
 import java.util.List;
@@ -43,6 +45,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 
 /** The reads of a reader over TCP: one fetch per primary, sent to the primary of its partitions. */
 final class TcpReaderTransport implements ReaderTransport {
@@ -50,6 +53,7 @@ final class TcpReaderTransport implements ReaderTransport {
     private final StreamId stream;
     private final TopicId topic;
     private final Consumer consumer;
+    private final byte[] encodedTopic;
     // The committing reads whose outcome is not known yet, cancelled ones included.
     private final Set<AsyncTcpConnection.TransientFailoverState> committing = ConcurrentHashMap.newKeySet();
 
@@ -58,6 +62,14 @@ final class TcpReaderTransport implements ReaderTransport {
         this.stream = stream;
         this.topic = topic;
         this.consumer = consumer;
+        ByteBuf encoded = BytesSerializer.toBytes(stream);
+        ByteBuf topicBytes = BytesSerializer.toBytes(topic);
+        try {
+            encoded.writeBytes(topicBytes);
+        } finally {
+            topicBytes.release();
+        }
+        this.encodedTopic = PollPayloads.takeBytes(encoded);
     }
 
     @Override
@@ -68,6 +80,11 @@ final class TcpReaderTransport implements ReaderTransport {
     @Override
     public CompletableFuture<List<List<Long>>> groups(List<Long> partitions) {
         return messages().readinessGroups(stream, topic, partitions);
+    }
+
+    @Override
+    public long destinationsGeneration() {
+        return messages().destinationsGeneration(encodedTopic);
     }
 
     @Override
@@ -91,6 +108,31 @@ final class TcpReaderTransport implements ReaderTransport {
                 committing.remove(state);
             }
         });
+        return read;
+    }
+
+    @Override
+    public CompletableFuture<List<DecodedSection>> readDecoded(
+            Map<Long, PollingStrategy> targets,
+            long count,
+            boolean commit,
+            DeferredPollOptions options,
+            Executor decodeExecutor) {
+        DeferredPollOptions fetch =
+                options.requestTimeout().compareTo(options.maxWait().plus(DeferredPollOptions.REPLY_MARGIN)) < 0
+                        ? options.withRequestTimeout(options.maxWait().plus(DeferredPollOptions.REPLY_MARGIN))
+                        : options;
+        AsyncTcpConnection.TransientFailoverState state = messages().startCall();
+        CompletableFuture<List<DecodedSection>> read = messages()
+                .fetchMessagesDecoded(stream, topic, targets, consumer, count, commit, fetch, state, decodeExecutor);
+        if (commit) {
+            committing.add(state);
+            read.whenComplete((sections, error) -> {
+                if (!read.isCancelled()) {
+                    committing.remove(state);
+                }
+            });
+        }
         return read;
     }
 

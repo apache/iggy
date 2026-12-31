@@ -29,6 +29,31 @@ public sealed class ConsumerGroupClientStateTests
     private static readonly TopicKey Topic = new(Identifier.Numeric(1), Identifier.Numeric(2));
 
     [Fact]
+    public void given_a_newer_assignment_when_a_late_empty_reply_arrives_should_keep_membership()
+    {
+        var state = new ConsumerGroupClientState();
+        var epoch = state.GroupSyncEpoch(Key);
+        state.TryApplySyncAssignment(Key, Identifier.Numeric(1), Identifier.Numeric(2), Identifier.Numeric(3),
+            epoch, 20, new SyncConsumerGroupAssignment(7, [1]));
+        state.TryApplySyncAssignment(Key, Identifier.Numeric(1), Identifier.Numeric(2), Identifier.Numeric(3),
+            epoch, 0, null);
+
+        Assert.True(state.IsRegistered(Key));
+        Assert.Equal([1u], state.AssignedPartitions(Key));
+    }
+
+    [Fact]
+    public void given_a_cached_count_when_clearing_cluster_metadata_should_forget_the_old_partition_count()
+    {
+        var state = new ConsumerGroupClientState();
+        state.SetPartitionCount(Topic, 4, 20);
+        state.ClearMetadataAges();
+
+        Assert.Null(state.PartitionCount(Topic));
+        Assert.Equal(2u, state.SetPartitionCount(Topic, 2, 1));
+    }
+
+    [Fact]
     public void NextGroupPartition_RoundRobinsThenWraps()
     {
         var state = new ConsumerGroupClientState();

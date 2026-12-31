@@ -22,7 +22,8 @@ use gloo_timers::future::TimeoutFuture;
 use crate::Route;
 use crate::api::{self, ApiClient};
 use crate::components::{
-    CurrentUser, Logo, OpenModals, RefreshTick, sign_out, use_session, use_settings,
+    CurrentUser, Logo, MetricsPath, MetricsState, OpenModals, RefreshTick, sign_out, use_session,
+    use_settings,
 };
 
 use super::topic::UnconfirmedPartitions;
@@ -36,7 +37,9 @@ pub fn DashboardLayout() -> Element {
     let navigator = navigator();
     let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
     let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
+    let _: MetricsState = use_context_provider(MetricsState::new);
     let settings = use_settings();
+    let MetricsPath(metrics_path) = use_context();
     let RefreshTick(mut refresh) = use_context();
     // A memo, so a theme change does not restart the countdown below.
     let interval = use_memo(move || settings.read().refresh_interval);
@@ -112,6 +115,9 @@ pub fn DashboardLayout() -> Element {
                 Logo { class: "sidebar-logo" }
                 nav {
                     Link { class: "nav-link", active_class: "active", to: Route::Overview {}, "Overview" }
+                    if metrics_path.read().is_some() {
+                        Link { class: "nav-link", active_class: "active", to: Route::Metrics {}, "Metrics" }
+                    }
                     Link { class: "nav-link", active_class: "active", to: Route::Streams {}, "Streams" }
                     Link { class: "nav-link", active_class: "active", to: Route::Users {}, "Users" }
                     if can_read_changes {

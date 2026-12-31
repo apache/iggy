@@ -77,6 +77,13 @@ pub enum ViewChangeReason {
     ViewChangeStatusTimeout,
     ReceivedStartViewChange,
     ReceivedDoViewChange,
+    /// A voter's `RequestStartView` probe named a view above the primary's
+    /// own. The prober refuses every `StartView` below its view, so the group
+    /// follows it there.
+    ProbeFromNewerView,
+    /// The merged log of the view this replica was to lead ends below its
+    /// applied commit point, so it forfeits the view.
+    MergedLogBelowCommit,
 }
 
 impl ViewChangeReason {
@@ -90,6 +97,8 @@ impl ViewChangeReason {
             Self::ViewChangeStatusTimeout => "view_change_status_timeout",
             Self::ReceivedStartViewChange => "received_start_view_change",
             Self::ReceivedDoViewChange => "received_do_view_change",
+            Self::ProbeFromNewerView => "probe_from_newer_view",
+            Self::MergedLogBelowCommit => "merged_log_below_commit",
         }
     }
 }
@@ -1251,6 +1260,14 @@ mod tests {
             (
                 ViewChangeReason::ReceivedDoViewChange,
                 "received_do_view_change",
+            ),
+            (
+                ViewChangeReason::ProbeFromNewerView,
+                "probe_from_newer_view",
+            ),
+            (
+                ViewChangeReason::MergedLogBelowCommit,
+                "merged_log_below_commit",
             ),
         ] {
             assert_eq!(reason.as_str(), label, "{reason:?}");

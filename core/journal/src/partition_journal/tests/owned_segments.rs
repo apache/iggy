@@ -17,6 +17,8 @@
 
 use super::*;
 
+mod reserved_checkpoint;
+
 #[compio::test]
 async fn reducing_capacity_recovers_existing_history_and_backpressures_new_appends() {
     let directory = tempdir().unwrap();
@@ -25,13 +27,11 @@ async fn reducing_capacity_recovers_existing_history_and_backpressures_new_appen
     let template = prepare(1, 0);
     buffer.as_mut_slice()[..size_of::<PrepareHeader>()]
         .copy_from_slice(&template.as_slice()[..size_of::<PrepareHeader>()]);
-    let checksum_body = XxHash3_64::oneshot(&buffer.as_slice()[size_of::<PrepareHeader>()..]);
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..size_of::<PrepareHeader>()],
     );
     header.size = u32::try_from(PREPARE_BYTES_MAX).unwrap();
-    header.checksum_body = u128::from(checksum_body);
-    header.checksum = header.identity_checksum();
+    seal_prepare(buffer.as_mut_slice());
     let first = Message::<PrepareHeader>::try_from(buffer).unwrap();
     let second = sized_prepare(2, first.header().checksum, PREPARE_BYTES_MAX);
     let third = prepare(3, second.header().checksum);
@@ -177,6 +177,7 @@ fn given_segment_storage_when_decoding_should_require_segment_references() {
                 max_size: PARTITION_WAL_BLOCK_SIZE as u64,
                 max_age,
                 next_generation: 1,
+                reserved_generation: None,
                 // An either-shape layout keeps each cursor's shape.
                 tail: SegmentCursor {
                     placed: bodies != SegmentBodies::Whole,
@@ -253,6 +254,7 @@ fn given_an_aged_layout_when_encoding_a_frontier_should_place_the_sequence_and_a
             max_size: PARTITION_WAL_BLOCK_SIZE as u64,
             max_age: Some(11),
             next_generation: 3,
+            reserved_generation: None,
             tail: cursor(2, 22),
             checkpoint: cursor(1, 33),
         }),
@@ -421,6 +423,7 @@ fn segment_state(
         max_size: 1024 * 1024,
         max_age,
         next_generation: tail.generation.max(checkpoint.generation) + 1,
+        reserved_generation: None,
         tail,
         checkpoint,
     }
@@ -744,9 +747,17 @@ async fn given_one_broken_identity_rule_when_installing_a_checkpoint_prepare_sho
         clippy::type_complexity,
         reason = "a table of named edits reads best with the closure type in line"
     )]
-    let rows: [(&str, fn(&mut PrepareHeader), bool); 7] = [
+    let rows: [(&str, fn(&mut PrepareHeader), bool); 8] = [
         ("intact", |_| {}, true),
         ("zero checksum", |header| header.checksum = 0, true),
+        (
+            "zero body checksum of an older build",
+            |header| {
+                header.checksum_body = 0;
+                header.checksum = header.identity_checksum();
+            },
+            true,
+        ),
         (
             "not a prepare",
             |header| {
@@ -1627,20 +1638,57 @@ async fn given_a_frontier_without_segment_references_when_reopening_a_referenced
     );
 }
 
-/// A referenced prepare is read back from its segment, so its header
-/// checksum is checked there. Zero means unsealed and skips the check. The
-/// stored header changes on disk after a valid append, as damage does.
 #[compio::test]
-async fn given_a_referenced_prepare_when_reading_it_back_should_check_a_nonzero_header_checksum() {
-    for (label, edit, refusal) in [
-        ("sealed", None, None),
-        ("unsealed", Some(0), None),
+async fn given_a_damaged_inline_payload_when_migrating_should_refuse_the_segment_reference() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = open_test_wal(&directory).await.unwrap();
+    let mut prepare = segment_prepare(1, 0, 0, ONE_MESSAGE_OVERHEAD + 1);
+    *prepare.as_mut_slice().last_mut().unwrap() ^= 1;
+    journal.append(prepare.into_frozen()).await.unwrap();
+
+    let error = journal
+        .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(journal.entries[&1].reference.is_none());
+}
+
+/// A referenced prepare is read back from its segment, so its header and
+/// body checksums are checked there. Zero means unsealed and skips a check:
+/// an older build sealed a message prepare with a zero body checksum, which
+/// leaves the batch checksum to cover the body. The stored header changes on
+/// disk after a valid append, as damage does.
+#[compio::test]
+async fn given_a_referenced_prepare_when_reading_it_back_should_check_its_nonzero_checksums() {
+    const MISMATCH: Option<&str> = Some("referenced segment prepare checksum mismatch");
+    #[expect(
+        clippy::type_complexity,
+        reason = "a table of named edits reads best with the closure type in line"
+    )]
+    let rows: [(&str, fn(&mut PrepareHeader), Option<&str>); 5] = [
+        ("sealed", |_| {}, None),
+        ("unsealed", |header| header.checksum = 0, None),
+        ("damaged", |header| header.checksum ^= 1, MISMATCH),
         (
-            "damaged",
-            Some(1),
-            Some("referenced segment prepare checksum mismatch"),
+            "body sealed by an older build",
+            |header| {
+                header.checksum_body = 0;
+                header.checksum = header.identity_checksum();
+            },
+            None,
         ),
-    ] {
+        (
+            "damaged body",
+            |header| {
+                header.checksum_body ^= 1;
+                header.checksum = header.identity_checksum();
+            },
+            MISMATCH,
+        ),
+    ];
+    for (label, edit, refusal) in rows {
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
         let mut journal = open_test_wal(&directory).await.unwrap();
@@ -1650,25 +1698,18 @@ async fn given_a_referenced_prepare_when_reading_it_back_should_check_a_nonzero_
             .unwrap();
         let sealed = segment_prepare(1, 0, 0, BATCH_HEADER_SIZE + 64);
         journal.append(sealed.clone().into_frozen()).await.unwrap();
-        if let Some(edit) = edit {
-            let mut stored = Owned::<4096>::copy_from_slice(sealed.as_slice());
-            let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-                &mut stored.as_mut_slice()[..size_of::<PrepareHeader>()],
-            );
-            if edit == 0 {
-                header.checksum = 0;
-            } else {
-                header.checksum ^= edit;
-            }
-            let record = journal.entries[&1];
-            write_record(
-                &directory,
-                journal.state.generation,
-                record.position,
-                stored.as_slice(),
-                record.reference,
-            );
-        }
+        let mut stored = Owned::<4096>::copy_from_slice(sealed.as_slice());
+        edit(bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+            &mut stored.as_mut_slice()[..size_of::<PrepareHeader>()],
+        ));
+        let record = journal.entries[&1];
+        write_record(
+            &directory,
+            journal.state.generation,
+            record.position,
+            stored.as_slice(),
+            record.reference,
+        );
 
         let refused = journal
             .prepares()

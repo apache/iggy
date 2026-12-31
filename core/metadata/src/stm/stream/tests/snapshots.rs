@@ -176,10 +176,13 @@ fn populated_streams_snapshot_reencode_is_byte_stable() {
     for stream_id in 0..2u32 {
         for topic_id in 0..2u32 {
             for group_name in ["cg-a", "cg-b"] {
-                let request = CreateConsumerGroupRequest {
-                    stream_id: WireIdentifier::numeric(stream_id),
-                    topic_id: WireIdentifier::numeric(topic_id),
-                    name: WireName::new(group_name).unwrap(),
+                let request = ReplicatedCreateConsumerGroupRequest {
+                    request: CreateConsumerGroupRequest {
+                        stream_id: WireIdentifier::numeric(stream_id),
+                        topic_id: WireIdentifier::numeric(topic_id),
+                        name: WireName::new(group_name).unwrap(),
+                    },
+                    created_revision: None,
                 };
                 let _ = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
             }
@@ -549,6 +552,7 @@ fn given_mismatched_created_revision_when_apply_truncate_should_return_history_c
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: 500,
+        delete_first_offset: false,
         expected_history: Some(created_revision.wrapping_sub(1)),
     };
     let revision_before = inner.revision;

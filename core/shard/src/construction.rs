@@ -19,10 +19,10 @@ use super::{
     DEFAULT_BUS_MAX_MESSAGE_SIZE, IggyShard, LifecycleFrame, MAX_SEGMENT_DELETE_FORWARDS,
     MetadataSubmit, PARTITION_ARTIFACT_LEN_DEFAULT, PartitionConsensusConfig, PendingSegmentDelete,
     REPAIR_CHUNK_MAX, Receiver, SERVED_SEGMENT_CACHE_BYTES_DEFAULT, Sender, ServedSegmentCache,
-    ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, boot_nonce, channel, commit_batch,
-    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, link_holds, link_pulls,
-    long_term_merges, partition_io, peer_copies, peer_manifest_follows, poll, primary_rebalance,
-    served_reads, topic_object_checks, upload_pacing, validate_sender_ordering,
+    ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, channel, commit_batch, fresh_sweeps,
+    fresh_writes, geo_commits, geo_positions, host, link_holds, link_pulls, long_term_merges,
+    partition_io, peer_copies, peer_manifest_follows, poll, primary_rebalance, served_reads,
+    topic_object_checks, upload_pacing, validate_sender_ordering,
 };
 
 use crate::host::{NoopHost, ShardHost};
@@ -254,6 +254,8 @@ where
             gated_metadata_frames: RefCell::default(),
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
+            #[cfg(feature = "simulator")]
+            transfer_history: std::cell::OnceCell::new(),
             metadata_repair: RefCell::new(None),
             metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
@@ -279,7 +281,9 @@ where
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
-            primary_handoff: RefCell::default(),
+            primary_handoff: primary_rebalance::Handoffs::default(),
+            primary_declines: crate::primary_rebalance::PrimaryDeclines::default(),
+            forced_handoffs: RefCell::default(),
             pump_overload: crate::overload::PumpOverload::default(),
             replication_replay_cursor: Cell::new(None),
             partition_reports_queued: RefCell::default(),
@@ -287,6 +291,7 @@ where
             primary_rebalance: RefCell::default(),
             target_probe_lock: futures::lock::Mutex::new(()),
             placement_coordinator: RefCell::default(),
+            retention_starts: RefCell::default(),
             release_activation: RefCell::default(),
             migration_seal: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
@@ -307,7 +312,7 @@ where
             parked_vote_bytes: Cell::new(0),
             parked_votes: RefCell::new(BTreeMap::new()),
             retirement_changes: Cell::new(RetirementChanges::default()),
-            retirement_refusals_logged: Cell::new(0),
+            retirement_notes: Cell::default(),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -480,18 +485,26 @@ where
     /// sender then surfaces as a recv error the caller maps to a transient
     /// failure.
     pub fn forward_metadata_submit(&self, submit: MetadataSubmit) {
+        let _: bool = self.try_forward_metadata_submit(submit);
+    }
+
+    /// [`Self::forward_metadata_submit`], returning whether shard 0's inbox
+    /// took the frame.
+    pub fn try_forward_metadata_submit(&self, submit: MetadataSubmit) -> bool {
         let frame = ShardFrame::lifecycle(LifecycleFrame::MetadataSubmit(submit));
-        if let Err(error) = self.senders[0].try_send(frame) {
-            self.metrics.record_frame_drop(
-                crate::metrics::frame_drop_variant::CONSENSUS,
-                crate::coordinator::classify_try_send_err(&error),
-            );
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                "forward_metadata_submit: shard-0 inbox rejected frame: {error:?}"
-            );
-        }
+        let Err(error) = self.senders[0].try_send(frame) else {
+            return true;
+        };
+        self.metrics.record_frame_drop(
+            crate::metrics::frame_drop_variant::CONSENSUS,
+            crate::coordinator::classify_try_send_err(&error),
+        );
+        tracing::warn!(
+            target: "shard",
+            shard = self.id,
+            "forward_metadata_submit: shard-0 inbox rejected frame: {error:?}"
+        );
+        false
     }
 
     /// Return a clone of the shard-0 coordinator handle, if attached.
@@ -642,6 +655,8 @@ where
             gated_metadata_frames: RefCell::default(),
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
+            #[cfg(feature = "simulator")]
+            transfer_history: std::cell::OnceCell::new(),
             metadata_repair: RefCell::new(None),
             metadata_cut: CutProgress::default(),
             metadata_transfer: RefCell::new(None),
@@ -667,7 +682,9 @@ where
             partition_walk_cursor: Cell::new(None),
             partition_sleep_check_cursor: Cell::new(0),
             partition_missed_wakeup_warn: Cell::default(),
-            primary_handoff: RefCell::default(),
+            primary_handoff: primary_rebalance::Handoffs::default(),
+            primary_declines: crate::primary_rebalance::PrimaryDeclines::default(),
+            forced_handoffs: RefCell::default(),
             pump_overload: crate::overload::PumpOverload::default(),
             replication_replay_cursor: Cell::new(None),
             partition_reports_queued: RefCell::default(),
@@ -675,6 +692,7 @@ where
             primary_rebalance: RefCell::default(),
             target_probe_lock: futures::lock::Mutex::new(()),
             placement_coordinator: RefCell::default(),
+            retention_starts: RefCell::default(),
             release_activation: RefCell::default(),
             migration_seal: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
@@ -695,7 +713,7 @@ where
             parked_vote_bytes: Cell::new(0),
             parked_votes: RefCell::new(BTreeMap::new()),
             retirement_changes: Cell::new(RetirementChanges::default()),
-            retirement_refusals_logged: Cell::new(0),
+            retirement_notes: Cell::default(),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -721,4 +739,28 @@ where
     pub const fn metrics(&self) -> &crate::metrics::ShardMetrics {
         &self.metrics
     }
+}
+
+/// The low half of this boot's consensus incarnation: the starting point for
+/// [`IggyShard::next_forward_nonce`] and the boot field of every client id
+/// shard 0 mints ([`crate::coordinator::ShardZeroCoordinator`]).
+///
+/// Forward nonces are node-local and never persisted, so a counter that starts
+/// at zero every boot re-mints the exact sequence the previous boot used. A
+/// forward answer still in flight across a restart would then match a nonce a
+/// DIFFERENT login now holds and confirm a login that never committed. The
+/// incarnation is fresh per boot, which moves the whole sequence.
+///
+/// Zero on shards owning no metadata consensus (they never forward) and
+/// wherever nothing set an incarnation. Production shard 0 always gets a
+/// nonzero nonce, since boot draws the incarnation at random with the low bit
+/// set. It must: the client ids shard 0 mints stay unique across boots only
+/// through this nonce.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the nonce is the low 64 bits of the incarnation, which boot draws at random with \
+              the low bit set"
+)]
+pub fn boot_nonce<B: MessageBus>(consensus: Option<&VsrConsensus<B>>) -> u64 {
+    consensus.map_or(0, VsrConsensus::incarnation) as u64
 }

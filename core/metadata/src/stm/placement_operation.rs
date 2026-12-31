@@ -287,7 +287,8 @@ impl ClusterState {
     }
 
     /// Nodes in maintenance, leaving placement, or departing the metadata voter set take no new copies or primary duties.
-    pub(crate) fn draining_nodes(&self) -> u32 {
+    #[must_use]
+    pub fn draining_nodes(&self) -> u32 {
         self.outgoing_nodes() | self.maintained_nodes()
     }
 
@@ -297,7 +298,9 @@ impl ClusterState {
         self.leaving_nodes() | self.departing_voters()
     }
 
-    pub(crate) fn departing_voters(&self) -> u32 {
+    /// Bit `n` for each metadata voter that the open voter change removes.
+    #[must_use]
+    pub fn departing_voters(&self) -> u32 {
         self.metadata_transition().map_or(0, |transition| {
             node_mask(&transition.source.members) & !node_mask(&transition.target.members)
         })
@@ -372,6 +375,7 @@ impl ClusterState {
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -528,6 +532,7 @@ impl ClusterState {
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }

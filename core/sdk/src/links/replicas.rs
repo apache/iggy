@@ -31,7 +31,7 @@ use super::connect::{
 use super::dial::{Upgrade, UpgradeTarget};
 use super::{
     Dialer, Link, OPERATION_TIMEOUT, Transport, backoff, event_channel, exchange, lost_link,
-    pause_before_retry,
+    pause_before_retry, read_reply,
 };
 use crate::SDK_VERSION;
 use crate::session_owner::{SessionEpoch, SessionOwner};
@@ -53,7 +53,7 @@ use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     MAX_DEFERRED_POLL_TIMEOUT_US, QuicClientReconnectionConfig, TcpClientReconnectionConfig,
     WebSocketClientReconnectionConfig, binary_operation_deadline, decode_session_binding,
-    server_endpoints, sign_in_request, with_binary_deadline,
+    server_endpoints, with_binary_deadline,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -91,7 +91,7 @@ const BIND_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest pause before a slot or a sweep tries again.
 const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
-/// How long a sweep waits for the sign-in on one endpoint while another endpoint follows it in
+/// The longest a sweep waits for the sign-in on one endpoint while another endpoint follows it in
 /// the pass. A starved node accepts the connection but can leave a sign-in unanswered until its
 /// deadline, while a healthy node answers in milliseconds.
 const ENDPOINT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -236,6 +236,8 @@ struct Table {
     /// Counts bootstrap links, TCP starts on the IPC slot and roster changes
     /// that remove that slot. Each can interrupt a measurement over IPC.
     tcp_link_starts: u64,
+    /// Slot tasks currently executing an automatic sign-in on a live link.
+    signing_in_slots: usize,
 }
 
 #[derive(Debug)]
@@ -354,6 +356,7 @@ impl ReplicaLinks {
             ipc_replica: None,
             retired: Vec::new(),
             tcp_link_starts: 0,
+            signing_in_slots: 0,
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -377,7 +380,9 @@ impl ReplicaLinks {
 
     /// Sweeps the known endpoints until one of them signs in. Concurrent
     /// callers share one result. On a connected client, every slot without a
-    /// link restarts with its initial reconnect jitter.
+    /// link restarts with its initial reconnect jitter. Once an endpoint
+    /// accepts the connection, the sign-in has until the operation deadline,
+    /// and the sweep then fails with `TransientNotAccepted`.
     pub(crate) async fn connect(&self) -> Result<(), IggyError> {
         let shared = &self.shared;
         let disconnected = shared.table().state == ClientState::Disconnected;
@@ -386,7 +391,10 @@ impl ReplicaLinks {
         }
         shared
             .coordinator
-            .run(|abandoned| shared.sweep_in(shared.session.epoch().lineage, abandoned, true))
+            .run_with_cancel(
+                |abandoned| shared.sweep_in(shared.session.epoch().lineage, abandoned, true),
+                || shared.cancel_unbound_connect(),
+            )
             .await
     }
 
@@ -401,10 +409,13 @@ impl ReplicaLinks {
             let mut owner = false;
             let result = shared
                 .coordinator
-                .run(|abandoned| {
-                    owner = true;
-                    shared.sweep_in(lineage, abandoned, false)
-                })
+                .run_with_cancel(
+                    |abandoned| {
+                        owner = true;
+                        shared.sweep_in(lineage, abandoned, false)
+                    },
+                    || shared.cancel_unbound_connect(),
+                )
                 .await;
             if owner {
                 return result;
@@ -501,11 +512,14 @@ impl ReplicaLinks {
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         let stopped = {
             let epoch = self.shared.session.epoch();
+            let has_credentials =
+                epoch.sign_in_owed && self.shared.session.sign_in_target().is_some();
             let table = self.shared.table();
-            self.shared.keepalive_restarts(epoch)
+            self.shared.keepalive_restarts_with(epoch, has_credentials)
                 && (table.state == ClientState::Disconnected
                     || self.shared.coordinator.is_abandoned()
-                    || table.slots.values().any(|slot| slot.task.is_none()))
+                    || table.slots.values().any(|slot| slot.task.is_none())
+                    || (epoch.sign_in_owed && table.signing_in_slots == 0))
         };
         if stopped && let Err(error) = self.connect().await {
             warn!("Failed to restart the stopped links: {error}");
@@ -657,11 +671,19 @@ impl ReplicaLinks {
         &self,
         link: &Arc<Link>,
         fence: u64,
+        client_id: u128,
         registered: &LoginRegisterResponse,
         declared: u32,
     ) -> Result<(), IggyError> {
         self.shared
-            .bind_registered(link, fence, registered, declared)
+            .bind_registered(
+                link,
+                fence,
+                client_id,
+                registered,
+                declared,
+                iggy_common::binary_operation_deadline(),
+            )
             .await
     }
 
@@ -709,6 +731,19 @@ impl ReplicaLinks {
         if accepts_state(table.state, state, true) {
             table.state = state;
         }
+    }
+
+    /// Publishes the local end of a session without undoing a disconnect or shutdown.
+    pub(crate) fn signed_out(&self) {
+        let mut table = self.shared.table();
+        if matches!(
+            table.state,
+            ClientState::Authenticated | ClientState::Authenticating
+        ) {
+            table.state = ClientState::Connected;
+            self.shared.publish(DiagnosticEvent::SignedOut);
+        }
+        drop(table);
     }
 
     /// The endpoint of the metadata primary, else of the bootstrap link, else
@@ -762,6 +797,19 @@ impl LinksShared {
         self.policy.enabled && (epoch.bound || epoch.sign_in_owed)
     }
 
+    const fn keepalive_restarts_with(&self, epoch: SessionEpoch, has_credentials: bool) -> bool {
+        self.policy.enabled && (epoch.bound || (epoch.sign_in_owed && has_credentials))
+    }
+
+    /// Tears down a half-finished connect attempt on an unbound client before
+    /// any waiting connect caller takes over.
+    fn cancel_unbound_connect(&self) {
+        let epoch = self.session.epoch();
+        if (!epoch.bound && !epoch.sign_in_owed) || self.table().slots.is_empty() {
+            self.disconnect();
+        }
+    }
+
     #[expect(
         clippy::significant_drop_tightening,
         reason = "the state changes and the links leave the table under one lock"
@@ -792,14 +840,19 @@ impl LinksShared {
         automatic_sign_in: bool,
     ) -> Result<(), IggyError> {
         let mut epoch = self.session.subscribe_epoch();
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = epoch.wait_for(|epoch| epoch.lineage != lineage) => {
                 self.disconnect();
-                Err(IggyError::Unauthenticated)
+                return Err(IggyError::Unauthenticated);
             }
             result = self.sweep(abandoned, automatic_sign_in) => result,
+        };
+        if result.is_ok() && self.session.epoch().lineage != lineage {
+            self.disconnect();
+            return Err(IggyError::Unauthenticated);
         }
+        result
     }
 
     async fn sweep(
@@ -813,6 +866,9 @@ impl LinksShared {
         }
         let ((candidates, unpassed), stopped) = {
             let epoch = self.session.epoch();
+            // Recovery publishes the link while holding the sign-in lock. Read the target before taking the table lock.
+            let needs_sign_in = (automatic_sign_in || epoch.sign_in_owed)
+                && self.session.sign_in_target().is_some();
             let mut table = self.table();
             match table.state {
                 ClientState::Shutdown => return Err(IggyError::ClientShutdown),
@@ -820,7 +876,7 @@ impl LinksShared {
                 | ClientState::Authenticating
                 | ClientState::Authenticated => {
                     if epoch.bound
-                        || (!epoch.sign_in_owed
+                        || (!needs_sign_in
                             && table
                                 .primary_link(epoch)
                                 .is_some_and(|ready| ready.link.closed().now_or_never().is_none()))
@@ -831,7 +887,7 @@ impl LinksShared {
                     // Unbound slot tasks wait for a session, so only a
                     // bootstrap sweep can carry the next sign-in. A live
                     // primary link serves a sign-in by the caller, but an
-                    // owed sign-in has no caller.
+                    // owed or automatic sign-in has no caller to run Register.
                 }
                 ClientState::Disconnected | ClientState::Connecting => {}
             }
@@ -843,13 +899,23 @@ impl LinksShared {
         }
 
         let mut pass = 0;
+        // Dials that fail follow the reconnection policy, but the first
+        // endpoint that accepts the connection starts one sign-in deadline
+        // for the rest of the sweep. A server that accepts and never answers
+        // the sign-in then ends the sweep instead of holding it forever.
+        let mut sign_in_deadline = None;
         loop {
             let mut config_fault = None;
             let mut sign_in_failure = None;
             for (index, endpoint) in candidates.iter().enumerate() {
-                let followed = index + 1 < unpassed;
+                let followers = unpassed.saturating_sub(index + 1);
                 match self
-                    .try_endpoint(endpoint, automatic_sign_in, followed)
+                    .try_endpoint(
+                        endpoint,
+                        automatic_sign_in,
+                        followers,
+                        &mut sign_in_deadline,
+                    )
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -862,6 +928,7 @@ impl LinksShared {
             pass += 1;
             let failure = match config_fault {
                 Some(error) => Some(error),
+                None if passed(sign_in_deadline) => Some(IggyError::TransientNotAccepted),
                 None if !self.policy.allows(pass) => {
                     Some(sign_in_failure.unwrap_or(IggyError::CannotEstablishConnection))
                 }
@@ -871,20 +938,28 @@ impl LinksShared {
                 self.fail_sweep();
                 return Err(error);
             }
-            self.pause_before_pass(pass).await?;
+            self.pause_before_pass(pass, sign_in_deadline).await?;
         }
     }
 
     /// Waits out the pause before the next pass, or less when a disconnect or
-    /// a shutdown stops the sweep. Returns `Err` at once when the sweep is
-    /// already stopped. A stop during the pause leaves the next check, at the
-    /// start of `try_endpoint`, to end the sweep.
-    async fn pause_before_pass(&self, pass: u32) -> Result<(), IggyError> {
+    /// a shutdown stops the sweep or the sign-in deadline comes first.
+    /// Returns `Err` at once when the sweep is already stopped. A stop during
+    /// the pause leaves the next check, at the start of `try_endpoint`, to
+    /// end the sweep.
+    async fn pause_before_pass(
+        &self,
+        pass: u32,
+        sign_in_deadline: Option<Instant>,
+    ) -> Result<(), IggyError> {
         // notify_waiters also reaches an unpolled future created here, which
         // closes the gap between the state read and the start of the wait.
         let stop = self.sweep_stop.notified();
         sweeping(self.table().state)?;
         let pause = self.policy.pause(pass);
+        let pause = sign_in_deadline.map_or(pause, |deadline| {
+            pause.min(deadline.saturating_duration_since(Instant::now()))
+        });
         info!("No endpoint signed in. Pass {pass} starts in {pause:?}.");
         tokio::select! {
             () = sleep(pause) => {}
@@ -921,20 +996,39 @@ impl LinksShared {
         (candidates, unpassed)
     }
 
-    /// Dials `endpoint` and signs in there. When another endpoint `followed` it in the pass, a
-    /// sign-in without an answer after [`ENDPOINT_SIGN_IN_TIMEOUT`], or with only a transient
-    /// refusal, gives that endpoint its turn.
+    /// Dials `endpoint` and signs in there. The first endpoint that accepts the connection
+    /// starts `sign_in_deadline`, which bounds every later dial, sign-in and roster read of the
+    /// sweep. While `followers` endpoints that no sign-in passed come after this one in the
+    /// pass, the turn of this endpoint ends at [`endpoint_deadline`], and a sign-in without an
+    /// answer by then, or with only a transient refusal, gives the next endpoint its turn.
     async fn try_endpoint(
         self: &Arc<Self>,
         endpoint: &str,
         automatic_sign_in: bool,
-        followed: bool,
+        followers: usize,
+        sign_in_deadline: &mut Option<Instant>,
     ) -> Result<(), Attempt> {
+        let followed = followers > 0;
         sweeping(self.table().state).map_err(Attempt::Failed)?;
+        if passed(*sign_in_deadline) {
+            return Err(Attempt::SignInLost(IggyError::TransientNotAccepted));
+        }
+        // Once a sign-in started, the permit wait and the dial also count
+        // toward the turn of this endpoint, so stalled dials cannot use up
+        // the time of a healthy endpoint later in the pass.
+        let turn_deadline = sign_in_deadline.map(|deadline| endpoint_deadline(deadline, followers));
         info!("Connecting to {endpoint}...");
-        let dialed = match self.dial_permits.acquire().await {
-            Ok(_permit) => self.dialer.dial(endpoint).await,
-            Err(_) => Err(IggyError::CannotEstablishConnection),
+        let dial = async {
+            match self.dial_permits.acquire().await {
+                Ok(_permit) => self.dialer.dial(endpoint).await,
+                Err(_) => Err(IggyError::CannotEstablishConnection),
+            }
+        };
+        let dialed = match turn_deadline {
+            Some(deadline) => timeout_at(deadline, dial)
+                .await
+                .map_err(|_| Attempt::SignInLost(IggyError::TransientNotAccepted))?,
+            None => dial.await,
         };
         let link = match dialed {
             Ok(link) => Arc::new(link),
@@ -945,18 +1039,18 @@ impl LinksShared {
             link.close();
             return Err(Attempt::Failed(error));
         }
-        self.publish(DiagnosticEvent::Connected);
         info!("Connected to {endpoint}.");
 
         if !self.session.epoch().bound {
             self.session.record_protocol(IGGY_PROTOCOL_VERSION_MIN);
         }
-        let sign_in_deadline = followed.then(|| Instant::now() + ENDPOINT_SIGN_IN_TIMEOUT);
-        let signed_in = within(
-            sign_in_deadline,
-            self.resume_or_sign_in(&link, automatic_sign_in),
-        )
-        .await;
+        // An earlier deadline of the caller, such as the one of an explicit
+        // login, still applies.
+        let sweep_deadline = *sign_in_deadline.get_or_insert_with(binary_operation_deadline);
+        let deadline =
+            turn_deadline.unwrap_or_else(|| endpoint_deadline(sweep_deadline, followers));
+        let signed_in =
+            with_binary_deadline(deadline, self.resume_or_sign_in(&link, automatic_sign_in)).await;
         if let Err(failure) = signed_in {
             if failure.link_lost
                 || (followed
@@ -972,13 +1066,18 @@ impl LinksShared {
                 self.lose_bootstrap(&link);
                 return Err(Attempt::SignInLost(failure.error));
             }
+            if !self.table().is_bootstrap(&link) || link.closed().now_or_never().is_some() {
+                self.lose_bootstrap(&link);
+                self.fail_sweep();
+                return Err(Attempt::Failed(failure.error));
+            }
             // The link stands, and only the session is missing. Every
             // endpoint gives the same answer to the same credentials.
             self.watch_bootstrap(&link);
             return Err(Attempt::Failed(failure.error));
         }
         if self.session.epoch().bound
-            && let Err(error) = within(sign_in_deadline, self.refresh_roster(&link)).await
+            && let Err(error) = with_binary_deadline(deadline, self.refresh_roster(&link)).await
         {
             warn!("Failed to read the roster from {endpoint}: {error}");
             self.lose_bootstrap(&link);
@@ -1023,6 +1122,7 @@ impl LinksShared {
         });
         table.count_tcp_start(link);
         table.state = ClientState::Connected;
+        self.publish(DiagnosticEvent::Connected);
         Ok(())
     }
 
@@ -1118,9 +1218,26 @@ impl LinksShared {
         if epoch.bound {
             match self.bind_session(link).await {
                 Ok(()) => {
-                    self.mark_bound(link, epoch.fence);
-                    self.set_state_on(link, ClientState::Authenticated);
-                    self.publish(DiagnosticEvent::SignedIn);
+                    let resumed = {
+                        let current_fence = self.session.fence();
+                        let mut table = self.table();
+                        let found = current_fence == epoch.fence
+                            && table.find_mut(link).is_some_and(|ready| {
+                                ready.bound_fence = Some(epoch.fence);
+                                true
+                            });
+                        if found {
+                            table.state = ClientState::Authenticated;
+                            self.publish(DiagnosticEvent::SignedIn);
+                        }
+                        drop(table);
+                        found
+                    };
+                    if !resumed {
+                        link.close();
+                        return Err(IggyError::Disconnected.into());
+                    }
+                    self.wake_requests();
                     info!("Resumed the session.");
                     return Ok(());
                 }
@@ -1162,18 +1279,35 @@ impl LinksShared {
             if epoch.fence != started.fence || epoch.lineage != started.lineage {
                 return Err(IggyError::Unauthenticated.into());
             }
-            let Some(credentials) = self.session.sign_in_credentials() else {
+            let Some((credentials, expected_user_id)) = self.session.sign_in_target() else {
                 info!("No credentials to sign in with.");
                 return Ok(());
             };
             self.set_state_on(link, ClientState::Authenticating);
-            let error = match self.register(link, &credentials).await {
+            let error = match self
+                .register(link, started, &credentials, expected_user_id)
+                .await
+            {
                 Ok(user_id) => {
                     self.finish_sign_in(link, started.fence, user_id)?;
                     info!("Signed in.");
                     return Ok(());
                 }
-                Err(error) => error,
+                Err(RegisterError::UserMismatch { expected, returned }) => {
+                    self.session.refuse_user_mismatch(started);
+                    if self.table().is_bootstrap(link) {
+                        self.lose_bootstrap(link);
+                        self.fail_sweep();
+                    }
+                    warn!(
+                        "Automatic sign-in resolved to user id {returned} instead of expected user id {expected}. Refusing sign-in until an explicit login."
+                    );
+                    return Err(SignInFailure {
+                        error: IggyError::Unauthenticated,
+                        link_lost: false,
+                    });
+                }
+                Err(RegisterError::Other(error)) => error,
             };
             let failure = SignInFailure::from(error);
             if !failure.link_lost {
@@ -1218,6 +1352,7 @@ impl LinksShared {
         if remembered {
             Ok(())
         } else {
+            link.close();
             Err(IggyError::Disconnected.into())
         }
     }
@@ -1228,16 +1363,26 @@ impl LinksShared {
     async fn register(
         &self,
         link: &Arc<Link>,
+        started: SessionEpoch,
         credentials: &Credentials,
-    ) -> Result<u32, IggyError> {
-        let fence = self.session.fence();
-        let info = self.session.sdk_version_info(SDK_VERSION)?;
-        let declared = info.protocol_version;
-        let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
+        expected_user_id: Option<u32>,
+    ) -> Result<u32, RegisterError> {
+        let (frame, declared) = self
+            .session
+            .encode_register_at(started, credentials, SDK_VERSION)
+            .map_err(RegisterError::Other)?;
         let deadline = binary_operation_deadline();
         let mut retry = 0_u32;
         let reply = loop {
-            let error = match exchange(&self.session, link, code, body.clone(), deadline).await {
+            let epoch = self.session.epoch();
+            if epoch.fence != started.fence || epoch.lineage != started.lineage || epoch.bound {
+                return Err(RegisterError::Other(IggyError::Unauthenticated));
+            }
+            let error = match link
+                .send(frame.clone(), deadline, &mut false)
+                .await
+                .and_then(|reply| read_reply(&self.session, reply))
+            {
                 Ok(reply) => break reply,
                 Err(error) => error,
             };
@@ -1246,38 +1391,83 @@ impl LinksShared {
                 IggyError::TransientNotCommitted | IggyError::TransientNotAccepted
             ) || !pause_before_retry(retry, deadline, rand::random()).await
             {
-                return Err(error);
+                return Err(RegisterError::Other(error));
             }
             retry = retry.saturating_add(1);
         };
-        let registered =
-            LoginRegisterResponse::decode_from(&reply).map_err(|_| IggyError::InvalidFormat)?;
-        self.bind_registered(link, fence, &registered, declared)
-            .await?;
+        let registered = LoginRegisterResponse::decode_from(&reply)
+            .map_err(|_| RegisterError::Other(IggyError::InvalidFormat))?;
+        let client_id = frame.header.client;
+        if let Some(expected) = expected_user_id
+            && expected != registered.user_id
+        {
+            Self::logout_mismatched_session(link, client_id, registered.session, deadline).await;
+            link.close();
+            return Err(RegisterError::UserMismatch {
+                expected,
+                returned: registered.user_id,
+            });
+        }
+        self.bind_registered(
+            link,
+            started.fence,
+            client_id,
+            &registered,
+            declared,
+            deadline,
+        )
+        .await
+        .map_err(RegisterError::Other)?;
         Ok(registered.user_id)
+    }
+
+    async fn logout_mismatched_session(
+        link: &Arc<Link>,
+        client_id: u128,
+        registered_session: u64,
+        deadline: Instant,
+    ) {
+        const LOGOUT_TIMEOUT: Duration = Duration::from_secs(2);
+        let Ok(frame) = SessionOwner::encode_logout_for_session(client_id, registered_session)
+        else {
+            return;
+        };
+        let logout_deadline = deadline.min(Instant::now() + LOGOUT_TIMEOUT);
+        let _: Option<_> = link.send(frame, logout_deadline, &mut false).await.ok();
     }
 
     async fn bind_registered(
         &self,
         link: &Arc<Link>,
         fence: u64,
+        client_id: u128,
         registered: &LoginRegisterResponse,
         declared: u32,
+        deadline: Instant,
     ) -> Result<(), IggyError> {
         let version = server_protocol(registered.server_protocol_version);
-        if declared != version {
-            let identity = SessionIdentity {
-                client_id: self.session.session()?.client_id(),
-                session: registered.session,
-                metadata_watermark: self.session.metadata_watermark(),
-            };
-            let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
+        let result = async {
+            if self.session.fence() != fence {
+                return Err(IggyError::InvalidSession(registered.session));
+            }
+            if declared != version {
+                let identity = SessionIdentity {
+                    client_id,
+                    session: registered.session,
+                    metadata_watermark: self.session.metadata_watermark(),
+                };
+                let _: LoginRegisterResponse = self.bind_identity(link, identity, version).await?;
+            }
+            self.mark_bound(link, fence);
+            self.session
+                .publish_registered(fence, registered.session, version)
         }
-        self.mark_bound(link, fence);
-        let _: bool = self
-            .session
-            .publish_registered(fence, registered.session, version)?;
-        Ok(())
+        .await;
+        if result.is_err() {
+            Self::logout_mismatched_session(link, client_id, registered.session, deadline).await;
+            link.close();
+        }
+        result.map(|_| ())
     }
 
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
@@ -1394,7 +1584,7 @@ impl LinksShared {
             .find(|node| node.role == ClusterNodeRole::Leader)
             .map(|node| node.replica_id)
             .filter(|id| wanted.contains_key(id));
-        let adopt = self.bootstrap_replica(&wanted, clustered).await;
+        let adopt = self.bootstrap_replica(&wanted, clustered).await?;
 
         let mut retired = Vec::new();
         let mut table = self.table();
@@ -1459,25 +1649,37 @@ impl LinksShared {
 
     /// The replica that the bootstrap link reaches, told by the address of
     /// its socket. A single replica matches automatically only before the client has seen a cluster. After a shrink its advertised endpoint must match the socket.
+    /// The name lookups end at the deadline of the roster read, and a read that
+    /// runs out of time fails with `TransientNotAccepted`.
     async fn bootstrap_replica(
         &self,
         wanted: &BTreeMap<u8, String>,
         clustered: bool,
-    ) -> Option<(Arc<Link>, u8)> {
-        let link = Arc::clone(&self.table().bootstrap.as_ref()?.link.link);
+    ) -> Result<Option<(Arc<Link>, u8)>, IggyError> {
+        let Some(link) = self
+            .table()
+            .bootstrap
+            .as_ref()
+            .map(|bootstrap| Arc::clone(&bootstrap.link.link))
+        else {
+            return Ok(None);
+        };
         if !clustered && wanted.len() == 1 {
-            return wanted.keys().next().map(|id| (link, *id));
+            return Ok(wanted.keys().next().map(|id| (link, *id)));
         }
         let peer = link.peer();
-        let Some(id) = replica_at(peer, wanted).await else {
+        let matched = timeout_at(binary_operation_deadline(), replica_at(peer, wanted))
+            .await
+            .map_err(|_| IggyError::TransientNotAccepted)?;
+        let Some(id) = matched else {
             info!(
                 "The bootstrap link reached {peer}, which the client could not match to a \
                  single replica of the roster."
             );
-            return None;
+            return Ok(None);
         };
         info!("The bootstrap link reached replica {id} at {peer}.");
-        Some((link, id))
+        Ok(Some((link, id)))
     }
 
     fn spawn_slot(self: &Arc<Self>, id: u8, endpoint: String, start: SlotStart) -> AbortHandle {
@@ -1622,6 +1824,7 @@ impl LinksShared {
                 None
             };
             let Some(fence) = reset else {
+                *signs_in_at = None;
                 warn!("Failed to bind the session on replica {id} at {endpoint}: {error}");
                 link.close();
                 return None;
@@ -1629,13 +1832,20 @@ impl LinksShared {
             warn!("The session ended ({error}). Replica {id} signs in again.");
             *signs_in_at = Some(fence);
         } else if *signs_in_at != Some(epoch.fence) {
+            *signs_in_at = None;
             link.close();
             return None;
         }
-        let link = self.install(id, link, None)?;
+        let _signing_in = SigningInGuard::new(self);
+        let Some(link) = self.install(id, link, None) else {
+            *signs_in_at = None;
+            return None;
+        };
         match self.sign_in(&link).await {
             Err(failure) if failure.link_lost => link.close(),
-            _ => *signs_in_at = None,
+            _ => {
+                *signs_in_at = None;
+            }
         }
         Some(link)
     }
@@ -2137,18 +2347,52 @@ async fn close_when_expired(link: Weak<Link>) {
     }
 }
 
+enum RegisterError {
+    UserMismatch { expected: u32, returned: u32 },
+    Other(IggyError),
+}
+
+struct SigningInGuard<'a> {
+    shared: &'a LinksShared,
+}
+
+impl<'a> SigningInGuard<'a> {
+    fn new(shared: &'a LinksShared) -> Self {
+        shared.table().signing_in_slots += 1;
+        Self { shared }
+    }
+}
+
+impl Drop for SigningInGuard<'_> {
+    fn drop(&mut self) {
+        let mut table = self.shared.table();
+        table.signing_in_slots = table.signing_in_slots.saturating_sub(1);
+    }
+}
+
 /// While a session is bound, only a link that carries it serves requests.
 /// Without one, every link does, for example for the next sign-in.
 fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
     !epoch.bound || ready.bound_fence == Some(epoch.fence)
 }
 
-/// Runs `future` with every request of it bound by `deadline`, if any.
-async fn within<F: Future>(deadline: Option<Instant>, future: F) -> F::Output {
-    match deadline {
-        Some(deadline) => with_binary_deadline(deadline, future).await,
-        None => future.await,
+/// Whether a sweep used up its sign-in deadline.
+fn passed(sign_in_deadline: Option<Instant>) -> bool {
+    sign_in_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// The end of the turn of an endpoint in a sweep that `sweep_deadline` bounds. While `followers`
+/// endpoints come after it in the pass, the turn gets an even share of the time left, at most
+/// [`ENDPOINT_SIGN_IN_TIMEOUT`]. Endpoints that accept and never answer then cannot use up the
+/// time of a healthy endpoint later in the pass.
+fn endpoint_deadline(sweep_deadline: Instant, followers: usize) -> Instant {
+    if followers == 0 {
+        return sweep_deadline;
     }
+    let now = Instant::now();
+    let share = sweep_deadline.saturating_duration_since(now)
+        / u32::try_from(followers + 1).unwrap_or(u32::MAX);
+    now + share.min(ENDPOINT_SIGN_IN_TIMEOUT)
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
@@ -2187,6 +2431,13 @@ const fn rejects_credentials(error: &IggyError) -> bool {
             | IggyError::InvalidFormat
     )
 }
+
+#[cfg(test)]
+#[expect(
+    unused_results,
+    reason = "test code discards the results that it does not assert on"
+)]
+mod sign_in_deadline_tests;
 
 #[cfg(test)]
 mod sweep_failover_tests;

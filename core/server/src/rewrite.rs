@@ -623,7 +623,14 @@ where
 {
     let manage = ManageClusterRequest::decode_from(request_body(request))
         .map_err(|_| IggyError::InvalidCommand)?;
-    if manage.request_id == 0 {
+    // The metadata primary rewrites a new `BeginMigration` to this kind, so a
+    // client never sends it.
+    if manage.request_id == 0
+        || matches!(
+            manage.action,
+            WireClusterAction::BeginUntrimmedMigration { .. }
+        )
+    {
         return Err(IggyError::InvalidCommand);
     }
     let authorize = || {
@@ -825,10 +832,11 @@ where
     // An update can lower the cap below one segment just as a create can, and
     // the stored map would then report a size the topic can never enforce. The
     // floor is this topic's own segment size, since that key is create-only.
-    let segment_size = streams.topic_segment_size(stream_id, topic_id).map_or_else(
-        || iggy_common::DEFAULT_SEGMENT_SIZE,
-        |segment_size| segment_size.as_bytes_u64(),
-    );
+    let segment_size = streams
+        .topic_segment_size(stream_id, topic_id)
+        .map_or(iggy_common::DEFAULT_SEGMENT_SIZE, |segment_size| {
+            segment_size.as_bytes_u64()
+        });
     validate_topic_size_floor(max_topic_size, segment_size)?;
     let partitions_count = streams
         .topic_partitions_count(stream_id, topic_id)
@@ -1141,6 +1149,43 @@ mod tests {
                 "{setup}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_client_begin_of_an_untrimmed_migration_when_bounding_should_refuse_the_kind_only_the_primary_commits()
+     {
+        let cluster = joining_cluster(true);
+        let begin = |untrimmed: bool| {
+            let (verifier, migration_id, generation, target_cluster) = (Some([7; 32]), 9, 1, 11);
+            ManageClusterRequest {
+                request_id: 7,
+                expected_revision: 0,
+                action: if untrimmed {
+                    WireClusterAction::BeginUntrimmedMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                } else {
+                    WireClusterAction::BeginMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                },
+            }
+        };
+
+        assert_eq!(
+            bound(DEFAULT_ROOT_USER_ID, &cluster, &begin(false)),
+            Ok(begin(false))
+        );
+        assert_eq!(
+            bound(DEFAULT_ROOT_USER_ID, &cluster, &begin(true)),
+            Err(IggyError::InvalidCommand)
+        );
     }
 
     #[test]

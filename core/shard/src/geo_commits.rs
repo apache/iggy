@@ -22,11 +22,11 @@
 //! groups, as the Kafka gateway sends them, and plain consumers.
 //!
 //! Such a `StoreConsumerOffset` commits through the partition's consensus
-//! as any other. Its reply then waits on the shard, and the shard asks
-//! shard 0 for a round of the commit's topic, see
+//! as any other. Its reply then waits on the shard, and the shard asks the
+//! round shard for a round of the commit's topic, see
 //! [`crate::geo_positions`]. In the round the primary folds the commit into
-//! the consumer's position, and shard 0 stores the node's object of the log.
-//! The reply goes out once the store took an object that holds the
+//! the consumer's position, and the round shard stores the node's object of
+//! the log. The reply goes out once the store took an object that holds the
 //! position. Only one round runs at a time, and a round of held commits
 //! starts at least `[geo] consumer_offset_upload_interval` after the last
 //! one started, so the commits that arrive during a round or within the
@@ -56,21 +56,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use consensus::{MetadataHandle, PartitionsHandle, build_deny_reply_from_request_header};
-use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
-use iggy_binary_protocol::{
-    AckLevel, GenericHeader, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation,
-    ReplyHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
-};
-use iggy_common::{ConsumerKind, GeoTopicDurations, IggyError, calculate_32};
+use iggy_binary_protocol::{AckLevel, GenericHeader, ReplyHeader, RoutedRequestHeader};
+use iggy_common::{ConsumerKind, GeoTopicDurations, IggyError};
 use iggy_object_store::GeoLog;
 use journal::superblock::SuperblockStore;
-use message_bus::{MessageBus, is_auto_commit_client};
+use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::TopicObjects;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
-use crate::geo_positions::{PartitionPositions, partition_log};
+use crate::geo_positions::{GeoSlotReservation, PartitionPositions, partition_log};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, Sender, ShardFrame, TaggedSender};
 
@@ -97,6 +93,9 @@ pub enum CommitAnswer {
     /// `TransientNotCommitted`: the commit stands, and the store may not
     /// hold its position.
     Uncertain,
+    /// `TooManyConsumerOffsets`: the partition's table is full, so the store
+    /// never holds its position. The commit stands in this cluster.
+    Refused,
 }
 
 /// Where a held commit stands, as the shard finds it.
@@ -110,6 +109,8 @@ pub enum CommitCheck {
     GroupGone,
     /// No round stores its log any more: its shadow topic detached.
     LogGone,
+    /// The full table of its partition takes no entry for its reader.
+    NoRoom,
 }
 
 /// The commits whose replies wait for their positions to be stored, by
@@ -166,7 +167,7 @@ impl<R> HeldCommits<R> {
     }
 
     #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.partitions.is_empty()
     }
 
@@ -264,8 +265,9 @@ impl<R> HeldCommits<R> {
     }
 
     /// Take the commits that wait no longer: those held for `timeout` or
-    /// more, and those that `check` finds not led here, of a deleted group
-    /// or of a log no round stores, with their answers.
+    /// more, and those that `check` finds not led here, of a deleted group,
+    /// of a log no round stores or without room in their partition's table,
+    /// with their answers.
     pub fn expire(
         &mut self,
         now: u64,
@@ -279,6 +281,7 @@ impl<R> HeldCommits<R> {
                 let answer = match check(*namespace, commit.created_revision, commit.reader) {
                     CommitCheck::NotLed => Some(CommitAnswer::Uncertain),
                     CommitCheck::GroupGone | CommitCheck::LogGone => Some(CommitAnswer::Committed),
+                    CommitCheck::NoRoom => Some(CommitAnswer::Refused),
                     CommitCheck::Waiting if now.saturating_sub(commit.since) >= timeout => {
                         Some(CommitAnswer::Uncertain)
                     }
@@ -336,7 +339,7 @@ pub struct RoundStart {
     pub skipped: BTreeSet<(usize, usize)>,
 }
 
-/// When shard 0 starts the rounds that store positions.
+/// When the round shard starts the rounds that store positions.
 ///
 /// One of every log each publish interval, and between those, one of the
 /// topics with held commits once no round runs, the offset upload interval
@@ -376,8 +379,8 @@ impl RoundPacing {
         self.waiting.extend(topics);
     }
 
-    /// Whether the next round of every log is due at `now`, when shard 0
-    /// reads the paces of the topics again.
+    /// Whether the next round of every log is due at `now`, when the round
+    /// shard reads the paces of the topics again.
     #[must_use]
     pub const fn every_log_due(&self, now: u64) -> bool {
         now >= self.next_round_at
@@ -574,17 +577,22 @@ pub struct HeldReply {
     request: RoutedRequestHeader,
     committed: Message<GenericHeader>,
     reply: SubmitReply,
+    /// Keeps the holder's geo slot reserved until this commit is answered.
+    _slot_reservation: Option<GeoSlotReservation>,
 }
 
 impl HeldReply {
     fn answer(self, answer: CommitAnswer) {
-        let message = match answer {
-            CommitAnswer::Committed => self.committed,
-            CommitAnswer::Uncertain => build_deny_reply_from_request_header(
-                &self.request,
-                IggyError::TransientNotCommitted.as_code(),
-            )
-            .into_generic(),
+        let error = match answer {
+            CommitAnswer::Committed => None,
+            CommitAnswer::Uncertain => Some(IggyError::TransientNotCommitted),
+            CommitAnswer::Refused => Some(IggyError::TooManyConsumerOffsets),
+        };
+        let message = match error {
+            Some(error) => {
+                build_deny_reply_from_request_header(&self.request, error.as_code()).into_generic()
+            }
+            None => self.committed,
         };
         // The only send on this channel of one slot: an error means that the
         // requester stopped waiting.
@@ -609,11 +617,23 @@ pub struct GeoCommitHold {
     created_revision: u64,
     request: RoutedRequestHeader,
     own: TaggedSender,
+    slot_reservation: Option<GeoSlotReservation>,
 }
 
 impl GeoCommitHold {
+    /// Attach the pre-admission geo slot reservation so it stays held until
+    /// this commit is answered.
+    pub(crate) fn with_reservation(mut self, reservation: Option<GeoSlotReservation>) -> Self {
+        self.slot_reservation = reservation;
+        self
+    }
+
+    /// The partition whose log the store commits to.
+    pub(crate) const fn namespace(&self) -> IggyNamespace {
+        self.namespace
+    }
+
     /// The reader whose store the hold waits for.
-    #[cfg(test)]
     pub(crate) const fn reader(&self) -> HeldReader {
         self.reader
     }
@@ -637,6 +657,7 @@ impl GeoCommitHold {
                 request: self.request,
                 committed: committed.into_generic(),
                 reply,
+                _slot_reservation: self.slot_reservation,
             },
         })));
         if self.own.try_send(frame).is_err() {
@@ -656,8 +677,8 @@ impl GeoCommitHold {
 #[derive(Default)]
 pub struct ShardGeoCommits {
     held: RefCell<HeldCommits<HeldReply>>,
-    /// The topics the shard asked shard 0 for a round of, until it reports
-    /// to a round of them: more asks would find them waiting there.
+    /// The topics the shard asked the round shard for a round of, until it
+    /// reports to a round of them: more asks would find them waiting there.
     asked: RefCell<BTreeSet<(usize, usize)>>,
 }
 
@@ -675,18 +696,34 @@ where
     pub(crate) fn geo_commit_hold(
         &self,
         request: &Message<RoutedRequestHeader>,
+    ) -> Result<Option<GeoCommitHold>, IggyError>
+    where
+        M: StreamsFrontend,
+    {
+        let Some((reader, ack)) = self.geo_offset_write(request) else {
+            return Ok(None);
+        };
+        let header = request.header();
+        let namespace = IggyNamespace::from_raw(header.group);
+        if let Some(error) = self.geo_unbound_write_refusal(namespace, reader, header.operation) {
+            return Err(error);
+        }
+        if ack != Some(AckLevel::Quorum) {
+            return Ok(None);
+        }
+        Ok(self.hold_geo_store(header, namespace, reader))
+    }
+
+    fn hold_geo_store(
+        &self,
+        header: &RoutedRequestHeader,
+        namespace: IggyNamespace,
+        reader: HeldReader,
     ) -> Option<GeoCommitHold>
     where
         M: StreamsFrontend,
     {
-        let header = request.header();
-        if header.operation != Operation::StoreConsumerOffset
-            || is_auto_commit_client(header.client)
-        {
-            return None;
-        }
         let settings = self.geo_settings()?;
-        let namespace = IggyNamespace::from_raw(header.group);
         // The topic's own interval wins over the node's, and zero holds none.
         match self
             .geo_durations(namespace)
@@ -699,31 +736,6 @@ where
             }
         }
         let _: Rc<dyn TopicObjects> = self.topic_objects()?;
-        let store = StoreConsumerOffsetRequest::decode_from(request.body()).ok()?;
-        if store.ack != AckLevel::Quorum {
-            return None;
-        }
-        // The server gave a group's store the group's numeric id. A plain
-        // consumer keeps its own, and a name stands for its hash.
-        let reader = match (store.consumer.kind, &store.consumer.id) {
-            (KIND_CONSUMER_GROUP, WireIdentifier::Numeric(id)) => HeldReader {
-                kind: ConsumerKind::ConsumerGroup,
-                id: *id,
-            },
-            (KIND_EXTERNAL_GROUP, WireIdentifier::Numeric(id)) => HeldReader {
-                kind: ConsumerKind::ExternalGroup,
-                id: *id,
-            },
-            (KIND_CONSUMER, WireIdentifier::Numeric(id)) => HeldReader {
-                kind: ConsumerKind::Consumer,
-                id: *id,
-            },
-            (KIND_CONSUMER, WireIdentifier::String(name)) => HeldReader {
-                kind: ConsumerKind::Consumer,
-                id: calculate_32(name.as_str().as_bytes()),
-            },
-            _ => return None,
-        };
         let _: GeoLog = self
             .plane
             .metadata()
@@ -745,12 +757,13 @@ where
             created_revision,
             request: *header,
             own: self.senders.get(self.id as usize)?.clone(),
+            slot_reservation: None,
         })
     }
 
     /// Hold a committed store until a round stores its position, and ask
-    /// shard 0 for the round. A partition no longer led here cannot store
-    /// it, so its store is answered as uncertain at once.
+    /// the round shard for the round. A partition no longer led here cannot
+    /// store it, so its store is answered as uncertain at once.
     pub(crate) fn on_geo_commit_held(&self, commit: HeldGeoCommit) {
         let HeldGeoCommit {
             namespace,
@@ -871,6 +884,7 @@ where
         let answers = {
             let partitions = self.plane.partitions();
             let mut led = BTreeMap::new();
+            let mut refused = BTreeMap::new();
             let mut readers = BTreeMap::new();
             self.geo_commits.held.borrow_mut().expire(
                 now,
@@ -885,14 +899,24 @@ where
                     if !led {
                         return CommitCheck::NotLed;
                     }
-                    *readers
+                    let check = *readers
                         .entry((
                             namespace.stream_id(),
                             namespace.topic_id(),
                             reader.kind.index(),
                             reader.id,
                         ))
-                        .or_insert_with(|| self.geo_commit_check(namespace, reader, origin))
+                        .or_insert_with(|| self.geo_commit_check(namespace, reader, origin));
+                    if check == CommitCheck::Waiting
+                        && refused
+                            .entry(namespace)
+                            .or_insert_with(|| self.geo_refused_kinds(namespace))
+                            [reader.kind.index()]
+                        && self.geo_holder_missing(namespace, reader.kind, reader.id)
+                    {
+                        return CommitCheck::NoRoom;
+                    }
+                    check
                 },
             )
         };
@@ -946,8 +970,9 @@ where
         self.metrics.record_geo_commit_answered(answer);
     }
 
-    /// Ask shard 0 for a round of `topics`, those not asked for already. A
-    /// refused frame leaves the commits to the next round of every log.
+    /// Ask the round shard for a round of `topics`, those not asked for
+    /// already. A refused frame leaves the commits to the next round of every
+    /// log.
     fn ask_for_commit_round(&self, topics: BTreeSet<(usize, usize)>) {
         let mut asked = self.geo_commits.asked.borrow_mut();
         let topics: Vec<(usize, usize)> = topics
@@ -957,7 +982,7 @@ where
         if topics.is_empty() {
             return;
         }
-        let Some(sender) = self.senders.first() else {
+        let Some(sender) = self.senders.get(usize::from(self.geo_round_shard())) else {
             return;
         };
         if sender
@@ -1153,6 +1178,18 @@ mod tests {
         });
 
         assert_eq!(answers, [("gone", CommitAnswer::Committed)]);
+        assert_eq!(held.len(), 0);
+    }
+
+    #[test]
+    fn given_a_full_table_when_expiring_should_refuse_the_commit_without_the_timeout() {
+        let mut held = held(&[(0, BILLING, 0, "refused")]);
+
+        let answers = held.expire(MS, micros(COMMIT_HOLD_TIMEOUT), |_, _, _| {
+            CommitCheck::NoRoom
+        });
+
+        assert_eq!(answers, [("refused", CommitAnswer::Refused)]);
         assert_eq!(held.len(), 0);
     }
 

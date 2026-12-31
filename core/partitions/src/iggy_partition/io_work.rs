@@ -30,7 +30,6 @@ use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
 use consensus::Consensus;
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
-use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -197,6 +196,9 @@ where
                 .shutdown
                 .is_some_and(|phase| phase != PartitionShutdownPhase::Complete);
         }
+        if self.io_active.inline_kind().is_some() {
+            return !self.io_active.driving_inline();
+        }
         self.io_active.get().is_none() && self.has_lane_work()
     }
 
@@ -212,9 +214,9 @@ where
             || !self.no_ack.is_empty()
             || self.maintenance.flush_through.is_some()
             || self.maintenance.checkpoint.is_some()
-            || self.maintenance.retention.is_some()
-            || self.maintenance.eviction.is_some()
-            || self.maintenance.tiering.is_some()
+            || self.retention_lane_pending()
+            || self.eviction_needs_turn()
+            || self.tiering_can_run()
             || self
                 .maintenance
                 .shutdown
@@ -229,10 +231,12 @@ where
     }
 
     /// Whether a retiring lane, a deferred view change, an install or a
-    /// quarantine can still change the history that reads see.
+    /// quarantine can still change the history that reads see. Local expiry
+    /// may already have unlinked the front that the owner has yet to retire.
     #[must_use]
     pub fn read_history_is_changing(&self) -> bool {
         self.io_active.is_retiring()
+            || self.local_expiry_pending()
             || !self.deferred_views.is_empty()
             || matches!(
                 self.transition,
@@ -248,13 +252,59 @@ where
         self.history_writes_pending() || !self.no_ack.is_empty()
     }
 
+    pub(crate) fn install_local_offset_count(&self) -> usize {
+        self.maintenance.install_offset_origin.unwrap_or_else(|| {
+            ConsumerKind::ALL
+                .into_iter()
+                .map(|kind| self.durable_consumer_offsets.count(kind))
+                .sum()
+        })
+    }
+
+    pub(crate) fn preserve_install_offset_count(&mut self) {
+        if self.maintenance.install_offset_origin.is_none() {
+            self.maintenance.install_offset_origin = Some(self.install_local_offset_count());
+        }
+    }
+
+    pub(crate) fn clear_install_offset_count(&mut self) {
+        if self.maintenance.install_offset_origin.is_some() {
+            self.maintenance.install_offset_origin = None;
+            self.maintenance.release_if_idle();
+        }
+    }
+
+    pub(crate) fn discarded_install_op_floor(&self) -> u64 {
+        self.maintenance.discarded_install_op_floor
+    }
+
+    pub(crate) fn retain_discarded_install_op(&mut self, op: u64) {
+        if op > self.discarded_install_op_floor() {
+            self.maintenance.discarded_install_op_floor = op;
+        }
+    }
+
+    pub(crate) fn clear_discarded_install_op_through(&mut self, op: u64) {
+        let floor = self.discarded_install_op_floor();
+        if floor != 0 && floor <= op {
+            self.maintenance.discarded_install_op_floor = 0;
+            self.maintenance.release_if_idle();
+        }
+    }
+
     /// Whether a writer or transition still owns the current history.
     pub fn history_writes_pending(&self) -> bool {
         self.io_active.get().is_some()
             || self.io_active.is_retiring()
             || self.pending_commit.is_some()
             || self.materialization.is_some()
-            || self.maintenance.flush_through.is_some()
+            || self.maintenance.flush_drain.is_some()
+            // A flush parked behind apply holds no files. View changes and
+            // repair must still be able to supply the history it is waiting on.
+            || self
+                .maintenance
+                .flush_through
+                .is_some_and(|through| through <= self.consensus.commit_min())
             || self.no_ack.front().is_some_and(|head| {
                 !matches!(
                     head.phase,
@@ -348,11 +398,9 @@ where
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
             && self.consensus.is_primary()
-            && self
-                .consensus
-                .members()
-                .member(request.target)
-                .is_some_and(|target| target != self.consensus.primary_index(self.consensus.view()))
+            // The target must be a member that does not lead now, and the
+            // view it would lead must not overflow the view counter.
+            && self.consensus.primary_transfer_view(request.target).is_some()
             && self.consensus.is_normal()
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
@@ -368,21 +416,6 @@ where
             && !self.io_active.is_retiring()
             && !self.is_shutting_down();
         if !current {
-            return Some(TransferCancel::NotCurrent);
-        }
-        // The view the transfer would enter must not overflow the view counter.
-        let view = self.consensus.view();
-        let primary = self.consensus.primary_index(view);
-        let view_overflows =
-            self.consensus
-                .members()
-                .member(request.target)
-                .is_some_and(|target| {
-                    let replicas = u32::from(self.consensus.replica_count());
-                    let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
-                    view.checked_add(distance).is_none()
-                });
-        if view_overflows {
             return Some(TransferCancel::NotCurrent);
         }
         // A view change aimed at a node that went away holds the group until
@@ -559,16 +592,48 @@ where
                 crate::PartitionIoStep::Pending
             }
         };
+        if matches!(step, crate::PartitionIoStep::Progress)
+            && self.maintenance.sidecar_schedule.yielding
+        {
+            self.maintenance.sidecar_schedule.yielding = false;
+        }
         // Maintenance work outside this lane notifies it, so the last call of
         // a run sees the finished state here.
         self.maintenance.release_if_idle();
         step
     }
 
+    async fn resume_inline_io(
+        &mut self,
+        kind: crate::io::InlineIoKind,
+    ) -> Result<crate::PartitionIoStep, IggyError> {
+        if !self.io_active.inline_ready()
+            && let Some(notifier) = self.io_notifier.borrow().clone()
+        {
+            self.io_active.drive_inline(
+                self.consensus.message_bus(),
+                notifier,
+                self.namespace(),
+                self.incarnation,
+            );
+            return Ok(crate::PartitionIoStep::Pending);
+        }
+        match kind {
+            crate::io::InlineIoKind::Install => self.settle_inline_install_io().await,
+            crate::io::InlineIoKind::Retention(_) => {
+                let _removal = self.settle_inline_retention_io().await?;
+            }
+        }
+        Ok(crate::PartitionIoStep::Progress)
+    }
+
     async fn resume_io_inner(
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
+        if let Some(kind) = self.io_active.inline_kind() {
+            return self.resume_inline_io(kind).await;
+        }
         if let Some(PendingPartitionTransition::PrimaryTransfer { request, .. }) = &self.transition
             && let Some(cause) = self.primary_transfer_refusal(request)
         {
@@ -657,6 +722,14 @@ where
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<crate::PartitionIoStep, IggyError> {
+        if self.retention_trim_pending()
+            && !matches!(
+                self.transition,
+                Some(PendingPartitionTransition::Install(_))
+            )
+        {
+            return self.io_plan(crate::PartitionIoContinuation::Retention);
+        }
         let has_pending_wire_actions = self.pending_wire_actions.borrow().is_some();
         if has_pending_wire_actions && self.persist_superblock_if_needed().await {
             let pending = self.pending_wire_actions.borrow_mut().take();
@@ -692,11 +765,35 @@ where
                 }
             };
         }
-        if let Some(through) = self.maintenance.flush_through {
+        if let Some(mut through) = self.maintenance.flush_through {
+            if self.is_shutting_down() {
+                // A force flush requested before shutdown may still be waiting
+                // for repair. Shutdown drains that suffix as WAL, not segment data.
+                through = through.min(self.shutdown_flush_target());
+                self.maintenance.flush_through = Some(through);
+            }
+            // The backup applies from resident headers. A standalone flush
+            // must leave the apply walk in charge until it reaches this op.
+            // Do not pause WAL admission while that walk may still need repair.
+            if through > self.consensus.commit_min() {
+                self.release_flush_drain();
+                return self.resume_handoff_io(config).await;
+            }
+            if self.maintenance.flush_needs_drain
+                && self.maintenance.flush_drain.is_none()
+                && let Some(persistence) = self
+                    .persistence
+                    .as_ref()
+                    .filter(|persistence| persistence.segment_checkpoint().is_some())
+            {
+                self.start_persistence();
+                self.maintenance.flush_drain =
+                    Some(persistence.begin_drain(self.consensus.message_bus().monotonic_now()));
+            }
             if let Some(drain) = self.maintenance.flush_drain.as_ref()
                 && let Some(persistence) = self.persistence.as_ref()
                 && !persistence
-                    .observe_drain(drain)
+                    .observe_drain(drain, self.consensus.message_bus().monotonic_now())
                     .map_err(|_| IggyError::CannotSyncFile)?
             {
                 return Ok(crate::PartitionIoStep::Pending);
@@ -710,17 +807,23 @@ where
                 .with_entries(|entries| entries.len().saturating_sub(prefix));
             // A partial flush waits until it frees at least as many entries as
             // it keeps, so a slow writer gets fewer and larger flushes.
-            if (ready_through == through || prefix >= retained)
-                && self.begin_materialization(
+            if ready_through == through || prefix >= retained {
+                if self.checkpoint_staging_precedes(ready_through)
+                    && self.materialization_may_rotate(prefix)
+                    && let Some(step) = self.resume_checkpoint_io(config)
+                {
+                    return Ok(step);
+                }
+                if self.begin_materialization(
                     ready_through,
                     self.effective_size_of_messages_required_to_save(config),
-                )?
-                && (self.materialization.is_some() || ready_through == through)
-            {
-                if self.materialization.is_none() {
-                    self.finish_flush();
+                )? && (self.materialization.is_some() || ready_through == through)
+                {
+                    if self.materialization.is_none() {
+                        self.finish_flush();
+                    }
+                    return Ok(crate::PartitionIoStep::Progress);
                 }
-                return Ok(crate::PartitionIoStep::Progress);
             }
         }
         self.resume_handoff_io(config).await
@@ -764,6 +867,12 @@ where
             }
             let selected = self.select_commit(headers, config, reply);
             self.transition = transition;
+            if !selected
+                && self.checkpoint_staging_precedes(self.consensus.commit_max())
+                && let Some(step) = self.resume_checkpoint_io(config)
+            {
+                return Ok(step);
+            }
             return Ok(if selected {
                 crate::PartitionIoStep::Progress
             } else {
@@ -776,9 +885,10 @@ where
         ) = &mut self.transition
         {
             if let Some(persistence) = &self.persistence {
-                let drain = drain.get_or_insert_with(|| persistence.begin_drain());
+                let now = self.consensus.message_bus().monotonic_now();
+                let drain = drain.get_or_insert_with(|| persistence.begin_drain(now));
                 if !persistence
-                    .observe_drain(drain)
+                    .observe_drain(drain, now)
                     .map_err(|_| IggyError::CannotSyncFile)?
                 {
                     return Ok(crate::PartitionIoStep::Pending);
@@ -826,11 +936,12 @@ where
                             .message_bus()
                             .spawn(Rc::clone(persistence).run());
                     }
-                    *drain = Some(persistence.begin_drain());
+                    *drain =
+                        Some(persistence.begin_drain(self.consensus.message_bus().monotonic_now()));
                 }
                 let drain = drain.as_ref().expect("truncate drain exists");
                 if !persistence
-                    .observe_drain(drain)
+                    .observe_drain(drain, self.consensus.message_bus().monotonic_now())
                     .map_err(|_| IggyError::CannotSyncFile)?
                 {
                     return Ok(crate::PartitionIoStep::Pending);
@@ -905,22 +1016,19 @@ where
         if self.maintenance.shutdown.is_none() && self.drive_transfer_plan() {
             return Ok(crate::PartitionIoStep::Progress);
         }
-        match self.drive_checkpoint_io(config) {
-            Ok(Some(step)) => return Ok(step),
-            Ok(None) => {}
-            Err(error) => {
-                self.fail_io_work(&error, true);
-                return Ok(crate::PartitionIoStep::Pending);
-            }
+        if let Some(step) = self.resume_checkpoint_io(config) {
+            return Ok(step);
         }
-        if let Some(through) = self.maintenance.retention
-            && self.retention_is_ready(through)
+        // A full queue can stay due despite per-entry backoff. Give other
+        // ready work a turn before taking another sidecar retry.
+        let retention = self.ready_retention_continuation();
+        if let Some(continuation) = retention
+            && (continuation != crate::PartitionIoContinuation::RetentionSidecars
+                || !self.maintenance.sidecar_schedule.yielding)
         {
-            return self.io_plan(crate::PartitionIoContinuation::Retention);
+            return self.io_plan(continuation);
         }
-        if let Some(through) = self.maintenance.eviction
-            && self.eviction_is_ready(through)
-        {
+        if self.drive_eviction_check() {
             return self.io_plan(crate::PartitionIoContinuation::Eviction);
         }
         let tiering = self.tiering_is_ready();
@@ -951,6 +1059,9 @@ where
         if tiering {
             return self.io_plan(crate::PartitionIoContinuation::Tiering);
         }
+        if let Some(continuation) = retention {
+            return self.io_plan(continuation);
+        }
         Ok(self.drive_shutdown_io())
     }
 
@@ -960,6 +1071,19 @@ where
             Err(error) => {
                 self.fail_install_capture(error);
                 crate::PartitionIoStep::Progress
+            }
+        }
+    }
+
+    fn resume_checkpoint_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Option<crate::PartitionIoStep> {
+        match self.drive_checkpoint_io(config) {
+            Ok(step) => step,
+            Err(error) => {
+                self.fail_io_work(&error, true);
+                Some(crate::PartitionIoStep::Pending)
             }
         }
     }
@@ -1030,7 +1154,8 @@ where
         plan: crate::PartitionIoPlan,
         config: &PartitionsConfig,
     ) -> Result<Option<crate::CapturedPartitionIo<SB>>, IggyError> {
-        if self.io_active.get().is_some()
+        if self.io_active.inline_kind().is_some()
+            || self.io_active.get().is_some()
             || self.io_active.is_deleting()
             || (self.io_active.is_retiring()
                 && !matches!(
@@ -1052,24 +1177,13 @@ where
             crate::PartitionIoContinuation::Materialization => {
                 self.capture_materialization(config)?
             }
-            crate::PartitionIoContinuation::Install => Some(self.capture_install_io(config)?),
-            crate::PartitionIoContinuation::Quarantine => {
-                let Some(PendingPartitionTransition::Quarantine { phase, .. }) =
-                    self.transition.as_mut()
-                else {
-                    return Ok(None);
-                };
-                *phase = QuarantinePhase::Submitted;
-                Some(crate::PartitionIoJob::Quarantine {
-                    directory: self
-                        .partition_dir
-                        .clone()
-                        .ok_or(IggyError::CannotDeleteFile)?,
-                    revision: self.created_revision(),
-                    replicated: self.consensus.replica_count() > 1,
-                })
+            crate::PartitionIoContinuation::Install => self.capture_install_io(config)?,
+            crate::PartitionIoContinuation::Quarantine => self.capture_quarantine_io()?,
+            crate::PartitionIoContinuation::Retention
+            | crate::PartitionIoContinuation::RetentionCleanup
+            | crate::PartitionIoContinuation::RetentionSidecars => {
+                self.capture_retention_io(plan.continuation)
             }
-            crate::PartitionIoContinuation::Retention => self.capture_segment_removal(),
             crate::PartitionIoContinuation::Eviction => self.capture_segment_eviction(),
             crate::PartitionIoContinuation::Tiering => self
                 .next_tiering_job()
@@ -1093,7 +1207,7 @@ where
                 gate = Some(guard);
                 Some(crate::PartitionIoJob::Superblock(
                     crate::io::SuperblockIoJob {
-                        superblock: Rc::clone(superblock),
+                        superblock: Rc::clone(&superblock.store),
                         state,
                     },
                 ))
@@ -1102,6 +1216,12 @@ where
         let Some(job) = job else {
             return Ok(None);
         };
+        // Only a captured job outside retention spends the turn owed by sidecars.
+        if self.maintenance.sidecar_schedule.yielding
+            && !matches!(job, crate::PartitionIoJob::Retention(_))
+        {
+            self.maintenance.sidecar_schedule.yielding = false;
+        }
         let identity = crate::PartitionIoIdentity {
             namespace: self.namespace(),
             incarnation: self.incarnation,
@@ -1115,6 +1235,7 @@ where
         self.io_sequence.set(sequence);
         self.io_active.set(Some(identity));
         Ok(Some(crate::CapturedPartitionIo {
+            storage: self.storage(),
             identity,
             job,
             gate,
@@ -1173,10 +1294,25 @@ where
                 *phase = QuarantinePhase::Done(outcome.map(Some));
                 Ok(())
             }
-            crate::PartitionIoContinuation::Retention => self
-                .accept_segment_removal(&result)
-                .map(|_| ())
-                .ok_or(IggyError::CannotDeleteFile),
+            crate::PartitionIoContinuation::Retention
+            | crate::PartitionIoContinuation::RetentionCleanup => {
+                let crate::PartitionIoResult::Retention(result) = result else {
+                    return Err(IggyError::CannotDeleteFile);
+                };
+                let retryable = matches!(result, crate::io::RetentionIoResult::ExpiryFailed(_));
+                let outcome = self.accept_segment_removal(result).map(|_| ());
+                if retryable {
+                    self.notify_io();
+                    return outcome;
+                }
+                outcome
+            }
+            crate::PartitionIoContinuation::RetentionSidecars => {
+                let crate::PartitionIoResult::Retention(result) = result else {
+                    return Err(IggyError::CannotDeleteFile);
+                };
+                self.accept_retention_sidecars(&result).map(|_| ())
+            }
             crate::PartitionIoContinuation::Eviction => {
                 self.accept_segment_eviction(result).map(|_| ())
             }
@@ -1189,15 +1325,7 @@ where
                 let crate::PartitionIoResult::Superblock(result) = result else {
                     return Err(IggyError::CannotWriteToFile);
                 };
-                let succeeded = self.accept_superblock(result, backoff);
-                self.superblock_completed.set(Some((intent, succeeded)));
-                if !succeeded
-                    && matches!(intent, SuperblockIntent::Advance { .. })
-                    && !self.io_active.is_retiring()
-                    && self.superblock_intent.get().is_none()
-                {
-                    self.superblock_intent.set(Some(intent));
-                }
+                self.finish_superblock_io(intent, backoff, result);
                 Ok(())
             }
         };
@@ -1209,6 +1337,66 @@ where
         }
         self.notify_io();
         outcome
+    }
+
+    fn capture_quarantine_io(&mut self) -> Result<Option<crate::PartitionIoJob<SB>>, IggyError> {
+        let Some(PendingPartitionTransition::Quarantine { phase, .. }) = self.transition.as_mut()
+        else {
+            return Ok(None);
+        };
+        *phase = QuarantinePhase::Submitted;
+        Ok(Some(crate::PartitionIoJob::Quarantine {
+            directory: self
+                .partition_dir
+                .clone()
+                .ok_or(IggyError::CannotDeleteFile)?,
+            revision: self.created_revision(),
+            replicated: self.consensus.replica_count() > 1,
+        }))
+    }
+
+    /// Accepts a superblock write and follows the peer log that waited for it.
+    fn finish_superblock_io(
+        &mut self,
+        intent: SuperblockIntent,
+        backoff: bool,
+        result: crate::io::SuperblockIoResult,
+    ) {
+        let succeeded = self.accept_superblock(result, backoff);
+        self.superblock_completed.set(Some((intent, succeeded)));
+        // An advance and the collapse of a committed rewind both leave the peer
+        // log on another floor than the committed manifest until they are
+        // written. A restart can queue the collapse of a rewind that a replayed
+        // manifest overtakes before it lands, which leaves the log above the
+        // record until the follow advances it again.
+        let peer_log_waits = !self.io_active.is_retiring()
+            && self.peer_log().is_some_and(|peer| {
+                let applied = peer.applied().and_then(|applied| applied.floor);
+                applied
+                    != self
+                        .committed_peer_manifest()
+                        .and_then(|manifest| manifest.floor)
+                    || applied.map_or(0, |floor| floor.saturating_add(1))
+                        > self.durable_offset_frontier.get()
+            });
+        if succeeded && peer_log_waits {
+            self.follow_committed_peer_manifest();
+        }
+        if !succeeded && !self.io_active.is_retiring() && self.superblock_intent.get().is_none() {
+            match intent {
+                SuperblockIntent::Advance { .. } => {
+                    self.superblock_intent.set(Some(intent));
+                }
+                // The follow queues the collapse of a waiting rewind again.
+                SuperblockIntent::Collapse { .. } if peer_log_waits => {
+                    self.follow_committed_peer_manifest();
+                }
+                SuperblockIntent::Collapse { .. }
+                | SuperblockIntent::Install(_)
+                | SuperblockIntent::InstallReserved { .. }
+                | SuperblockIntent::Quarantine(_) => {}
+            }
+        }
     }
 
     /// Fails or drops the work of `continuation` when its file job could not
@@ -1236,8 +1424,12 @@ where
                     *phase = QuarantinePhase::Done(Err(std::io::Error::other(error)));
                 }
             }
-            crate::PartitionIoContinuation::Retention => self.maintenance.retention = None,
-            crate::PartitionIoContinuation::Eviction => self.maintenance.eviction = None,
+            crate::PartitionIoContinuation::Retention
+            | crate::PartitionIoContinuation::RetentionCleanup => {
+                self.maintenance.clear_retention();
+            }
+            crate::PartitionIoContinuation::RetentionSidecars => {}
+            crate::PartitionIoContinuation::Eviction => self.stop_eviction(),
             crate::PartitionIoContinuation::Tiering => self.maintenance.tiering = None,
             crate::PartitionIoContinuation::Commit
             | crate::PartitionIoContinuation::Materialization
@@ -1282,7 +1474,8 @@ where
     /// persistence queue is idle.
     #[must_use]
     pub fn shutdown_io_complete(&self) -> bool {
-        (self.io_active.get().is_none() || self.io_active.is_interrupted())
+        self.io_active.inline_kind().is_none()
+            && (self.io_active.get().is_none() || self.io_active.is_interrupted())
             && ((self.maintenance.shutdown == Some(PartitionShutdownPhase::Complete)
                 && (self.fatal.is_some()
                     || self.materialization_missing
@@ -1342,15 +1535,7 @@ where
 
     pub(super) fn request_flush(&mut self, through: u64) {
         self.defer_flush(through);
-        if self.maintenance.flush_drain.is_none()
-            && let Some(persistence) = self
-                .persistence
-                .as_ref()
-                .filter(|persistence| persistence.segment_checkpoint().is_some())
-        {
-            self.start_persistence();
-            self.maintenance.flush_drain = Some(persistence.begin_drain());
-        }
+        self.maintenance.flush_needs_drain = true;
         self.notify_io();
     }
 
@@ -1358,7 +1543,12 @@ where
         if let Some(through) = self.maintenance.flush_through.take() {
             self.flush_completed_through = Some(through);
         }
+        self.maintenance.flush_needs_drain = false;
         self.maintenance.transfer_flush = false;
+        self.release_flush_drain();
+    }
+
+    fn release_flush_drain(&mut self) {
         if let Some(drain) = self.maintenance.flush_drain.take()
             && let Some(persistence) = self.persistence.as_ref()
         {
@@ -1435,6 +1625,9 @@ where
     /// of it is still resident.
     pub(super) fn drive_transfer_plan(&mut self) -> bool {
         if !matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted))
+            // Unlike a history transition, an outbound offer cannot unblock
+            // apply. Do not let its flush merge into a parked force flush.
+            || self.maintenance.flush_through.is_some()
             || self.history_writes_pending()
         {
             return false;
@@ -1579,26 +1772,42 @@ where
             persistence.sync();
         }
         self.start_persistence();
+        let now = self.consensus.message_bus().monotonic_now();
         let drain = self
             .maintenance
             .shutdown_drain
-            .get_or_insert_with(|| persistence.begin_drain());
-        match persistence.observe_drain(drain) {
+            .get_or_insert_with(|| persistence.begin_drain(now));
+        match persistence.observe_drain(drain, now) {
             Ok(false) => None,
             Ok(true) => Some(Ok(())),
             Err(error) => Some(Err(error)),
         }
     }
 
-    // Completion relies on shutdown rejecting new and repaired journal entries.
+    // Shutdown rejects repair, so only the locally applicable prefix can be
+    // flushed. Accepted WAL entries above it are kept by the writer drain.
     fn shutdown_flush_target(&self) -> u64 {
-        let committed = self
-            .consensus
-            .commit_max()
-            .min(self.log.journal().inner.last_op().unwrap_or(0));
-        self.persistence
-            .as_ref()
-            .map_or(committed, |persistence| committed.min(persistence.head()))
+        let applied = self.consensus.commit_min();
+        // Neither a receive-side transfer nor view-log proof can wait on a
+        // peer during shutdown. The commit walk cannot pass either one.
+        if self.consensus.is_transferring()
+            || !self
+                .consensus
+                .view_log_entry_proven(applied.saturating_add(1))
+        {
+            return applied;
+        }
+        let mut through = self.consensus.commit_max();
+        if self.view_fenced() {
+            through = through.min(self.recovered_commit);
+        }
+        if let Some(persistence) = &self.persistence {
+            through = through.min(persistence.head());
+        }
+        self.log
+            .journal()
+            .inner
+            .held_through_until(applied, through)
     }
 
     pub(super) async fn resume_pending_prepare_ack(&self) -> bool {

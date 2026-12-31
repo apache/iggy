@@ -48,35 +48,13 @@ func (c *IggyTcpClient) SendMessages(
 	partitioning iggcon.Partitioning,
 	messages []iggcon.IggyMessage,
 ) (*iggcon.SendMessagesResponse, error) {
-	return c.sendMessages(ctx, streamId, topicId, partitioning, messages, c.MessageCompression)
-}
-
-// SendCompressedMessages is SendMessages for payloads that already have the
-// compression of PayloadCompression, so it sends them as they are. A wrapper
-// that compresses them itself can check their size one by one.
-func (c *IggyTcpClient) SendCompressedMessages(
-	ctx context.Context,
-	streamId iggcon.Identifier,
-	topicId iggcon.Identifier,
-	partitioning iggcon.Partitioning,
-	messages []iggcon.IggyMessage,
-) (*iggcon.SendMessagesResponse, error) {
-	return c.sendMessages(ctx, streamId, topicId, partitioning, messages, iggcon.MESSAGE_COMPRESSION_NONE)
-}
-
-func (c *IggyTcpClient) sendMessages(
-	ctx context.Context,
-	streamId iggcon.Identifier,
-	topicId iggcon.Identifier,
-	partitioning iggcon.Partitioning,
-	messages []iggcon.IggyMessage,
-	compression iggcon.IggyMessageCompression,
-) (*iggcon.SendMessagesResponse, error) {
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
-	ctx, cancel := c.operationContext(ctx)
-	defer cancel()
+	ctx, op := c.beginOp(ctx)
+	if op != nil {
+		defer op.release()
+	}
 	if len(partitioning.Value) > 255 ||
 		(partitioning.Kind != iggcon.Balanced && len(partitioning.Value) == 0) {
 		return nil, ierror.ErrInvalidKeyValueLength
@@ -93,31 +71,33 @@ func (c *IggyTcpClient) sendMessages(
 	}
 
 	request := &command.SendMessages{
-		Compression: compression, StreamId: streamId, TopicId: topicId,
+		StreamId: streamId, TopicId: topicId,
 		Partitioning: resolved, Messages: messages,
 	}
 	// The request is encoded once, behind the room of its frame header, into a
-	// pooled buffer. Each attempt copies the frame that it sends, so nothing
-	// holds the buffer once this call returns. The encoder keeps the buffer of
-	// a frame that fits the pool within the capacity that the pool takes back.
-	bp := acquireRequestBuf()
-	defer releaseRequestBuf(bp)
-	frame, err := request.AppendBinaryWithin(reserveHeader(*bp), maxPooledBufSize)
-	*bp = frame
-	if err != nil {
-		return nil, err
-	}
-	payload := frame[vsr.HeaderSize:]
-	partitionOffset := sendMetadataLengthSize + int(binary.LittleEndian.Uint32(payload)) - sendMessagesCountSize - partitionIdSize
+	// pooled buffer whose ownership transfers directly to the operation frame
+	// without copying. Only a rare ErrPartitionNotFound reroute re-encodes.
+	qp := acquireQueryBuf()
+	defer releaseQueryBuf(qp)
 	var response []byte
 	for attempt := 0; ; attempt++ {
-		// The query names the partition, and the operation of an attempt keeps
-		// it, so an attempt after a reroute takes a query of its own.
-		query, queryErr := partitionQuery(command.SendMessagesCode, payload)
+		bp := acquireRequestBuf()
+		frame, encodeErr := request.AppendBinaryWithin(reserveHeader(*bp), maxPooledBufSize)
+		*bp = frame
+		if encodeErr != nil {
+			releaseRequestBuf(bp)
+			return nil, encodeErr
+		}
+		query, queryErr := appendPartitionQuery((*qp)[:0], command.SendMessagesCode, frame[vsr.HeaderSize:])
 		if queryErr != nil {
+			releaseRequestBuf(bp)
 			return nil, queryErr
 		}
-		response, err = c.drive(ctx, command.SendMessagesCode, query, frame, nil, nil)
+		*qp = query
+		response, err = c.driveWithOptions(ctx, command.SendMessagesCode, query, frame, &bp, nil, nil, nil, nil)
+		if bp != nil {
+			releaseRequestBuf(bp)
+		}
 		if err == nil {
 			break
 		}
@@ -137,7 +117,8 @@ func (c *IggyTcpClient) sendMessages(
 		if partitioning.Kind == iggcon.MessageKey {
 			partition = hash.XXHash32(partitioning.Value) % count
 		}
-		binary.LittleEndian.PutUint32(payload[partitionOffset:], partition)
+		resolved = iggcon.PartitionId(partition)
+		request.Partitioning = resolved
 	}
 
 	confirmations, err := binaryserialization.DeserializeSendMessagesConfirmations(response)
@@ -162,15 +143,26 @@ func (c *IggyTcpClient) resolvePartitioning(
 		return partitioning, nil
 	}
 
-	key := newTopicKey(streamId, topicId)
-	partitionsCount, err := c.topicPartitionsCount(ctx, key)
-	if err != nil {
-		return iggcon.Partitioning{}, err
+	var keyBuf [516]byte
+	rawKey := appendTopicKey(keyBuf[:0], streamId, topicId)
+	partitionsCount, ok := c.topics.partitionsCountBytes(rawKey)
+	if !ok {
+		key := newTopicKey(streamId, topicId)
+		var err error
+		partitionsCount, err = c.topicPartitionsCount(ctx, key)
+		if err != nil {
+			return iggcon.Partitioning{}, err
+		}
 	}
 
 	switch partitioning.Kind {
 	case iggcon.Balanced:
-		return iggcon.PartitionId(c.topics.nextBalanced(key, partitionsCount)), nil
+		if c.config.clientRack != "" {
+			key := newTopicKey(streamId, topicId)
+			preferred := c.balancedPartitions(ctx, key, partitionsCount)
+			return iggcon.PartitionId(c.topics.nextBalancedAmong(key, partitionsCount, preferred)), nil
+		}
+		return iggcon.PartitionId(c.topics.nextBalancedBytes(rawKey, partitionsCount)), nil
 	case iggcon.MessageKey:
 		return iggcon.PartitionId(hash.XXHash32(partitioning.Value) % partitionsCount), nil
 	default:
@@ -189,36 +181,50 @@ func (c *IggyTcpClient) topicPartitionsCount(
 	}
 
 	query := binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), 0)
-	ctx, cancel := c.operationContext(ctx)
-	defer cancel()
-	c.polls.dropRoute(string(query))
+	ctx, op := c.beginOp(ctx)
+	if op != nil {
+		defer op.release()
+	}
+	c.polls.staleRoute(string(query))
 	for {
+		if ctx.Err() != nil {
+			return 0, ierror.ErrTransientNotAccepted
+		}
+		select {
+		case <-c.closed:
+			return 0, ierror.ErrClientShutdown
+		default:
+		}
 		if err := c.waitForRecovery(ctx); err != nil {
 			return 0, err
 		}
-		_, err := c.consumerRoute(ctx, query)
+		route, err := c.consumerRoute(ctx, query)
 		if err == nil {
-			break
+			if c.testHookCountLookup != nil {
+				c.testHookCountLookup()
+			}
+			if route.partitionsCount == 0 {
+				return 0, ierror.ErrTopicIdNotFound
+			}
+			return route.partitionsCount, nil
 		}
 		if c.sessionRecovers(ctx, err) {
 			continue
 		}
-		if !errors.Is(err, ierror.ErrTransientNotAccepted) {
+		if !retryBeforeAdmission(err) {
 			return 0, err
 		}
 		deadline, _ := ctx.Deadline()
 		if time.Until(deadline) <= replayInterval {
-			return 0, err
+			return 0, ierror.ErrTransientNotAccepted
 		}
 		if err := c.waitBeforeReplay(ctx, deadline); err != nil {
-			return 0, err
+			if errors.Is(err, ierror.ErrClientShutdown) {
+				return 0, err
+			}
+			return 0, ierror.ErrTransientNotAccepted
 		}
 	}
-	count, _ := c.topics.partitionsCount(key)
-	if count == 0 {
-		return 0, ierror.ErrTopicIdNotFound
-	}
-	return count, nil
 }
 
 func (c *IggyTcpClient) PollMessages(
@@ -262,8 +268,10 @@ func (c *IggyTcpClient) pollMessages(
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
-	ctx, cancel := c.operationContext(ctx)
-	defer cancel()
+	ctx, op := c.beginOp(ctx)
+	if op != nil {
+		defer op.release()
+	}
 	// A group poll that names no partition is orchestrated client-side: the
 	// member fetches its assignment and polls the partitions it owns in turn.
 	if consumer.Kind == iggcon.ConsumerKindGroup && partitionId == nil {
@@ -325,61 +333,7 @@ func (c *IggyTcpClient) pollPartition(
 		return nil, err
 	}
 
-	return binaryserialization.DeserializeFetchMessagesResponse(buffer, c.MessageCompression)
-}
-
-// sendTarget reads the topic and the explicit partition of a SendMessages. A
-// raw payload is [metadata length u32][stream id][topic id][partitioning],
-// each of the last three [kind u8][length u8][value].
-func sendTarget(cmd command.Command) (topicKey, uint32, error) {
-	switch request := cmd.(type) {
-	case *command.SendMessages:
-		if request.Partitioning.Kind != iggcon.PartitionIdKind || len(request.Partitioning.Value) != partitionIdSize {
-			return topicKey{}, 0, ierror.ErrInvalidCommand
-		}
-		stream, err := request.StreamId.MarshalBinary()
-		if err != nil {
-			return topicKey{}, 0, err
-		}
-		topic, err := request.TopicId.MarshalBinary()
-		if err != nil {
-			return topicKey{}, 0, err
-		}
-		return topicKey{stream: string(stream), topic: string(topic)},
-			binary.LittleEndian.Uint32(request.Partitioning.Value), nil
-	case rawRequest:
-		var fields [3][]byte
-		cursor := sendMetadataLengthSize
-		for index := range fields {
-			if len(request.payload) < cursor+fieldPrefixSize {
-				return topicKey{}, 0, ierror.ErrInvalidCommand
-			}
-			end := cursor + fieldPrefixSize + int(request.payload[cursor+1])
-			if len(request.payload) < end {
-				return topicKey{}, 0, ierror.ErrInvalidCommand
-			}
-			fields[index] = request.payload[cursor:end]
-			cursor = end
-		}
-		partitioning := fields[2]
-		switch iggcon.PartitioningKind(partitioning[0]) {
-		case iggcon.PartitionIdKind:
-			if len(partitioning) != fieldPrefixSize+partitionIdSize {
-				return topicKey{}, 0, ierror.ErrInvalidCommand
-			}
-			return topicKey{stream: string(fields[0]), topic: string(fields[1])},
-				binary.LittleEndian.Uint32(partitioning[fieldPrefixSize:]), nil
-		case iggcon.Balanced, iggcon.MessageKey:
-			// A raw send cannot pick the partition, and a zero context is
-			// always refused, so it fails before anything is written.
-			return topicKey{}, 0, fmt.Errorf("%w: a raw SendMessages needs an explicit partition id; "+
-				"use SendMessages for balanced or key partitioning", ierror.ErrFeatureUnavailable)
-		default:
-			return topicKey{}, 0, ierror.ErrInvalidCommand
-		}
-	default:
-		return topicKey{}, 0, ierror.ErrInvalidCommand
-	}
+	return binaryserialization.DeserializeFetchMessagesResponse(buffer)
 }
 
 func isPartitionCommand(code command.Code) bool {
@@ -395,12 +349,48 @@ func isPartitionCommand(code command.Code) bool {
 // partitionQuery validates the routing target before any network request. The
 // returned encoding is also the cache key, shared by sends, polls and offsets.
 func partitionQuery(code command.Code, payload []byte) ([]byte, error) {
+	return appendPartitionQuery(nil, code, payload)
+}
+
+// appendPartitionQuery appends the validated routing query into dst, letting
+// hot callers build the key on the stack without heap allocations.
+func appendPartitionQuery(dst []byte, code command.Code, payload []byte) ([]byte, error) {
 	if code == command.SendMessagesCode {
-		key, partition, err := sendTarget(rawRequest{code: code, payload: payload})
-		if err != nil {
-			return nil, err
+		cursor := sendMetadataLengthSize
+		for index := range 2 {
+			if len(payload) < cursor+fieldPrefixSize {
+				return nil, ierror.ErrInvalidCommand
+			}
+			end := cursor + fieldPrefixSize + int(payload[cursor+1])
+			if len(payload) < end {
+				return nil, ierror.ErrInvalidCommand
+			}
+			_ = index
+			cursor = end
 		}
-		return binary.LittleEndian.AppendUint32([]byte(key.stream+key.topic), partition), nil
+		topicEnd := cursor
+		if len(payload) < cursor+fieldPrefixSize {
+			return nil, ierror.ErrInvalidCommand
+		}
+		partEnd := cursor + fieldPrefixSize + int(payload[cursor+1])
+		if len(payload) < partEnd {
+			return nil, ierror.ErrInvalidCommand
+		}
+		partitioning := payload[cursor:partEnd]
+		switch iggcon.PartitioningKind(partitioning[0]) {
+		case iggcon.PartitionIdKind:
+			if len(partitioning) != fieldPrefixSize+partitionIdSize {
+				return nil, ierror.ErrInvalidCommand
+			}
+			partition := binary.LittleEndian.Uint32(partitioning[fieldPrefixSize:])
+			dst = append(dst, payload[sendMetadataLengthSize:topicEnd]...)
+			return binary.LittleEndian.AppendUint32(dst, partition), nil
+		case iggcon.Balanced, iggcon.MessageKey:
+			return nil, fmt.Errorf("%w: a raw SendMessages needs an explicit partition id; "+
+				"use SendMessages for balanced or key partitioning", ierror.ErrFeatureUnavailable)
+		default:
+			return nil, ierror.ErrInvalidCommand
+		}
 	}
 	topic, position, err := pollTarget(payload)
 	if err != nil {
@@ -413,7 +403,8 @@ func partitionQuery(code command.Code, payload []byte) ([]byte, error) {
 		if len(payload)-targets < fetchTargetSize {
 			return nil, ierror.ErrInvalidCommand
 		}
-		return routeQuery(topic, binary.LittleEndian.Uint32(payload[targets:])), nil
+		dst = append(dst, topic...)
+		return binary.LittleEndian.AppendUint32(dst, binary.LittleEndian.Uint32(payload[targets:])), nil
 	}
 	suffix := 0
 	switch code {
@@ -438,7 +429,8 @@ func partitionQuery(code command.Code, payload []byte) ([]byte, error) {
 		}
 		partition = 0
 	}
-	return routeQuery(topic, partition), nil
+	dst = append(dst, topic...)
+	return binary.LittleEndian.AppendUint32(dst, partition), nil
 }
 
 // pollTarget reads the consumer, the stream and the topic that start a poll,

@@ -127,7 +127,10 @@ where
     }
 
     /// The held prefix finds replication gaps. The received prefix inside it
-    /// follows the same per-operation durability contract as prepare acks.
+    /// follows the same per-operation durability contract as prepare acks,
+    /// also below the commit point: a backup applies a committed op its WAL
+    /// has not synced, and a primary that counted it would keep a copy that
+    /// cannot persist in sync.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
         if self.consensus.needs_superblock_persist() || !self.can_report_progress() {
@@ -162,9 +165,12 @@ where
             }
             held = next;
         }
+        let received = received.unwrap_or(held);
         Some(consensus::BackupPrefix {
             held_op: held,
-            received_op: received.unwrap_or(held),
+            received_op: self
+                .synced_required_through()
+                .map_or(received, |synced| received.min(synced)),
         })
     }
 
@@ -229,6 +235,14 @@ where
         self.view_fence
             .as_ref()
             .is_some_and(|fence| fence.through > self.consensus.commit_min())
+    }
+
+    /// Whether `op` lies in the fenced window, which nothing commits or
+    /// acknowledges until the view's log proves it.
+    pub(super) fn view_fence_covers(&self, op: u64) -> bool {
+        self.view_fence
+            .as_ref()
+            .is_some_and(|fence| op > self.fence_floor() && op <= fence.through)
     }
 
     /// Whether the fence is still waiting for its anchor.
@@ -371,7 +385,7 @@ where
         Some(verdict)
     }
 
-    async fn drop_unproven_from(&mut self, op: u64) {
+    pub(super) async fn drop_unproven_from(&mut self, op: u64) {
         // The evicted ring holds only the applied prefix, so a broken entry above
         // `commit_min` is always resident.
         debug_assert!(self.log.journal().inner.holds_op(op));
@@ -565,7 +579,7 @@ where
                 self.recovered_durable_offset
                     .map_or(0, |offset| offset.saturating_add(1)),
             )
-            .max(self.installed_frontier.unwrap_or(0));
+            .max(self.installed_frontier.map_or(0, u64::from));
         let restored_position = active_size
             .checked_add(retained_info.size.as_bytes_u64())
             .ok_or(IggyError::CannotAppendMessage)?;

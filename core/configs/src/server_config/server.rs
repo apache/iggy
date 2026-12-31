@@ -503,6 +503,7 @@ impl SystemPaths for ServerConfig {
 )]
 mod tests {
     use super::super::geo::GeoPeerConfig;
+    use super::super::tcp::ClientAuthMode;
     use super::super::tiered_storage::{GcsAuth, S3UrlStyle, TieredStorageBackend};
     use super::*;
     use figment::Figment;
@@ -675,6 +676,22 @@ mod tests {
             .expect("config with the env override deserializes");
 
         assert!(cfg.cluster.coordinator.skip_shard_zero_for_partitions);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_client_auth_env_vars_when_loading_should_override_the_file() {
+        let cfg = load_with_env_vars(&[
+            ("IGGY_TCP_TLS_CLIENT_AUTH_MODE", "required"),
+            (
+                "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE",
+                "/etc/iggy/client-ca.pem",
+            ),
+        ])
+        .expect("config with the env overrides deserializes");
+
+        assert_eq!(cfg.tcp.tls.client_auth.mode, ClientAuthMode::Required);
+        assert_eq!(cfg.tcp.tls.client_auth.ca_file, "/etc/iggy/client-ca.pem");
     }
 
     #[test]
@@ -1229,6 +1246,64 @@ mod tests {
         };
         assert_eq!(peer.keep_copy_topics, ["orders/eu", "billing/*"]);
         cfg.validate().expect("a listed selection validates");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_recover_link_env_vars_when_loading_should_set_a_link_that_only_the_recovery_dials() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            (
+                "IGGY_GEO_RECOVER_CLUSTER_UID",
+                "0000000000000000000000000000000a",
+            ),
+            ("IGGY_GEO_RECOVER_LINKS_0_ORIGIN", "dc-q"),
+            (
+                "IGGY_GEO_RECOVER_LINKS_0_LINK_ADDRESSES",
+                r#"["dc-q-1.example.com:8090"]"#,
+            ),
+            (
+                "IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN",
+                "recoverLinkTokenExample",
+            ),
+            ("IGGY_GEO_RECOVER_LINKS_0_LINK_TLS_ENABLED", "true"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [entry] = cfg.geo.active_recover_links() else {
+            panic!("one recover link: {}", cfg.geo);
+        };
+        assert_eq!(entry.origin, "dc-q");
+        assert_eq!(entry.link.addresses, ["dc-q-1.example.com:8090"]);
+        assert_eq!(entry.link.token, "recoverLinkTokenExample");
+        assert!(entry.link.tls.enabled);
+        assert!(cfg.geo.peers.is_empty());
+        cfg.validate()
+            .expect("a recover link from the environment validates");
+        assert!(!cfg.to_string().contains("recoverLinkTokenExample"));
+        assert!(
+            ServerConfig::secret_env_names().contains(&"IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN"),
+            "the token is a secret"
+        );
+        assert!(
+            !known.contains(&"IGGY_GEO_RECOVER_LINKS_16_ORIGIN"),
+            "env overrides stop at geo::MAX_RECOVER_LINKS"
+        );
     }
 
     #[test]

@@ -290,8 +290,8 @@ pub struct TieredStorageConfig {
     /// The latency of the `mock_s3` backend.
     #[serde(default)]
     pub mock_s3: MockS3Config,
-    /// The longest wait for the answer to one attempt at a store call other
-    /// than a put. From 1 s to 1 h.
+    /// The base timeout for one attempt at a store call other than a put.
+    /// From 1 s to 1 h. A verified filesystem head adds time for the bytes it scans.
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[serde(default = "default_request_timeout")]
     #[config_env(leaf)]
@@ -466,7 +466,10 @@ pub struct TierJobsConfig {
     #[config_env(leaf)]
     pub upload_bytes: IggyByteSize,
     /// Uploads of fresh objects, which producers wait for. They have slots
-    /// of their own, so they never wait behind a segment upload.
+    /// of their own, so they never wait behind a segment upload. The puts of
+    /// the consumer positions of geo logs, which offset stores wait for, have
+    /// as many slots again, apart from these, so a round that stores many
+    /// logs does not delay producers.
     #[serde(default = "default_fresh_uploads")]
     pub fresh_uploads: u32,
     /// Readahead that no poll waits for yet.
@@ -476,7 +479,8 @@ pub struct TierJobsConfig {
     #[serde(default = "default_speculative_fetch_bytes")]
     #[config_env(leaf)]
     pub speculative_fetch_bytes: IggyByteSize,
-    /// Object deletes.
+    /// Per-shard concurrency limit for each of two separate queues: object deletes
+    /// and segment verification. Each queue can use this many slots.
     #[serde(default = "default_deletes")]
     pub deletes: u32,
     /// Sweeps and verify passes, which start only while no fetch or upload

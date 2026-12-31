@@ -74,7 +74,10 @@ jobs:
     if: |
       github.event.workflow_run.event == 'issue_comment'
       && github.event.workflow_run.conclusion != 'skipped'
-    runs-on: ubuntu-slim
+    runs-on: ${{
+      github.repository == 'apache/iggy' && vars.ASF_INFRA_RUNNER != 'false' &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-slim'
+      }}
     timeout-minutes: 15
     steps:
       - name: Download the run output
@@ -84,7 +87,7 @@ jobs:
           name: review-out
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: out/
+          path: ${{ runner.temp }}/review-out
 
       - name: Post the outcome
         uses: actions/github-script@v9
@@ -98,7 +101,8 @@ jobs:
             // The control file is written by the run before its agent step, in
             // the artifact root. The agent can write only the agent/ directory
             // below it, so this file is the run's own word.
-            const REQUEST_PATH = 'out/request.json';
+            const out = `${process.env.RUNNER_TEMP}/review-out`;
+            const REQUEST_PATH = `${out}/request.json`;
             // A run that died before its first step leaves no artifact and no
             // pull request number to answer on. The red run is the signal.
             if (!fs.existsSync(REQUEST_PATH)) {
@@ -159,7 +163,7 @@ jobs:
             };
             const skills = () => {
               try {
-                return fs.readFileSync('out/skills.txt', 'utf8')
+                return fs.readFileSync(`${out}/skills.txt`, 'utf8')
                   .split('\n').map((s) => s.trim()).filter(Boolean);
               } catch {
                 return [];
@@ -250,7 +254,7 @@ jobs:
 
             // agent/ is the one directory the agent could write. Everything
             // read from it below is checked field by field.
-            const FINDINGS_PATH = 'out/agent/findings.json';
+            const FINDINGS_PATH = `${out}/agent/findings.json`;
             if (!fs.existsSync(FINDINGS_PATH)) {
               await react('confused');
               await reply('The review run ended with ' +

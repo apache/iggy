@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::super::retention::seed_consumer_offset;
 use super::*;
 use iggy_common::PollingStrategy;
 use std::collections::BTreeSet;
@@ -222,16 +223,17 @@ async fn given_segments_of_both_shapes_when_walking_them_for_a_transfer_should_t
 
     let mut walked = Vec::new();
     for (bytes, (start_offset, ..)) in files.iter().zip(MIXED_SEGMENTS) {
-        let (stats, _) = crate::state_transfer::walk_segment_payload(start_offset, bytes, true)
-            .await
-            .unwrap();
+        let (stats, _, _) =
+            crate::state_transfer::walk_segment_payload(start_offset, bytes, true, false)
+                .await
+                .unwrap();
         walked.push((start_offset, stats.end_offset, stats.holds_placed));
     }
 
     assert_eq!(walked, MIXED_SEGMENTS);
     // A partition that keeps no long-term log holds no placed segment.
     assert!(
-        crate::state_transfer::walk_segment_payload(0, &files[0], false)
+        crate::state_transfer::walk_segment_payload(0, &files[0], false, false)
             .await
             .is_err()
     );
@@ -330,6 +332,41 @@ async fn given_an_unpublished_whole_batch_when_a_placed_send_arrives_should_refu
 
     assert_eq!(partition.offset.load(Ordering::Acquire), 2);
     assert_eq!(partition.long_term_floor(), Some(1));
+}
+
+/// A partition that drains for a history transition refuses every send but
+/// the transition, and one whose history is deleted refuses every send. The
+/// node's upload path asks before it stores the messages of a send, or holds
+/// one behind unpublished whole batches, and hears that the partition takes
+/// none: nothing would ever commit where those messages sit.
+#[compio::test]
+async fn given_a_history_transition_when_it_is_latched_or_committed_should_take_and_hold_no_placed_send()
+ {
+    let (_directory, mut partition, store, _whole) =
+        Box::pin(long_term_primary_of(&[true, false])).await;
+    let transition = TransitionPartitionHistoryRequest {
+        incarnation: partition.created_revision(),
+        metadata_op: partition.required_metadata_frontier + 1,
+    };
+    assert!(partition.waits_for_whole_tail_publish());
+    partition.pending_history_transition.set(Some(transition));
+    assert!(!partition.waits_for_whole_tail_publish());
+    partition.pending_history_transition.set(None);
+    Box::pin(rewrite_pass(&mut partition, &writer(&store), 100))
+        .await
+        .unwrap();
+    store_manifest(&mut partition, later_than_the_store_interval()).unwrap();
+    assert!(partition.takes_placed_sends());
+
+    partition.pending_history_transition.set(Some(transition));
+    assert!(!partition.takes_placed_sends(), "the transition is latched");
+    let fence_op = partition.consensus().commit_min() + 1;
+    partition
+        .apply_history_transition(transition, fence_op)
+        .unwrap();
+    assert!(partition.history_deleted());
+    assert!(!partition.takes_placed_sends(), "the history is deleted");
+    assert!(!partition.waits_for_whole_tail_publish());
 }
 
 /// A whole batch above the floor that a view change took back with the
@@ -707,10 +744,7 @@ async fn long_term_primary_with_a_stalled_consumer() -> (
             .unwrap();
         Box::pin(commit_long_term_request(&mut partition, command, false)).await;
     }
-    partition.consumer_offsets.borrow_mut().insert(
-        1,
-        ConsumerOffset::new(ConsumerKind::Consumer, 1, 0, String::new()),
-    );
+    seed_consumer_offset(&partition, 1, 0);
     (directory, partition, whole)
 }
 
@@ -718,6 +752,43 @@ const KEEP_NOTHING: crate::LocalEnvelope = crate::LocalEnvelope {
     age: IggyExpiry::NeverExpire,
     size: Some(0),
 };
+
+#[compio::test]
+async fn given_offset_zero_retained_remotely_when_its_local_copy_leaves_should_allow_consumer_stores()
+ {
+    let (_directory, mut partition, store, whole) = Box::pin(long_term_primary_of(&[false])).await;
+    let config = repair_config();
+    Box::pin(partition.rotate_segment(&config)).await.unwrap();
+    let segment = Box::pin(store_segment_up_to(&mut partition, &store, 0)).await;
+    let publish = partition.publish_segment_request(&segment, 1).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, publish, false)).await;
+    Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.stats.current_offset(), 0);
+    assert_eq!(partition.log.segments()[0].start_offset, 1);
+    assert_eq!(partition.stats.messages_count_inconsistent(), 1);
+    assert_eq!(
+        Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
+        Box::pin(polls_of_whole_batches(&whole)).await
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(partition.store_offset_range_error(kind, 0), None);
+    }
+
+    let trim = partition.trim_segments_request(0, 2).unwrap();
+    Box::pin(commit_long_term_request(&mut partition, trim, false)).await;
+    Box::pin(partition.remove_trimmed_segments()).await;
+    assert_eq!(partition.long_term_segments(), [segment]);
+    assert_eq!(
+        partition.long_term_trim_point(),
+        None,
+        "the last remote segment stays"
+    );
+    for kind in [ConsumerKind::Consumer, ConsumerKind::ConsumerGroup] {
+        assert_eq!(partition.store_offset_range_error(kind, 0), None);
+    }
+}
 
 /// Local retention removes only copies: a consumer that stopped below them
 /// reads them from the long-term log, so it holds none of them, and the
@@ -733,6 +804,14 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
     let (messages, bytes, segments) = counts(&partition);
     let first_bytes = partition.log.segments()[0].size.as_bytes_u64();
 
+    #[cfg(unix)]
+    let (log, index) = {
+        let (log, index) = partition.log.storages()[0].segment_and_index_paths();
+        let (log, index) = (PathBuf::from(log.unwrap()), PathBuf::from(index.unwrap()));
+        std::fs::remove_file(&index).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        (log, index)
+    };
     Box::pin(partition.remove_local_segments(IggyTimestamp::now(), KEEP_NOTHING)).await;
     Box::pin(settle_partition_io(&mut partition, &config)).await;
 
@@ -740,7 +819,13 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
         segment_shapes(partition.log.segments()),
         [MIXED_SEGMENTS[2]]
     );
-    assert_eq!(counts(&partition), (messages, bytes, segments - 2));
+    let remaining_segments = segments - if cfg!(unix) { 1 } else { 2 };
+    assert_eq!(counts(&partition), (messages, bytes, remaining_segments));
+    #[cfg(unix)]
+    {
+        assert!(!log.exists());
+        assert!(index.is_dir());
+    }
     assert_eq!(
         Box::pin(super::super::remote_poll::polled_all(&mut partition)).await,
         expected
@@ -752,8 +837,29 @@ async fn given_a_stalled_consumer_when_local_retention_removes_copies_should_rem
 
     assert_eq!(
         counts(&partition),
-        (messages - 2, bytes - first_bytes, segments - 2)
+        if cfg!(unix) {
+            (messages, bytes, remaining_segments)
+        } else {
+            (messages - 2, bytes - first_bytes, remaining_segments)
+        }
     );
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&index).unwrap();
+        std::fs::write(&index, []).unwrap();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        let clock = partition.consensus.tick_clock();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+        Box::pin(settle_partition_io(&mut partition, &config)).await;
+        assert!(!index.exists());
+        assert!(partition.retention_retry_deadline().is_none());
+        assert_eq!(
+            counts(&partition),
+            (messages - 2, bytes - first_bytes, segments - 2)
+        );
+    }
 }
 
 /// After a boot or an install the counts start from the segments on disk,

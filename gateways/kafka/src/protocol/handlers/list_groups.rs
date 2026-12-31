@@ -41,17 +41,19 @@ use kafka_protocol::messages::list_groups_response::ListedGroup;
 use kafka_protocol::messages::{GroupId, ListGroupsRequest, ListGroupsResponse};
 use kafka_protocol::protocol::StrBytes;
 
+use crate::auth::AuthenticatedPrincipal;
 use crate::bridge::ScannedGroups;
 use crate::error::Result;
 use crate::group::{GROUP_STATE_EMPTY, GroupListing};
 use crate::protocol::api::{
     API_KEY_LIST_GROUPS, ApiVersionRange, ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
-    ERROR_INVALID_REQUEST, ERROR_UNSUPPORTED_VERSION, GatewayState, HandleOutcome,
-    is_supported_version,
+    ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_INVALID_REQUEST, ERROR_UNSUPPORTED_VERSION,
+    GatewayState, HandleOutcome, is_supported_version,
 };
 use crate::protocol::bounds_guard::validate_list_groups_shape;
 use crate::protocol::handlers::{
-    decode_guarded, encode_message, offset_deadline, respond_or_close, unsupported_version_response,
+    decode_guarded, encode_message, group_view_refusal, offset_deadline, respond_or_close,
+    unsupported_version_response,
 };
 use crate::protocol::header::response_header_version;
 use crate::protocol::wire_len::{kafka_compact_prefix, kafka_string_len};
@@ -68,6 +70,7 @@ const CLASSIC_GROUP_TYPE: &str = "classic";
 pub(crate) async fn handle(
     state: &GatewayState,
     connection: &ConnectionState,
+    principal: Option<&AuthenticatedPrincipal>,
     api_version: i16,
     body: Bytes,
 ) -> HandleOutcome {
@@ -93,6 +96,16 @@ pub(crate) async fn handle(
     // answer is current, so each gateway lists the groups it coordinates.
     if state.coordination.is_none() && !connection.brokers.coordinates_groups() {
         return respond_or_close(encode_response(api_version, Vec::new()), "ListGroups");
+    }
+    match group_view_refusal(state, principal, "ListGroups", "*") {
+        None => {}
+        // Kafka lists the groups that the principal may describe, so none is no error.
+        Some(ERROR_GROUP_AUTHORIZATION_FAILED) => {
+            return respond_or_close(encode_response(api_version, Vec::new()), "ListGroups");
+        }
+        Some(code) => {
+            return respond_or_close(encode_error_response(api_version, code), "ListGroups");
+        }
     }
 
     let mut listings = state.groups.list_groups().await;
@@ -319,7 +332,7 @@ mod tests {
         let mut body = BytesMut::new();
         ListGroupsRequest::default().encode(&mut body, 5).unwrap();
 
-        let mut response = handle(&state, &ConnectionState::default(), 5, body.freeze())
+        let mut response = handle(&state, &ConnectionState::default(), None, 5, body.freeze())
             .await
             .expect_response("ListGroups answers");
         let response = ListGroupsResponse::decode(&mut response, 5).unwrap();

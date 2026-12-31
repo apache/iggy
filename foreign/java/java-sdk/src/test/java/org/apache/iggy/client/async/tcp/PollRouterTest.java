@@ -173,13 +173,13 @@ class PollRouterTest {
         var options = new DeferredPollOptions(Duration.ofMillis(1500), 3, 4096, Duration.ofSeconds(9));
         ByteBuf request = Unpooled.buffer().writeBytes(new byte[] {1, 2, 3});
         try {
-            PollRouter.writeDeferredOptions(request, options);
+            PollPayloads.writeDeferredOptions(request, options);
 
             assertThat(request.readableBytes()).isEqualTo(3 + PollRouter.DEFERRED_PARAMETERS_BYTES);
-            assertThat(PollRouter.deferredOptions(request)).isEqualTo(options);
-            assertThat(PollRouter.deferredMaxBytes(request)).isEqualTo(options.maxBytes());
-            assertThat(request.getLongLE(PollRouter.deferredWait(request))).isEqualTo(options.maxWaitMicros());
-            assertThat(request.getLongLE(PollRouter.deferredTimeout(request)))
+            assertThat(PollPayloads.deferredOptions(request)).isEqualTo(options);
+            assertThat(PollPayloads.deferredMaxBytes(request)).isEqualTo(options.maxBytes());
+            assertThat(request.getLongLE(PollPayloads.deferredWait(request))).isEqualTo(options.maxWaitMicros());
+            assertThat(request.getLongLE(PollPayloads.deferredTimeout(request)))
                     .isEqualTo(options.requestTimeoutMicros());
         } finally {
             request.release();
@@ -609,9 +609,9 @@ class PollRouterTest {
             primary.replies.add(fetched);
             ByteBuf payload =
                     tracked(Unpooled.wrappedBuffer(HexFormat.of().parseHex(FetchMessagesTest.GOLDEN_REQUEST)));
-            byte[] topic = PollRouter.takeBytes(Unpooled.wrappedBuffer(
+            byte[] topic = PollPayloads.takeBytes(Unpooled.wrappedBuffer(
                     BytesSerializer.toBytes(StreamId.of(1L)), BytesSerializer.toBytes(TopicId.of("orders"))));
-            var fetch = router.fetchRequest(payload, topic, 1, router.operationDeadline(), router.startCall());
+            var fetch = router.fetchRequest(payload, topic, 1, router.operationDeadline(), router.startCall(), null);
             assertThat(primary.sentContexts).hasSize(DEFERRED_POLL_CAPACITY);
             assertThat(fetch).isNotDone();
 
@@ -827,13 +827,13 @@ class PollRouterTest {
                             ? Unpooled.wrappedBuffer(HexFormat.of().parseHex(FetchMessagesTest.GOLDEN_REQUEST))
                             : pollPayload());
             if (!fetch) {
-                PollRouter.writeDeferredOptions(payload, DeferredPollOptions.defaults());
+                PollPayloads.writeDeferredOptions(payload, DeferredPollOptions.defaults());
             }
-            byte[] topic = PollRouter.takeBytes(Unpooled.wrappedBuffer(
+            byte[] topic = PollPayloads.takeBytes(Unpooled.wrappedBuffer(
                     BytesSerializer.toBytes(StreamId.of(1L)), BytesSerializer.toBytes(TopicId.of("orders"))));
             long deadline = System.nanoTime() + DEFERRED_RETRY_BUDGET.toNanos();
             var result = fetch
-                    ? router.fetchRequest(payload, topic, 1, deadline, router.startCall())
+                    ? router.fetchRequest(payload, topic, 1, deadline, router.startCall(), null)
                     : router.partitionRequest(
                             CommandCode.Messages.POLL_DEFERRED.getValue(), payload, Optional.empty(), deadline);
             assertThat(timers.delaysMillis.get(0))
@@ -1696,7 +1696,7 @@ class PollRouterTest {
         }
     }
 
-    private static ByteBuf pollPayload() {
+    static ByteBuf pollPayload() {
         // The router keys routes by the bytes before the poll parameters and reads nothing else.
         return Unpooled.buffer()
                 .writeByte(1)
@@ -1738,7 +1738,7 @@ class PollRouterTest {
         }
     }
 
-    private static void shutdown(PollRouter router, EventLoop timers, IoEventLoopGroup group) throws Exception {
+    static void shutdown(PollRouter router, EventLoop timers, IoEventLoopGroup group) throws Exception {
         router.clearSession().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         timers.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
         group.shutdownGracefully(0, 1, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
@@ -1762,7 +1762,7 @@ class PollRouterTest {
     }
 
     /** Holds every timer back, so the test fires a poll timeout at the instant it needs. */
-    private static final class ManualTimers extends DefaultEventLoop {
+    static final class ManualTimers extends DefaultEventLoop {
         private final List<Runnable> scheduled = new CopyOnWriteArrayList<>();
         private final List<Long> delaysMillis = new CopyOnWriteArrayList<>();
 
@@ -1790,7 +1790,7 @@ class PollRouterTest {
     }
 
     /** Never dials: the router only reaches what the subclasses override. */
-    private abstract static class OfflineConnection extends AsyncTcpConnection {
+    abstract static class OfflineConnection extends AsyncTcpConnection {
         // The node that the roster read on this connection names as metadata primary.
         int metadataLeaderPort = PRIMARY_PORT + 1;
 
@@ -1824,7 +1824,7 @@ class PollRouterTest {
         }
     }
 
-    private static final class Coordinator extends OfflineConnection {
+    static final class Coordinator extends OfflineConnection {
         private final EventLoop timers;
         private IggyNotConnectedException rosterFailure;
         private long watermark;
@@ -1908,7 +1908,8 @@ class PollRouterTest {
     }
 
     /** Answers the first poll and leaves every later one in flight until it is closed. */
-    private static final class Primary extends OfflineConnection {
+    static final class Primary extends OfflineConnection {
+        boolean holdAfterFirst = true;
         private final List<PartitionContext> sentContexts = new CopyOnWriteArrayList<>();
         private final List<byte[]> sentFrames = new CopyOnWriteArrayList<>();
         private final CompletableFuture<ByteBuf> unanswered = new CompletableFuture<>();
@@ -1918,7 +1919,6 @@ class PollRouterTest {
         private int routes;
         private CompletableFuture<ByteBuf> binding = CompletableFuture.completedFuture(Unpooled.EMPTY_BUFFER);
         private final AtomicInteger closes = new AtomicInteger();
-        private boolean holdAfterFirst = true;
         private Runnable beforeSend = () -> {};
         // When set, a send waits for its lane on these timers, as a link admits a send before it writes it.
         private EventLoop laneTimers;

@@ -9,7 +9,7 @@ This page covers the server's own metrics. The connectors runtime has a separate
 
 ## Get a token for the scraper
 
-`/metrics` needs a bearer token, like every other read on the HTTP API. Any logged-in user can scrape it and gets the aggregate gauges. The per-topic series need the `read_servers` or `manage_servers` permission. There's no separate monitoring permission. Prometheus can't log in, so create a personal access token and put it in the scrape config:
+`/metrics` needs a bearer token, like every other read on the HTTP API. Any logged-in user can scrape it and gets the aggregate gauges. The per-topic series and the series about the server's disk need the `read_servers` or `manage_servers` permission. There's no separate monitoring permission. Prometheus can't log in, so create a personal access token and put it in the scrape config:
 
 ```bash
 iggy pat create prometheus 90d
@@ -18,6 +18,26 @@ iggy pat create prometheus 90d
 The token is printed once. The Prometheus scrape config is in [`[http.metrics]`](/docs/server/configuration#httpmetrics).
 
 The token can read every metric the server exports. Keep it in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
+
+## Scrape one node of a cluster
+
+`/metrics` describes the node that answers. Behind a load balancer that can be a different node on each scrape, which makes counters appear to reset. Point Prometheus at each node, or, on master (edge builds), name the node in the path:
+
+```bash
+curl -s -H "Authorization: Bearer <token>" http://localhost:3000/cluster/nodes/1/metrics
+```
+
+`GET /cluster/metadata` lists the `replica_id` of each voting node. A learner, which is a node that joined the cluster but doesn't vote yet, is only in `GET /cluster/members`, as `node_id`. That route needs the `manage_servers` permission. A node that gets a request for another one relays it, and the named node checks the token and its permissions again. The path is the same on every node, whatever `http.metrics.endpoint` says.
+
+Relaying needs the same `http.jwt` secrets or `cluster.auth` on every node. With `http.tls`, every node also needs the same HTTP certificate. See [Security](/docs/clustering/security#http-tokens-across-the-cluster).
+
+| Status | Cause |
+| ------ | ----- |
+| 404 | The cluster has no such node, or metrics are off on the named node or on the node that got the request. |
+| 502 | The metrics are over the 64 MiB that a relay carries. Scrape the node itself. |
+| 503 | The `code` in the body names the cause. `node_unreachable`: the node didn't answer within 5 seconds, or its HTTP certificate differs. `relay_unavailable`: the nodes share no key material. `node_refused_credential`: the node doesn't accept the token yet, or its key material differs. `node_mismatch`: the address that the cluster has for the node belongs to another one. |
+
+On master, the [Web UI](/docs/web_ui/start#metrics-page) charts these metrics for one node or for all voting nodes.
 
 ## What's exported
 
@@ -45,6 +65,7 @@ Two series show whether deferred reads, such as the fetches of the SDK readers, 
 |--------|------|----------------|
 | `deferred_poll_inflight_bytes` | gauge | Bytes that the running deferred reads of the shard reserve |
 | `deferred_poll_read_waits_total` | counter | Deferred reads that waited for room in those bytes |
+| `deferred_poll_replica_reads_total` | counter | Rack-local fetches the shard admitted without needing the partition primary |
 
 Direct I/O and object store reads share one cache per shard. The local counters distinguish reads from disk, cache hits and the first use of data fetched ahead. A request can share a disk read with another poll, so requested bytes and device traffic can differ.
 
@@ -101,6 +122,18 @@ In a cluster, each shard counts what it receives as a backup to keep up with its
 | `partition_duplicate_prepare_bytes_received_total` | counter | Bytes of those duplicate prepares, by `delivery` |
 | `partition_state_transfer_bytes_received_total` | counter | Bytes of partition state transfer that the shard received, which replaces repair when the ops a backup lacks are no longer in the log |
 
+On nodes participating in geo topics, each shard exports consumer-position publishing and commit metrics:
+
+| Metric | Type | What it counts |
+|--------|------|----------------|
+| `geo_positions_stored_total` | counter | Positions objects stored in this node's object store |
+| `geo_positions_store_failures_total` | counter | Positions object puts that the store refused or that failed |
+| `geo_positions_commits_confirmed_total` | counter | Explicit offset stores on geo and shadow partitions that received a successful reply (normally after reaching the bucket, or without an upload if the group disappeared or a shadow topic detached) |
+| `geo_positions_commits_uncertain_total` | counter | Held offset stores answered with `TransientNotCommitted` (57) after timing out or losing leadership |
+| `geo_positions_commits_refused_total` | counter | Offset stores answered with `TooManyConsumerOffsets` (3024) because the partition's fixed 4,096-per-kind geo position table had no room, including slot-reservation refusals before a reply is held |
+| `geo_positions_resume_waiting` | gauge | `1` while polls and offset reads on the shard wait for geo peers' positions after startup |
+| `geo_positions_crowded_wait_timeouts_total` | counter | Times a crowded geo partition stopped waiting for missing peer views after `positions_resume_timeout` and folded unknown holders anyway |
+
 ## Diagnose a busy replica
 
 Compare rates over the same interval on each shard. A node average can hide a single shard whose queue is growing.
@@ -114,7 +147,9 @@ Compare rates over the same interval on each shard. A node average can hide a si
   `partition_transfer_refusals_total` counts transient peer refusals and local rejections of stale offers. Hard peer failures are excluded. Compare the pull and install log times for the same `namespace_raw` with `partition_io_wait_depth`.
 - **Slow writes.** Compare publish latency with `pump_tick_lateness_seconds` and `pump_tick_duration_seconds`. The first measures how late the pump starts a tick relative to its scheduled deadline. The second measures the time spent running the tick before the timer is armed again.
 - **Disk writes after producers stop.** Ending a session can require a replicated retirement operation. Compare `partition_wal_prepares_total`, `partition_wal_checkpoint_starts_total` by trigger, `partition_wal_checkpoints_total` and `partition_retention_removals_total` with disk activity.
-  `partition_retention_removals_total` counts logical segment removals from both retention and client `DeleteSegments` requests, even if file cleanup fails. It includes local copies whose messages remain readable from long-term storage. Check the logs for unlink errors and use filesystem and device measurements to attribute bytes.
+  `partition_retention_removals_total` counts logical segment removals from both retention and client `DeleteSegments` requests. It can advance before file cleanup completes.
+  If an unlink or directory sync fails, retention retries the outstanding work. While retention is cleaning up retired history, `topic_messages` and `topic_size_bytes` continue to include the segment until all its files are gone and the directory sync succeeds, even if its log is already gone.
+  Removing a local copy whose messages remain readable from long-term storage does not remove those messages from the topic gauges. Check the logs for cleanup errors and use filesystem and device measurements to attribute bytes.
 
 For slow elections, enable debug logging for `iggy.shard.failover`. Compare `expired_tick` and `admitted_tick` for each local vote. With `priority=true`, a peer requested a view change early, so the replica prioritized its vote once its own heartbeat expired.
 
@@ -122,7 +157,7 @@ While votes wait, each shard reports the two hold counts, `partition_io_wait_dep
 
 For slow restarts, set `RUST_LOG=info,iggy.recovery=trace`. The disk load reports time spent opening consensus files and reading the WAL, loading the checkpoint and segments, opening persistence and finishing the copy.
 
-For a restarted voter in a replicated partition, match `namespace_raw` across the disk load, first recovery probe and the info entry that records when the replica binds its view. The `awaited` bitmask identifies members that still owe a reply by their index in the partition's replica set.
+For a restarted voter in a replicated partition, match `namespace_raw` across the disk load, first recovery probe and the info entry that records when the replica binds its view. The `awaited` bitmask identifies members that still owe a reply by their index in the partition's replica set. The `targets` bitmask identifies the members that the probe goes to. It also includes members that answered before a lost voter was retired and are asked again.
 
 To follow redistribution, enable debug logging for `iggy.placement` for planner decisions and the number of moves in flight. At trace level, match the placement ID to each move's `operation_id`, then follow its `namespace_raw` through handover and source release. Limit tracing to a diagnostic run on large clusters. Each active move can generate many events.
 

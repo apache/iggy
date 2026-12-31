@@ -21,7 +21,8 @@ use iggy_binary_protocol::Operation;
 use iggy_common::IggyError;
 use metadata::impls::recovery::RecoveryError;
 use partitions::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, StoreViewRequest,
+    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, SkippedOffsets,
+    StoreViewRequest,
 };
 use server_common::log::LogError;
 use server_common::sharding::IggyNamespace;
@@ -1077,14 +1078,10 @@ pub enum ServerError {
         #[source]
         source: iggy_object_store::ObjectStoreError,
     },
-    /// The object store took a create-only put over an existing object, so it
-    /// ignores the conditional creates that uploads need.
+    /// The store failed the startup probe for conditional object operations.
     #[error(
-        "tiered storage cannot start: the object store ignores a conditional put under \
-         {key:?} ({source}), and uploads and partition manifests rely on both conditions. Point tiered_storage.backend ({backend}) and \
-         tiered_storage.endpoint at a store that refuses a create over an existing object \
-         and a replace of an object whose etag changed: If-None-Match and If-Match on s3, \
-         ifGenerationMatch on gcs"
+        "tiered storage cannot start: the conditional object-store probe under {key:?} failed: \
+         {source}. Check tiered_storage.backend ({backend}) and tiered_storage.endpoint"
     )]
     TieredStorageConditionalWrites {
         /// The key of the store identity object.
@@ -1298,15 +1295,50 @@ pub(crate) enum RefusalReason {
     ChainLost(PartitionRecoveryRefusal),
     #[error("the chain rebuild could not read local anchors")]
     ChainAnchors(#[source] Box<ServerError>),
-    #[error("the required remote objects were not inspected")]
-    StoreUnverified,
-    #[error("the chain rebuild could not read the store")]
-    StoreRead(#[source] iggy_object_store::ObjectStoreError),
-    #[error("the store could not verify the segment at offset {start}: {error}")]
-    SegmentUnread { start: u64, error: String },
+    /// The store that a rebuild of the missing chain reads was not
+    /// inspected. A rebuilt chain serves from the first offset retention
+    /// kept or later, so a stored consumer skips at least `skipped`.
+    #[error("the required remote objects were not inspected{}", EarliestSkip(*.skipped))]
+    StoreUnverified { skipped: Option<SkippedOffsets> },
+    /// As [`Self::StoreUnverified`], after a listing or a read of the store
+    /// failed.
+    #[error("the chain rebuild could not read the store{}", EarliestSkip(*.skipped))]
+    StoreRead {
+        #[source]
+        source: iggy_object_store::ObjectStoreError,
+        skipped: Option<SkippedOffsets>,
+    },
+    /// As [`Self::StoreUnverified`], after the store did not answer for a
+    /// segment that the rebuild needs.
+    #[error(
+        "the store could not verify the segment at offset {start}: {error}{}",
+        EarliestSkip(*.skipped)
+    )]
+    SegmentUnread {
+        start: u64,
+        error: String,
+        skipped: Option<SkippedOffsets>,
+    },
     /// A remote segment differs from what the filesystem store holds.
     #[error(transparent)]
     RemoteSegment(partitions::inspection::RemoteMismatch),
+}
+
+/// What a stored consumer skips at least once boot rebuilds a chain that
+/// preflight could not verify, as the refusals of such a rebuild end.
+struct EarliestSkip(Option<SkippedOffsets>);
+
+impl fmt::Display for EarliestSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(skipped) = self.0 else {
+            return Ok(());
+        };
+        write!(
+            f,
+            ", and a rebuilt chain serves from {} on at the earliest: {skipped}",
+            skipped.resume
+        )
+    }
 }
 
 impl RefusalReason {

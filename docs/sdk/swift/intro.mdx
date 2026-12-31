@@ -105,14 +105,47 @@ The shutdown leaves the group of each topic, also when the loop ends with an err
 
 Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `createConsumerGroupIfNotExists` decides about the one on the topic in this cluster.
 
-`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones. Pass the `origin` of a `GeoReadError` to `seek(origin:partitionID:to:)` to move a stopped partition. It is `nil` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
+`commit` stores the checkpoint in the topic that handed it over. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones.
+
+Pass the `origin` of a `GeoReadError` to `seek(origin:partitionID:to:)` to move a stopped partition. It is `nil` when the search for shadow topics fails. When it reads the topic in this cluster, the consumer refuses a topic that is not a geo topic and a shadow stream. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
 ## Options, metadata and recovery
 
 Creation and updates use `StreamCreateOptions`, `TopicCreateOptions`, `StreamUpdateOptions`, `TopicUpdateOptions` and `UserUpdateOptions`. `EncryptionKey` accepts exactly 32 bytes. The server must have a wrapping key configured. Only fingerprints return in resource details.
 
+`ClientConfiguration(clientRack: "eu-west-1a")`, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty rack is refused, by the connection string, and with `invalidConfiguration` when the client connects.
+
 `getMetadataChanges` exposes the metadata log. `sendRawRequest(code:payload:replica:)` targets a replica for supported non-replicated commands. See [Metadata changes](/docs/sdk/metadata-changes).
 
-SDK 0.2.0 reports `transientNotCommitted` when the outcome of a replicated write is unknown. Check the server state before retrying. This version does not retain the write for replay. The development branch adds `operationUncertain` and `resolveOperation` for retained writes.
+SDK 0.2.0 reports `transientNotCommitted` when the outcome of a replicated write is unknown. Check the server state before retrying. This version does not retain the write for replay.
+
+### Changes on the development branch
+
+Cluster sends use the partition primary. If a reply is lost, use `resolveOperation` with the ID from `operationUncertain` to replay the same request.
+
+Balanced and keyed sends cache the topic's partition count for 30 seconds and refresh
+expired entries in the background. If a topic is recreated and the partition count,
+availability or history changes while the write is still safe to retry, the client
+invalidates the cache and picks a partition again once. A second count mismatch fails
+with `transientNotAccepted` (`"the partition count changed during routing"`). Because
+recreating a topic with a different partition count can move a `messagesKey` to another
+partition, per-key ordering does not span a recreation.
+
+If the server rejects the credentials during automatic sign-in, `connect()` closes the connection and throws. Sign in explicitly with `login()` to resume. After a refusal with automatic reconnection off, call `connect()` to reconnect without signing in, then `login()`. Temporary refusals follow the retry policy.
+
+A direct producer splits a batch when its timestamps span more than `UInt32.max` microseconds. A background producer rejects the entire batch with `invalidMessageTimestampDelta`. An invalid partition key raises `invalidKeyValueLength`. Both errors reach the caller before the batch enters the queue.
+
+Under `.onRead`, a seek to `.next` restores the stored offset when the server counted messages the caller did not receive. Reading resumes after the last delivered message or at the original start if none arrived. A start at zero clears the stored offset.
+
+If the reader finds before the write that another group member advanced the stored offset, a seek to `.next` resumes after that offset. The reader first returns the messages that the server stored for it before that progress. If the reader finds this during a seek to another position, the seek throws `consumerGroupPartitionNotOwned` and moves nothing.
+
+`IggyConsumer.shutdown()` waits for running handlers within `offsetDrainTimeout`. Under `.processing`,
+a handler must return successfully before the final flush for its message to count. A handler that calls
+shutdown from the handler task or tasks it creates (not detached tasks) does not wait for itself, so its
+message can replay. Once the drain ends, `commit` and `mark` fail with `invalidCommand`.
+`IggyGeoConsumer.shutdown()` bounds its wait for an in-flight `next()` hand-over and its log consumer
+drains within a shared `offsetDrainTimeout`.
+
+For a consumer group, an explicit `commit` under both `.manual` and `.auto` throws `consumerGroupPartitionNotOwned` if another group member already advanced the partition's stored offset. It throws the same error if a new session starts during the commit. The caller can then commit the checkpoint again.
 
 If a committing read loses its reply, `fetchProgressUncertain` carries an operation ID. Affected progress calls fail with `partitionLaneBlocked` until `abandonOperation` releases them. Abandonment does not undo a committed offset. A `ReadError` can stop a partition until `seek` selects a new position.

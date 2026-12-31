@@ -25,7 +25,7 @@
 )]
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,11 +33,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::oneshot;
 use iggy_object_store::{
-    CopySource, ErrorClass, FsStore, ListRequest, ObjectStoreError, PutBody, PutMode, PutOptions,
-    TierScope,
+    CopySource, ErrorClass, FsStore, GeoLog, KeyLayout, ListRequest, ObjectStoreError,
+    PositionsKey, PositionsObject, PutBody, PutMode, PutOptions, TierScope,
 };
 use message_bus::IggyMessageBus;
 use metadata::AppliedFrontier;
+use partitions::{ExecutorObjects, ExecutorTopicObjects, PositionsPut, TopicObjects};
 
 use super::test_store::TestStore;
 use super::*;
@@ -404,6 +405,58 @@ async fn given_uploads_at_their_cap_when_a_fresh_upload_comes_should_start_it_at
     assert!(upload.await.is_ok() && waiting_upload.await.is_ok() && next_fresh.await.is_ok());
 }
 
+/// A round puts the positions of every log it stores at once, on a shard
+/// whose producers wait for their fresh uploads meanwhile.
+#[compio::test]
+async fn given_position_puts_at_their_cap_when_a_fresh_upload_comes_should_start_it_at_once() {
+    let provider = TestStore::default();
+    provider.hangs.set(true);
+    let service = TierService::new(provider, bus(), &single_slots());
+    let objects = ExecutorTopicObjects::new(service.clone(), KeyLayout::new("iggy").unwrap());
+    let scope = TierScope::new();
+    let puts: Vec<_> = (1..=2)
+        .map(|topic_id| {
+            let key = PositionsKey {
+                log: GeoLog {
+                    origin: "dc-a".to_owned(),
+                    stream_id: 1,
+                    topic_id,
+                    created_revision: 1,
+                },
+                replica: 0,
+            };
+            let object = PositionsObject {
+                key,
+                published_at: 0,
+                partitions: BTreeMap::new(),
+                forgotten: BTreeMap::new(),
+            };
+            let put = PositionsPut::new(object, None).unwrap();
+            objects.put_positions(put, scope.token())
+        })
+        .collect();
+    until(|| service.store().provider().puts.get() == 1).await;
+    settle().await;
+    let started = Rc::new(RefCell::new(Vec::new()));
+
+    let (open_fresh, fresh) = gated(
+        &service,
+        request(TierJobClass::FreshUpload, &scope),
+        "fresh",
+        &started,
+    );
+
+    until(|| started.borrow().len() == 1).await;
+    open_fresh.send(()).unwrap();
+    assert_eq!(fresh.await, Ok("fresh"));
+    assert_eq!(service.store().provider().puts.get(), 1);
+    assert_eq!(service.load(TierJobClass::PositionsUpload).queued, 1);
+    scope.cancel();
+    for put in puts {
+        assert!(matches!(put.await, Err(TierJobCancelled)));
+    }
+}
+
 /// A copy inside the store holds no byte of the node and waits on the store
 /// alone, and a geo peer's merges bring them in bursts.
 #[compio::test]
@@ -477,6 +530,154 @@ async fn given_a_waiting_upload_when_housekeeping_comes_should_hold_it_until_not
         open.send(()).unwrap();
     }
     assert!(waiting_upload.await.is_ok() && sweep.await.is_ok() && delete.await.is_ok());
+}
+
+#[compio::test]
+async fn given_uploads_waiting_when_confirming_an_eviction_should_check_both_objects_in_one_slot() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (_first, _running) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "running",
+        &started,
+    );
+    let (_second, _waiting) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "waiting",
+        &started,
+    );
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+
+    let objects = ExecutorObjects::new(service.clone());
+    let heads = partitions::RemoteObjects::eviction_heads(
+        &objects,
+        "segment/log",
+        "segment/index",
+        12,
+        scope.token(),
+    );
+    assert_eq!(service.load(TierJobClass::Delete).running, 1);
+    assert_eq!(service.load(TierJobClass::Delete).queued, 0);
+    let (log, index) = compio::time::timeout(Duration::from_secs(1), heads)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((log.size, index.size), (12, 24));
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+}
+
+#[compio::test]
+async fn given_uploads_and_a_busy_scan_when_rechecking_segment_versions_should_read_metadata() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    for (key, size) in [("segment/log", 12), ("segment/index", 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let (_upload, _running_upload) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "upload",
+        &started,
+    );
+    let (_waiting, _queued_upload) = gated(
+        &service,
+        request(TierJobClass::Upload, &scope),
+        "waiting",
+        &started,
+    );
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+    let (_hold, _running) = gated(
+        &service,
+        request(TierJobClass::SegmentVerification, &scope),
+        "verifying a filesystem log",
+        &started,
+    );
+    until(|| started.borrow().contains(&"verifying a filesystem log")).await;
+    let objects = ExecutorObjects::new(service.clone());
+    let (log, index) = compio::time::timeout(
+        Duration::from_secs(1),
+        partitions::RemoteObjects::replacement_heads(
+            &objects,
+            "segment/log",
+            "segment/index",
+            scope.token(),
+        ),
+    )
+    .await
+    .expect("metadata recheck must not wait for a full log verification")
+    .unwrap();
+    assert_eq!((log.size, index.size), (12, 24));
+    assert_eq!(service.load(TierJobClass::SegmentVerification).running, 1);
+    assert_eq!(service.load(TierJobClass::Upload).queued, 1);
+}
+
+#[compio::test]
+async fn given_a_store_log_with_an_intact_header_but_bad_body_when_confirming_eviction_should_refuse()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let service = TierService::new(FsStore::new(directory.path()), bus(), &single_slots());
+    let log_key = "segment/log";
+    let index_key = "segment/index";
+    let log_size = 2 * 1024 * 1024 + 1;
+    for (key, size) in [(log_key, log_size), (index_key, 24)] {
+        service
+            .store()
+            .put(
+                key,
+                PutBody::from_bytes(vec![1; size]),
+                &PutOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let scope = TierScope::new();
+    let objects = ExecutorObjects::new(service.clone());
+    let confirmed = || {
+        partitions::RemoteObjects::eviction_heads(
+            &objects,
+            log_key,
+            index_key,
+            log_size as u64,
+            scope.token(),
+        )
+    };
+    let expected = confirmed().await.unwrap().0;
+
+    let path = directory.path().join(log_key);
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let unchecked = service.store().head(log_key).await.unwrap();
+    assert_eq!(unchecked.crc32c, expected.crc32c);
+    assert_eq!(unchecked.etag, expected.etag);
+    assert!(matches!(
+        confirmed().await,
+        Err(ObjectStoreError::Malformed(_))
+    ));
 }
 
 #[compio::test]

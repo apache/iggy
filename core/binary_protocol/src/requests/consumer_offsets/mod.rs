@@ -28,10 +28,14 @@ pub mod store_consumer_offset;
 pub use delete_consumer_offset::DeleteConsumerOffsetRequest;
 pub use get_consumer_offset::GetConsumerOffsetRequest;
 pub use get_geo_positions::GetGeoPositionsRequest;
-pub use store_consumer_offset::StoreConsumerOffsetRequest;
+pub use store_consumer_offset::{StoreConsumerOffsetRequest, StoreLinkOffsetRequest};
 
 /// Server projection appends this immutable owner token to replicated offset bodies.
 pub const PREPARED_OWNER_GENERATION_SIZE: usize = size_of::<u64>();
+/// Revision 28 replicas prefix offset prepares with a byte outside the three valid consumer kinds.
+pub const PREPARED_OFFSET_TAG: u8 = 0xff;
+/// Bytes added to the client request for the replica tag and owner generation.
+pub const PREPARED_OFFSET_OVERHEAD: usize = PREPARED_OWNER_GENERATION_SIZE + 1;
 
 /// Split a partition-log body from its owner generation without accepting a truncated token.
 ///
@@ -46,7 +50,11 @@ pub fn split_prepared_offset(body: &[u8]) -> Result<(&[u8], u64), crate::WireErr
             need: PREPARED_OWNER_GENERATION_SIZE,
             have: body.len(),
         })?;
-    Ok((&body[..offset], crate::codec::read_u64_le(body, offset)?))
+    let payload = &body[..offset];
+    let request = payload
+        .strip_prefix(&[PREPARED_OFFSET_TAG])
+        .unwrap_or(payload);
+    Ok((request, crate::codec::read_u64_le(body, offset)?))
 }
 
 #[cfg(test)]
@@ -62,6 +70,11 @@ mod tests {
         let generation = [8, 7, 6, 5, 4, 3, 2, 1];
         let mut prepared = vec![0xA1, 0xA2, 0xA3];
         prepared.extend_from_slice(&generation);
+        assert_eq!(
+            split_prepared_offset(&prepared),
+            Ok((&[0xA1, 0xA2, 0xA3][..], 0x0102_0304_0506_0708))
+        );
+        prepared.insert(0, PREPARED_OFFSET_TAG);
         assert_eq!(
             split_prepared_offset(&prepared),
             Ok((&[0xA1, 0xA2, 0xA3][..], 0x0102_0304_0506_0708))

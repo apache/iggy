@@ -542,7 +542,10 @@ mod tests {
     use super::*;
     use crate::change_log::{ChangeLogCapacities, MetadataChangeLog};
     use crate::stm::StateHandler;
-    use crate::stm::consumer_group::JoinConsumerGroupRequest;
+    use crate::stm::consumer_group::{
+        CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest,
+        JoinConsumerGroupRequest,
+    };
     use crate::stm::stream::StreamsInner;
     use crate::stm::user::UsersInner;
     use iggy_binary_protocol::primitives::metadata_changes::{WireStreamKey, WireTopicKey};
@@ -849,10 +852,13 @@ mod tests {
     }
 
     fn create_group(streams: &mut StreamsInner, stream_id: u32, topic_id: u32, name: &str) {
-        let request = CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(stream_id),
-            topic_id: WireIdentifier::numeric(topic_id),
-            name: WireName::new(name).expect("name"),
+        let request = ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                topic_id: WireIdentifier::numeric(topic_id),
+                name: WireName::new(name).expect("name"),
+            },
+            created_revision: None,
         };
         assert_eq!(
             StateHandler::apply(&request, streams, IggyTimestamp::now()).code,

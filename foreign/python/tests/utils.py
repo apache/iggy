@@ -377,3 +377,104 @@ def stream_records(
         for record in records
         if getattr(record.change, "stream_id", None) == stream_id
     ]
+
+
+class HoldableTcpRelay:
+    """In-process TCP relay that can hold server replies on demand."""
+
+    def __init__(self) -> None:
+        self._release = asyncio.Event()
+        self._release.set()
+        self._reply_held = asyncio.Event()
+        self._hold_predicate: Callable[[], Awaitable[bool]] | None = None
+        self._server: asyncio.Server | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
+        self.address: str = ""
+
+    async def __aenter__(self) -> "HoldableTcpRelay":
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        self.address = f"127.0.0.1:{port}"
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        self.release_replies()
+        for writer in list(self._writers):
+            writer.close()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    def hold_replies(self) -> None:
+        """Hold every server-to-client reply until `release_replies()`."""
+        self._hold_predicate = None
+        self._reply_held.clear()
+        self._release.clear()
+
+    def hold_replies_when(self, predicate: Callable[[], Awaitable[bool]]) -> None:
+        """Hold server replies as soon as `predicate()` returns True."""
+        self._reply_held.clear()
+        self._release.set()
+        self._hold_predicate = predicate
+
+    def release_replies(self) -> None:
+        """Release any held server-to-client replies."""
+        self._hold_predicate = None
+        self._release.set()
+
+    async def wait_until_reply_held(self, timeout: float = 10.0) -> None:
+        """Wait until at least one server reply chunk is held."""
+        await asyncio.wait_for(self._reply_held.wait(), timeout=timeout)
+
+    async def connect_client(self) -> IggyClient:
+        """Connect a root client through this relay."""
+        client = IggyClient(self.address)
+        await client.connect()
+        await wait_for_ping(client)
+        await client.login_user("iggy", "iggy")
+        return client
+
+    async def _accept(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> None:
+        host, port = get_server_config()
+        server_reader, server_writer = await asyncio.open_connection(host, port)
+        self._writers.add(client_writer)
+        self._writers.add(server_writer)
+
+        async def pump(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+            *,
+            holdable: bool,
+        ) -> None:
+            try:
+                while data := await reader.read(65536):
+                    if holdable:
+                        predicate = self._hold_predicate
+                        if predicate is not None and await predicate():
+                            self._hold_predicate = None
+                            self._release.clear()
+                        if not self._release.is_set():
+                            self._reply_held.set()
+                            await self._release.wait()
+                    writer.write(data)
+                    await writer.drain()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                pass
+            finally:
+                writer.close()
+
+        for task in (
+            asyncio.create_task(pump(client_reader, server_writer, holdable=False)),
+            asyncio.create_task(pump(server_reader, client_writer, holdable=True)),
+        ):
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)

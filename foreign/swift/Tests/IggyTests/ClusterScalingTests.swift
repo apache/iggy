@@ -29,8 +29,9 @@ struct ClusterScalingTests {
         #expect(ProtocolVersion.minimum.routeCommand == .getPartitionRoute)
         #expect(ProtocolVersion.placement.routeCommand == .getPartitionEpochRoute)
         #expect(ProtocolVersion(major: 0, minor: 12, patch: 6).negotiated == .migration)
-        #expect(ProtocolVersion(major: 0, minor: 12, patch: 7).negotiated == .current)
+        #expect(ProtocolVersion(major: 0, minor: 12, patch: 7).negotiated == .supervisedMigration)
         #expect(ProtocolVersion(major: 0, minor: 12, patch: 8).negotiated == .current)
+        #expect(ProtocolVersion(major: 0, minor: 12, patch: 9).negotiated == .current)
         #expect(ProtocolVersion.releaseActivation.negotiated == .releaseActivation)
         let bind = try Requests.bindSession(
             clientID: 1, session: 100, metadataWatermark: 120, bindSecret: [UInt8](repeating: 0x5a, count: Requests.bindSecretSize),

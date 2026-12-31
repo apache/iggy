@@ -17,15 +17,15 @@
 
 use crate::{
     ClientState, Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration,
-    PartitionContext, Partitioning,
+    PartitionContext, Partitioning, PartitioningKind,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::{
-    DELETE_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE,
-    SYNC_CONSUMER_GROUP_CODE,
+    DELETE_CONSUMER_OFFSET_CODE, POLL_MESSAGES_CODE, SEND_MESSAGES_CODE,
+    STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::requests::messages::{FetchMessagesRequest, PollMessagesRequest};
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
@@ -46,6 +46,7 @@ pub const BINARY_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 tokio::task_local! {
     static OPERATION_DEADLINE: Instant;
     static OPERATION_LINEAGE: Option<BinaryOperationLineage>;
+    static TRANSIENT_RETRIES_OFF: ();
 }
 
 /// The caller sign-in shared by every request of one public operation.
@@ -172,6 +173,21 @@ pub fn binary_deadline_in_force() -> Option<Instant> {
     OPERATION_DEADLINE.try_with(|deadline| *deadline).ok()
 }
 
+/// Runs `future` without the retries of a request that the server refused for a transient reason.
+/// The caller gets the first such refusal, instead of the last one at the deadline.
+#[doc(hidden)]
+pub fn without_transient_retries<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    TRANSIENT_RETRIES_OFF.scope((), future)
+}
+
+/// Whether the caller runs in a [`without_transient_retries`] scope. A task that the caller spawns
+/// runs outside that scope.
+#[doc(hidden)]
+#[must_use]
+pub fn transient_retries_off() -> bool {
+    TRANSIENT_RETRIES_OFF.try_with(|()| ()).is_ok()
+}
+
 /// A connection that carries binary protocol commands, such as TCP, QUIC or
 /// WebSocket. The binary clients send every command through it.
 #[async_trait]
@@ -228,6 +244,22 @@ pub trait BinaryTransport {
         payload: Bytes,
         context: PartitionContext,
     ) -> Result<Bytes, IggyError>;
+
+    /// The payload always names a partition. Return a definitive history refusal to the caller
+    /// that computed it so it can select again with the current partition count.
+    #[doc(hidden)]
+    async fn send_messages_with_response(
+        &self,
+        payload: Bytes,
+        _partitioning: PartitioningKind,
+    ) -> Result<Bytes, IggyError>
+    where
+        Self: Sync,
+    {
+        self.send_raw_with_context(SEND_MESSAGES_CODE, payload, PartitionContext::default())
+            .await
+    }
+
     /// Send a non-replicated command `code` with an encoded `payload` to the
     /// replica `replica_id` and return its raw reply body.
     ///
@@ -283,6 +315,27 @@ pub trait BinaryTransport {
         RoutedCount::Unknown
     }
 
+    /// Whether this client names a rack, so a balanced send prefers the partitions whose primary
+    /// is in it. A client without a rack skips [`Self::balanced_partitions`], which would only
+    /// allocate a future and an empty list to spread over every partition.
+    #[doc(hidden)]
+    fn prefers_rack(&self) -> bool {
+        false
+    }
+
+    /// The partitions of a topic of `partitions_count` that a balanced send spreads over, in id
+    /// order, or none to spread over every partition. A client with a rack prefers the
+    /// partitions whose primary is in its rack.
+    #[doc(hidden)]
+    async fn balanced_partitions(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _partitions_count: u32,
+    ) -> std::sync::Arc<[u32]> {
+        std::sync::Arc::from([])
+    }
+
     /// The partition count of the topic after a lookup of the route of `partition_id`, unless
     /// the cached one is usable.
     #[doc(hidden)]
@@ -293,6 +346,17 @@ pub trait BinaryTransport {
         _partition_id: u32,
     ) -> Result<u32, IggyError> {
         Err(IggyError::FeatureUnavailable)
+    }
+
+    /// Lets a binary transport invalidate stale cached route counts for other spellings of
+    /// `details` after reading fresh topic details.
+    #[doc(hidden)]
+    fn observe_topic_partition_count(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _details: &crate::TopicDetails,
+    ) {
     }
 
     /// Route a poll with bounded server wait and response size.
@@ -409,6 +473,13 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         self.set_state(ClientState::Connected).await;
         self.publish_event(DiagnosticEvent::SignedOut).await;
         Ok(())
+    }
+
+    /// Whether an automatic sign-in is owed on an unbound, non-shutdown client so logout can
+    /// cancel it locally without failing the authenticated-state check first.
+    #[doc(hidden)]
+    fn has_owed_sign_in(&self) -> bool {
+        false
     }
 
     /// Establish a connection for explicit credentials before capturing the
