@@ -2075,11 +2075,14 @@ handshake_grace = "10 s"
 # interval, a store with a Quorum ack, on a topic that publishes its positions
 # through the bucket, is answered only once this node's bucket holds its
 # position. A store with NoAck, or on a geo_link topic, does not wait for the
-# bucket. Before a consumer resumes in another datacenter, wait until that
-# datacenter has adopted the stored offset. A consumer that resumes sooner can
-# read messages again.
+# bucket.
 # A store that waits and finds no put running is stored at once, and the
 # stores that arrive during a put or within the interval share the next one.
+# One put can therefore answer several stores of the same consumer and
+# partition, and it holds only the latest of their offsets, so a peer cannot
+# adopt the earlier ones from it. Before a consumer resumes in another
+# datacenter, wait until that datacenter has adopted the latest stored offset. A
+# consumer that resumes sooner can read messages again.
 # Each put rewrites the node's whole object of the log. "disabled" answers
 # every store at the local commit and leaves it to positions_publish_interval.
 # Up to 1 s.

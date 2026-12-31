@@ -65,7 +65,7 @@ pub enum ClusterAction {
     ///  iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090
     #[clap(verbatim_doc_comment, visible_alias = "a")]
     Admit(ClusterAdmitArgs),
-    /// Request to cancel a cluster operation that has not taken effect yet
+    /// Request to cancel a cluster operation
     ///
     /// A cancelled admission loses its grant. A cancelled evacuation,
     /// redistribution or replacement starts no more moves, the moves it
