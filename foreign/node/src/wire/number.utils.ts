@@ -136,12 +136,13 @@ export const writeUInt32LE = (b: Buffer, v: number, offset = 0, name = 'value'):
  * Converts a 32-bit unsigned integer to a 4-byte Buffer in little-endian format.
  *
  * @param v - Unsigned integer value (0 to 4,294,967,295)
+ * @param name - Field name included in the error message
  * @returns Buffer containing the value in little-endian byte order
  * @throws RangeError if `v` is not an integer between 0 and `MAX_U32`
  */
-export const uint32ToBuf = (v: number) => {
+export const uint32ToBuf = (v: number, name = 'value') => {
   const b = Buffer.allocUnsafe(4);
-  writeUInt32LE(b, v);
+  writeUInt32LE(b, v, 0, name);
   return b;
 }
 

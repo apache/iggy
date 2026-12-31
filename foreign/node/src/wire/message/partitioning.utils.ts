@@ -125,7 +125,7 @@ export const serializePartitioningValue = (part: Partitioning): Buffer => {
   const { kind, value } = part;
   switch (kind) {
     case PartitionKind.Balanced: return Buffer.alloc(0);
-    case PartitionKind.PartitionId: return uint32ToBuf(value);
+    case PartitionKind.PartitionId: return uint32ToBuf(value, 'partitionId');
     case PartitionKind.MessageKey: return serializeMessageKey(value);
   }
 };

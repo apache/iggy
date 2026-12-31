@@ -122,6 +122,10 @@ describe("uint32 validation helpers", () => {
         () => uint32ToBuf(v),
         { name: "RangeError", message: `value must be an integer between 0 and ${MAX_U32}` },
       );
+      assert.throws(
+        () => uint32ToBuf(v, "field"),
+        { name: "RangeError", message: `field must be an integer between 0 and ${MAX_U32}` },
+      );
     });
   }
 });

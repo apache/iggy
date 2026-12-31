@@ -918,6 +918,22 @@ describe('partition reader', () => {
     assert.equal(connections, 0, 'a refused retry interval reached the client');
   });
 
+  it('refuses a numeric identifier that is not a u32 before it connects', async () => {
+    let connections = 0;
+    const getClient = async () => {
+      connections += 1;
+      return new FakeTopic().client();
+    };
+    const request: PartitionReaderRequest = { streamId: 1, topicId: 2, consumer, partitions: [1], options: { maxWait: 100 } };
+    const group = { kind: ConsumerKind.Group, id: 1.5 };
+    for (const bad of [{ streamId: 1.5 }, { topicId: Number.NaN }, { consumer: { ...consumer, id: -1 } },
+      { partitions: [1, 1.5] }, { partitions: [2 ** 32] }, { consumer: group, partitions: undefined }]) {
+      await assert.rejects(PartitionReader.open(getClient, { ...request, ...bad }),
+        (error: { errorCode: number }) => error.errorCode === INVALID_COMMAND, `${JSON.stringify(bad)} opened a reader`);
+    }
+    assert.equal(connections, 0, 'a refused identifier reached the client');
+  });
+
   it('keeps on-read demand and drains a busy primary while two empty primaries wait', async () => {
     const count = 2;
     const maxBytes = 512;

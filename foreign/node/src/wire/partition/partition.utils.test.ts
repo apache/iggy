@@ -28,6 +28,10 @@ describe('serializePartitionParams', () => {
     );
   });
 
+  it('names the partition count that is not an integer', () => {
+    assert.throws(() => serializePartitionParams(1, 1, 1.5), /partitionCount must be an integer/);
+  });
+
   it('throw on partition count < 1', () => {
     assert.throws(
       () => serializePartitionParams(2, 1, 0),

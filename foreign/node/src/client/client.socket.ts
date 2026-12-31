@@ -410,7 +410,7 @@ export class CommandResponseStream extends EventEmitter {
     try {
       await this.ready(command, lineage, deadline, signal);
       const topic = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]);
-      const groups = await this.primaryGroups(command, topic, partitions.map(uint32ToBuf), deadline, signal, lineage);
+      const groups = await this.primaryGroups(command, topic, partitions.map((partitionId) => uint32ToBuf(partitionId, 'partitionId')), deadline, signal, lineage);
       return groups.flatMap((group) => Array.from(
         { length: Math.ceil(group.length / MAX_PARTITIONS_PER_REQUEST) },
         (_, index) => group.slice(index * MAX_PARTITIONS_PER_REQUEST, (index + 1) * MAX_PARTITIONS_PER_REQUEST)

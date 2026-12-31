@@ -881,7 +881,7 @@ export const openGeoConsumerGroup = (getClient: ClientProvider) =>
     // Every reader takes this copy, so a later change of the caller reaches none.
     const copy = { ...request, start: structuredClone(request.start), options: structuredClone(request.options) };
     const { name, streamId, topicId, start, options } = copy;
-    // The serializer writes NaN as 0 and drops a fraction, which would name another stream or topic.
+    // The serializer throws a RangeError for these, so the check here gives ResponseError 3 instead.
     for (const id of [streamId, topicId])
       if (typeof id === 'number' && !(Number.isInteger(id) && id >= 0 && id <= MAX_NUMERIC_ID))
         throw responseError(0, INVALID_COMMAND, `a numeric identifier must be an integer of 0 to ${MAX_NUMERIC_ID}, not ${id}`);

@@ -28,7 +28,7 @@ export const serializeSegmentsParams = (
 
   const streamIdentifier = serializeIdentifier(streamId);
   const topicIdentifier = serializeIdentifier(topicId);
-  const bPartitionId = uint32ToBuf(partitionId);
+  const bPartitionId = uint32ToBuf(partitionId, 'partitionId');
   const bSegmentsCount = uint32ToBuf(segmentsCount);
 
   return Buffer.concat([
