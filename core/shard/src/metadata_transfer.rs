@@ -426,6 +426,7 @@ where
                                 offer: ServedOffer::Metadata(offer),
                                 idle_ticks: 0,
                                 fully_served: false,
+                                pulled: false,
                             },
                         );
                 }

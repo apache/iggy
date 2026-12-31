@@ -168,6 +168,27 @@ where
         false
     }
 
+    /// Forget the offer of `group` that `requester` holds, when it asks again
+    /// under another `nonce` before it pulled a chunk of it. Such an offer
+    /// holds no payload. A requester that cannot stage its copy, for lack of
+    /// disk space, asks again every retry interval, and counted as a holder
+    /// its offer would keep the slot from every group queued for one.
+    pub(super) fn drop_unpulled_partition_offer(
+        &self,
+        group: u64,
+        requester: TransferPeer,
+        nonce: u128,
+    ) {
+        let mut offers = self.state_transfer_offers.borrow_mut();
+        if offers.get(&(group, requester)).is_some_and(|served| {
+            served.nonce != nonce
+                && !served.pulled
+                && matches!(served.offer, ServedOffer::Partition(_))
+        }) {
+            let _: Option<ServedStateTransfer> = offers.remove(&(group, requester));
+        }
+    }
+
     /// Serve one partition `RequestStateTransfer`: build (or re-serve) this
     /// group's offer and answer with the descriptor.
     pub(super) async fn on_partition_request_state_transfer(
@@ -275,6 +296,7 @@ where
         });
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
+        self.drop_unpulled_partition_offer(header.group, requester, header.nonce);
         // First-wins per (requester, nonce), exactly as the metadata arm: a
         // stall retry reuses the nonce, and rebuilding under it could hand
         // the receiver chunks from a different offer than the manifest it
@@ -408,6 +430,7 @@ where
                             offer: ServedOffer::Partition(Rc::clone(&offer)),
                             idle_ticks: 0,
                             fully_served: false,
+                            pulled: false,
                         },
                     );
                 Some(offer)
@@ -796,6 +819,7 @@ where
             );
         }
         served.idle_ticks = 0;
+        served.pulled = true;
         let total_size = size_of::<StateChunkHeader>() + payload.len();
         let mut chunk = Message::<StateChunkHeader>::new(total_size);
         chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(payload);

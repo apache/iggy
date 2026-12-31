@@ -16,11 +16,14 @@
 // under the License.
 
 //! The lifetime of a served partition offer: what the donor keeps while a
-//! lagging node pulls it.
+//! lagging node pulls it, and what a receiver that cannot use its offer
+//! leaves to the other groups of the donor.
 
 use iggy_common::MIN_TOPIC_SEGMENT_SIZE;
 
 use super::*;
+use crate::cluster::partition_primary_routing::partition_route;
+use crate::cluster::register_forwarding::connect_without_login;
 
 /// Cap on the sealed segments of the retained topic: 48 segments of
 /// [`MIN_TOPIC_SEGMENT_SIZE`], so the cleaner removes a segment while node 2
@@ -49,6 +52,22 @@ const RESTART_MARKER: &str =
 /// takes one that the pull still needs, which restarts it once. Every later
 /// pass takes segments that the pull holds already.
 const RETENTION_RESTARTS_MAX: usize = 1;
+/// The served-payload budget of one sealed segment at the 1 GiB ceiling plus
+/// the bus cap: each donor shard admits one group at a time.
+const ONE_TRANSFER_SLOT: &str = "1088 MiB";
+/// Larger than any disk, so the node that gets it cannot stage a pull.
+const UNREACHABLE_RESERVE: &str = "1 PiB";
+/// Logged by a receiver that accepted an offer and cannot stage it.
+const STAGING_REFUSED_MARKER: &str = "The partition transfer awaits staging capacity on this node.";
+/// Partitions of the slot spec: two led by each node.
+const SLOT_PARTITIONS: u32 = 6;
+/// The node that lags on the second group of node 0 in the slot spec.
+const WAITING_NODE: usize = 1;
+/// Below one offer lifetime at the shipped `repair_retry_interval`, the
+/// earliest that a slot held by a renewed offer frees once the renewals move
+/// elsewhere. A transfer of the waiting group takes about a second on a free
+/// slot.
+const SLOT_BUDGET: Duration = Duration::from_secs(8);
 
 /// The donor's segment cleaner removes the oldest sealed segments of the
 /// retained topic on most passes while node 2 pulls its copy. The pull takes
@@ -91,6 +110,88 @@ async fn given_retention_during_a_pull_when_the_donor_removes_segments_should_in
         harness.node(0).stdout_occurrences(SERVING_MARKER),
         harness.node(LAGGING_NODE).stdout_occurrences(REARM_MARKER),
     );
+}
+
+/// Node 0 serves one group at a time. Node 2 lags on one group that node 0
+/// leads and has no room to stage it, then node 1 lags on another group that
+/// node 0 leads. The offer that node 2 renews without pulling a byte must not
+/// keep the slot from node 1.
+///
+/// The primary rebalancer gives node 1 a group once it is back, and may take
+/// the held group from node 0. Its offer there still holds the slot for one
+/// offer lifetime, past [`SLOT_BUDGET`].
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_a_receiver_without_staging_room_when_another_group_waits_on_its_donor_should_install_the_waiting_group()
+ {
+    let mut harness = offers_cluster(&[(
+        "partition.transfer_served_cache_bytes_max",
+        ONE_TRANSFER_SLOT,
+    )]);
+    harness.start().await.expect("start the cluster");
+    let client = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a root client to the node");
+    client
+        .create_stream(STREAM_NAME, &StreamCreateOptions::default())
+        .await
+        .expect("create stream");
+    client
+        .create_topic(
+            &Identifier::named(STREAM_NAME).expect("stream identifier"),
+            TOPIC_NAME,
+            &TopicCreateOptions {
+                partitions_count: Some(SLOT_PARTITIONS),
+                message_expiry: Some(IggyExpiry::NeverExpire),
+                messages_required_to_save: Some(1),
+                durability: Durability::Persisted,
+                consumer_offset_durability: Durability::Persisted,
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .expect("create the topic");
+    let [held, waiting] = partitions_led_by_node_zero(&harness).await;
+    produce_to(&client, held, ISOLATED_SENDS).await;
+    produce_to(&client, waiting, ISOLATED_SENDS).await;
+    sleep(Duration::from_secs(1)).await;
+
+    harness.stop_node(LAGGING_NODE).expect("stop node 2");
+    produce_to(&client, held, MESSAGES_COUNT).await;
+    let reserve = resolve_config_paths(&HashMap::from([(
+        "node.free_space_reserve".to_owned(),
+        UNREACHABLE_RESERVE.to_owned(),
+    )]))
+    .expect("valid server config path");
+    for (name, value) in reserve {
+        harness.node_mut(LAGGING_NODE).add_env(name, value);
+    }
+    harness.restart_node(LAGGING_NODE).expect("restart node 2");
+    await_marker(&harness, LAGGING_NODE, STAGING_REFUSED_MARKER).await;
+
+    harness.stop_node(WAITING_NODE).expect("stop node 1");
+    produce_to(&client, waiting, MESSAGES_COUNT).await;
+    harness.restart_node(WAITING_NODE).expect("restart node 1");
+    await_marker(&harness, WAITING_NODE, CONVERSION_MARKER).await;
+
+    let deadline = Instant::now() + SLOT_BUDGET;
+    while harness
+        .node(WAITING_NODE)
+        .stdout_occurrences(INSTALL_MARKER)
+        == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "node 1 never installed partition {waiting} within {SLOT_BUDGET:?}: node 0 kept \
+             its one slot for partition {held}, whose offer node 2 renewed {} time(s) without \
+             room to stage it",
+            harness
+                .node(LAGGING_NODE)
+                .stdout_occurrences(STAGING_REFUSED_MARKER),
+        );
+        sleep(MARKER_POLL).await;
+    }
 }
 
 /// Node 2 lags past the evicted ring of the retained topic while a bulky
@@ -151,6 +252,43 @@ fn offers_cluster(overrides: &[(&str, &str)]) -> TestHarness {
         .cluster_nodes(3)
         .build()
         .expect("build the harness")
+}
+
+/// Two partitions of the topic whose primary is node 0.
+async fn partitions_led_by_node_zero(harness: &TestHarness) -> [u32; 2] {
+    let client =
+        connect_without_login(harness.node(0).tcp_addr().expect("node 0 serves tcp")).await;
+    client
+        .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
+        .await
+        .expect("sign in");
+    let stream = Identifier::named(STREAM_NAME).expect("stream identifier");
+    let topic = Identifier::named(TOPIC_NAME).expect("topic identifier");
+    let mut led = Vec::new();
+    for partition_id in 0..SLOT_PARTITIONS {
+        let route = partition_route(&client, &stream, &topic, partition_id).await;
+        if route.primary_replica == 0 {
+            led.push(partition_id);
+        }
+    }
+    led.try_into()
+        .unwrap_or_else(|led| panic!("node 0 must lead two partitions, it leads {led:?}"))
+}
+
+async fn produce_to(client: &IggyClient, partition_id: u32, count: u32) {
+    for sequence in 0..count {
+        let mut messages =
+            vec![IggyMessage::from_str(&format!("message-{sequence}")).expect("message")];
+        client
+            .send_messages(
+                &Identifier::named(STREAM_NAME).expect("stream identifier"),
+                &Identifier::named(TOPIC_NAME).expect("topic identifier"),
+                &Partitioning::partition_id(partition_id),
+                &mut messages,
+            )
+            .await
+            .expect("send message");
+    }
 }
 
 /// Sends one [`BULKY_PAYLOAD_LEN`] message per [`BULKY_WRITE_INTERVAL`] from

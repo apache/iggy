@@ -2526,6 +2526,9 @@ struct ServedStateTransfer {
     /// chunk, while releasing the snapshot copy an order of magnitude sooner
     /// than waiting out the abandoned-transfer timeout.
     fully_served: bool,
+    /// Set once a partition offer served a chunk. An offer that served none
+    /// holds no payload, so a new request of its requester keeps no slot.
+    pulled: bool,
 }
 
 /// One `StateTransferTarget` descriptor: the offer if there is one, plus what

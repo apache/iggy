@@ -737,6 +737,7 @@ async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_onl
                 offer: crate::ServedOffer::Partition(Rc::new(offer)),
                 idle_ticks: 0,
                 fully_served: false,
+                pulled: true,
             },
         );
         owner
@@ -1100,6 +1101,7 @@ async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_
             offer: crate::ServedOffer::Partition(Rc::new(offer)),
             idle_ticks: 0,
             fully_served: false,
+            pulled: true,
         }
     };
     let offer_key = (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER));
