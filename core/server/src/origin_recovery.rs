@@ -269,6 +269,7 @@ impl OriginRecoveryError {
         matches!(
             self,
             Self::OtherOrigin { .. }
+                | Self::UnlinkedPullers { .. }
                 | Self::UndecodableTopic { .. }
                 | Self::Manifest { .. }
                 | Self::Plan { .. }
@@ -276,6 +277,8 @@ impl OriginRecoveryError {
                 | Self::RecoveredByAnother(_)
                 | Self::InvalidRecord
                 | Self::Unrestorable(_)
+                | Self::PinnedTopicGone(_)
+                | Self::PinnedObjectGone { .. }
         )
     }
 }
