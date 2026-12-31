@@ -28,6 +28,10 @@
 //!
 //! Each relay also counts the frames that cross it, so a test can measure the
 //! peer traffic of a cluster.
+//!
+//! A directed link can hold every byte for a one-way delay before it passes
+//! it on, so one node hears another late while the other way stays prompt.
+//! The bytes of each connection keep their order.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
@@ -41,7 +45,8 @@ use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE, MAX_RECORD_REPLY
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Builder;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
 use crate::harness::error::TestBinaryError;
@@ -134,6 +139,11 @@ struct LinkState {
     sent: TrafficCounter,
     /// Frames from the peer back to the dialer.
     received: TrafficCounter,
+    /// How long each byte from the dialer to the peer waits, in microseconds.
+    sent_delay_micros: AtomicU64,
+    /// How long each byte from the peer back to the dialer waits, in
+    /// microseconds.
+    received_delay_micros: AtomicU64,
 }
 
 /// The frames of one direction of a link.
@@ -338,6 +348,36 @@ impl PeerRelays {
         Ok(())
     }
 
+    /// Holds every byte that node `from` sends to node `to` for `one_way`
+    /// before it passes it on, on the links that either node dialed. Live
+    /// connections take it from their next byte on. A zero delay passes the
+    /// bytes on at once again.
+    pub(crate) fn delay(
+        &self,
+        from: usize,
+        to: usize,
+        one_way: Duration,
+    ) -> Result<(), TestBinaryError> {
+        let link = |dialer: usize, peer: usize| {
+            self.links
+                .iter()
+                .find(|link| link.from == dialer && link.to == peer)
+                .ok_or(TestBinaryError::MissingServer)
+        };
+        let (dialed, accepted) = (link(from, to)?, link(to, from)?);
+        let micros = u64::try_from(one_way.as_micros()).unwrap_or(u64::MAX);
+        dialed
+            .state
+            .sent_delay_micros
+            .store(micros, Ordering::Relaxed);
+        accepted
+            .state
+            .received_delay_micros
+            .store(micros, Ordering::Relaxed);
+        info!(from, to, ?one_way, "delayed the peer link");
+        Ok(())
+    }
+
     fn set_node_links(&self, node: usize, cut: bool) -> Result<(), TestBinaryError> {
         if node >= self.node_count {
             return Err(TestBinaryError::MissingServer);
@@ -423,14 +463,16 @@ async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<Lin
                 &mut peer_write,
                 &state.sent,
                 PREAMBLE_LEN,
-                state.filter.as_ref()
+                state.filter.as_ref(),
+                &state.sent_delay_micros,
             ),
             copy_counted(
                 &mut peer_read,
                 &mut dialer_write,
                 &state.received,
                 0,
-                state.filter.as_ref()
+                state.filter.as_ref(),
+                &state.received_delay_micros,
             ),
         )
     };
@@ -442,29 +484,109 @@ async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<Lin
 }
 
 /// Copies `reader` to `writer` until the end of `reader`, and counts each
-/// frame after the first `skip` bytes.
+/// frame after the first `skip` bytes. Each byte waits for the delay in
+/// `delay_micros` when it was read.
 async fn copy_counted<R, W>(
     reader: &mut R,
     writer: &mut W,
     counter: &TrafficCounter,
     skip: usize,
     filter: Option<&PeerFrameFilter>,
+    delay_micros: &AtomicU64,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let line = DelayLine {
+        sender,
+        delay_micros,
+    };
+    tokio::try_join!(
+        read_counted(reader, line, counter, skip, filter),
+        write_delayed(writer, receiver),
+    )?;
+    Ok(())
+}
+
+/// Bytes read from one side of a connection, the time they may reach the
+/// other side, and, without a delay, whom to tell once they did.
+type DelayedBytes = (Instant, Vec<u8>, Option<oneshot::Sender<()>>);
+
+/// Hands what one side of a connection sends to the task that writes it to
+/// the other side.
+struct DelayLine<'a> {
+    sender: mpsc::UnboundedSender<DelayedBytes>,
+    delay_micros: &'a AtomicU64,
+}
+
+impl DelayLine<'_> {
+    /// Passes `bytes` on after the current delay. Without a delay it waits
+    /// until they are written, so a side that stops reading holds the other
+    /// back as a direct connection does.
+    async fn pass(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let delay = Duration::from_micros(self.delay_micros.load(Ordering::Relaxed));
+        let (written, ack) = if delay.is_zero() {
+            let (written, ack) = oneshot::channel();
+            (Some(written), Some(ack))
+        } else {
+            (None, None)
+        };
+        self.sender
+            .send((Instant::now() + delay, bytes, written))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        if let Some(ack) = ack {
+            ack.await
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes what the delay line passes on, each piece once it is due and in
+/// the order it was read, and closes `writer` after the last one.
+async fn write_delayed<W>(
+    writer: &mut W,
+    mut receiver: mpsc::UnboundedReceiver<DelayedBytes>,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some((due, bytes, written)) = receiver.recv().await {
+        sleep_until(due).await;
+        writer.write_all(&bytes).await?;
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
+    }
+    writer.shutdown().await
+}
+
+/// Reads `reader` to its end and passes it to `line`, counting each frame
+/// after the first `skip` bytes and leaving out the frames that `filter`
+/// drops.
+async fn read_counted<R>(
+    reader: &mut R,
+    line: DelayLine<'_>,
+    counter: &TrafficCounter,
+    skip: usize,
+    filter: Option<&PeerFrameFilter>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     if let Some(filter) = filter {
         let mut preamble = [0; PREAMBLE_LEN];
-        reader.read_exact(&mut preamble[..skip]).await?;
-        writer.write_all(&preamble[..skip]).await?;
+        if skip > 0 {
+            reader.read_exact(&mut preamble[..skip]).await?;
+            line.pass(preamble[..skip].to_vec()).await?;
+        }
         let mut frame = vec![0; HEADER_SIZE];
         loop {
             match reader.read_exact(&mut frame[..HEADER_SIZE]).await {
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    return writer.shutdown().await;
-                }
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error),
             }
             let at = std::mem::offset_of!(GenericHeader, size);
@@ -483,7 +605,8 @@ where
                     frame[std::mem::offset_of!(GenericHeader, command)],
                     size as u64,
                 );
-                writer.write_all(&frame).await?;
+                line.pass(std::mem::replace(&mut frame, vec![0; HEADER_SIZE]))
+                    .await?;
             }
         }
     }
@@ -492,10 +615,10 @@ where
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
-            return writer.shutdown().await;
+            return Ok(());
         }
         frames.feed(&buffer[..read], counter);
-        writer.write_all(&buffer[..read]).await?;
+        line.pass(buffer[..read].to_vec()).await?;
     }
 }
 
@@ -506,7 +629,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::timeout;
+    use tokio::time::{Instant, timeout};
 
     use super::{FrameCounter, PREAMBLE_LEN, PeerRelays, TrafficCounter};
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
@@ -648,6 +771,53 @@ mod tests {
         echo_round_trip(&mut redialed, b"link up").await;
 
         assert!(relays.drop_connection(0, 2).is_err());
+    }
+
+    #[tokio::test]
+    async fn given_a_delayed_link_when_bytes_cross_it_should_hold_only_that_direction_in_order() {
+        const ONE_WAY: Duration = Duration::from_millis(300);
+        let echo = echo_server().await;
+        let relays =
+            PeerRelays::bind(LOOPBACK, &[echo, echo, echo], None).expect("bind the relays");
+        let mut dialed = connect(&relays, 0, 1).await;
+        let mut accepted = connect(&relays, 1, 0).await;
+        let mut other = connect(&relays, 0, 2).await;
+        relays
+            .delay(0, 1, ONE_WAY)
+            .expect("delay the link from node 0 to node 1");
+
+        let started = Instant::now();
+        for piece in [b"first".as_slice(), b"second", b"third"] {
+            dialed.write_all(piece).await.expect("write a piece");
+        }
+        let mut echoed = [0; 16];
+        timeout(PROMPTLY, dialed.read_exact(&mut echoed))
+            .await
+            .expect("read within the timeout")
+            .expect("read the echo");
+        assert_eq!(&echoed, b"firstsecondthird");
+        assert!(started.elapsed() >= ONE_WAY);
+
+        let started = Instant::now();
+        echo_round_trip(&mut accepted, b"from node 1").await;
+        assert!(
+            started.elapsed() >= ONE_WAY,
+            "the echo goes from node 0 to node 1"
+        );
+
+        let started = Instant::now();
+        echo_round_trip(&mut other, b"another link").await;
+        assert!(started.elapsed() < ONE_WAY);
+
+        relays
+            .delay(0, 1, Duration::ZERO)
+            .expect("remove the delay");
+        let started = Instant::now();
+        echo_round_trip(&mut dialed, b"prompt again").await;
+        assert!(started.elapsed() < ONE_WAY);
+
+        assert!(relays.delay(0, 0, ONE_WAY).is_err());
+        assert!(relays.delay(0, 3, ONE_WAY).is_err());
     }
 
     #[tokio::test]

@@ -838,6 +838,26 @@ impl TestHarness {
         self.peer_relays()?.drop_connection(from, to)
     }
 
+    /// Hold every byte that node `from` sends to node `to` over their replica
+    /// links for `one_way` before it arrives. The other direction stays
+    /// prompt, and the bytes of each connection keep their order. Live
+    /// connections take the delay from their next byte on, and a zero delay
+    /// delivers at once again. Needs [`TestHarnessBuilder::peer_relays`].
+    ///
+    /// # Errors
+    ///
+    /// [`TestBinaryError::InvalidState`] without peer relays, and
+    /// [`TestBinaryError::MissingServer`] when no link runs between `from`
+    /// and `to`.
+    pub fn delay_peer_link(
+        &self,
+        from: usize,
+        to: usize,
+        one_way: Duration,
+    ) -> Result<(), TestBinaryError> {
+        self.peer_relays()?.delay(from, to, one_way)
+    }
+
     /// The frames that crossed every replica link from node `from` to node
     /// `to` since the cluster started. Needs [`TestHarnessBuilder::peer_relays`].
     ///
