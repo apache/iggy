@@ -23,7 +23,7 @@
 
 #include "iggy.hpp"
 #ifdef IGGY_CPP_TEST_UTIL
-#include "send_staging_test.hpp"
+#    include "send_staging_test.hpp"
 #endif
 
 namespace iggy {
