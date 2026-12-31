@@ -109,6 +109,7 @@ pub use transports::tls::TlsServerCredentials;
 
 pub use compio::runtime::JoinHandle;
 use configs::server::ServerConfig;
+pub use iggy_binary_protocol::consensus::AUTO_COMMIT_CLIENT_ID;
 use iggy_binary_protocol::{Command, GenericHeader, ReplyHeader};
 use iggy_common::StorageIncarnation;
 use prometheus_client::metrics::gauge::Gauge;
@@ -861,6 +862,15 @@ pub trait MessageBus {
     /// result of the next send.
     fn replica_is_up(&self, _replica: u8) -> bool {
         true
+    }
+
+    /// The connection to `replica` that frames flow over now, as a number
+    /// that changes each time frames stop flowing to it. A reply that answers
+    /// a frame sent over another connection may come from a life of the peer
+    /// that is gone. `None` while [`Self::replica_is_up`] is false. The
+    /// default suits a bus that keeps one connection to each peer.
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.replica_is_up(replica).then_some(0)
     }
 
     /// Local disk identity for release activation over authenticated replica links.
@@ -2063,6 +2073,10 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
         (**self).replica_is_up(replica)
     }
 
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        (**self).replica_link_epoch(replica)
+    }
+
     fn release_activation_disk(&self) -> Option<StorageIncarnation> {
         (**self).release_activation_disk()
     }
@@ -2192,6 +2206,15 @@ impl MessageBus for IggyMessageBus {
         self.owner_table.is_up(replica)
     }
 
+    /// The epoch of the bundle of `replica`. A bundle that goes down takes the
+    /// next epoch, and its links are placed in it once they come back. The
+    /// claim is read before the up flag, so a teardown in between reads as
+    /// down or as the epoch before it, never as a later one.
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        let claim = self.owner_table.claim(replica, METADATA_LINK)?;
+        self.owner_table.is_up(replica).then_some(claim.epoch)
+    }
+
     fn release_activation_disk(&self) -> Option<StorageIncarnation> {
         let _auth = self.replica_handshake_ctx()?.auth.as_ref()?;
         self.owner_table.local_activation_disk.get().copied()
@@ -2244,16 +2267,6 @@ pub const fn client_id_owning_shard(client_id: u128) -> u16 {
 /// Server-originated operations have no session or cached receipt. Wire
 /// validation rejects this id, so no external client can claim it.
 pub const RESERVED_CLIENT_ID: u128 = 0;
-
-/// Reserved client id stamped on server-generated auto-commit
-/// `StoreConsumerOffset` ops (a poll's `auto_commit` replicated for failover).
-///
-/// Never belongs to a live connection: `mint_client_id` puts the shard in the
-/// top 16 bits and no real shard is `u16::MAX`, so `u128::MAX` is
-/// unreachable. The commit path recognises it and skips the (unwaited) reply,
-/// keeping an unrequested frame off a real client's lockstep stream. Nonzero,
-/// so it still satisfies the wire header's `client != 0` validation.
-pub const AUTO_COMMIT_CLIENT_ID: u128 = u128::MAX;
 
 /// Internal clients cannot collide with minted ids, whose shard is below `u16::MAX`.
 const SERVER_INTERNAL_CLIENT_HIGH: u128 = u128::MAX << u64::BITS;
@@ -2595,6 +2608,7 @@ mod tests {
         let bus = ProvidedMethodsBus;
         assert!(bus.replica_is_up(0));
         assert!(bus.replica_is_up(u8::MAX));
+        assert_eq!(bus.replica_link_epoch(0), Some(0));
         assert_eq!(bus.retired_nodes(), 0);
     }
 
@@ -3240,6 +3254,30 @@ mod tests {
                 ..ReplicaLinkMetrics::default()
             }
         );
+    }
+
+    /// A reply that answers a frame sent over a bundle that went down may come
+    /// from a life of the peer that is gone, so the epoch that a sender reads
+    /// for its frames changes with each teardown and reads as none while the
+    /// bundle is down.
+    #[test]
+    fn given_a_bundle_that_comes_back_when_its_link_epoch_is_read_should_name_the_new_epoch() {
+        const PEER: u8 = 1;
+        let bus = bus_with_layout(0, 4, 2);
+        let _requests = capture_close_requests(&bus);
+        assert_eq!(bus.replica_link_epoch(PEER), None);
+        for epoch in 0..2 {
+            assert!(bus.owner_table().try_claim(link(PEER, 0, epoch), 1));
+            assert!(bus.owner_table().try_claim(link(PEER, 1, epoch), 2));
+            bus.refresh_replica_bundle(PEER);
+            assert_eq!(bus.replica_link_epoch(PEER), Some(epoch));
+
+            for (index, owner) in [(1, 2), (0, 1)] {
+                assert!(bus.owner_table().release(link(PEER, index, epoch), owner));
+                bus.replica_link_closed(link(PEER, index, epoch));
+                assert_eq!(bus.replica_link_epoch(PEER), None);
+            }
+        }
     }
 
     /// The owner closes a link only while it holds the link in the epoch of

@@ -101,7 +101,7 @@ pub use traits::binary_transport::BinaryTransport;
 pub use traits::binary_transport::{
     BINARY_OPERATION_TIMEOUT, BinaryOperationLineage, IdleRoute, RoutedCount,
     binary_deadline_in_force, binary_operation_deadline, binary_operation_lineage,
-    with_binary_deadline, with_binary_lineage,
+    transient_retries_off, with_binary_deadline, with_binary_lineage, without_transient_retries,
 };
 pub use traits::binary_transport::{VsrSessionControl, VsrSessionSealed, decode_session_binding};
 pub use traits::client::Client;
@@ -122,7 +122,8 @@ pub use traits::validatable::Validatable;
 #[doc(hidden)]
 pub use traits::{
     BinarySendPartitioning, SendTransforms, fetch_binary_messages, look_up_partition_count,
-    select_counted_partition, select_send_partition, send_binary_messages,
+    preferred_send_partitions, select_counted_partition, select_send_partition,
+    send_binary_messages,
 };
 pub use traits::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use traits::{decode_send_confirmations, group_cache_key, sync_group_assignment};

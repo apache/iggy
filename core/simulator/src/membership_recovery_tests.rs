@@ -590,12 +590,13 @@ impl MetadataDisk {
 
 fn start_learner(sim: &mut Simulator, client: &SimClient, node: u8) {
     let _admission = admit_and_bind(sim, client, node);
-    let checkpoints = sim.replicas[0]
+    let voter = &sim.replicas[0];
+    let system_root = voter
         .data_dir
         .as_ref()
-        .and_then(|directory| directory.parent())
+        .and_then(|_| voter.system_path.parent())
         .map(Path::to_path_buf);
-    sim.start_replica(1, checkpoints.as_deref(), false);
+    sim.start_replica(1, system_root.as_deref(), false);
     drive_membership(sim, node);
     assert!(
         sim.metadata_consensus(usize::from(node))

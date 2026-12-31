@@ -22,9 +22,8 @@
 # Some Linux x86_64 jobs run on the self-hosted runner that ASF Infra
 # manages, because jobs on the shared GitHub-hosted pool of the ASF often
 # wait half an hour for a runner (INFRA-28560). The Infra runner takes the
-# common checks except License headers and Typos, change detection,
-# finalize_pr, and the Rust and SDK tasks listed in _rust.yml and
-# _test.yml. Everything else stays on GitHub-hosted runners.
+# common checks, change detection, finalize_pr, docs and the Rust and SDK
+# tasks listed in _rust.yml and _test.yml.
 #
 # A pull request from a fork selects GitHub-hosted runners. This is routing,
 # not a security boundary: a fork can edit these files in its pull request,
@@ -32,14 +31,14 @@
 # off the Infra runner. Setting the repository variable ASF_INFRA_RUNNER to
 # false moves every job back to GitHub-hosted runners.
 #
-# The Infra image has Ubuntu 24.04 and no sudo, and it lacks musl-tools and
-# the keyring tools that the Rust test shards install. Its runners share
-# HOME, /tmp, one Docker daemon and one host network. A job stays hosted
-# when it binds a fixed port, tags a shared Docker image, or keeps state in
-# the shared HOME or /tmp (Bazel, Miri, golangci-lint, typos, HawkEye,
-# setup-java). The CI artifact builds stay hosted too: the test archive and
-# the coverage data record paths of the machine that built them, and the
-# Rust cache keys include runner paths.
+# Infra runs Ubuntu 24.04 without sudo. Jobs share HOME, /tmp, a Docker
+# daemon and the host network, so suites that bind fixed ports, reuse
+# image tags or rebuild the same Miri sysroot need separate hosts.
+#
+# Build and run the Rust artifacts on the same hosted image.
+# The nextest archive records the path to libstd and coverage records
+# source paths. Infra runners have different Rust and workspace paths.
+# Only hosted builds can save the Rust cache for fork pull requests.
 
 name: Pre-merge
 on:

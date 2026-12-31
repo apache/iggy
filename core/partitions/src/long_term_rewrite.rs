@@ -50,11 +50,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::future;
-use std::io;
 use std::rc::Rc;
 
 use bytes::Bytes;
-use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
@@ -78,7 +76,7 @@ use crate::poll_plan::DiskFault;
 use crate::remote_segments::{ReadPolicy, RemoteRange, RemoteSegments};
 use crate::rewrite_share::{RewriteBudget, RewriteShare};
 use crate::segment_chain::{HashSource, SegmentHasher, SegmentRecord};
-use crate::segment_upload::{LogPut, UploadError, memory_body, store_segment};
+use crate::segment_upload::{IndexKeyKind, LogPut, UploadError, memory_body, store_segment};
 use crate::state_machine::CommandKind;
 use crate::state_transfer::ChunkHasher;
 
@@ -364,6 +362,7 @@ impl SegmentRewrite {
                 &record,
                 LogPut {
                     key: key(SegmentObject::Log),
+                    key_kind: IndexKeyKind::StartAndEnd,
                     body: future::ready(Ok(memory_body(&log))),
                     // The one put of a large object that no producer waits for,
                     // where the round trips of an upload in parts pay off.
@@ -563,13 +562,6 @@ impl SegmentIndex {
     pub fn into_bytes(self) -> Vec<u8> {
         self.entries
     }
-}
-
-pub async fn write_file(path: &str, bytes: Vec<u8>) -> io::Result<()> {
-    let mut file = compio::fs::File::create(path).await?;
-    let compio::BufResult(written, _) = file.write_all_at(bytes, 0).await;
-    written?;
-    file.sync_all().await
 }
 
 /// The bytes of a segment as its batches are put back together, and the
@@ -1231,7 +1223,7 @@ mod tests {
             budget: None,
             later_carry: None,
             read: PlacedReadPlan {
-                disk_io: server_common::disk_io::DiskIo::Buffered,
+                local: crate::poll_plan::LocalReads::default(),
                 cache: None,
                 partition_dir: PartitionDirResolution::Resolved(
                     directory.to_string_lossy().into_owned(),

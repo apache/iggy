@@ -178,7 +178,7 @@ export const translateErrorCode = (code: number): string => {
     case '3021': return "Consumer offset for consumer with ID: {0} was not found.";
     case '3022': return "Failed to resolve consumer with ID: {0}";
     case '3023': return "Cannot open consumer offsets file for path: {0}";
-    case '3024': return "Consumer offset limit reached for partition, raise [partition] consumer_offsets_max";
+    case '3024': return "Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind";
     case '3013': return "Partition id space exhausted for this topic";
     case '3014': return "Partition history changed after the request was resolved";
 
@@ -340,10 +340,11 @@ export const translateErrorCode = (code: number): string => {
     case '15058': return "This cluster is closed for import";
     case '15059': return "Migration cannot preserve this cluster's idempotent producer state";
     case '15060': return "Migration attestation does not match the requested operation or challenge";
-    case '15061': return "Export requires supported streams and persisted three-copy topics with at most 1000 partitions";
+    case '15061': return "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit";
     case '15062': return "Import requires an empty destination with no previous migration";
     case '15063': return "Migration receipt or manifest differs from the frozen inventory";
     case '15064': return "Import signature does not verify the prepared destination and grant evidence";
+    case '15065': return "The geo topics of a lost cluster wait for their origin recovery";
 
     default: return 'error';
   }

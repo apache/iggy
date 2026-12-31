@@ -78,6 +78,7 @@ internal sealed class ReaderCluster : IDisposable
     private readonly ConcurrentQueue<(int Node, MockRequest Request)> _heldPolls = new();
     private readonly ConcurrentQueue<(int Node, MockRequest Request)> _heldLookups = new();
     private readonly ConcurrentQueue<(int Node, MockRequest Request)> _heldStores = new();
+    private readonly ConcurrentQueue<(int Node, MockRequest Request)> _heldJoins = new();
     private readonly ConcurrentQueue<(int Node, MockRequest Request)> _heldLogouts = new();
     private uint[] _assignment = [];
     private ulong _groupGeneration = 1;
@@ -183,15 +184,17 @@ internal sealed class ReaderCluster : IDisposable
     /// <summary>Offset lookups get no reply until <see cref="ReleaseHeldLookupsAsync" />.</summary>
     internal bool HoldLookups { get; set; }
 
-    /// <summary>Offset lookups of this partition get no reply until <see cref="ReleaseHeldLookupsAsync" />.</summary>
-    internal uint? HoldLookupsOf { get; set; }
-
     internal int HeldLookups => _heldLookups.Count;
 
     /// <summary>Offset stores get no reply until <see cref="ReleaseHeldStoresAsync" />, which serves them as they are then.</summary>
     internal bool HoldStores { get; set; }
 
     internal int HeldStores => _heldStores.Count;
+
+    /// <summary>Joins get no reply until <see cref="ReleaseHeldJoinsAsync" />.</summary>
+    internal bool HoldJoins { get; set; }
+
+    internal int HeldJoins => _heldJoins.Count;
 
     /// <summary>Sign-outs get no reply until <see cref="ReleaseHeldLogoutsAsync" />, so the session ended meanwhile.</summary>
     internal bool HoldLogouts { get; set; }
@@ -331,6 +334,15 @@ internal sealed class ReaderCluster : IDisposable
         return ReleaseAsync(_heldStores, int.MaxValue, (_, request) => Store(request));
     }
 
+    internal Task ReleaseHeldJoinsAsync()
+    {
+        return ReleaseAsync(_heldJoins, int.MaxValue, (_, request) =>
+        {
+            MemberForgotten = false;
+            return GroupReply(request);
+        });
+    }
+
     internal Task ReleaseHeldLogoutsAsync()
     {
         return ReleaseAsync(_heldLogouts, int.MaxValue, (_, request) => Answer(request));
@@ -410,6 +422,10 @@ internal sealed class ReaderCluster : IDisposable
                 }
 
                 return Answer(request);
+            case VsrOperation.JoinConsumerGroup when HoldJoins:
+                Interlocked.Increment(ref _joins);
+                _heldJoins.Enqueue((node, request));
+                return null;
             case VsrOperation.JoinConsumerGroup:
                 Interlocked.Increment(ref _joins);
                 if (JoinRefusal is { } refused)
@@ -447,7 +463,7 @@ internal sealed class ReaderCluster : IDisposable
 
                 var primary = (byte)Primary(routed);
                 return RouteReply(request, Context, primary, PartitionsCount, primary);
-            case CommandCodes.GET_CONSUMER_OFFSET_CODE when HoldLookups || HoldLookupsOf == LookedUp(request):
+            case CommandCodes.GET_CONSUMER_OFFSET_CODE when HoldLookups:
                 _heldLookups.Enqueue((node, request));
                 return null;
             case CommandCodes.GET_CONSUMER_OFFSET_CODE:
@@ -517,8 +533,7 @@ internal sealed class ReaderCluster : IDisposable
         }
 
         // The server fences the whole fetch, so the refusal names no target.
-        if (fetch.Targets.Any(target => NotOwned.Contains(target.PartitionId)
-                                        || target.OwnerGeneration != 0 && target.OwnerGeneration != OwnerGeneration))
+        if (fetch.Targets.Any(target => RefusesReadOwner(target.PartitionId, target.OwnerGeneration)))
         {
             return Reply(request.Operation, [], VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED);
         }
@@ -631,7 +646,7 @@ internal sealed class ReaderCluster : IDisposable
             return Reply(request.Operation, [], VsrError.HISTORY_UNAVAILABLE);
         }
 
-        if (request.Context.OwnerGeneration != 0 && request.Context.OwnerGeneration != OwnerGeneration)
+        if (RefusesReadOwner(partition, request.Context.OwnerGeneration))
         {
             return Reply(request.Operation, [], VsrError.CONSUMER_GROUP_PARTITION_NOT_OWNED);
         }
@@ -762,6 +777,11 @@ internal sealed class ReaderCluster : IDisposable
     private static bool RefusesHistory(MockRequest request)
     {
         return request.Context.Incarnation != Served.Incarnation;
+    }
+
+    private bool RefusesReadOwner(uint partition, ulong ownerGeneration)
+    {
+        return NotOwned.Contains(partition) || ownerGeneration != 0 && ownerGeneration != OwnerGeneration;
     }
 
     /// <summary>

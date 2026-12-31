@@ -44,7 +44,7 @@ import { evictionError } from '../wire/vsr/reply.js';
  * @returns TCP socket
  */
 const createTcpSocket = (options: TcpOption): Socket => {
-  return createConnection(options);
+  return createConnection({ noDelay: true, ...options });
 };
 
 /**
@@ -63,7 +63,9 @@ const createTlsSocket = ({ port, ...options }: TlsOption): Socket => {
       tlsOptions.servername === undefined &&
       isIP(tlsOptions.host) === 0)
     tlsOptions.servername = tlsOptions.host;
-  return TLSConnect(port, tlsOptions);
+  const socket = TLSConnect(port, tlsOptions);
+  if (options.noDelay !== false) socket.setNoDelay(true);
+  return socket;
 };
 
 // A missing or unreadable CA file is a configuration error rather than a
@@ -121,9 +123,15 @@ export class IggyConnection extends EventEmitter {
   socket!: Socket;
   connected = false;
   ending = false;
+  received = 0;
+  /** Set when the connection was destroyed before it failed, so that its dial was never announced. */
+  private cancelled = false;
   failure?: unknown;
   readonly closed: Promise<void>;
   private close!: () => void;
+  /** Physical closure is later than logical failure and request cancellation. */
+  readonly socketClosed: Promise<void>;
+  private closeSocket!: () => void;
   private connectPromise?: Promise<this>;
   private readonly decoder: ResponseFrameDecoder;
   private readonly pending = new Map<bigint, Pending>();
@@ -133,11 +141,13 @@ export class IggyConnection extends EventEmitter {
   private writing = false;
   private frameTimer?: NodeJS.Timeout;
   private failed = false;
+  private creatingTransport = false;
 
   constructor(public readonly config: ClientConfig) {
     super();
     this.decoder = new ResponseFrameDecoder(config.maxResponseFrameSize ?? DEFAULT_MAX_RESPONSE_FRAME_SIZE);
     this.closed = new Promise<void>((resolve) => { this.close = resolve; });
+    this.socketClosed = new Promise<void>((resolve) => { this.closeSocket = resolve; });
   }
 
   connect(signal?: AbortSignal): Promise<this> {
@@ -154,12 +164,32 @@ export class IggyConnection extends EventEmitter {
   private async dial(signal?: AbortSignal): Promise<this> {
     try {
       signal?.throwIfAborted();
-      const socket = getTransport(this.config);
+      // Queued first, so that a failure while creating the transport follows it. A microtask
+      // runs before a caller's continuation of the connect() that this dial rejects.
+      queueMicrotask(() => {
+        if (!this.cancelled)
+          this.emit('connecting');
+      });
+      let socket: Socket;
+      this.creatingTransport = true;
+      try {
+        socket = getTransport(this.config);
+      } finally {
+        this.creatingTransport = false;
+      }
       this.socket = socket;
       const ready = this.config.transport === 'TLS' ? 'secureConnect' : 'connect';
       socket.on('data', (data) => this.onData(data));
       socket.on('error', (error) => this.fail(this.connected ? new ConnectionClosedError(error) : error));
-      socket.once('close', () => this.fail(this.failure ?? new ConnectionClosedError()));
+      socket.once('close', () => {
+        this.closeSocket();
+        this.fail(this.failure ?? new ConnectionClosedError());
+      });
+      // A synchronous custom lookup can destroy the connection inside getTransport().
+      if (this.failed) {
+        socket.destroy();
+        throw this.failure;
+      }
       await waitWithin(new Promise<void>((resolve, reject) => {
         const cleanup = () => {
           socket.removeListener(ready, established);
@@ -180,6 +210,7 @@ export class IggyConnection extends EventEmitter {
       return this;
     } catch (error) {
       this.fail(error);
+      if (!this.socket) this.closeSocket();
       throw error;
     }
   }
@@ -189,9 +220,10 @@ export class IggyConnection extends EventEmitter {
     let release: (() => void) | undefined;
     let pending: Pending | undefined;
     try {
-      release = await this.admissions.acquire(deadline, signal);
+      release = this.admissions.tryAcquire(signal) ?? await this.admissions.acquire(deadline, signal);
       signal.throwIfAborted();
-      if (Date.now() >= deadline)
+      const remaining = deadline - Date.now();
+      if (remaining <= 0)
         throw new VsrResponseTimeoutError(0);
       if (!this.connected || this.failed)
         throw this.failure ?? new Error('replica connection is not ready');
@@ -213,7 +245,30 @@ export class IggyConnection extends EventEmitter {
         void this.writeFrames();
       }
       try {
-        return await waitWithin(response, deadline, signal);
+        return await new Promise<LinkAttempt>((complete, fail) => {
+          const left = deadline - Date.now();
+          if (left <= 0) {
+            fail(new VsrResponseTimeoutError(0));
+            return;
+          }
+          let timer: NodeJS.Timeout | undefined;
+          const onAbort = () => {
+            clearTimeout(timer);
+            fail(signal.reason ?? new Error('operation aborted'));
+          };
+          if (left <= 2_147_483_647) {
+            timer = setTimeout(() => {
+              signal.removeEventListener('abort', onAbort);
+              fail(new VsrResponseTimeoutError(left));
+            }, left);
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          void response.then((result) => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+            complete(result);
+          });
+        });
       } catch (error) {
         if (afterSend && pending.started && signal.aborted) {
           // The server answers a cancelled read that commits once: refused when the cancel won, or with what it
@@ -257,15 +312,23 @@ export class IggyConnection extends EventEmitter {
           if (pending.done)
             continue;
           pending.started = true;
-          const written = new Promise<void>((resolve, reject) => {
-            this.socket.write(pending.frame, (error?: Error | null) => error ? reject(new ConnectionClosedError(error)) : resolve());
+          await new Promise<void>((resolve) => {
+            let timedOut = false;
+            let settled = false;
+            const timer = setTimeout(() => {
+              if (settled) return;
+              timedOut = true;
+              this.fail(new VsrResponseTimeoutError(OPERATION_TIMEOUT_MS));
+            }, OPERATION_TIMEOUT_MS);
+            this.socket.write(pending.frame, (error?: Error | null) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (error && !timedOut)
+                this.fail(new ConnectionClosedError(error));
+              resolve();
+            });
           });
-          try {
-            await waitWithin(written, Date.now() + OPERATION_TIMEOUT_MS);
-          } catch (error) {
-            this.fail(error);
-            await written.catch(() => undefined);
-          }
         } finally {
           pending.owner?.release();
         }
@@ -278,9 +341,13 @@ export class IggyConnection extends EventEmitter {
   }
 
   private onData(data: Buffer | string): void {
+    // A listener that ran first can fail the link, and a timer started now would outlive it.
+    if (this.failed) return;
     try {
       if (!Buffer.isBuffer(data))
         throw new ProtocolFrameError('socket returned text instead of binary data');
+      if (data.length > 0)
+        this.received += 1;
       const frames = this.decoder.push(data);
       if (!this.decoder.hasBufferedData) {
         clearTimeout(this.frameTimer);
@@ -342,6 +409,7 @@ export class IggyConnection extends EventEmitter {
     for (const pending of this.writes.splice(0))
       pending.owner?.release();
     this.socket?.destroy();
+    if (!this.socket && !this.creatingTransport) this.closeSocket();
     this.close();
     this.changed.pulse();
     if (this.listenerCount('error') > 0)
@@ -358,6 +426,7 @@ export class IggyConnection extends EventEmitter {
   }
 
   _destroy(): void {
+    this.cancelled ||= !this.failed;
     this.ending = true;
     this.fail(new Error('connection destroyed'));
   }

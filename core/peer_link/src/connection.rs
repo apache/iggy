@@ -17,7 +17,7 @@
 
 use crate::error::{LinkError, SettingsError};
 use crate::fetch::FetchedBatch;
-use crate::session::{Bound, Session};
+use crate::session::{Bound, Registration, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::{ReadHalf, TlsContext, WriteHalf, dial};
 use crate::wire::{ReplyHead, eviction_error, payload_frame, request_frame, stamp_header};
@@ -113,35 +113,65 @@ struct Pending {
 
 impl Connection {
     /// Connects, then registers the session of the link or binds the one it
-    /// already has. The caller bounds the call with its connect timeout.
+    /// already has, within `settings.connect_timeout`. The wait for the
+    /// registration of another connection does not count: that one runs
+    /// within its own timeout, and this node may answer in time.
     pub(crate) async fn open(
         address: SocketAddr,
         tls: Option<&TlsContext>,
         settings: &PeerLinkSettings,
         session: Rc<RefCell<Session>>,
     ) -> Result<Self, LinkError> {
+        let mut deadline = Instant::now() + settings.connect_timeout;
         let host = settings.host_name(address.ip());
-        let (mut read, mut write) = dial(address, tls, host).await.map_err(|error| {
-            debug!(%address, %error, "cannot connect to the peer node");
-            LinkError::Unreachable
-        })?;
+        let (mut read, mut write) = before(deadline, async {
+            dial(address, tls, host).await.map_err(|error| {
+                debug!(%address, %error, "cannot connect to the peer node");
+                LinkError::Unreachable
+            })
+        })
+        .await?;
         let bound = loop {
             let (fence, identity) = {
                 let session = session.borrow();
                 (session.fence(), session.identity())
             };
             let Some(identity) = identity else {
-                break register(&mut read, &mut write, settings, &session).await?;
+                let registration = session.borrow_mut().registration();
+                match registration {
+                    Registration::Run(done) => {
+                        let _running = Registering {
+                            session: &session,
+                            fence,
+                            _done: done,
+                        };
+                        break before(
+                            deadline,
+                            register(&mut read, &mut write, settings, &session),
+                        )
+                        .await?;
+                    }
+                    Registration::Wait(running) => {
+                        let waited = Instant::now();
+                        // Only ever closed, by the end of the registration.
+                        let _: Option<()> = running.recv().await.ok();
+                        deadline += waited.elapsed();
+                        continue;
+                    }
+                }
             };
-            match bind(&mut read, &mut write, &session).await {
+            match before(deadline, bind(&mut read, &mut write, &session)).await {
                 Ok(bound) => {
                     session.borrow_mut().note_bound();
                     break bound;
                 }
-                // The peer no longer knows the session, so the link starts
-                // a new one on this connection.
+                // The peer no longer knows the session, or holds another one
+                // of the client, so the link starts a new one on this
+                // connection.
                 Err(
-                    LinkError::Permission(IggyError::Unauthenticated) | LinkError::NotCommitted,
+                    LinkError::Permission(IggyError::Unauthenticated)
+                    | LinkError::NotCommitted
+                    | LinkError::Rejected(IggyError::InvalidSession(_)),
                 ) => session.borrow_mut().reset(fence, identity.session)?,
                 Err(LinkError::Transient(IggyError::TransientNotAccepted))
                     if session.borrow_mut().note_bind_behind() =>
@@ -223,9 +253,11 @@ impl Connection {
         let shared = &self.shared;
         let request_id =
             request_id.unwrap_or_else(|| shared.session.borrow_mut().next_request_id());
+        // The client and session of this connection's bind, also after the
+        // link started a new session: the peer matches a cancel to them.
         let mut header = RequestHeader::for_request(
             code,
-            shared.session.borrow().client_id(),
+            shared.bound.client_id,
             request_id,
             shared.bound.session,
             &frame[HEADER_SIZE..],
@@ -249,6 +281,33 @@ impl Connection {
             .try_send(Vec::from(frame))
             .map_err(|_| LinkError::ConnectionLost)?;
         answered.await.unwrap_or(Err(LinkError::ConnectionLost))
+    }
+}
+
+/// `step` of opening a connection, which fails as unreachable once
+/// `deadline` passes.
+async fn before<T>(
+    deadline: Instant,
+    step: impl Future<Output = Result<T, LinkError>>,
+) -> Result<T, LinkError> {
+    compio::time::timeout(deadline.saturating_duration_since(Instant::now()), step)
+        .await
+        .unwrap_or(Err(LinkError::Unreachable))
+}
+
+/// The registration of the session that one connection runs at `fence`,
+/// ended when it is dropped, also with the call that ran it.
+struct Registering<'a> {
+    session: &'a RefCell<Session>,
+    fence: u64,
+    _done: async_channel::Sender<()>,
+}
+
+impl Drop for Registering<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.session.borrow_mut().end_registration(self.fence) {
+            warn!(%error, "cannot start a new peer session");
+        }
     }
 }
 
@@ -309,7 +368,7 @@ impl Shared {
         let request_id = session.next_request_id();
         RequestHeader::for_request(
             PING_CODE,
-            session.client_id(),
+            self.bound.client_id,
             request_id,
             self.bound.session,
             &[],

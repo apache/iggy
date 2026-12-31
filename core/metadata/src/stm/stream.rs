@@ -24,8 +24,9 @@ use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_co
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
-    JoinConsumerGroupRequest, LeaveConsumerGroupRequest, RefreshConsumerGroupSessionRequest,
-    RemoveConsumerGroupMemberRequest, RemoveConsumerGroupMembersRequest,
+    CreateConsumerGroupRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
+    RefreshConsumerGroupSessionRequest, RemoveConsumerGroupMemberRequest,
+    RemoveConsumerGroupMembersRequest,
 };
 use crate::stm::id_slab::IdSlab;
 use crate::stm::lifecycle::{
@@ -59,9 +60,7 @@ use iggy_binary_protocol::requests::cluster::{
     BindClusterNodeRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
     WireMovePartition,
 };
-use iggy_binary_protocol::requests::consumer_groups::{
-    CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
-};
+use iggy_binary_protocol::requests::consumer_groups::DeleteConsumerGroupRequest;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
 };
@@ -203,7 +202,7 @@ pub struct Partition {
     pub epoch_view: u32,
     /// The move of this partition in progress, by operation id.
     pub transition: Option<u64>,
-    /// Retention trimmed offset 0 and nothing above it, which
+    /// A truncate removed offset 0 and nothing above it, which
     /// `deleted_up_to_offset` cannot say.
     pub first_offset_deleted: bool,
 }
@@ -251,9 +250,9 @@ impl Partition {
     /// Earliest offset allowed across a migration even when a consumer delays local trimming.
     #[must_use]
     pub const fn migration_start_offset(&self) -> u64 {
-        match self.deleted_up_to_offset {
-            0 => 0,
-            last => last.saturating_add(1),
+        match self.delete_watermark() {
+            None => 0,
+            Some(last) => last.saturating_add(1),
         }
     }
 
@@ -540,7 +539,7 @@ impl CatalogCounts {
         counts
     }
 
-    fn remove_topic(&mut self, topic: &Topic) {
+    const fn remove_topic(&mut self, topic: &Topic) {
         self.topics = self.topics.saturating_sub(1);
         self.consumer_groups = self
             .consumer_groups
@@ -770,6 +769,16 @@ impl Topic {
     #[must_use]
     pub fn shares_one_incarnation(&self) -> bool {
         self.is_geo() || self.shadow.is_some()
+    }
+
+    /// The incarnation under which the peers address every partition of the
+    /// topic, see [`Self::shares_one_incarnation`]. `None` for a topic whose
+    /// partitions carry revisions of their own, and for one without any.
+    #[must_use]
+    pub fn incarnation(&self) -> Option<u64> {
+        self.shares_one_incarnation()
+            .then(|| self.partitions.first().map(|first| first.created_revision))
+            .flatten()
     }
 
     pub(crate) fn rebalance_consumer_groups(&mut self, metadata_op: u64, timestamp: IggyTimestamp) {
@@ -1502,6 +1511,11 @@ define_state! {
         /// `(created_at micros, stream id)` of every stream, so a page in
         /// creation order seeks by key. Never persisted, rebuilt on restore.
         pub(crate) created_index: BTreeSet<(u64, usize)>,
+        /// The first offset each voter reports still holding after local
+        /// retention, by partition incarnation. The metadata primary reads it
+        /// to raise the deletion floor to the prefix every voter dropped. Never
+        /// persisted: voters repeat the report on each retention pass.
+        pub retention_starts: crate::stm::retention_floor::RetentionStarts,
     }
 }
 
@@ -1656,8 +1670,12 @@ pub struct TruncatePartitionRequest {
     pub topic_id: WireIdentifier,
     /// Partition to truncate.
     pub partition_id: u32,
-    /// The new delete watermark.
+    /// The resolved inclusive offset. Unmarked client requests use zero for an empty result.
     pub up_to_offset: u64,
+    /// The owner resolved a client delete to a sealed segment ending at zero.
+    /// Apply requires a history guard and offset zero when set. Older
+    /// journal entries omit this marker and retain their original meaning.
+    pub delete_first_offset: bool,
     /// `created_revision` captured with the offset on its owner. Absent in
     /// unresolved-target rejections and owner-missing no-ops.
     pub expected_history: Option<u64>,
@@ -1670,6 +1688,7 @@ impl WireEncode for TruncatePartitionRequest {
             + 4
             + 8
             + self.expected_history.map_or(0, |_| size_of::<u64>())
+            + usize::from(self.delete_first_offset)
     }
 
     fn encode(&self, buf: &mut BytesMut) {
@@ -1679,6 +1698,9 @@ impl WireEncode for TruncatePartitionRequest {
         buf.put_u64_le(self.up_to_offset);
         if let Some(created_revision) = self.expected_history {
             buf.put_u64_le(created_revision);
+        }
+        if self.delete_first_offset {
+            buf.put_u8(1);
         }
     }
 }
@@ -1692,12 +1714,20 @@ impl WireDecode for TruncatePartitionRequest {
         pos += 4;
         let up_to_offset = read_u64_le(buf, pos)?;
         pos += 8;
-        let expected_history = if pos == buf.len() {
-            None
-        } else {
-            let history = read_u64_le(buf, pos)?;
-            pos += size_of::<u64>();
-            Some(history)
+        // Both suffixes are optional. A one-byte marker alone decodes so
+        // apply can reject an unguarded first-offset request consistently.
+        let (expected_history, delete_first_offset) = match &buf[pos..] {
+            [] => (None, false),
+            [1] => (None, true),
+            history if history.len() == size_of::<u64>() => (Some(read_u64_le(history, 0)?), false),
+            [history @ .., 1] if history.len() == size_of::<u64>() => {
+                (Some(read_u64_le(history, 0)?), true)
+            }
+            _ => {
+                return Err(iggy_binary_protocol::WireError::Validation(
+                    "invalid truncate suffix".into(),
+                ));
+            }
         };
         Ok((
             Self {
@@ -1705,9 +1735,10 @@ impl WireDecode for TruncatePartitionRequest {
                 topic_id,
                 partition_id,
                 up_to_offset,
+                delete_first_offset,
                 expected_history,
             },
-            pos,
+            buf.len(),
         ))
     }
 }
@@ -1719,7 +1750,7 @@ impl StateHandler for TruncatePartitionRequest {
         // target commits as a rejection, so the outcome is recorded against
         // the client's request id (its retry dedups) while surfacing the
         // typed error an empty ack would swallow.
-        let (namespace, created_revision, skips_object_deletes) = {
+        let (namespace, created_revision, skips_object_deletes, floor_advanced) = {
             let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
                 return ApplyReply::err(TruncatePartitionResult::StreamNotFound);
             };
@@ -1750,21 +1781,25 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };
             let committed_partition = &committed_topic.partitions[index];
+            if self.delete_first_offset
+                && (self.up_to_offset != 0 || self.expected_history.is_none())
+            {
+                return ApplyReply::err(iggy_common::IggyError::InvalidCommand.as_code());
+            }
             if self.expected_history.is_some_and(|created_revision| {
                 created_revision != committed_partition.created_revision
             }) {
                 return ApplyReply::err(TruncatePartitionResult::HistoryChanged);
             }
-            let truncated = (
-                IggyNamespace::new(stream_id, topic_id, committed_partition.id),
-                committed_partition.created_revision,
-                skips_object_deletes,
-            );
-            // Monotonic within the resolved history. A client's delete that
-            // found nothing to remove names offset 0 as well, so only
-            // retention trims it.
-            if (self.up_to_offset > committed_partition.deleted_up_to_offset
-                || (from_retention && committed_partition.delete_watermark().is_none()))
+            let namespace = IggyNamespace::new(stream_id, topic_id, committed_partition.id);
+            let created_revision = committed_partition.created_revision;
+            // Monotonic within the resolved history. A legacy client zero
+            // remains a no-op when replayed, so only retention or a marked
+            // first-offset delete moves an empty watermark.
+            let floor_advanced = self.up_to_offset > committed_partition.deleted_up_to_offset
+                || ((from_retention || self.delete_first_offset)
+                    && committed_partition.delete_watermark().is_none());
+            if floor_advanced
                 && let Some(partition) = state
                     .items
                     .make_mut(stream_id, state.apply_context.metadata_op)
@@ -1772,9 +1807,14 @@ impl StateHandler for TruncatePartitionRequest {
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
                 partition.deleted_up_to_offset = self.up_to_offset;
-                partition.first_offset_deleted = from_retention && self.up_to_offset == 0;
+                partition.first_offset_deleted = self.up_to_offset == 0;
             }
-            truncated
+            (
+                namespace,
+                created_revision,
+                skips_object_deletes,
+                floor_advanced,
+            )
         };
         // Bump and record on every applied truncate (partition resolved), even
         // when the watermark did not advance. A client `DeleteSegments`
@@ -1793,6 +1833,14 @@ impl StateHandler for TruncatePartitionRequest {
                 skips_object_deletes,
             },
         );
+        // The committed floor now covers the voters' reported starts, so their
+        // cross-voter scratch has served its purpose. A later retention pass
+        // rebuilds it if the voters trim further.
+        if floor_advanced {
+            state
+                .retention_starts
+                .forget(namespace.inner(), created_revision);
+        }
         ApplyReply::ok(Bytes::new())
     }
 }
@@ -1969,6 +2017,8 @@ impl StreamsInner {
             self.cluster
                 .migration
                 .retire_partition(namespace.inner(), partition.created_revision);
+            self.retention_starts
+                .forget(namespace.inner(), partition.created_revision);
             self.recent_partition_changes.push(
                 self.revision,
                 PartitionChange {
@@ -2126,6 +2176,8 @@ impl StreamsInner {
             .is_some_and(Topic::skips_object_deletes);
         self.placement_index.remove(&before);
         self.placement_index.insert(&after);
+        self.retention_starts
+            .forget(namespace.inner(), partition_incarnation);
         self.revision = self.revision.wrapping_add(1);
         self.recent_partition_changes.push(
             self.revision,
@@ -3291,6 +3343,8 @@ impl StreamsInner {
             placement_index,
             catalog_counts,
             recent_partition_changes: RecentPartitionChanges::after(snapshot.revision),
+            // Rebuilt from the voters' periodic reports after a restore.
+            retention_starts: crate::stm::retention_floor::RetentionStarts::default(),
             installed_snapshot_op: 0,
             last_result: None,
             apply_context: ApplyContext::default(),

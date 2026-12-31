@@ -141,6 +141,29 @@ export const deserializeFrameHeader = (b: Buffer, pos = 0): FrameHeader => ({
 export const frameChecksum = (frame: Buffer): bigint =>
   xxh3.xxh64(frame.subarray(FRAME_CHECKSUM_SIZE));
 
+/** Reusable scratch buffer and DataView for `batchChecksum` to avoid per-batch heap allocations. */
+let batchHashScratch = Buffer.allocUnsafe(44 + 1024 * 8);
+let batchHashScratchView = new DataView(
+  batchHashScratch.buffer,
+  batchHashScratch.byteOffset,
+  batchHashScratch.byteLength
+);
+
+/** @internal Returns a reusable scratch buffer and its DataView of at least `size` bytes. */
+export const acquireBatchHashScratch = (size: number): { buf: Buffer, view: DataView } => {
+  if (batchHashScratch.length < size) {
+    let next = batchHashScratch.length * 2;
+    while (next < size) next *= 2;
+    batchHashScratch = Buffer.allocUnsafe(next);
+    batchHashScratchView = new DataView(
+      batchHashScratch.buffer,
+      batchHashScratch.byteOffset,
+      batchHashScratch.byteLength
+    );
+  }
+  return { buf: batchHashScratch, view: batchHashScratchView };
+};
+
 /**
  * Computes the XXH3-64 checksum of a batch.
  * Covers the batch header fields up to the checksum, the message count,
@@ -154,17 +177,18 @@ export const batchChecksum = (
   header: Omit<BatchHeader, "batchChecksum" | "messageCount">,
   frameChecksums: bigint[],
 ): bigint => {
-  const b = Buffer.allocUnsafe(44 + frameChecksums.length * 8);
-  b.writeBigUInt64LE(header.partitionId, 0);
-  b.writeBigUInt64LE(header.baseOffset, 8);
-  b.writeBigUInt64LE(header.baseTimestamp, 16);
-  b.writeBigUInt64LE(header.originTimestamp, 24);
-  b.writeBigUInt64LE(header.batchLength, 32);
-  b.writeUInt32LE(frameChecksums.length, 40);
-  frameChecksums.forEach((checksum, index) => {
-    b.writeBigUInt64LE(checksum, 44 + index * 8);
-  });
-  return xxh3.xxh64(b);
+  const total = 44 + frameChecksums.length * 8;
+  const { buf, view } = acquireBatchHashScratch(total);
+  view.setBigUint64(0, header.partitionId, true);
+  view.setBigUint64(8, header.baseOffset, true);
+  view.setBigUint64(16, header.baseTimestamp, true);
+  view.setBigUint64(24, header.originTimestamp, true);
+  view.setBigUint64(32, header.batchLength, true);
+  view.setUint32(40, frameChecksums.length, true);
+  for (let index = 0; index < frameChecksums.length; index += 1) {
+    view.setBigUint64(44 + index * 8, frameChecksums[index], true);
+  }
+  return xxh3.xxh64(buf.subarray(0, total));
 };
 
 /**

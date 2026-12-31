@@ -107,6 +107,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // A merge parked for the superseded view may describe a different log, so
         // drop it and let the new attempt re-derive from the DVCs it collects.
         *self.pending_view_log.borrow_mut() = None;
+        self.release_waiters();
+    }
+
+    /// Wake every client waiting on this replica's pipeline with `Canceled`,
+    /// drop the requests it queued, and forget the acknowledgements and commit
+    /// announcements of the view it leaves. The prepare queue stays for the
+    /// `DoViewChange`.
+    pub(super) fn release_waiters(&self) {
         self.loopback_queue.borrow_mut().clear();
         self.commit_announcements.borrow_mut().reset();
         let mut pipeline = self.pipeline.borrow_mut();
@@ -135,8 +143,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// Process one shard tick. A heartbeat leaves only when `grid_tick` is
-    /// true, and its timer then restarts from that tick. Eager Commits leave on
-    /// any tick.
+    /// true, and its timer then restarts from that tick. Eager Commits and a
+    /// heartbeat that [`Self::request_heartbeat`] asked for leave on any tick.
     ///
     /// With `heartbeat_vote_held`, a backup whose heartbeat timer fired casts no
     /// vote on this tick. The timer stays fired, so the vote leaves on the first
@@ -193,6 +201,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // The heartbeat carries `commit_min` too, so it also answers a pending
         // eager request.
         let eager_commit = self.eager_commit.take();
+        let heartbeat_requested = self.heartbeat_requested.take();
         if timeouts.fired(TimeoutKind::CommitMessage) {
             timeouts.stop(TimeoutKind::CommitMessage);
             self.heartbeat_due.set(true);
@@ -200,6 +209,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if grid_tick && self.heartbeat_due.get() {
             drop(timeouts);
             actions.extend(self.handle_commit_message_timeout(plane));
+            timeouts = self.timeouts.borrow_mut();
+        } else if heartbeat_requested && self.is_primary() && self.status.get() == Status::Normal {
+            let state = if self.group_idle.get() {
+                HeartbeatState::Idle
+            } else {
+                HeartbeatState::Busy
+            };
+            drop(timeouts);
+            actions.push(self.commit_heartbeat(state));
             timeouts = self.timeouts.borrow_mut();
         } else if eager_commit {
             drop(timeouts);
@@ -383,6 +401,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 "heartbeat timed out behind a newer view; probing to catch up"
             );
             self.begin_view_probe();
+            // Normal in its view until now, so its journal holds every op it
+            // acknowledged there, unless a repair is still filling the log.
+            self.probing_acknowledged_log
+                .set(!self.view_log_unproven.get());
             return Vec::new();
         }
 
@@ -412,8 +434,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             && self.sequencer.current_sequence() == 0
             && self.log_view() == 0
             && self
-                .recovery_view
-                .get()
+                .recovery_view()
                 .is_some_and(|recovery| recovery.established && recovery.trusted == 0)
         {
             // A fresh static roster elects its configured first primary after every disk reports.
@@ -523,6 +544,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn joins_view_change_vote(&self, voter: u8, view: u32) -> bool {
         let current = self.view.get();
         view >= self.start_view_change_view.get()
+            // In a view below one this life voted in, every ack is fenced.
+            && view >= self.vote_view.get()
             && !self.has_observed_newer_view()
             && (self.status.get() == Status::ViewChange
                 || self.votes_to_leave_view()
@@ -630,6 +653,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(new_view);
         self.status.set(Status::ViewChange);
+        self.probing_acknowledged_log.set(false);
         self.reset_view_change_state();
         self.unprove_superseded_merge();
         self.sent_own_start_view_change.set(true);
@@ -641,6 +665,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             let mut timeouts = self.timeouts.borrow_mut();
             timeouts.stop(TimeoutKind::NormalHeartbeat);
+            // Nothing is resent until a primary of the new view rebuilds its
+            // pipeline.
+            timeouts.stop(TimeoutKind::Prepare);
             timeouts.start(TimeoutKind::StartViewChangeMessage);
             timeouts.start_view_change_status();
             timeouts.start(TimeoutKind::RequestStartViewMessage);
@@ -974,6 +1001,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.timeouts.borrow_mut().stop(TimeoutKind::CommitMessage);
     }
 
+    /// Send a heartbeat on the next tick, for a caller that waits for the
+    /// answers of the backups. It leaves off the grid, so the heartbeats of
+    /// the partitions that a caller asks at different times do not answer
+    /// together, and the heartbeat timer keeps its schedule.
+    pub fn request_heartbeat(&self) {
+        if self.is_primary() && self.status.get() == Status::Normal {
+            self.heartbeat_requested.set(true);
+        }
+    }
+
     /// The state of the heartbeat that the expired timer sends. A partition
     /// group turns idle when its `view` and `commit_min` did not change for
     /// the busy timeout. Its first idle heartbeat goes on this grid tick.
@@ -1014,14 +1051,18 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// earliest timeout deadline, `u64::MAX` for learners or when every timeout is stopped.
     ///
     /// `None` while the next tick can have work that no timeout announces: a
-    /// heartbeat that waits for its grid tick, an eager Commit, or an idle
-    /// group whose `view` or `commit_min` moved.
+    /// heartbeat that waits for its grid tick or that a caller asked for, an
+    /// eager Commit, or an idle group whose `view` or `commit_min` moved.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<u64> {
         if self.is_learner() {
             return Some(u64::MAX);
         }
-        if self.heartbeat_due.get() || self.eager_commit.get() || self.idle_group_moved() {
+        if self.heartbeat_due.get()
+            || self.heartbeat_requested.get()
+            || self.eager_commit.get()
+            || self.idle_group_moved()
+        {
             return None;
         }
         Some(self.timeouts.borrow().earliest_deadline())

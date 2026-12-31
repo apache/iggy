@@ -19,7 +19,8 @@
 //! no member keeps the committed messages. The superblock of the member
 //! that started a view change in between still names their offsets.
 
-use super::partition_repair_driver_tests::sized_cluster;
+use super::partition_repair_driver_tests::{partition_copy, send_messages_to, sized_cluster};
+use super::stale_prepare_commit_tests::polled;
 use super::*;
 use bytes::Bytes;
 
@@ -27,7 +28,7 @@ const SEED: u64 = 0x5EED_024C;
 const REPLICAS: u8 = 2;
 /// Sends committed before the power loss. One message each, so this is
 /// also the frontier that their offsets end at.
-const LOST_SENDS: u64 = 2;
+const UNSYNCED_SENDS: u64 = 2;
 /// Budget of each wait: the view probe of a lone primary, a view change or
 /// a commit.
 const PROGRESS_STEPS: usize = 4_000;
@@ -90,25 +91,6 @@ fn commit_send(
     }
 }
 
-/// What a replica holds of the sends up to `through_op`: its offsets and the
-/// checksum of each journaled prepare.
-fn held(
-    sim: &Simulator,
-    replica: u8,
-    namespace: IggyNamespace,
-    through_op: u64,
-) -> (Option<PartitionOffsets>, Vec<(u64, u128)>) {
-    let replica = usize::from(replica);
-    (
-        sim.offsets(replica, namespace),
-        sim.partition_journaled_headers(replica, namespace, 1..=through_op)
-            .into_iter()
-            .flatten()
-            .map(|(op, header)| (op, header.checksum))
-            .collect(),
-    )
-}
-
 fn describe(sim: &Simulator, namespace: IggyNamespace) -> String {
     format!(
         "states={:?}, offsets={:?}, recorded frontiers={:?}",
@@ -124,12 +106,7 @@ fn describe(sim: &Simulator, namespace: IggyNamespace) -> String {
     )
 }
 
-/// The twin of the power loss below. The processes die and the machines
-/// keep running, so the OS still holds what each WAL wrote without a sync,
-/// and the restart must keep it and elect on it.
-#[test]
-fn given_a_replicated_pair_whose_processes_were_killed_when_restarted_should_keep_the_sends_its_wal_had_not_synced()
- {
+fn pair_with_unsynced_sends(payload: &'static [u8]) -> (Simulator, SimClient, IggyNamespace, u8) {
     let (mut sim, client) = sized_cluster(SEED, REPLICAS, 1);
     let namespace = IggyNamespace::new(1, 1, 0);
     sim.set_partition_durability(namespace, Durability::Replicated);
@@ -142,64 +119,47 @@ fn given_a_replicated_pair_whose_processes_were_killed_when_restarted_should_kee
             settled_primary(&sim, namespace)
         })
         .expect("the fresh pair elects a primary");
-    let mut kept_op = 0;
-    for _ in 0..LOST_SENDS {
-        let reply = tests::submit_and_wait_for_reply(
-            &mut sim,
-            client.client_id(),
-            primary,
-            client.send_messages(namespace, &[Bytes::from_static(b"kept")]),
-        );
+    // Keep the empty WAL and partition directories through a power loss.
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
+    for op in 1..=UNSYNCED_SENDS {
+        let reply = send_messages_to(&mut sim, &client, primary, namespace, payload);
         assert_eq!(reply.header().status, 0);
-        kept_op = reply.header().commit;
+        assert_eq!(reply.header().op, op);
     }
     // An acknowledgment leaves once its WAL write is queued, and a kill
     // takes a write that is still queued.
     for _ in 0..WRITE_STEPS {
         sim.step();
     }
-    let before: Vec<_> = (0..REPLICAS)
-        .map(|replica| held(&sim, replica, namespace, kept_op))
-        .collect();
-    assert!(
-        before
-            .iter()
-            .all(|(_, journaled)| journaled.len() as u64 == LOST_SENDS),
-        "every member journals the sends before the kill: {before:?}"
-    );
-
     for replica in 0..REPLICAS {
-        sim.replica_kill(replica);
-    }
-    for replica in 0..REPLICAS {
-        sim.replica_restart_losing_unsynced_messages(replica);
-        assert_eq!(
-            sim.replicas[usize::from(replica)].partial_wal_resets.get(),
-            0
+        assert!(
+            wal_checksums(&sim, replica, namespace)
+                .iter()
+                .all(Option::is_some),
+            "replica {replica} never journaled both sends"
         );
     }
-    let after: Vec<_> = (0..REPLICAS)
-        .map(|replica| held(&sim, replica, namespace, kept_op))
-        .collect();
-    assert_eq!(
-        after,
-        before,
-        "a member lost sends that the OS still held: {}",
-        describe(&sim, namespace)
-    );
+    (sim, client, namespace, primary)
+}
 
-    let reply = commit_send(&mut sim, &client, namespace, PROGRESS_STEPS).unwrap_or_else(|| {
+fn wal_checksums(sim: &Simulator, replica: u8, namespace: IggyNamespace) -> Vec<Option<u128>> {
+    let copy = partition_copy(sim, replica, namespace);
+    (1..=UNSYNCED_SENDS)
+        .map(|op| copy.wal_checksum(op))
+        .collect()
+}
+
+fn commit_after_restart(sim: &mut Simulator, client: &SimClient, namespace: IggyNamespace) -> u64 {
+    let reply = commit_send(sim, client, namespace, PROGRESS_STEPS).unwrap_or_else(|| {
         panic!(
             "the pair never committed a send after the restart: {}",
-            describe(&sim, namespace)
+            describe(sim, namespace)
         )
     });
     assert_eq!(reply.header().status, 0);
-    let committed_op = reply.header().commit;
-    assert!(
-        committed_op > kept_op,
-        "the new send must land behind the kept ones, not in their place"
-    );
+    let committed_op = reply.header().op;
     assert!(
         (0..PROGRESS_STEPS).any(|_| {
             sim.step();
@@ -209,49 +169,63 @@ fn given_a_replicated_pair_whose_processes_were_killed_when_restarted_should_kee
             })
         }),
         "a member never committed the send: {}",
-        describe(&sim, namespace)
+        describe(sim, namespace)
     );
-    for replica in 0..REPLICAS {
-        assert_eq!(
-            held(&sim, replica, namespace, kept_op).1,
-            before[usize::from(replica)].1,
-            "replica {replica} replaced a kept send after the election"
-        );
-    }
     assert_eq!(
         sim.offsets(0, namespace),
         sim.offsets(1, namespace),
         "the members hold the sends at different offsets"
     );
+    assert_eq!(
+        tests::retained_prepare(sim, 0, namespace, committed_op).as_slice(),
+        tests::retained_prepare(sim, 1, namespace, committed_op).as_slice(),
+        "the members journaled different bytes for the send"
+    );
+    committed_op
+}
+
+#[test]
+fn given_a_replicated_pair_whose_processes_were_killed_when_restarted_should_keep_the_sends_its_wal_had_not_synced()
+ {
+    let (mut sim, client, namespace, primary) = pair_with_unsynced_sends(b"kept");
+    let before = wal_checksums(&sim, primary, namespace);
+    for replica in 0..REPLICAS {
+        sim.replica_kill(replica);
+    }
+    for replica in 0..REPLICAS {
+        sim.replica_restart(replica);
+        assert_eq!(
+            wal_checksums(&sim, replica, namespace),
+            before,
+            "replica {replica} lost cached prepares before the election"
+        );
+    }
+
+    let committed_op = commit_after_restart(&mut sim, &client, namespace);
+    assert!(committed_op > UNSYNCED_SENDS);
+    for replica in 0..REPLICAS {
+        assert_eq!(
+            wal_checksums(&sim, replica, namespace),
+            before,
+            "replica {replica} replaced a kept send after the election"
+        );
+        assert_eq!(
+            polled(&mut sim, replica, namespace),
+            [
+                (0, "kept".to_owned()),
+                (1, "kept".to_owned()),
+                (2, "after".to_owned()),
+                (3, "restart".to_owned()),
+            ]
+        );
+    }
 }
 
 #[test]
 fn given_a_replicated_pair_that_lost_power_unsynced_when_one_superblock_names_the_lost_offsets_should_commit_a_new_send()
  {
-    let (mut sim, client) = sized_cluster(SEED, REPLICAS, 1);
-    let namespace = IggyNamespace::new(1, 1, 0);
-    sim.set_partition_durability(namespace, Durability::Replicated);
-    sim.init_partition(namespace);
-    sim.register_client_with_primary(&client);
-
-    let survivor = (0..PROGRESS_STEPS)
-        .find_map(|_| {
-            sim.step();
-            settled_primary(&sim, namespace)
-        })
-        .expect("the fresh pair elects a primary");
+    let (mut sim, client, namespace, survivor) = pair_with_unsynced_sends(b"lost");
     let first_down = 1 - survivor;
-    let mut lost_op = 0;
-    for _ in 0..LOST_SENDS {
-        let reply = tests::submit_and_wait_for_reply(
-            &mut sim,
-            client.client_id(),
-            survivor,
-            client.send_messages(namespace, &[Bytes::from_static(b"lost")]),
-        );
-        assert_eq!(reply.header().status, 0);
-        lost_op = reply.header().commit;
-    }
 
     sim.replica_crash(first_down);
     // The primary loses its heartbeat quorum, finds no primary to follow and
@@ -260,67 +234,39 @@ fn given_a_replicated_pair_that_lost_power_unsynced_when_one_superblock_names_th
     assert!(
         (0..PROGRESS_STEPS).any(|_| {
             sim.step();
-            recorded_frontier(&sim, survivor, namespace) == Some(LOST_SENDS)
+            recorded_frontier(&sim, survivor, namespace) == Some(UNSYNCED_SENDS)
         }),
         "the survivor never recorded the committed offsets: {}",
         describe(&sim, namespace)
     );
     sim.replica_crash(survivor);
 
-    sim.replica_restart_losing_unsynced_messages(first_down);
-    sim.replica_restart_losing_unsynced_messages(survivor);
     for replica in [first_down, survivor] {
-        assert_eq!(
-            sim.replicas[usize::from(replica)].partial_wal_resets.get(),
-            0
-        );
+        sim.replica_restart(replica);
         assert!(
             sim.partition_consensus_state(usize::from(replica), namespace)
                 .is_some_and(|state| state.commit_min == 0)
-                && sim
-                    .partition_journaled_headers(usize::from(replica), namespace, 1..=lost_op)
-                    .is_some_and(|headers| headers.is_empty()),
+                && wal_checksums(&sim, replica, namespace)
+                    .iter()
+                    .all(Option::is_none),
             "replica {replica} kept sends that its WAL had not synced: {}",
             describe(&sim, namespace)
         );
     }
     assert_eq!(
         recorded_frontier(&sim, survivor, namespace),
-        Some(LOST_SENDS)
+        Some(UNSYNCED_SENDS)
     );
     assert_eq!(
         recorded_frontier(&sim, first_down, namespace).unwrap_or(0),
         0
     );
 
-    let reply = commit_send(&mut sim, &client, namespace, PROGRESS_STEPS).unwrap_or_else(|| {
-        panic!(
-            "the pair never committed a send after the restart: {}",
-            describe(&sim, namespace)
-        )
-    });
-    assert_eq!(reply.header().status, 0);
-
-    let committed_op = reply.header().commit;
-    assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            (0..REPLICAS).all(|replica| {
-                sim.partition_consensus_state(usize::from(replica), namespace)
-                    .is_some_and(|state| state.commit_min >= committed_op)
-            })
-        }),
-        "a member never committed the send: {}",
-        describe(&sim, namespace)
-    );
-    assert_eq!(
-        sim.offsets(usize::from(first_down), namespace),
-        sim.offsets(usize::from(survivor), namespace),
-        "the members hold the send at different offsets"
-    );
-    assert_eq!(
-        tests::retained_prepare(&sim, usize::from(first_down), namespace, committed_op).as_slice(),
-        tests::retained_prepare(&sim, usize::from(survivor), namespace, committed_op).as_slice(),
-        "the members journaled different bytes for the send"
-    );
+    commit_after_restart(&mut sim, &client, namespace);
+    for replica in 0..REPLICAS {
+        assert_eq!(
+            polled(&mut sim, replica, namespace),
+            [(0, "after".to_owned()), (1, "restart".to_owned()),]
+        );
+    }
 }

@@ -225,6 +225,33 @@ final class RawCommandTest extends TestCase
         }
     }
 
+    public function testInvalidGeoOptionsThrowIggyExceptionsBeforeConnecting(): void
+    {
+        $client = new Client('127.0.0.1:1');
+        $invalid = [
+            ['tombstone_grace_micros', static fn () => $client->createTopic(
+                's', 't', 1, topic_type: 'geo', tombstone_grace_micros: -1,
+            )],
+            ['tombstone_grace_micros', static fn () => $client->updateTopic('s', 't', tombstone_grace_micros: -1)],
+            ['geo_mode', static fn () => $client->updateTopic('s', 't', geo_mode: 'tiered')],
+        ];
+        foreach ($invalid as [$field, $call]) {
+            assert_instance_of(IggyException::class, assert_throws($call, $field));
+        }
+    }
+
+    public function testClientRackConstructsClientAndRefusesBlankRack(): void
+    {
+        assert_instance_of(Client::class, new Client('127.0.0.1:1', client_rack: 'zone-a'));
+        assert_instance_of(Client::class, new Client('127.0.0.1:1', null, null));
+        foreach (['', '   '] as $blank) {
+            assert_throws(
+                static fn () => new Client('127.0.0.1:1', client_rack: $blank),
+                'Invalid configuration',
+            );
+        }
+    }
+
     public function testNullableUnsignedOptionsRejectInvalidValuesBeforeConnecting(): void
     {
         $client = new Client('127.0.0.1:1');

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::admission::primary_with_clients;
+use super::admission::{FIRST_CLIENT, primary_with_clients};
 use super::topic_options::update_resource_request;
 use super::*;
 use crate::stm::cluster::tests::{apply_at, client, partition_mut, resolved_request};
@@ -23,7 +23,8 @@ use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
 use iggy_binary_protocol::primitives::cluster::WireReachability;
 use iggy_binary_protocol::requests::cluster::{
-    WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
+    ReportClusterTransitionRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+    WireImportTopic,
 };
 use message_bus::{IggyMessageBus, MessageBusConfig};
 
@@ -312,6 +313,81 @@ fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_re
     ));
 }
 
+/// A retention start changes no member of the cluster, so a create admitted
+/// while one waits in the pipeline is placed at once. The deletion floor
+/// still waits for it, since the report can retract a start the floor reads.
+#[test]
+fn given_a_pending_retention_start_when_admitting_a_create_should_place_it() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let report = ReportClusterTransitionRequest::RetentionStart {
+        namespace: 1,
+        incarnation: 1,
+        configuration_epoch: 0,
+        node: 1,
+        start_offset: 20,
+        metadata_op: 0,
+    };
+
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never(),
+        None,
+        "the report waits for its commit"
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
+
+    assert!(
+        metadata
+            .prepare_request(placement_request(1, "created", 1))
+            .is_ok()
+    );
+    assert!(metadata.placement_change_pending());
+}
+
+/// A retention start changes no member of a partition, and the apply refuses
+/// one that a committed move made stale, so a move admitted while one waits
+/// goes ahead. A pending create still holds it back, and the deletion floor
+/// still waits for the report.
+#[test]
+fn given_a_pending_retention_start_when_admitting_a_move_should_not_wait_for_it() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let report = ReportClusterTransitionRequest::RetentionStart {
+        namespace: 1,
+        incarnation: 1,
+        configuration_epoch: 0,
+        node: 1,
+        start_offset: 20,
+        metadata_op: 0,
+    };
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never(),
+        None,
+        "the report waits for its commit"
+    );
+
+    assert!(metadata.check_pending_placement_changes().is_ok());
+    assert!(metadata.placement_change_pending());
+
+    let create = metadata
+        .prepare_request(placement_request(1, "created", 1))
+        .unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &create);
+
+    assert!(matches!(
+        metadata.check_pending_placement_changes(),
+        Err(IggyError::TransientNotAccepted)
+    ));
+}
+
 #[test]
 fn given_pending_placement_when_admitting_another_batch_should_spread_before_wal_append() {
     let metadata = placement_metadata();
@@ -392,6 +468,66 @@ fn given_maintenance_when_extending_should_only_refuse_an_existing_legacy_topic(
     };
     assert!(matches!(extend(0), Err(IggyError::ClusterOperationActive)));
     assert!(extend(9).is_ok());
+}
+
+/// A window lets its node stop, which the next voter group of an open
+/// metadata voter change may not survive, cut or not.
+#[test]
+fn given_an_open_voter_change_when_opening_a_window_on_its_next_group_should_refuse_it() {
+    let mut open = learner_fixture();
+    for partition in 0..2 {
+        partition_mut(&mut open, partition).members = Some(ReplicaSet::new(&[0, 1]).unwrap());
+    }
+    open.placement_index = PlacementIndex::build(&open.items);
+    let removal = resolved_request(
+        20,
+        open.cluster.revision,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 2,
+            primary_node: 0,
+        },
+    );
+    assert_eq!(apply_at(&mut open, &removal, client(20)).code, 0);
+    let mut cancelled = open.clone();
+    let cancel = resolved_request(
+        21,
+        cancelled.cluster.revision,
+        WireClusterAction::CancelOperation { operation_id: 20 },
+    );
+    assert_eq!(apply_at(&mut cancelled, &cancel, client(21)).code, 0);
+    for (streams, node, expected) in [
+        (open.clone(), 0, Err(IggyError::ClusterOperationActive)),
+        (open.clone(), 1, Err(IggyError::ClusterOperationActive)),
+        (open, 2, Ok(Operation::ManageClusterResolved)),
+        (cancelled, 1, Ok(Operation::ManageClusterResolved)),
+    ] {
+        let window = ManageClusterRequest {
+            request_id: 40,
+            expected_revision: streams.cluster.revision,
+            action: WireClusterAction::MaintainNode { node },
+        }
+        .to_bytes();
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+
+        let admitted = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &window,
+            ))
+            .map(|prepare| prepare.header().operation);
+
+        assert_eq!(admitted, expected, "node {node}");
+    }
 }
 
 #[compio::test]

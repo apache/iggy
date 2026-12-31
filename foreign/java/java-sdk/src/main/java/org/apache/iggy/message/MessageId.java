@@ -25,6 +25,13 @@ import io.netty.buffer.ByteBuf;
 
 import java.math.BigInteger;
 
+/**
+ * A 128-bit message identifier.
+ *
+ * <p>Messages decoded from server responses use an internal {@link MessageId} implementation rather than
+ * {@link BytesMessageId}; callers should read identifiers through {@link #toBigInteger()} or {@link #toBytes()}
+ * instead of casting to a concrete class.
+ */
 public interface MessageId {
 
     static MessageId serverGenerated() {

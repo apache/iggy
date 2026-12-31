@@ -45,8 +45,8 @@ use futures::{StreamExt, stream};
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, decode_batch_slice};
 use iggy_binary_protocol::linked::carries_linked_flags;
 use iggy_object_store::{
-    KeyLayout, ObjectMeta, ObjectPrefix, ObjectStore, ObjectStoreError, PutBody, PutMode,
-    PutOptions, SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
+    KeyLayout, MAX_KEYS_PER_REQUEST, ObjectMeta, ObjectPrefix, ObjectStore, ObjectStoreError,
+    PutBody, PutMode, PutOptions, SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -781,8 +781,9 @@ impl TailPageWriter {
         }
     }
 
-    /// The same writer with pages of at most `page_bytes`.
-    #[cfg(test)]
+    /// The same writer with pages of at most `page_bytes`, for tests of the
+    /// crates that pull a tail, which need a tail of several pages.
+    #[doc(hidden)]
     #[must_use]
     pub const fn with_page_bytes(mut self, page_bytes: usize) -> Self {
         self.page_bytes = page_bytes;
@@ -823,19 +824,41 @@ impl TailPageWriter {
         Ok(())
     }
 
-    /// Store the last page, and return every page in order.
+    /// Store the last page, and hand over every page in order. A writer whose
+    /// last page failed to store can still [`Self::discard`] the others.
     ///
     /// # Errors
     /// Any error of the put.
     pub async fn finish<S: ObjectStore>(
-        mut self,
+        &mut self,
         store: &S,
         layout: &KeyLayout,
     ) -> Result<Vec<TailPage>, ObjectStoreError> {
         if !self.page.is_empty() {
             self.flush(store, layout).await?;
         }
-        Ok(self.pages)
+        Ok(std::mem::take(&mut self.pages))
+    }
+
+    /// Delete the pages stored so far, of a tail that no plan takes, and the
+    /// next one, which a put that answered an error may have stored.
+    ///
+    /// # Errors
+    /// The first error of the deletes.
+    pub async fn discard<S: ObjectStore>(
+        self,
+        store: &S,
+        layout: &KeyLayout,
+    ) -> Result<(), ObjectStoreError> {
+        let keys: Vec<String> = (0..=self.pages.len())
+            .map(|page| layout.recovery_tail_key(self.successor_cluster_uid, self.attempt, page))
+            .collect();
+        for batch in keys.chunks(MAX_KEYS_PER_REQUEST) {
+            if let Some(failure) = store.delete(batch).await?.failed.into_iter().next() {
+                return Err(failure.error);
+            }
+        }
+        Ok(())
     }
 
     async fn flush<S: ObjectStore>(
@@ -1091,7 +1114,7 @@ where
                 config,
                 0,
                 staged,
-                &offsets.encode(),
+                &offsets.encode_with_anchors(&[]),
                 chain.as_deref(),
             )
             .await

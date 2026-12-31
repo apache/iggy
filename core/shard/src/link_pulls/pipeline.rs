@@ -27,16 +27,23 @@
 
 use std::collections::VecDeque;
 
-use peer_link::{FetchStart, FetchedPartition};
+use peer_link::{FetchStart, FetchedPartition, PeerSession};
 
 /// What came back for one read of the pipeline.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an answer comes back for every partition of every read, into the slot that the \
+              pipeline allocated for the read, so boxing it would allocate once per answer"
+)]
 pub enum Answer {
     /// `waited` says that the read waited out its wait, rather than
-    /// returning with the messages of another partition.
+    /// returning with the messages of another partition. `session` is the
+    /// link session that the answer came in.
     Fetched {
         fetched: FetchedPartition,
         waited: bool,
+        session: PeerSession,
     },
     /// The link could not read.
     Failed,
@@ -96,14 +103,14 @@ impl ReadPipeline {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.reads.is_empty()
     }
 
     /// Where [`Self::extend`] starts a read while none is out: the end of
     /// the answer taken last.
     #[must_use]
-    pub fn resumes_at(&self) -> Option<u64> {
+    pub const fn resumes_at(&self) -> Option<u64> {
         if self.reads.is_empty() {
             self.last_end
         } else {
@@ -120,7 +127,7 @@ impl ReadPipeline {
 
     /// Whether another read may go out now.
     #[must_use]
-    pub fn wants_read(&self) -> bool {
+    pub const fn wants_read(&self) -> bool {
         !self.draining && self.reads.len() < self.depth && (self.grows || self.reads.is_empty())
     }
 

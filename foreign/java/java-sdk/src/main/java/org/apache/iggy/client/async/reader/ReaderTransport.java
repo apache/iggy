@@ -19,19 +19,29 @@
 
 package org.apache.iggy.client.async.reader;
 
+import io.netty.buffer.Unpooled;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyOperationException;
+import org.apache.iggy.message.DecodeFailure;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.FetchedMessages;
+import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.serde.BytesDeserializer;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 
 /**
  * The requests that a {@link PartitionReader} sends for one stream, topic and consumer. The clients of the SDK
@@ -50,11 +60,50 @@ public interface ReaderTransport {
     CompletableFuture<List<List<Long>>> groups(List<Long> partitions);
 
     /**
+     * A value that changes when the nodes that read the partitions may have changed since the last {@link #groups},
+     * so the reader groups its partitions again. Constant for a transport whose groups follow only the primaries.
+     */
+    default long destinationsGeneration() {
+        return 0;
+    }
+
+    /**
      * Reads the partitions of one group, each from its strategy, an {@link org.apache.iggy.message.PollingKind#Offset}
      * or a {@link org.apache.iggy.message.PollingKind#Next}. A partition without a section was not read.
      */
     CompletableFuture<List<FetchedMessages>> read(
             Map<Long, PollingStrategy> targets, long count, boolean commit, DeferredPollOptions options);
+
+    /**
+     * Reads and decodes the partitions of one group on {@code decodeExecutor}. TCP transports override this to decode
+     * straight from the wire buffer without copying each section's records into an intermediate byte array.
+     */
+    default CompletableFuture<List<DecodedSection>> readDecoded(
+            Map<Long, PollingStrategy> targets,
+            long count,
+            boolean commit,
+            DeferredPollOptions options,
+            Executor decodeExecutor) {
+        CompletableFuture<List<FetchedMessages>> raw = read(targets, count, commit, options);
+        CompletableFuture<List<DecodedSection>> result = new CompletableFuture<>();
+        result.whenComplete((sections, error) -> {
+            if (result.isCancelled()) {
+                raw.cancel(false);
+            }
+        });
+        raw.whenComplete((sections, error) -> {
+            if (error != null) {
+                result.completeExceptionally(error);
+            } else if (!result.isDone()) {
+                try {
+                    result.complete(sections.stream().map(DecodedSection::from).toList());
+                } catch (RuntimeException | Error decodeError) {
+                    result.completeExceptionally(decodeError);
+                }
+            }
+        });
+        return result;
+    }
 
     /**
      * Polls {@code partition} from {@code strategy} of any kind, without a store. A fetch takes only an offset or the
@@ -112,5 +161,56 @@ public interface ReaderTransport {
      */
     default Optional<TopicDirectory> directory() {
         return Optional.empty();
+    }
+
+    /** One decoded section of a fetch reply. */
+    record DecodedSection(
+            long partitionId,
+            long status,
+            BigInteger currentOffset,
+            long count,
+            PartitionContext context,
+            BigInteger nextOffset,
+            List<Message> messages,
+            Optional<DecodeFailure> decodeFailure,
+            OptionalLong recoveryOperationId) {
+
+        public Optional<IggyOperationException> recoveryError() {
+            return recoveryOperationId.isPresent()
+                    ? Optional.of(new IggyOperationException(
+                            IggyErrorCode.FETCH_PROGRESS_UNCERTAIN, recoveryOperationId.getAsLong()))
+                    : Optional.empty();
+        }
+
+        public static DecodedSection from(FetchedMessages section) {
+            if (section.status() != FetchedMessages.STATUS_OK
+                    || section.recoveryOperationId().isPresent()
+                    || section.records().length == 0) {
+                return new DecodedSection(
+                        section.partitionId(),
+                        section.status(),
+                        section.currentOffset(),
+                        section.count(),
+                        section.context(),
+                        section.nextOffset(),
+                        List.of(),
+                        Optional.empty(),
+                        section.recoveryOperationId());
+            }
+            int capacity = (int) Math.min(Math.max(0, section.count()), section.records().length / MessageHeader.SIZE);
+            List<Message> messages = new ArrayList<>(capacity);
+            Optional<DecodeFailure> malformed =
+                    BytesDeserializer.readMessagesUntilMalformed(Unpooled.wrappedBuffer(section.records()), messages);
+            return new DecodedSection(
+                    section.partitionId(),
+                    section.status(),
+                    section.currentOffset(),
+                    section.count(),
+                    section.context(),
+                    section.nextOffset(),
+                    messages,
+                    malformed,
+                    section.recoveryOperationId());
+        }
     }
 }

@@ -123,9 +123,7 @@ stay too. If a scan fails, the groups of the last scan that found them stay the 
 first scan runs, both APIs answer 14 as above. If every scan so far failed, both APIs report only
 the groups in the map.
 
-A negative commit, or `OffsetDelete`, deletes an offset but not the Iggy group. So a group whose
-offsets were all deleted that way still shows as `Empty`, until `DeleteGroups` deletes it. Without
-a bridge, no group holds offsets, and both APIs report only the groups in the map.
+A negative `OffsetCommit` or `OffsetDelete` removes an offset. On a geo or shadow topic, it can create the local Iggy group to reset an adopted offset. After the last offset is deleted the group still appears as `Empty` until `DeleteGroups` removes it. Without a bridge, both APIs report only groups in the map.
 
 ## Deleting groups and offsets
 
@@ -144,7 +142,7 @@ a bridge, no group holds offsets, and both APIs report only the groups in the ma
 `DeleteGroups` deletes the Iggy group `kafka.cg.<group>` on every Kafka topic, and Iggy deletes its
 offsets with it. It first lists the Kafka topics and the Iggy groups of each topic. It lists them on
 the client of the scan, so the listing does not wait behind `OffsetFetch`. That costs one call per
-topic, and at least two per deletion. In a cluster, that client can read a replica that missed a
+topic, and at least three per deletion. In a cluster, that client can read a replica that missed a
 recent commit. So `DeleteGroups` also deletes on each topic that a recent commit through this
 gateway stored offsets of the group to. A commit is recent for a minute after it ends. When the
 commit created the Iggy group, the gateway keeps the numeric id that the create returned, and
@@ -159,20 +157,21 @@ an `OffsetDelete`, the whole group gets its code, and the admin client asks the 
 
 The gateway deletes an Iggy group by its numeric id, so a delete that lands late cannot hit a newer
 group of the same name. Iggy never gives an id to a second group of the same topic. A topic that is
-deleted and created again numbers its groups from the start, though. So before the gateway deletes
-by an id that it kept, it reads the group with that id. When that group has another name, the kept
-group went with the older topic, and the gateway looks the group up by name instead. Iggy answers
-the delete of a group once every partition of the topic dropped the group, and it deletes the
-offsets after that. In a cluster, another replica can still list the group for a short time. So the
-gateway then looks up the id on the topic every 5 to 100 milliseconds. It looks on the client that
-deleted the group, which reads what it wrote. When the id is gone, or names another group, the
-gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs no longer find it.
+deleted and created again numbers its groups from the start, though. So right before the gateway
+deletes by an id, it reads the group with that id. When that group has another name, the group to
+delete went with the older topic, and the gateway looks it up by name instead. When the read finds
+no group with that id, the gateway still sends the delete, because the node that it reads can be
+behind. The read also finds none when the topic is gone, or when the new topic has no group with
+that id yet. So a topic that is created again before or after the read can still lose the group that
+takes the id, until the deletion ends. Only a check in Iggy, in one step with the delete, can
+prevent that. Iggy answers the delete of a group once every partition of the topic dropped the
+group, and it deletes the offsets after that. In a cluster, another replica can still list the group
+for a short time. So the gateway then looks up the id on the topic every 5 to 100 milliseconds. It
+looks on the client that deleted the group, which reads what it wrote. When the id is gone, or names
+another group, the gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs
+no longer find it.
 
-`OffsetDelete` first finds out whether a group with no members here holds offsets. When the change
-log, or the last scan, shows the group, that answers. Otherwise the gateway asks each requested
-topic, which also finds a group that another gateway committed for a moment ago. Only a group that
-no requested topic holds then takes the groups of the change log, or waits for a scan. They tell
-whether the group holds offsets on another topic.
+`OffsetDelete` checks the change log or the last scan for a group without local members. If the group is missing, the gateway checks the requested topics and partitions. An adopted offset on a geo or shadow partition is enough for the gateway to create the local group and reset the offset. Otherwise a listing or scan checks whether the group has offsets on another topic.
 
 While a deletion runs, the group takes no commit, and no join that can add a topic. `JoinGroup` and
 `OffsetCommit` answer `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. Each `JoinGroup` that a
@@ -182,6 +181,11 @@ members that do not join by its deadline. The deletion waits for each commit tha
 before the deletion began. So a commit lands whole before the deletion or whole after it. Also, no
 member subscribes to a topic between the check of `OffsetDelete` and its deletions. If one of those
 commits still runs at the deadline of the deletion, the deletion answers 14.
+
+Only the gateway that deletes a group knows of the deletion, and it forgets it when it restarts. So
+Iggy also refuses each offset of a group that it still deletes. Another gateway, and one that
+restarted, then answers such a commit with 14 too. A retry after the deletion creates the Iggy group
+again and stores the offset.
 
 `DeleteGroups` and `OffsetDelete` give up at 25 seconds on a connection where no member heartbeats,
 as on an admin client's. A deletion can list every topic, which takes longer than the offset
@@ -193,16 +197,31 @@ ends in doubt, and Iggy can still run it. So the gateway sends it again until Ig
 did. When the SDK lost such a delete, the gateway deletes the group again, by numeric id, until Iggy
 answers. Each call holds its lane for at most 45 seconds. A later write on the same client first
 waits up to 45 seconds for the write in doubt to settle. A delete that still waits then is not sent,
-and its deletion answers 14. While Iggy deletes a group, an offset stored there is deleted with the
-group. That happens even after the gateway acknowledged the commit.
+and its deletion answers 14.
+
+Iggy deletes the offsets of a group with the group. An acknowledged commit goes with them in three
+cases:
+
+- A partition took the commit before the deletion reached that partition.
+- `DeleteGroups` answered 14 with its delete in doubt, and Iggy ran the delete after the commit.
+- The Iggy server is older, and does not refuse the offsets of a group that it deletes.
+
+When Iggy ends the session of the gateway, the SDK loses the commits in doubt of that session, and
+they no longer count. A partition that took such a commit before still stores it. That does no harm,
+because a partition runs its requests in order. An offset deletion of the next session waits there
+for each commit of the group that is not done yet, so it lands after them. A partition that still
+owes the retirement of ended sessions takes no request of any session until it retired them. And
+Iggy gives the id of a group to no other group of the topic, so after `DeleteGroups` nothing reads
+that offset.
 
 A deletion that does not end by its deadline answers 14. The group then takes no join and no commit
 until no Iggy call of the deletion can land. Some topics can then hold no offsets of the group while
 others still do. A consumer that joins before the admin retries reads the former from
 `auto.offset.reset` and the latter from their old offsets. A retry deletes the rest. When the
 deletion ends before the retry, the retry finds no offsets of the group. Within a minute it still
-answers 0, once, as Kafka answers the deletion that the client asked for. A later request answers
-`GROUP_ID_NOT_FOUND` (69).
+answers 0, once, as Kafka answers the deletion that the client asked for. A retry that comes before
+the deletion ended on each topic answers 14 again, because records for `__consumer_offsets` can
+still follow. A later request answers `GROUP_ID_NOT_FOUND` (69).
 
 Only the coordinator of a group knows its members, so every other gateway that
 `IGGY_KAFKA_BROKERS` lists answers `NOT_COORDINATOR` (16). Kafka's admin clients ask
@@ -235,6 +254,22 @@ and Iggy has no group permission. Without it, `DeleteGroups` answers `GROUP_AUTH
 connection that proved no identity is `ANONYMOUS` and holds nothing, also on a `PLAINTEXT` listener
 beside such a listener. When no listener names principals, any client that reaches the gateway can
 delete groups and offsets.
+
+The requests of a group member need a permission too: `JoinGroup`, `SyncGroup`, `Heartbeat` and
+`LeaveGroup`. Kafka asks for `READ` on the group. Iggy has no permission for a single group, so a
+principal needs what a commit needs, on at least one topic: a read or manage permission on topics or
+streams, on a stream, or on a topic. With it, the principal can use every group. Without it, the
+request answers `GROUP_AUTHORIZATION_FAILED` (30), and the group does not change. `poll_messages`
+alone is not enough. For the same principal, `DescribeGroups` answers 30 for each group, and
+`ListGroups` answers an empty list. Both answer in full for a principal with `read_servers`.
+`OffsetCommit` asks for the same before it looks at the group, and then for a permission on each
+topic ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md)). `ANONYMOUS` can use every group, as it can commit.
+
+If the gateway did not read the permissions at the login, these requests answer
+`COORDINATOR_LOAD_IN_PROGRESS` (14), and the client tries again. The change log shows the
+permissions within about a second. `SyncGroup` answers `REBALANCE_IN_PROGRESS` (27) instead, and the
+member joins again. If the gateway does not follow the change log, the requests answer 30.
+`ListGroups` then answers an empty list with code 0.
 
 ## Assignment is the client's job
 

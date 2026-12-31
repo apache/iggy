@@ -69,8 +69,7 @@ async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_
         }
     }
     cases.push(("another executable", executable));
-    let mut duplicate = completed;
-    let preflighted = duplicate
+    let preflighted = completed
         .steps
         .iter()
         .find(|step| {
@@ -83,8 +82,26 @@ async fn given_preflight_evidence_bound_to_another_image_executable_or_frontier_
         })
         .cloned()
         .expect("a preflight step");
-    duplicate.steps.push(preflighted);
-    cases.push(("a duplicate slot report", duplicate));
+    let mut repeated = completed.clone();
+    repeated.steps.push(preflighted.clone());
+    assert!(
+        preflight::refusal(&repeated).is_none(),
+        "a repeated report of a slot replaces the older one"
+    );
+    let mut conflicting = completed;
+    let mut later = preflighted;
+    let disk = format!(
+        "\"disk\":\"{}\"",
+        u128::from(later.intent.target.slot.0) + 1
+    );
+    if let Some(StepOutcome::Coordinated(CoordinatedOutcome::Preflighted { report, .. })) =
+        &mut later.outcome
+    {
+        assert!(report.contains(&disk), "{report}");
+        *report = report.replace(&disk, "\"disk\":\"9\"");
+    }
+    conflicting.steps.push(later);
+    cases.push(("a newer slot report for another disk", conflicting));
     for (case, plan) in cases {
         assert!(
             matches!(
@@ -170,14 +187,18 @@ async fn given_an_open_restart_before_target_selection_when_checking_start_gate_
 }
 
 fn same_build_restart(world: &World) -> (Digest, CoordinatedPlan) {
+    let build = PinnedBuild {
+        identity: crate::catalog::candidate_identity().expect("candidate"),
+        ..target()
+    };
     for process in world.state().running.values_mut() {
-        process.executable = target().digest;
+        process.executable = build.digest;
     }
     let mut inputs = restart_inputs();
-    inputs.request.target = target().identity.key;
+    inputs.request.target = build.identity.key.clone();
     for slot in &mut inputs.observation.slots {
-        slot.release = Some(target().identity.key);
-        slot.executable = target().digest;
+        slot.release = Some(build.identity.key.clone());
+        slot.executable = build.digest;
     }
     let digest = assess(
         &compiled_matrix().expect("matrix"),
@@ -188,8 +209,8 @@ fn same_build_restart(world: &World) -> (Digest, CoordinatedPlan) {
     .expect("same-build assessment")
     .digest;
     let mut same_build = restart_plan(world);
-    same_build.source = target();
-    same_build.target = target();
+    same_build.source = build.clone();
+    same_build.target = build;
     same_build.assessment = Some(Arc::new(inputs));
     (digest, same_build)
 }
@@ -237,23 +258,40 @@ async fn given_a_first_same_build_restart_when_preflight_or_selection_halts_shou
         "start gate must stay closed while SelectionUnresolved is pending"
     );
 
-    // Resolve selector conflict, clear recovery, and verify gate opens once post-preflight selection is settled.
+    // The read-only selector check now runs before every recorded choice, so
+    // clearing the conflict and resuming does not record the post-preflight
+    // selection on its own: the gate stays closed until the plan runs past it.
     world.state().foreign_selector = None;
     controller.resume().expect("resume after selection");
     assert_eq!(
         start_gate_refusal(controller.journal().state()),
-        None,
-        "start gate should admit target starts once post-preflight selection is settled"
+        Some(StartGateRefusal::RestartInProgress),
+        "start gate stays closed until the post-preflight selection is recorded"
     );
 
-    // Older checkpoints without selected_at_steps still stay closed before StartProcess, and open once StartProcess exists.
+    // Pause on the first start so the post-preflight selection and a StartProcess
+    // step are both recorded. The gate admits the target, and an older checkpoint
+    // without selected_at_steps still admits it through the recorded StartProcess step.
+    let _: bool = world.state().refuse.insert("start 0".to_owned());
+    let paused = controller.run().await.expect("run to the first start");
+    assert!(
+        matches!(&paused, RunOutcome::Halted(recovery) if recovery.cause == RecoveryCause::TargetStartFailed),
+        "{paused:?}"
+    );
+    assert_eq!(
+        start_gate_refusal(controller.journal().state()),
+        None,
+        "start gate admits the target once the post-preflight selection is recorded"
+    );
     let mut legacy = controller.journal().state().clone();
     legacy.plans.last_mut().expect("plan").selected_at_steps = None;
     assert_eq!(
         start_gate_refusal(&legacy),
-        Some(StartGateRefusal::RestartInProgress),
-        "legacy checkpoint without selected_at_steps or StartProcess stays closed"
+        None,
+        "an older checkpoint without selected_at_steps still admits the target through its StartProcess step"
     );
+    let _: bool = world.state().refuse.remove("start 0");
+    controller.resume().expect("resume after the first start");
     let completed = controller.run().await.expect("complete same-build restart");
     assert!(
         matches!(completed, RunOutcome::Completed(_)),

@@ -428,6 +428,7 @@ async fn given_a_deleted_group_when_reconciling_should_list_its_external_offset(
 async fn given_an_external_group_offset_when_finding_the_retention_barrier_should_ignore_it() {
     let (mut partition, _) = recording_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::ExternalGroup, 5, 0, AckLevel::NoAck),
@@ -625,7 +626,7 @@ fn group_offset(partition: &IggyPartition<RecordingBus>, group_id: usize) -> Opt
 }
 
 /// The offset a consumer offset file holds, `None` when the file is absent.
-fn persisted_offset(path: &str) -> Option<u64> {
+pub(super) fn persisted_offset(path: &str) -> Option<u64> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -834,4 +835,43 @@ async fn given_counter_zero_replica_that_missed_an_evicted_offset_delete_when_tr
     assert!(!offset_file.exists());
     assert_eq!(emptied_marker_op(receiver_directory.path()), Some(2));
     assert_eq!(receiver.durable_consumer_offsets.emptied_at(), 2);
+}
+
+/// The request number of a send names the receipt of a stored offset of
+/// the same client. Admission refuses the send as an invalid command before
+/// its producer check, so the node's upload path gets that refusal too, and
+/// never answers its batch as a committed copy.
+#[compio::test]
+async fn given_a_receipt_of_a_stored_offset_when_a_send_reuses_its_request_number_should_answer_it_as_an_invalid_command()
+ {
+    const CLIENT: u128 = 42;
+    let mut partition = test_partition_with_replicas(1);
+    partition.stats.increment_messages_count(2);
+    partition.stats.set_current_offset(1);
+    let store = store_offset_request(CLIENT, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
+    let (sender, receiver) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(store, Some(sender))).await;
+    commit_log(&mut partition).await;
+    assert_eq!(receiver.await.expect("committed store").header().status, 0);
+    let namespace = partition.namespace();
+    let mut send = checksumless_send_request(namespace, 1);
+    send.as_mut_slice()[size_of::<RoutedRequestHeader>()..]
+        .copy_from_slice(&build_segment_record(namespace, 0));
+    let send = send.transmute_header(|mut header, next: &mut RoutedRequestHeader| {
+        header.client = CLIENT;
+        *next = header;
+    });
+    let admitted = server_common::send_messages::convert_request_message(
+        namespace,
+        send,
+        server_common::send_messages::ChecksumMode::Skip,
+    )
+    .unwrap();
+    let batch = server_common::send_messages::admitted_batch(&admitted).unwrap();
+
+    let answer = partition
+        .answer_to_copy(&admitted, &batch)
+        .expect("refused before its producer check");
+
+    assert_eq!(answer.header().status, IggyError::InvalidCommand.as_code());
 }

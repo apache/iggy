@@ -27,14 +27,15 @@ use upgrade::assessment::{
     AssessmentRequest, ControlProof, DeploymentObservation, GroupEvidence, GroupRevision,
     SlotHealth, SlotObservation, SlotRole, Supervision, VolumeCapacity, assess,
 };
-use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use upgrade::catalog::{compiled_matrix, historical_identities};
+use upgrade::cluster_control::ReleaseState;
 use upgrade::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
     PlanGeneration,
 };
 use upgrade::journal::{ControlJournal, RecoveryCause, RecoveryChoice, Terminal};
 use upgrade::matrix::{DeploymentProfile, StepMode};
-use upgrade::release::ActivationLevel;
+use upgrade::release::{ActivationLevel, ReleaseIdentity, ReleaseKey};
 use upgrade::restart::{
     AssessmentInputs, BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger,
     CoordinatedKind, CoordinatedPlan, CoordinatedRestart, IdentityProof, Ledger, LedgerEntry,
@@ -42,7 +43,9 @@ use upgrade::restart::{
     RunOutcome, StartGateRefusal, StartReport, recovery_point, start_gate_refusal,
 };
 use upgrade::rolling::METADATA_NAMESPACE;
-use upgrade::selection::{Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError};
+use upgrade::selection::{
+    Contradiction, Reconciliation, RootIdentity, Selection, SelectionEpoch, SelectionError,
+};
 use upgrade::supervisor::{
     ExecutorError, ExecutorRefusal, KernelBoot, ProcessId, ProcessIdentity, StartTicks, StopReport,
 };
@@ -439,6 +442,23 @@ impl WorldState {
 
 #[async_trait]
 impl RestartExecutor for SimExecutor {
+    async fn release_state(
+        &mut self,
+        plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError> {
+        // The simulated deployment never activates a release.
+        let observed = &plan
+            .assessment
+            .as_ref()
+            .ok_or_else(|| ExecutorError::Uncertain("no restart assessment".to_owned()))?
+            .observation;
+        Ok(ReleaseState {
+            activation_level: observed.activation_level,
+            pending_activation: observed.pending_activation,
+            replica_auth: observed.replica_auth,
+        })
+    }
+
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         Ok(self
             .world
@@ -579,6 +599,7 @@ impl RestartExecutor for SimExecutor {
             },
             metadata: MetadataPosition(u64::from(HISTORY)),
             growth: 0,
+            release: None,
         })
     }
 
@@ -635,6 +656,36 @@ impl RestartExecutor for SimExecutor {
         };
         self.world.leave(crash).await;
         Ok(reconciliation)
+    }
+
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let state = self.world.state();
+        let Some(selection) = selection else {
+            if let Some((&slot, _)) = state.selectors.iter().next() {
+                return Err(Contradiction::SelectorWithoutRecord {
+                    slot,
+                    path: PathBuf::from(format!("node-{}.selector", slot.0)),
+                }
+                .into());
+            }
+            return Ok(());
+        };
+        for slot in selection.slots.keys() {
+            if let Some(found) = state.selectors.get(slot)
+                && found.0 > selection.epoch.0
+            {
+                return Err(Contradiction::NewerSelector {
+                    slot: *slot,
+                    found: found.0,
+                    recorded: selection.epoch.0,
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
 
     async fn start(
@@ -697,6 +748,7 @@ impl RestartExecutor for SimExecutor {
             wire: build.identity.key.wire.0,
             additional_messages: ledger.beyond(expected).len(),
             ledger: expected.clone(),
+            release: None,
         })
     }
 
@@ -836,16 +888,22 @@ fn restart_plan(world: &World, deployment: &Path) -> CoordinatedPlan {
     }
 }
 
-fn source() -> PinnedBuild {
-    let identity = historical_identities()
+// These scenarios exercise restart recovery, so use a qualified pair that
+// does not change when the candidate gains a new wire revision.
+fn historical_build(server: &str, wire: u32) -> ReleaseIdentity {
+    let key = ReleaseKey::parse(server, wire).expect("restart fixture release");
+    historical_identities()
         .expect("catalog")
         .into_iter()
-        .max_by_key(|identity| identity.key.wire)
-        .expect("a historical build");
+        .find(|identity| identity.key == key)
+        .expect("restart fixture is in the catalog")
+}
+
+fn source() -> PinnedBuild {
     PinnedBuild {
         executable: PathBuf::from("/simulated/source"),
         digest: Digest::of(b"source"),
-        identity,
+        identity: historical_build("0.10.1-edge.15", 21),
         proof: IdentityProof::Declared,
         configuration: None,
     }
@@ -855,7 +913,7 @@ fn target() -> PinnedBuild {
     PinnedBuild {
         executable: PathBuf::from("/simulated/target"),
         digest: Digest::of(b"target"),
-        identity: candidate_identity().expect("candidate"),
+        identity: historical_build("0.10.1-edge.16", 23),
         proof: IdentityProof::Reported,
         configuration: None,
     }

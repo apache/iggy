@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::migration_seal::MigrationSealTarget;
+use consensus::verify_prepare_integrity;
 use server_common::disk_io::{DiskIo, direct_test_supported};
+use server_common::send_messages::BATCH_CHECKSUM_OFFSET;
 
 #[compio::test]
 async fn given_a_migration_seal_replicated_before_commit_when_the_backup_leads_should_refuse_sends()
@@ -66,6 +68,7 @@ async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle
         commit_op: 0,
         artifacts: Vec::new(),
         target_accepted: false,
+        hash_seals: false,
         idle_ticks: 0,
         scan: None,
         spill: None,
@@ -163,6 +166,36 @@ async fn given_a_fenced_direct_partition_when_opening_should_enable_only_an_empt
         let wal = partition.persistence.as_ref().unwrap();
         assert_eq!(wal.head(), 0);
         assert_eq!(wal.segment_checkpoint().map(|pos| pos.length), expected);
+    }
+}
+
+#[compio::test]
+async fn given_fenced_buffered_storage_when_opening_should_enable_the_wal_if_it_owns_the_empty_segment()
+ {
+    for (wal_owned, expected) in [(true, Some(0)), (false, None)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = offsets_config(&root);
+        let mut partition = Box::new(partition_at_view(0, 0));
+        let namespace = partition.namespace();
+        let directory = config.get_partition_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+        );
+        std::fs::create_dir_all(&directory).unwrap();
+        partition.set_partition_dir(directory);
+        partition.log.retire_front().unwrap();
+        crate::ensure_initial_segment(&mut partition, &config, namespace, wal_owned, None)
+            .await
+            .unwrap();
+        partition.consensus.set_recovery_election_allowed(false);
+        partition.open_persistence().await.unwrap();
+        assert!(partition.requires_state_transfer());
+        let wal = partition.persistence.as_ref().unwrap();
+        assert_eq!(
+            wal.segment_checkpoint().map(|position| position.length),
+            expected
+        );
     }
 }
 
@@ -361,9 +394,104 @@ fn send_request_for_client(
 }
 
 #[compio::test]
+async fn given_a_changed_batch_when_replicating_should_only_journal_the_intact_prepare() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    let request = send_request_for_client(primary.namespace(), 1);
+    let mut corrupted = request.deep_copy();
+    *corrupted.as_mut_slice().last_mut().unwrap() ^= 1;
+    primary.on_request(corrupted, None).await;
+    assert_eq!(primary.consensus.sequencer().current_sequence(), 0);
+
+    primary.on_request(request, None).await;
+    let prepare = retained_prepare(&primary, 1);
+    assert_ne!(prepare.header().checksum_body, 0);
+    let mut payload = prepare.deep_copy();
+    *payload.as_mut_slice().last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(payload.header(), payload.as_slice()),
+        Ok(())
+    );
+    let mut stamp = prepare.deep_copy();
+    stamp.as_mut_slice()[size_of::<PrepareHeader>() + BATCH_CHECKSUM_OFFSET] ^= 1;
+    assert_eq!(
+        verify_prepare_integrity(stamp.header(), stamp.as_slice()),
+        Ok(())
+    );
+    let mut legacy = checksummed_segment_prepare(1, 0, 0, b"legacy");
+    assert_eq!(legacy.header().checksum_body, 0);
+    *legacy.as_mut_slice().last_mut().unwrap() ^= 1;
+
+    for replica in [0, 1] {
+        let (mut receiver, _) = recording_partition_at(replica, 3);
+        if receiver.consensus.is_primary() {
+            receiver
+                .consensus
+                .pipeline_message(PlaneKind::Partitions, &prepare);
+        }
+        let sent = receiver.consensus().message_bus().sent_to_replicas.clone();
+        for (damage, bad) in [
+            ("payload", &payload),
+            ("batch checksum", &stamp),
+            ("legacy payload", &legacy),
+        ] {
+            receiver.on_replicate(bad.clone()).await;
+            assert!(
+                !receiver.log.journal().inner.holds_op(1),
+                "{replica}: {damage}"
+            );
+            assert!(sent.borrow().is_empty(), "{replica}: {damage}");
+            assert!(receiver.fatal.is_none(), "{replica}: {damage}");
+        }
+
+        receiver.on_replicate(prepare.clone()).await;
+        assert_eq!(
+            retained_prepare(&receiver, 1).as_slice(),
+            prepare.as_slice()
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_gap_when_replicating_should_check_the_header_before_the_gap_and_the_body_after() {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    for client in [1, 2] {
+        let request = send_request_for_client(primary.namespace(), client);
+        primary.on_request(request, None).await;
+    }
+    let second = retained_prepare(&primary, 2);
+    let bad_header = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.commit = 1;
+        });
+    let bad_body = second
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.checksum_body ^= 1;
+            header.checksum = header.identity_checksum();
+        });
+
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.on_replicate(bad_header).await;
+    assert_eq!(backup.consensus.commit_max(), 0);
+    assert_eq!(backup.prepare_gap_drops(), 0);
+    backup.on_replicate(bad_body.clone()).await;
+    assert_eq!(backup.prepare_gap_drops(), 1);
+
+    backup.on_replicate(retained_prepare(&primary, 1)).await;
+    backup.on_replicate(bad_body).await;
+    assert!(!backup.log.journal().inner.holds_op(2));
+    backup.on_replicate(second.clone()).await;
+    assert_eq!(retained_prepare(&backup, 2).as_slice(), second.as_slice());
+}
+
+#[compio::test]
 async fn given_in_flight_send_when_storing_committed_offset_should_admit_independent_requests() {
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let namespace = partition.namespace();
     partition
         .on_request(send_request_for_client(namespace, 1), None)
@@ -409,6 +537,7 @@ async fn given_unstaged_auto_commit_when_another_key_completes_should_admit_only
     install_test_owner(&mut partition, 7, 42).await;
     install_test_owner(&mut partition, 8, 42).await;
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let namespace = partition.namespace();
     let request = send_request_for_client(namespace, 1).transmute_header(
         |mut header, next: &mut RoutedRequestHeader| {
@@ -560,12 +689,14 @@ async fn given_an_acked_op_above_the_known_commit_when_installing_a_lower_offer_
         .await
         .unwrap();
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         dedup_capacity: consensus::CLIENTS_TABLE_MAX,
         required_metadata_frontier: 0,
         prepare_checksum: Some(first.header().checksum),
         checkpoint_prepare: first.as_slice().to_vec(),
         next_offset: 1,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -889,6 +1020,110 @@ async fn given_unflushed_wal_when_reporting_replication_progress_should_honor_to
             "the unsynced tail cannot hide the durable prefix"
         );
     }
+}
+
+#[compio::test]
+async fn given_a_committed_send_the_wal_has_not_synced_when_reporting_replication_progress_should_not_count_it_received()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.runtime_options.durability = iggy_common::Durability::Persisted;
+    backup.open_persistence().await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"committed");
+    let header = *prepare.header();
+    backup.consensus().sequencer().set_sequence(header.op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(prepare.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(backup.submit_prepare_persistence(prepare.into_frozen(), Operation::SendMessages));
+    backup.consensus().advance_commit_max(header.op);
+    backup.consensus().advance_commit_min(header.op);
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: header.op,
+            received_op: 0,
+        }),
+        "a committed op the WAL has not synced is held but not received"
+    );
+
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(persistence.is_durable(&header));
+    assert_eq!(
+        backup.replication_progress(),
+        Some(consensus::BackupPrefix {
+            held_op: header.op,
+            received_op: header.op,
+        })
+    );
+}
+
+#[compio::test]
+async fn given_a_duplicate_of_a_synced_prepare_when_reporting_replication_progress_should_keep_later_unsynced_ops_unreceived()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut backup, _) = recording_partition_at(1, 3);
+    backup.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    backup.runtime_options.durability = iggy_common::Durability::Persisted;
+    backup.open_persistence().await.unwrap();
+    let persistence = Rc::clone(backup.persistence.as_ref().unwrap());
+    let first = checksummed_segment_prepare(1, 0, 0, b"synced");
+    let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"unsynced");
+    backup
+        .consensus()
+        .sequencer()
+        .set_sequence(first.header().op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(first.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(
+        backup.submit_prepare_persistence(first.clone().into_frozen(), Operation::SendMessages)
+    );
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(persistence.is_durable(first.header()));
+    let op = second.header().op;
+    backup.consensus().sequencer().set_sequence(op);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(second.clone().into_frozen())
+        .await
+        .unwrap();
+    assert!(backup.submit_prepare_persistence(second.into_frozen(), Operation::SendMessages));
+    backup.consensus().advance_commit_max(op);
+    backup.consensus().advance_commit_min(first.header().op);
+    backup.consensus().advance_commit_min(op);
+    let expected = Some(consensus::BackupPrefix {
+        held_op: op,
+        received_op: first.header().op,
+    });
+    assert_eq!(backup.replication_progress(), expected);
+
+    assert!(backup.submit_prepare_persistence(first.into_frozen(), Operation::SendMessages));
+
+    assert_eq!(persistence.durable_op(), 1);
+    assert_eq!(
+        backup.replication_progress(),
+        expected,
+        "a retransmitted prepare the WAL already held cannot count a later unsynced op received"
+    );
 }
 
 #[compio::test]
@@ -1461,7 +1696,7 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     let temporary = directory
         .path()
         .join(format!("prepares-0/receipts-{}.checkpoint.tmp", header.op));
-    std::fs::create_dir(temporary).unwrap();
+    std::fs::create_dir(&temporary).unwrap();
     persistence.request_checkpoint();
     partition.checkpoint_persistence(&repair_config()).await;
     assert!(
@@ -1475,6 +1710,10 @@ async fn receipt_publication_failure_preserves_the_paired_wal_frontier() {
     );
     assert_eq!(persistence.head(), header.op);
     assert_eq!(std::fs::read(&frontier).unwrap(), before);
+    assert!(
+        !temporary.with_extension("spill.staging").exists(),
+        "failed receipt publication left a scratch file that recovery cannot reclaim"
+    );
     assert!(
         !directory
             .path()

@@ -1715,7 +1715,7 @@ func (e CannotOpenConsumerOffsetsFile) Is(target error) bool {
 type TooManyConsumerOffsets struct{}
 
 func (e TooManyConsumerOffsets) Error() string {
-	return "consumer offset limit reached for partition, raise [partition] consumer_offsets_max"
+	return "consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind"
 }
 func (e TooManyConsumerOffsets) Code() Code { return 3024 }
 func (e TooManyConsumerOffsets) Is(target error) bool {
@@ -3411,7 +3411,7 @@ func (e ClusterAttestationMismatch) Is(target error) bool {
 type ClusterMigrationUnsupportedProfile struct{}
 
 func (e ClusterMigrationUnsupportedProfile) Error() string {
-	return "export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+	return "export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
 }
 func (e ClusterMigrationUnsupportedProfile) Code() Code { return 15061 }
 func (e ClusterMigrationUnsupportedProfile) Is(target error) bool {
@@ -3449,6 +3449,17 @@ func (e ClusterImportSignatureInvalid) Error() string {
 func (e ClusterImportSignatureInvalid) Code() Code { return 15064 }
 func (e ClusterImportSignatureInvalid) Is(target error) bool {
 	_, ok := target.(ClusterImportSignatureInvalid)
+	return ok
+}
+
+type ClusterOriginRecoveryPending struct{}
+
+func (e ClusterOriginRecoveryPending) Error() string {
+	return "the geo topics of a lost cluster wait for their origin recovery"
+}
+func (e ClusterOriginRecoveryPending) Code() Code { return 15065 }
+func (e ClusterOriginRecoveryPending) Is(target error) bool {
+	_, ok := target.(ClusterOriginRecoveryPending)
 	return ok
 }
 
@@ -3765,6 +3776,7 @@ var (
 	ErrClusterImportNotEmpty                      = ClusterImportNotEmpty{}
 	ErrClusterMigrationReceiptMismatch            = ClusterMigrationReceiptMismatch{}
 	ErrClusterImportSignatureInvalid              = ClusterImportSignatureInvalid{}
+	ErrClusterOriginRecoveryPending               = ClusterOriginRecoveryPending{}
 )
 
 type Code uint32
@@ -4082,6 +4094,7 @@ const (
 	ClusterImportNotEmptyCode                      Code = 15062
 	ClusterMigrationReceiptMismatchCode            Code = 15063
 	ClusterImportSignatureInvalidCode              Code = 15064
+	ClusterOriginRecoveryPendingCode               Code = 15065
 )
 
 func (c Code) String() string {
@@ -4710,6 +4723,8 @@ func (c Code) String() string {
 		return "ClusterMigrationReceiptMismatch"
 	case ClusterImportSignatureInvalidCode:
 		return "ClusterImportSignatureInvalid"
+	case ClusterOriginRecoveryPendingCode:
+		return "ClusterOriginRecoveryPending"
 	default:
 		return "Unknown error code"
 	}
@@ -5341,6 +5356,8 @@ func FromCode(code Code) IggyError {
 		return ErrClusterMigrationReceiptMismatch
 	case ClusterImportSignatureInvalidCode:
 		return ErrClusterImportSignatureInvalid
+	case ClusterOriginRecoveryPendingCode:
+		return ErrClusterOriginRecoveryPending
 	default:
 		return ErrError
 	}

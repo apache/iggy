@@ -22,7 +22,9 @@ use crate::vsr::{decode_reply, encode_request_header};
 use bytes::Bytes;
 use iggy_binary_protocol::MAX_RECORD_SIZE;
 use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::codes::{FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE};
+use iggy_binary_protocol::codes::{
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, POLL_MESSAGES_DEFERRED_CODE,
+};
 use iggy_binary_protocol::consensus::{HEADER_SIZE, RequestHeader};
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::responses::messages::FetchMessagesResponse;
@@ -30,6 +32,7 @@ use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEAD
 #[cfg(test)]
 use iggy_common::DiagnosticEvent;
 use iggy_common::IggyError;
+use iggy_common::transient_retries_off;
 use mux::MuxLink;
 use quic::QuicLink;
 use rustls::crypto::CryptoProvider;
@@ -177,12 +180,21 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Reply, IggyError> {
-        self.send_settled(frame, deadline, sent, None).await
+        self.send_settled(frame, deadline, sent, None)
+            .await
+            .map_err(|error| {
+                if matches!(error, IggyError::StaleClient) {
+                    IggyError::Disconnected
+                } else {
+                    error
+                }
+            })
     }
 
     /// [`Self::send`] of a committing deferred request. When its caller leaves after the send,
     /// the link cancels it, and the one reply that the server sends for the cancel goes to
-    /// `late`, or the error that ends the link first.
+    /// `late`, or the error that ends the link first. A `StaleClient` eviction ends the frame
+    /// as `StaleClient`, so its caller can tell a detached session from a lost link.
     pub(crate) async fn send_settled(
         &self,
         frame: Frame,
@@ -193,17 +205,10 @@ impl Link {
         if Instant::now() >= deadline {
             return Err(IggyError::NotConnected);
         }
-        let result = match self {
+        match self {
             Self::Mux(link) => link.send(frame, deadline, sent, late).await,
             Self::Quic(link) => link.send(frame, deadline, sent, late).await,
-        };
-        result.map_err(|error| {
-            if matches!(error, IggyError::StaleClient) {
-                IggyError::Disconnected
-            } else {
-                error
-            }
-        })
+        }
     }
 
     /// Returns when the link closes, for any reason.
@@ -211,6 +216,14 @@ impl Link {
         match self {
             Self::Mux(link) => link.closed().await,
             Self::Quic(link) => link.closed().await,
+        }
+    }
+
+    /// Drops any late-reply state held for an abandoned committing request.
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        match self {
+            Self::Mux(link) => link.forget_cancelled(request),
+            Self::Quic(link) => link.forget_cancelled(request),
         }
     }
 
@@ -279,11 +292,11 @@ pub fn backoff(attempt: u32, base: Duration, cap: Duration, draw: f64) -> Durati
 }
 
 /// Sleeps the [`backoff`] pause before retry `retry` of a request. Returns
-/// false instead if the retry cannot start before `deadline`. `draw` is the
-/// random fraction of the pause.
+/// false instead if the retry cannot start before `deadline`, or if the caller
+/// turned such retries off. `draw` is the random fraction of the pause.
 pub async fn pause_before_retry(retry: u32, deadline: Instant, draw: f64) -> bool {
     let pause = backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, draw);
-    if Instant::now() + pause >= deadline {
+    if transient_retries_off() || Instant::now() + pause >= deadline {
         return false;
     }
     sleep(pause).await;
@@ -310,7 +323,7 @@ impl Frame {
                 .map(|request| {
                     (request.max_bytes as usize).max(POLL_RESPONSE_HEADER_SIZE + MAX_RECORD_SIZE)
                 }),
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 FetchMessagesRequest::decode_from(&self.body)
                     .ok()
                     .map(|request| {

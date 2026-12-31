@@ -19,11 +19,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { ResponseError } from '../error.utils.js';
 import { Command, COMMITTED_RESULT_MARKER, HEADER_SIZE, REPLY_OFFSET, REQUEST_OFFSET } from './header.js';
-import { prepareVsrCommand, VsrSession } from './index.js';
+import {
+  prepareVsrCommand, releaseSendBuffer, takePooledFrameBacking, VsrSession
+} from './index.js';
 import { Operation } from './operation.js';
 import { validateReplyForRequest } from './reply.js';
 import { COMMAND_CODE } from '../command.code.js';
-import { serializeSendMessages } from '../message/message.utils.js';
+import { serializeSendMessages, serializeSendMessagesWithHeadroom } from '../message/message.utils.js';
 import { Partitioning } from '../message/partitioning.utils.js';
 
 const BIND_SECRET = Buffer.alloc(32, 0x5a);
@@ -185,5 +187,32 @@ describe('VSR custom request framing', () => {
       Buffer.alloc(0)
     );
     assert.equal(metadata.readBigUInt64LE(REQUEST_OFFSET.request), 3n);
+  });
+
+  it('encodes headroom SendMessages identically to standard framing and never aliases retries', () => {
+    const sessionA = new VsrSession(9n);
+    const sessionB = new VsrSession(9n);
+    sessionA.bind(55n);
+    sessionB.bind(55n);
+    const msgs = [{ id: 123n, payload: Buffer.from('hello world'), originTimestamp: 1_700_000_000_000n }];
+    const plain = serializeSendMessages(1, 2, msgs, Partitioning.PartitionId(0));
+    const headroom = serializeSendMessagesWithHeadroom(1, 2, msgs, Partitioning.PartitionId(0));
+
+    const frameA = sessionA.encode(COMMAND_CODE.SendMessages, plain);
+    const frameB = sessionB.encode(COMMAND_CODE.SendMessages, headroom);
+    assert.deepEqual(frameB, frameA);
+
+    // Re-encoding the same headroom buffer (as on retry/restart) must allocate a fresh frame and not mutate frameB.
+    const snapshotB = Buffer.from(frameB);
+    const retryB = sessionB.encode(COMMAND_CODE.SendMessages, headroom);
+    assert.equal(retryB.readBigUInt64LE(REQUEST_OFFSET.request), 2n);
+    assert.equal(frameB.readBigUInt64LE(REQUEST_OFFSET.request), 1n);
+    assert.deepEqual(frameB, snapshotB);
+    assert.deepEqual(retryB.subarray(HEADER_SIZE), plain);
+
+    const backing = takePooledFrameBacking(frameB);
+    assert.ok(backing !== undefined);
+    assert.equal(takePooledFrameBacking(frameB), undefined);
+    releaseSendBuffer(backing);
   });
 });

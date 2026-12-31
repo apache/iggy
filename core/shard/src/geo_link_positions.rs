@@ -48,7 +48,7 @@ use iggy_object_store::{GeoLog, GeoPosition, PositionHolder, PositionValue};
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
 use server_common::sharding::IggyNamespace;
 
-use crate::geo_positions::{LocalLog, LogPositions};
+use crate::geo_positions::{LocalLog, LogPositions, followed_needs_refresh};
 
 /// The log of a `geo_link` topic, with the `cluster_uid` of the cluster that
 /// writes it. A cluster built again under the same origin writes another log,
@@ -71,15 +71,15 @@ pub struct LinkLocalLog {
     pub local: LocalLog,
 }
 
-/// The node did not finish its first round of positions since it started,
-/// so what it would answer may miss positions that its partitions hold.
+/// The node did not read the positions of its partitions of the log since it
+/// started, so what it would answer may miss positions that they hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the node did not read the positions of its partitions yet")]
 pub struct LinkPositionsNotReady;
 
 /// What the node holds of the positions of the logs of `geo_link` topics,
-/// for every shard: shard 0 writes it after each round, and the shard that
-/// takes a `GetGeoPositions` request reads it.
+/// for every shard: the round shard writes it after each round, and the
+/// shard that takes a `GetGeoPositions` request reads it.
 #[derive(Debug, Clone, Default)]
 pub struct LinkPositions {
     board: Arc<Mutex<Board>>,
@@ -87,14 +87,26 @@ pub struct LinkPositions {
 
 #[derive(Debug, Default)]
 struct Board {
-    /// A round of every log ended since the node started.
-    ready: bool,
+    /// The held logs that a round since the node started read every replica
+    /// of here, see [`LinkPositions::record_with_followed`].
+    read: BTreeSet<LinkLog>,
+    /// What the node holds of the positions of each held log.
     logs: BTreeMap<LinkLog, HeldLog>,
+}
+
+/// Active and recently forgotten positions of one `geo_link` log, by partition id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkLogSnapshot {
+    /// Active positions held by each partition.
+    pub positions: LogPositions,
+    /// Bounded recently forgotten ended holders published for peer confirmation.
+    pub forgotten: LogPositions,
 }
 
 #[derive(Debug)]
 struct HeldLog {
     positions: LogPositions,
+    forgotten: LogPositions,
     partitions: Vec<GeoPartitionPositions>,
     marker: u64,
 }
@@ -230,43 +242,111 @@ impl LinkPositions {
     /// Take what a round of every log found: `found`, the positions of the
     /// partitions the node leads, by log. `held` names every log that a
     /// topic of this cluster holds now. A log that is no longer held is
-    /// forgotten. A log keeps the partitions the node stopped leading as it
-    /// last held them: positions only rise, so a peer that reads every node
-    /// keeps the new primary's.
-    pub fn record(&self, found: BTreeMap<LinkLog, LogPositions>, held: &BTreeSet<LinkLog>) {
+    /// forgotten. `unread` names the logs that the round did not read every
+    /// replica of, see [`Self::record_with_followed`].
+    pub fn record(
+        &self,
+        found: BTreeMap<LinkLog, LogPositions>,
+        held: &BTreeSet<LinkLog>,
+        unread: &BTreeSet<LinkLog>,
+    ) {
+        let snapshots = found
+            .into_iter()
+            .map(|(link, positions)| {
+                (
+                    link,
+                    LinkLogSnapshot {
+                        positions,
+                        forgotten: LogPositions::new(),
+                    },
+                )
+            })
+            .collect();
+        self.record_with_followed(snapshots, BTreeMap::new(), None, held, unread);
+    }
+
+    /// Take what a round of every log found for led partitions (`found`),
+    /// refresh already-held followed partitions (`followed`) when a reset
+    /// advanced or an entry left, and drop partitions outside `hosted` (when
+    /// supplied).
+    ///
+    /// `unread` names the logs that the round did not read every replica of
+    /// here: a shard did not scan the log, the storage was not verified, a
+    /// committed replica was not built at the current revision of its
+    /// partition, a primary had commits left to fold or an in-flight command,
+    /// or a replica was neither leading a running view nor following one nor
+    /// awaiting state transfer for missing local data. Such a replica may lead
+    /// its partition later, as after a restart. So a log is answered only
+    /// after a round that did not name it.
+    pub fn record_with_followed(
+        &self,
+        mut found: BTreeMap<LinkLog, LinkLogSnapshot>,
+        mut followed: BTreeMap<LinkLog, LinkLogSnapshot>,
+        hosted: Option<&BTreeMap<LinkLog, BTreeSet<u32>>>,
+        held: &BTreeSet<LinkLog>,
+        unread: &BTreeSet<LinkLog>,
+    ) {
         let mut board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
         board.logs.retain(|link, _| held.contains(link));
-        for (link, reported) in found {
-            if !held.contains(&link) {
-                continue;
-            }
-            let mut positions = board
-                .logs
-                .get(&link)
-                .map_or_else(LogPositions::new, |previous| previous.positions.clone());
-            for (partition_id, holders) in reported {
-                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
-                    positions.insert(partition_id, without_link_holders(holders));
-            }
-            if board
-                .logs
-                .get(&link)
-                .is_some_and(|previous| previous.positions == positions)
-            {
-                continue;
-            }
-            let partitions = to_wire(&positions);
-            let marker = positions_marker(&partitions);
-            let _: Option<HeldLog> = board.logs.insert(
-                link,
-                HeldLog {
-                    positions,
-                    partitions,
-                    marker,
-                },
-            );
+        board.read.retain(|link| held.contains(link));
+        board.read.extend(held.difference(unread).cloned());
+        let empty_hosted = BTreeSet::new();
+        let mut candidate_links: BTreeSet<LinkLog> = found
+            .keys()
+            .chain(followed.keys())
+            .filter(|link| held.contains(*link))
+            .cloned()
+            .collect();
+        if hosted.is_some() {
+            candidate_links.extend(board.logs.keys().cloned());
         }
-        board.ready = true;
+        for link in candidate_links {
+            let led = found.remove(&link).unwrap_or_default();
+            let followed_log = followed.remove(&link);
+            let hosted_set = hosted.map(|map| map.get(&link).unwrap_or(&empty_hosted));
+            match board.logs.entry(link) {
+                std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                    let entry = occupied.get_mut();
+                    let changed = merge_link_log_in_place(
+                        &mut entry.positions,
+                        &mut entry.forgotten,
+                        led,
+                        followed_log,
+                        hosted_set,
+                    );
+                    if !changed {
+                        continue;
+                    }
+                    if entry.positions.is_empty() && entry.forgotten.is_empty() {
+                        let _: HeldLog = occupied.remove();
+                    } else {
+                        entry.partitions = to_wire_snapshot(&entry.positions, &entry.forgotten);
+                        entry.marker = positions_marker(&entry.partitions);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    let mut positions = LogPositions::new();
+                    let mut forgotten = LogPositions::new();
+                    let _: bool = merge_link_log_in_place(
+                        &mut positions,
+                        &mut forgotten,
+                        led,
+                        followed_log,
+                        hosted_set,
+                    );
+                    if !positions.is_empty() || !forgotten.is_empty() {
+                        let partitions = to_wire_snapshot(&positions, &forgotten);
+                        let marker = positions_marker(&partitions);
+                        let _: &mut HeldLog = vacant.insert(HeldLog {
+                            positions,
+                            forgotten,
+                            partitions,
+                            marker,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// The answer to a `GetGeoPositions` request for `link` from a caller
@@ -274,7 +354,9 @@ impl LinkPositions {
     /// from `from_partition_id`, see [`GEO_POSITIONS_PAGE_BYTES`].
     ///
     /// # Errors
-    /// [`LinkPositionsNotReady`] until the first round of every log ended.
+    /// [`LinkPositionsNotReady`] until a round read the log, see
+    /// [`Self::record_with_followed`]. The node's metadata may hold a log
+    /// that no round found yet, whose replicas here may hold positions.
     pub fn answer(
         &self,
         link: &LinkLog,
@@ -282,7 +364,7 @@ impl LinkPositions {
         from_partition_id: u32,
     ) -> Result<GeoPositionsResponse, LinkPositionsNotReady> {
         let board = self.board.lock().unwrap_or_else(PoisonError::into_inner);
-        if !board.ready {
+        if !board.read.contains(link) {
             return Err(LinkPositionsNotReady);
         }
         let marker = board
@@ -304,6 +386,80 @@ impl LinkPositions {
             next_partition_id,
         })
     }
+}
+
+fn merge_link_log_in_place(
+    positions: &mut LogPositions,
+    forgotten: &mut LogPositions,
+    mut led: LinkLogSnapshot,
+    followed: Option<LinkLogSnapshot>,
+    hosted: Option<&BTreeSet<u32>>,
+) -> bool {
+    let empty_holders = BTreeMap::new();
+    let mut changed = false;
+    if let Some(kept) = hosted {
+        let before_pos = positions.len();
+        let before_forg = forgotten.len();
+        positions.retain(|partition_id, _| kept.contains(partition_id));
+        forgotten.retain(|partition_id, _| kept.contains(partition_id));
+        changed |= positions.len() != before_pos || forgotten.len() != before_forg;
+    }
+    let led_partitions: BTreeSet<u32> = led.positions.keys().copied().collect();
+    for (partition_id, holders) in led.positions {
+        let cleaned = without_link_holders(holders);
+        if positions.get(&partition_id) != Some(&cleaned) {
+            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                positions.insert(partition_id, cleaned);
+            changed = true;
+        }
+        let cleaned_forgotten = led
+            .forgotten
+            .remove(&partition_id)
+            .map_or_default(without_link_holders);
+        if cleaned_forgotten.is_empty() {
+            if forgotten.remove(&partition_id).is_some() {
+                changed = true;
+            }
+        } else if forgotten.get(&partition_id) != Some(&cleaned_forgotten) {
+            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                forgotten.insert(partition_id, cleaned_forgotten);
+            changed = true;
+        }
+    }
+    if let Some(mut followed_log) = followed {
+        for (partition_id, holders) in followed_log.positions {
+            if led_partitions.contains(&partition_id) {
+                continue;
+            }
+            let Some(prior_positions) = positions.get(&partition_id) else {
+                continue;
+            };
+            let prior_forgotten = forgotten.get(&partition_id).unwrap_or(&empty_holders);
+            let current_positions = without_link_holders(holders);
+            let current_forgotten = followed_log
+                .forgotten
+                .remove(&partition_id)
+                .map_or_default(without_link_holders);
+            if followed_needs_refresh(
+                prior_positions,
+                prior_forgotten,
+                &current_positions,
+                &current_forgotten,
+            ) {
+                let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                    positions.insert(partition_id, current_positions);
+                if current_forgotten.is_empty() {
+                    let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                        forgotten.remove(&partition_id);
+                } else {
+                    let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                        forgotten.insert(partition_id, current_forgotten);
+                }
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// The partitions of `held` from `from_partition_id` that fit one answer,
@@ -331,66 +487,133 @@ fn page(
 /// groups of the link itself.
 #[must_use]
 pub fn to_wire(positions: &LogPositions) -> Vec<GeoPartitionPositions> {
-    positions
-        .iter()
-        .map(|(partition_id, holders)| GeoPartitionPositions {
-            partition_id: *partition_id,
-            entries: holders
-                .iter()
-                .filter(|(holder, _)| !is_link_holder(holder))
-                .map(|(holder, position)| GeoPositionEntry {
-                    holder: match holder {
-                        PositionHolder::Group(name) => GeoHolder::Group(name.clone()),
-                        PositionHolder::ExternalGroup(name) => {
-                            GeoHolder::ExternalGroup(name.clone())
-                        }
-                        PositionHolder::Consumer(id) => GeoHolder::Consumer(*id),
-                    },
-                    reset: position.reset,
-                    value: match position.value {
+    to_wire_snapshot(positions, &LogPositions::new())
+}
+
+/// The active and recently forgotten positions of a log as `GetGeoPositions`
+/// carries them, without the groups of the link itself.
+#[must_use]
+pub fn to_wire_snapshot(
+    positions: &LogPositions,
+    forgotten: &LogPositions,
+) -> Vec<GeoPartitionPositions> {
+    let partition_ids: BTreeSet<u32> = positions.keys().chain(forgotten.keys()).copied().collect();
+    partition_ids
+        .into_iter()
+        .map(|partition_id| {
+            let mut entries: BTreeMap<GeoHolder, GeoPositionEntry> = BTreeMap::new();
+            if let Some(holders) = positions.get(&partition_id) {
+                for (holder, position) in holders {
+                    if is_link_holder(holder) {
+                        continue;
+                    }
+                    let wire_holder = to_wire_holder(holder);
+                    let value = match position.value {
                         PositionValue::Deleted => GeoPositionValue::Deleted,
                         PositionValue::Unset => GeoPositionValue::Unset,
                         PositionValue::Offset(offset) => GeoPositionValue::Offset(offset),
-                    },
-                })
-                .collect(),
+                    };
+                    let _: Option<GeoPositionEntry> = entries.insert(
+                        wire_holder.clone(),
+                        GeoPositionEntry {
+                            holder: wire_holder,
+                            reset: position.reset,
+                            value,
+                        },
+                    );
+                }
+            }
+            if let Some(holders) = forgotten.get(&partition_id) {
+                for (holder, position) in holders {
+                    if is_link_holder(holder) {
+                        continue;
+                    }
+                    let wire_holder = to_wire_holder(holder);
+                    if entries.contains_key(&wire_holder) {
+                        continue;
+                    }
+                    let value = match position.value {
+                        PositionValue::Deleted => GeoPositionValue::ForgottenDeleted,
+                        PositionValue::Unset => GeoPositionValue::ForgottenUnset,
+                        PositionValue::Offset(_) => continue,
+                    };
+                    let _: Option<GeoPositionEntry> = entries.insert(
+                        wire_holder.clone(),
+                        GeoPositionEntry {
+                            holder: wire_holder,
+                            reset: position.reset,
+                            value,
+                        },
+                    );
+                }
+            }
+            GeoPartitionPositions {
+                partition_id,
+                entries: entries.into_values().collect(),
+            }
         })
         .collect()
 }
 
-/// The positions of a log that a peer's node answered, without the groups
-/// of the link itself.
+fn to_wire_holder(holder: &PositionHolder) -> GeoHolder {
+    match holder {
+        PositionHolder::Group(name) => GeoHolder::Group(name.clone()),
+        PositionHolder::ExternalGroup(name) => GeoHolder::ExternalGroup(name.clone()),
+        PositionHolder::Consumer(id) => GeoHolder::Consumer(*id),
+    }
+}
+
+/// The active positions of a log that a peer's node answered, without the
+/// groups of the link itself.
 #[must_use]
 pub fn from_wire(partitions: Vec<GeoPartitionPositions>) -> LogPositions {
-    partitions
-        .into_iter()
-        .map(|partition| {
-            let holders = partition
-                .entries
-                .into_iter()
-                .map(|entry| {
-                    let holder = match entry.holder {
-                        GeoHolder::Group(name) => PositionHolder::Group(name),
-                        GeoHolder::ExternalGroup(name) => PositionHolder::ExternalGroup(name),
-                        GeoHolder::Consumer(id) => PositionHolder::Consumer(id),
-                    };
-                    let value = match entry.value {
-                        GeoPositionValue::Deleted => PositionValue::Deleted,
-                        GeoPositionValue::Unset => PositionValue::Unset,
-                        GeoPositionValue::Offset(offset) => PositionValue::Offset(offset),
-                    };
-                    (
-                        holder,
-                        GeoPosition {
-                            reset: entry.reset,
-                            value,
-                        },
-                    )
-                })
-                .collect();
-            (partition.partition_id, without_link_holders(holders))
-        })
-        .collect()
+    from_wire_snapshot(partitions).positions
+}
+
+/// The active and recently forgotten positions of a log that a peer's node
+/// answered, without the groups of the link itself.
+#[must_use]
+pub fn from_wire_snapshot(partitions: Vec<GeoPartitionPositions>) -> LinkLogSnapshot {
+    let mut positions = LogPositions::new();
+    let mut forgotten = LogPositions::new();
+    for partition in partitions {
+        let mut active = BTreeMap::new();
+        let mut dropped = BTreeMap::new();
+        for entry in partition.entries {
+            let holder = match entry.holder {
+                GeoHolder::Group(name) => PositionHolder::Group(name),
+                GeoHolder::ExternalGroup(name) => PositionHolder::ExternalGroup(name),
+                GeoHolder::Consumer(id) => PositionHolder::Consumer(id),
+            };
+            if is_link_holder(&holder) {
+                continue;
+            }
+            let (target, value) = match entry.value {
+                GeoPositionValue::Deleted => (&mut active, PositionValue::Deleted),
+                GeoPositionValue::Unset => (&mut active, PositionValue::Unset),
+                GeoPositionValue::Offset(offset) => (&mut active, PositionValue::Offset(offset)),
+                GeoPositionValue::ForgottenDeleted => (&mut dropped, PositionValue::Deleted),
+                GeoPositionValue::ForgottenUnset => (&mut dropped, PositionValue::Unset),
+            };
+            let _: Option<GeoPosition> = target.insert(
+                holder,
+                GeoPosition {
+                    reset: entry.reset,
+                    value,
+                },
+            );
+        }
+        let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+            positions.insert(partition.partition_id, active);
+        if !dropped.is_empty() {
+            let _: Option<BTreeMap<PositionHolder, GeoPosition>> =
+                forgotten.insert(partition.partition_id, dropped);
+        }
+    }
+    LinkLogSnapshot {
+        positions,
+        forgotten,
+    }
 }
 
 /// `holders` without the groups of the link itself.
@@ -469,7 +692,11 @@ mod tests {
             .map(|index| (PositionHolder::Group(format!("{index:0>250}")), at(index)))
             .collect();
         let positions: LogPositions = (0..5).map(|id| (id, holders.clone())).collect();
-        board.record(BTreeMap::from([(link(1), positions.clone())]), &held);
+        board.record(
+            BTreeMap::from([(link(1), positions.clone())]),
+            &held,
+            &BTreeSet::new(),
+        );
 
         let mut collected = LogPositions::new();
         let mut markers = BTreeSet::new();
@@ -517,6 +744,7 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(7))]))]),
             &held,
+            &BTreeSet::new(),
         );
         let (marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions, partition(&[(billing(), at(7))]));
@@ -527,6 +755,7 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(8))]))]),
             &held,
+            &BTreeSet::new(),
         );
         let (changed, positions) = positions_of(board.answer(&link(1), marker, 0).unwrap());
         assert_ne!(changed, marker);
@@ -536,10 +765,63 @@ mod tests {
     #[test]
     fn given_a_log_the_node_leads_nothing_of_when_answering_should_hand_out_no_positions() {
         let board = LinkPositions::default();
-        board.record(BTreeMap::new(), &BTreeSet::from([link(1)]));
+        board.record(
+            BTreeMap::new(),
+            &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
+        );
         let (marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert!(positions.is_empty());
         assert_ne!(marker, 0);
+    }
+
+    #[test]
+    fn given_a_round_that_did_not_read_a_log_when_answering_should_refuse_it_until_a_round_reads_it()
+     {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1), link(2)]);
+        board.record(BTreeMap::new(), &held, &BTreeSet::from([link(1)]));
+
+        assert_eq!(board.answer(&link(1), 0, 0), Err(LinkPositionsNotReady));
+        let (_, positions) = positions_of(board.answer(&link(2), 0, 0).unwrap());
+        assert!(positions.is_empty(), "the round read every replica of it");
+
+        board.record(
+            BTreeMap::from([(link(1), partition(&[(billing(), at(12))]))]),
+            &held,
+            &BTreeSet::new(),
+        );
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
+        assert_eq!(positions, partition(&[(billing(), at(12))]));
+
+        board.record(BTreeMap::new(), &held, &BTreeSet::from([link(1)]));
+        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
+        assert_eq!(
+            positions,
+            partition(&[(billing(), at(12))]),
+            "a later view change keeps what the node read"
+        );
+    }
+
+    #[test]
+    fn given_a_log_held_after_the_last_round_when_answering_should_refuse_it_until_a_round_reads_it()
+     {
+        let board = LinkPositions::default();
+        board.record(
+            BTreeMap::new(),
+            &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
+        );
+
+        assert_eq!(board.answer(&link(2), 0, 0), Err(LinkPositionsNotReady));
+
+        board.record(
+            BTreeMap::from([(link(2), partition(&[(billing(), at(6))]))]),
+            &BTreeSet::from([link(1), link(2)]),
+            &BTreeSet::new(),
+        );
+        let (_, positions) = positions_of(board.answer(&link(2), 0, 0).unwrap());
+        assert_eq!(positions, partition(&[(billing(), at(6))]));
     }
 
     #[test]
@@ -548,10 +830,11 @@ mod tests {
         let held = BTreeSet::from([link(1)]);
         let mut first = partition(&[(billing(), at(3))]);
         first.insert(1, BTreeMap::from([(billing(), at(4))]));
-        board.record(BTreeMap::from([(link(1), first)]), &held);
+        board.record(BTreeMap::from([(link(1), first)]), &held, &BTreeSet::new());
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(5))]))]),
             &held,
+            &BTreeSet::new(),
         );
         let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions[&0][&billing()], at(5));
@@ -564,25 +847,25 @@ mod tests {
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
             &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
         );
-        board.record(BTreeMap::new(), &BTreeSet::new());
-        let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
-        assert!(positions.is_empty());
+        board.record(BTreeMap::new(), &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(board.answer(&link(1), 0, 0), Err(LinkPositionsNotReady));
     }
 
     #[test]
-    fn given_another_cluster_of_the_same_origin_when_answering_should_hand_out_nothing() {
+    fn given_another_cluster_of_the_same_origin_when_answering_should_refuse() {
         let board = LinkPositions::default();
         board.record(
             BTreeMap::from([(link(1), partition(&[(billing(), at(3))]))]),
             &BTreeSet::from([link(1)]),
+            &BTreeSet::new(),
         );
         let rebuilt = LinkLog {
             origin_cluster_uid: 0xB,
             ..link(1)
         };
-        let (_, positions) = positions_of(board.answer(&rebuilt, 0, 0).unwrap());
-        assert!(positions.is_empty());
+        assert_eq!(board.answer(&rebuilt, 0, 0), Err(LinkPositionsNotReady));
     }
 
     #[test]
@@ -595,6 +878,7 @@ mod tests {
                 partition(&[(billing(), at(3)), (reserved(), at(9))]),
             )]),
             &held,
+            &BTreeSet::new(),
         );
         let (_, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
         assert_eq!(positions, partition(&[(billing(), at(3))]));
@@ -666,5 +950,79 @@ mod tests {
             )]),
         );
         assert_eq!(from_wire(to_wire(&positions)), positions);
+    }
+
+    #[test]
+    fn given_followed_and_unhosted_linked_partitions_when_recording_should_refresh_resets_and_drop_unhosted()
+     {
+        let board = LinkPositions::default();
+        let held = BTreeSet::from([link(1)]);
+        let mut initial = partition(&[(billing(), at(3))]);
+        initial.insert(1, BTreeMap::from([(billing(), at(4))]));
+        board.record_with_followed(
+            BTreeMap::from([(
+                link(1),
+                LinkLogSnapshot {
+                    positions: initial,
+                    forgotten: LogPositions::new(),
+                },
+            )]),
+            BTreeMap::new(),
+            Some(&BTreeMap::from([(link(1), BTreeSet::from([0, 1]))])),
+            &held,
+            &BTreeSet::new(),
+        );
+
+        // Node stops leading both; partition 0 advances forward only (no rewrite),
+        // partition 1 is no longer hosted (dropped).
+        let (before_marker, _) = positions_of(board.answer(&link(1), 0, 0).unwrap());
+        board.record_with_followed(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                link(1),
+                LinkLogSnapshot {
+                    positions: partition(&[(billing(), at(9))]),
+                    forgotten: LogPositions::new(),
+                },
+            )]),
+            Some(&BTreeMap::from([(link(1), BTreeSet::from([0]))])),
+            &held,
+            &BTreeSet::new(),
+        );
+        let (after_drop_marker, positions) = positions_of(board.answer(&link(1), 0, 0).unwrap());
+        assert_ne!(after_drop_marker, before_marker);
+        assert_eq!(positions.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(
+            positions[&0][&billing()],
+            at(3),
+            "forward advance on followed partition does not rewrite"
+        );
+
+        // A reset or forgotten drop on followed partition 0 refreshes the board.
+        let dead = GeoPosition {
+            reset: 1,
+            value: PositionValue::Deleted,
+        };
+        board.record_with_followed(
+            BTreeMap::new(),
+            BTreeMap::from([(
+                link(1),
+                LinkLogSnapshot {
+                    positions: BTreeMap::from([(0, BTreeMap::new())]),
+                    forgotten: BTreeMap::from([(0, BTreeMap::from([(billing(), dead)]))]),
+                },
+            )]),
+            Some(&BTreeMap::from([(link(1), BTreeSet::from([0]))])),
+            &held,
+            &BTreeSet::new(),
+        );
+        let GeoPositionsResponse::Positions { partitions, .. } =
+            board.answer(&link(1), after_drop_marker, 0).unwrap()
+        else {
+            panic!("expected refreshed positions");
+        };
+        let decoded = from_wire_snapshot(partitions);
+        assert!(decoded.positions[&0].is_empty());
+        assert_eq!(decoded.forgotten[&0][&billing()], dead);
     }
 }

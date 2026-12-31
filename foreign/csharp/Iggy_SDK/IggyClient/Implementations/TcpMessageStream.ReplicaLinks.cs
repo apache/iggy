@@ -17,6 +17,7 @@
 
 using System.Net.Sockets;
 using System.Security.Authentication;
+using Apache.Iggy.Configuration;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
@@ -35,7 +36,10 @@ public sealed partial class TcpMessageStream
     private readonly SemaphoreSlim _replicaDials = new(MaxConcurrentReplicaDials, MaxConcurrentReplicaDials);
     private byte? _metadataReplica;
     private bool _clustered;
+    private bool RecoveryActive => _sessionRecoveryCancellation is { IsCancellationRequested: false };
+    private ulong? _pendingRecoveryGeneration;
     private TaskCompletionSource _replicaChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Func<Task>? BeforeRecoveryExitHook;
 
     private sealed class ReplicaSlot(byte replicaId, string endpoint, ulong generation)
     {
@@ -49,56 +53,47 @@ public sealed partial class TcpMessageStream
         internal bool Attached;
         internal bool DialFailed;
         internal bool RetriesExhausted;
+        internal int ConsecutiveHeartbeatMisses;
     }
 
-    private void InstallReplicaLinks(ClusterMetadata metadata)
+    private void InstallReplicaLinksLocked(ulong generation)
     {
-        var generation = _consensusSession.Generation;
-        lock (_pollRoutingGate)
+        _metadataReplica = _rosterLeader;
+        var endpoints = _replicaEndpoints;
+        var single = !_clustered && endpoints.Count == 1;
+        foreach (var slot in _replicaLinks.Values.ToArray())
         {
-            _metadataReplica = metadata.Nodes.FirstOrDefault(node => node.Role == ClusterNodeRole.Leader
-                && node.Status == ClusterNodeStatus.Healthy)?.ReplicaId;
-            var nodes = metadata.Nodes.Where(node => node.Endpoints.Tcp is > 0).ToArray();
-            // A single node advertises its own view of its address, such as a bind address or a container name,
-            // which a port mapping or a port-forward hides. Only the configured endpoint is known to reach it.
-            _clustered |= metadata.Nodes.Count() > 1 || (nodes.Length == 1 && _replicaLinks.Count > 0
-                && !_replicaLinks.ContainsKey(nodes[0].ReplicaId));
-            var single = !_clustered && nodes.Length == 1;
-            var endpoints = nodes.ToDictionary(node => node.ReplicaId, node => single
-                ? _baseAddress : ServerAddress.HostPort(node.Ip, node.Endpoints.Tcp));
-            foreach (var slot in _replicaLinks.Values.ToArray())
+            if (!endpoints.TryGetValue(slot.ReplicaId, out var endpoint) || endpoint != slot.Endpoint
+                || _consensusSession.LinkGeneration(slot.Generation) is null
+                || (slot.Failure is not null && !slot.RetriesExhausted))
             {
-                if (!endpoints.TryGetValue(slot.ReplicaId, out var endpoint) || endpoint != slot.Endpoint
-                    || _consensusSession.LinkGeneration(slot.Generation) is null)
-                {
-                    _replicaLinks.Remove(slot.ReplicaId);
-                    slot.Lifetime.Cancel();
-                    slot.Connection?.Dispose();
-                }
+                _replicaLinks.Remove(slot.ReplicaId);
+                slot.Lifetime.Cancel();
+                slot.Connection?.Dispose();
             }
-            foreach (var (replicaId, endpoint) in endpoints)
-            {
-                if (_replicaLinks.ContainsKey(replicaId))
-                {
-                    continue;
-                }
-                var slot = new ReplicaSlot(replicaId, endpoint, generation);
-                // With one node in the roster, the bootstrap reaches that node, because no other one serves TCP.
-                if (_connection is { IsReady: true } bootstrap
-                    && (single || ServerAddress.IsSame(endpoint, _connectedAddress)))
-                {
-                    slot.Connection = bootstrap;
-                    slot.Attached = true;
-                }
-                _replicaLinks.Add(replicaId, slot);
-                _ = Task.Run(() => RunReplicaLinkAsync(slot));
-            }
-            if (_metadataReplica is { } primary && endpoints.TryGetValue(primary, out var metadataEndpoint))
-            {
-                _currentAddress = metadataEndpoint;
-            }
-            NotifyReplicaChange();
         }
+        foreach (var (replicaId, endpoint) in endpoints)
+        {
+            if (_replicaLinks.ContainsKey(replicaId))
+            {
+                continue;
+            }
+            var slot = new ReplicaSlot(replicaId, endpoint, generation);
+            // With one node in the roster, the bootstrap reaches that node, because no other one serves TCP.
+            if (_connection is { IsReady: true, SessionBound: true } bootstrap
+                && (single || ServerAddress.IsSame(endpoint, _connectedAddress)))
+            {
+                slot.Connection = bootstrap;
+                slot.Attached = true;
+            }
+            _replicaLinks.Add(replicaId, slot);
+            _ = Task.Run(() => RunReplicaLinkAsync(slot));
+        }
+        if (_metadataReplica is { } primary && endpoints.TryGetValue(primary, out var metadataEndpoint))
+        {
+            _currentAddress = metadataEndpoint;
+        }
+        NotifyReplicaChange();
     }
 
     private async Task RunReplicaLinkAsync(ReplicaSlot slot)
@@ -145,8 +140,14 @@ public sealed partial class TcpMessageStream
                     try
                     {
                         connection = await DialReplicaAsync(slot.Endpoint, token);
-                        var snapshot = _consensusSession.Resolve(VsrOperation.NonReplicated);
-                        var binding = await BindSessionAsync(connection, snapshot.ClientId, snapshot.SessionId, token);
+                        if (_consensusSession.BindSnapshot() is not { } credentials)
+                        {
+                            connection.Dispose();
+                            connection = null;
+                            return;
+                        }
+                        var binding = await BindSessionAsync(connection, credentials.ClientId, credentials.Session,
+                            token, secret: credentials.BindSecret);
                         if (binding.Error is { } error)
                         {
                             throw error;
@@ -171,6 +172,7 @@ public sealed partial class TcpMessageStream
                         slot.Connection = connection;
                         slot.Attached = true;
                         slot.DialFailed = false;
+                        slot.ConsecutiveHeartbeatMisses = 0;
                         attempts = 0;
                         if (_metadataReplica == slot.ReplicaId && _connection is { } bootstrap
                             && !_replicaLinks.Values.Any(candidate => ReferenceEquals(candidate.Connection, bootstrap)))
@@ -320,14 +322,17 @@ public sealed partial class TcpMessageStream
     ///     failures, because no wait can bring a link back. With reconnection off and no link left, as after a
     ///     session failure, it throws NotConnectedException for the same reason.
     /// </summary>
-    private VsrConnection[] ReadyReplicaLinksOrThrow()
+    private VsrConnection[] ReadyReplicaLinksOrThrow(bool failFastWhenNoLinks = false)
     {
         lock (_pollRoutingGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var links = ReadyReplicaLinks();
-            if (links.Length == 0 && _replicaLinks.Count == 0 && !_configuration.ReconnectionSettings.Enabled)
+            if (links.Length == 0 && _replicaLinks.Count == 0
+                && (failFastWhenNoLinks || !_configuration.ReconnectionSettings.Enabled
+                    || (!RecoveryActive && _activeConnects == 0)))
             {
-                throw new NotConnectedException();
+                throw _consensusSession.StopCause ?? new NotConnectedException();
             }
             if (links.Length == 0 && _replicaLinks.Values.FirstOrDefault()?.Failure is { } failure
                 && _replicaLinks.Values.All(slot => slot.Failure is { } other && IsFinalLinkFailure(other)))
@@ -351,7 +356,9 @@ public sealed partial class TcpMessageStream
         {
             var ready = _replicaLinks.Values.Select(slot => slot.Connection).OfType<VsrConnection>()
                 .Where(connection => connection.IsReady).ToList();
-            if (_connection is { IsReady: true } bootstrap && !ready.Contains(bootstrap))
+            if (_connection is { IsReady: true } bootstrap
+                && (!_consensusSession.IsBound || bootstrap.SessionBound)
+                && !ready.Contains(bootstrap))
             {
                 ready.Add(bootstrap);
             }
@@ -391,36 +398,54 @@ public sealed partial class TcpMessageStream
             {
                 if (slot.Connection is { IsReady: true } connection && slot.Heartbeat is null or { IsCompleted: true })
                 {
-                    slot.Heartbeat = PingReplicaAsync(connection, slot.Lifetime.Token);
+                    slot.Heartbeat = PingReplicaAsync(slot, connection, slot.Lifetime.Token);
                 }
             }
         }
     }
 
-    private async Task PingReplicaAsync(VsrConnection connection, CancellationToken token)
+    private async Task PingReplicaAsync(ReplicaSlot slot, VsrConnection connection, CancellationToken token)
     {
+        var bytesBefore = connection.ReplyBytesRead;
         var deadline = Environment.TickCount64 + (long)Math.Min(VsrRequestTimeoutMs,
             _configuration.HeartbeatInterval.TotalMilliseconds);
         var attempt = await connection.SendAttemptAsync(CommandCodes.PING_CODE, ReadOnlyMemory<byte>.Empty,
             deadline, deadline, false, token, retryTransient: false);
         attempt.Response?.Dispose();
-        if (attempt.Error is not null && !token.IsCancellationRequested)
+        if (attempt.Error is null || connection.ReplyBytesRead != bytesBefore)
+        {
+            Volatile.Write(ref slot.ConsecutiveHeartbeatMisses, 0);
+            return;
+        }
+        if (!token.IsCancellationRequested)
         {
             _logger.LogWarning(attempt.Error, "Replica heartbeat failed");
+            if (attempt.RequestStarted
+                && attempt.Error is not IggyInvalidStatusCodeException { FromServer: true })
+            {
+                var misses = Interlocked.Increment(ref slot.ConsecutiveHeartbeatMisses);
+                if (misses >= 2 && connection.TryFailIfIdle(bytesBefore,
+                        new IOException("Replica link stopped answering heartbeats.", attempt.Error)))
+                {
+                    Volatile.Write(ref slot.ConsecutiveHeartbeatMisses, 0);
+                }
+            }
         }
     }
 
     private void StopReplicaLinks()
     {
+        ReplicaSlot[] stopped;
         lock (_pollRoutingGate)
         {
-            foreach (var slot in _replicaLinks.Values)
-            {
-                slot.Lifetime.Cancel();
-                slot.Connection?.Dispose();
-            }
+            stopped = [.. _replicaLinks.Values];
             _replicaLinks.Clear();
             NotifyReplicaChange();
+        }
+        foreach (var slot in stopped)
+        {
+            slot.Lifetime.Cancel();
+            slot.Connection?.Dispose();
         }
     }
 
@@ -447,9 +472,13 @@ public sealed partial class TcpMessageStream
         }
         if (ReadyReplicaLinks().Length > 0)
         {
-            SetConnectionState(ConnectionState.Authenticated);
+            if (!_signInWithdrawn
+                && !(RecoveryActive && (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)))
+            {
+                SetConnectionState(ConnectionState.Authenticated);
+            }
         }
-        else if (!_configuration.ReconnectionSettings.Enabled || _replicaLinks.Values.All(slot => slot.Failure is not null))
+        else
         {
             SetConnectionState(ConnectionState.Disconnected);
         }
@@ -494,15 +523,28 @@ public sealed partial class TcpMessageStream
     {
         lock (_pollRoutingGate)
         {
-            if (_disposed || !_consensusSession.IsBound || generation != _consensusSession.Generation
-                || _sessionRecovery is { IsCompleted: false })
+            if (_disposed || !_consensusSession.IsBound || generation != _consensusSession.Generation)
             {
                 return;
             }
-            _sessionRecoveryCancellation?.Dispose();
+            if (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)
+            {
+                // Report Disconnected synchronously under the current session generation before the async reset
+                // re-arms the session and fails calls.
+                SetConnectionState(ConnectionState.Disconnected);
+            }
+            if (RecoveryActive)
+            {
+                if (_pendingRecoveryGeneration is null || generation > _pendingRecoveryGeneration.Value)
+                {
+                    _pendingRecoveryGeneration = generation;
+                }
+                return;
+            }
+            _pendingRecoveryGeneration = generation;
             var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_clientLifetime.Token);
             _sessionRecoveryCancellation = cancellation;
-            _sessionRecovery = Task.Run(() => RecoverSessionAsync(generation, cancellation.Token));
+            Volatile.Write(ref _sessionRecovery, Task.Run(() => RecoverSessionLoopAsync(cancellation)));
         }
     }
 
@@ -522,55 +564,167 @@ public sealed partial class TcpMessageStream
     private bool ResumesUnderNewSession(ulong generation) => SignInRecovery() is not null
         || _consensusSession.Successor(generation) is { } successor && successor != generation;
 
-    private async Task RecoverSessionAsync(ulong generation, CancellationToken token)
+    private async Task RecoverSessionLoopAsync(CancellationTokenSource cancellation)
     {
-        var acquired = false;
+        var token = cancellation.Token;
+        var round = 0;
         try
         {
-            await _connectGate.WaitAsync(token);
-            acquired = true;
-            if (generation != _consensusSession.Generation)
+            while (true)
             {
-                return;
+                ulong generation;
+                lock (_pollRoutingGate)
+                {
+                    if (_disposed || token.IsCancellationRequested || _pendingRecoveryGeneration is not { } pending)
+                    {
+                        FinishRecoveryLocked(cancellation);
+                        return;
+                    }
+                    _pendingRecoveryGeneration = null;
+                    generation = pending;
+                }
+
+                if (round++ > 0)
+                {
+                    await Task.Delay(ReconnectDelay(0), token);
+                }
+
+                await RecoverSessionAsync(generation, token);
             }
-            if (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            lock (_pollRoutingGate)
             {
-                ResetConsensusSession(ConnectionState.Disconnected, stops: true);
-                return;
+                FinishRecoveryLocked(cancellation);
             }
+            cancellation.Dispose();
+        }
+    }
+
+    private void FinishRecoveryLocked(CancellationTokenSource cancellation)
+    {
+        if (ReferenceEquals(_sessionRecoveryCancellation, cancellation))
+        {
+            _sessionRecoveryCancellation = null;
+            _pendingRecoveryGeneration = null;
+            NotifyReplicaChange();
+        }
+    }
+
+    private async Task RecoverSessionAsync(ulong generation, CancellationToken token)
+    {
+        try
+        {
             var attempts = 0;
-            while (_consensusSession.Ended(generation) is null && SignInSettings() is { } settings)
+            while (!token.IsCancellationRequested)
             {
-                // The first attempt finds the session that failed. A later one finds a session bound only when an
-                // earlier attempt kept it.
-                var resumes = attempts > 0 && _consensusSession.IsBound;
+                var acquired = false;
+                var recoveryOwner = new SignInOwner(generation);
+                Exception failure;
                 try
                 {
+                    await _connectGate.WaitAsync(token);
+                    acquired = true;
+                    AutoLoginSettings? settings;
+                    bool resumes;
                     lock (_pollRoutingGate)
                     {
+                        if (_disposed || token.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        if (attempts == 0)
+                        {
+                            if (generation != _consensusSession.Generation)
+                            {
+                                return;
+                            }
+                            if (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)
+                            {
+                                ResetConsensusSession(ConnectionState.Disconnected, stops: true);
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            if (_consensusSession.Ended(generation) is not null)
+                            {
+                                return;
+                            }
+                            if (_consensusSession.IsBound && ReadyReplicaLinks().Length > 0)
+                            {
+                                return;
+                            }
+                            if (!_configuration.ReconnectionSettings.Enabled || SignInSettings() is null)
+                            {
+                                return;
+                            }
+                        }
+                        settings = SignInSettings();
+                        if (settings is null)
+                        {
+                            return;
+                        }
+                        // The first attempt finds the session that failed. A later one finds a session bound only when
+                        // an earlier attempt kept it.
+                        resumes = attempts > 0 && _consensusSession.IsBound;
                         EnsureSignInOwner(generation);
                         if (!resumes)
                         {
                             ResetConsensusSession(ConnectionState.Disconnected, continues: true);
                         }
                     }
+
+                    await TryEstablishConnectionAsync(resumes, token, recoveryOwner, continues: true);
                     if (resumes)
                     {
-                        await TryEstablishConnectionAsync(true, token, generation, continues: true);
                         StartHeartbeat();
-                        return;
                     }
-                    await TryEstablishConnectionAsync(false, token, generation);
-                    await AutoLoginAsync(settings, token, generation, continues: true);
+                    else
+                    {
+                        await AutoLoginAsync(settings, token, recoveryOwner, continues: true);
+                    }
+                    if (BeforeRecoveryExitHook is { } hook)
+                    {
+                        await hook();
+                    }
                     return;
+                }
+                catch (Exception error) when (IsConnectionConfigurationFault(error))
+                {
+                    await ResetConsensusSessionAsync(error, stops: true, owner: generation);
+                    failure = error;
                 }
                 catch (Exception error) when (!token.IsCancellationRequested
                     && _consensusSession.Ended(generation) is null
                     && (!_consensusSession.IsBound || IsTransientFailure(error)))
                 {
-                    _logger.LogWarning(error, "Consensus session recovery will retry before a sign-in decision");
-                    await Task.Delay(ReconnectDelay(attempts++), token);
+                    failure = error;
                 }
+                finally
+                {
+                    if (acquired)
+                    {
+                        _connectGate.Release();
+                    }
+                }
+
+                if (IsConnectionConfigurationFault(failure))
+                {
+                    _logger.LogWarning(failure, "Consensus session recovery stopped due to configuration error");
+                    return;
+                }
+
+                _logger.LogWarning(failure, "Consensus session recovery will retry before a sign-in decision");
+                var delay = recoveryOwner.DialRetriesExhausted
+                    ? _configuration.HeartbeatInterval
+                    : ReconnectDelay(attempts);
+                attempts++;
+                await Task.Delay(delay, token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -580,20 +734,15 @@ public sealed partial class TcpMessageStream
         {
             _logger.LogWarning(error, "Consensus session recovery failed");
         }
-        finally
-        {
-            if (acquired)
-            {
-                _connectGate.Release();
-            }
-        }
     }
 
     private void CancelSessionRecovery()
     {
+        CancellationTokenSource? cancellation;
         lock (_pollRoutingGate)
         {
-            _sessionRecoveryCancellation?.Cancel();
+            cancellation = _sessionRecoveryCancellation;
         }
+        cancellation?.Cancel();
     }
 }
