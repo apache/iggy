@@ -78,6 +78,7 @@ async fn given_transfers_that_failed_against_a_dead_primary_when_a_new_primary_t
     let chunks_held = Arc::new(AtomicBool::new(false));
     let held = Arc::clone(&chunks_held);
     let mut harness = relayed_cluster(
+        3,
         &[
             ("cluster.repair_retry_interval", "200ms"),
             ("cluster.commit_idle_heartbeat_timeout", "5s"),
@@ -89,7 +90,7 @@ async fn given_transfers_that_failed_against_a_dead_primary_when_a_new_primary_t
         .root_client_for_node(0)
         .await
         .expect("connect a root client to node 0");
-    seed_topic(&client).await;
+    seed_topic(&client, None).await;
     produce(&client, 0..10).await;
 
     harness.isolate_node(LAGGING_NODE).expect("cut node 2 off");
@@ -129,6 +130,7 @@ async fn given_an_open_transfer_from_a_dead_primary_when_the_lagging_replica_is_
     let chunks_held = Arc::new(AtomicBool::new(false));
     let held = Arc::clone(&chunks_held);
     let mut harness = relayed_cluster(
+        3,
         &[
             // The stall budget of the open transfer, six retry intervals,
             // must outlast the election.
@@ -150,7 +152,7 @@ async fn given_an_open_transfer_from_a_dead_primary_when_the_lagging_replica_is_
         .root_client_for_node(0)
         .await
         .expect("connect a root client to node 0");
-    seed_topic(&client).await;
+    seed_topic(&client, None).await;
     produce(&client, 0..10).await;
 
     harness.isolate_node(ELECTED_NODE).expect("cut node 1 off");
@@ -167,26 +169,7 @@ async fn given_an_open_transfer_from_a_dead_primary_when_the_lagging_replica_is_
     harness.kill_node(0).expect("kill the primary");
     drop(client);
 
-    let deadline = Instant::now() + SETUP_BUDGET;
-    let (node, view) = loop {
-        if let Some(elected) =
-            [ELECTED_NODE, 2]
-                .into_iter()
-                .zip(elected_before)
-                .find_map(|(node, before)| {
-                    partition_primary_views(&harness, node)
-                        .get(before)
-                        .map(|view| (node, *view))
-                })
-        {
-            break elected;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no survivor started a partition view within {SETUP_BUDGET:?}"
-        );
-        sleep(MARKER_POLL).await;
-    };
+    let (node, view) = first_started_view(&harness, &[ELECTED_NODE, 2], elected_before).await;
     assert_eq!(
         (node, view),
         (ELECTED_NODE, 1),
@@ -195,9 +178,62 @@ async fn given_an_open_transfer_from_a_dead_primary_when_the_lagging_replica_is_
     first_acked_send(&harness, ELECTED_NODE, SETUP_BUDGET).await;
 }
 
-/// A three-node cluster with relayed replica links that forward only the
+/// A primary-elect whose first merged-log source compacted the window must
+/// ask the next source, which still holds it, and start its view.
+///
+/// Five nodes. Node 2 keeps a repair ring of one entry. Node 1 is cut off
+/// while 20 ops commit, then nodes 0 and 4 die and node 1 returns. Node 1 is
+/// the primary-elect of view 1 and names nodes 2 and 3 as its sources, node 2
+/// first. Node 2 refuses the range, and node 3 still holds it in its ring.
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_a_merged_log_source_that_compacted_the_window_when_the_primary_elect_repairs_should_ask_the_next_source()
+ {
+    const NODES: usize = 5;
+    const ELECTED_NODE: usize = 1;
+    const SURVIVORS: [usize; 3] = [ELECTED_NODE, 2, 3];
+    let mut harness = relayed_cluster(
+        NODES,
+        &[("cluster.commit_idle_heartbeat_timeout", "5s")],
+        |_| true,
+    );
+    let short_ring = resolve_config_paths(&HashMap::from([(
+        "partition.evicted_ring_capacity".to_owned(),
+        "1".to_owned(),
+    )]))
+    .expect("valid server config paths");
+    for (key, value) in short_ring {
+        harness.node_mut(2).add_env(key, value);
+    }
+    harness.start().await.expect("start the cluster");
+    let client = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a root client to node 0");
+    seed_topic(&client, Some(u32::try_from(NODES).expect("node count"))).await;
+    produce(&client, 0..10).await;
+
+    harness.isolate_node(ELECTED_NODE).expect("cut node 1 off");
+    produce(&client, 10..30).await;
+    drop(client);
+    let elected_before = SURVIVORS.map(|node| partition_primary_views(&harness, node).len());
+    harness.kill_node(0).expect("kill the primary");
+    harness.kill_node(4).expect("kill node 4");
+    harness.heal_node(ELECTED_NODE).expect("heal node 1");
+
+    let (node, view) = first_started_view(&harness, &SURVIVORS, elected_before).await;
+    assert_eq!(
+        (node, view),
+        (ELECTED_NODE, 1),
+        "node {node} started view {view}: node 1, elected for view 1, did not start it"
+    );
+    first_acked_send(&harness, ELECTED_NODE, SETUP_BUDGET).await;
+}
+
+/// A cluster of `nodes` with relayed replica links that forward only the
 /// frames `filter` admits.
 fn relayed_cluster(
+    nodes: usize,
     overrides: &[(&str, &str)],
     filter: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
 ) -> TestHarness {
@@ -216,7 +252,7 @@ fn relayed_cluster(
     let extra_envs = resolve_config_paths(&paths).expect("valid server config paths");
     TestHarness::builder()
         .server(TestServerConfig::builder().extra_envs(extra_envs).build())
-        .cluster_nodes(3)
+        .cluster_nodes(nodes)
         .filter_peer_frames(filter)
         .build()
         .expect("build the harness")
@@ -224,7 +260,7 @@ fn relayed_cluster(
 
 /// `messages_required_to_save = 1` flushes and ring-evicts each commit, which
 /// moves the repair window past a replica that misses more than 64 ops.
-async fn seed_topic(client: &IggyClient) {
+async fn seed_topic(client: &IggyClient, replication_factor: Option<u32>) {
     client
         .create_stream(STREAM_NAME, &StreamCreateOptions::default())
         .await
@@ -239,6 +275,7 @@ async fn seed_topic(client: &IggyClient) {
                 messages_required_to_save: Some(1),
                 durability: Durability::Persisted,
                 consumer_offset_durability: Durability::Persisted,
+                replication_factor,
                 ..TopicCreateOptions::default()
             },
         )
@@ -322,6 +359,30 @@ fn partition_primary_views(harness: &TestHarness, node: usize) -> Vec<u64> {
         .filter(|line| line.contains(PRIMARY_ELECTED_MARKER))
         .map(|line| logged_number(line, "view"))
         .collect()
+}
+
+/// The first partition view that one of `nodes` started as primary past the
+/// counts in `before`, with the node that started it.
+async fn first_started_view<const N: usize>(
+    harness: &TestHarness,
+    nodes: &[usize; N],
+    before: [usize; N],
+) -> (usize, u64) {
+    let deadline = Instant::now() + SETUP_BUDGET;
+    loop {
+        if let Some(started) = nodes.iter().zip(before).find_map(|(&node, before)| {
+            partition_primary_views(harness, node)
+                .get(before)
+                .map(|view| (node, *view))
+        }) {
+            return started;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "none of nodes {nodes:?} started a partition view within {SETUP_BUDGET:?}"
+        );
+        sleep(MARKER_POLL).await;
+    }
 }
 
 async fn await_line(harness: &TestHarness, node: usize, matches: impl Fn(&str) -> bool) {
