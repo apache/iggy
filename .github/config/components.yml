@@ -602,6 +602,10 @@ components:
   docs:
     paths:
       - "docs/**"
+      # Guides that the website turns into docs pages
+      - "core/server/README.md"
+      - "core/server/docs/GEO_TOPICS.md"
+      - "foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md"
       - ".github/workflows/_test_docs.yml"
     tasks: ["build"]
 
