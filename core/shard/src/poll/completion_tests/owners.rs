@@ -63,6 +63,37 @@ async fn given_a_primary_with_a_deferred_view_change_when_reading_should_refuse_
 }
 
 #[compio::test]
+async fn given_a_primary_when_asked_where_its_log_ends_should_name_the_offset_after_its_last_commit()
+ {
+    let (mut fixture, _) = Box::pin(BoundPoll::activated()).await;
+    let _: PartitionReadReply = fixture.poll().await;
+    let (owner, ..) = fixture.served.as_ref().unwrap();
+    let metadata = owner
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .consumer_offset_metadata(fixture.namespace, None, 0)
+        .unwrap();
+    let (reply, replies) = channel(1);
+
+    owner
+        .on_partition_read(
+            fixture.namespace,
+            PartitionRead::EndOnPrimary { metadata },
+            reply,
+            None,
+        )
+        .await;
+
+    let reply = replies.try_recv().unwrap();
+    assert!(
+        matches!(reply, PartitionReadReply::End { end: 1 }),
+        "the partition committed offset 0, got {reply:?}"
+    );
+}
+
+#[compio::test]
 async fn given_deleted_history_when_retirement_read_names_old_incarnation_should_refuse_replacement()
  {
     const ORIGINAL_REVISION: u64 = 7;

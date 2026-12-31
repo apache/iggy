@@ -248,12 +248,3 @@ async fn given_a_ready_next_target_when_read_should_let_the_owner_resolve_and_fe
     assert_eq!(reads[&0].request.args.kind, PollingKind::Next);
     assert!(reads[&0].request.args.auto_commit);
 }
-
-fn reply_status(frame: &[u8]) -> u32 {
-    const STATUS: usize = std::mem::offset_of!(ReplyHeader, status);
-    u32::from_le_bytes(
-        frame[STATUS..STATUS + size_of::<u32>()]
-            .try_into()
-            .expect("the reply holds a status"),
-    )
-}

@@ -303,6 +303,11 @@ public actor PartitionReader: AsyncSequence {
     /// lookup runs and after one failed.
     private var groupingEpoch: UInt64 = 1
     private var groupedEpoch: UInt64 = 0
+    /// The destinations generation of the topic in the client when the
+    /// lookup of the last groups started. Another value groups the
+    /// partitions again, as after a refusal as not primary, since a group
+    /// whose partitions read on different nodes reads from its primary.
+    private var groupedDestinations: UInt64 = 0
     /// The lookup of the groups that runs beside the reads.
     private var groupLookup: Task<Void, Never>?
     /// When the lookup after a failed one starts.
@@ -1662,8 +1667,10 @@ public actor PartitionReader: AsyncSequence {
             if needsRegroup, fetchGroups.isEmpty {
                 // Without groups nothing is read, so the first lookup runs here and its failure goes to the caller.
                 let epoch = groupingEpoch
+                let destinations = client.destinationsGeneration(streamID: streamID, topicID: topicID)
                 fetchGroups = try await client.readinessGroups(streamID: streamID, topicID: topicID, partitions: groupingOrder)
                 groupedEpoch = epoch
+                groupedDestinations = destinations
             }
             if isGroup {
                 startOwnershipVerifications(prioritizing: priorityPartition)
@@ -1995,6 +2002,7 @@ public actor PartitionReader: AsyncSequence {
         }
         let epoch = groupingEpoch
         let order = groupingOrder
+        let destinations = client.destinationsGeneration(streamID: streamID, topicID: topicID)
         groupLookup = Task { [weak self, client, streamID, topicID] in
             let groups: Result<[[UInt32]], any Error>
             do {
@@ -2002,19 +2010,20 @@ public actor PartitionReader: AsyncSequence {
             } catch {
                 groups = .failure(error)
             }
-            await self?.lookedUp(groups, epoch: epoch)
+            await self?.lookedUp(groups, epoch: epoch, destinations: destinations)
         }
     }
 
     /// A good lookup releases the partitions that waited for it. A failed one
     /// keeps the last groups and, unless its refusal is transient, is
     /// reported for ``next()``.
-    private func lookedUp(_ groups: Result<[[UInt32]], any Error>, epoch: UInt64) {
+    private func lookedUp(_ groups: Result<[[UInt32]], any Error>, epoch: UInt64, destinations: UInt64) {
         groupLookup = nil
         switch groups {
         case .success(let groups):
             fetchGroups = groups
             groupedEpoch = epoch
+            groupedDestinations = destinations
             groupLookupRetry = nil
             awaitingLookup = awaitingLookup.filter { $0.value > epoch }
         case .failure where isClosed:
@@ -2297,6 +2306,9 @@ public actor PartitionReader: AsyncSequence {
         }
         if isGroup, assignmentSync == nil, joinedGroup || !configuration.autoJoinConsumerGroup, nextAssignmentSync <= .now {
             _ = syncAssignment()
+        }
+        if !needsRegroup, groupLookup == nil, !fetchGroups.isEmpty, client.destinationsGeneration(streamID: streamID, topicID: topicID) != groupedDestinations {
+            regroup(awaiting: [])
         }
         // A sync can move the assignment, so the lookup groups what it left.
         if needsRegroup, !fetchGroups.isEmpty, assignmentSync == nil {

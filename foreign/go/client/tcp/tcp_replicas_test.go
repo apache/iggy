@@ -1518,6 +1518,66 @@ func TestConnect_StaleRosterOnLiveSessionKeepsTheSessionUntilRebind(t *testing.T
 	require.Len(t, registerRequests(server), 1)
 }
 
+// After a refused roster read closes the slot link, a Connect reads the
+// roster on a new bootstrap link. The slot link comes back during that read
+// and retires the bootstrap link, so the read goes again on the slot link.
+func TestConnect_RosterReadOnARetiredBootstrapGoesAgainOnTheSlotLink(t *testing.T) {
+	var server *testListener
+	var deny, holdBind, holdRoster atomic.Bool
+	binding, reading := make(chan struct{}), make(chan struct{})
+	resumeBind, resumeRoster := make(chan struct{}), make(chan struct{})
+	releaseBind := sync.OnceFunc(func() { close(resumeBind) })
+	releaseRoster := sync.OnceFunc(func() { close(resumeRoster) })
+	defer releaseBind()
+	defer releaseRoster()
+	handler := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		switch {
+		case read.code() == uint32(command.GetClusterMetadataCode) && deny.Swap(false):
+			holdBind.Store(true)
+			holdRoster.Store(true)
+			return statusReplyFrame(read.operation(), uint32(ierror.StaleClientCode), nil)
+		case read.code() == uint32(command.BindSessionCode) && holdBind.Swap(false):
+			close(binding)
+			<-resumeBind
+		case read.code() == uint32(command.GetClusterMetadataCode) && holdRoster.Swap(false):
+			close(reading)
+			<-resumeRoster
+		}
+		return handler(conn, index, read)
+	})
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	deny.Store(true)
+	require.ErrorIs(t, client.Connect(ctx), ierror.ErrStaleClient)
+	select {
+	case <-binding:
+	case <-ctx.Done():
+		t.Fatal("the slot did not bind a new link")
+	}
+
+	connected := make(chan error, 1)
+	go func() { connected <- client.Connect(ctx) }()
+	select {
+	case <-reading:
+	case <-ctx.Done():
+		t.Fatal("the Connect did not read the roster on a bootstrap link")
+	}
+	releaseBind()
+
+	select {
+	case err := <-connected:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("the Connect still waits")
+	}
+	require.NoError(t, client.Ping(ctx))
+	require.Len(t, registerRequests(server), 1)
+	require.Equal(t, 3, server.connections(), "the first link, the slot link and the bootstrap link")
+}
+
 func TestSessionRecovery_PostBindRefusalResetsSessionAndRetries(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

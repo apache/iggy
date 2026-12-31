@@ -277,6 +277,12 @@ public class IggyPublisherConfig
     /// </summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    ///     The rack or zone of the created client, null for none.
+    ///     See <see cref="IggyClientConfigurator.ClientRack" />.
+    /// </summary>
+    public string? ClientRack { get; set; }
+
     internal void ValidateRetrySettings()
     {
         if (!EnableRetry)
