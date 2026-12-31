@@ -24,7 +24,8 @@ use crate::workload::TransientRejection;
 use crate::{BuildParams, ClusterMode, FileBackedConfig, Simulator, setup_reply_is_transient};
 use bytes::Bytes;
 use consensus::{
-    Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Status, VsrConsensus,
+    Consensus, GroupRole, MEMBER_LAG_MAX, MetadataHandle, PartitionsHandle, Sequencer, Status,
+    VsrConsensus,
 };
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::primitives::cluster::WireClusterBlocker;
@@ -1717,7 +1718,9 @@ impl Cluster {
     /// what the primary committed and counts in sync at the primary.
     fn await_caught_up(&mut self, down: &[u8], steps: usize) -> Result<(), Violation> {
         // A newly elected primary may still be committing the recovered WAL
-        // tail even when every replica reports the same commit point.
+        // tail even when every replica reports the same commit point. A
+        // partition waits for its last acknowledged send, metadata for every
+        // op its primary holds.
         let floors: Vec<_> = self
             .namespaces
             .iter()
@@ -1731,6 +1734,7 @@ impl Cluster {
             .collect();
         let caught_up = |sim: &Simulator| {
             metadata_settled(sim, down)
+                && metadata_head_committed(sim)
                 && floors
                     .iter()
                     .all(|&(namespace, floor)| group_settled(sim, namespace, down, floor))
@@ -2609,6 +2613,15 @@ fn metadata_settled(sim: &Simulator, down: &[u8]) -> bool {
                         && !consensus.needs_superblock_persist()
                 })
     })
+}
+
+/// Whether the metadata primary committed every op it holds. A primary
+/// elected over an uncommitted WAL tail reports the commit point of its
+/// backups until one of them acknowledges that tail in the new view.
+fn metadata_head_committed(sim: &Simulator) -> bool {
+    metadata_primary(sim)
+        .and_then(|primary| sim.metadata_consensus(usize::from(primary)))
+        .is_some_and(|lead| lead.commit_min() >= lead.sequencer().current_sequence())
 }
 
 /// Whether every member of `namespace` outside `down` runs one view with a

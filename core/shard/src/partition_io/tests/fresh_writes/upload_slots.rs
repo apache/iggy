@@ -353,14 +353,19 @@ async fn given_an_object_the_store_fails_for_good_when_later_sends_wait_should_a
         uploader.settle(3, false);
         until(&owner, |_| !failed.is_empty() && !later.is_empty()).await;
         assert!(unrelated.is_empty());
+        // The object of the later send still uploads, and holds its bytes.
         let (failed_partition, pending) = owner.fresh_pending_bytes(namespace());
-        assert_eq!(failed_partition, 0);
-        assert!(pending > 0);
-        assert_eq!(owner.fresh_pending_bytes(other), (pending, pending));
+        let (unrelated_bytes, _) = owner.fresh_pending_bytes(other);
+        assert!(failed_partition > 0 && unrelated_bytes > 0);
+        assert_eq!(pending, failed_partition + unrelated_bytes);
 
         // The slot of the failed object goes to the window.
         until(&owner, |_| uploader.started() == 5).await;
         uploader.settle(1, true);
+        until(&owner, |owner| {
+            owner.fresh_pending_bytes(namespace()).0 == 0
+        })
+        .await;
         uploader.settle(4, true);
         until(&owner, |owner| committed(owner, other) == 1).await;
         until(&owner, |_| !unrelated.is_empty()).await;

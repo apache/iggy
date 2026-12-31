@@ -52,7 +52,13 @@ impl StateMachineLog {
 
     #[must_use]
     pub fn get(&self, op: u64) -> Option<Frozen<4096>> {
-        self.commands.get(&op).cloned()
+        self.entry(op).cloned()
+    }
+
+    /// [`Self::get`] lent and not cloned.
+    #[must_use]
+    pub fn entry(&self, op: u64) -> Option<&Frozen<4096>> {
+        self.commands.get(&op)
     }
 
     #[must_use]

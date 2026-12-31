@@ -164,9 +164,27 @@ pub(super) fn unattached() -> (tempfile::TempDir, Box<IggyPartition<IggyMessageB
     (directory, partition)
 }
 
+/// [`unattached`] with `store` as its superblock, which recorded
+/// `recovered`. It has no I/O lane, so it writes the superblock inline.
+pub(super) fn unattached_with_superblock(
+    store: &Rc<RecordingSuperblock>,
+    recovered: &consensus::VsrState,
+) -> (
+    tempfile::TempDir,
+    Box<IggyPartition<IggyMessageBus, RecordingSuperblock>>,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = without_files();
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_superblock(Rc::clone(store), Some(recovered));
+    partition.restore_offset_frontier(Some(recovered));
+    (directory, partition)
+}
+
 /// A partition of stream 5 with an incarnation of its own and no directory,
 /// which follows nothing yet.
-fn without_files() -> Box<IggyPartition<IggyMessageBus>> {
+fn without_files<SB: SuperblockStore>() -> Box<IggyPartition<IggyMessageBus, SB>> {
     let namespace = IggyNamespace::new(5, 2, 0);
     let consensus = VsrConsensus::new(
         TEST_CLUSTER,
@@ -369,8 +387,8 @@ fn first_segment_trimmed(manifest: &PartitionManifest) -> PartitionManifest {
 
 /// The segments of the log by first and last offset, where they are, and
 /// the offsets a poll sees.
-pub(super) fn log_shape<B: MessageBus>(
-    partition: &IggyPartition<B>,
+pub(super) fn log_shape<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
 ) -> (Vec<(u64, u64, SegmentLocation)>, u64, bool) {
     (
         partition

@@ -53,9 +53,9 @@ class ProtocolParityTest {
     // A unit, tuple or struct variant at the indent of the enum body, up to its explicit discriminant.
     private static final Pattern RUST_ERROR_VARIANT =
             Pattern.compile("(?ms)^ {4}([A-Z][A-Za-z0-9]*)(?:\\([^\\n]*\\)| \\{.*?^ {4}\\})? = ([0-9_]+),$");
-    // The SDK has no geo positions, shadow partition or shared memory link API.
+    // The SDK has no geo positions, shadow partition, partition end or shared memory link API.
     private static final Set<String> UNSENT_COMMAND_CODES =
-            Set.of("GET_GEO_POSITIONS_CODE", "GET_SHADOW_PARTITION_CODE", "GET_IPC_KEY_CODE");
+            Set.of("GET_GEO_POSITIONS_CODE", "GET_SHADOW_PARTITION_CODE", "GET_PARTITION_END_CODE", "GET_IPC_KEY_CODE");
     // The SDK names its command codes otherwise than Rust, and only a comparison by name finds two swapped codes.
     private static final Map<CommandCode, String> RUST_COMMAND_NAMES = Map.ofEntries(
             Map.entry(CommandCode.System.PING, "PING_CODE"),

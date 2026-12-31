@@ -63,13 +63,8 @@ std::vector<std::uint8_t> TextBytes(const std::string &text);
 ffi::Identifier Identifier(const Json &value);
 ffi::Identifier NumericIdentifier(std::uint32_t id);
 
-struct ConsumerArg {
-    std::string kind;
-    ffi::Identifier id;
-};
-
 // `{consumer: id}` or `{group: id}`. Without one, the default consumer of the Rust SDK.
-ConsumerArg Consumer(const Json *value);
+ffi::Consumer Consumer(const Json *value);
 
 struct PartitioningArg {
     std::string kind;

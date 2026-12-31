@@ -75,6 +75,7 @@ DELETE_TOPIC = 303                        # operation 134
 CREATE_PARTITIONS = 402                   # operation 136
 DELETE_PARTITIONS = 403                   # operation 137
 GET_SHADOW_PARTITION = 405                # non-replicated
+GET_PARTITION_END = 406                   # non-replicated
 
 # Segments
 DELETE_SEGMENTS = 503                     # operation 138
@@ -242,9 +243,29 @@ The peer answers for a linked shadow topic whose stream came from `origin_cluste
 ```text
 [state: u8 = 0]                                          the peer holds no such shadow partition
 [state: u8 = 1][stream_id: u32][topic_id: u32][incarnation: u64]
+[state: u8 = 2][stream_id: u32][topic_id: u32][incarnation: u64]   unsettled
 ```
 
-`stream_id` and `topic_id` are the ids of the shadow topic in the peer, and `incarnation` is the revision the peer created the partition at. The caller reads the partition with them and pins the incarnation, so a shadow that the peer removed and created again in between is refused.
+`stream_id` and `topic_id` are the ids of the shadow topic in the peer, and `incarnation` is the revision the peer created the partition at. The caller reads the partition with them and pins the incarnation, so a shadow that the peer removed and created again in between is refused. State 2 names the partition the same way, 17 bytes in all as state 1, and says that a read at the node that answered ends where the shadow ends at least. A caller refuses any other state.
+
+Each node answers for itself, and the caller asks every node. Only a settled acting primary of the shadow partition answers state 1: it answers state 2 while it holds a batch of messages that it prepared and did not commit yet, one queued or parked for its pipeline, a deferred view change or state transfer, or committed operations from a prior view it has not applied yet. Backups, replicas in view change or recovery, and nodes that store no copy of the partition also answer state 2 so a failover or voter move before the follow-up read cannot mistake them for settled. A node that stores a copy of the partition that is not built yet, or a copy of another incarnation, refuses with code 58 (`TransientNotAccepted`). A read tells only what committed, so the end that a read of the partition reports is where the shadow ends only when the node that served that read answered state 1 before it. Otherwise it is where the shadow ends at least, and the caller can still take the messages up to there. Earlier builds of replica wire revision 34 refuse with code 58 where this build answers state 2, so the caller then learns no ids from that node. A caller on a build that knows no state 2 fails to decode it and takes it as that node's refusal.
+
+A node that holds a shadow whose log came from `origin_cluster_uid`, asked for a different `successor_cluster_uid`, takes nothing more of that cluster from the lost cluster's bucket into its shadows for 10 minutes, since the caller restarts the partition past where the shadow ends. It does so once its metadata names the shadow, whether it then answers state 1 or 2 or refuses with code 58 for one of the reasons above. A node whose metadata is behind the session op of the caller's link refuses with code 58 before it reads the question, and takes nothing from it, so code 58 alone does not tell whether a node stopped. Any user that may poll the shadow topic can ask, and the link still pulls meanwhile.
+
+**Get partition end. Code: 406.** A cluster that pulls a `geo_link` topic over a geo link sends it to the origin when a `PollMessages` of offset 0 returns no message and a current offset of 0. A partition that holds no message reports its current offset as 0, the same as one whose only message, offset 0, retention removed, and this answer tells the two apart:
+
+```text
+[stream_id: Identifier][topic_id: Identifier][partition_id: u32]
+```
+
+The primary of the partition answers, with the incarnation of the request header pinned as for a poll, and the caller needs `poll_messages` on the topic. The response is 36 bytes:
+
+```text
+[partition_id: u32][end: u64]
+[incarnation: u64][owner_generation: u64][metadata_op: u64]
+```
+
+`end` is the offset that the next message of the partition takes: one past the newest committed message, also after retention removed it, and 0 while no message of the partition ever committed. A server older than this command refuses it with `InvalidCommand` (3), and the caller then judges by the poll alone.
 
 ### Segments
 
@@ -334,6 +355,15 @@ The server rejects a new key with `TooManyConsumerOffsets` (3024) before it comm
 
 During adoption or binding to the local reader, retry `TransientNotAccepted` (58) with the same request ID.
 
+A cluster that pulls a `geo_link` topic over a geo link stores the position of each shadow partition in its group `__link_<origin>` on the cluster that the topic comes from, as an external group. To a node that negotiated client protocol 0.12.8 or later, it names its link generation in `owner_generation` of the [RequestHeader](/docs/binary-protocol/framing#requestheader), and the body ends with the revision at which the shadow partition was created:
+
+```text
+[consumer: Consumer][stream_id: Identifier][topic_id: Identifier]
+[partition_flag: u8][partition_id: u32][offset: u64][ack: u8][created_revision: u64]
+```
+
+The link generation is the pair of that revision and the view in which the storing replica leads the shadow partition, ordered by the revision first. `owner_generation` holds the revision in its high 32 bits, at most `u32::MAX - 1`, and the view in its low 32 bits. A recovered shadow partition takes a revision in microseconds, which those bits cannot hold, so the server orders a store by the revision after the body. A body that ends with fewer than 8 bytes after `ack` names no revision, and the server takes the one in `owner_generation`. It reads no revision from a store whose `owner_generation` is zero. A server older than client protocol 0.12.8 ignores the bytes after `ack` and refuses a store that names a generation, so the link sends such a server the body without the revision and zero in `owner_generation`.
+
 **Delete consumer offset. Code: 122.**
 
 ```text
@@ -391,6 +421,14 @@ State 2 carries one page: the partitions from `from_partition_id` on, up to 4 Mi
 ```text
 [stream_id: Identifier][topic_id: Identifier][name_len: u8][name: N]
 ```
+
+A cluster that pulls a `geo_link` topic over a geo link creates its group `__link_<origin>` on the cluster that the topic comes from, where `<origin>` is the `[geo] origin` of the cluster that pulls. To a node that negotiated client protocol 0.12.8 or later, the body ends with the revision at which that cluster created the topic:
+
+```text
+[stream_id: Identifier][topic_id: Identifier][name_len: u8][name: N][created_revision: u64]
+```
+
+The revision is the incarnation that every partition of the topic carries, which each read of the link pins too. Only geo and shadow topics have an incarnation. The server creates the group only on a geo or shadow topic of this incarnation. It commits `HistoryUnavailable` (87) for a topic of another incarnation, as for one that was deleted and created again under the same id in between, and for a normal topic, even when the revision matches the one that its partitions carry. A missing topic gets `TopicIdNotFound` (2010). A body that ends with fewer than 8 bytes after the name names no revision. A server older than client protocol 0.12.8 would commit the revision unchecked, and a later build checks it when it replays the op, so the link sends such a server the body without it. That server creates the group on the topic that has the id.
 
 **Delete consumer group. Code: 603.**
 
@@ -558,7 +596,9 @@ The response starts with a u32 section count, followed by a table of 56-byte sec
 [next_offset: u64][records_len: u32]
 ```
 
-All section headers precede the records. Records follow in table order. A failed section has no records. Inspect every section status before accepting progress. See [Deferred polling](/docs/sdk/deferred-polling) for SDK use.
+All section headers precede the records. Records follow in table order. A failed section has no records and a `next_offset` of 0. Inspect every section status before accepting progress.
+
+A successful section reports in `next_offset` the offset to fetch next. After records it is the offset after the last message. An `Offset` target without records reports `max(requested_offset, first_retained_offset)`, so a fetch below the first offset the partition retains continues from that offset. A `Next` target without records reports the offset its consumer resumes from, which the client sends as an `Offset` target from then on. See [Deferred polling](/docs/sdk/deferred-polling) for SDK use.
 
 FetchMessagesFromReplica is code 111, with the body and reply of code 109. A backup of a target may answer it up to the commit that it applied, so a section can hold fewer messages than the primary has, but never an uncommitted one. Only the primary holds stored offsets and the ownership of a consumer group, so a request that names a consumer group, sets `auto_commit` or has a `next` target is refused with `InvalidCommand`. A node whose metadata is behind the request refuses it with `TransientNotAccepted`. A backup answers a section with `NotPrimary` when it applied fewer than all but a full prepare pipeline of the commits that it knows, when it stopped hearing its primary, heard of a newer view or votes to leave its view, and for every store-backed geo shadow, of which only the primary keeps a copy in its cluster. It also answers `NotPrimary` for a section whose messages it cannot read from its own disk or from the tiered store, which the primary may still serve. It answers a section with `TransientNotAccepted` when the partition is not in a normal state on it. A primary answers a section with `TransientNotAccepted`, as it does for code 109, until it started and persisted its view, and while it holds no quorum lease or heard of a newer view. A client reads a refused or failed request from the primary within the same call. A refused section comes back to the caller with its status, and the client reads that partition from its primary for 30 seconds, so the caller's next fetch of it goes there. A server without the command refuses it, and a client then reads from the primary.
 
@@ -623,17 +663,17 @@ placement (104 bytes):
   [moves_abandoned:8][last_progress_op:8][has_blocked_group:1][blocked_group:8]
   [blocked_node:1][choices:1][cancellable:1][stop_kind:1][stop_node:1]
   [safe:1][incarnation:16][primaries:4][decided_op:8]
-metadata (38 bytes on 0.12.4 through 0.12.6, 43 bytes on 0.12.7):
+metadata (38 bytes on 0.12.4 through 0.12.6, 43 bytes on 0.12.7 and later):
   [phase:1][target_epoch:8][source_voters:4][target_voters:4][primary_node:1]
   [staged_nodes:4][cut_op:8][confirm_op:8]
-  [required_voters:1][missing_voters:4]  # protocol 0.12.7 only
+  [required_voters:1][missing_voters:4]  # protocol 0.12.7 and later
 movement (61 bytes):
   [phase:1][operation_id:8][target_epoch:8][target_nodes:4][primary_node:1]
   [cut_op:8][confirm_op:8][witnesses_needed:1][witnesses_present:4]
   [missing_nodes:4][released_nodes:4][store_blocker_node:1][store_blocker_kind:1][start_offset:8]
 ```
 
-Node masks use bit N for node N. An optional node uses 255 for absence. On protocol 0.12.7, `required_voters` is the minimum live target voter count and `missing_voters` is a 4-byte node bitmask naming the target voters without a fresh probe; both are 0 when the quorum is ready or when a backup answers. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
+Node masks use bit N for node N. An optional node uses 255 for absence. On protocol 0.12.7 and later, `required_voters` is the minimum live target voter count and `missing_voters` is a 4-byte node bitmask naming the target voters without a fresh probe; both are 0 when the quorum is ready or when a backup answers. A store blocker kind of 0 means none, 1 means unverified root and 2 means unreadable segment at the given offset. Choice bits are 1 for cancel, 2 for wait, 4 for add node and 8 for restore node.
 
 Protocol 0.12.5 inserts the activation block immediately before the group page, after the placement and metadata blocks. Operation kind 18 always includes it. Every other kind omits it. The kind determines presence, so there is no activation presence byte.
 
@@ -713,6 +753,7 @@ Admission requires `manage_servers` before checking the cluster configuration an
 | `ClusterHistoryFull` (15005) | The admission history has no room. |
 | `ClusterAdmissionRefused` (15007) | The request cancels a bound admission. |
 | `ClusterInvalidAdmissionExpiry` (15008) | The expiry is at or before the prepare timestamp or more than 7 days after it. |
+| `ClusterOriginRecoveryPending` (15065) | The geo topics of a lost cluster wait for their origin recovery, so the metadata primary refuses evacuations, redistributions, replacements, maintenance windows and metadata voter changes until it ends. A primary that does not run the recovery still admits a maintenance window of its own and, before the first topic is restored, the removal, evacuation or replacement of the node that runs it. See [Recover an origin that lost its disks](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#recover-an-origin-that-lost-its-disks). |
 
 The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
 
@@ -741,7 +782,7 @@ blocker record:  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][n
 
 Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared, 18 Opened and 6 Aborted. A blocker names a missing seal receipt (1), a missing unseal receipt (2), unsupported producer state (3) or conflicting retained ranges (4). Reason 4 needs protocol 0.12.7. Use the sealed export's manifest in the grant.
 
-The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means no deletion. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
+The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means that no offset or only offset 0 was deleted, so take the first offset to copy from the reply's `start_offset`, not from the watermark. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
 
 ```text
 1 Stream: [stream_id:4][created_at_us:8][name:Name][options_len:4][options]
