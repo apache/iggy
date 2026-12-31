@@ -1267,7 +1267,8 @@ pub(in crate::http) mod tests {
                         | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
                         | PartitionRead::EndOnPrimary { .. }
                         | PartitionRead::GroupOffsetState { .. }
-                        | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                        | PartitionRead::ResolveSegmentDeleteOffset { .. }
+                        | PartitionRead::Uncommitted => {
                             panic!("{uri} sent an unexpected partition read")
                         }
                     };
@@ -1811,7 +1812,8 @@ pub(in crate::http) mod tests {
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
             | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {
                 panic!("{uri} sent an unexpected partition read")
             }
         }

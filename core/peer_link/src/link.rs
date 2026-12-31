@@ -17,7 +17,7 @@
 
 use crate::connection::{Connection, Expect, FetchedSection, Reply};
 use crate::error::LinkError;
-use crate::fetch::{FetchRequest, FetchedPartition};
+use crate::fetch::{FetchRequest, FetchedPartition, ServedPartition};
 use crate::routes::{PartitionKey, PartitionRoute, RouteCache};
 use crate::session::{Bound, PeerSession, Session};
 use crate::settings::PeerLinkSettings;
@@ -118,6 +118,9 @@ struct Inner {
     /// The node that the next [`PeerLink::connect_separate`] signs in at.
     registrar: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
+    /// Whether the last clustered roster omitted any node whose host name had
+    /// no resolved address or whose TCP port was zero.
+    omitted_roster_nodes: Cell<bool>,
     /// The host names of the last roster that the settings give no address
     /// for.
     unresolved_hosts: RefCell<Vec<String>>,
@@ -287,6 +290,7 @@ impl PeerLink {
                 bounded_reader: Cell::new(None),
                 registrar: Cell::new(None),
                 nodes_known: Cell::new(false),
+                omitted_roster_nodes: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
                 roster: Cell::new(RosterKind::Unknown),
                 routes: RefCell::new(RouteCache::default()),
@@ -295,6 +299,17 @@ impl PeerLink {
             }),
             bound_to: None,
         })
+    }
+
+    /// Close every open connection of this link and drop its cached roster
+    /// state. For links that are no longer needed, such as recovery-only
+    /// links once origin recovery finishes.
+    pub fn close(&self) {
+        for node in self.inner.nodes.borrow().iter() {
+            node.close_connection();
+        }
+        self.inner.nodes_known.set(false);
+        self.inner.omitted_roster_nodes.set(false);
     }
 
     /// Reaches the peer cluster, signs in and learns its nodes. Optional:
@@ -663,6 +678,22 @@ impl PeerLink {
     /// partition, also [`LinkError::InvalidRequest`] for limits the peer
     /// would refuse.
     pub async fn fetch(&self, request: &FetchRequest) -> Result<Vec<FetchedPartition>, LinkError> {
+        Ok(self
+            .fetch_served(request)
+            .await?
+            .into_iter()
+            .map(|served| served.partition)
+            .collect())
+    }
+
+    /// [`Self::fetch`], with the node that each partition's read went to.
+    ///
+    /// # Errors
+    /// As [`Self::fetch`].
+    pub async fn fetch_served(
+        &self,
+        request: &FetchRequest,
+    ) -> Result<Vec<ServedPartition>, LinkError> {
         if request.targets.is_empty() {
             return Err(LinkError::InvalidRequest(WireError::Validation(
                 "fetch names no partition".into(),
@@ -698,7 +729,10 @@ impl PeerLink {
             let route = match result {
                 Ok(route) => route,
                 Err(error) => {
-                    partitions.push(Some(FetchedPartition::failed(target.partition_id, error)));
+                    partitions.push(Some(ServedPartition {
+                        partition: FetchedPartition::failed(target.partition_id, error),
+                        node: None,
+                    }));
                     continue;
                 }
             };
@@ -751,8 +785,10 @@ impl PeerLink {
         let deadline = self.deadline();
         self.ensure_nodes(deadline).await?;
         let nodes = self.roster_nodes();
-        if nodes.is_empty() {
-            // The peer listed no node the link can reach, so it asks again.
+        if nodes.is_empty() || self.inner.omitted_roster_nodes.get() {
+            // The peer listed no reachable node, or omitted nodes whose names
+            // are not resolved or have no TCP port yet, so ask again once the
+            // full roster can be reached.
             self.inner.nodes_known.set(false);
             return Err(LinkError::Unreachable);
         }
@@ -801,6 +837,9 @@ impl PeerLink {
 /// The targets of a fetch that one node serves.
 struct FetchGroup {
     replica: u8,
+    /// The node the read went to, `None` until it is sent there over a
+    /// connection of the current session.
+    node: Option<SocketAddr>,
     fence: u64,
     /// Where each target sits in the request, with the key of its route.
     members: Vec<(usize, PartitionKey, PartitionRoute)>,
@@ -818,6 +857,7 @@ impl FetchGroup {
     ) -> Self {
         let mut group = Self {
             replica: route.primary_replica,
+            node: None,
             fence,
             members: Vec::with_capacity(capacity),
             targets: Vec::with_capacity(capacity),
@@ -1296,6 +1336,7 @@ impl PeerLink {
             return Err(LinkError::ConnectionLost);
         }
         self.check_bound_session()?;
+        group.node = Some(node.address);
         let reply = compio::time::timeout(
             request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
             connection.request(
@@ -1327,15 +1368,21 @@ impl PeerLink {
         &self,
         group: &FetchGroup,
         reply: Result<Vec<FetchedSection>, LinkError>,
-        partitions: &mut [Option<FetchedPartition>],
+        partitions: &mut [Option<ServedPartition>],
     ) {
+        let served = |partition| ServedPartition {
+            partition,
+            node: group.node,
+        };
         let mut sections = match reply {
             Ok(sections) => sections,
             Err(error) => {
                 for (index, key, route) in &group.members {
                     self.note_partition_error(key, group.fence, *route, &error);
-                    partitions[*index] =
-                        Some(FetchedPartition::failed(key.partition_id, error.clone()));
+                    partitions[*index] = Some(served(FetchedPartition::failed(
+                        key.partition_id,
+                        error.clone(),
+                    )));
                 }
                 return;
             }
@@ -1362,7 +1409,7 @@ impl PeerLink {
                 }
                 None => FetchedPartition::failed(key.partition_id, LinkError::NotRead),
             };
-            partitions[*index] = Some(partition);
+            partitions[*index] = Some(served(partition));
         }
     }
 
@@ -1638,6 +1685,7 @@ impl PeerLink {
             inner.leader.set(Some(via.address));
             inner.roster.set(RosterKind::Single);
             inner.nodes_known.set(true);
+            inner.omitted_roster_nodes.set(false);
             inner.unresolved_hosts.borrow_mut().clear();
             self.keep_nodes(&[via.address]);
             return;
@@ -1650,15 +1698,18 @@ impl PeerLink {
         let mut listed_addresses = Vec::with_capacity(roster.nodes.len());
         let mut leader = None;
         let mut unresolved = Vec::new();
+        let mut omitted = false;
         for listed in &roster.nodes {
             let Some(ip) = inner.settings.host_address(&listed.ip) else {
                 if !inner.unresolved_hosts.borrow().contains(&listed.ip) {
                     warn!(node = %listed.name, host = %listed.ip, "no address for the host name of a peer node");
                 }
                 unresolved.push(listed.ip.clone());
+                omitted = true;
                 continue;
             };
             if listed.tcp_port == 0 {
+                omitted = true;
                 continue;
             }
             let address = SocketAddr::new(ip, listed.tcp_port);
@@ -1683,6 +1734,7 @@ impl PeerLink {
         }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
+        inner.omitted_roster_nodes.set(omitted);
         let _: Vec<String> = inner.unresolved_hosts.replace(unresolved);
         drop(nodes);
         self.keep_nodes(&listed_addresses);

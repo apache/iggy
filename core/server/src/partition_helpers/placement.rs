@@ -24,6 +24,7 @@ use consensus::{
     RestoredRole, VsrState,
 };
 use iggy_common::StorageIncarnation;
+use journal::durable_storage::DurableStorage;
 use metadata::impls::recovery::IdentityMismatch;
 use metadata::stm::cluster::{MovePhase, MoveRecord};
 use metadata::stm::stream::Partition;
@@ -231,10 +232,10 @@ impl GroupPlacement {
     /// Once the local WAL reopens, promote a staging learner that already
     /// holds the staged cut to a voter of the target.
     #[must_use]
-    pub fn recover_group(
+    pub fn recover_group<S: DurableStorage>(
         &self,
         resolved: ResolvedGroup,
-        persistence: &PartitionPersistence,
+        persistence: &PartitionPersistence<S>,
     ) -> ResolvedGroup {
         if let Some(cut) = self.staged_cut
             && let Some((transition, view)) = self.transition
@@ -246,6 +247,23 @@ impl GroupPlacement {
         } else {
             resolved
         }
+    }
+
+    /// The group a copy runs once its WAL reopened, see
+    /// [`Self::recover_group`], and the `(view, log_view)` of
+    /// `recovered_state` that it restores, `None` for a record of another
+    /// configuration epoch. Boot and the storage preflight both use it, so
+    /// that they accept the same WAL.
+    #[must_use]
+    pub fn restored_group<S: DurableStorage>(
+        &self,
+        resolved: ResolvedGroup,
+        persistence: &PartitionPersistence<S>,
+        recovered_state: Option<&VsrState>,
+    ) -> (ResolvedGroup, Option<(u32, u32)>) {
+        let resolved = self.recover_group(resolved, persistence);
+        let durable_view = durable_view_for_epoch(recovered_state, resolved.configuration.epoch());
+        (resolved, durable_view)
     }
 
     pub(crate) fn requires_singleton_frontier(&self, node: u8, first_initialization: bool) -> bool {

@@ -644,7 +644,7 @@ where
             self.feed_fresh_sends_awaiting_room().await;
             // Before the sends a switch held, which wait behind these: a
             // switch of mode or a lost view ends the hold at once.
-            self.end_stale_whole_tail_holds();
+            self.end_stale_holds();
             // And here, as the sends a switch of mode held wait for those.
             self.release_held_sends().await;
         }
@@ -1421,18 +1421,24 @@ where
             }
             LifecycleFrame::CleanPartition {
                 namespace,
+                created_revision,
                 now,
                 message_expiry,
                 max_bytes,
-            } => {
+            } if self.mounts_incarnation(namespace, created_revision) => {
                 self.on_clean_partition(namespace, now, message_expiry, max_bytes)
                     .await;
             }
             LifecycleFrame::EvictPartition {
                 namespace,
+                created_revision,
                 now,
                 envelope,
-            } => self.on_evict_partition(namespace, now, envelope),
+            } if self.mounts_incarnation(namespace, created_revision) => {
+                self.on_evict_partition(namespace, now, envelope);
+            }
+            // Staged for an incarnation that is no longer mounted.
+            LifecycleFrame::CleanPartition { .. } | LifecycleFrame::EvictPartition { .. } => {}
             LifecycleFrame::RetainPartition {
                 namespace,
                 created_revision,
@@ -1928,9 +1934,13 @@ where
         M: RestorableMetadataStm,
     {
         // Pump-side enforcement of a committed delete watermark, idempotent
-        // if already trimmed past it. A `geo_link` partition that peers may
-        // hold goes no further than the trim its own log committed, which
-        // the primary sends on every pass until it reaches the watermark.
+        // if already trimmed past it. Each replica clamps it by its own
+        // consumer barrier, which partition commits move at no order against
+        // this one, so replicas can keep different segments. The primary's
+        // object deletes stop at its committed barrier for that reason. A
+        // `geo_link` partition that peers may hold goes no further than the
+        // trim its own log committed, which the primary sends on every pass
+        // until it reaches the watermark.
         let mut link_hold = None;
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
             && partition.created_revision() == created_revision

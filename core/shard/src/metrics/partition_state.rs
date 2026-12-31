@@ -327,9 +327,10 @@ impl ShardMetrics {
 
     /// Republished at the end of every sweep of fresh objects: how many of
     /// its listings stopped before the last key of their scope, how many
-    /// objects past their grace period it left in the store, how many it kept
-    /// for the proof rows they hold, and how many could not be read while
-    /// remote partitions exist.
+    /// objects past their grace period it left in the store, how many of
+    /// those it kept, and how many unnamed objects a sweep found with an
+    /// unreadable index, which stay counted until they are deleted or named
+    /// again.
     pub fn set_fresh_sweep_backlog(
         &self,
         truncated: usize,

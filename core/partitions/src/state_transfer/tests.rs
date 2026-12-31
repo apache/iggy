@@ -168,6 +168,13 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             1u64.to_le_bytes().as_slice(),
         )
     );
+    assert_eq!(
+        (
+            iggy_binary_protocol::REPLICA_WIRE_REVISION,
+            crate::peer_manifests::REWOUND_SNAPSHOT_MAGIC,
+        ),
+        (35, *b"IGGYPMR1")
+    );
 }
 
 /// A producer entry with `(first_sequence, last_sequence, base_offset)`

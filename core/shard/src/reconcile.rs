@@ -189,7 +189,9 @@ where
     /// Stage a segment-cleaner pass for `namespace` on this shard's pump. The
     /// timer task resolves retention config off-pump and stamps `now`; the pump
     /// is the single writer of partition state, so the deletion runs there,
-    /// serialized with reads. Returns `false` when this shard's inbox refused
+    /// serialized with reads. The pass names the partition mounted now, and
+    /// the pump drops it once another incarnation is mounted. Nothing is
+    /// staged while none is. Returns `false` when this shard's inbox refused
     /// the pass, so the cleaner starts its next pass there.
     pub fn request_clean_partition(
         &self,
@@ -205,8 +207,12 @@ where
             );
             return false;
         };
+        let Some(created_revision) = self.mounted_revision(namespace) else {
+            return true;
+        };
         let Err(error) = sender.try_send(ShardFrame::lifecycle(LifecycleFrame::CleanPartition {
             namespace,
+            created_revision,
             now,
             message_expiry,
             max_bytes,
@@ -406,24 +412,30 @@ where
         self.deny_delayed_fresh_sends(namespace);
     }
 
-    /// Stage an eviction pass for `namespace` on this shard's pump. Returns
-    /// `false` when this shard's inbox refused the pass, so the cleaner starts
-    /// its next pass there.
+    /// Stage an eviction pass for `namespace` on this shard's pump, for the
+    /// partition mounted now as [`Self::request_clean_partition`] does.
+    /// Returns `false` when this shard's inbox refused the pass, so the
+    /// cleaner starts its next pass there.
     pub fn request_evict_partition(
         &self,
         namespace: IggyNamespace,
         now: IggyTimestamp,
         envelope: partitions::LocalEnvelope,
     ) -> bool {
-        self.senders.get(self.id as usize).is_some_and(|sender| {
-            sender
-                .try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
-                    namespace,
-                    now,
-                    envelope,
-                }))
-                .is_ok()
-        })
+        let Some(sender) = self.senders.get(self.id as usize) else {
+            return false;
+        };
+        let Some(created_revision) = self.mounted_revision(namespace) else {
+            return true;
+        };
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::EvictPartition {
+                namespace,
+                created_revision,
+                now,
+                envelope,
+            }))
+            .is_ok()
     }
 
     /// Stage a `TruncatePartition` enforcement for `namespace` on this shard's
@@ -447,6 +459,24 @@ where
                 up_to_offset,
             }))
             .ok();
+    }
+
+    /// Whether the partition mounted under `namespace` is still the
+    /// incarnation `created_revision` that work was staged for. A delete and
+    /// a create of the topic can mount another one under the same ids while
+    /// that work waits.
+    pub(crate) fn mounts_incarnation(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+    ) -> bool {
+        self.mounted_revision(namespace) == Some(created_revision)
+    }
+
+    pub(crate) fn mounted_revision(&self, namespace: IggyNamespace) -> Option<u64> {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, IggyPartition::created_revision)
     }
 
     /// Drain and apply staged [`ReconcileOp`]s on the pump task.

@@ -20,12 +20,14 @@ use super::SegmentEviction;
 use super::link_hold::{capped_kept_from, held_retention, kept_from, link_kept_from, lowest_kept};
 use super::{
     CleanupShortfall, EvictedCopies, EvictedCopy, HeldRetention, IggyPartition, LinkHold,
-    LinkHoldCap, LocalEnvelope, PendingSegmentRemoval, PendingSidecarCleanup, PendingTiering,
-    QueuedHold, RETENTION_SIDECAR_RETRIES_MAX, RemovingSegment, RetentionCutoffs,
-    SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval, SidecarCleanupTarget, leading_expired_end,
-    leading_oversized_end, peek_operation, retention_end, settle_cleaned_segment,
+    LinkHoldCap, LocalEnvelope, PendingConsumerOffsetCommit, PendingSegmentRemoval,
+    PendingSidecarCleanup, PendingTiering, QueuedHold, RETENTION_SIDECAR_RETRIES_MAX,
+    RemovingSegment, RetentionCutoffs, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentRemoval,
+    SidecarCleanupTarget, leading_expired_end, leading_oversized_end, peek_operation,
+    retention_end, settle_cleaned_segment,
 };
 use crate::PartitionsConfig;
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::io::{
     ExpiryCleanup, InlineIoKind, InlineRetentionKind, PartitionIoContinuation, PartitionIoJob,
     PartitionIoResult, RetentionIoJob, RetentionIoResult,
@@ -509,6 +511,63 @@ where
             });
         }
         minimum
+    }
+
+    /// The lowest offset a consumer or a consumer group committed on this
+    /// replica, the one `min_committed_offset` reads, while every offset
+    /// file loaded. A key is stranded when boot could not load its file,
+    /// torn or corrupt, or a delete could not remove it. Its offset is then
+    /// not known, since a peer may hold any offset for it, and the barrier
+    /// stays `Unknown` until a store or a delete of that key applies. Boot
+    /// keeps such a file, so the hold lasts across restarts.
+    ///
+    /// The stranded key of a group that the installed catalog retires bounds
+    /// nothing, since group ids are never reused and no store or delete of
+    /// it follows. Its file stays on disk.
+    #[must_use]
+    pub fn committed_offset_barrier(&self) -> ConsumerBarrier {
+        let consumers_stranded = self
+            .consumer_offset_capacity_for(ConsumerKind::Consumer)
+            .stranded_count()
+            > 0;
+        let groups_stranded = self
+            .consumer_offset_capacity_for(ConsumerKind::ConsumerGroup)
+            .any_stranded(|group_id| !self.consumer_group_retired(u64::from(group_id)));
+        let lowest_loaded = self.min_committed_offset().map(|(offset, _, _)| offset);
+        if consumers_stranded || groups_stranded {
+            return ConsumerBarrier::Unknown { lowest_loaded };
+        }
+        lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
+    }
+
+    /// [`Self::committed_offset_barrier`] with the consumer offset stores
+    /// that are staged and have not applied yet.
+    ///
+    /// At boot they are the stores the load replayed from the WAL past its
+    /// checkpoint. They apply only once they commit after the load, while
+    /// the offset files hold what the checkpoint flushed, so a committed
+    /// store that rewound a consumer is not in them yet. On a primary they
+    /// are the stores it prepared, which apply only after their commit and
+    /// the write of their offset file. A staged store applies or fails, so
+    /// it only lowers the barrier, and a staged delete may fail, so the
+    /// offset it would remove still counts.
+    #[must_use]
+    pub fn staged_offset_barrier(&self) -> ConsumerBarrier {
+        self.committed_offset_barrier().lowered_by(
+            self.pending_consumer_offset_commits
+                .values()
+                .filter_map(PendingConsumerOffsetCommit::barrier_offset),
+        )
+    }
+
+    /// Whether a staged consumer offset store counts in
+    /// [`Self::staged_offset_barrier`]. It may not apply, since a view change
+    /// can discard it, and a later store can move its consumer on.
+    #[must_use]
+    pub fn stages_consumer_offset_stores(&self) -> bool {
+        self.pending_consumer_offset_commits
+            .values()
+            .any(|pending| pending.barrier_offset().is_some())
     }
 
     /// Time-expiry plus size-retention in one pass, for a partition that is not

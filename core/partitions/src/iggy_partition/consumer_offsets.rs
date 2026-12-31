@@ -154,6 +154,10 @@ where
     /// Stage an already journaled mutation without touching its offset file.
     /// The commit driver persists it before publication, so discarding an
     /// uncommitted prepare does not require rolling back a file write.
+    ///
+    /// A store below the bound of the object delete in flight cancels it
+    /// here, since a peer may apply the store before it applies on this
+    /// replica.
     pub(crate) fn stage_consumer_offset_upsert(
         &mut self,
         op: u64,
@@ -167,11 +171,13 @@ where
         } else {
             PendingConsumerOffsetCommit::upsert(kind, consumer_id, offset)
         };
+        let barrier_offset = pending.barrier_offset();
         let replaced = self.pending_consumer_offset_commits.insert(op, pending);
         if let Some(replaced) = replaced {
             self.refresh_consumer_offset_reservation(replaced.kind, replaced.consumer_id);
         }
         self.refresh_consumer_offset_reservation(kind, consumer_id);
+        self.stop_object_deletes_needed_after(|| barrier_offset);
     }
 
     /// Stage a consumer offset delete for the replicated op. See
@@ -574,6 +580,13 @@ where
             }
             if keyed_by_group(pending.kind) && created {
                 self.mark_consumer_group_offsets_dirty();
+            }
+            if pending.kind != ConsumerKind::ExternalGroup {
+                self.stop_object_deletes_needed_after(|| {
+                    self.durable_consumer_offsets
+                        .get(pending.kind, pending.consumer_id)
+                        .map(|committed| committed.committed_offset)
+                });
             }
         } else {
             let _: bool = self

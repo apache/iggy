@@ -824,6 +824,15 @@ pub enum PartitionRead {
         /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
+    /// Whether the replica is unsettled for origin recovery: not a settled
+    /// acting primary, holds a batch of messages it prepared and has not
+    /// committed yet, has one queued or parked for handover, or has committed
+    /// ops outside its pipeline that it has not applied yet. A backup or
+    /// recovering replica answers `pending: true` so a view change before the
+    /// follow-up read cannot mistake it for settled. The owner answers at
+    /// once, and one that holds no built copy of the partition answers
+    /// `NotFound`.
+    Uncommitted,
 }
 
 /// The group whose external offset an [`PartitionRead::ExternalGroupOffsetOnPrimary`] returns.
@@ -964,6 +973,15 @@ pub enum PartitionReadReply {
         up_to_offset: Option<u64>,
         /// Whether the answer is transient, see above.
         lagging: bool,
+        /// The incarnation that answered.
+        created_revision: u64,
+    },
+    /// Reply to [`PartitionRead::Uncommitted`].
+    Uncommitted {
+        /// Whether the primary holds a batch of messages that it prepared
+        /// and has not committed, or one queued for its pipeline, or
+        /// committed ops outside its pipeline that it has not applied.
+        pending: bool,
         /// The incarnation that answered.
         created_revision: u64,
     },
@@ -1297,30 +1315,6 @@ pub(crate) fn validate_sender_ordering(senders: &[TaggedSender]) -> Result<(), S
     Ok(())
 }
 
-/// The low half of this boot's consensus incarnation: the starting point for
-/// [`IggyShard::next_forward_nonce`] and the boot field of every client id
-/// shard 0 mints ([`coordinator::ShardZeroCoordinator`]).
-///
-/// Forward nonces are node-local and never persisted, so a counter that starts
-/// at zero every boot re-mints the exact sequence the previous boot used. A
-/// forward answer still in flight across a restart would then match a nonce a
-/// DIFFERENT login now holds and confirm a login that never committed. The
-/// incarnation is fresh per boot, which moves the whole sequence.
-///
-/// Zero on shards owning no metadata consensus (they never forward) and
-/// wherever nothing set an incarnation. Production shard 0 always gets a
-/// nonzero nonce, since boot draws the incarnation at random with the low bit
-/// set. It must: the client ids shard 0 mints stay unique across boots only
-/// through this nonce.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the nonce is the low 64 bits of the incarnation, which boot draws at random with \
-              the low bit set"
-)]
-fn boot_nonce<B: MessageBus>(consensus: Option<&VsrConsensus<B>>) -> u64 {
-    consensus.map_or(0, VsrConsensus::incarnation) as u64
-}
-
 /// Lifecycle frame variants.
 ///
 /// Connection setup and cross-shard forwards: every frame the inter-shard
@@ -1628,6 +1622,10 @@ pub enum LifecycleFrame {
     CleanPartition {
         /// The partition to clean.
         namespace: IggyNamespace,
+        /// The incarnation mounted when the request was staged. Slab ids are
+        /// reused after a delete, so by the time the pump takes the frame the
+        /// namespace can name a recreated partition with another policy.
+        created_revision: u64,
         /// The time that expiry is measured against.
         now: IggyTimestamp,
         /// The message expiry of the topic.
@@ -1679,6 +1677,9 @@ pub enum LifecycleFrame {
     EvictPartition {
         /// The tiered partition.
         namespace: IggyNamespace,
+        /// The incarnation mounted when the request was staged, as for
+        /// `CleanPartition`.
+        created_revision: u64,
         /// The time of the pass.
         now: IggyTimestamp,
         /// How much of the partition stays on local disk.
@@ -2692,7 +2693,7 @@ where
     /// Monotonic source of forwarding nonces. Node-local: the
     /// nonce only has to distinguish this node's own in-flight forwards, across
     /// its restarts as well as within one boot. Seeded by
-    /// [`boot_nonce`].
+    /// [`construction::boot_nonce`].
     forward_nonce: Cell<u64>,
 
     /// Channel senders to every shard, indexed by shard id.

@@ -32,6 +32,7 @@ use std::collections::BTreeSet;
 const EDGE_16_SERVER_RELEASE: &str = "0.10.1-edge.16";
 const EDGE_17_SERVER_RELEASE: &str = "0.10.1-edge.17";
 const EDGE_18_SERVER_RELEASE: &str = "0.10.1-edge.18";
+const EDGE_19_SERVER_RELEASE: &str = "0.10.1-edge.19";
 
 /// The server version of this build.
 ///
@@ -208,6 +209,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         migrating(EDGE_17_SERVER_RELEASE, 31, v0_12_7, 29, 30, 12),
         migrating(EDGE_17_SERVER_RELEASE, 32, v0_12_7, 29, 30, 12),
         linking(EDGE_18_SERVER_RELEASE, 33),
+        linking(EDGE_19_SERVER_RELEASE, 34),
     ]
     .into_iter()
     .collect()
@@ -325,6 +327,8 @@ fn migration_restarts() -> Result<Vec<MigrationStep>, MatrixError> {
     Ok(steps)
 }
 
+/// The coordinated restarts from published builds to the candidate, each
+/// qualified by the restart of that source build on edge.20 at wire 35.
 fn candidate_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, MatrixError> {
     if *candidate_key != ReleaseKey::parse("0.10.1-edge.20", 35)? {
         return Ok(Vec::new());

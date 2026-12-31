@@ -41,6 +41,7 @@ fn queue_retired(owner: &IoTestShard, namespace: IggyNamespace, directory: &Path
     let swept = SweptObjects {
         listed: (0..=last).collect(),
         end_offsets: (0..=last).map(|start| (start, start)).collect(),
+        unread_from: None,
     };
     partition.finish_object_delete(job.id, Ok(ObjectDeleteDone::Swept(Ok(swept))), retired_at);
 }

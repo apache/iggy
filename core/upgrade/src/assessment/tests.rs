@@ -1399,6 +1399,33 @@ fn given_wire_33_when_assessing_development_sources_should_require_a_manual_rest
 }
 
 #[test]
+fn given_wire_34_when_assessing_development_sources_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.19", 34).unwrap();
+    assert!(matrix.identity(&target).is_some());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.9", 17),
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+            ("0.10.1-edge.17", 32),
+            ("0.10.1-edge.18", 33),
+        ],
+    );
+}
+
+#[test]
 fn given_wire_35_when_assessing_development_sources_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
     let target = crate::catalog::candidate_identity().unwrap().key;
@@ -1420,6 +1447,7 @@ fn given_wire_35_when_assessing_development_sources_should_require_a_manual_rest
             ("0.10.1-edge.17", 31),
             ("0.10.1-edge.17", 32),
             ("0.10.1-edge.18", 33),
+            ("0.10.1-edge.19", 34),
         ],
     );
     // Published builds up to edge.16 on wire 22 restart to the candidate on

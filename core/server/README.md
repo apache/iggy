@@ -139,7 +139,9 @@ Revision 32 combines the geo position changes with revision 31's expiry transfer
 
 Revision 33 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 18 for a checkpoint that carries one, such as the state transfer of the partition. Revision 32 refuses the trim command and that format. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-33).
 
-Revision 35 branches from revision 33. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 33 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-35).
+Revision 34 branches from revision 33. It records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 33 refuses both commands and cannot read the checkpoint of a shadow partition that dropped segments. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-34).
+
+Revision 35 branches from revision 34. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 34 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -681,7 +683,20 @@ writes it on each run of the message cleaner, when a segment was uploaded or
 removed since the last one. The cluster reads its own manifests back only to
 check a chain file it rebuilds, as the next paragraphs describe, and to fence
 a deposed primary, and never takes a segment from one. The objects of a
-removed segment are deleted only once the manifest no longer lists it.
+removed segment are deleted only once the manifest no longer lists it, and
+only up to the lowest offset a consumer or a consumer group stored on the
+primary. While the offset file of one of them did not load at boot, the
+primary deletes no object, since a peer may keep a segment for that offset.
+Boot keeps such a file, torn or corrupt ones included, until a store or a
+delete of its consumer replaces it, or until the partition retires its
+consumer group. On a partition with peers, a primary that
+holds such a file refuses a delete of that offset, since it has no entry for
+it, so the consumer stores an offset first, or a primary that loaded the file
+accepts the delete. The gauge `partition_consumer_offsets_stranded` counts
+such files. The file of a consumer group that metadata deleted holds nothing
+back once the partition retires that group, and the next boot after a
+checkpoint that holds the retirement removes it. The files of groups managed
+outside the server hold nothing back either.
 
 The manifest names the primary that wrote it: the `cluster_uid` of the
 cluster and the view of the partition's consensus group. A primary replaces
@@ -711,6 +726,20 @@ record is gone, as on a disk restored from before it was written.
   record covers exactly the last offset of a full WAL checkpoint and the
   recovered WAL tail ends at that checkpoint. Otherwise it refuses the
   partition. The store alone cannot account for every acknowledged message.
+- A consumer or a consumer group stored an offset below the truncation that
+  metadata committed, the first `.log` starts above the offset after it, and
+  the partition has a tiered floor or an `.index` or `.anchor` left without
+  its `.log`: retention kept the segments that end above that offset, and
+  only the chain recorded which of them left the disk. Without such a trace
+  nothing left the disk, and the chain recorded none of them. An offset file
+  that did not load counts as an offset below every `.log`. A replicated partition sets its
+  files aside and rejoins by state transfer from a peer that kept its chain.
+  It is not judged again while it waits for that transfer, so a restart sets
+  nothing aside again. A partition with one replica goes on as the cases below
+  decide. Once it has loaded, the node logs an error that names the partition,
+  the lowest stored offset and the offset the partition serves from, when that
+  consumer skips the offsets between them. While an offset file did not load,
+  the error names the lowest offset among the files that loaded.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on. Its segments at or below the tiered floor stay on disk until the
@@ -1840,7 +1869,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 33, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-35) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 34, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35) for all voters and learners.
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1850,9 +1879,11 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32 or 33.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
 
-Those clusters and clusters on revisions 23 through 33 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
+Those clusters and clusters on revisions 23 through 33 can also reuse them in a coordinated restart to revision 34. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32, 33 or 34.
+
+Those clusters and clusters on revisions 23 through 34 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 
