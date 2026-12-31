@@ -17,7 +17,7 @@
 
 mod store;
 
-use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
+use crate::cluster_control::{ControlError, MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
@@ -393,7 +393,7 @@ pub enum WithheldReason {
     AssessmentChanged,
     /// The server refused the request at a stale membership revision.
     RevisionChanged,
-    /// Another cluster operation holds the deployment.
+    /// Another cluster operation or an origin recovery holds the deployment.
     OperationActive,
     /// The slot runs a process the journal never started, which is never signaled.
     ForeignOccupant,
@@ -405,6 +405,24 @@ pub enum WithheldReason {
     /// disrupted the slot. Distinct from [`Self::Refused`], which the server
     /// confirmed, so a cancelled window is not read back as a refusal.
     Cancelled,
+}
+
+impl From<&ControlError> for WithheldReason {
+    /// The reason that records a request the cluster refused with `error`.
+    fn from(error: &ControlError) -> Self {
+        match error {
+            ControlError::RevisionChanged => Self::RevisionChanged,
+            ControlError::OperationActive | ControlError::OriginRecoveryPending => {
+                Self::OperationActive
+            }
+            ControlError::NoPrimary(_)
+            | ControlError::Uncertain(_)
+            | ControlError::Refused(_)
+            | ControlError::RequestMismatch
+            | ControlError::OperationNotFound
+            | ControlError::Evidence(_) => Self::Refused,
+        }
+    }
 }
 
 /// Why a plan halted and the one choice that continues it.
@@ -1861,7 +1879,7 @@ impl<P: PlanPayload> JournalPrefix<P> {
             },
         );
         Some(format!(
-            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery."
+            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery. A journal copy from before a migration reservation does not record a later grant, so never use one to restore a migration source."
         ))
     }
 

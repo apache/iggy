@@ -44,6 +44,7 @@ use crate::dispatch::partition::{
     handle_get_consumer_offset, handle_poll_messages, read_deferred_poll, refuse_view_routes,
     resolve_deferred_poll,
 };
+use crate::dispatch::partition_end::handle_get_partition_end;
 use crate::namespace::{PrimaryLookup, resolve_partition_namespace};
 use crate::reply_frame::{build_empty_reply, current_metadata_commit};
 use crate::responses::{
@@ -65,10 +66,11 @@ use iggy_binary_protocol::codes::{
     FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
     GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
     GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_ME_CODE,
-    GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
-    GET_TOPICS_CODE, IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+    GET_METADATA_CHANGES_CODE, GET_PARTITION_END_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+    GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE,
+    IMPORT_PARTITION_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::cluster::AttestMigrationRequest;
@@ -87,6 +89,7 @@ use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
 use iggy_binary_protocol::responses::messages::{
     PartitionEpochRouteResponse, PartitionRouteResponse,
 };
+use iggy_binary_protocol::responses::partitions::ShadowPartitionResponse;
 use iggy_binary_protocol::responses::system::get_snapshot::GetSnapshotResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{HEADER_SIZE, RoutedRequestHeader, WireDecode, WireEncode};
@@ -100,6 +103,7 @@ use metadata::AppliedFrontier;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use server_common::Message;
+use server_common::sharding::IggyNamespace;
 use shard::{CommitGate, PARTITION_SUBMIT_TIMEOUT, PartitionReadReply};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -264,6 +268,7 @@ pub const fn read_needs_metadata_frontier(code: u32) -> bool {
             | FETCH_MESSAGES_FROM_REPLICA_CODE
             | CANCEL_DEFERRED_REQUEST_CODE
             | GET_CONSUMER_OFFSET_CODE
+            | GET_PARTITION_END_CODE
             | GET_SNAPSHOT_FILE_CODE
             | GET_IPC_KEY_CODE
     ) && lookup_command(code).is_some()
@@ -509,11 +514,17 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
         GET_CONSUMER_OFFSET_CODE => {
             handle_get_consumer_offset(shard, origin, &request, user_id, attachment).await;
         }
+        GET_PARTITION_END_CODE => {
+            handle_get_partition_end(shard, origin, &request, user_id, attachment).await;
+        }
         SYNC_CONSUMER_GROUP_CODE => {
             serve_sync_consumer_group(shard, read, attachment, watermark).await;
         }
         ATTEST_MIGRATION_CODE => {
             serve_attest_migration(shard, read, attachment, watermark).await;
+        }
+        GET_SHADOW_PARTITION_CODE => {
+            serve_shadow_partition(shard, read, attachment, watermark).await;
         }
         IMPORT_PARTITION_CODE => {
             serve_import_partition(
@@ -1112,6 +1123,93 @@ async fn serve_attest_migration<B, MJ, S, SB>(
         Err(error) => {
             send_non_replicated_deny(shard, request, origin, error.as_code()).await;
         }
+    }
+}
+
+/// Answer a `GetShadowPartition` request. Its answer waits for the copy of
+/// the shadow partition on this node, see
+/// [`crate::link_shadow::build_shadow_partition_response`].
+async fn serve_shadow_partition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    ClientRead {
+        origin,
+        request,
+        code,
+        user_id,
+    }: ClientRead<'_>,
+    attachment: Option<&SessionAttachment>,
+    watermark: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let authorize = || authorize_default_read(shard, code, request_body(request), user_id);
+    let reply = match authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+    {
+        Ok(()) => crate::link_shadow::build_shadow_partition_response(
+            shard,
+            request_body(request),
+            user_id,
+        )
+        .await
+        .and_then(|(response, namespace)| {
+            authorize_shadow_partition_reply(shard, attachment, &response, namespace, authorize)?;
+            Ok(response.to_bytes())
+        }),
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(bytes) => {
+            send_non_replicated_bytes(
+                shard,
+                request,
+                origin,
+                bytes,
+                FrameChannel::Reply,
+                "shadow_partition",
+            )
+            .await;
+        }
+        Err(error) => {
+            send_non_replicated_deny(shard, request, origin, error.as_code()).await;
+        }
+    }
+}
+
+/// Re-authorize a `GetShadowPartition` reply after the cross-shard
+/// `PartitionRead::Uncommitted` hop: a grant revocation, session end, metadata
+/// lease lapse, or partition replacement during the hop must deny the reply.
+fn authorize_shadow_partition_reply<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    attachment: Option<&SessionAttachment>,
+    response: &ShadowPartitionResponse,
+    namespace: Option<IggyNamespace>,
+    fallback_authorize: impl FnOnce() -> Result<(), IggyError>,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    match (response, namespace) {
+        (
+            ShadowPartitionResponse::Held { incarnation, .. }
+            | ShadowPartitionResponse::Unsettled { incarnation, .. },
+            Some(namespace),
+        ) => authorize_served_partition_read(
+            shard,
+            attachment,
+            namespace,
+            *incarnation,
+            ServedReadEffect::ReadOnly,
+            Permissioner::poll_messages,
+        ),
+        _ => authorize_attached(attachment, shard.bus.realtime_micros(), fallback_authorize),
     }
 }
 
@@ -1963,10 +2061,16 @@ async fn handle_sync_consumer_group<B, MJ, S, SB>(
 mod tests {
     use super::{
         FrontierUnreached, FrontierWait, MIN_DEFERRED_POLL_REPLY_MARGIN_US,
-        PARTITION_FRONTIER_WAIT_MAX, hold_for_frontier, partition_frontier_budget,
-        read_frontier_budget, read_needs_metadata_frontier, remaining_timers, reply_frame_fits,
+        PARTITION_FRONTIER_WAIT_MAX, authorize_shadow_partition_reply, hold_for_frontier,
+        partition_frontier_budget, read_frontier_budget, read_needs_metadata_frontier,
+        remaining_timers, reply_frame_fits,
+    };
+    use crate::dispatch::test_support::{
+        FIRST_BOOT, LINKED_TOPIC, SpyBus, apply_metadata_op, attach_root_session,
+        create_link_group_topics, create_reader_request, register_reply, test_shard,
     };
     use configs::server::ServerConfig;
+    use consensus::MetadataHandle;
     use iggy_binary_protocol::HEADER_SIZE;
     use iggy_binary_protocol::codes::{
         CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
@@ -1975,9 +2079,15 @@ mod tests {
         GET_STREAM_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
         SYNC_CONSUMER_GROUP_CODE,
     };
-    use iggy_common::IggyDuration;
+    use iggy_binary_protocol::requests::users::UpdatePermissionsRequest;
+    use iggy_binary_protocol::responses::partitions::ShadowPartitionResponse;
+    use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier};
+    use iggy_common::{IggyDuration, IggyError};
     use metadata::AppliedFrontier;
+    use metadata::impls::metadata::StreamsFrontend;
+    use server_common::sharding::IggyNamespace;
     use std::future::pending;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2036,7 +2146,7 @@ mod tests {
             );
         }
         assert!(!frontier.partition_requests_allowed(std::time::Instant::now()));
-        frontier.finish_storage_verification();
+        frontier.finish_storage_verification(std::time::Instant::now());
         assert_eq!(
             hold_for_frontier(&frontier, 9, pending()).await,
             Ok(FrontierWait::Ready)
@@ -2198,5 +2308,97 @@ mod tests {
         assert!(!reply_frame_fits(11, cap));
         assert!(reply_frame_fits(0, HEADER_SIZE));
         assert!(!reply_frame_fits(0, HEADER_SIZE - 1));
+    }
+
+    #[test]
+    fn given_revoked_poll_permission_or_replaced_incarnation_when_authorizing_shadow_partition_reply_should_deny()
+     {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, FIRST_BOOT));
+        create_link_group_topics(&shard.plane.metadata().mux_stm);
+        let mut create = create_reader_request();
+        create.username = iggy_binary_protocol::WireName::new("poller").unwrap();
+        let created = apply_metadata_op(
+            &shard.plane.metadata().mux_stm,
+            99,
+            Operation::CreateUser,
+            &create.to_bytes(),
+        );
+        assert_eq!(created.code, 0);
+        let poller = 3;
+        let poller_session = {
+            let mut table = shard.plane.metadata().client_table.borrow_mut();
+            table
+                .commit_register(11, poller, [0x5a; 32], register_reply(11, 1))
+                .unwrap();
+            table.attach_session(11, 1, poller).unwrap()
+        };
+        let root_session = attach_root_session(&shard, 12, 1);
+        let namespace = IggyNamespace::new(0, LINKED_TOPIC as usize, 0);
+        let incarnation = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .created_revision_for_namespace(namespace)
+            .expect("linked topic partition exists");
+        let response = ShadowPartitionResponse::Held {
+            stream_id: 0,
+            topic_id: LINKED_TOPIC,
+            incarnation,
+        };
+
+        assert_eq!(
+            authorize_shadow_partition_reply(
+                &shard,
+                Some(&poller_session),
+                &response,
+                Some(namespace),
+                || Ok(()),
+            ),
+            Ok(()),
+            "poller with poll_messages permission and matching incarnation passes"
+        );
+
+        let revoked = apply_metadata_op(
+            &shard.plane.metadata().mux_stm,
+            100,
+            Operation::UpdatePermissions,
+            &UpdatePermissionsRequest {
+                user_id: WireIdentifier::numeric(poller),
+                permissions: None,
+            }
+            .to_bytes(),
+        );
+        assert_eq!(revoked.code, 0);
+
+        assert_eq!(
+            authorize_shadow_partition_reply(
+                &shard,
+                Some(&poller_session),
+                &response,
+                Some(namespace),
+                || Ok(()),
+            ),
+            Err(IggyError::Unauthorized),
+            "revoking poll_messages during the shard hop must deny the shadow reply"
+        );
+
+        let stale = ShadowPartitionResponse::Held {
+            stream_id: 0,
+            topic_id: LINKED_TOPIC,
+            incarnation: incarnation + 1,
+        };
+        assert_eq!(
+            authorize_shadow_partition_reply(
+                &shard,
+                Some(&root_session),
+                &stale,
+                Some(namespace),
+                || Ok(()),
+            ),
+            Err(IggyError::TransientNotAccepted),
+            "a replaced partition incarnation must fail closed"
+        );
     }
 }

@@ -37,6 +37,10 @@
 //! needs a store, a link or both. Its `geo` topics are read from its store
 //! and its `geo_link` topics are pulled over its link, so a peer with only
 //! one of them serves only the topics of that mode.
+//!
+//! `recover_links` holds the links that only an origin recovery dials, to
+//! peers that pulled the lost cluster's `geo_link` topics, beside those of
+//! `peers`. They pull nothing.
 
 use super::COMPONENT;
 pub use super::geo_link::{
@@ -58,6 +62,14 @@ use std::time::Duration;
 /// `#[config_env(max_elements = 16)]` cap on `peers`: an environment
 /// override exists only for the first 16 entries.
 pub const MAX_PEERS: usize = 16;
+
+/// The most links that only a recovery dials.
+///
+/// It matches the `#[config_env(max_elements = 16)]` cap on
+/// `recover_links`. It counts apart from [`MAX_PEERS`], since any number of
+/// clusters can pull the `geo_link` topics of one origin, and a recovery
+/// asks each of them.
+pub const MAX_RECOVER_LINKS: usize = 16;
 
 /// The longest origin name, in bytes. A shadow stream is named
 /// `__shadow_{origin}_{stream}`, and a stream name holds at most 255 bytes,
@@ -91,9 +103,11 @@ pub struct GeoConfig {
     #[config_env(leaf)]
     pub tombstone_grace: IggyDuration,
     /// The `cluster_uid` of a cluster that lost every disk, as 32 hex
-    /// digits, whose geo topics this cluster takes back from its store. Only
-    /// replica 0 reads it. Empty, the default, takes nothing back: a cluster
-    /// then refuses a store that another cluster claimed.
+    /// digits, whose geo topics this cluster takes back from its store. Set
+    /// on every node: the store claimer runs the recovery, and every node
+    /// that names it refuses cluster changes as metadata primary until the
+    /// recovery ends. Empty, the default, takes nothing back: a cluster then
+    /// refuses a store that another cluster claimed.
     #[serde(default)]
     pub recover_cluster_uid: String,
     /// Whether a recovery also takes the batches that no proof names, at the
@@ -105,10 +119,18 @@ pub struct GeoConfig {
     /// longest whole tail of the other peers, without what that peer's
     /// shadow holds past the sealed segments in the store. After a walk of
     /// the store's segments that stopped early, a shadow that holds nothing
-    /// past the segments the walk took counts as no answer. False, the
+    /// past the segments the walk took counts as no answer, unless every
+    /// node of its peer named it and one named it unsettled. False, the
     /// default, waits for every peer and retries.
     #[serde(default)]
     pub recover_accept_link_loss: bool,
+    /// The links of the peers that only a recovery dials, to ask where they
+    /// hold the shadows of the lost cluster's `geo_link` topics, beside the
+    /// links of `peers`. Read only while `recover_cluster_uid` is set. They
+    /// pull nothing.
+    #[serde(default)]
+    #[config_env(max_elements = 16)]
+    pub recover_links: Vec<GeoRecoverLinkConfig>,
     /// How often a node lists the manifests of each peer stream that a
     /// shadow stream serves, so its shadow partitions follow the peer.
     #[serde_as(as = "DisplayFromStrOrNumber")]
@@ -215,6 +237,7 @@ impl Default for GeoConfig {
             recover_cluster_uid: String::new(),
             recover_unproven: default_recover_unproven(),
             recover_accept_link_loss: false,
+            recover_links: Vec::new(),
             manifest_poll_interval: default_manifest_poll_interval(),
             long_term_rewrite_max_interval: default_long_term_rewrite_max_interval(),
             positions_publish_interval: default_positions_publish_interval(),
@@ -272,6 +295,90 @@ impl GeoConfig {
     pub fn peer(&self, origin: &str) -> Option<&GeoPeerConfig> {
         self.peers.iter().find(|peer| peer.origin == origin)
     }
+
+    /// The links that only a recovery dials: [`Self::recover_links`] while
+    /// a recovery is configured, else none.
+    #[must_use]
+    pub fn active_recover_links(&self) -> &[GeoRecoverLinkConfig] {
+        if self.recovered_cluster_uid().is_some() {
+            &self.recover_links
+        } else {
+            &[]
+        }
+    }
+
+    /// Why `recover_links` can never work, or `None`. Its origins and
+    /// addresses must differ from those of this cluster, of `peers` and of
+    /// each other, so that every link names one cluster.
+    fn recover_links_fault(&self) -> Option<String> {
+        if self.recover_links.is_empty() {
+            return None;
+        }
+        if self.origin.is_empty() {
+            return Some("origin must be set when recover_links are configured".to_owned());
+        }
+        if self.recover_links.len() > MAX_RECOVER_LINKS {
+            return Some(format!(
+                "recover_links holds {} entries, more than {MAX_RECOVER_LINKS}",
+                self.recover_links.len()
+            ));
+        }
+        let mut origins: Vec<&str> = std::iter::once(self.origin.as_str())
+            .chain(self.peers.iter().map(|peer| peer.origin.as_str()))
+            .collect();
+        let mut dialled: Vec<&str> = self
+            .peers
+            .iter()
+            .flat_map(|peer| peer.link.addresses.iter().map(String::as_str))
+            .collect();
+        for (index, entry) in self.recover_links.iter().enumerate() {
+            if let Err(reason) = check_origin(&entry.origin) {
+                return Some(format!(
+                    "recover_links[{index}].origin {:?} {reason}",
+                    entry.origin
+                ));
+            }
+            if origins.contains(&entry.origin.as_str()) {
+                return Some(format!(
+                    "recover_links[{index}].origin {:?} is the origin of this cluster, of a peer \
+                     or of another entry",
+                    entry.origin
+                ));
+            }
+            origins.push(&entry.origin);
+            if !entry.link.is_configured() {
+                return Some(format!(
+                    "recover_links[{index}].link.addresses must name nodes of the peer to dial"
+                ));
+            }
+            if let Some(fault) = entry.link.fault() {
+                return Some(format!("recover_links[{index}].{fault}"));
+            }
+            for address in &entry.link.addresses {
+                if dialled.contains(&address.as_str()) {
+                    return Some(format!(
+                        "recover_links[{index}].link.addresses names {address:?}, which a peer \
+                         or another entry dials too"
+                    ));
+                }
+            }
+            dialled.extend(entry.link.addresses.iter().map(String::as_str));
+        }
+        None
+    }
+}
+
+/// A peer that only a recovery dials: its origin name and its link.
+#[derive(Deserialize, Serialize, Clone, Default, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct GeoRecoverLinkConfig {
+    /// The peer's own `geo.origin`.
+    #[serde(default)]
+    pub origin: String,
+    /// How the recovery dials the peer, with the keys of a peer's link. It
+    /// needs addresses.
+    #[serde(default)]
+    pub link: GeoPeerLinkConfig,
 }
 
 /// One peer: its origin name, how to read its store, and how to dial it.
@@ -387,6 +494,20 @@ impl Debug for GeoPeerConfig {
     }
 }
 
+/// Prints what [`Display`] prints, so credentials never show.
+impl Debug for GeoRecoverLinkConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+/// Prints whether credentials are set, never their values.
+impl Display for GeoRecoverLinkConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{{ origin: {}, link: {} }}", self.origin, self.link)
+    }
+}
+
 impl Display for GeoConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{{ origin: {}, peers: [", self.origin)?;
@@ -405,7 +526,7 @@ impl Display for GeoConfig {
              link_partition_read_bytes: {}, link_partitions_per_read: {}, \
              link_reads_in_flight: {}, link_position_interval: {}, link_hold_max_age: {}, \
              link_hold_max_size: {}, recover_cluster_uid: {}, recover_unproven: {}, \
-             recover_accept_link_loss: {} }}",
+             recover_accept_link_loss: {}, recover_links: {:?} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -424,7 +545,8 @@ impl Display for GeoConfig {
                 .as_human_string_with_zero_as_unlimited(),
             self.recover_cluster_uid,
             self.recover_unproven,
-            self.recover_accept_link_loss
+            self.recover_accept_link_loss,
+            self.recover_links
         )
     }
 }
@@ -509,6 +631,9 @@ impl Validatable<ConfigurationError> for GeoConfig {
         }
         if let Some(fault) = self.link_pull_fault() {
             return refuse(&fault.to_string());
+        }
+        if let Some(fault) = self.recover_links_fault() {
+            return refuse(&fault);
         }
         if self.peers.is_empty() {
             return Ok(());
@@ -1589,6 +1714,179 @@ mod tests {
         let shown = config.to_string();
         assert!(shown.contains("link: { addresses: ["), "{shown}");
         assert!(!shown.contains("secret-password"), "{shown}");
+    }
+
+    fn recover_link(origin: &str) -> GeoRecoverLinkConfig {
+        GeoRecoverLinkConfig {
+            origin: origin.to_owned(),
+            link: link_to(&format!("{origin}-1")),
+        }
+    }
+
+    /// [`MAX_PEERS`] peers with links, a recovery of the cluster `0xa`, and
+    /// `recover_links`.
+    fn recovering(recover_links: Vec<GeoRecoverLinkConfig>) -> GeoConfig {
+        GeoConfig {
+            recover_cluster_uid: "0000000000000000000000000000000a".to_owned(),
+            recover_links,
+            ..with_peers(
+                (0..MAX_PEERS)
+                    .map(|index| link_peer(&format!("dc-{index}")))
+                    .collect(),
+            )
+        }
+    }
+
+    #[test]
+    fn given_a_full_list_of_peers_and_a_recover_link_when_validating_should_accept_it_apart_and_use_it_only_while_recovering()
+     {
+        let config = recovering(vec![recover_link("dc-puller")]);
+
+        config
+            .validate()
+            .expect("recover_links count apart from peers");
+        assert_eq!(config.link_peers().count(), MAX_PEERS);
+        assert_eq!(config.active_recover_links().len(), 1);
+        assert_eq!(config.active_recover_links()[0].origin, "dc-puller");
+        let not_recovering = GeoConfig {
+            recover_cluster_uid: String::new(),
+            ..config
+        };
+        not_recovering
+            .validate()
+            .expect("a recover link left in place after the recovery validates");
+        assert!(not_recovering.active_recover_links().is_empty());
+        let at_cap = recovering(
+            (0..MAX_RECOVER_LINKS)
+                .map(|index| recover_link(&format!("dc-puller-{index}")))
+                .collect(),
+        );
+        at_cap.validate().expect("recover_links at the cap");
+        let mut over_cap = at_cap;
+        over_cap.recover_links.push(recover_link("dc-puller-extra"));
+        assert!(over_cap.validate().is_err());
+    }
+
+    #[test]
+    fn given_a_recover_link_that_clashes_with_a_peer_or_cannot_work_when_validating_should_refuse()
+    {
+        let refused = [
+            (
+                vec![GeoRecoverLinkConfig {
+                    link: link_to("dc-puller-1"),
+                    ..recover_link("dc-3")
+                }],
+                "origin \"dc-3\" is the origin of this cluster, of a peer",
+            ),
+            (
+                vec![recover_link("dc-a")],
+                "origin \"dc-a\" is the origin of this cluster",
+            ),
+            (
+                vec![recover_link("dc-puller"), recover_link("dc-puller")],
+                "recover_links[1].origin \"dc-puller\" is the origin",
+            ),
+            (
+                vec![GeoRecoverLinkConfig {
+                    link: link_to("dc-5-1"),
+                    ..recover_link("dc-puller")
+                }],
+                "names \"dc-5-1:8090\", which a peer or another entry dials too",
+            ),
+            (
+                vec![
+                    recover_link("dc-puller"),
+                    GeoRecoverLinkConfig {
+                        link: link_to("dc-puller-1"),
+                        ..recover_link("dc-other")
+                    },
+                ],
+                "recover_links[1].link.addresses names \"dc-puller-1:8090\"",
+            ),
+            (
+                vec![GeoRecoverLinkConfig {
+                    link: GeoPeerLinkConfig::default(),
+                    ..recover_link("dc-puller")
+                }],
+                "link.addresses must name nodes of the peer to dial",
+            ),
+            (
+                vec![GeoRecoverLinkConfig {
+                    link: GeoPeerLinkConfig {
+                        token: String::new(),
+                        ..link_to("dc-puller-1")
+                    },
+                    ..recover_link("dc-puller")
+                }],
+                "recover_links[0].link needs credentials",
+            ),
+            (
+                vec![GeoRecoverLinkConfig {
+                    link: GeoPeerLinkConfig {
+                        addresses: vec!["not-a-host-port".to_owned()],
+                        ..link_to("dc-puller-1")
+                    },
+                    ..recover_link("dc-puller")
+                }],
+                "recover_links[0].link.addresses[0]",
+            ),
+            (
+                vec![recover_link("Dc-Puller")],
+                "must start with a lowercase letter",
+            ),
+        ];
+        for (recover_links, reason) in refused {
+            let config = recovering(recover_links);
+            let fault = config.recover_links_fault().unwrap_or_default();
+            assert!(fault.contains(reason), "{reason}: {fault:?} of {config}");
+            assert!(!fault.contains("link.link"), "doubled prefix: {fault:?}");
+            assert!(config.validate().is_err(), "{reason}");
+        }
+        let without_origin = GeoConfig {
+            recover_links: vec![recover_link("dc-puller")],
+            ..GeoConfig::default()
+        };
+        assert!(
+            without_origin.validate().is_err(),
+            "no origin of this cluster"
+        );
+    }
+
+    #[test]
+    fn given_a_recover_link_in_toml_when_loading_should_take_its_keys_and_never_show_its_token() {
+        let config: GeoConfig = Figment::new()
+            .merge(Toml::string(
+                r#"
+                origin = "dc-a"
+                recover_cluster_uid = "0000000000000000000000000000000a"
+                [[recover_links]]
+                origin = "dc-q"
+                [recover_links.link]
+                addresses = ["dc-q-1.example.com:8090"]
+                token = "secret-token-of-dc-q"
+                [recover_links.link.tls]
+                enabled = true
+                "#,
+            ))
+            .extract()
+            .expect("TOML with a recover link deserializes");
+
+        config.validate().expect("the recover link validates");
+        let [entry] = config.active_recover_links() else {
+            panic!("one recover link: {config}");
+        };
+        assert_eq!(entry.origin, "dc-q");
+        assert_eq!(entry.link.addresses, ["dc-q-1.example.com:8090"]);
+        assert_eq!(entry.link.token, "secret-token-of-dc-q");
+        assert!(entry.link.tls.enabled);
+        assert!(config.peers.is_empty());
+        for shown in [
+            config.to_string(),
+            format!("{entry:?}"),
+            serde_json::to_string(&config).unwrap(),
+        ] {
+            assert!(!shown.contains("secret-token-of-dc-q"), "{shown}");
+        }
     }
 
     #[test]

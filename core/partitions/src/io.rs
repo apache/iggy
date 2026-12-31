@@ -17,6 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt;
 use std::io::IoSlice;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -51,14 +52,14 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::offset_storage::{
     OffsetFilePermit, OffsetOpenHint, PersistedOffset, delete_persisted_offset_with_storage,
     persist_emptied_marker_with_storage, persist_offset_retained_with_hint,
-    persist_offset_with_storage, read_offset_max,
+    persist_offset_with_generation, read_offset_max,
 };
 use crate::state_transfer::{
     EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE, LocalExpiry,
     quarantine_materialization, reclaim_retry_checkpoint_files, remove_if_present,
     write_retry_checkpoint,
 };
-use crate::{IggyIndexWriter, MessagesWriter, Segment, WalFile, WalStorage};
+use crate::{IggyIndexWriter, LinkGeneration, MessagesWriter, Segment, WalFile, WalStorage};
 
 // Slot cells, Rc headers, the executor task header and completion token storage.
 const IO_CONTROL_ALLOCATION_RESERVE: usize = 4096;
@@ -673,8 +674,22 @@ pub enum PrimaryTransferOrigin {
     Coordinator,
     /// A handoff this node started because it is overloaded.
     Overload,
+    /// A handoff this node started because its quorum credit stayed out, so
+    /// it serves no partition request.
+    AdmissionLapse,
     /// A handoff this node started because it is leaving.
     Shutdown,
+}
+
+impl fmt::Display for PrimaryTransferOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Coordinator => "coordinator",
+            Self::Overload => "overload",
+            Self::AdmissionLapse => "admission lapse",
+            Self::Shutdown => "shutdown",
+        })
+    }
 }
 
 /// A coordinator grant issued only after fresh target readiness.
@@ -695,6 +710,9 @@ pub struct PreparedPrimaryTransfer {
     /// When the grant ends, on this node's clock.
     pub expires_at: Instant,
     /// What asked for this transfer, so two that coincide otherwise differ.
+    /// The source rechecks a handoff of an overloaded primary by the
+    /// heartbeat answers of the shedding pass that made it, and keeps the
+    /// partition once that pass ended or the node recovered.
     pub origin: PrimaryTransferOrigin,
 }
 
@@ -1023,6 +1041,8 @@ pub enum OffsetFileOwner {
 pub struct OffsetIoJob {
     pub(crate) path: String,
     pub(crate) offset: u64,
+    /// The link generation written with an external group's offset.
+    pub(crate) generation: LinkGeneration,
     pub(crate) fold_max: bool,
     pub(crate) persisted: bool,
     pub(crate) open_hint: OffsetOpenHint,
@@ -2320,6 +2340,7 @@ impl OffsetIoJob {
                         storage,
                         &self.path,
                         value.offset,
+                        self.generation,
                         self.file.take(),
                         self.open_hint,
                     )
@@ -2346,11 +2367,15 @@ impl OffsetIoJob {
                         Err(error) => Err(error),
                     }
                 }
-                OffsetFileOwner::Uncached => {
-                    persist_offset_with_storage(storage, &self.path, value.offset, self.persisted)
-                        .await
-                        .map(|()| value)
-                }
+                OffsetFileOwner::Uncached => persist_offset_with_generation(
+                    storage,
+                    &self.path,
+                    value.offset,
+                    self.generation,
+                    self.persisted,
+                )
+                .await
+                .map(|()| value),
             },
             other => other,
         };
@@ -2587,6 +2612,7 @@ mod tests {
         let job = OffsetIoJob {
             path: offset.to_str().unwrap().to_owned(),
             offset: 7,
+            generation: LinkGeneration::NONE,
             fold_max: false,
             persisted: true,
             open_hint: OffsetOpenHint::OpenFirst,

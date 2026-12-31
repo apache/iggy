@@ -20,6 +20,7 @@ use crate::partition_helpers::{StorageDates, record_storage_revision, storage_re
 use crate::server_error::ServerError;
 use crate::storage_identity;
 use consensus::{Consensus, MetadataHandle};
+use message_bus::MessageBus;
 use std::path::Path;
 
 pub(super) async fn finish_storage_revision(
@@ -65,7 +66,7 @@ async fn prove_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError
             .adopted_view_head()
             .is_some_and(|(view, head)| view == consensus.view() && consensus.commit_min() >= head)
         {
-            frontier.finish_storage_verification();
+            frontier.finish_storage_verification(ctx.shard.bus.monotonic_now());
             return Ok(true);
         }
         return Ok(false);
@@ -80,6 +81,6 @@ async fn prove_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError
     if storage_revision(&system_path).await? != Some(revision) {
         record_storage_revision(&system_path, revision).await?;
     }
-    frontier.finish_storage_verification();
+    frontier.finish_storage_verification(ctx.shard.bus.monotonic_now());
     Ok(true)
 }

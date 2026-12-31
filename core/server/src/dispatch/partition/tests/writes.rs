@@ -957,3 +957,44 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         assert_eq!(status, expected.as_code(), "{operation:?}");
     }
 }
+
+/// A link's store of its position ends with the revision of its shadow
+/// partition, which the origin orders the store by. The rewrite of the
+/// group name to its id must keep it.
+#[compio::test]
+async fn given_a_link_store_that_names_its_revision_when_rewriting_the_group_should_keep_the_revision()
+ {
+    const REVISION: u64 = 1_766_900_000_000_000;
+    let bus = SpyBus::default();
+    let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+    let namespace = create_one_partition(&shard);
+    create_consumer_group(&shard);
+    let write = request_message(
+        Operation::StoreConsumerOffset,
+        1,
+        1,
+        2,
+        &StoreLinkOffsetRequest {
+            store: StoreConsumerOffsetRequest {
+                consumer: WireConsumer::external_group(WireIdentifier::named("group").unwrap()),
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partition_id: Some(0),
+                offset: 1,
+                ack: iggy_binary_protocol::AckLevel::Quorum,
+            },
+            created_revision: REVISION,
+        }
+        .to_bytes(),
+    );
+
+    let write = maybe_rewrite_consumer_offset_request(&shard, write, namespace).unwrap();
+
+    let (request, consumed) = StoreLinkOffsetRequest::decode(write.body()).unwrap();
+    assert_eq!(consumed, write.body().len());
+    assert_eq!(
+        request.store.consumer,
+        WireConsumer::external_group(WireIdentifier::numeric(0))
+    );
+    assert_eq!(request.created_revision, REVISION);
+}

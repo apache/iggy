@@ -25,7 +25,7 @@ use super::{
     ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
     TransferredChain, ValidatedReplacements, checked_retry_table, retry_checkpoint_bytes,
 };
-use crate::IggyPartition;
+use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::iggy_partition::{
     PendingPartitionTransition, SuperblockIntent, materialization_batch_meta,
 };
@@ -34,6 +34,7 @@ use crate::segment::SegmentLocation;
 use crate::segment_chain::{ChainRecord, LiveChain, SegmentRecord};
 use crate::state_transfer::{LocalExpiry, TransferSlot};
 use crate::types::PartitionsConfig;
+use crate::{IggyPartition, LinkGeneration};
 use consensus::{Consensus as _, Sequencer as _};
 use futures::channel::oneshot;
 use iggy_binary_protocol::{Operation, PrepareHeader, prepare_body_checksum};
@@ -523,7 +524,12 @@ where
         // A selected commit or a read-side update could have advanced the
         // mirror since the offer was queued. No live files have changed yet.
         if self.peer_log().is_some()
-            && let Err(error) = self.check_transferred_peer_log(&install.offsets_wire, false)
+            && let Err(error) = self.check_transferred_peer_log(
+                &install.offsets_wire,
+                install.commit_op,
+                false,
+                install.rewinds_peer,
+            )
         {
             self.fail_install(install, error);
             return;
@@ -538,11 +544,14 @@ where
 
     fn drive_install_drain(&mut self, install: &mut PendingInstall) -> crate::PartitionIoStep {
         // A peer frontier write may have landed since admission without publishing a manifest.
-        if self.peer_log().is_some()
-            && let Err(error) = self.check_install_rewind(install.next_offset, false)
-        {
-            self.fail_install(install, error);
-            return crate::PartitionIoStep::Progress;
+        if self.peer_log().is_some() {
+            match self.check_install_rewind(&install.offsets_wire, install.commit_op, false) {
+                Ok(rewinds_peer) => install.rewinds_peer = rewinds_peer,
+                Err(error) => {
+                    self.fail_install(install, error);
+                    return crate::PartitionIoStep::Progress;
+                }
+            }
         }
         if install.drain.is_none()
             && let Err(error) = self.check_held_ops(install.commit_op, false)
@@ -834,6 +843,12 @@ where
             }
             install.next_offset
         } else if matches!(install.phase, InstallPhase::FinalFrontier) {
+            // The final write lowers the durable frontier to the installed
+            // one when a rewind of the peer log explains the lower one, since
+            // the replaced data is gone.
+            if install.rewinds_peer {
+                return Some(Self::peer_rewind_intent(self.offset_frontier()));
+            }
             self.offset_frontier()
         } else {
             return None;
@@ -1040,6 +1055,18 @@ where
         if install.failure.is_none() {
             self.clear_discarded_install_op_through(install.commit_op);
             self.consensus().set_recovery_election_allowed(true);
+            // The follow after the swap waited for the final frontier write
+            // to lower the durable frontier, which an inline write does
+            // without the I/O lane that follows the peer log after it.
+            if install.rewinds_peer {
+                self.follow_committed_peer_manifest();
+            }
+        } else if self.fatal.is_none() && !self.materialization_missing {
+            // A failure that leaves the partition serving keeps the old log.
+            // The drain refused the follow of a manifest committed meanwhile,
+            // such as a rewind whose collapse landed then, and nothing else
+            // follows it again.
+            self.follow_committed_peer_manifest();
         }
         let outcome = install.failure.take().map_or_else(
             || {
@@ -1251,6 +1278,7 @@ where
                         write.kind,
                         write.id,
                         write.value,
+                        write.generation,
                         write.path.clone(),
                     );
                     install.offset_dirs_changed[write.kind.index()] = true;
@@ -1431,6 +1459,8 @@ where
             Ok(segment) => {
                 self.accept_empty_segment(segment);
                 self.stats.increment_segments_count(1);
+                // The converge retired the remote segments of a peer log too.
+                self.follow_installed_peer_manifest();
                 InstallPhase::FinalFrontier
             }
             Err(source) => {
@@ -1489,13 +1519,15 @@ where
         }
     }
 
-    /// Publish an offset whose file at `path` already holds `value`. An install
-    /// and the boot clamp both end a file write with it.
+    /// Publish an offset whose file at `path` already holds `value` and the
+    /// link `generation`. An install and the boot clamp both end a file write
+    /// with it.
     pub(crate) fn publish_persisted_offset(
         &self,
         kind: ConsumerKind,
         id: u32,
         value: u64,
+        generation: LinkGeneration,
         path: String,
     ) {
         let entry = ConsumerOffset::new(kind, id, value, path);
@@ -1515,9 +1547,15 @@ where
             // Recorded below: the durable table is the only store of an external offset.
             ConsumerKind::ExternalGroup => {}
         }
-        let _: bool = self
-            .durable_consumer_offsets
-            .record_explicit(kind, id, value, value);
+        let _: bool = self.durable_consumer_offsets.record_state(
+            kind,
+            id,
+            DurableOffsetState {
+                committed_offset: value,
+                persisted_high_water: value,
+                generation,
+            },
+        );
         self.consumer_offset_capacity_for(kind).clear_stranded(id);
     }
 
@@ -1968,14 +2006,17 @@ where
         let checkpoint = self.check_checkpoint_prepare(&offsets_wire, commit_op)?;
         // A restart or an empty install can reset commit_min while the disk
         // still owns offsets. Check the committed frontier and the reservation.
-        self.check_transfer_frontiers(&offsets_wire, isolated_retry)?;
+        let rewinds_peer =
+            self.check_transfer_frontiers(&offsets_wire, commit_op, isolated_retry)?;
         self.check_transferred_peer_log(
             &offsets_wire,
+            commit_op,
             !staged.is_empty()
                 || chain_bytes.is_some()
                 || !proofs.anchors.is_empty()
                 || proofs.local_expiry.is_some()
                 || offsets_wire.reserved_append_offset.is_some(),
+            rewinds_peer,
         )?;
         let emptied_at = self.checked_emptied_at(&staged, &offsets_wire, commit_op, commit_min)?;
         let next_offset = offsets_wire.next_offset;
@@ -2039,6 +2080,7 @@ where
             retry_checkpoint,
             failure: None,
             recovery: super::InstallRecovery::default(),
+            rewinds_peer,
         })
     }
 
@@ -2075,24 +2117,28 @@ where
         Ok(())
     }
 
+    /// Check the offer's frontiers, and say whether a rewind of the peer log
+    /// explains a frontier below this replica's, see
+    /// [`Self::check_install_rewind`].
     fn check_transfer_frontiers(
         &self,
         offsets: &ConsumerOffsetsWire,
+        commit_op: u64,
         isolated_retry: bool,
-    ) -> Result<(), PartitionInstallError> {
+    ) -> Result<bool, PartitionInstallError> {
         if offsets.reserved_append_offset.is_some()
             && (self.consensus().replica_count() != 1 || !self.can_persist_append_reservation())
         {
             return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
         }
-        self.check_install_rewind(offsets.next_offset, isolated_retry)?;
+        let rewinds_peer = self.check_install_rewind(offsets, commit_op, isolated_retry)?;
         if self.consensus().is_learner()
             && let Some(local_append) = self.checkpoint_append_reservation()
             && offsets.append_start() < local_append
         {
             return Err(ConsumerOffsetsWireError::InvalidAppendReservation.into());
         }
-        Ok(())
+        Ok(rewinds_peer)
     }
 
     fn protected_install_retry(&self, isolated_retry: bool) -> Option<&PendingInstall> {
@@ -2107,11 +2153,14 @@ where
         None
     }
 
+    /// Refuse an offer whose next offset is below this replica's frontier,
+    /// and say whether a rewind of the peer log explains a lower one.
     fn check_install_rewind(
         &self,
-        offer_next_offset: u64,
+        offsets: &ConsumerOffsetsWire,
+        commit_op: u64,
         isolated_retry: bool,
-    ) -> Result<(), PartitionInstallError> {
+    ) -> Result<bool, PartitionInstallError> {
         // A cold shadow may still be replaying the manifest for its durable peer frontier.
         let frontier = if self.peer_log().is_some() {
             self.peer_replay_frontier()
@@ -2123,13 +2172,26 @@ where
             .map_or(frontier, |previous| {
                 frontier.max(previous.recovery.established.next_offset)
             });
-        if offer_next_offset < local_next_offset {
-            return Err(PartitionInstallError::OfferRewindsDurableData {
-                offer_next_offset,
-                local_next_offset,
-            });
+        let offer_next_offset = offsets.next_offset;
+        if offer_next_offset >= local_next_offset {
+            return Ok(false);
         }
-        Ok(())
+        // A shadow partition's frontier is the floor of its committed peer
+        // manifest, which a committed rewind lowers on every replica that
+        // applies it. A replica that missed the rewind takes the lower
+        // frontier only from a transfer that shows that rewind.
+        if self.proves_peer_rewind(
+            offsets.machines.as_ref(),
+            commit_op,
+            offer_next_offset,
+            local_next_offset,
+        ) {
+            return Ok(true);
+        }
+        Err(PartitionInstallError::OfferRewindsDurableData {
+            offer_next_offset,
+            local_next_offset,
+        })
     }
 
     fn admit_checkpoint_floor(
