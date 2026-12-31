@@ -45,13 +45,15 @@
 //! `received_plaintext.chunks[0]` into the buffer of the frame).
 
 use super::tcp::reader_loop;
-use super::tls::{TlsRole, with_tls_buffers};
-use super::{ActorContext, TransportConn};
+use super::tls::{TlsRole, handshake};
+use super::{
+    ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn, drain_batch,
+};
 use crate::lifecycle::{BusMessage, BusReceiver, FusedShutdown};
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLen};
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
-use compio::tls::{TlsAcceptor, TlsConnector, TlsStream};
+use compio::tls::TlsStream;
 use futures::io::{ReadHalf, WriteHalf};
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt};
 use rustls::pki_types::ServerName;
@@ -60,15 +62,6 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
-
-/// Default wall-clock bound on the close sequence.
-const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-/// Default wall-clock bound on the rustls handshake. Mirrors
-/// [`crate::MessageBusConfig::handshake_grace`]; set independently
-/// here so test / single-conn callers that do not go through the
-/// installer get the same DoS-hardening default.
-const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// Most bytes that one read asks for: the plaintext of one full TLS record.
 ///
@@ -217,27 +210,6 @@ impl TransportConn for TcpTlsTransportConn {
     }
 }
 
-/// Perform the role-specific rustls handshake on `stream` and return
-/// the encrypted [`TlsStream`].
-async fn handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
-    match role {
-        TlsRole::Server(cfg) => {
-            TlsAcceptor::from(cfg)
-                .accept_compat(with_tls_buffers(stream))
-                .await
-        }
-        TlsRole::Client {
-            config,
-            server_name,
-        } => {
-            let domain = server_name.to_str();
-            TlsConnector::from(config)
-                .connect_compat(&domain, with_tls_buffers(stream))
-                .await
-        }
-    }
-}
-
 /// The read half of a [`TlsStream`], for the frame reader of plain TCP.
 struct TlsReader<'tls> {
     inner: ReadHalf<&'tls mut TlsStream<TcpStream>>,
@@ -382,13 +354,7 @@ async fn write_replies(
                 }
             }
         };
-        batch.push(first);
-        while batch.len() < max_batch {
-            match rx.try_recv() {
-                Ok(msg) => batch.push(msg),
-                Err(_) => break,
-            }
-        }
+        drain_batch(rx, first, max_batch, &mut batch);
 
         write_receipts.extend(batch.iter_mut().filter_map(BusMessage::take_write_receipt));
         if write_batch(writer, &mut batch, label, peer).await.is_err() {
@@ -450,118 +416,29 @@ async fn write_batch(
 )]
 mod tests {
     use super::*;
-    use crate::framing;
-    use crate::lifecycle::Shutdown;
+    use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
     use crate::transports::batch_test_support::{
-        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+        context_with_queued_frames, failed_writes, shut_down_writes,
     };
-    use crate::transports::tls::{
-        client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
-        server_config_builder,
-    };
-    use async_channel::{Receiver, Sender, bounded};
+    use crate::transports::test_support::{connected_pair, drive, header_only};
+    use crate::transports::tls::client_config_builder;
+    use crate::transports::tls::test_support::{client_cfg_trusting, server_cfg};
     use compio::io::compat::AsyncStream;
-    use compio::net::TcpListener;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use rustls::RootCertStore;
     use server_common::tracing_capture::logged_events_while;
     use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
     use socket2::SockRef;
-    use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
     use std::pin::Pin;
-    use std::sync::OnceLock;
-
-    fn ensure_provider() {
-        static GUARD: OnceLock<()> = OnceLock::new();
-        GUARD.get_or_init(install_default_crypto_provider);
-    }
-
-    fn server_cfg() -> (
-        Arc<rustls::ServerConfig>,
-        Vec<rustls::pki_types::CertificateDer<'static>>,
-    ) {
-        ensure_provider();
-        let creds = self_signed_for_loopback();
-        let cert_chain = creds.cert_chain.clone();
-        let mut cfg = server_config_builder()
-            .expect("server config builder")
-            .with_no_client_auth()
-            .with_single_cert(cert_chain.clone(), creds.key_der)
-            .expect("server config");
-        cfg.max_early_data_size = 0;
-        (Arc::new(cfg), cert_chain)
-    }
-
-    fn client_cfg_trusting(
-        server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
-    ) -> Arc<rustls::ClientConfig> {
-        ensure_provider();
-        let mut roots = RootCertStore::empty();
-        for cert in server_cert_chain {
-            roots.add(cert.clone()).expect("add cert");
-        }
-        Arc::new(
-            client_config_builder()
-                .expect("client config builder")
-                .with_root_certificates(Arc::new(roots))
-                .with_no_client_auth(),
-        )
-    }
 
     fn client_cfg_with_empty_roots() -> Arc<rustls::ClientConfig> {
-        ensure_provider();
         Arc::new(
             client_config_builder()
                 .expect("client config builder")
                 .with_root_certificates(Arc::new(RootCertStore::empty()))
                 .with_no_client_auth(),
         )
-    }
-
-    async fn connected_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let server_addr: SocketAddr = listener.local_addr().expect("local_addr");
-        let connect = TcpStream::connect(server_addr);
-        let accept = listener.accept();
-        let (client_res, accept_res) = futures::join!(connect, accept);
-        let (server, _peer) = accept_res.expect("accept");
-        (client_res.expect("connect"), server)
-    }
-
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
-    fn drive(
-        conn: TcpTlsTransportConn,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: crate::lifecycle::FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size: framing::MAX_MESSAGE_SIZE,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
     }
 
     #[compio::test]
@@ -956,8 +833,6 @@ mod tests {
         // bump that closes the From route or changes the compat shape
         // breaks this test at compile time; a bump that breaks exporter
         // symmetry fails the assertions.
-        use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
-
         let (server_config, cert_chain) = server_cfg();
         let client_config = client_cfg_trusting(&cert_chain);
         let server_name: ServerName<'static> = "localhost".try_into().expect("server name");
@@ -1038,6 +913,10 @@ mod tests {
         ))
         .await;
 
-        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
+        assert_eq!(
+            failed_writes(&events),
+            [("message_bus::transports::tcp_tls", "2")],
+            "{events:?}"
+        );
     }
 }
