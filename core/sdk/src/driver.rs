@@ -436,6 +436,9 @@ impl OperationDriver {
         on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
         let lineage = self.session.operation_lineage().lineage();
+        // A lookup without a ready replica fails without waiting, and it is not a request that
+        // spends budget in `drive_with_retries`.
+        tokio::task::coop::consume_budget().await;
         let rack = self.client_rack.as_deref().filter(|_| !on_primary);
         // A reader in a rack groups by primary only to size and place
         // requests, and reads each partition in its rack, so an idle cached
@@ -804,6 +807,8 @@ impl OperationDriver {
     /// [`Self::resolve`], which also tells what ended a replay that proved
     /// no outcome.
     pub(crate) async fn replay(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
+        // `resume` can refuse a replay without waiting, before `drive_with_retries` spends budget.
+        tokio::task::coop::consume_budget().await;
         let (ticket, retained) = match self.session.resume(op, deadline).await {
             Err(IggyError::OperationNotRetained(_)) => {
                 return self.session.proved_outcome(op).map_err(CallFailure::from);
@@ -839,7 +844,11 @@ impl OperationDriver {
         mut call: Call,
         attempts: Attempts,
     ) -> Result<CallReply, CallFailure> {
+        // Read before the yield, so a call never runs under a sign-in that came after it started.
         let lineage = self.session.operation_lineage().lineage();
+        // A stopped connection or a blocked lane refuses the call without waiting, so a caller that
+        // retries at once would never yield to the task that reconnects or frees the lane.
+        tokio::task::coop::consume_budget().await;
         if call.code != iggy_binary_protocol::codes::LOGOUT_USER_CODE {
             let started = SessionEpoch {
                 lineage,

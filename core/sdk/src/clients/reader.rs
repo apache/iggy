@@ -469,6 +469,12 @@ impl PartitionReader {
         // outcome.
         progress.unblock_abandoned();
         if let Some(operation) = progress.blocked(partition) {
+            // With no other seek or read in progress, nothing above spends task budget. A caller
+            // that retries at once would then never yield to a task that resolves or abandons the
+            // operation. The hold goes first, so the yield does not keep other seeks and reads
+            // from the partition.
+            drop(hold);
+            tokio::task::coop::consume_budget().await;
             return Err(IggyError::PartitionLaneBlocked(partition, operation));
         }
         if !writes {

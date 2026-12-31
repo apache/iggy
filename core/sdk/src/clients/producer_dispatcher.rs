@@ -504,10 +504,12 @@ impl ProducerDispatcher {
         let batch_bytes = shard_message.get_size_bytes();
 
         if self.config.max_buffer_size != 0 && batch_bytes > self.config.max_buffer_size {
-            return Err(IggyError::BackgroundSendBufferOverflow);
+            return Err(Self::overflow().await);
         }
 
-        let permit_count = Self::permit_count(batch_bytes)?;
+        let Ok(permit_count) = Self::permit_count(batch_bytes) else {
+            return Err(Self::overflow().await);
+        };
         let bytes_permit = if self.config.max_buffer_size == 0 {
             None
         } else {
@@ -518,13 +520,7 @@ impl ProducerDispatcher {
             {
                 Ok(permit) => permit,
                 Err(_) => match &self.config.failure_mode {
-                    BackpressureMode::FailImmediately => {
-                        // A refusal usually returns without yielding. On a single runtime
-                        // thread, a caller that retries at once would starve the worker that
-                        // frees the buffer. This yields once the task's budget is used up.
-                        tokio::task::coop::consume_budget().await;
-                        return Err(IggyError::BackgroundSendBufferOverflow);
-                    }
+                    BackpressureMode::FailImmediately => return Err(Self::overflow().await),
                     BackpressureMode::Block => self
                         .bytes_permit
                         .clone()
@@ -566,6 +562,16 @@ impl ProducerDispatcher {
                 bytes_permit,
             ))
             .await
+    }
+
+    /// The refusal of a batch that is too large, or that finds the buffer full.
+    ///
+    /// It waits for nothing, so without the budget a caller that retries at once would never yield.
+    /// On a single runtime thread that starves every other task, also the worker that frees the
+    /// buffer. On any runtime a `timeout` around the loop would never fire.
+    async fn overflow() -> IggyError {
+        tokio::task::coop::consume_budget().await;
+        IggyError::BackgroundSendBufferOverflow
     }
 
     fn permit_count(batch_size: IggyByteSize) -> Result<u32, IggyError> {
@@ -621,6 +627,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use iggy_common::IggyDuration;
     use tokio::time::sleep;
 
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};
@@ -738,6 +745,48 @@ mod tests {
             result,
             Err(IggyError::BackgroundSendBufferOverflow)
         ));
+    }
+
+    #[tokio::test]
+    async fn given_a_batch_over_the_whole_buffer_when_retrying_in_a_tight_loop_should_let_other_tasks_run()
+     {
+        const MAX_ATTEMPTS: usize = 10_000;
+        for failure_mode in [
+            BackpressureMode::FailImmediately,
+            BackpressureMode::Block,
+            BackpressureMode::BlockWithTimeout(IggyDuration::ONE_SECOND),
+        ] {
+            let config = BackgroundConfig::builder()
+                .max_buffer_size(1.into())
+                .failure_mode(failure_mode)
+                .num_shards(1)
+                .build();
+            let dispatcher =
+                ProducerDispatcher::new(Arc::new(MockProducerCoreBackend::sequential()), config);
+            let other = tokio::spawn(async {});
+
+            let mut attempts = 0;
+            while !other.is_finished() {
+                // Without the size check, a blocking dispatch would wait for permits that the
+                // buffer never has.
+                let refused = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    dispatcher.dispatch(
+                        vec![dummy_message(5)],
+                        dummy_identifier(),
+                        dummy_identifier(),
+                        None,
+                    ),
+                )
+                .await
+                .expect("the dispatch of an oversized batch never ended");
+                assert_eq!(refused, Err(IggyError::BackgroundSendBufferOverflow));
+                attempts += 1;
+                assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+            }
+
+            dispatcher.shutdown().await;
+        }
     }
 
     #[tokio::test]

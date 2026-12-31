@@ -207,6 +207,8 @@ impl ProducerCore {
                     {
                         return Ok(order);
                     }
+                    // An unauthenticated lookup can skip both the network and the retry pause.
+                    tokio::task::coop::consume_budget().await;
                     return Err(error);
                 }
                 retry = retry.saturating_add(1);

@@ -374,6 +374,45 @@ async fn given_no_answer_about_another_name_when_its_batches_are_written_should_
     assert!(started.elapsed() < 2 * OPERATION_TIMEOUT);
 }
 
+/// Without a ready link, a signed-out client refuses the lookup of the other name without a wait.
+#[tokio::test(start_paused = true)]
+async fn given_a_signed_out_client_without_a_link_when_retrying_another_name_in_a_tight_loop_should_let_the_waiting_batches_end()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (cluster, plain) = connected_producer().await;
+    let client = plain.core.client.clone();
+    let producer = background_producer(client.clone());
+    let named = Arc::new(Identifier::named("topic").unwrap());
+    let topic = producer.core.topic_id.clone();
+    let stream = producer.core.stream_id.clone();
+    let waiting = producer.core.topic_order(&stream, &topic).await.unwrap();
+    client.logout_user().await.unwrap();
+    cluster.down.lock().unwrap().insert(endpoint(0));
+    cluster.drop_connections(&endpoint(0));
+    let ClientWrapper::Tcp(tcp) = &*client else {
+        unreachable!("the producer runs on TCP")
+    };
+    eventually("the client has no ready link", || {
+        tcp.driver.links().ready_replicas().is_empty()
+    })
+    .await;
+    let written = tokio::spawn(async move { drop(waiting) });
+
+    let mut refusals = 0;
+    let own = loop {
+        match producer.core.topic_order(&stream, &named).await {
+            Ok(own) => break own,
+            Err(error) => assert_eq!(error, IggyError::Unauthenticated),
+        }
+        refusals += 1;
+        assert!(refusals < MAX_ATTEMPTS, "the other task never ran");
+    };
+
+    assert!(refusals > 0, "the lookup must be refused at first");
+    assert_eq!(own.key.topic, named);
+    written.await.unwrap();
+}
+
 /// The clock stands still until everything waits, so it goes straight to the deadline.
 #[tokio::test(start_paused = true)]
 async fn given_an_http_server_that_stalls_when_another_name_of_a_waiting_topic_comes_should_give_up_at_the_deadline()

@@ -303,6 +303,7 @@ mod tests {
         PollOptions,
     };
     use std::iter;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
 
@@ -915,6 +916,64 @@ mod tests {
         let blocked = Err(IggyError::PartitionLaneBlocked(DEFAULT_PARTITION_ID, op));
         assert_eq!(stored, blocked);
         assert_eq!(deleted, blocked);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn given_a_blocked_partition_when_polling_in_a_tight_loop_should_let_another_task_abandon_the_block()
+     {
+        abandon_while_retrying(async |client| {
+            poll(client, &PollingStrategy::next(), CommitPolicy::OnRead)
+                .await
+                .map(drop)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_blocked_partition_when_storing_an_offset_in_a_tight_loop_should_let_another_task_abandon_the_block()
+     {
+        abandon_while_retrying(async |client| {
+            let (stream_id, topic_id) = ids();
+            client
+                .store_consumer_offset(
+                    &Consumer::default(),
+                    &stream_id,
+                    &topic_id,
+                    Some(PARTITION_ID),
+                    START,
+                )
+                .await
+        })
+        .await;
+    }
+
+    /// Loses the reply of an `OnRead` poll, so its partition is blocked. Then repeats `call` at
+    /// once until another task abandons the operation.
+    async fn abandon_while_retrying(
+        mut call: impl AsyncFnMut(&HttpClient) -> Result<(), IggyError>,
+    ) {
+        const MAX_ATTEMPTS: usize = 10_000;
+        let server = ScriptedServer::start(vec![Reply::hang_up()]).await;
+        let client = Arc::new(server.client());
+        let lost = poll(&client, &PollingStrategy::next(), CommitPolicy::OnRead).await;
+        let Err(IggyError::FetchProgressUncertain(op)) = lost else {
+            panic!("{lost:?}");
+        };
+        let abandoning = Arc::clone(&client);
+        let abandoned = tokio::spawn(async move { abandoning.abandon_operation(op).await });
+
+        let mut attempts = 0;
+        while !abandoned.is_finished() {
+            assert_eq!(
+                call(&client).await,
+                Err(IggyError::PartitionLaneBlocked(PARTITION_ID, op))
+            );
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+
+        abandoned.await.unwrap().unwrap();
         assert_eq!(server.requests().len(), 1);
     }
 

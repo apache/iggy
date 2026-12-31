@@ -712,6 +712,54 @@ async fn given_blocked_fetch_progress_when_seeking_to_next_or_last_should_refuse
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_blocked_partition_when_seeking_in_a_tight_loop_should_let_another_task_abandon_the_block()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    let operation = lose_committing_poll(&fed, &cluster, PARTITION).await;
+    let abandoning = Arc::clone(&fed.reader.config.client);
+    let abandoned = tokio::spawn(async move { abandoning.abandon_operation(operation).await });
+
+    let mut attempts = 0;
+    while let Err(error) = fed.reader.seek(PARTITION, PollingStrategy::next()).await {
+        assert_eq!(error, IggyError::PartitionLaneBlocked(PARTITION, operation));
+        attempts += 1;
+        assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+    }
+
+    assert!(attempts > 0, "the partition must be blocked at first");
+    assert_eq!(abandoned.await.unwrap(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_fetch_when_resolving_in_a_tight_loop_should_let_another_task_abandon_it()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    let operation = lose_committing_poll(&fed, &cluster, PARTITION).await;
+    let client = &fed.reader.config.client;
+    let abandoning = Arc::clone(client);
+    let abandoned = tokio::spawn(async move { abandoning.abandon_operation(operation).await });
+
+    let mut attempts = 0;
+    let resolved = loop {
+        let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
+        let resolved = client.resolve_operation(operation, deadline).await;
+        if resolved != Err(IggyError::FetchProgressUncertain(operation)) {
+            break resolved;
+        }
+        attempts += 1;
+        assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+    };
+
+    assert!(attempts > 0, "the operation must be retained at first");
+    assert_eq!(resolved, Err(IggyError::OperationNotRetained(operation)));
+    assert_eq!(abandoned.await.unwrap(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_an_abandoned_block_when_closing_should_lift_it_and_rewind_its_partition() {
     let (client, cluster) = connect_to_one_replica().await;
     let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));

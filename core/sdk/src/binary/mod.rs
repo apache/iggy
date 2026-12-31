@@ -80,7 +80,14 @@ macro_rules! impl_binary_client {
             }
 
             async fn get_state(&self) -> iggy_common::ClientState {
-                self.driver.links().state()
+                // In any other state than `Authenticated`, the caller refuses its request without
+                // waiting, so the yield is here. The state is read before it, because a login
+                // during the yield must not admit that request.
+                let state = self.driver.links().state();
+                if state != iggy_common::ClientState::Authenticated {
+                    tokio::task::coop::consume_budget().await;
+                }
+                state
             }
 
             async fn set_state(&self, state: iggy_common::ClientState) {

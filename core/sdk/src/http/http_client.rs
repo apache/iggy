@@ -374,6 +374,7 @@ impl HttpClient {
         // behind `TransientNotAccepted`.
         if progress {
             self.fail_if_progress_blocked(&key)
+                .await
                 .map_err(DecodeError::without_record)?;
         }
         let limit = deferred_reply_limit(options.max_bytes);
@@ -400,6 +401,7 @@ impl HttpClient {
             // Another call can block the partition during the lane wait or a retry pause.
             if progress {
                 self.fail_if_progress_blocked(&key)
+                    .await
                     .map_err(DecodeError::without_record)?;
             }
             let request = {
@@ -535,17 +537,24 @@ impl HttpClient {
     /// Fails with [`IggyError::PartitionLaneBlocked`] while a poll with `auto_commit` of the
     /// partition of `key` has an unknown outcome. Polls that store the offset or start at it,
     /// and offset stores and deletes, check it.
-    pub(super) fn fail_if_progress_blocked(&self, key: &ProgressKey) -> Result<(), IggyError> {
+    pub(super) async fn fail_if_progress_blocked(
+        &self,
+        key: &ProgressKey,
+    ) -> Result<(), IggyError> {
         let blocking = self
             .progress_blocks()
             .iter()
             .find_map(|(&operation_id, blocked)| blocked.covers(key).then_some(operation_id));
-        blocking.map_or(Ok(()), |operation_id| {
-            Err(IggyError::PartitionLaneBlocked(
-                key.partition_id,
-                operation_id,
-            ))
-        })
+        let Some(operation_id) = blocking else {
+            return Ok(());
+        };
+        // Nothing before this refusal has to wait, so a caller that retries at once would never
+        // yield to the task that abandons the operation.
+        tokio::task::coop::consume_budget().await;
+        Err(IggyError::PartitionLaneBlocked(
+            key.partition_id,
+            operation_id,
+        ))
     }
 
     /// Waits until `deadline` for the progress lane of the partition of `key`, which the poll
