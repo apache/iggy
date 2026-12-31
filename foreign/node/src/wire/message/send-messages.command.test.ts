@@ -455,6 +455,18 @@ describe("SendMessages partition resolution", () => {
     assert.deepEqual(sentPartitions(sent), [0, 1], "the round-robin position survives");
   });
 
+  it("keeps the partition count that it read while the rack lookup of a balanced send waits", async () => {
+    const { client, sent } = sendClient(3);
+    const send = sendMessages(async () => client);
+    await send(request);
+    client.balancedPartitions = async () => {
+      (client as unknown as EventEmitter).emit("topicDiscoveryReset");
+      return [];
+    };
+    await send(request);
+    assert.deepEqual(sentPartitions(sent), [0, 1]);
+  });
+
   it("does not share an interrupted partition count lookup with the next session", async () => {
     const { client, sent } = sendClient(2);
     const send = sendMessages(async () => client);
@@ -597,6 +609,28 @@ describe("SendMessages partition resolution", () => {
     await send({ ...request, partition: Partitioning.MessageKey("abc") });
     // Key "abc" maps to 3 with 4 partitions and 7 with 8 partitions.
     assert.deepEqual(sentPartitions(sent), [7]);
+  });
+
+  it("recomputes a balanced send over the partitions that the client prefers at the new count", async () => {
+    const { PartitionCountChangedError } = await import("../../client/client.operation.js");
+    const { client, sent } = sendClient(4);
+    const baseSend = client.sendCommand.bind(client);
+    let changedOnce = true;
+    client.sendCommand = async (code, payload, options) => {
+      if (code === COMMAND_CODE.SendMessages && changedOnce && options?.expectedPartitionCount === 4) {
+        changedOnce = false;
+        throw new PartitionCountChangedError(8);
+      }
+      return baseSend(code, payload, options);
+    };
+    const counts: number[] = [];
+    client.balancedPartitions = async (_stream, _topic, count) => {
+      counts.push(count);
+      return count === 4 ? [1, 3] : [5, 7];
+    };
+    await sendMessages(async () => client)(request);
+    assert.deepEqual(counts, [4, 8]);
+    assert.deepEqual(sentPartitions(sent), [5]);
   });
 
   it("reads the partition count again after a session reset and after the 30 s TTL expires", async (context) => {

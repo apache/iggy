@@ -67,6 +67,9 @@ const LINK_WRITE_QUEUE: usize = 32;
 const MAX_PENDING_PER_LINK: usize = 256;
 /// A peer that stops reading cannot hold up a shutdown for longer than this.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Socket stream buffer sizes for pipelined batch writes and small/medium reply reads.
+const TCP_WRITE_BUFFER_SIZE: usize = 8 * 1024;
+const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const WEBSOCKET_CLOSE_REASON: &str = "Client requested shutdown";
 
 type Waiter = oneshot::Sender<Result<Reply, IggyError>>;
@@ -240,8 +243,19 @@ impl MuxLink {
         Self::start(
             peer,
             transport,
-            |frames, shared| write_tcp(BufWriter::new(writer), frames, shared),
-            |shared| read_tcp(BufReader::new(reader), shared),
+            |frames, shared| {
+                write_tcp(
+                    BufWriter::with_capacity(TCP_WRITE_BUFFER_SIZE, writer),
+                    frames,
+                    shared,
+                )
+            },
+            |shared| {
+                read_tcp(
+                    BufReader::with_capacity(TCP_READ_BUFFER_SIZE, reader),
+                    shared,
+                )
+            },
         )
     }
 
@@ -969,7 +983,7 @@ mod tests {
     /// Larger than the buffers on both sides, so a reply arrives in pieces.
     const LARGE_REPLY: usize = 3 * DUPLEX_CAPACITY;
     /// Larger than the write buffer of a TCP link.
-    const LARGE_REQUEST: usize = 16 * 1024;
+    const LARGE_REQUEST: usize = TCP_WRITE_BUFFER_SIZE + 1;
 
     /// A socket with room for every write, as a vectored TCP socket has. It
     /// records the bytes of each write call.

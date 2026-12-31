@@ -50,6 +50,7 @@ CAPABILITIES = [
     "cluster_metadata",
     "cluster_scaling",
     "wire_operation_ids",
+    "client_rack",
 ]
 # A request line carries a whole batch of messages.
 LINE_LIMIT = 256 * 1024 * 1024
@@ -160,10 +161,13 @@ class Agent:
                 raise Failure(f"unknown op {op!r}")
         return None
 
-    async def create_client(self, entity: str, *, transport, address, login) -> None:
+    async def create_client(
+        self, entity: str, *, transport, address, login, rack=None
+    ) -> None:
         if transport != "tcp":
             raise Unsupported(f"the {transport} transport")
-        client = calls.Client(IggyClient(TcpConfig(server_address=address)))
+        config = TcpConfig(server_address=address, client_rack=rack)
+        client = calls.Client(IggyClient(config))
         try:
             await client.connect()
             if login is not None:
