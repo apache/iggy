@@ -47,9 +47,11 @@ use client::{
     parse_metadata_change_cursor, parse_metadata_current_page_token,
     validate_metadata_changes_query,
 };
-use consumer::Consumer;
+use consumer::IggyConsumer;
 use geo_consumer::{GeoConsumer, GeoOrigin};
-use messages::{BatchPositions, Checkpoint, Continuation, default_poll_options, make_message};
+use messages::{
+    BatchPositions, Checkpoint, Continuation, copy_bytes, default_poll_options, make_message,
+};
 use pending_poll::PendingPoll;
 use producer::Producer;
 use reader::PartitionReader;
@@ -336,7 +338,7 @@ mod ffi {
         OnRead = 1,
         /// The reader stores the latest counted position, as the `auto_`
         /// fields of `PollOptions` say. A one-shot poll refuses it with
-        /// InvalidConfiguration (12), as it has nothing to count.
+        /// `InvalidConfiguration` (12), as it has nothing to count.
         Auto = 2,
     }
 
@@ -458,9 +460,9 @@ mod ffi {
         /// A group consumer joins only a group that exists, also when it joins
         /// again after a session loss, and creates none. A group that the
         /// lookup before the join does not find fails with
-        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
-        /// between that lookup and the join fails with ConsumerGroupIdNotFound
-        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// `ConsumerGroupNameNotFound` (5003), and a group that is deleted
+        /// between that lookup and the join fails with `ConsumerGroupIdNotFound`
+        /// (5000). Over HTTP a group consumer fails with `FeatureUnavailable` (5)
         /// either way. A standalone consumer ignores it.
         do_not_create_group: bool,
     }
@@ -522,12 +524,19 @@ mod ffi {
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
         skip: Vec<Box<Continuation>>,
-        /// True for messages that a lost read committed and that the reader
-        /// could not read again. The error is then `fetch_progress_uncertain`.
+        /// True for a gap of offsets this reader skipped after a lost read and
+        /// could not deliver (which can include offsets committed by the lost
+        /// read or processed by another group member after an owner change).
+        /// The error is then `fetch_progress_uncertain`.
         has_lost: bool,
         /// The first and last offset of those messages.
         lost_first: u64,
         lost_last: u64,
+        /// True for an unresolved read from an assignment that ended.
+        revoked: bool,
+        /// The first potentially missing offset, when known.
+        has_first_missing: bool,
+        first_missing: u64,
         /// True when the reader stopped the partition after refusals in a row
         /// that a retry does not change. Only a `seek` reads it again.
         lasting_refusal: bool,
@@ -623,6 +632,25 @@ mod ffi {
         partition_id: u32,
         current_offset: u64,
         stored_offset: u64,
+    }
+
+    /// Kind of the consumer a poll or a consumer-offset call names.
+    #[repr(u8)]
+    enum ConsumerKind {
+        Consumer = 1,
+        ConsumerGroup = 2,
+    }
+
+    /// The consumer a poll or a consumer-offset call names. It carries both the
+    /// kind and the identifier the server keys the stored offset on. Individual
+    /// consumers sharing one identifier share an offset on each partition. When
+    /// polling one partition with `Next` and `OnRead`, they advance the shared
+    /// offset as they read, so successive polls read successive batches. Failover
+    /// before offset replication can repeat a batch. Consumer-group members can
+    /// poll only partitions assigned to them.
+    struct Consumer {
+        kind: ConsumerKind,
+        id: Identifier,
     }
 
     struct ClientInfo {
@@ -1249,6 +1277,7 @@ mod ffi {
         has_tls_validate_certificate: bool,
         tls_validate_certificate: bool,
         no_delay: bool,
+        client_rack: String,
         has_pending_operations: bool,
         pending_max_operations: u64,
         pending_max_bytes: u64,
@@ -1515,7 +1544,7 @@ mod ffi {
     }
 
     /// One list page query. The cursor travels as bytes, so the bridge refuses
-    /// text that is not UTF-8 with InvalidCommand. The flag keeps an absent
+    /// text that is not UTF-8 with `InvalidCommand`. The flag keeps an absent
     /// cursor apart from an empty one, which is refused.
     struct PageQuery {
         order: PageOrder,
@@ -1578,7 +1607,7 @@ mod ffi {
         /// that it delivered.
         type Checkpoint;
         type Client;
-        type Consumer;
+        type IggyConsumer;
         /// The position after a batch, from `continuation` of the batch or
         /// `skip` of a read error. It keeps the partition and the context of
         /// its batch: a read of another partition refuses it, and a read after
@@ -1759,8 +1788,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             offset: u64,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
@@ -1770,8 +1798,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             error_info: &mut ErrorInfo,
         ) -> Result<Vec<ConsumerOffsetInfo>>;
         fn delete_consumer_offset(
@@ -1779,8 +1806,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         /// Stores the offset of `checkpoint` under its context. Every retry
@@ -1791,8 +1817,7 @@ mod ffi {
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             checkpoint: &Checkpoint,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
@@ -1806,8 +1831,7 @@ mod ffi {
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             checkpoint: &Checkpoint,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
@@ -1819,17 +1843,18 @@ mod ffi {
         /// ConsumerGroupPartitionNotOwned (5009) for a consumer group. The
         /// failed route is dropped and the next call routes again.
         ///
-        /// With `CommitPolicy::OnRead`, a lost reply fails with
-        /// FetchProgressUncertain (14010) and blocks the partition on this
-        /// client: later polls of it fail with PartitionLaneBlocked (14009)
-        /// until `abandon_operation` of the operation that the error names.
+        /// With `CommitPolicy::OnRead`, a lost reply returns
+        /// `FetchProgressUncertain` (14010). Progress calls on that partition
+        /// return `PartitionLaneBlocked` (14009) until a definitive late binary
+        /// reply or `abandon_operation` releases the block. If the reply
+        /// arrived first, `abandon_operation` returns `OperationNotRetained`
+        /// (14008).
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             strategy: PollingStrategy,
             options: PollOptions,
             error_info: &mut ErrorInfo,
@@ -1842,8 +1867,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             continuation: &Continuation,
             options: PollOptions,
             error_info: &mut ErrorInfo,
@@ -1880,8 +1904,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             strategy: PollingStrategy,
             options: PollOptions,
         ) -> Result<Box<PendingPoll>>;
@@ -1905,8 +1928,7 @@ mod ffi {
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             options: ReaderOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<Box<PartitionReader>>;
@@ -1981,6 +2003,7 @@ mod ffi {
         /// without `close` moves no offset back.
         fn close(self: &PartitionReader, error_info: &mut ErrorInfo) -> Result<()>;
 
+        fn copy_bytes(bytes: &[u8], check_payload_size: bool) -> Result<Vec<u8>>;
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
         fn send_messages(
@@ -2260,13 +2283,13 @@ mod ffi {
             group: bool,
             options: ConsumerOptions,
             error_info: &mut ErrorInfo,
-        ) -> Result<Box<Consumer>>;
+        ) -> Result<Box<IggyConsumer>>;
         /// Waits up to `timeout_micros` for the next message. An empty vector
         /// means that the time ran out. Under `CommitAfter::Processing` it
         /// counts the message handed over before. The consumer stays usable
         /// after an error and retries by itself.
         fn next(
-            self: &Consumer,
+            self: &IggyConsumer,
             timeout_micros: u64,
             error_info: &mut ReadErrorInfo,
         ) -> Result<Vec<ReceivedMessage>>;
@@ -2274,14 +2297,17 @@ mod ffi {
         /// Refused with `CommitPolicy::OnRead`. It ends at a deadline 10 s
         /// after its start, as the `commit` of a reader does.
         fn commit(
-            self: &Consumer,
+            self: &IggyConsumer,
             checkpoint: &Checkpoint,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         /// Counts a checkpoint that this consumer handed over, under
         /// `CommitPolicy::Auto`.
-        fn mark(self: &Consumer, checkpoint: &Checkpoint, error_info: &mut ErrorInfo)
-        -> Result<()>;
+        fn mark(
+            self: &IggyConsumer,
+            checkpoint: &Checkpoint,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
         /// Sets the next read position of a partition. With
         /// `CommitPolicy::OnRead` a seek to an offset above 0 first stores the
         /// offset before it, a seek to offset 0 or `first` deletes the stored
@@ -2291,21 +2317,21 @@ mod ffi {
         /// stores nothing. It ends at a deadline 10 s after its start, as the
         /// `commit` of a reader does.
         fn seek(
-            self: &Consumer,
+            self: &IggyConsumer,
             partition_id: u32,
             start: PollingStrategy,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         #[cxx_name = "seek"]
         fn seek_to(
-            self: &Consumer,
+            self: &IggyConsumer,
             partition_id: u32,
             continuation: &Continuation,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        /// Stops the consumer and stores as its commit policy says, as a
-        /// reader does. A second call does nothing.
-        fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
+        /// Stops the consumer. With Auto, returns an error if storing the final
+        /// counted offsets fails or times out. A second call does nothing.
+        fn close(self: &IggyConsumer, error_info: &mut ErrorInfo) -> Result<()>;
 
         /// Builds and initializes a member of the consumer group `name` that
         /// reads a geo topic together with its shadow topics. `options` apply to

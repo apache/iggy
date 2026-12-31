@@ -141,6 +141,8 @@ async fn given_an_index_starting_at_the_second_batch_when_uploading_should_allow
         let valid = IggyIndexCache::serialize(&entry).repeat(copies);
         std::fs::write(&next.index_path, &valid).unwrap();
         upload(&store, &next).await.unwrap();
+        // A retry verifies the existing pair, including repeated historical hints.
+        upload(&store, &next).await.unwrap();
         let key = key(next.record.start_offset, SegmentObject::Index);
         assert_eq!(object(&store, &key).await, valid);
         assert_eq!(
@@ -244,7 +246,13 @@ async fn given_an_early_log_precondition_failure_when_repairing_a_hint_should_ch
             }
             let original = store.head(&index_key).await.ok();
             assert_eq!(original.is_some(), legacy);
-            let retry = || uploader.upload(next.clone(), scope.token());
+            let retry = || {
+                uploader.upload(
+                    next.clone(),
+                    scope.token(),
+                    crate::WalStorage::new(next.disk_io),
+                )
+            };
 
             std::fs::write(&next.index_path, &wrong).unwrap();
             let failure = retry().await.unwrap().unwrap_err();

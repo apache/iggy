@@ -318,7 +318,9 @@ pub enum IggyError {
     /// the request: they drop the captured context and any position read
     /// under it, route again for the current context, and send new work. A
     /// `DeleteSegments` that meets a recreated partition answers
-    /// [`Self::PartitionHistoryChanged`] instead.
+    /// [`Self::PartitionHistoryChanged`] instead. A `CreateConsumerGroup`
+    /// that names a topic revision commits this when the topic of its id is
+    /// another incarnation.
     #[error("The partition history is no longer available; this request cannot execute again")]
     HistoryUnavailable = 87,
     /// A committed lifecycle operation on the same stream or topic is still in
@@ -704,9 +706,12 @@ pub enum IggyError {
     /// path.
     #[error("Cannot open consumer offsets file for path: {0}")]
     CannotOpenConsumerOffsetsFile(String) = 3023,
-    /// The partition holds the maximum number of consumer offsets, `[partition]
-    /// consumer_offsets_max`, so a new consumer cannot store one.
-    #[error("Consumer offset limit reached for partition, raise [partition] consumer_offsets_max")]
+    /// The partition holds the maximum number of consumer offsets: either
+    /// `[partition] consumer_offsets_max` for local offsets, or the fixed
+    /// 4,096 positions per consumer kind on a geo or shadow partition.
+    #[error(
+        "Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind"
+    )]
     TooManyConsumerOffsets = 3024,
     /// The server and the Rust SDK do not return it. The code stays assigned,
     /// so that the SDK error tables keep their meaning.
@@ -920,9 +925,11 @@ pub enum IggyError {
         cause: Box<Self>,
         /// The messages of the send that no confirmation covers, in send order.
         failed: Arc<Vec<IggyMessage>>,
-        /// How many messages at the head of `failed` the request of an
-        /// `OperationUncertain` or `TransientNotCommitted` cause carried, which
-        /// may have committed. Zero for any other cause.
+        /// How many messages at the start of `failed` may have committed: those
+        /// carried by an `OperationUncertain` or `TransientNotCommitted` cause,
+        /// or by a `LaneBlocked` cause when another operation blocked an
+        /// idempotent retry after an earlier attempt lost its reply. Zero for
+        /// any other cause.
         uncertain: usize,
         /// Confirmations of the chunks that committed before `cause`; the
         /// durable prefix of a send that was split into several requests.
@@ -1202,10 +1209,10 @@ pub enum IggyError {
     /// Field order: `(partition_id, operation_id)`.
     #[error("Lane of partition {0} blocked by operation {1} with an unknown outcome")]
     PartitionLaneBlocked(u32, u64) = 14009,
-    /// A committing read, a fetch or a poll with `CommitPolicy::OnRead`,
-    /// has no replayable receipt. Its local recovery ID survives session
-    /// replacement. Only explicit abandonment frees progress.
-    #[error("Read {0} has unknown progress, explicit abandonment is required")]
+    /// A committing read has no replayable receipt. While its outcome is unknown, the client
+    /// blocks progress on the affected partitions even across sessions. A definitive late binary
+    /// reply or `abandon_operation` releases the block.
+    #[error("Read {0} may have advanced the stored offset")]
     FetchProgressUncertain(u64) = 14010,
 
     /// A cluster change named a membership revision that is no longer the
@@ -1381,9 +1388,10 @@ pub enum IggyError {
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,
-    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    /// Export requires supported streams and persisted three-copy topics with at
+    /// most 1000 partitions and no message expiry or size limit.
     #[error(
-        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
     )]
     ClusterMigrationUnsupportedProfile = 15061,
     /// Import requires an empty destination with no previous migration.
@@ -1395,6 +1403,11 @@ pub enum IggyError {
     /// Import signature does not verify the prepared destination and grant evidence.
     #[error("Import signature does not verify the prepared destination and grant evidence")]
     ClusterImportSignatureInvalid = 15064,
+    /// The geo topics of a lost cluster wait for their recovery from the
+    /// object store, so the metadata primary admits no placement operation
+    /// and no metadata voter change until the recovery ends.
+    #[error("The geo topics of a lost cluster wait for their origin recovery")]
+    ClusterOriginRecoveryPending = 15065,
 }
 
 impl IggyError {

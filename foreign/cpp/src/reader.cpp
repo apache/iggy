@@ -108,7 +108,7 @@ PolledMessages::PolledMessages(ffi::PolledMessages batch)
 }
 
 ReadException::ReadException(const std::string &message, ffi::ReadErrorInfo &error)
-    : IggyException(message, error.error), lasting_refusal_(error.lasting_refusal) {
+    : IggyException(message, error.error), lasting_refusal_(error.lasting_refusal), revoked_(error.revoked) {
     if (error.has_partition_id) {
         partition_id_ = error.partition_id;
     }
@@ -117,6 +117,9 @@ ReadException::ReadException(const std::string &message, ffi::ReadErrorInfo &err
     }
     if (error.has_lost) {
         lost_.emplace(error.lost_first, error.lost_last);
+    }
+    if (error.has_first_missing) {
+        first_missing_ = error.first_missing;
     }
 }
 
@@ -350,8 +353,7 @@ PolledMessages IggyBlockingClient::PollMessages(const Consumer &consumer,
                                                 const PollingStrategy &strategy,
                                                 const PollOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
-        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id,
-                                                      std::string(consumer.KindName()), consumer.Id().ToFfi(),
+        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id, consumer.ToFfi(),
                                                       ToFfiStrategy(strategy), options.options_, error_info));
     });
 }
@@ -363,8 +365,7 @@ PolledMessages IggyBlockingClient::PollMessages(const Consumer &consumer,
                                                 const Continuation &continuation,
                                                 const PollOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
-        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id,
-                                                      std::string(consumer.KindName()), consumer.Id().ToFfi(),
+        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id, consumer.ToFfi(),
                                                       *continuation.inner_, options.options_, error_info));
     });
 }
@@ -374,8 +375,8 @@ PartitionReader IggyBlockingClient::Reader(const Consumer &consumer,
                                            const Identifier &topic,
                                            const ReaderOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
-        return PartitionReader(Handle()->reader(stream.ToFfi(), topic.ToFfi(), std::string(consumer.KindName()),
-                                                consumer.Id().ToFfi(), options.ToFfi(), error_info));
+        return PartitionReader(
+            Handle()->reader(stream.ToFfi(), topic.ToFfi(), consumer.ToFfi(), options.ToFfi(), error_info));
     });
 }
 
@@ -386,8 +387,7 @@ PendingPoll IggyBlockingClient::StartPollMessages(const Consumer &consumer,
                                                   const PollingStrategy &strategy,
                                                   const PollOptions &options) {
     return RethrowAsIggyException([&] {
-        return PendingPoll(Handle()->start_poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id,
-                                                         std::string(consumer.KindName()), consumer.Id().ToFfi(),
+        return PendingPoll(Handle()->start_poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id, consumer.ToFfi(),
                                                          ToFfiStrategy(strategy), options.options_));
     });
 }

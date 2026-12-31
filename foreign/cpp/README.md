@@ -10,7 +10,7 @@
 
 C++ client for [Apache Iggy](https://iggy.apache.org) message streaming.
 
-Bazel uses the Cargo and Rust toolchain provisioned by `rules_rust`. The Rust bridge builds locally into a separate target directory in the Bazel output tree. Use the Bazel version pinned in `.bazelversion` with a compatible Java runtime (Java 21 or newer for Bazel 9.2.0).
+Bazel uses the Cargo and Rust toolchain provisioned by `rules_rust`. The Rust bridge builds locally into a separate target directory in the Bazel output tree. Use the Bazel version pinned in `.bazelversion` with a compatible Java runtime (Java 21 or newer for Bazel 9.3.1).
 
 Build commands
 
@@ -18,7 +18,7 @@ Build commands
 # Build library
 bazel build //:iggy-cpp
 
-# Unit tests
+# C++ and Rust unit tests
 bazel test //:unit
 
 # Low-level integration tests (require a running server)
@@ -40,7 +40,7 @@ See [metadata freshness and counters](../../core/server/README.md#metadata-fresh
 
 ## Resource options
 
-Streams, topics and users take typed create and update options. Unset settings use the server default on create and keep their stored value on update. `SetRawEntries()` and `RawReset()` name keys newer than this SDK build and leave the decision to the server. `DescribeOptions()` serves each scope's catalog. A topic update can change `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize`, reset each of them, and turn `TieredStorage` on, never off.
+Streams, topics and users take typed create and update options. Unset settings use the server default on create and keep their stored value on update. `SetRawEntries()` and `RawReset()` name keys newer than this SDK build and leave the decision to the server. `DescribeOptions(OptionsScope)` serves each scope's catalog. A topic update can change `MessageExpiry`, `MaxTopicSize`, `LocalRetentionAge` and `LocalRetentionSize`, reset each of them, and turn `TieredStorage` on, never off.
 
 A geo topic also takes six durations, each a `std::chrono::microseconds` that overrides the server
 setting of the same name on every node: `SetFreshUploadInterval`, `SetConsumerOffsetUploadInterval`,
@@ -101,7 +101,7 @@ result. `operation_not_retained` does not prove noncommit, so submitting the old
 payload again can duplicate work. A `lane_blocked` ID belongs to an earlier call;
 resolve it before submitting the new request again. Polls are never replayed.
 
-A poll with `CommitPolicy::OnRead` whose reply is lost, also to a `Disconnect()` while it waits, fails with `fetch_progress_uncertain` and blocks its partition on the client: later committing polls and offset stores or deletes of that partition fail with `partition_lane_blocked` until `AbandonOperation` releases the operation that the error names. The block survives a reconnect and a new session.
+If a `CommitPolicy::OnRead` poll loses its reply, including during `Disconnect()`, it fails with `fetch_progress_uncertain`. Later committing polls and offset stores or deletes on that partition fail with `partition_lane_blocked` even across reconnects and session changes. A definitive late binary reply or `AbandonOperation()` releases the block. If the reply arrived first, `AbandonOperation()` throws `operation_not_retained`.
 
 `Disconnect()` and session reset discard retained mutations without settling
 their outcomes. Reconnecting cannot recover those discarded operations.
@@ -144,7 +144,7 @@ So a client of a follower reports the primary once it read the roster, whether o
 Before the client knows the primary, the address is the endpoint of the first link that answered `Connect`, and without one the configured address.
 Over HTTP it is the URL of the API.
 
-`IggyBlockingClient::PollMessages` reads one batch of one partition for a `PollingStrategy` and `PollOptions`, and its overload that takes a `Continuation` reads on after a batch. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
+`IggyBlockingClient::PollMessages` takes the consumer first and reads one batch of one partition for a `PollingStrategy` and `PollOptions`. Its overload that takes a `Continuation` reads on after a batch. Set the count and commit policy with `PollOptions::SetCount` and `SetCommit`. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
 
 `PolledMessages::Checkpoint()` and `CheckpointAt(index)` name the position after a delivered message. Pass one to `StoreConsumerPosition` to store it, or to `DeleteConsumerPosition` to delete the stored offset of its partition. Only a polled batch or a read error makes a `Checkpoint` or a `Continuation`, so a caller cannot change the partition context that they keep.
 
@@ -169,10 +169,20 @@ reader.Close();
 - `Seek` moves a partition to a `PollingStrategy`, or to a `Continuation` of that partition.
 - C++ cannot cancel `Commit` and `Seek`, so each one ends at a deadline 10 s after its start. The `Commit` and `Seek` of an `IggyConsumer` do the same.
 - A failed read throws `ReadException`, which names its partition. After a message that does not decode, its `Skip()` holds the continuation past it.
-- A lost read can commit messages that the reader cannot read again. Then the reader throws `fetch_progress_uncertain` once. `Lost()` holds the first and last offset of those messages. This error stops nothing and needs no `Seek`. A `Seek` after it drops the batch that follows the range. If the reader stopped the partition, the error that stopped it comes after that batch.
-  Earlier versions gave this error a `Skip()` after the range. Code that handles `fetch_progress_uncertain` with `AbandonOperation` and a `Seek` must now check `Lost()` first and do neither for this error.
+- After a lost poll, `fetch_progress_uncertain` can report a skipped range in `Lost()`. It includes offsets that retention or a refusal prevented the reader from recovering and may include offsets another member processed. If `Revoked()` is also true, the lost poll committed the range before a rebalance moved the partition and no member delivers it automatically. Call `Next()` without abandoning or seeking to receive any retained batch and then any error that stopped the partition.
 - Under every commit policy, two errors stop a partition until a `Seek`. The first is `history_unavailable` (87) for a position whose history is gone. The second is the sixth refusal in a row that a retry does not change, such as `unauthorized` (41), and `IsLastingRefusal()` is then true. While a lost read is still pending, such a stop throws `fetch_progress_uncertain` (14010) with an empty `Lost()` in place of its own error.
-- Under `CommitPolicy::OnRead`, the reader also stops a partition that the client holds blocked. Its error is `partition_lane_blocked` (14009) for a block that another call on the client left. Over HTTP it is `fetch_progress_uncertain` (14010) for a lost read of the reader itself. Call `AbandonOperation` with the `OperationId()` of the error, and then call `Seek`. A `Seek` of a partition that is still blocked fails with `partition_lane_blocked`.
+- If `Revoked()` is true, the unresolved read belongs to an assignment that ended. Call `Next()` again without abandoning or seeking. `FirstMissing()` gives the first potentially missing offset when known. For a stopped partition with `FirstMissing()`, after any needed `AbandonOperation`, call `Seek(partition, PollingStrategy::Offset(first_missing))` to read the range again or `Seek(partition, PollingStrategy::Next())` to skip it.
+- Under `CommitPolicy::OnRead`, the reader also stops a partition that the client holds blocked.
+  Its error is `partition_lane_blocked` (14009) for a block that another call on the client left,
+  which can name either a committing read or an offset store or delete. Calling `AbandonOperation`
+  immediately discards an unresolved offset write without proving its outcome. Over TCP, QUIC, and
+  WebSocket, call `ResolveOperation` with the `OperationId()` first to prove an offset write and
+  release the block (for a committing read it throws `fetch_progress_uncertain` without I/O). Over
+  HTTP, a lost read of the reader itself fails with `fetch_progress_uncertain` (14010) and
+  `ResolveOperation` reports `feature_unavailable`. Call `AbandonOperation` only for a committing
+  read or when you accept dropping an unresolved write, and then call `Seek`. If a late binary
+  reply or resolution released the block first, `AbandonOperation` throws `operation_not_retained`.
+  Still call `Seek`.
 - Under `CommitPolicy::OnRead`, a read from the stored offset whose reply does not decode also stops its partition until a `Seek`. Its error has no `Skip()`, because the reader does not know where that reply started.
 - `Close` stops the reader, and a second `Close` does nothing. Destroying a reader without `Close` moves no offset back and does not leave the group.
 
@@ -181,7 +191,7 @@ A consumer group reader joins its group in `Reader` and leaves it in `Close`. A 
 `IggyBlockingClient::StandaloneConsumer` and `GroupConsumer` build an `IggyConsumer`, which hands over one `ReceivedMessage` at a time through a reader, with the commit policy of the `PollOptions` of its `ConsumerOptions`. A standalone consumer reads the partitions of its options. A group consumer creates its group when it is missing, joins it, and leaves it in `Close`.
 With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists, and nothing is created. A group that the lookup before the join does not find fails with `consumer_group_name_not_found` (5003). A group that is deleted between that lookup and the join fails with `consumer_group_id_not_found` (5000). Over HTTP, which cannot join a group, a group consumer fails with `feature_unavailable` (5) whatever the option says.
 
-`IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `Close` stores as the commit policy says.
+`IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `IggyConsumer::Close()` stores as the commit policy says. Under `CommitPolicy::Auto` it throws `IggyException` if storing the final counted offsets fails or times out. The consumer still leaves its group.
 
 `IggyBlockingClient::GeoGroupConsumer` builds an `IggyGeoConsumer`, which reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A `GeoReceivedMessage` has the accessors of a `ReceivedMessage` and an `Origin()`, and a `GeoReadException` is a `ReadException` with the `Origin()` and the `Stream()` of its topic.
 

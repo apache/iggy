@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/apache/iggy/foreign/go/contracts"
@@ -41,10 +42,6 @@ func (s *SendMessages) Code() Code {
 	return SendMessagesCode
 }
 
-// zeroBatchHeader is the blank batch header reserved ahead of the message
-// frames and backpatched once every frame checksum is known.
-var zeroBatchHeader [batch.HeaderSize]byte
-
 const (
 	frameChecksumSize = 8 // u64 checksum that leads each message frame
 	// checksumBlockSize is the size of the block that the frame checksums of a
@@ -52,11 +49,30 @@ const (
 	checksumBlockSize = 1024
 )
 
+var idGenPool = sync.Pool{
+	New: func() any {
+		return rand.NewPCG(rand.Uint64(), rand.Uint64())
+	},
+}
+
+func nextMessageID(rng *rand.PCG, id *iggcon.MessageID) {
+	for {
+		lo := rng.Uint64()
+		hi := rng.Uint64()
+		if lo != 0 || hi != 0 {
+			binary.LittleEndian.PutUint64(id[0:8], lo)
+			binary.LittleEndian.PutUint64(id[8:16], hi)
+			return
+		}
+	}
+}
+
 // AssignMessageID sets a random id in place of a zero one.
 func AssignMessageID(id *iggcon.MessageID) {
 	if *id == (iggcon.MessageID{}) {
-		binary.LittleEndian.PutUint64(id[0:8], rand.Uint64())
-		binary.LittleEndian.PutUint64(id[8:16], rand.Uint64())
+		rng := idGenPool.Get().(*rand.PCG)
+		nextMessageID(rng, id)
+		idGenPool.Put(rng)
 	}
 }
 
@@ -81,7 +97,8 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 		return b, errors.New("cannot encode an empty message batch")
 	}
 
-	size, originTimestamp, err := s.measure(len(b))
+	startLen := len(b)
+	size, originTimestamp, err := s.measure(startLen)
 	if err != nil {
 		return b, err
 	}
@@ -104,62 +121,81 @@ func (s *SendMessages) AppendBinaryWithin(b []byte, ceiling int) ([]byte, error)
 	binary.LittleEndian.PutUint32(b[metadataStart:], uint32(metadataLength))
 
 	headerStart := len(b)
-	b = append(b, zeroBatchHeader[:]...)
+	blobStart := headerStart + batch.HeaderSize
+	totalEnd := startLen + size
+	b = b[:totalEnd]
 
-	blobStart := len(b)
+	batchHeader := batch.Header{
+		OriginTimestamp: originTimestamp,
+		BatchLength:     uint64(totalEnd - headerStart),
+		MessageCount:    uint32(len(s.Messages)),
+	}
+	// Hash the batch header meta fields followed by each frame checksum in the
+	// same pass that writes the frames, avoiding a second walk over the buffer.
+	var hasher xxh3.Hasher
+	var block [checksumBlockSize]byte
+	gathered := batchHeader.AppendChecksumMeta(block[:0])
+	streamed := false
+	var rng *rand.PCG
+
+	pos := blobStart
 	for i := range s.Messages {
 		message := &s.Messages[i]
 		// The id sits under the frame checksum, so it must exist before the
 		// frame is hashed; the server never mints ids. It is set on the
 		// caller's message, so a second send of the batch keeps the id.
 		if message.Header.Id == (iggcon.MessageID{}) {
-			AssignMessageID(&message.Header.Id)
+			if rng == nil {
+				rng = idGenPool.Get().(*rand.PCG)
+			}
+			nextMessageID(rng, &message.Header.Id)
 		}
-		// The header lengths and the appended slices must agree, or every
+		// The header lengths and the written slices must agree, or every
 		// message boundary after a mismatch mis-frames; deriving both from
 		// the same slice makes the disagreement impossible.
-		message.Header.PayloadLength = uint32(len(message.Payload))
-		message.Header.UserHeaderLength = uint32(len(message.UserHeaders))
+		payloadLen := len(message.Payload)
+		headersLen := len(message.UserHeaders)
+		message.Header.PayloadLength = uint32(payloadLen)
+		message.Header.UserHeaderLength = uint32(headersLen)
 
-		frameStart := len(b)
-		b = binary.LittleEndian.AppendUint64(b, 0)
-		b = append(b, message.Header.Id[:]...)
-		b = binary.LittleEndian.AppendUint32(b, uint32(i))
-		b = binary.LittleEndian.AppendUint32(b, uint32(message.Header.OriginTimestamp-originTimestamp))
-		b = binary.LittleEndian.AppendUint32(b, message.Header.UserHeaderLength)
-		b = binary.LittleEndian.AppendUint32(b, message.Header.PayloadLength)
-		b = binary.LittleEndian.AppendUint64(b, 0)
-		b = append(b, message.Payload...)
-		b = append(b, message.UserHeaders...)
+		hdr := b[pos : pos+batch.MessageHeaderSize]
+		_ = hdr[batch.MessageHeaderSize-1]
+		copy(hdr[8:24], message.Header.Id[:])
+		binary.LittleEndian.PutUint32(hdr[24:28], uint32(i))
+		binary.LittleEndian.PutUint32(hdr[28:32], uint32(message.Header.OriginTimestamp-originTimestamp))
+		binary.LittleEndian.PutUint32(hdr[32:36], uint32(headersLen))
+		binary.LittleEndian.PutUint32(hdr[36:40], uint32(payloadLen))
+		binary.LittleEndian.PutUint64(hdr[40:48], 0)
 
-		checksum := xxh3.Hash(b[frameStart+frameChecksumSize:])
-		binary.LittleEndian.PutUint64(b[frameStart:], checksum)
+		payloadStart := pos + batch.MessageHeaderSize
+		payloadEnd := payloadStart + payloadLen
+		frameEnd := payloadEnd + headersLen
+		copy(b[payloadStart:payloadEnd], message.Payload)
+		if headersLen > 0 {
+			copy(b[payloadEnd:frameEnd], message.UserHeaders)
+		}
+
+		checksum := xxh3.Hash(b[pos+frameChecksumSize : frameEnd])
+		binary.LittleEndian.PutUint64(hdr[0:8], checksum)
 		message.Header.Checksum = checksum
-	}
 
-	batchHeader := batch.Header{
-		OriginTimestamp: originTimestamp,
-		BatchLength:     uint64(batch.HeaderSize + len(b) - blobStart),
-		MessageCount:    uint32(len(s.Messages)),
-	}
-	// The batch checksum hashes the header meta fields and then every frame
-	// checksum. Those sit at the head of each frame, apart from one another,
-	// so they are gathered into a block on the stack and hashed from there. A
-	// buffer that holds all of them grows with the message count.
-	var hasher xxh3.Hasher
-	var block [checksumBlockSize]byte
-	gathered := batchHeader.AppendChecksumMeta(block[:0])
-	frame := blobStart
-	for i := range s.Messages {
 		if len(gathered)+frameChecksumSize > len(block) {
 			_, _ = hasher.Write(gathered)
 			gathered = block[:0]
+			streamed = true
 		}
-		gathered = append(gathered, b[frame:frame+frameChecksumSize]...)
-		frame += batch.MessageHeaderSize + len(s.Messages[i].Payload) + len(s.Messages[i].UserHeaders)
+		gathered = binary.LittleEndian.AppendUint64(gathered, checksum)
+		pos = frameEnd
 	}
-	_, _ = hasher.Write(gathered)
-	batchHeader.BatchChecksum = hasher.Sum64()
+	if rng != nil {
+		idGenPool.Put(rng)
+	}
+	if streamed {
+		_, _ = hasher.Write(gathered)
+		batchHeader.BatchChecksum = hasher.Sum64()
+	} else {
+		batchHeader.BatchChecksum = xxh3.Hash(gathered)
+	}
 	batchHeader.EncodeInto(b[headerStart:blobStart])
 	return b, nil
 }

@@ -175,13 +175,15 @@ impl Local {
                 front: Some(self.front),
                 watermark: (self.watermark > 0).then_some(self.watermark),
                 floor: self.floor,
+                consumer_barrier: ConsumerBarrier::None,
                 stems_without_log: &self.stems,
+                replica_count: REPLICAS,
+                front_gap_start: self.front_gap_start,
             },
             created_revision: PREFIX.created_revision,
             anchors: &self.anchors,
             local_sealed: &self.sealed,
             checkpoint_start: self.checkpoint_start,
-            front_gap_start: self.front_gap_start,
         }
     }
 
@@ -193,12 +195,29 @@ impl Local {
     }
 }
 
+/// The replicas of the group a copy in these tests belongs to.
+const REPLICAS: u8 = 3;
+
+/// [`chain_loss`] for a copy of a group of [`REPLICAS`].
 fn local_front(front: Option<u64>, watermark: u64, floor: Option<u64>, stems: &[u64]) -> ChainLoss {
+    copy_front(front, watermark, floor, stems, REPLICAS)
+}
+
+fn copy_front(
+    front: Option<u64>,
+    watermark: u64,
+    floor: Option<u64>,
+    stems: &[u64],
+    replica_count: u8,
+) -> ChainLoss {
     chain_loss(&LocalFront {
         front,
         watermark: (watermark > 0).then_some(watermark),
         floor,
+        consumer_barrier: ConsumerBarrier::None,
         stems_without_log: stems,
+        replica_count,
+        front_gap_start: None,
     })
 }
 
@@ -242,22 +261,78 @@ fn given_a_front_at_or_below_the_first_kept_offset_when_deciding_should_open_a_f
     assert_eq!(local_front(Some(30), 41, Some(99), &[10]), ChainLoss::Fresh);
 }
 
+/// Retention of a topic that is not tiered yet trims each replica on its
+/// own and commits no watermark, and leaves a front above the watermark
+/// with nothing evicted. So does the loss of the front with the chain. The
+/// store holds nothing below that front, and every replica can be in that
+/// state after a restart before its first chain write, so each starts a
+/// fresh chain. A copy with peers withholds its trim point, see
+/// [`untrimmed_front`].
 #[test]
 fn given_a_front_above_the_trim_with_no_trace_of_an_eviction_when_deciding_should_open_a_fresh_chain()
  {
-    assert_eq!(local_front(Some(50), 0, None, &[]), ChainLoss::Fresh);
-    // Files of segments retention removed say nothing about an eviction.
-    assert_eq!(local_front(Some(50), 20, None, &[10, 20]), ChainLoss::Fresh);
+    for replica_count in [1, REPLICAS] {
+        assert_eq!(
+            copy_front(Some(50), 0, None, &[], replica_count),
+            ChainLoss::Fresh
+        );
+        // Files of segments retention removed say nothing about an eviction.
+        assert_eq!(
+            copy_front(Some(50), 20, None, &[10, 20], replica_count),
+            ChainLoss::Fresh
+        );
+    }
 }
 
-/// Retention of a topic that is not tiered yet trims each replica on its
-/// own and commits no watermark. Tiering can commit before a replica writes
-/// its first chain, so a replica of a replicated partition that lost that
-/// chain finds its front above the watermark with nothing evicted.
+/// A chain without a trim point accounts for no front above the first
+/// offset retention kept. A copy with peers withholds the trim point of
+/// such a front, and a sole copy records it.
 #[test]
-fn given_untiered_retention_before_tiering_took_effect_when_deciding_should_open_a_fresh_chain() {
-    assert_eq!(local_front(Some(50), 20, None, &[]), ChainLoss::Fresh);
-    assert_eq!(local_front(Some(50), 0, None, &[]), ChainLoss::Fresh);
+fn given_a_chain_without_a_trim_point_when_deciding_should_withhold_only_a_front_above_the_first_kept_offset_with_peers()
+ {
+    let untrimmed = untrimmed_front(Some(50), None, Some(20), REPLICAS).unwrap();
+    assert_eq!(
+        untrimmed,
+        UntrimmedFront {
+            first_start: 50,
+            first_kept: 21,
+        }
+    );
+    assert_eq!(untrimmed.trim_point(), 49);
+    assert!(matches!(
+        untrimmed.refusal(),
+        PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: 50,
+            first_kept: 21,
+        }
+    ));
+    assert_eq!(
+        untrimmed_front(Some(50), None, None, REPLICAS).map(|front| front.trim_point()),
+        Some(49)
+    );
+    assert!(untrimmed_front(Some(21), None, Some(20), REPLICAS).is_none());
+    assert!(untrimmed_front(Some(0), None, None, REPLICAS).is_none());
+    assert!(untrimmed_front(None, None, None, REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), None, None, 1).is_none());
+}
+
+/// A linked log can start after a gap, and a chain an older build created
+/// records no trim point for that front. A gap from the first kept offset
+/// or lower accounts for the front, and one that starts above it leaves
+/// the offsets between them unaccounted for.
+#[test]
+fn given_a_chain_without_a_trim_point_when_the_front_starts_after_a_gap_should_withhold_only_a_gap_above_the_first_kept_offset()
+ {
+    assert!(untrimmed_front(Some(50), Some(0), None, REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), Some(21), Some(20), REPLICAS).is_none());
+    assert!(untrimmed_front(Some(50), Some(10), Some(20), REPLICAS).is_none());
+    assert_eq!(
+        untrimmed_front(Some(50), Some(22), Some(20), REPLICAS),
+        Some(UntrimmedFront {
+            first_start: 50,
+            first_kept: 21,
+        })
+    );
 }
 
 #[test]
@@ -265,6 +340,161 @@ fn given_a_front_above_the_trim_and_a_floor_or_a_stem_when_deciding_should_rebui
     assert_eq!(local_front(Some(50), 0, Some(49), &[]), ChainLoss::Rebuild);
     assert_eq!(local_front(Some(50), 0, None, &[10]), ChainLoss::Rebuild);
     assert_eq!(local_front(Some(50), 20, None, &[21]), ChainLoss::Rebuild);
+}
+
+/// [`chain_loss`] for a copy under the truncation watermark 20 whose
+/// lowest stored consumer offset is `barrier`. Its front is at 30 above
+/// the stems of evicted segments at 21 and 25 when `evicted`, else at 21
+/// above the stems of segments at 10 and 15 that the barrier kept.
+fn barrier_front(evicted: bool, barrier: ConsumerBarrier, replica_count: u8) -> ChainLoss {
+    let (front, stems): (u64, &[u64]) = if evicted {
+        (30, &[21, 25])
+    } else {
+        (21, &[10, 15])
+    };
+    chain_loss(&LocalFront {
+        front: Some(front),
+        watermark: Some(20),
+        floor: None,
+        consumer_barrier: barrier,
+        stems_without_log: stems,
+        replica_count,
+        front_gap_start: None,
+    })
+}
+
+/// Retention kept the segments that end above the barrier, and nothing on
+/// disk says which, so the copy waits for a peer that kept its chain, both
+/// where it would rebuild from the store and where it would open a fresh
+/// chain.
+#[test]
+fn given_a_copy_with_peers_and_a_consumer_below_the_watermark_when_deciding_should_refuse() {
+    let below = lost(6, 20, ChainLostReason::BelowConsumerBarrier { barrier: 5 });
+    for evicted in [true, false] {
+        assert_eq!(
+            barrier_front(evicted, ConsumerBarrier::At(5), REPLICAS),
+            ChainLoss::Refuse(below)
+        );
+    }
+}
+
+#[test]
+fn given_a_consumer_at_or_above_the_watermark_when_deciding_should_decide_as_without_one() {
+    for barrier in [
+        ConsumerBarrier::None,
+        ConsumerBarrier::At(20),
+        ConsumerBarrier::At(25),
+    ] {
+        assert_eq!(barrier_front(true, barrier, REPLICAS), ChainLoss::Rebuild);
+        assert_eq!(barrier_front(false, barrier, REPLICAS), ChainLoss::Fresh);
+    }
+}
+
+/// A copy evicted up to the floor 20. The local log starts at or below the
+/// offset after the barrier, so it holds every segment retention kept for
+/// the consumer, and only a front above that offset is refused, for the
+/// offsets below it.
+#[test]
+fn given_a_copy_with_peers_whose_log_holds_what_a_consumer_needs_when_deciding_should_decide_as_without_one()
+ {
+    let decide = |front| {
+        chain_loss(&LocalFront {
+            front: Some(front),
+            watermark: Some(3),
+            floor: Some(20),
+            consumer_barrier: ConsumerBarrier::At(1),
+            stems_without_log: &[],
+            replica_count: REPLICAS,
+            front_gap_start: None,
+        })
+    };
+    for front in [0, 1, 2] {
+        assert_eq!(decide(front), ChainLoss::Fresh, "front {front}");
+    }
+    assert_eq!(
+        decide(3),
+        ChainLoss::Refuse(lost(
+            2,
+            2,
+            ChainLostReason::BelowConsumerBarrier { barrier: 1 }
+        ))
+    );
+}
+
+/// Tiering just turned on, so no copy wrote a chain yet, and none has a
+/// tiered floor or an `.index` or `.anchor` without its `.log`: nothing left
+/// the disk, so no chain recorded a segment kept for the consumer, and every
+/// copy would be refused alike.
+#[test]
+fn given_a_copy_with_peers_that_evicted_nothing_when_a_consumer_needs_offsets_below_its_log_should_decide_as_without_one()
+ {
+    for barrier in [
+        ConsumerBarrier::At(1),
+        ConsumerBarrier::Unknown {
+            lowest_loaded: None,
+        },
+    ] {
+        let decide = |front| {
+            chain_loss(&LocalFront {
+                front: Some(front),
+                watermark: Some(3),
+                floor: None,
+                consumer_barrier: barrier,
+                stems_without_log: &[],
+                replica_count: REPLICAS,
+                front_gap_start: None,
+            })
+        };
+        assert_eq!(decide(3), ChainLoss::Fresh, "{barrier:?}");
+        assert_eq!(decide(4), ChainLoss::Fresh, "{barrier:?}");
+        assert_eq!(decide(10), ChainLoss::Fresh, "{barrier:?}");
+    }
+}
+
+/// An offset file that did not load may hold any offset, so a copy with
+/// peers that evicted is refused while its local log starts above the first
+/// offset.
+#[test]
+fn given_a_copy_with_peers_and_a_consumer_offset_that_did_not_load_when_deciding_should_refuse_a_log_above_the_first_offset()
+ {
+    for (floor, stems) in [(Some(20), &[][..]), (None, &[5][..])] {
+        let decide = |front| {
+            chain_loss(&LocalFront {
+                front: Some(front),
+                watermark: Some(20),
+                floor,
+                consumer_barrier: ConsumerBarrier::Unknown {
+                    lowest_loaded: Some(1),
+                },
+                stems_without_log: stems,
+                replica_count: REPLICAS,
+                front_gap_start: None,
+            })
+        };
+        assert_eq!(decide(0), ChainLoss::Fresh);
+        assert_eq!(
+            decide(10),
+            ChainLoss::Refuse(lost(0, 9, ChainLostReason::UnknownConsumerOffset))
+        );
+        assert_eq!(
+            decide(30),
+            ChainLoss::Refuse(lost(0, 20, ChainLostReason::UnknownConsumerOffset))
+        );
+    }
+}
+
+/// A sole copy has no peer to take the chain from.
+#[test]
+fn given_a_sole_copy_and_a_consumer_below_the_watermark_when_deciding_should_decide_as_without_one()
+{
+    assert_eq!(
+        barrier_front(true, ConsumerBarrier::At(5), 1),
+        ChainLoss::Rebuild
+    );
+    assert_eq!(
+        barrier_front(false, ConsumerBarrier::At(5), 1),
+        ChainLoss::Fresh
+    );
 }
 
 #[test]
@@ -653,10 +883,9 @@ type TimestampShift = fn(&mut ManifestSegment);
 
 #[test]
 fn given_a_manifest_that_records_other_timestamps_when_rebuilding_should_refuse() {
-    let shifts: [(&str, TimestampShift); 3] = [
+    let shifts: [(&str, TimestampShift); 2] = [
         ("start", |segment| segment.start_timestamp += 1),
         ("end", |segment| segment.end_timestamp += 1),
-        ("max", |segment| segment.max_timestamp += 1),
     ];
     for (timestamp, shift) in shifts {
         let mut view = view(&[(0, 9), (10, 19)], 0, 20);
@@ -674,6 +903,37 @@ fn given_a_manifest_that_records_other_timestamps_when_rebuilding_should_refuse(
                 ChainLostReason::ManifestDisagrees { start: 10 }
             )),
             "{timestamp} timestamp"
+        );
+    }
+}
+
+/// The primary that wrote the manifest can have recovered the largest
+/// timestamp of a segment otherwise than the one that stored its object.
+/// Neither one is above the newest batch's, so the larger one is nearer.
+#[test]
+fn given_a_manifest_that_records_another_largest_timestamp_when_rebuilding_should_take_the_larger_one()
+ {
+    let stored = metadata(10, 19).max_timestamp;
+    for listed in [stored + 1, stored - 1] {
+        let mut view = view(&[(0, 9), (10, 19)], 0, 20);
+        view.manifest = manifest(&[(0, 9), (10, 19)], None);
+        if let ManifestRead::Read(manifest) = &mut view.manifest {
+            manifest.segments[1].max_timestamp = listed;
+        }
+        let local = Local::new(20, 0, Some(19));
+
+        let rebuilt = local.rebuild(&view).unwrap();
+
+        let max_timestamps: Vec<_> = rebuilt
+            .records
+            .iter()
+            .filter_map(ChainRecord::segment)
+            .map(|segment| segment.max_timestamp)
+            .collect();
+        assert_eq!(
+            max_timestamps,
+            [metadata(0, 9).max_timestamp, listed.max(stored)],
+            "the manifest lists {listed}"
         );
     }
 }
@@ -1680,4 +1940,38 @@ async fn put_segment(store: &MemoryStore, layout: &KeyLayout, start: u64, end: u
         )
         .await
         .unwrap();
+}
+
+/// A consumer whose offset loaded skips what lies below the offset that the
+/// copy serves from, whether or not another offset file loaded.
+#[test]
+fn given_an_offset_file_that_did_not_load_when_a_copy_serves_from_above_the_lowest_loaded_offset_should_report_its_skip()
+ {
+    let skipped = Some(SkippedOffsets {
+        barrier: 1,
+        resume: 6,
+        possible: false,
+    });
+    assert_eq!(ConsumerBarrier::At(1).skipped_before(6), skipped);
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(1)
+        }
+        .skipped_before(6),
+        skipped
+    );
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(5)
+        }
+        .skipped_before(6),
+        None
+    );
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: None
+        }
+        .skipped_before(6),
+        None
+    );
 }

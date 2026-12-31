@@ -475,14 +475,14 @@ struct ProducerTests {
     @Test func anAdmissionRefusalIsRetriedWithTheSameMessageIDs() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
-        let refuseUntil = Locked<ContinuousClock.Instant?>(nil)
+        let refused = Locked<UInt64?>(nil)
         await server.respond { request in
             guard request.code == CommandCode.sendMessages.rawValue else { return FakeVSRServer.defaultReply(request, address: server.address) }
-            let until = refuseUntil.withLock { until in
-                if until == nil { until = .now + .milliseconds(250) }
-                return until!
+            let first = refused.withLock { first in
+                if first == nil { first = request.requestID }
+                return first
             }
-            return ContinuousClock.now < until ? .status(IggyErrorCode.transientNotAccepted.rawValue) : .ok([])
+            return request.requestID == first ? .status(IggyErrorCode.transientNotAccepted.rawValue) : .ok([])
         }
         let client = try await signedInClient(server, requestTimeout: .milliseconds(300))
         let configuration = ProducerConfiguration(partitioning: .partition(1), sendRetries: 2, sendRetryInterval: .seconds(30))

@@ -21,6 +21,8 @@
 )]
 
 use super::*;
+#[cfg(feature = "simulator")]
+use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;
 use journal::partition_journal::{PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length};
@@ -101,6 +103,34 @@ async fn given_cached_partition_logs_when_switching_to_direct_should_recover_the
 }
 
 #[compio::test]
+async fn given_a_queued_write_when_the_owner_clock_reaches_the_deadline_should_time_out_the_drain()
+{
+    let partition = tempdir().unwrap();
+    let (writer, _) = PartitionPersistence::open(&partition.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    writer.append(prepare(1, 0).into_frozen(), true).unwrap();
+    assert!(writer.start());
+    let started = Instant::now();
+    let drain = writer.begin_drain(started);
+    let deadline = started + PERSISTENCE_DRAIN_TIMEOUT;
+    assert!(
+        !writer
+            .observe_drain(
+                &drain,
+                deadline.checked_sub(Duration::from_nanos(1)).unwrap()
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        writer.observe_drain(&drain, deadline).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    Rc::clone(&writer).run().await;
+    assert!(writer.observe_drain(&drain, deadline).unwrap());
+}
+
+#[compio::test]
 async fn completion_is_generation_scoped_and_buffered_work_does_not_ack_durability() {
     let directory = tempdir().unwrap();
     let wal_directory = directory.path().join("prepares-7");
@@ -154,6 +184,102 @@ async fn truncating_beyond_the_head_does_not_create_an_operation_gap() {
     Rc::clone(&persistence).run().await;
     assert_eq!(persistence.head(), 1);
     assert!(persistence.failure().is_none());
+}
+
+/// A cut queued before the writer runs keeps an earlier queued cut, because
+/// the queued replacement of the earlier cut's op extends only the shorter log.
+#[compio::test]
+async fn given_a_queued_truncation_when_a_later_op_is_truncated_should_keep_the_earlier_cut() {
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    write(&persistence, &[(&first, true), (&second, true)]).await;
+
+    let replaced = replacement(prepare(2, first.header().checksum));
+    let third = prepare(3, replaced.header().checksum);
+    persistence.truncate_from(2);
+    persistence
+        .append(replaced.clone().into_frozen(), true)
+        .unwrap();
+    persistence.append(third.into_frozen(), true).unwrap();
+    persistence.truncate_from(3);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(
+        persistence.failure().is_none(),
+        "{:?}",
+        persistence.failure()
+    );
+    drop(persistence);
+
+    let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    assert_eq!(ops(&prepares), [1, 2]);
+    assert_eq!(persistence.checksum(2), Some(replaced.header().checksum));
+}
+
+/// A cut queued before the writer runs keeps a queued reset below it, because
+/// the queued appends below the cut extend the reset log.
+#[compio::test]
+async fn given_a_queued_reset_when_a_later_op_is_truncated_should_keep_the_reset() {
+    const BASE: u64 = 5;
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    write(&persistence, &[(&first, true)]).await;
+
+    let anchor = prepare(BASE, 0).header().checksum;
+    let kept = prepare(BASE + 1, anchor);
+    let cut = prepare(BASE + 2, kept.header().checksum);
+    persistence.reset(BASE, Some(anchor));
+    persistence
+        .append(kept.clone().into_frozen(), true)
+        .unwrap();
+    persistence.append(cut.into_frozen(), true).unwrap();
+    persistence.truncate_from(BASE + 2);
+    assert!(persistence.checkpoint_pending());
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(
+        persistence.failure().is_none(),
+        "{:?}",
+        persistence.failure()
+    );
+    drop(persistence);
+
+    let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    assert_eq!(ops(&prepares), [BASE + 1]);
+    assert_eq!(persistence.checksum(BASE + 1), Some(kept.header().checksum));
+}
+
+#[compio::test]
+async fn given_a_queued_reset_to_an_earlier_op_when_truncating_should_allow_new_checkpoints() {
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    persistence.reset(3, Some(third.header().checksum));
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 3);
+
+    persistence.reset(1, Some(first.header().checksum));
+    persistence.append(second.into_frozen(), true).unwrap();
+    persistence.append(third.into_frozen(), true).unwrap();
+    persistence.truncate_from(3);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 1);
+    assert!(!persistence.checkpoint_pending());
+
+    persistence.checkpoint(2);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.checkpoint_op(), 2);
 }
 
 #[compio::test]
@@ -265,10 +391,12 @@ async fn replacement_waiting_on_a_cancelled_writer_preserves_the_restart_fence()
         replacement.await.is_err(),
         "cancellation must fence an already-waiting replacement"
     );
+    drop(old);
     assert!(
         PartitionPersistence::open(&next_incarnation, 42, 8)
             .await
-            .is_err()
+            .is_err_and(|error| error.to_string().contains("requires process restart")),
+        "dropping the last owner must preserve the restart fence"
     );
 }
 
@@ -395,6 +523,53 @@ async fn run_ahead_stops_at_the_backlog_bound_and_while_a_checkpoint_is_due() {
     );
 }
 
+#[cfg(feature = "simulator")]
+struct CommitClock(Cell<Instant>);
+
+#[cfg(feature = "simulator")]
+impl crate::ReadRuntime for CommitClock {
+    fn now(&self) -> Instant {
+        self.0.get()
+    }
+
+    fn sleep(&self, duration: Duration) -> LocalBoxFuture<'_, ()> {
+        async move { self.0.set(self.now() + duration) }.boxed_local()
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        compio::runtime::spawn(future).detach();
+    }
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_a_group_delay_when_arrivals_accelerate_should_wait_on_the_owner_clock() {
+    const DELAY: Duration = Duration::from_millis(5);
+    let partition = tempdir().unwrap();
+    let (writer, _) = PartitionPersistence::open(&partition.path().join("prepares-7"), 42, 7)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let clock = Rc::new(CommitClock(Cell::new(start)));
+    writer.set_group_commit_runtime(clock.clone());
+    writer.set_group_commit_delay(DELAY);
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    let third = prepare(3, second.header().checksum);
+    writer.append(first.into_frozen(), true).unwrap();
+    clock.0.set(start + DELAY * 2);
+    writer.append(second.into_frozen(), true).unwrap();
+    assert!(writer.start());
+    Rc::clone(&writer).run().await;
+    assert_eq!(writer.take_metrics().group_commit_waits, 0);
+    writer.append(third.into_frozen(), true).unwrap();
+    assert!(writer.start());
+    Rc::clone(&writer).run().await;
+    assert!(writer.is_durable_through(3));
+    assert_eq!(writer.take_metrics().group_commit_waits, 1);
+    assert_eq!(clock.0.get(), start + DELAY * 3);
+}
+
 /// The barrier is what groups prepares, so a barrier cheaper than the
 /// interval between arrivals leaves every prepare paying its own writes.
 /// The delay restores the grouping without changing what the barrier
@@ -421,6 +596,7 @@ async fn a_group_commit_delay_admits_prepares_that_arrive_during_the_wait() {
         // Collected bytes stay charged against the budget while the writer
         // waits; they left the queue but have not reached the barrier.
         let waiting = persistence.take_metrics();
+        assert_eq!(waiting.group_commit_waits, 1);
         assert_eq!(waiting.queued_bytes, 0);
         assert_eq!(waiting.in_flight_bytes, 2 * 4096);
         persistence.append(third.into_frozen(), true).unwrap();
@@ -641,6 +817,32 @@ async fn given_a_certified_data_log_when_the_first_command_arrives_should_keep_t
     assert_eq!(persistence.certified_log_view(), Some(VIEW));
 }
 
+/// The first command creates the state-machine log directory before any of
+/// its files, so a crash in between leaves the directory empty. The boot that
+/// publishes the missing frontier must name the data log's view, as the first
+/// command would have.
+#[compio::test]
+async fn given_a_state_machine_log_without_a_frontier_when_reopened_should_keep_the_certificate() {
+    const VIEW: u32 = 3;
+    let directory = tempdir().unwrap();
+    let wal = directory.path().join("prepares-7");
+    let first = in_view(prepare(1, 0), VIEW);
+    let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    assert!(!persistence.certify_log_view(VIEW, 0, 0));
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    write(&persistence, &[(&first, true)]).await;
+    assert_eq!(persistence.certified_log_view(), Some(VIEW));
+    drop(persistence);
+    std::fs::create_dir(wal.join(STATE_MACHINE_LOG_DIRECTORY)).unwrap();
+
+    for _ in 0..2 {
+        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+        assert_eq!(ops(&prepares), vec![1]);
+        assert_eq!(persistence.certified_log_view(), Some(VIEW));
+    }
+}
+
 /// The view that [`crash_between_command_barriers`] certifies.
 const COMMAND_CRASH_VIEW: u32 = 1;
 
@@ -836,6 +1038,15 @@ async fn open_raw_log(directory: &Path) -> PartitionPrepareJournal<crate::WalSto
 fn in_view(prepare: Message<PrepareHeader>, view: u32) -> Message<PrepareHeader> {
     prepare.transmute_header(|mut header, next: &mut PrepareHeader| {
         header.view = view;
+        header.checksum = header.identity_checksum();
+        *next = header;
+    })
+}
+
+/// `prepare` from another client: another identity at the same op.
+fn replacement(prepare: Message<PrepareHeader>) -> Message<PrepareHeader> {
+    prepare.transmute_header(|mut header, next: &mut PrepareHeader| {
+        header.client += 1;
         header.checksum = header.identity_checksum();
         *next = header;
     })

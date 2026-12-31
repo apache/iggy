@@ -37,6 +37,7 @@ import java.util.concurrent.CompletableFuture;
 final class Partition {
     final long id;
     long generation;
+    long assignmentEpoch;
     PollingStrategy position;
     // The position came from a read, so it carries the history of the partition.
     boolean fromRead;
@@ -49,6 +50,8 @@ final class Partition {
     // The last read ended before the head of the partition.
     boolean backlogged;
     int lastingRefusals;
+    int signInRefusals;
+    ReadException signInError;
     ReadException stopped;
     PartitionContext context = PartitionContext.EMPTY;
     final PartitionOwners owners = new PartitionOwners();
@@ -78,6 +81,11 @@ final class Partition {
     final Deque<PartitionReader.Seek> seeks = new ArrayDeque<>();
     // The writes of the first seek and its move, in flight. The next seek and the close wait for them.
     CompletableFuture<Void> seeking;
+    // The offset store or commit in flight on this partition. Later commits and auto stores serialize behind it.
+    CompletableFuture<Void> storing;
+    boolean drainScheduled;
+    final Deque<PartitionOffsetStore.PendingCommit> pendingCommits = new ArrayDeque<>();
+    PartitionOffsetStore.PendingAutoStore pendingAutoStore;
     // The server refused a read with NotPrimary, so the partition reads nothing until the next lookup of the groups
     // ends.
     boolean misrouted;
@@ -88,13 +96,37 @@ final class Partition {
     // and counted positions again. Until then a checkpoint delivered before a lost membership still commits.
     long deliveredGeneration;
     Checkpoint counted;
-    Checkpoint stored;
     // The last offset delivered before the membership was lost. No owner can store up to it after the partition left.
     BigInteger deliveredAtLoss;
     long sinceStore;
 
     Partition(long id) {
         this.id = id;
+    }
+
+    void resetRefusals() {
+        lastingRefusals = 0;
+        signInRefusals = 0;
+    }
+
+    boolean isAtOrBelowCommitted(BigInteger offset) {
+        return committed != null && offset.compareTo(committed) <= 0;
+    }
+
+    boolean hasPendingStore() {
+        return counted != null && !isAtOrBelowCommitted(counted.offset());
+    }
+
+    void recordStored(Checkpoint checkpoint, long expectedGeneration) {
+        if (generation != expectedGeneration) {
+            return;
+        }
+        if (committed == null || checkpoint.offset().compareTo(committed) > 0) {
+            committed = checkpoint.offset();
+        }
+        if (counted != null && counted.offset().compareTo(committed) <= 0) {
+            counted = null;
+        }
     }
 
     /** Whether this reader delivered {@code checkpoint} in the current generation of the partition. */
@@ -130,19 +162,23 @@ final class Partition {
         if (readGeneration > deliveredGeneration) {
             deliveredGeneration = readGeneration;
             firstDelivered = null;
+            delivered = null;
             committed = null;
             counted = null;
-            stored = null;
             deliveredAtLoss = null;
             sinceStore = 0;
         }
-        if (firstDelivered == null) {
+        if (firstDelivered == null || first.compareTo(firstDelivered) < 0) {
             firstDelivered = first;
         }
-        delivered = last;
+        if (delivered == null || last.offset().compareTo(delivered.offset()) > 0) {
+            delivered = last;
+        }
         if (readGeneration < generation) {
             // The membership was lost before this record.
-            deliveredAtLoss = last.offset();
+            if (deliveredAtLoss == null || delivered.offset().compareTo(deliveredAtLoss) > 0) {
+                deliveredAtLoss = delivered.offset();
+            }
         }
     }
 }

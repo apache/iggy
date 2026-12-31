@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { once } from 'node:events';
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -113,6 +114,7 @@ describe('e2e -> deferred-poll', async () => {
 
   it('e2e -> deferred-poll::a backlog in one partition does not hide a message in another', async () => {
     const BACKLOG = 1_000;
+    const COUNT = 10;
     await waitForAssignment(backlogTopicId, backlogPartitions);
     const assigned = Array.from({ length: backlogPartitions }, (_, partitionId) => partitionId);
     const raw = await consumer.clientProvider();
@@ -124,16 +126,17 @@ describe('e2e -> deferred-poll', async () => {
     await send(backlogTopicId, latePartition);
     const reader = await consumer.message.reader({
       streamId, topicId: backlogTopicId, consumer: Consumer.Group(groupId), start: PollingStrategy.Offset(0n),
-      options: { count: 10, maxWait: 1_000 }
+      options: { count: COUNT, maxWait: 1_000 }
     });
     try {
       while (reader.partitions().length < backlogPartitions) await sleep(50);
-      // A fetch from an offset fills its count from the backlog in request order, so the first reply may hold the
-      // backlog alone. The late partition then gets a fetch of its own beside the next backlog fetch, whose replies
-      // land in either order, so it shows by the third batch, and one more backlog reply may overtake its reply.
+      // The reader looks up the stored offset of each partition on its own and then reads ahead, so many backlog
+      // batches can queue up before the first fetch of the late partition. A reader that starves the late partition
+      // delivers the whole backlog first, which takes at least this many batches.
+      const backlogBatches = BACKLOG / COUNT;
       const read: number[] = [];
-      while (read.length < 4 && !read.includes(latePartition)) read.push((await reader.next()).partitionId);
-      assert.ok(read.includes(latePartition), `read ${read.join(', ')} before ${latePartition}`);
+      while (read.length < backlogBatches && !read.includes(latePartition)) read.push((await reader.next()).partitionId);
+      assert.ok(read.includes(latePartition), `read ${read.length} batches before partition ${latePartition}`);
     } finally {
       await reader.close();
     }
@@ -215,7 +218,9 @@ describe('e2e -> deferred-poll', async () => {
       assert.equal(received[0].response.count, 1);
       assert.ok(received[0].at - sentAt < PROMPT_MS / 2, `delivered after ${received[0].at - sentAt} ms`);
     } finally {
+      const closed = once(stream, 'close');
       stream.destroy();
+      await closed;
     }
   });
 });

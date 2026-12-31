@@ -28,8 +28,8 @@
 //! each time, as boot does from a topic's options. A replica that restarts
 //! gets its store back from [`restart`], the way a server's boot wires it.
 //!
-//! No scenario ends in a state transfer: the simulator's partitions keep
-//! their log in memory, and a transfer copies segment files.
+//! A replica that loses its partition files pulls the placements from its
+//! peers and reads the messages from the same bucket as before.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -38,6 +38,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use configs::tiered_storage::TieredStorageConfig;
 use consensus::{Consensus, MetadataHandle, PartitionsHandle, Sequencer};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -45,27 +46,33 @@ use iggy_binary_protocol::placement::PlacedBatch;
 use iggy_binary_protocol::{Command, GenericHeader, Operation, ReplyHeader, RoutedRequestHeader};
 use iggy_common::{IggyTimestamp, PollingStrategy};
 use iggy_object_store::{
-    FreshIndex, FreshObjectId, FreshProofRow, InlineTierExecutor, KeyLayout, MemoryStore,
-    ObjectStore, PutBody, PutOptions, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
+    FreshIndex, FreshObjectId, FreshProofRow, InlineTierExecutor, KeyLayout, ObjectStore, PutBody,
+    PutOptions, SegmentObject, StoreCall, TierExecutor, TierJobHandle, TierJobRequest,
     TierScopeToken,
 };
 use partitions::{
-    ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorObjects,
-    FRESH_OBJECT_GRACE, IggyPartition, LongTermWriter, PollingArgs, PollingConsumer, ProvenBatch,
-    RemoteSegments, RewriteOutcome, SegmentRewrite,
+    ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermWriter, ExecutorManifestPublisher,
+    ExecutorObjects, FRESH_OBJECT_GRACE, IggyPartition, LongTermWriter, PollingArgs,
+    PollingConsumer, ProvenBatch, RemoteSegments, RewriteOutcome, SegmentRewrite, WalStorage,
 };
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
 use crate::Simulator;
+use crate::bucket::{BucketFaults, BucketHandle, ClusterId, SimBucket};
 use crate::bus::SharedSimOutbox;
 use crate::client::SimClient;
 use crate::deps::SimSuperblock;
+use crate::geo::SimGeo;
 use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::step_until_true;
+use crate::partition_repair_driver_tests::wait_for_install_on;
+use crate::tests::wait_for_checkpoints;
+use crate::workload::state_checker::assert_applied_data_agrees;
 
 const REPLICAS: u8 = 3;
+const OWNER: ClusterId = ClusterId(0);
 /// Leads view 0.
 const PRIMARY: u8 = 0;
 const CLIENT_ID: u128 = 1;
@@ -78,10 +85,13 @@ const FRESHNESS_TICKS: u32 = 2000;
 
 /// One executor for every shard of every replica, so all reach one store.
 #[derive(Clone)]
-struct Shared(Rc<InlineTierExecutor<MemoryStore>>);
+struct Shared {
+    executor: Rc<InlineTierExecutor<BucketHandle>>,
+    bucket: SimBucket,
+}
 
 impl TierExecutor for Shared {
-    type Store = MemoryStore;
+    type Store = BucketHandle;
 
     fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
     where
@@ -89,12 +99,12 @@ impl TierExecutor for Shared {
         F: FnOnce(Rc<Self::Store>) -> Fut + 'static,
         Fut: Future<Output = T> + 'static,
     {
-        self.0.submit(request, job)
+        self.executor.submit(request, job)
     }
 }
 
 fn layout() -> KeyLayout {
-    KeyLayout::new("simulated").expect("a valid root")
+    KeyLayout::new(TieredStorageConfig::default().prefix).expect("a valid root")
 }
 
 /// A partition that the second shard owns on a replica of two shards, so a
@@ -129,20 +139,25 @@ fn placing_cluster_of(
         size: iggy_common::IggyByteSize::from(0u64),
         bucket_capacity: 1,
     });
+    let bucket = SimBucket::new(OWNER, network.seed, BucketFaults::default());
     let mut sim = Simulator::with_shards(
         usize::from(REPLICAS),
         shards,
         std::iter::once(CLIENT_ID),
         network,
     );
-    sim.init_partition(namespace());
-    sim.place_batches(namespace());
-    let client = SimClient::new(CLIENT_ID);
-    sim.register_client_with_primary(&client);
-    let store = Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new())));
+    let handle = bucket.handle(OWNER, sim.executor.timer());
+    let store = Shared {
+        executor: Rc::new(InlineTierExecutor::new(handle)),
+        bucket,
+    };
     for replica in 0..REPLICAS {
         wire_store(&sim, replica, &store);
     }
+    sim.place_batches(namespace());
+    sim.init_partition(namespace());
+    let client = SimClient::new(CLIENT_ID);
+    sim.register_client_with_primary(&client);
     // A send goes straight to the shard here, past the dispatch that turns it away until the metadata is fresh.
     assert!(
         step_until_true(&mut sim, FRESHNESS_TICKS, |sim| {
@@ -160,7 +175,10 @@ const NO_CONFIRMATION: Duration = Duration::from_secs(3600);
 /// Give every shard of `replica` the store: for its uploads, its sweeps and
 /// the reads of its polls.
 fn wire_store(sim: &Simulator, replica: u8, store: &Shared) {
-    for shard in &sim.replicas[usize::from(replica)].shards {
+    let replica = &sim.replicas[usize::from(replica)];
+    let storage = WalStorage::Injected(Rc::new(replica.partition_storage.clone()));
+    let indexes: Rc<dyn partitions::IndexFiles> = Rc::new(partitions::DiskIndexFiles::new(storage));
+    for shard in &replica.shards {
         shard.set_fresh_confirm_after(NO_CONFIRMATION);
         shard.set_fresh_uploader(Some(Rc::new(ExecutorFreshUploader::new(
             store.clone(),
@@ -172,8 +190,12 @@ fn wire_store(sim: &Simulator, replica: u8, store: &Shared) {
         ))));
         shard.plane.partitions().set_remote_segments(Rc::new(
             RemoteSegments::new(Rc::new(ExecutorObjects::new(store.clone())), layout())
+                .with_index_files(Rc::clone(&indexes))
                 .with_runtime(Rc::new(shard.bus.clone())),
         ));
+        let frontier = shard.plane.metadata().applied_frontier();
+        frontier.set_store_identity_verified(true);
+        frontier.set_tiered_storage_ready(true);
     }
 }
 
@@ -330,7 +352,7 @@ fn given_three_replicas_when_sends_are_placed_should_hold_and_serve_the_same_mes
     }
     settle_at(&mut sim, SENDS as u64 - 1);
 
-    let objects = store.0.store().keys();
+    let objects = store.bucket.keys();
     assert!(
         !objects.is_empty() && objects.len() <= SENDS,
         "the messages are in fresh objects: {objects:?}"
@@ -350,6 +372,54 @@ fn given_three_replicas_when_sends_are_placed_should_hold_and_serve_the_same_mes
             "replica {replica} serves what the primary serves"
         );
     }
+}
+
+#[test]
+fn given_placed_batches_when_a_backup_loses_its_files_should_install_placements_and_read_the_bucket()
+ {
+    const BACKUP: u8 = 2;
+    const SENDS: usize = 3;
+    const SEED: u64 = 0x504C_4144;
+    let (mut sim, client, store) = placing_cluster(SEED);
+    for index in 0..SENDS {
+        send_until_committed(&mut sim, &client, index);
+    }
+    settle_at(&mut sim, SENDS as u64 - 1);
+    let objects = named(&mut sim, PRIMARY);
+    assert_ne!(objects, [] as [u128; 0]);
+
+    sim.replica_crash(BACKUP);
+    sim.replica_restart_losing_partitions(BACKUP, &[namespace()]);
+    wire_store(&sim, BACKUP, &store);
+    let install = wait_for_install_on(&mut sim, namespace(), BACKUP);
+    assert_eq!(install.applied_op, Some(SENDS as u64));
+    assert_eq!(settle_everywhere(&mut sim), SENDS as u64 - 1);
+    assert_eq!(named(&mut sim, BACKUP), objects);
+
+    let before_poll = store.bucket.accesses().len();
+    let served = polled(&mut sim, BACKUP);
+    for index in 0..SENDS {
+        assert_eq!(holds(&served, &payload(index)), 1, "send {index}");
+    }
+    let reads = store.bucket.accesses();
+    for object in objects {
+        let expected = layout().fresh_key(object);
+        assert!(
+            reads[before_poll..].iter().any(|access| {
+                matches!(&access.call, StoreCall::GetRange { key, .. } if key == &expected)
+            }),
+            "a poll on the restored backup never read {expected}"
+        );
+    }
+
+    // Let readback inspect the fixture's bucket without a geo pass adding
+    // operations to the journal before the transfer.
+    sim.enable_geo(SimGeo::new("origin", OWNER, store.bucket.clone()));
+    assert_eq!(
+        assert_applied_data_agrees(&sim, &[namespace()], SEED).records,
+        SENDS
+    );
+    assert_eq!(store.bucket.accesses().len(), reads.len());
 }
 
 /// The primary stops with one send answered to nobody. A backup takes over
@@ -478,8 +548,7 @@ const SWEEP_TICKS: usize = 50;
 /// The ids of the fresh objects in the store, ascending.
 fn fresh_objects(store: &Shared) -> Vec<u128> {
     let mut objects: Vec<_> = store
-        .0
-        .store()
+        .bucket
         .keys()
         .iter()
         .filter_map(|key| layout().parse_fresh_key(key))
@@ -495,7 +564,7 @@ fn store_unnamed_object(store: &Shared, replica: u8) -> u128 {
         .expect("a valid id")
         .get();
     store
-        .0
+        .executor
         .store()
         .put(
             &layout().fresh_key(object),
@@ -503,7 +572,7 @@ fn store_unnamed_object(store: &Shared, replica: u8) -> u128 {
             &PutOptions::default(),
         )
         .now_or_never()
-        .expect("a memory store answers at once")
+        .expect("the bucket has no latency")
         .expect("the store takes the object");
     object
 }
@@ -651,6 +720,49 @@ fn given_a_replica_in_a_view_change_when_it_sweeps_should_delete_nothing() {
 
     assert!(!in_normal_status(&sim));
     assert!(fresh_objects(&store).contains(&kept));
+}
+
+/// A replica that restarts recovers its storage, and while it does its copy
+/// may miss committed placed batches that name its objects, so its sweeps
+/// delete nothing. Once the recovery ends, an object that nothing names
+/// goes after its grace again.
+#[test]
+fn given_a_restarted_replica_when_its_storage_recovery_ends_should_delete_an_unnamed_object_again()
+{
+    const SENDS: usize = 3;
+    const RESTARTED: u8 = 1;
+    for seed in SCENARIO_SEEDS {
+        let (mut sim, client, store) = placing_cluster(seed);
+        for index in 0..SENDS {
+            send_until_committed(&mut sim, &client, index);
+        }
+        settle_everywhere(&mut sim);
+
+        sim.replica_crash(RESTARTED);
+        restart(&mut sim, RESTARTED, &store);
+        let recovering = |sim: &Simulator| {
+            with_partition(sim, RESTARTED, |copy| {
+                copy.consensus().is_storage_recovering()
+            })
+        };
+        assert!(recovering(&sim), "seed {seed:#x}");
+        let orphan = store_unnamed_object(&store, RESTARTED);
+        step_until_done(&mut sim, |sim| !recovering(sim));
+        assert!(!recovering(&sim), "the recovery ended, seed {seed:#x}");
+        settle_everywhere(&mut sim);
+
+        let now = Duration::ZERO;
+        assert!(sweep(&mut sim, RESTARTED, now), "seed {seed:#x}");
+        assert!(
+            sweep(&mut sim, RESTARTED, now + FRESH_OBJECT_GRACE),
+            "seed {seed:#x}"
+        );
+        assert!(!fresh_objects(&store).contains(&orphan), "seed {seed:#x}");
+        let served = polled(&mut sim, RESTARTED);
+        for index in 0..SENDS {
+            assert_eq!(holds(&served, &payload(index)), 1, "seed {seed:#x}");
+        }
+    }
 }
 
 /// The seeds every scenario below runs under, one cluster for each.
@@ -837,6 +949,7 @@ fn given_a_backup_that_was_down_for_many_sends_when_it_restarts_should_catch_up_
             send_until_committed(&mut sim, &client, index);
         }
         settle_at(&mut sim, BEFORE as u64 - 1);
+        wait_for_checkpoints(&mut sim, namespace(), BEFORE as u64);
 
         sim.replica_crash(LAGGING);
         for index in BEFORE..BEFORE + MISSED {
@@ -971,8 +1084,7 @@ fn long_term_log(sim: &Simulator, replica: u8) -> Vec<(u64, u64)> {
 /// The first offsets of the long-term segments the store holds, ascending.
 fn stored_segments(store: &Shared) -> Vec<u64> {
     let mut starts: Vec<_> = store
-        .0
-        .store()
+        .bucket
         .keys()
         .iter()
         .filter_map(|key| layout().parse_long_term_key(key))
@@ -1186,6 +1298,34 @@ fn backups_journaled_command(sim: &Simulator, leader: u8, backups: &[u8]) -> boo
     })
 }
 
+/// Give `replica` a publisher of manifests into the store, ask it for a
+/// manifest pass, as it does once its long-term log changed, and step until
+/// the store holds the partition's manifest.
+fn store_manifest(sim: &mut Simulator, replica: u8, store: &Shared) {
+    for shard in &sim.replicas[usize::from(replica)].shards {
+        shard.set_manifest_publisher(Some(Rc::new(ExecutorManifestPublisher::new(
+            store.clone(),
+            layout(),
+        ))));
+    }
+    let revision = with_partition(sim, replica, IggyPartition::created_revision);
+    let key = layout().manifest_key(&partitions::object_prefix(namespace(), revision));
+    sim.replicas[usize::from(replica)]
+        .partition_shard(namespace())
+        .request_publish_manifest(
+            namespace(),
+            revision,
+            IggyTimestamp::from(sim.realtime_micros()),
+        );
+    for _ in 0..SETTLE_TICKS {
+        if store.bucket.keys().contains(&key) {
+            return;
+        }
+        sim.step();
+    }
+    panic!("replica {replica} stored no manifest of the partition");
+}
+
 /// Drop every packet between `replica` and the other two, or let them pass
 /// again.
 fn cut_off(sim: &mut Simulator, replica: u8, cut: bool) {
@@ -1202,7 +1342,8 @@ fn cut_off(sim: &mut Simulator, replica: u8, cut: bool) {
 /// whether to keep it. A backup that is cut off holds the placed batches and
 /// not the command that moved the floor past them, and nothing tells the
 /// writer so. What the backup has is the grace period: the writer keeps the
-/// objects that long after its own floor passed them, and no longer.
+/// objects that long after its own floor passed them, and no longer once a
+/// stored manifest lists that floor.
 ///
 /// A backup that stays away for longer names objects the store no longer
 /// holds. It serves no poll while it is cut off, and what brings it back is
@@ -1241,6 +1382,7 @@ fn given_a_backup_cut_off_for_longer_than_the_grace_when_the_writer_sweeps_shoul
             Vec::<u128>::new(),
             "seed {seed:#x}"
         );
+        store_manifest(&mut sim, PRIMARY, &store);
         let behind = |sim: &mut Simulator| {
             with_partition(sim, LAGGING, IggyPartition::long_term_floor).is_none()
                 && named(sim, LAGGING) == objects
@@ -1311,19 +1453,7 @@ fn stored_objects(store: &Shared) -> Vec<Stored> {
         .into_iter()
         .map(|id| {
             let key = layout().fresh_key(id);
-            let memory = store.0.store();
-            let size = memory
-                .head(&key)
-                .now_or_never()
-                .expect("a memory store answers at once")
-                .expect("the object is there")
-                .size;
-            let bytes = memory
-                .get_range(&key, 0..size)
-                .now_or_never()
-                .expect("a memory store answers at once")
-                .expect("the object is there")
-                .bytes;
+            let bytes = store.bucket.object(&key).expect("the object is there");
             let id = FreshObjectId::from_raw(id);
             let index = FreshIndex::decode(&bytes, id).expect("every object decodes");
             Stored { id, index, bytes }
@@ -1516,15 +1646,19 @@ fn given_a_primary_that_restarts_with_unproven_batches_when_it_leads_again_shoul
             send_until_committed(&mut sim, &client, index);
         }
         let last = settle_everywhere(&mut sim);
+        wait_for_checkpoints(&mut sim, namespace(), SENDS as u64);
+        assert!(
+            !proven(&stored_objects(&store)).contains_key(&last),
+            "the last batch already has a proof in the bucket, seed {seed:#x}"
+        );
 
         sim.replica_crash(PRIMARY);
         restart(&mut sim, PRIMARY, &store);
         confirm_proofs(&sim);
-        assert!(
-            with_partition(&sim, PRIMARY, |partition| partition
-                .fresh_proofs()
-                .is_none()),
-            "the restart lost the rows, seed {seed:#x}"
+        assert_eq!(
+            with_partition(&sim, PRIMARY, IggyPartition::simulated_checkpoint_op),
+            SENDS as u64,
+            "no send should replay to restore its proof, seed {seed:#x}"
         );
         assert_eq!(settle_everywhere(&mut sim), last, "seed {seed:#x}");
         let mut rebuilt = None;

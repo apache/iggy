@@ -72,11 +72,14 @@ const clientConfig = (server: Server): ClientConfig => ({
   heartbeatInterval: 0
 });
 
+/** Ends a child process that hangs. The start alone can take more than 10 s on a loaded machine. */
+const SCRIPT_LIMIT_MS = 60_000;
+
 /** Runs `script` as a module in a child process. The script exits with 0 when its assertions hold. */
 const assertScriptExits = (script: string): void => {
   const result = spawnSync(process.execPath,
     ['--import', '@swc-node/register/esm-register', '--input-type=module', '--eval', script],
-    { encoding: 'utf8', timeout: 10_000 });
+    { encoding: 'utf8', timeout: SCRIPT_LIMIT_MS });
   assert.equal(result.status, 0, result.stderr || String(result.error));
 };
 
@@ -276,7 +279,7 @@ describe('Client lifecycle events', () => {
       const socket = raw.getReadStream() as Socket;
       socket.once('close', () => order.push('close'));
       client.on('end', () => order.push('public end'));
-      raw.once('sessionReset', () => { throw failure; });
+      raw.once('session', () => { throw failure; });
       await assert.rejects(client.destroy(), (error) => error === failure);
       order.push('rejected');
       assert.deepEqual(order, ['close', 'public end', 'rejected']);
@@ -303,7 +306,7 @@ describe('Client lifecycle events', () => {
       socket.destroy = (error?: Error) => { setTimeout(() => destroySocket(error), 25); return socket; };
       socket.once('close', () => order.push('close'));
       client.on('end', () => order.push('public end'));
-      replacement.once('sessionReset', () => { throw failure; });
+      replacement.once('session', () => { throw failure; });
       await assert.rejects(client.destroy(), (error) => error === failure);
       order.push('rejected');
       assert.deepEqual(order, ['close', 'public end', 'rejected']);
@@ -723,7 +726,7 @@ describe('Client lifecycle events', () => {
       client.clientProvider = async () => { provided += 1; return replacement; };
       await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
       const socket = replacement.getReadStream() as Socket;
-      original.once('sessionReset', () => {
+      original.once('session', () => {
         reentrant = client.destroy();
         throw failure;
       });

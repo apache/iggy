@@ -41,6 +41,12 @@ pub const BATCH_HEADER_SIZE: usize = 256;
 /// Size of a message frame header inside the blob.
 pub const BATCH_MESSAGE_HEADER_SIZE: usize = 48;
 
+/// Byte offset of `base_offset` inside the batch header.
+pub const BATCH_BASE_OFFSET_OFFSET: usize = 8;
+
+/// Byte offset of `base_timestamp` inside the batch header.
+pub const BATCH_BASE_TIMESTAMP_OFFSET: usize = 16;
+
 /// Byte offset of `batch_checksum` inside the batch header.
 pub const BATCH_CHECKSUM_OFFSET: usize = 40;
 
@@ -987,6 +993,7 @@ fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::{BodyChecksum, HEADER_SIZE, Operation, prepare_body_checksum};
 
     fn frame(id: u128, offset_delta: u32, timestamp_delta: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; BATCH_MESSAGE_HEADER_SIZE];
@@ -1002,6 +1009,42 @@ mod tests {
 
     fn batch_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
         stamped_batch(&frames.concat(), u32::try_from(frames.len()).unwrap())
+    }
+
+    #[test]
+    fn given_a_prepare_when_chunked_should_bind_the_ordered_message_checksums() {
+        const CLIENT: u128 = 1;
+        let messages = [
+            frame(1, 0, 0, b"one"),
+            frame(2, 1, 1, b"the second message"),
+        ];
+        let batch = batch_bytes(&messages);
+        let mut bytes = vec![0; HEADER_SIZE];
+        bytes.extend_from_slice(&batch);
+        let size = u32::try_from(bytes.len()).unwrap();
+
+        let mut covered = batch[..BATCH_HEADER_SIZE].to_vec();
+        covered[BATCH_CHECKSUM_OFFSET..BATCH_CHECKSUM_OFFSET + size_of::<u64>()].fill(0);
+        for message in &messages {
+            covered.extend_from_slice(&message[..size_of::<u64>()]);
+        }
+        let expected = XxHash3_64::oneshot(&covered);
+        for chunk in 1..=batch.len() {
+            let mut checksum =
+                BodyChecksum::for_prepare(Operation::SendMessages, CLIENT, &bytes, size);
+            while checksum.take_chunk(chunk) {}
+            assert_eq!(checksum.finish(), expected, "chunk size {chunk}");
+        }
+
+        *bytes.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            prepare_body_checksum(Operation::SendMessages, CLIENT, &bytes, size),
+            u128::from(expected)
+        );
+        assert!(matches!(
+            decode_batch_slice(&bytes[HEADER_SIZE..]),
+            Err(WireError::InvalidMessageChecksum { .. })
+        ));
     }
 
     /// A batch of `blob` whose stored checksum matches its header, so that a

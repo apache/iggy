@@ -126,12 +126,38 @@ async def main():
 asyncio.run(main())
 ```
 
+## Batches and cleanup in the source build
+
+The source build adds `SendMessage.batch([b"first", "second"])`. It returns a list of messages that share one payload allocation and one origin timestamp. Keeping one message retains the whole allocation. A send captures the list when you call it and copies the selected payloads if you send only part of the batch. You can reuse the list before you await the result.
+
+Use `async with` or await `shutdown()` on a producer, consumer or geo consumer. Use `close()` for a partition reader. If you cancel the wait, cleanup continues. A second call waits for the same result, including any error. Background sends acknowledge queue acceptance. Shutdown waits for the workers to finish their write attempts, but a failed write can still be discarded.
+
+The coroutines from `reader()`, `consumer()`, `consumer_group()` and `geo_consumer_group()` start when awaited. If you cancel an open in progress, the SDK finishes it in the background and attempts to leave any group it joined for that call. A lost join reply can leave a member until the session ends.
+
+You can seek while another task waits for a message from `iter_messages()`. During `consume_messages()`, a seek raises `RuntimeError`. Callbacks must return an awaitable. A plain function runs on a worker thread, so set the shutdown event in the coroutine it returns or use an async callback. Under `CommitAfter.Processing`, a callback exception stops the run and reaches the caller. Other policies log it to `apache_iggy` and continue.
+
+```python
+import asyncio
+
+async def consume_one(consumer):
+    stop = asyncio.Event()
+
+    async def handle(message):
+        print(message.payload())
+        stop.set()
+
+    await consumer.consume_messages(handle, stop)
+```
+
+Fork before you start the SDK runtime or use the `spawn` or `forkserver` start method. Operations that need the runtime raise `RuntimeError` in a child forked after startup and on every thread after the SDK exit handler runs. The fork check covers calls only. Destroying inherited SDK objects can still block in a child.
+
 ## Beyond the basics
 
 - **Connection info** is available in the source build. Use `info = await client.get_connection_info()` to read `info.protocol` and `info.server_address`. On TCP, QUIC or WebSocket, the address can change from the bootstrap endpoint to the metadata leader. HTTP reports the API URL.
 - **Connected clients** are available in the source build. `await client.get_me()` returns this connection's `ClientInfoDetails`: its `client_id`, `user_id`, `address`, `transport` and joined `consumer_groups`. `get_clients()` lists the clients connected to the server node that answers, and `get_client(client_id)` returns one of them or `None`. Both need the `read_servers` or `manage_servers` permission. `get_me` needs only a login, on TCP, QUIC or WebSocket.
 - **TLS**: use `TcpConfig` with `tls_enabled` and `tls_ca_file`, or the TLS options in a [connection string](/docs/sdk/connection-strings). The certificate must match `tls_domain`, which defaults to the dialed host. The [getting-started example](https://github.com/apache/iggy/tree/server-0.10.0/examples/python/getting-started) shows the full setup.
-- **Consumer groups**: `await client.consumer_group(...)` returns an `IggyConsumer` that creates and joins the group by default and commits offsets according to the `commit` policy in `poll_options`, which defaults to manual commits. Groups require a binary transport. HTTP supports ordinary consumers only.
+- **Racks**: `TcpConfig(client_rack="eu-west-1a")`, the same keyword of `QuicConfig` and `WebSocketConfig`, or `client_rack=eu-west-1a` in a connection string names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). An empty or whitespace-only rack raises `ValueError` from a config, and `IggyError` from `IggyClient.from_connection_string`.
+- **Consumer groups**: `await client.consumer_group(...)` returns an `IggyConsumer` that creates and joins the group by default and commits offsets according to the `commit` policy in `poll_options`, which defaults to manual commits. Use `async with` or call `await consumer.shutdown()` before dropping it. When both the `async with` block and shutdown fail, `IggyConsumer` preserves the block exception and logs the shutdown error to `logging.getLogger("apache_iggy")`. Groups require a binary transport. HTTP supports ordinary consumers only.
 - **Geo topics**: `await client.geo_consumer_group(...)` is available in the source build. It returns an `IggyGeoConsumer`, see [Geo topics and their shadow topics](#geo-topics-and-their-shadow-topics).
 - **User headers**: `SendMessage(data, user_headers=...)` accepts a plain `dict` with `str`, `bytes`, `bool`, `int`, or `float` values. `HeaderKey`/`HeaderValue` give explicit control over the wire type. See the [message-headers examples](https://github.com/apache/iggy/tree/server-0.10.0/examples/python/message-headers).
 - **Topic options**: `create_topic(..., options=TopicOptions(...))` accepts typed options. `TopicOptions.raw` accepts extra keys as `dict[str, str]`, validated by the server. `client.describe_options("topic")` lists the keys a server accepts.
@@ -176,7 +202,7 @@ async with await client.geo_consumer_group(
 | `sources` | `GeoSources.Both` | Read the topic in this cluster, its shadow topics, or both |
 | `discovery_interval` | Five seconds | How often the consumer looks for shadow topics that appeared or went away |
 
-The other arguments are those of `consumer_group(...)` and apply to the consumer of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The consumer always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the one on the topic in this cluster. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones.
+The other arguments are those of `consumer_group(...)` and apply to the consumer of each topic. Each topic is an ordinary group of the same name, with its own offsets and its own partition assignment. The first read starts shadow discovery. The consumer always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the one on the topic in this cluster. `commit(checkpoint)` stores the checkpoint in the topic that yielded it. Order holds within one origin and partition only, and shadow messages arrive seconds after local ones.
 
 A `GeoReadError` of one topic names its origin and its stream. Both are `None` when the search for shadow topics fails. Pass its origin to `seek(origin, partition_id, start)` to move a stopped partition. When it reads the topic in this cluster, the call refuses a topic that is not a geo topic and a shadow stream. It always refuses an HTTP client. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 

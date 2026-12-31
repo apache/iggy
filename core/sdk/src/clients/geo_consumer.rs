@@ -420,9 +420,37 @@ impl IggyGeoConsumer {
     /// - The errors of a lookup of the stream or the topic, when the builder named either by
     ///   its numeric id: the consumer needs their names to find the shadow topics.
     pub async fn init(&mut self) -> Result<(), IggyError> {
+        self.init_until_listing().await?;
+        if matches!(self.phase, Phase::Listing) {
+            poll_fn(|cx| self.poll_first_search(cx)).await;
+            self.phase = Phase::Ready;
+            info!(
+                "Geo consumer: {} has been initialized. It reads {} topics, and {} more are joining.",
+                self.name,
+                self.logs.len(),
+                self.joining.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// Initializes as [`Self::init`] does, but starts shadow discovery on the first read.
+    /// A caller that has to hand the consumer to another task can then cancel the handoff
+    /// and shut down without joining or leaving any shadow group.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::init`].
+    pub async fn init_with_deferred_discovery(&mut self) -> Result<(), IggyError> {
+        self.init_until_listing().await?;
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    async fn init_until_listing(&mut self) -> Result<(), IggyError> {
         loop {
             match &mut self.phase {
-                Phase::Ready => return Ok(()),
+                Phase::Listing | Phase::Ready => return Ok(()),
                 Phase::Closing(_) | Phase::Closed => return Err(IggyError::InvalidConfiguration),
                 Phase::New => {
                     self.validate()?;
@@ -437,16 +465,6 @@ impl IggyGeoConsumer {
                     let started = starting.await;
                     self.phase = Phase::New;
                     self.adopt(started?);
-                }
-                Phase::Listing => {
-                    poll_fn(|cx| self.poll_first_search(cx)).await;
-                    self.phase = Phase::Ready;
-                    info!(
-                        "Geo consumer: {} has been initialized. It reads {} topics, and {} more are joining.",
-                        self.name,
-                        self.logs.len(),
-                        self.joining.len()
-                    );
                 }
             }
         }

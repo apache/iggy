@@ -1504,7 +1504,14 @@ async fn given_unloaded_offset_of_deleted_group_when_a_later_boot_loads_it_shoul
         .set(Some(kind.index()));
     let delete = delete_offset_request_with_ack(CLIENT_ID, 1, kind, unsynced_key, AckLevel::NoAck);
     partition
-        .apply_consumer_offset_no_ack(Box::new(*delete.header()), kind, unsynced_key, None, None)
+        .apply_consumer_offset_no_ack(
+            Box::new(*delete.header()),
+            kind,
+            unsynced_key,
+            None,
+            None,
+            None,
+        )
         .await;
     partition.consumer_offset_dir_sync_fault.set(None);
     assert!(!group_offsets.join(unsynced_key.to_string()).exists());

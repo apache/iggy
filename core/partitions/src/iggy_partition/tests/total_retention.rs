@@ -15,13 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, chain_records, confirm, evict};
+use super::eviction::{
+    KEEP_NOTHING, chain_records, confirm, evict, reboot, store_for_eviction,
+    tiered_partition_on_disk,
+};
+use super::retention::{CONSUMER_ID, seed_consumer_offset};
 use super::segment_chain::tiered_partition;
 use super::*;
 use crate::iggy_partition::retention_end;
 use crate::segment_chain::ChainRecord;
 use crate::{Segment, SegmentLocation, SegmentRemoval};
-use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
+use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, PollingStrategy};
 use std::time::Duration;
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
@@ -50,6 +54,7 @@ async fn partition_with_remote_segments() -> (tempfile::TempDir, IggyPartition<I
     let (directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     confirm(&mut partition, &SEALED_STARTS);
+    Box::pin(store_for_eviction(&mut partition, &SEALED_STARTS)).await;
     Box::pin(evict(&mut partition, u64::MAX, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [REMOTE, REMOTE, LOCAL]);
     (directory, partition)
@@ -75,13 +80,6 @@ fn starts(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
 
 fn sealed_size(partition: &IggyPartition<IggyMessageBus>, slot: usize) -> u64 {
     partition.log.segments()[slot].size.as_bytes_u64()
-}
-
-fn commit_consumer_offset(partition: &IggyPartition<IggyMessageBus>, offset: u64) {
-    partition.consumer_offsets.borrow_mut().insert(
-        7,
-        ConsumerOffset::new(ConsumerKind::Consumer, 7, offset, String::new()),
-    );
 }
 
 fn file(directory: &Path, start_offset: u64, extension: &str) -> PathBuf {
@@ -184,6 +182,7 @@ async fn given_a_remote_and_a_local_segment_when_the_primary_decides_by_size_sho
     let (_directory, mut partition) =
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     confirm(&mut partition, &SEALED_STARTS);
+    Box::pin(store_for_eviction(&mut partition, &SEALED_STARTS)).await;
     Box::pin(evict(&mut partition, SEALED[0].1, KEEP_NOTHING)).await;
     assert_eq!(locations(&partition), [REMOTE, LOCAL, LOCAL]);
     let now = IggyTimestamp::now();
@@ -202,10 +201,16 @@ async fn given_a_committed_consumer_offset_when_the_primary_decides_should_stop_
     let (_directory, partition) = Box::pin(partition_with_remote_segments()).await;
     let decide = || partition.total_retention_end(an_hour_from_now(), one_second(), Some(0));
 
-    commit_consumer_offset(&partition, SEALED[1].1 - 1);
+    seed_consumer_offset(&partition, CONSUMER_ID, SEALED[1].1 - 1);
     assert_eq!(decide(), Some(SEALED[0].1));
 
-    commit_consumer_offset(&partition, SEALED[0].1 - 1);
+    let group = ConsumerKind::ConsumerGroup;
+    partition.seed_recovered_consumer_offset(group, CONSUMER_ID, 0, 0);
+    partition.apply_local_poll_offset(group, CONSUMER_ID, SEALED[1].1);
+    assert_eq!(decide(), None);
+    partition.forget_recovered_consumer_offset(group, CONSUMER_ID);
+
+    seed_consumer_offset(&partition, CONSUMER_ID, SEALED[0].1 - 1);
     assert_eq!(decide(), None);
 }
 
@@ -312,6 +317,101 @@ async fn given_a_remote_segment_when_a_truncation_is_enforced_should_record_the_
     );
 }
 
+/// A failed unlink, or a power loss before the unlink reached the disk,
+/// leaves the files of a removed segment behind the trim point that the
+/// chain records, and boot loads them as a live segment.
+#[compio::test]
+async fn given_a_removed_segment_whose_files_came_back_when_the_partition_boots_should_poll_past_the_trim_point()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let (first_start, first_end) = SEALED[0];
+    let leftovers = ["log", "index"].map(|extension| {
+        let path = file(&directory, first_start, extension);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    Box::pin(partition.remove_sealed_segments_up_to(first_end)).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(partition.chain_trim_point(), Some(first_end));
+    drop(partition);
+    for (path, bytes) in &leftovers {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    let mut rebooted = Box::pin(reboot(&config)).await;
+    assert_eq!(starts(&rebooted)[0], first_start);
+    assert_eq!(rebooted.chain_trim_point(), Some(first_end));
+    let last_offset = RECEIVER_OPS - 1;
+    rebooted.offset.store(last_offset, Ordering::Release);
+    rebooted.dirty_offset.store(last_offset, Ordering::Relaxed);
+    rebooted.set_offset_space_used(true);
+    // A consumer that stored an offset in the trimmed range to rewind.
+    seed_consumer_offset(&rebooted, CONSUMER_ID, first_start);
+
+    for strategy in [
+        PollingStrategy::offset(first_start),
+        PollingStrategy::first(),
+        PollingStrategy::next(),
+        PollingStrategy::timestamp(IggyTimestamp::from(0)),
+    ] {
+        let args = PollingArgs::new(strategy, 1, false);
+        let result = rebooted
+            .build_poll_plan(PollingConsumer::Consumer(7, 0), &args, false)
+            .execute()
+            .await;
+        assert_eq!(result.read_error, None, "{strategy}");
+        assert_eq!(
+            result.last_matching_offset,
+            Some(first_end + 1),
+            "{strategy} read an offset that the trim removed"
+        );
+    }
+}
+
+/// A poll for one message from a timestamp below the leftovers of two
+/// removed segments.
+#[compio::test]
+async fn given_two_removed_segments_whose_files_came_back_when_polling_by_timestamp_should_reach_past_the_trim_point()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = PathBuf::from(config.get_partition_path(1, 1, 0));
+    let leftovers: Vec<(PathBuf, Vec<u8>)> = SEALED_STARTS
+        .iter()
+        .flat_map(|start| ["log", "index"].map(|extension| file(&directory, *start, extension)))
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let trimmed_end = SEALED[1].1;
+    Box::pin(partition.remove_sealed_segments_up_to(trimmed_end)).await;
+    Box::pin(settle_partition_io(&mut partition, &repair_config())).await;
+    assert_eq!(partition.chain_trim_point(), Some(trimmed_end));
+    drop(partition);
+    for (path, bytes) in &leftovers {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    let mut rebooted = Box::pin(reboot(&config)).await;
+    assert_eq!(starts(&rebooted)[..2], SEALED_STARTS);
+    let last_offset = RECEIVER_OPS - 1;
+    rebooted.offset.store(last_offset, Ordering::Release);
+    rebooted.dirty_offset.store(last_offset, Ordering::Relaxed);
+    rebooted.set_offset_space_used(true);
+    seed_consumer_offset(&rebooted, CONSUMER_ID, SEALED[0].0);
+
+    let args = PollingArgs::new(PollingStrategy::timestamp(IggyTimestamp::from(0)), 1, false);
+    let result = rebooted
+        .build_poll_plan(PollingConsumer::Consumer(7, 0), &args, false)
+        .execute()
+        .await;
+    assert_eq!(result.read_error, None);
+    assert_eq!(result.last_matching_offset, Some(trimmed_end + 1));
+}
+
 #[compio::test]
 async fn given_expired_remote_segments_when_no_truncation_is_committed_should_keep_them() {
     let (directory, mut partition) = Box::pin(partition_with_remote_segments()).await;
@@ -390,9 +490,9 @@ async fn given_a_link_position_when_the_primary_decides_should_hold_retention_un
     // The lowest of two holders holds, and a consumer below both holds more.
     partition.seed_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1, 1, 1);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), Some(SEALED[0].1));
-    commit_consumer_offset(&partition, 0);
+    seed_consumer_offset(&partition, CONSUMER_ID, 0);
     assert_eq!(decide(&[LINK_GROUP, LINK_GROUP + 1]), None);
-    partition.consumer_offsets.borrow_mut().clear();
+    partition.forget_recovered_consumer_offset(ConsumerKind::Consumer, CONSUMER_ID);
 
     // Deleting the group of a holder deletes its offset, which releases it.
     partition.forget_recovered_consumer_offset(ConsumerKind::ExternalGroup, LINK_GROUP + 1);

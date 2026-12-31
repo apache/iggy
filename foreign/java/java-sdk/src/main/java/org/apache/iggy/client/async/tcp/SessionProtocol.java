@@ -72,7 +72,7 @@ final class SessionProtocol {
                                         : new IggyNotConnectedException("Session changed during protocol negotiation"));
                     } else {
                         version = protocol;
-                        AsyncTcpConnection.completeWithResponse(result, response, null);
+                        TcpConnectionSupport.completeWithResponse(result, response, null);
                     }
                 });
             } catch (RuntimeException error) {

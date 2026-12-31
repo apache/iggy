@@ -16,9 +16,9 @@
 // under the License.
 
 use super::{
-    ConsumerOffsetAction, ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep,
-    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body,
-    keyed_by_group, upsert_committed_offset,
+    ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep, PendingConsumerOffsetCommit,
+    PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body, keyed_by_group,
+    upsert_committed_offset,
 };
 use crate::PollingConsumer;
 use crate::consumer_offset_capacity::{ConsumerOffsetCapacity, ConsumerOffsetCapacityError};
@@ -236,6 +236,45 @@ where
             .map(|state| state.committed_offset)
     }
 
+    /// Whether an external group whose id is `first_group_id` or higher
+    /// stored an offset here, or has a store of one on its way to commit.
+    #[must_use]
+    pub fn stores_external_group_from(&self, first_group_id: u64) -> bool {
+        self.durable_consumer_offsets
+            .with_entries(ConsumerKind::ExternalGroup, |entries| {
+                entries.keys().any(|&id| u64::from(id) >= first_group_id)
+            })
+            || self.consumer_offset_op_in_flight(|kind, consumer_id| {
+                kind == ConsumerKind::ExternalGroup && u64::from(consumer_id) >= first_group_id
+            })
+    }
+
+    /// Whether a store or a delete of an offset that `names` matches is
+    /// staged for its commit, waits in the `no_ack` FIFO or is queued as a
+    /// request.
+    pub(super) fn consumer_offset_op_in_flight(
+        &self,
+        names: impl Fn(ConsumerKind, u32) -> bool,
+    ) -> bool {
+        self.pending_consumer_offset_commits
+            .values()
+            .any(|pending| names(pending.kind, pending.consumer_id))
+            || self
+                .no_ack
+                .iter()
+                .any(|pending| names(pending.pending.kind, pending.pending.consumer_id))
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline.pending_requests().any(|entry| {
+                    let operation = entry.message.header().operation;
+                    matches!(
+                        operation,
+                        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+                    ) && Self::parse_consumer_offset_request(operation, &entry.message)
+                        .is_ok_and(|(kind, consumer_id, _, _)| names(kind, consumer_id))
+                })
+            })
+    }
+
     /// Cooperative-rebalance classification: a group's `(last_polled, committed)`
     /// offsets on this partition, so the join enrichment can tell an in-flight
     /// partition (committed < last-polled) from a never-polled/drained one.
@@ -253,13 +292,16 @@ where
         (last_polled, committed)
     }
 
-    /// The FIFO owns capacity and replies until the local mutation's barrier settles.
+    /// The FIFO owns capacity and replies until the local mutation's barrier
+    /// settles. `link_revision` is the revision that a link's store names
+    /// after its body.
     pub(super) async fn apply_consumer_offset_no_ack(
         &mut self,
         request_header: Box<RoutedRequestHeader>,
         kind: ConsumerKind,
         consumer_id: u32,
         offset: Option<u64>,
+        link_revision: Option<u64>,
         waiter: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
         let admission = self.reserve_no_ack(kind, consumer_id);
@@ -277,7 +319,11 @@ where
                 return;
             }
         };
-        let pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
+        let mut pending = PendingConsumerOffsetCommit::explicit(kind, consumer_id, offset);
+        if kind == ConsumerKind::ExternalGroup {
+            pending.owner_generation = request_header.owner_generation;
+            pending.link_revision = link_revision;
+        }
         self.no_ack.push_back(PendingNoAck {
             request_header,
             pending,
@@ -321,7 +367,9 @@ where
                 NoAckStep::Pending => return,
                 NoAckStep::Ready => match self.capture_no_ack_phase() {
                     Ok(job) => {
-                        let result = job.execute().await;
+                        let result = job
+                            .execute_with_storage(&self.storage(), self.consensus().message_bus())
+                            .await;
                         self.accept_no_ack_phase(result);
                     }
                     Err(error) => self.fail_no_ack(error, false),
@@ -380,7 +428,7 @@ where
                     tracked,
                     self.durable_consumer_offsets.emptied_at(),
                 );
-                if let ConsumerOffsetAction::Ready(effect) = plan.action {
+                if let Some(effect) = plan.ready_effect() {
                     self.publish_no_ack_effect(effect);
                 } else {
                     self.no_ack.front_mut().expect("no_ack head exists").phase =
@@ -677,7 +725,9 @@ where
         kind: ConsumerKind,
         consumer_id: u32,
     ) -> Result<(), IggyError> {
-        if self.durable_consumer_offsets.contains(kind, consumer_id) {
+        if self.durable_consumer_offsets.contains(kind, consumer_id)
+            || self.has_adopted_position_offset(kind, consumer_id)
+        {
             return Ok(());
         }
         // A local-only cursor is not a replicated key. Older replicas reject
@@ -779,6 +829,7 @@ where
             self.pending_history_transition.set(None);
             self.discard_queued_auto_commits();
             self.mark_consumer_group_offsets_dirty();
+            self.forget_uncommitted_offsets();
         } else if truncated {
             // A dropped install or history transition never publishes, so a
             // latch on it refuses later admissions. A truncation follows a view
@@ -786,6 +837,7 @@ where
             // alone re-arms either latch.
             self.pending_owner_install.set(None);
             self.pending_history_transition.set(None);
+            self.forget_uncommitted_offsets();
         }
 
         let from_op = self.consensus.commit_min().saturating_add(1);
@@ -958,5 +1010,62 @@ where
                  poll restarts from offset 0"
             );
         }
+    }
+
+    /// The offset that the live `offset` of `id` stands for: itself once the
+    /// partition has resynchronized with its view, and otherwise the value
+    /// that [`Self::forget_uncommitted_offsets`] will leave.
+    pub(crate) fn settled_offset(&self, kind: ConsumerKind, id: u32, offset: u64) -> Option<u64> {
+        if self.observed_view == self.consensus.view() && !self.truncated_since_scan.get() {
+            return Some(offset);
+        }
+        self.committed_offset_cap(kind, id, offset)
+    }
+
+    /// Lower each live offset to its committed value, and drop one that has
+    /// none. An auto-commit poll moves a live offset before its commit
+    /// replicates, a view change or a truncation can drop that commit, and a
+    /// later commit applies as a max, so the dropped value would outlive it.
+    fn forget_uncommitted_offsets(&self) {
+        self.forget_uncommitted_offset_keys(
+            &self.consumer_offsets,
+            ConsumerKind::Consumer,
+            |key| u32::try_from(*key).ok(),
+        );
+        self.forget_uncommitted_offset_keys(
+            &self.consumer_group_offsets,
+            ConsumerKind::ConsumerGroup,
+            |key| u32::try_from(key.0).ok(),
+        );
+    }
+
+    fn forget_uncommitted_offset_keys<K: Ord>(
+        &self,
+        offsets: &RefCell<BTreeMap<K, ConsumerOffset>>,
+        kind: ConsumerKind,
+        consumer_id: impl Fn(&K) -> Option<u32>,
+    ) {
+        let capacity = self.consumer_offset_capacity_for(kind);
+        offsets.borrow_mut().retain(|key, offset| {
+            let Some(id) = consumer_id(key) else {
+                return true;
+            };
+            if let Some(committed) =
+                self.committed_offset_cap(kind, id, offset.offset.load(Ordering::Relaxed))
+            {
+                offset.offset.store(committed, Ordering::Relaxed);
+                true
+            } else {
+                capacity.forget_inactive_provisional(id);
+                false
+            }
+        });
+    }
+
+    /// `offset` capped at the committed offset of `id`, or `None` when `id`
+    /// has none.
+    fn committed_offset_cap(&self, kind: ConsumerKind, id: u32, offset: u64) -> Option<u64> {
+        self.committed_offset(kind, id)
+            .map(|committed| offset.min(committed))
     }
 }

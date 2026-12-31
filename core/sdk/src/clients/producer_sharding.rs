@@ -15,14 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::future::pending;
 use std::hash::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use iggy_common::{BinaryOperationLineage, SendTransforms, binary_operation_lineage};
 use iggy_common::{Identifier, IggyByteSize, IggyError, IggyMessage, Partitioning, Sizeable};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error};
 
@@ -148,6 +150,9 @@ impl Sizeable for ShardMessage {
 pub(crate) struct Destination {
     pub(crate) stream: Arc<Identifier>,
     pub(crate) topic: Arc<Identifier>,
+    /// Distinguishes a detached topic order from an earlier shared order that still holds
+    /// batches under the same spelling.
+    pub(crate) generation: u64,
 }
 
 impl Destination {
@@ -157,7 +162,31 @@ impl Destination {
         Self {
             stream: with_length(stream),
             topic: with_length(topic),
+            generation: 0,
         }
+    }
+}
+
+/// Batches of one spelling share this handle. Other spellings share only the ordering key, so a
+/// rename can wait for just the batches that used the old name.
+#[derive(Debug)]
+pub(crate) struct BatchOrder {
+    pub(crate) key: Arc<Destination>,
+    drained: OnceLock<watch::Sender<()>>,
+}
+
+impl BatchOrder {
+    pub(crate) const fn new(key: Arc<Destination>) -> Self {
+        Self {
+            key,
+            drained: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn drained(&self) -> watch::Receiver<()> {
+        self.drained
+            .get_or_init(|| watch::Sender::new(()))
+            .subscribe()
     }
 }
 
@@ -180,9 +209,8 @@ fn with_length(identifier: Arc<Identifier>) -> Arc<Identifier> {
 pub struct ShardMessageWithPermit {
     /// Routed send and destination metadata.
     pub inner: ShardMessage,
-    /// The topic whose batches this one keeps its order with. Batches that name one topic by
-    /// number and by name share it.
-    topic_order: Arc<Destination>,
+    /// Keeps this spelling active until the worker finishes the batch.
+    topic_order: Arc<BatchOrder>,
     /// What an earlier write did to the messages, `None` before the first.
     transforms: Option<SendTransforms>,
     /// How many writes of the batch found their partition gone.
@@ -208,12 +236,12 @@ impl ShardMessageWithPermit {
             Arc::clone(&msg.stream),
             Arc::clone(&msg.topic),
         ));
-        Self::in_order_of(topic_order, msg, bytes_permit)
+        Self::in_order_of(Arc::new(BatchOrder::new(topic_order)), msg, bytes_permit)
     }
 
     /// [`Self::new`] for a batch that keeps its order with the batches of `topic_order`.
     pub(crate) fn in_order_of(
-        topic_order: Arc<Destination>,
+        topic_order: Arc<BatchOrder>,
         msg: ShardMessage,
         bytes_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
@@ -235,6 +263,7 @@ impl ShardMessageWithPermit {
     fn shares_request_with(&self, next: &Self) -> bool {
         self.lineage == next.lineage
             && self.transforms == next.transforms
+            && self.topic_order.key == next.topic_order.key
             && Shard::same_destination(&self.inner, &next.inner)
     }
 
@@ -304,8 +333,9 @@ impl ShardMessageWithPermit {
 ///   so later sends fail with [`IggyError::ProducerClosed`], drains what is still
 ///   queued, flushes once, waits for every write, then ends the loop. A send that races the
 ///   stop signal can be queued after that drain and is lost without an error.
-///   Dropping the [`ProducerDispatcher`] instead of shutting it down provides no completion
-///   guarantee and can lose buffered messages.
+///   Dropping the [`ProducerDispatcher`] instead of awaiting shutdown still flushes what the
+///   shard already buffered before the worker stops, without waiting for those writes in the
+///   caller.
 ///
 /// [`ProducerDispatcher`]: crate::clients::producer_dispatcher::ProducerDispatcher
 pub struct Shard {
@@ -337,6 +367,16 @@ impl Shard {
 
         let closed_clone = closed.clone();
         let handle = tokio::spawn(async move {
+            let deadlines = core.write_deadline_updates();
+            let mut ending = pin!(async move {
+                if let Some(mut updates) = deadlines
+                    && updates.wait_for(Option::is_some).await.is_ok()
+                {
+                    return;
+                }
+                pending::<()>().await;
+            });
+            let mut draining = false;
             let mut lanes = PartitionLanes::new(
                 core,
                 slots_permit,
@@ -367,7 +407,7 @@ impl Shard {
                             let exceed_batch_len = config.batch_length != 0 && buffer.len() >= config.batch_length;
                             let exceed_batch_size = config.batch_size != 0 && buffer_bytes >= config.batch_size;
 
-                            if exceed_batch_len || exceed_batch_size {
+                            if draining || exceed_batch_len || exceed_batch_size {
                                 debug!(
                                     exceed_batch_len,
                                     exceed_batch_size,
@@ -380,9 +420,15 @@ impl Shard {
                                 buffer_bytes = 0;
                             }
                         } else {
+                            lanes.route(Self::merge_batches(&mut buffer));
                             lanes.finish().await;
                             break;
                         }
+                    }
+                    () = &mut ending, if !draining => {
+                        draining = true;
+                        lanes.route(Self::merge_batches(&mut buffer));
+                        buffer_bytes = 0;
                     }
                     () = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
                         lanes.route(Self::merge_batches(&mut buffer));
@@ -487,6 +533,16 @@ mod tests {
             .await
             .unwrap();
         ShardMessageWithPermit::new(message, Some(permit))
+    }
+
+    #[tokio::test]
+    async fn given_adjacent_batches_when_the_topic_order_changes_should_keep_both_batches() {
+        let budget = Arc::new(Semaphore::new(10_000));
+        let first = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
+        let mut next = charged_batch(&budget, dummy_identifier(), dummy_identifier(), 10).await;
+        Arc::make_mut(&mut Arc::get_mut(&mut next.topic_order).unwrap().key).generation = 1;
+        let batches = Shard::merge_batches(&mut vec![first, next]);
+        assert_eq!(batches.len(), 2);
     }
 
     #[tokio::test]
@@ -907,5 +963,58 @@ mod tests {
 
         let result = shard.send(wrapped).await;
         assert!(matches!(result, Err(IggyError::BackgroundSendError)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_buffered_message_when_stop_and_sender_drop_together_should_write_it() {
+        for round in 0..32 {
+            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let writes_seen = Arc::clone(&writes);
+            let mut mock = MockProducerCoreBackend::sequential();
+            mock.expect_send_internal().returning(move |_, _, _, _| {
+                writes_seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(no_confirmations()) })
+            });
+
+            let config = Arc::new(
+                BackgroundConfig::builder()
+                    .batch_length(10)
+                    .batch_size(0)
+                    .linger_time(IggyDuration::new_from_secs(60))
+                    .build(),
+            );
+            let (stop_tx, stop_rx) = broadcast::channel(1);
+            let shard = Shard::new(
+                Arc::new(mock),
+                config,
+                Arc::new(Semaphore::new(100)),
+                flume::unbounded().0,
+                stop_rx,
+            );
+            let message = ShardMessage {
+                stream: dummy_identifier(),
+                topic: dummy_identifier(),
+                messages: vec![dummy_message(1)],
+                partitioning: None,
+            };
+            shard
+                .send(ShardMessageWithPermit::new(message, None))
+                .await
+                .unwrap();
+            // Let the worker move the message into its linger buffer before closing both channels.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+
+            stop_tx.send(()).unwrap();
+            let Shard { tx, handle, .. } = shard;
+            drop(tx);
+            handle.await.unwrap();
+
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                1,
+                "round {round} dropped buffered messages when the sender closed alongside stop"
+            );
+        }
     }
 }

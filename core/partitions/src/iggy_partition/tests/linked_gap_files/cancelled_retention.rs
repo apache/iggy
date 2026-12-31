@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::super::eviction::tiered_partition_on_disk;
 use super::*;
 use crate::IggyPartitions;
 use futures::channel::oneshot;
@@ -155,6 +156,61 @@ async fn given_a_cancelled_inline_trim_settlement_when_install_reuses_its_name_s
 }
 
 #[compio::test]
+async fn given_retirement_during_a_trim_retry_when_rotating_should_refuse_to_plant_the_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    partition.io_notifier.borrow_mut().take();
+    drop(partition.capture_segment_removal().unwrap());
+    assert!(partition.retention_trim_pending());
+    assert!(!partition.inline_retention_io_pending());
+
+    let next_start = partition.log.active_segment().end_offset + 1;
+    let next_log = config.get_messages_path(1, 1, 0, next_start);
+    let teardown = partition.teardown_handle();
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let (started, release, finished) = crate::io::test_file_op::hold(log, 0);
+    let mut rotate = Box::pin(partition.rotate_segment(&config));
+    assert!(matches!(
+        futures::future::select(started, rotate.as_mut()).await,
+        futures::future::Either::Left((Ok(()), _))
+    ));
+    teardown.retire();
+    release.send(()).unwrap();
+    assert!(matches!(rotate.await, Err(IggyError::TransientNotAccepted)));
+    finished.await.unwrap();
+    assert!(partition.retention_trim_pending());
+    assert!(!Path::new(&next_log).exists());
+}
+
+async fn assert_fenced_install(
+    receiver: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    offer: &crate::state_transfer::PartitionStateTransferOffer,
+) {
+    let bytes = offered_segment_bytes(offer);
+    let staged = Box::pin(stage_held_unlink_offer(receiver, offer, &bytes)).await;
+    let chain = offer.chain.as_ref().map(|chain| chain.1.as_slice());
+    let queued = receiver.queue_state_transfer_install_with_chain(
+        offer.commit_op,
+        staged.clone(),
+        &offer.offsets.1,
+        chain,
+        0,
+    );
+    assert!(matches!(queued, Err(PartitionInstallError::SwapIo { .. })));
+    let inline = Box::pin(receiver.install_state_transfer_with_chain(
+        config,
+        offer.commit_op,
+        staged,
+        &offer.offsets.1,
+        chain,
+    ))
+    .await;
+    assert!(matches!(inline, Err(PartitionInstallError::SwapIo { .. })));
+    assert!(receiver.fatal().is_some());
+}
+
+#[compio::test]
 async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_history() {
     let batches = [origin_batch(0, 3), origin_batch(40, 2)];
     let origin_root = tempfile::tempdir().unwrap();
@@ -168,7 +224,7 @@ async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_hist
     for accept_failure in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let (config, mut receiver) = Box::pin(linked_primary_on_disk(root.path())).await;
-        Box::pin(receiver.open_segment_chain(super::super::segment_chain::PREFIX))
+        Box::pin(receiver.open_segment_chain(super::segment_chain::PREFIX))
             .await
             .unwrap();
         Box::pin(commit_linked(&mut receiver, &config, &batches)).await;
@@ -180,7 +236,7 @@ async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_hist
         let log = config.get_messages_path(1, 1, 0, 0);
         let original = std::fs::read(&log).unwrap();
         let job = receiver.capture_segment_removal().unwrap();
-        let result = job.execute().await;
+        let result = job.execute(&receiver.storage()).await;
         assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
         std::fs::remove_dir(&chain).unwrap();
         std::fs::rename(saved_chain, &chain).unwrap();
@@ -188,11 +244,8 @@ async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_hist
         if accept_failure {
             assert!(receiver.accept_segment_removal(result).is_err());
             assert!(receiver.fatal().is_some());
-            let result = Box::pin(queued_install(&mut receiver, &[(&offer, 0)], &offer)).await;
-            assert!(matches!(
-                result,
-                Err(crate::state_transfer::PartitionInstallError::SwapIo { .. })
-            ));
+            Box::pin(assert_fenced_install(&mut receiver, &config, &offer)).await;
+            assert!(receiver.capture_segment_removal().is_none());
             assert!(receiver.retention_trim_pending());
             assert_eq!(std::fs::read(&log).unwrap(), original);
             drop(receiver);
@@ -208,8 +261,59 @@ async fn given_a_failed_chain_trim_when_installing_should_preserve_a_fenced_hist
             assert_eq!(segment_bounds(&receiver), [(40, 41, false)]);
             assert_eq!(receiver.pending_retention_start(), None);
             assert!(!Path::new(&log).exists());
+            // A later flush fault at the same commit also closes both install entries.
+            receiver.fence_flush_failure();
+            Box::pin(assert_fenced_install(&mut receiver, &config, &offer)).await;
             drop(receiver);
             assert_eq!(Box::pin(recovered_bounds(&config)).await, [(40, 41)]);
         }
     }
+}
+
+#[compio::test]
+async fn given_an_install_queued_behind_a_failing_trim_should_refuse_before_swap() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut receiver) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let directory = config.get_partition_path(1, 1, 0);
+    set_offset_dirs_under(&mut receiver, Path::new(&directory));
+    let offer = Box::pin(serve_offer(&mut receiver)).await;
+    let bytes = offered_segment_bytes(&offer);
+    let staged = Box::pin(stage_held_unlink_offer(&mut receiver, &offer, &bytes)).await;
+    let log = config.get_messages_path(1, 1, 0, 0);
+    let original = std::fs::read(&log).unwrap();
+
+    Box::pin(receiver.remove_sealed_segments_up_to(1)).await;
+    let PartitionIoStep::Ready(plan) = Box::pin(receiver.resume_io(&config)).await else {
+        panic!("expected the retention job");
+    };
+    let captured = receiver.capture_io(plan, &config).unwrap().unwrap();
+    receiver
+        .queue_state_transfer_install_with_chain(
+            offer.commit_op,
+            staged,
+            &offer.offsets.1,
+            offer.chain.as_ref().map(|chain| chain.1.as_slice()),
+            0,
+        )
+        .unwrap();
+
+    let chain = crate::segment_chain::chain_path(&directory);
+    let saved = root.path().join("saved-chain");
+    std::fs::rename(&chain, &saved).unwrap();
+    let result = Box::pin(captured.job.execute()).await;
+    assert!(matches!(
+        result,
+        crate::PartitionIoResult::Retention(crate::io::RetentionIoResult::TrimFailed)
+    ));
+    std::fs::rename(saved, chain).unwrap();
+    assert!(receiver.accept_io(captured.identity, result).is_err());
+
+    let outcome = Box::pin(finish_install_io(&mut receiver)).await;
+    assert!(
+        matches!(outcome, Err(PartitionInstallError::SwapIo { .. })),
+        "{outcome:?}"
+    );
+    assert!(receiver.fatal().is_some());
+    assert!(receiver.retention_trim_pending());
+    assert_eq!(std::fs::read(log).unwrap(), original);
 }

@@ -48,8 +48,8 @@ pub struct PartitionBatch {
 pub enum PartitionSendError {
     /// The batch failed for good. An [`IggyError::ProducerSendFailed`] holds its messages.
     Failed(IggyError),
-    /// The partition does not exist, so nothing of the batch was written, and another partition
-    /// of the topic can take it. The worker asks
+    /// The partition is missing or its history changed. The refusal proves the batch was
+    /// unwritten. The worker asks
     /// [`ProducerCoreBackend::retarget_partition`](super::ProducerCoreBackend::retarget_partition)
     /// for that one and keeps the order of the batches that wait for it.
     Missing {
@@ -213,6 +213,30 @@ impl ProducerCore {
             .map_err(|error| self.make_failed_error(error, Vec::new(), 0, Vec::new()))
     }
 
+    /// See [`ProducerCoreBackend::preferred_partitions`](super::ProducerCoreBackend::preferred_partitions).
+    pub(super) async fn preferred_send_partitions(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions_count: u32,
+    ) -> Arc<[u32]> {
+        let preferred = async {
+            crate::clients::with_client!(self, client => {
+                Ok::<_, IggyError>(
+                    client
+                        .preferred_send_partitions(stream, topic, partitions_count)
+                        .await,
+                )
+            })
+        };
+        // A client that is not free in time picks as one without a rack would.
+        preferred
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Arc::from([]))
+    }
+
     /// [`Self::counted_target`], asked again after each refusal until the write retries end.
     async fn settled_target(
         &self,
@@ -301,6 +325,15 @@ impl ProducerCore {
             .join(&key, || count_lookup(self.client.clone(), key.clone()));
         let count = lookup.clone().await;
         self.count_lookups.forget(&key, &lookup);
+        if matches!(
+            count,
+            Err(IggyError::StreamIdNotFound(..)
+                | IggyError::StreamNameNotFound(..)
+                | IggyError::TopicIdNotFound(..)
+                | IggyError::TopicNameNotFound(..))
+        ) {
+            self.topic_orders.invalidate(stream, topic);
+        }
         count
     }
 }

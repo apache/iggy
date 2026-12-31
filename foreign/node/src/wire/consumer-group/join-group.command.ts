@@ -24,7 +24,7 @@ import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 
 /** Parameters for the join consumer group command. */
-export type JoinGroup = TargetGroup;
+export type JoinGroup = TargetGroup & { signal?: AbortSignal };
 
 /**
  * Join consumer group command definition.
@@ -44,4 +44,4 @@ export const JOIN_GROUP = {
 /**
  * Executable join consumer group command function.
  */
-export const joinGroup = wrapCommand<JoinGroup, boolean>(JOIN_GROUP);
+export const joinGroup = wrapCommand<JoinGroup, boolean>(JOIN_GROUP, ({ signal }) => ({ signal }));
