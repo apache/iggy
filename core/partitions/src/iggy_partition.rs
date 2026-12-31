@@ -326,6 +326,9 @@ where
     pending_retry_checkpoint: Option<u64>,
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
+    /// How far the WAL certificate restores the views of consensus, set from
+    /// the superblock record that boot attached.
+    wal_view_bound: persistence_state::WalViewBound,
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,

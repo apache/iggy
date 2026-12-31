@@ -18,9 +18,10 @@
 use super::recovery::{refuse_retired_durability, refuse_unreadable_topics};
 use super::topology::TcpTopology;
 use crate::partition_helpers::{
-    GroupPlacement, StorageDates, committed_checkpoint_frontier, decode_partition_superblock,
-    history_record_pending, keeps_chain, partition_initialization_path, partition_retirement_fence,
-    prepare_history_missing, read_anchors, recovered_peer_end, validate_recorded_group,
+    GroupPlacement, ResolvedGroup, StorageDates, committed_checkpoint_frontier,
+    decode_partition_superblock, history_record_pending, keeps_chain,
+    partition_initialization_path, partition_retirement_fence, prepare_history_missing,
+    read_anchors, recovered_peer_end, validate_recorded_group,
 };
 use crate::server_error::{
     PartitionCopy, PartitionRefusal, PartitionRefusals, RefusalReason, ServerError,
@@ -105,6 +106,43 @@ enum Verdict {
     Deferred(&'static str),
     Fenced,
     Unmaterialized,
+}
+
+/// The superblock of a copy, and the group that boot resolves for it from
+/// that record and committed metadata.
+struct RecordedGroup {
+    state: Option<VsrState>,
+    resolved: ResolvedGroup,
+}
+
+impl RecordedGroup {
+    /// The log view that the WAL in `persistence` must certify. With a
+    /// durable view of the group that boot restores, that is the log view
+    /// boot restores the copy at. Without one, boot takes the log view from
+    /// the WAL, but only up to the view that it starts the copy in, and
+    /// `created_view` is only the lowest log view this check accepts. A
+    /// record of an earlier epoch whose adopted log ends above the WAL
+    /// leaves the copy no log view at boot, so any certificate passes.
+    fn required_log_view(
+        &self,
+        placement: &GroupPlacement,
+        persistence: &PartitionPersistence<ReadOnlyStorage>,
+        created_view: u32,
+    ) -> u32 {
+        let (_, durable_view) =
+            placement.restored_group(self.resolved.clone(), persistence, self.state.as_ref());
+        match durable_view {
+            Some((_, log_view)) => log_view,
+            None if self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.adopted_log_ends_above(persistence.head())) =>
+            {
+                0
+            }
+            None => created_view,
+        }
+    }
 }
 
 struct LocatedCopy {
@@ -313,7 +351,7 @@ impl Preflight<'_> {
             ControlFlow::Break(verdict) => return Ok(verdict),
             ControlFlow::Continue(located) => located,
         };
-        let state = self.superblock(&located.effective, copy, placement).await?;
+        let recorded = self.superblock(&located.effective, copy, placement).await?;
         if initialized && keeps_chain(copy.runtime.topic) {
             let entries = located
                 .storage
@@ -346,20 +384,13 @@ impl Preflight<'_> {
         .await
         .map_err(RefusalReason::MaterializationRecord)?;
         let (wal, segments) = self
-            .inspect_wal_and_segments(
-                copy,
-                &located,
-                machines,
-                placement.replica_count(),
-                state.as_ref(),
-                missing,
-            )
+            .inspect_wal_and_segments(copy, &located, machines, placement, &recorded, missing)
             .await?;
         let verdict = self
             .inspect_files(
                 copy,
                 &located,
-                state.as_ref(),
+                recorded.state.as_ref(),
                 &wal,
                 segments,
                 initialized,
@@ -505,10 +536,12 @@ impl Preflight<'_> {
         copy: &OwnedCopy,
         located: &LocatedCopy,
         machines: &mut StateMachines,
-        replicas: u8,
-        recovered: Option<&VsrState>,
+        placement: &GroupPlacement,
+        recorded: &RecordedGroup,
         missing: bool,
     ) -> Result<(WalFacts, SegmentInspection), RefusalReason> {
+        let replicas = placement.replica_count();
+        let recovered = recorded.state.as_ref();
         let namespace = copy.namespace;
         let runtime = copy.runtime;
         let created_revision = copy.metadata.created_revision;
@@ -539,7 +572,9 @@ impl Preflight<'_> {
         let receipt =
             inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
         let checkpoint_op = persistence.checkpoint_op();
-        inspect_wal_view(copy.metadata.created_view, recovered, &persistence)?;
+        let required =
+            recorded.required_log_view(placement, &persistence, copy.metadata.created_view);
+        inspect_wal_view(required, recovered, &persistence)?;
         let data_end = inspect_prepared_data(copy, &prepares, machines, checkpoint_op)?;
         let head = persistence.head();
         let commit_max = inspect_recorded_commit(copy, recovered, replicas, head)?;
@@ -722,7 +757,7 @@ impl Preflight<'_> {
         directory: &Path,
         copy: &OwnedCopy,
         placement: &GroupPlacement,
-    ) -> Result<Option<VsrState>, RefusalReason> {
+    ) -> Result<RecordedGroup, RefusalReason> {
         let metadata = &copy.metadata;
         let contents = PingPongSuperblock::inspect(directory)
             .await
@@ -743,7 +778,7 @@ impl Preflight<'_> {
             metadata.created_view,
         )
         .map_err(|error| RefusalReason::Superblock(Box::new(error)))?;
-        let _resolved = validate_recorded_group(
+        let resolved = validate_recorded_group(
             &directory.to_string_lossy(),
             state.as_ref(),
             copy.namespace,
@@ -753,7 +788,7 @@ impl Preflight<'_> {
             placement,
         )
         .map_err(|error| RefusalReason::Superblock(Box::new(error)))?;
-        Ok(state)
+        Ok(RecordedGroup { state, resolved })
     }
 
     /// What boot changes about the missing chain of the copy: the chain it
@@ -1155,11 +1190,10 @@ async fn inspect_wal_checkpoint(
 }
 
 fn inspect_wal_view(
-    creation_view: u32,
+    required: u32,
     recovered: Option<&VsrState>,
     persistence: &PartitionPersistence<ReadOnlyStorage>,
 ) -> Result<(), RefusalReason> {
-    let required = recovered.map_or(creation_view, |state| state.log_view);
     if (recovered.is_some() || persistence.head() != 0)
         && persistence
             .certified_log_view()
@@ -1347,7 +1381,7 @@ pub async fn inspect_fixture_wal(
     let ControlFlow::Continue(located) = preflight.locate(&copy, true, &placement).await? else {
         panic!("fixture must be on disk");
     };
-    let state = preflight
+    let recorded = preflight
         .superblock(&located.effective, &copy, &placement)
         .await?;
     let (wal, segments) = preflight
@@ -1355,8 +1389,8 @@ pub async fn inspect_fixture_wal(
             &copy,
             &located,
             &mut builtin_state_machines().unwrap(),
-            replicas,
-            state.as_ref(),
+            &placement,
+            &recorded,
             false,
         )
         .await?;
@@ -1371,34 +1405,50 @@ mod tests {
         classify_history,
     };
     use crate::boot::topology::resolve_tcp_topology;
-    use crate::partition_helpers::partition_initialization_path;
     use crate::partition_helpers::tests::barrier_chains::{
         BARRIER, CONSUMER, PASSED, consumer_offset_path, evict_the_kept_segments,
         store_offset_past_the_checkpoint, write_the_segments,
     };
     use crate::partition_helpers::tests::{CLUSTER, solo_config};
-    use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
+    use crate::partition_helpers::{
+        GroupPlacement, PartitionLoad, STORAGE_REVISION_PENDING, StorageDates,
+        load_partition_or_fence, open_partition_superblock, partition_initialization_path,
+    };
     use configs::server::ServerConfig;
-    use consensus::{RecordedConfiguration, ReplicaSet, VsrState};
+    use consensus::{
+        AdoptedView, ConfigurationEpoch, GroupConfiguration, RecordedConfiguration, ReplicaSet,
+        VsrState,
+    };
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
     use iggy_common::{Durability, IggyTimestamp, TopicRuntimeOptions};
     use iggy_object_store::{FsStore, KeyLayout, ReadOnlyStore};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
+    use message_bus::IggyMessageBus;
+    use metadata::ReplicaIdentity;
+    use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration};
     use metadata::stm::stream::Partition;
     use partitions::segment_chain::create_chain;
+    use partitions::state_machine::StateMachines;
     use partitions::{
-        CREATED_REVISION_FILE, PartitionRecoveryError, PartitionRecoveryRefusal,
-        SegmentInspectionError, object_prefix, write_revision_record,
+        CREATED_REVISION_FILE, IggyPartition, IggyPartitions, PartitionPersistence,
+        PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, object_prefix,
+        write_revision_record,
     };
     use server_common::Message;
-    use server_common::sharding::IggyNamespace;
+    use server_common::sharding::{IggyNamespace, ShardId};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
+    use std::path::Path;
     use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    mod retained_voters;
 
     #[compio::test]
     async fn given_a_foreign_chain_when_inspecting_should_refuse_without_modifying_disk() {
