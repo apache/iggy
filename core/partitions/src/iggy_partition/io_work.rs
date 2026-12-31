@@ -1427,7 +1427,7 @@ where
             }
             crate::PartitionIoContinuation::Retention
             | crate::PartitionIoContinuation::RetentionCleanup => {
-                self.maintenance.retention = super::RetentionCutoffs::default();
+                self.maintenance.clear_retention();
             }
             crate::PartitionIoContinuation::RetentionSidecars => {}
             crate::PartitionIoContinuation::Eviction => self.stop_eviction(),

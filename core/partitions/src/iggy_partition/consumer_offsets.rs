@@ -18,8 +18,9 @@
 use super::{
     ConsumerOffsetAction, ConsumerOffsetEffect, ConsumerOffsetPlan, IggyPartition,
     PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, consumer_offset_effect,
-    keyed_by_group,
+    is_stale_link_store, keyed_by_group, stored_link_generation,
 };
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::offset_storage::OffsetOpenHint;
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets};
@@ -62,6 +63,22 @@ where
             committed_offset,
             persisted_high_water,
         );
+    }
+
+    /// Give the recovered offset of external group `group_id` the link
+    /// generation that its file holds.
+    pub(crate) fn seed_recovered_link_generation(&self, group_id: u32, generation: LinkGeneration) {
+        let kind = ConsumerKind::ExternalGroup;
+        if let Some(state) = self.durable_consumer_offsets.get(kind, group_id) {
+            let _: bool = self.durable_consumer_offsets.record_state(
+                kind,
+                group_id,
+                DurableOffsetState {
+                    generation,
+                    ..state
+                },
+            );
+        }
     }
 
     /// Drop a recovered offset whose file boot removed, as if it had never been loaded.
@@ -291,6 +308,7 @@ where
         crate::io::OffsetIoJob {
             path: path.to_owned(),
             offset,
+            generation: LinkGeneration::NONE,
             fold_max,
             persisted,
             open_hint,
@@ -385,7 +403,7 @@ where
             tracked,
             self.durable_consumer_offsets.emptied_at(),
         );
-        if let ConsumerOffsetAction::Ready(effect) = plan.action {
+        if let Some(effect) = plan.ready_effect() {
             return Ok(effect);
         }
         let job = self.capture_consumer_offset_effect(&plan)?;
@@ -403,19 +421,25 @@ where
         table_emptied_at: u64,
     ) -> ConsumerOffsetPlan {
         let has_path = self.consumer_offsets_dir(pending.kind).is_some();
+        let stale = is_stale_link_store(pending, tracked);
         let action = match pending.mutation {
+            // Admission refuses such a store, so only one that a newer store
+            // overtook in the log gets here, and it commits as no change.
+            PendingConsumerOffsetMutation::Upsert(_) if stale => {
+                ConsumerOffsetAction::Ready(tracked)
+            }
             PendingConsumerOffsetMutation::Upsert(offset) => {
                 if !has_path {
-                    ConsumerOffsetAction::Ready(consumer_offset_effect(pending, tracked, offset))
+                    ConsumerOffsetAction::Ready(
+                        consumer_offset_effect(pending, tracked, offset).state,
+                    )
                 } else if pending.auto_commit
                     && let Some(state) =
                         tracked.filter(|state| offset <= state.persisted_high_water)
                 {
-                    ConsumerOffsetAction::Ready(consumer_offset_effect(
-                        pending,
-                        tracked,
-                        state.persisted_high_water,
-                    ))
+                    ConsumerOffsetAction::Ready(
+                        consumer_offset_effect(pending, tracked, state.persisted_high_water).state,
+                    )
                 } else {
                     ConsumerOffsetAction::Write {
                         offset: if pending.auto_commit {
@@ -431,10 +455,7 @@ where
                 if has_path {
                     ConsumerOffsetAction::Delete
                 } else {
-                    ConsumerOffsetAction::Ready(ConsumerOffsetEffect {
-                        pending,
-                        state: None,
-                    })
+                    ConsumerOffsetAction::Ready(None)
                 }
             }
         };
@@ -444,7 +465,8 @@ where
             persisted: self.consumer_offset_durability().is_persisted()
                 && self.persistence.is_none(),
             action,
-            emptied_at: (matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
+            emptied_at: (!stale
+                && matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
                 && table_emptied_at != 0)
                 .then_some(0),
         }
@@ -474,6 +496,7 @@ where
                     fold_max,
                     open_hint,
                 );
+                job.generation = stored_link_generation(plan.pending, plan.tracked);
                 job.retired_marker = marker.map(|(marker, _)| marker);
                 Ok(crate::io::PartitionIoJob::OffsetWrite(job))
             }
@@ -549,11 +572,10 @@ where
                     state.persisted_high_water,
                 );
             } else {
-                let _: bool = self.durable_consumer_offsets.record_explicit(
+                let _: bool = self.durable_consumer_offsets.record_state(
                     pending.kind,
                     pending.consumer_id,
-                    state.committed_offset,
-                    state.persisted_high_water,
+                    state,
                 );
             }
             if keyed_by_group(pending.kind) && created {

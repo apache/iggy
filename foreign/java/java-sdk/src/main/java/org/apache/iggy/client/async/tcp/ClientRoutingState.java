@@ -63,6 +63,18 @@ final class ClientRoutingState {
     }
 
     /**
+     * The next balanced produce partition for a topic among {@code preferred}, advancing the same cursor as
+     * {@link #nextBalancedPartition(TopicKey, long)}. Without a preferred partition, the next one of all of them.
+     */
+    long nextBalancedPartition(TopicKey topicKey, long partitionCount, List<Long> preferred) {
+        if (preferred.isEmpty()) {
+            return nextBalancedPartition(topicKey, partitionCount);
+        }
+        var cursor = balancedCursors.computeIfAbsent(topicKey, ignored -> new AtomicInteger());
+        return preferred.get((int) (Integer.toUnsignedLong(cursor.getAndIncrement()) % preferred.size()));
+    }
+
+    /**
      * Replaces the cached assignment for a group. A generation change (a
      * rebalance) resets the round-robin cursor so selection restarts cleanly;
      * an unchanged generation keeps the cursor so an assignment refresh does

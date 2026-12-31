@@ -165,6 +165,7 @@ impl HeldRead {
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
             | PartitionRead::ResolveSegmentDeleteOffset { .. } => 1,
         }
@@ -620,6 +621,11 @@ where
             PartitionRead::ExternalGroupOffsetOnPrimary { group, .. } => {
                 self.external_group_offset_reply(namespace, group)
             }
+            PartitionRead::EndOnPrimary { .. } => partitions
+                .with_partition(&namespace, |partition| PartitionReadReply::End {
+                    end: partition.offset_frontier(),
+                })
+                .unwrap_or(PartitionReadReply::NotFound),
             PartitionRead::GroupOffsetState { group_id } => partitions
                 .group_offset_state(&namespace, group_id)
                 .map_or(PartitionReadReply::NotFound, |(last_polled, committed)| {
@@ -1082,6 +1088,7 @@ where
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
             | PartitionRead::ResolveSegmentDeleteOffset { .. }) => read
                 .reads_messages_or_offset()
@@ -1188,6 +1195,7 @@ where
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
             | PartitionRead::ResolveSegmentDeleteOffset { .. } => {}
         }
@@ -1238,6 +1246,7 @@ where
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
             | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
                 PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
@@ -1278,7 +1287,8 @@ where
                     return Some(error);
                 }
                 if let PartitionRead::ConsumerOffsetOnPrimary { metadata, .. }
-                | PartitionRead::ExternalGroupOffsetOnPrimary { metadata, .. } = &read
+                | PartitionRead::ExternalGroupOffsetOnPrimary { metadata, .. }
+                | PartitionRead::EndOnPrimary { metadata } = &read
                 {
                     if !metadata
                         .is_valid_for_offset(self.plane.metadata().mux_stm.streams(), namespace)
@@ -1672,6 +1682,7 @@ fn split_poll_attachment(read: PartitionRead) -> (PartitionRead, Option<PollAtta
         | PartitionRead::ConsumerOffsetOnPrimary { .. }
         | PartitionRead::ConsumerOffsetsOnPrimary { .. }
         | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+        | PartitionRead::EndOnPrimary { .. }
         | PartitionRead::GroupOffsetState { .. }
         | PartitionRead::ResolveSegmentDeleteOffset { .. }) => (read, None),
     }

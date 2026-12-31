@@ -39,6 +39,7 @@ mod reader;
 mod receive_message;
 mod resource_options;
 mod send_message;
+mod shutdown;
 mod snapshot;
 mod stats;
 mod stream;
