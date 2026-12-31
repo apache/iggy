@@ -27,7 +27,8 @@ use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_binary_protocol::Command;
-use iggy_binary_protocol::consensus::GenericHeader;
+use iggy_binary_protocol::consensus::{GenericHeader, PrepareOkHeader};
+use iggy_binary_protocol::namespace::METADATA_GROUP;
 use integration::harness::{TestHarness, TestServerConfig, resolve_config_paths};
 use serial_test::parallel;
 use tokio::time::{Instant, sleep, timeout};
@@ -53,6 +54,8 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Covers the failed pulls the specs wait for, each backoff included.
 const SETUP_BUDGET: Duration = Duration::from_secs(120);
 const COMMAND: usize = offset_of!(GenericHeader, command);
+const SENDER: usize = offset_of!(GenericHeader, replica);
+const ACK_GROUP: usize = offset_of!(PrepareOkHeader, group);
 
 /// Charged transfer failures before the primary dies. The seventh schedules a
 /// re-arm 128 retry intervals out: 25.6 s at the 200 ms interval below, well
@@ -62,6 +65,11 @@ const FAILED_PULLS: u64 = 7;
 /// change) and one transfer from the new primary, with room to spare. A
 /// re-arm that keeps the old backoff takes about 25 s.
 const FAILOVER_BUDGET: Duration = Duration::from_secs(15);
+/// Long enough for both concurrent prepares to reach node 1.
+const ACK_HOLD: Duration = Duration::from_secs(1);
+/// The election, the stall of the pull from the dead primary and the
+/// retransmits of the new primary, with room to spare.
+const STALL_BUDGET: Duration = Duration::from_secs(60);
 
 /// A replica whose transfers failed against the old primary must not keep the
 /// backoff those failures earned once a live primary takes over.
@@ -230,6 +238,84 @@ async fn given_a_merged_log_source_that_compacted_the_window_when_the_primary_el
     first_acked_send(&harness, ELECTED_NODE, SETUP_BUDGET).await;
 }
 
+/// A backup whose transfer ended without an install after it adopted a view
+/// must prove the view log, so that it acknowledges the ops the new primary
+/// retransmits.
+///
+/// Node 2 is cut off while two sends run at once. The acknowledgements of node
+/// 1 are held until both prepares left node 0, and the heartbeats of node 0 are
+/// held until node 1 is cut off, so node 1 journals both ops but never learns
+/// that they committed. Node 0 keeps a repair ring of one entry, so node 2
+/// converts its repair to a transfer from node 0, which then dies. Node 1 leads
+/// view 1 and node 2 adopts it while its pull is open. Without node 0, every
+/// write needs the acknowledgement of node 2.
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_a_transfer_that_ended_without_an_install_after_a_view_change_when_the_new_primary_retransmits_should_commit()
+ {
+    const NEW_PRIMARY: usize = 1;
+    let holds = Arc::new(FrameHolds::default());
+    let filter_holds = Arc::clone(&holds);
+    let mut harness = relayed_cluster(
+        3,
+        &[("cluster.commit_idle_heartbeat_timeout", "5s")],
+        move |frame| filter_holds.admits(frame),
+    );
+    let short_ring = resolve_config_paths(&HashMap::from([(
+        "partition.evicted_ring_capacity".to_owned(),
+        "1".to_owned(),
+    )]))
+    .expect("valid server config paths");
+    for (key, value) in short_ring {
+        harness.node_mut(0).add_env(key, value);
+    }
+    harness.start().await.expect("start the cluster");
+    let client = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a root client to node 0");
+    let second = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a second root client to node 0");
+    seed_topic(&client, None).await;
+    produce(&client, 0..10).await;
+
+    harness.isolate_node(LAGGING_NODE).expect("cut node 2 off");
+    holds.acks.store(true, Ordering::Release);
+    holds.commits.store(true, Ordering::Release);
+    let release_acks = async {
+        sleep(ACK_HOLD).await;
+        holds.acks.store(false, Ordering::Release);
+    };
+    let ((first_sent, second_sent), ()) = tokio::join!(
+        async {
+            tokio::join!(
+                send_one(&client, "concurrent-0"),
+                send_one(&second, "concurrent-1")
+            )
+        },
+        release_acks
+    );
+    first_sent.expect("first concurrent send");
+    second_sent.expect("second concurrent send");
+    harness.isolate_node(NEW_PRIMARY).expect("cut node 1 off");
+    holds.commits.store(false, Ordering::Release);
+    holds.chunks.store(true, Ordering::Release);
+    harness.heal_node(LAGGING_NODE).expect("heal node 2");
+    await_line(&harness, LAGGING_NODE, |line| {
+        line.contains(FETCHING_MARKER) && line.contains(PARTITION_NAMESPACE)
+    })
+    .await;
+
+    harness.kill_node(0).expect("kill the primary");
+    holds.chunks.store(false, Ordering::Release);
+    harness.heal_node(NEW_PRIMARY).expect("heal node 1");
+    drop(client);
+    drop(second);
+    first_acked_send(&harness, NEW_PRIMARY, STALL_BUDGET).await;
+}
+
 /// A cluster of `nodes` with relayed replica links that forward only the
 /// frames `filter` admits.
 fn relayed_cluster(
@@ -256,6 +342,39 @@ fn relayed_cluster(
         .filter_peer_frames(filter)
         .build()
         .expect("build the harness")
+}
+
+/// Frames the relays hold back while a flag is set.
+#[derive(Default)]
+struct FrameHolds {
+    /// Every state transfer chunk.
+    chunks: AtomicBool,
+    /// The partition acknowledgements of node 1.
+    acks: AtomicBool,
+    /// Every heartbeat of node 0.
+    commits: AtomicBool,
+}
+
+impl FrameHolds {
+    fn admits(&self, frame: &[u8]) -> bool {
+        let command = frame[COMMAND];
+        let sender = frame[SENDER];
+        if command == Command::StateChunk as u8 {
+            return !self.chunks.load(Ordering::Acquire);
+        }
+        if command == Command::Commit as u8 && sender == 0 {
+            return !self.commits.load(Ordering::Acquire);
+        }
+        if command == Command::PrepareOk as u8 && sender == 1 {
+            let group = u64::from_le_bytes(
+                frame[ACK_GROUP..ACK_GROUP + 8]
+                    .try_into()
+                    .expect("PrepareOk group"),
+            );
+            return group == METADATA_GROUP || !self.acks.load(Ordering::Acquire);
+        }
+        true
+    }
 }
 
 /// `messages_required_to_save = 1` flushes and ring-evicts each commit, which

@@ -1634,7 +1634,7 @@ where
             return;
         }
         let partitions = self.plane.partitions();
-        let rearm_peer = {
+        let (rearm_peer, journal_recovered) = {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 return;
             };
@@ -1646,7 +1646,7 @@ where
             // the re-arm down, and a view lost lets it run as a backup.
             let electing =
                 partition.consensus().is_primary_elect() && !partition.requires_state_transfer();
-            match partition.transfer_rearm {
+            let rearm_peer = match partition.transfer_rearm {
                 Some(pending)
                     if (pending.retry_at > self.ticks() || electing) && !journal_recovered =>
                 {
@@ -1668,8 +1668,13 @@ where
                     retry.then_some(pending.peer)
                 }
                 None => None,
-            }
+            };
+            (rearm_peer, journal_recovered)
         };
+        if journal_recovered {
+            self.prove_view_log_after_transfer(namespace).await;
+            return;
+        }
         if let Some(peer) = rearm_peer {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 return;
@@ -1688,6 +1693,35 @@ where
             }
             self.arm_partition_transfer(partition, peer).await;
         }
+    }
+
+    /// Prove the view log of a partition whose transfer ended without an
+    /// install and whose journal then caught up from the live stream.
+    ///
+    /// A view adopted while the transfer ran skipped the proof, as the install
+    /// would have replaced the log. Nothing else runs it once the re-arm is
+    /// gone: the commit walk and the acknowledgements wait for the proof, and
+    /// the commit point that would trigger it cannot move without them when
+    /// this replica completes the quorum.
+    async fn prove_view_log_after_transfer(&self, namespace: IggyNamespace) {
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        let consensus = partition.consensus();
+        if !consensus.view_log_unproven() {
+            return;
+        }
+        let primary = consensus.primary_index(consensus.view());
+        tracing::info!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            peer = primary,
+            "partition caught up after its transfer ended without an install; proving the view log"
+        );
+        let _: bool = self
+            .maybe_request_partition_repair(partition, primary)
+            .await;
     }
 }
 
