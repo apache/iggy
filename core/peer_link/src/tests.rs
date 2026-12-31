@@ -18,13 +18,14 @@
 use crate::testing::{Answer, FakePeer, Request, TEST_PARTITION, TEST_USER, batch_record, roster};
 use crate::{
     BatchAssembler, FetchRequest, FetchStart, FetchTarget, FetchedBatch, LinkError, PartitionKey,
-    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings,
+    PartitionTarget, PeerLink, PeerLinkSettings, PeerTlsSettings, TargetGeneration,
 };
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
     GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_GEO_POSITIONS_CODE,
     GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE, PING_CODE,
+    STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{EvictionReason, HEADER_SIZE, Operation};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
@@ -42,6 +43,7 @@ use iggy_binary_protocol::responses::system::get_cluster_metadata::{
 use iggy_binary_protocol::responses::users::login_register::LoginRegisterResponse;
 use iggy_binary_protocol::version::{
     IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, ROUTES_BY_EPOCH,
+    SUPERVISED_MIGRATION_PROTOCOL,
 };
 use iggy_binary_protocol::{
     ClientVersionInfo, PartitionContext, WireConsumer, WireDecode, WireEncode, WireError,
@@ -83,7 +85,7 @@ fn text(value: &str) -> Text {
     Text(value.as_bytes().to_vec())
 }
 
-fn settings(addresses: Vec<SocketAddr>) -> PeerLinkSettings {
+pub fn settings(addresses: Vec<SocketAddr>) -> PeerLinkSettings {
     let credentials =
         Credentials::UsernamePassword("iggy".to_string(), SecretString::from("secret"));
     let mut settings = PeerLinkSettings::new(addresses, credentials);
@@ -1005,7 +1007,7 @@ async fn given_a_moved_primary_when_it_refuses_once_should_reconfirm_the_same_ep
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
+        generation: TargetGeneration::None,
     };
     let answer: Text = link
         .call_partition(GET_CONSUMER_OFFSET_CODE, &target, &text("ask"))
@@ -1046,7 +1048,7 @@ async fn given_an_unknown_primary_after_retries_when_the_roster_stalls_should_ke
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
+        generation: TargetGeneration::None,
     };
     let result = compio::time::timeout(
         Duration::from_millis(1400),
@@ -1087,7 +1089,7 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
     let target = PartitionTarget {
         key: partition(0),
         incarnation: None,
-        owner_generation: 0,
+        generation: TargetGeneration::None,
     };
 
     let before: Text = link
@@ -1526,6 +1528,147 @@ async fn given_a_reply_without_a_section_of_a_partition_when_fetched_should_repo
         2,
         "a partition that was not read keeps its route"
     );
+}
+
+fn history_route(incarnation: u64, view: u32, primary_replica: u8) -> Vec<u8> {
+    PartitionEpochRouteResponse {
+        incarnation,
+        metadata_op: 3,
+        view,
+        partitions_count: 2,
+        primary_replica,
+        configuration_epoch: 0,
+    }
+    .to_bytes()
+    .to_vec()
+}
+
+/// Two nodes of a cluster led by replica 0. Each answers a route lookup with
+/// its entry of `routes`, and a fetch with a record when its entry of
+/// `serves` is set, else as fenced.
+async fn nodes_with_routes(routes: [Vec<u8>; 2], serves: [bool; 2]) -> ([FakePeer; 2], PeerLink) {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let start = |route: Vec<u8>, serves: bool| {
+        let addresses = Rc::clone(&addresses);
+        FakePeer::start(move |request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 0))),
+            GET_PARTITION_EPOCH_ROUTE_CODE => Some(Answer::Payload(route.clone())),
+            FETCH_MESSAGES_CODE if serves => {
+                let records = batch_record(TEST_PARTITION, 0, 0, &["a"]);
+                Some(fetch_reply(vec![section(0, 0, 0, 1, &records)]))
+            }
+            FETCH_MESSAGES_CODE => Some(fetch_reply(vec![section(
+                0,
+                IggyError::HistoryUnavailable.as_code(),
+                0,
+                0,
+                &[],
+            )])),
+            _ => None,
+        })
+    };
+    let [first_route, second_route] = routes;
+    let nodes = [
+        start(first_route, serves[0]).await,
+        start(second_route, serves[1]).await,
+    ];
+    addresses
+        .borrow_mut()
+        .extend(nodes.iter().map(|node| node.address));
+    let link = link_to(&nodes[0]);
+    (nodes, link)
+}
+
+fn fetch_of_incarnation(incarnation: u64) -> FetchRequest {
+    let mut request = fetch_of(&[(0, 0)]);
+    request.targets[0].incarnation = Some(incarnation);
+    request
+}
+
+#[compio::test]
+async fn given_a_replica_that_fenced_a_fetch_when_fetched_again_should_ask_another_node_for_the_route_first()
+ {
+    // The leader lags the create of the topic: it still names itself the
+    // primary of an older view, and fences the read of the new incarnation.
+    let ([lagging, current], link) = nodes_with_routes(
+        [
+            history_route(INCARNATION, 1, 0),
+            history_route(INCARNATION, 2, 1),
+        ],
+        [false, true],
+    )
+    .await;
+    let request = fetch_of_incarnation(INCARNATION);
+    let fenced = link.fetch(&request).await.unwrap();
+    assert!(
+        matches!(fenced[0].status, Err(LinkError::Fenced)),
+        "{:?}",
+        fenced[0].status
+    );
+
+    let read = link.fetch(&request).await.unwrap();
+
+    assert!(read[0].status.is_ok(), "{:?}", read[0].status);
+    assert_eq!(read[0].batches.len(), 1);
+    assert_eq!(lagging.with_code(FETCH_MESSAGES_CODE).len(), 1);
+    assert_eq!(lagging.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert_eq!(current.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert_eq!(current.with_code(FETCH_MESSAGES_CODE).len(), 1);
+}
+
+#[compio::test]
+async fn given_a_node_that_names_another_incarnation_when_fetching_one_should_take_the_route_of_a_node_that_names_it()
+ {
+    let ([lagging, current], link) = nodes_with_routes(
+        [
+            history_route(INCARNATION - 1, 1, 0),
+            history_route(INCARNATION, 1, 1),
+        ],
+        [false, true],
+    )
+    .await;
+
+    let read = link
+        .fetch(&fetch_of_incarnation(INCARNATION))
+        .await
+        .unwrap();
+
+    assert!(read[0].status.is_ok(), "{:?}", read[0].status);
+    assert_eq!(lagging.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert!(lagging.with_code(FETCH_MESSAGES_CODE).is_empty());
+    assert_eq!(current.with_code(FETCH_MESSAGES_CODE).len(), 1);
+    let route = link.partition_route(&partition(0)).await.unwrap();
+    assert_eq!((route.incarnation, route.primary_replica), (INCARNATION, 1));
+}
+
+#[compio::test]
+async fn given_a_recreated_partition_when_fetching_the_old_incarnation_should_send_the_read_for_the_peer_to_fence()
+ {
+    let ([primary, backup], link) = nodes_with_routes(
+        [
+            history_route(INCARNATION + 1, 1, 0),
+            history_route(INCARNATION + 1, 1, 0),
+        ],
+        [false, true],
+    )
+    .await;
+
+    let read = link
+        .fetch(&fetch_of_incarnation(INCARNATION))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(read[0].status, Err(LinkError::Fenced)),
+        "{:?}",
+        read[0].status
+    );
+    assert_eq!(backup.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).len(), 1);
+    assert!(backup.with_code(FETCH_MESSAGES_CODE).is_empty());
+    let fetches = primary.with_code(FETCH_MESSAGES_CODE);
+    assert_eq!(fetches.len(), 1);
+    let sent = FetchMessagesRequest::decode_from(&fetches[0].payload).unwrap();
+    assert_eq!(sent.targets[0].incarnation, INCARNATION);
 }
 
 #[compio::test]
@@ -2046,4 +2189,67 @@ async fn given_a_peer_with_a_lower_protocol_when_reconnecting_should_bind_again_
     );
     assert_eq!(link.partition_route(&partition(0)).await.unwrap().view, 3);
     assert!(peer.with_code(GET_PARTITION_EPOCH_ROUTE_CODE).is_empty());
+}
+
+#[compio::test]
+async fn given_nodes_bound_at_two_protocols_when_storing_a_link_position_should_name_the_generation_only_to_the_newer()
+ {
+    const GENERATION: u64 = (3 << 32) | 2;
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    // Partition 0 is led by replica 0, which binds at this build's protocol,
+    // and partition 1 by replica 1, which binds at 0.12.7.
+    let node = |legacy: bool| {
+        let listed = Rc::clone(&addresses);
+        move |request: &Request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+            GET_PARTITION_EPOCH_ROUTE_CODE => {
+                let query = GetPartitionRouteRequest::decode_from(&request.payload).unwrap();
+                Some(epoch_route(0, 1, u8::try_from(query.partition_id).unwrap()))
+            }
+            BIND_SESSION_CODE if legacy => Some(Answer::Payload(
+                LoginRegisterResponse {
+                    user_id: TEST_USER,
+                    session: request.header.session,
+                    server_protocol_version: SUPERVISED_MIGRATION_PROTOCOL,
+                    server_version: WireName::new("legacy").unwrap(),
+                }
+                .to_bytes()
+                .to_vec(),
+            )),
+            _ if request.header.operation == Operation::StoreConsumerOffset => {
+                Some(Answer::Payload(Vec::new()))
+            }
+            _ => None,
+        }
+    };
+    let current = FakePeer::start(node(false)).await;
+    let legacy = FakePeer::start(node(true)).await;
+    addresses
+        .borrow_mut()
+        .extend([current.address, legacy.address]);
+    let link = link_to(&current);
+
+    for partition_id in [0, 1] {
+        let target = PartitionTarget {
+            key: partition(partition_id),
+            incarnation: None,
+            generation: TargetGeneration::Link(GENERATION),
+        };
+        link.send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &text("offset"))
+            .await
+            .unwrap();
+    }
+
+    let generations = |peer: &FakePeer| -> Vec<u64> {
+        peer.with_operation(Operation::StoreConsumerOffset)
+            .iter()
+            .map(|request| request.header.owner_generation)
+            .collect()
+    };
+    assert_eq!(generations(&current), [GENERATION]);
+    assert_eq!(
+        generations(&legacy),
+        [0],
+        "a node on 0.12.7 refuses an external group store that names a generation"
+    );
 }

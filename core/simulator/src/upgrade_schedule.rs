@@ -62,6 +62,7 @@ mod evidence;
 mod journal_store;
 mod network_faults;
 mod restart;
+mod stop_evidence;
 mod transfer;
 mod trim;
 

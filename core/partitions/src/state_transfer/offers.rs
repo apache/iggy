@@ -30,7 +30,7 @@ use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
 use crate::state_transfer::{LocalExpiry, TransferPeer};
 use crate::types::PartitionsConfig;
-use crate::{IggyPartition, RemoteSegments, WalStorage};
+use crate::{IggyPartition, LinkGeneration, RemoteSegments, WalStorage};
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
@@ -221,11 +221,17 @@ where
                 } else {
                     offset
                 };
+                let generation = if kind == ConsumerKind::ExternalGroup {
+                    offsets_wire.link_generation(id)
+                } else {
+                    LinkGeneration::NONE
+                };
                 Some(PlannedOffsetWrite {
                     kind,
                     id,
                     path: format!("{dir}/{id}"),
                     value,
+                    generation,
                 })
             }));
         }
@@ -1221,6 +1227,7 @@ where
             consumers,
             groups,
             external_groups,
+            link_generations: self.durable_consumer_offsets.link_generations(),
             dedup,
             owners: self.consumer_group_owners.values().copied().collect(),
             history_transition: self.history_transition,

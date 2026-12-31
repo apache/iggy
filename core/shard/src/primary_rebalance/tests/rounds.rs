@@ -1160,7 +1160,8 @@ async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_t
         if restarted {
             consensus.fence_entry();
         }
-        let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, consensus, None);
+        let (learner, _learner_inbox) =
+            owner_of::<PingPongSuperblock>(bus, consensus, None, MuxStateMachine::default());
         learner.bus.links_down.set(links_down);
         learner.on_primary_rebalance(probe, Vec::new()).await;
         let reply = learner.bus.sent.borrow().last().unwrap().1;
@@ -1211,7 +1212,8 @@ async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_n
     .unwrap();
     group.set_view(METADATA_VIEW);
     group.fence_entry();
-    let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, group, None);
+    let (learner, _learner_inbox) =
+        owner_of::<PingPongSuperblock>(bus, group, None, MuxStateMachine::default());
     for (caught_up, expected) in [(false, 0b00011), (true, 0b01111)] {
         let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1, 2, 3, 4]));
         assert_eq!(futures::poll!(&mut round), Poll::Pending);
@@ -1316,6 +1318,66 @@ async fn given_a_missed_round_of_an_old_life_when_the_new_life_misses_its_first_
         suspected(&shard) & (1 << SOURCE),
         0,
         "two missed rounds of the new life are a sustained loss"
+    );
+}
+
+#[compio::test]
+async fn given_a_voter_that_rebooted_when_the_coordinator_follows_its_new_life_should_drop_it_from_older_reports()
+ {
+    const OWN_LIFE: u128 = 70;
+    const OLD_LIFE: u128 = 71;
+    const NEW_LIFE: u128 = 72;
+    const ALL_COPIES: u32 = 0b111;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    consensus.set_incarnation(OWN_LIFE);
+    confirm_life(&shard, SOURCE, OLD_LIFE);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+    let report = PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        commit: COMMITTED,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: ALL_COPIES,
+    };
+    let start = shard.bus.monotonic_now();
+    streams.record_local_partition_statuses(&[report], start);
+    // The probes would carry the report, which the bus does not take.
+    shard.bus.disconnected.set(true);
+    // Readiness narrows the reads too, and these peers never answer.
+    let in_sync = || {
+        streams.set_partition_directory_ready_nodes(u32::MAX);
+        streams.read(|inner| {
+            inner.stats_registry.directory().progress_after(None, 1).0[0]
+                .report
+                .in_sync_nodes
+        })
+    };
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "the first life a coordinator learns is no reboot"
+    );
+
+    confirm_life(&shard, SOURCE, NEW_LIFE);
+    let rebooted = start + Duration::from_millis(600);
+    shard.bus.now.set(Some(rebooted));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(in_sync(), ALL_COPIES & !(1 << SOURCE));
+
+    streams.record_local_partition_statuses(&[report], rebooted + Duration::from_millis(1));
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "a report from after the boot counts its copy"
     );
 }
 

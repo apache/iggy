@@ -374,7 +374,8 @@ class PollRouterFailureTest {
                 0,
                 false,
                 null,
-                System.nanoTime());
+                System.nanoTime(),
+                new RouteConfirmation(System.nanoTime()));
         assertThat(router.probeMovedRoute(poll, followerRoute, poll.activeExchange))
                 .isCompletedWithValue(false);
         assertThat(probeCalls).hasValue(0);

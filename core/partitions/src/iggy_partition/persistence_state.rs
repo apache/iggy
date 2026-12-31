@@ -18,7 +18,7 @@
 use super::{
     CommitPhase, ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
     PendingCheckpoint, PendingPartitionTransition, PendingWireActions, QuarantinePhase,
-    SuperblockIntent, checkpoint_policy::CheckpointTrigger,
+    SuperblockIntent, checkpoint_policy::CheckpointTrigger, peek_operation,
 };
 use crate::PartitionsConfig;
 use crate::journal::BodyPosition;
@@ -1009,7 +1009,7 @@ where
 
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
-        self.maintenance.retention = super::RetentionCutoffs::default();
+        self.maintenance.clear_retention();
         self.stop_eviction();
         self.maintenance.flush_after_checkpoint = None;
     }
@@ -1448,6 +1448,9 @@ where
                 return false;
             }
         }
+        // A retransmitted prepare the WAL already holds leaves the head where it
+        // is, and noting it again would not track anything new.
+        let fresh = op > persistence.head();
         if let Err(error) = persistence.append(prepare, self.requires_persistence(operation)) {
             warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition WAL refused prepare");
             if error.kind() != std::io::ErrorKind::WouldBlock {
@@ -1455,8 +1458,28 @@ where
             }
             return false;
         }
+        if fresh {
+            self.note_submitted(persistence, op, operation);
+        }
         self.start_persistence();
         true
+    }
+
+    /// Have the WAL remember `op`, which it just took as a new op, until it
+    /// makes it durable when its prepare needs persistence.
+    fn note_submitted(&self, persistence: &PartitionPersistence, op: u64, operation: Operation) {
+        if self.requires_persistence(operation) {
+            persistence.note_required(op);
+        }
+    }
+
+    /// The highest op through which the WAL holds every op that needs
+    /// persistence durable, `None` when it holds all of them.
+    pub(super) fn synced_required_through(&self) -> Option<u64> {
+        self.persistence
+            .as_ref()?
+            .first_unsynced_required()
+            .map(|op| op - 1)
     }
 
     pub(super) fn persist_repaired_prefix(&self) {
@@ -1491,6 +1514,7 @@ where
             if !persistence.has_capacity(prepare.len()) {
                 break;
             }
+            let operation = peek_operation(&prepare);
             // A completed repair may immediately vote in a new view.
             if let Err(error) = persistence.append(prepare, true) {
                 warn!(target: "partitions::iggy_partition", %error, op, "cannot persist repaired partition history");
@@ -1499,6 +1523,7 @@ where
                 }
                 break;
             }
+            self.note_submitted(persistence, op, operation);
         }
         self.start_persistence();
     }

@@ -78,7 +78,9 @@ use crate::long_term_delete::LongTermObject;
 use crate::long_term_rewrite::{INDEX_STRIDE_BYTES, LONG_TERM_SEGMENT_BYTES, SegmentIndex};
 use crate::placed_read::LONG_TERM_INDEX_BYTES;
 use crate::segment_chain::{HashSource, SegmentHasher, SegmentHashes, SegmentRecord};
-use crate::segment_upload::{IndexKeyKind, SegmentUpload, UploadError, upload_segment_under};
+use crate::segment_upload::{
+    IndexKeyKind, SegmentUpload, StoredSegment, UploadError, upload_segment_under,
+};
 use crate::state_transfer::{ChunkHasher, STAGING_SUFFIX, hash_segment_range};
 use crate::{IggyPartition, WalFile, WalStorage};
 
@@ -497,7 +499,7 @@ impl SegmentMerge {
             log_path: log_path.to_owned(),
             index_path: index_path.to_owned(),
         };
-        upload_segment_under(
+        let _: StoredSegment = upload_segment_under(
             store,
             storage,
             &upload,

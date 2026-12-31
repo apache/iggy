@@ -41,6 +41,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /** One poll, fetch or offset/message write tracked by {@link PollRouter}. */
 @SuppressWarnings("checkstyle:VisibilityModifier")
@@ -57,6 +58,8 @@ final class RoutedPoll {
     final long deadline;
     long attemptDeadline;
     volatile CompletableFuture<ByteBuf> activeExchange;
+    // A read on a replica that goes before the primary, see PollRouter#fetchRequest.
+    volatile Supplier<CompletableFuture<ByteBuf>> nearby;
     CompletableFuture<ByteBuf> movedExchange;
     boolean dispatching;
     boolean finished;
@@ -285,6 +288,33 @@ final class RoutedPoll {
         } else {
             state.ticket().complete();
         }
+    }
+
+    /**
+     * Starts the {@link #nearby} read, if there is one, and reports whether it started. Its reply ends this poll, a
+     * null reply runs {@code primary} in the same deferred slot, and a failure ends this poll.
+     */
+    boolean startNearby(Runnable primary) {
+        Supplier<CompletableFuture<ByteBuf>> start = nearby;
+        nearby = null;
+        if (start == null) {
+            return false;
+        }
+        CompletableFuture<ByteBuf> read = start.get();
+        activeExchange = read;
+        if (result.isDone()) {
+            read.cancel(false);
+        }
+        read.whenComplete((body, error) -> {
+            if (error != null) {
+                fail(error);
+            } else if (body == null) {
+                primary.run();
+            } else if (!result.complete(body)) {
+                body.release();
+            }
+        });
+        return true;
     }
 
     void fail(Throwable error) {

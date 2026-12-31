@@ -1492,6 +1492,7 @@ where
             | PartitionRead::ConsumerOffsetOnPrimary { consumer: None, .. }
             | PartitionRead::ConsumerOffsetsOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::ResolveSegmentDeleteOffset { .. } => read
                 .polling_consumer()
                 .and_then(|consumer| self.geo_position_refusal(namespace, consumer)),
