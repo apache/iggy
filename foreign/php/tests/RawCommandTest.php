@@ -240,6 +240,18 @@ final class RawCommandTest extends TestCase
         }
     }
 
+    public function testClientRackConstructsClientAndRefusesBlankRack(): void
+    {
+        assert_instance_of(Client::class, new Client('127.0.0.1:1', client_rack: 'zone-a'));
+        assert_instance_of(Client::class, new Client('127.0.0.1:1', null, null));
+        foreach (['', '   '] as $blank) {
+            assert_throws(
+                static fn () => new Client('127.0.0.1:1', client_rack: $blank),
+                'Invalid configuration',
+            );
+        }
+    }
+
     public function testNullableUnsignedOptionsRejectInvalidValuesBeforeConnecting(): void
     {
         $client = new Client('127.0.0.1:1');

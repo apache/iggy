@@ -92,6 +92,33 @@ async fn given_a_geo_link_origin_that_lost_every_disk_when_a_cluster_recovers_it
 }
 
 #[tokio::test]
+async fn given_a_geo_link_origin_with_an_empty_partition_when_a_cluster_recovers_it_should_finish_and_serve_the_written_partition()
+ {
+    let mut pair = started(link_pair()).await;
+    let (linked, written, retired) = sent_and_pulled_with_empty_partition(&pair).await;
+
+    lose_disks(&mut pair);
+    recover_on_empty_disk(&mut pair, retired, &[]);
+    // The recovery finishes only once it settles the empty second partition.
+    // Its shadow on the peer holds nothing past the bucket's end, so the peer
+    // leaves it out of the recovery's read; a recovery that read that as no
+    // answer would ask the peer again every few seconds and never replace the
+    // store identity.
+    let successor = successor_of(pair.a().bucket(), retired).await;
+    assert_ne!(successor, retired);
+
+    let client_a = booted_client(pair.a()).await;
+    wait_until_served(&client_a, linked.own(), 0, SENT - 1).await;
+    let recovered = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    assert_offsets(&recovered, 0..SENT, "the recovered first partition");
+    assert_same_messages(&written, &recovered, "the recovered first partition");
+    assert!(
+        !serves(&client_a, &linked.own(), 1, 0).await,
+        "the recovered empty partition holds nothing"
+    );
+}
+
+#[tokio::test]
 async fn given_a_recovery_that_cannot_reach_the_peer_when_the_link_returns_should_refuse_sends_until_it_takes_the_tail()
  {
     let mut pair = started(link_pair()).await;
@@ -211,6 +238,37 @@ fn small_segments() -> TopicCreateOptions {
         segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
         ..geo_link_options(1)
     }
+}
+
+/// Like [`sent_and_pulled`] but the topic has a second partition that stays
+/// empty, so the recovery must settle a partition whose shadow holds nothing.
+async fn sent_and_pulled_with_empty_partition(
+    pair: &GeoClusterPair,
+) -> (Linked, Vec<IggyMessage>, u128) {
+    let options = TopicCreateOptions {
+        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+        ..geo_link_options(2)
+    };
+    let linked = create_and_follow(pair, GeoSide::A, &options).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    send_sized(&client_a, linked.own(), 0..SENT).await;
+    wait_for(
+        || async { uploaded_segments(pair.a().bucket()) },
+        |uploaded| *uploaded >= UPLOADED_SEGMENTS,
+        "the sealed segments in the bucket of dc-a",
+    )
+    .await;
+    wait_until_served(&client_b, linked.shadow(), 0, SENT - 1).await;
+    let written = read_range(&client_a, linked.own(), 0, 0..SENT).await;
+    let retired = pair
+        .a()
+        .bucket()
+        .cluster_uid()
+        .await
+        .expect("read the claim")
+        .expect("dc-a claimed its bucket");
+    (linked, written, retired)
 }
 
 /// Segments whose log and index the bucket holds.

@@ -1872,7 +1872,13 @@ class AsyncIggyTcpClientFetchMessagesTest {
 
     /** A node that signs in, binds data links and names the cluster, and gives every other request to {@code data}. */
     static CompletableFuture<Void> node(ServerSocket socket, Supplier<ByteBuf> metadata, RequestHandler data) {
-        return serve(socket, request -> {
+        return node(socket, 1, metadata, data);
+    }
+
+    /** {@link #node}, which serves {@code connections} links one after another. */
+    static CompletableFuture<Void> node(
+            ServerSocket socket, int connections, Supplier<ByteBuf> metadata, RequestHandler data) {
+        return serve(socket, connections, request -> {
             if (request.operation() == OPERATION_REGISTER) {
                 return Response.success(OPERATION_REGISTER, registerBody(1));
             }
