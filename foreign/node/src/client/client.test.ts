@@ -87,6 +87,24 @@ const record = (client: Client): string[] => {
   return events;
 };
 
+describe('Raw command codes', () => {
+  for (const code of [NaN, 1.9]) {
+    it(`rejects ${code} on both raw request paths before dispatch`, async () => {
+      const server = await startServer();
+      const client = new Client(clientConfig(server.server));
+      try {
+        await client.system.ping();
+        const error = { name: 'RangeError', message: /command must be an integer/ };
+        await assert.rejects(client.sendBinaryRequest(code, Buffer.alloc(0)), error);
+        await assert.rejects(client.sendBinaryRequestToReplica(code, Buffer.alloc(0), 1), error);
+      } finally {
+        await client.destroy();
+        await server.close();
+      }
+    });
+  }
+});
+
 describe('Client lifecycle events', () => {
   for (const ClientClass of [Client, SingleClient]) {
     it(`${ClientClass.name} reports the first dial lazily with typed chainable listeners`, async () => {

@@ -35,20 +35,11 @@ describe('serializePartitionParams', () => {
   it('throw on partition count < 1', () => {
     assert.throws(
       () => serializePartitionParams(2, 1, 0),
+      { name: 'Error', message: 'Topic partition_count must be between 1 and 1000' }
     );
   });
 
   it('throw on partition count > 1000', () => {
-    assert.throws(
-      () => serializePartitionParams(1, 1, 1001),
-    );
-  });
-
-  it('keeps the narrower range error for 0 and 1001', () => {
-    assert.throws(
-      () => serializePartitionParams(1, 1, 0),
-      { name: 'Error', message: 'Topic partition_count must be between 1 and 1000' }
-    );
     assert.throws(
       () => serializePartitionParams(1, 1, 1001),
       { name: 'Error', message: 'Topic partition_count must be between 1 and 1000' }

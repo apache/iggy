@@ -34,7 +34,7 @@ import { compareEpochView, deserializePartitionEpochRoute, deserializePartitionR
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { serializeIdentifier, type Id } from '../wire/identifier.utils.js';
-import { uint32ToBuf } from '../wire/number.utils.js';
+import { assertUInt32, uint32ToBuf } from '../wire/number.utils.js';
 import { deserializeOptions } from '../wire/options.utils.js';
 import { OptionsScope } from '../wire/system/describe-options.command.js';
 import { PartitionKind } from '../wire/message/partitioning.utils.js';
@@ -321,6 +321,7 @@ export class CommandResponseStream extends EventEmitter {
   get busy(): boolean { return this.pendingSubmissions > 0; }
 
   async sendCommand(command: number, payload: Buffer, options: SendCommandOptions = {}): Promise<CommandResponse> {
+    assertUInt32(command, 'command');
     // Only a link cancels a deferred request, the one that it sent.
     if (command === COMMAND_CODE.CancelDeferredRequest)
       throw responseError(command, INVALID_COMMAND);
