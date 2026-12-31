@@ -28,7 +28,7 @@ use super::{
     CREATE_REPLY_BUDGET, CompletionKey, CompletionRelays, commit_retention_truncate,
     committed_reply_commit, decode_relayed_truncation, forward_completion_message,
     handle_metadata_submit, relay_message, reports_for_itself, retention_truncate_request,
-    submit_client_request_on_owner,
+    submit_client_request_on_owner, submit_client_request_on_shard_zero,
 };
 use crate::dispatch::host::ServerHost;
 use crate::dispatch::test_support::{
@@ -47,7 +47,8 @@ use futures::channel::oneshot;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 
 use iggy_binary_protocol::requests::cluster::{
-    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+    ManageClusterRequest, ReportClusterTransitionRequest, WireClusterAction, WirePlacementStep,
+    WireStoreDuty,
 };
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
@@ -2371,4 +2372,34 @@ fn given_a_migration_producer_blocker_when_forwarded_should_require_its_own_node
     };
     assert!(reports_for_itself(&report, 4));
     assert!(!reports_for_itself(&report, 2));
+}
+
+#[compio::test]
+async fn given_a_cut_short_target_probe_when_submitting_voter_change_should_reply_transient_not_accepted()
+ {
+    let bus = SpyBus::default();
+    let shard = Rc::new(test_shard(&bus, PRIMARY, REPLICAS, FIRST_BOOT));
+    attach_root_session(&shard, 1, 1);
+    shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .begin_storage_verification();
+    let manage = ManageClusterRequest {
+        request_id: 99,
+        expected_revision: 0,
+        action: WireClusterAction::RemoveMetadataVoter {
+            node: 2,
+            primary_node: PRIMARY,
+        },
+    };
+    let request = request_message(Operation::ManageCluster, 1, 1, 1, &manage.to_bytes());
+
+    let reply = submit_client_request_on_shard_zero(&shard, request)
+        .await
+        .expect("a rejection reply");
+    let body = &reply.as_slice()[HEADER_SIZE..reply.header().size as usize];
+    assert!(body.len() >= 12, "result-framed rejection body");
+    let code = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    assert_eq!(code, IggyError::TransientNotAccepted.as_code());
 }

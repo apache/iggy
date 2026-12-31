@@ -676,3 +676,83 @@ fn given_a_topic_object_with_a_read_cache_when_restoring_should_keep_what_the_to
         }
     );
 }
+
+#[test]
+fn given_a_plan_error_when_checking_needs_operator_should_require_operator_intervention() {
+    let prefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 2,
+        partition_id: 0,
+        created_revision: 3,
+    };
+    let other = ObjectPrefix {
+        partition_id: 1,
+        ..prefix
+    };
+    for error in [
+        OriginRecoveryError::Plan {
+            prefix,
+            error: RecoveryPlanError::ManifestOfAnotherPartition {
+                expected: prefix,
+                found: other,
+            },
+        },
+        OriginRecoveryError::Plan {
+            prefix,
+            error: RecoveryPlanError::NotLongTermSegments(prefix),
+        },
+    ] {
+        assert!(error.needs_operator(), "{error:?}");
+    }
+}
+
+/// A recovery that stops on what the store holds, or on link settings that
+/// the configuration lacks, stops the same way at every later attempt, while
+/// one whose linked peers moved on plans again at the next check.
+#[test]
+fn given_each_recovery_error_of_a_pinned_or_linked_topic_when_checking_needs_operator_should_tell_the_lasting_ones()
+ {
+    let topic = TopicKey {
+        stream_id: 1,
+        topic_id: 2,
+        created_revision: 3,
+    };
+    let prefix = ObjectPrefix {
+        stream_id: 1,
+        topic_id: 2,
+        partition_id: 0,
+        created_revision: 3,
+    };
+    for (error, needs_operator) in [
+        (
+            OriginRecoveryError::UnlinkedPullers {
+                records: "dc-q".to_owned(),
+            },
+            true,
+        ),
+        (OriginRecoveryError::PinnedTopicGone(topic), true),
+        (
+            OriginRecoveryError::PinnedObjectGone {
+                prefix,
+                key: "segment".to_owned(),
+            },
+            true,
+        ),
+        (
+            OriginRecoveryError::LinkTailMoved {
+                prefix,
+                cutover: 9,
+                peers: "dc-q".to_owned(),
+            },
+            false,
+        ),
+        (
+            OriginRecoveryError::LinkFenceLapsed {
+                took: Duration::from_secs(1),
+            },
+            false,
+        ),
+    ] {
+        assert_eq!(error.needs_operator(), needs_operator, "{error:?}");
+    }
+}

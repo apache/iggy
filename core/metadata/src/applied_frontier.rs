@@ -61,6 +61,8 @@ pub struct AppliedFrontier {
     tiered_storage_ready: AtomicBool,
     store_identity_verified: AtomicBool,
     store_claimed_by_another: AtomicBool,
+    origin_recovery_pending: AtomicBool,
+    origin_recovery_running: AtomicBool,
     store_mutations: AtomicU64,
     applied_settled_primary_hint: AtomicBool,
 }
@@ -73,6 +75,15 @@ pub struct StoreMutation<'a>(&'a AtomicU64);
 impl Drop for StoreMutation<'_> {
     fn drop(&mut self) {
         let _: u64 = self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Active origin recovery run on shard 0, cleared on drop.
+pub struct OriginRecoveryGuard<'a>(&'a AtomicBool);
+
+impl Drop for OriginRecoveryGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -145,6 +156,8 @@ impl AppliedFrontier {
             tiered_storage_ready: AtomicBool::new(false),
             store_identity_verified: AtomicBool::new(false),
             store_claimed_by_another: AtomicBool::new(false),
+            origin_recovery_pending: AtomicBool::new(false),
+            origin_recovery_running: AtomicBool::new(false),
             store_mutations: AtomicU64::new(0),
             applied_settled_primary_hint: AtomicBool::new(false),
         }
@@ -257,6 +270,41 @@ impl AppliedFrontier {
     #[must_use]
     pub fn store_claimed_by_another(&self) -> bool {
         self.store_claimed_by_another.load(Ordering::Acquire)
+    }
+
+    /// Record whether the geo topics of a lost cluster wait for their
+    /// recovery from this node's store: the last check that read the store
+    /// identity found it naming that cluster, and this node is told to
+    /// recover it or holds topics restored from it. Before such a check, as
+    /// after a restart while the store does not answer, whether this node is
+    /// told to recover one or holds topics of an unfinished restore. False
+    /// until the server's identity check sets it.
+    pub fn set_origin_recovery_pending(&self, pending: bool) {
+        self.origin_recovery_pending
+            .store(pending, Ordering::Release);
+    }
+
+    /// Whether an origin recovery is under way, as
+    /// [`Self::set_origin_recovery_pending`] last recorded it. The metadata
+    /// primary then admits no placement operation and no voter change.
+    #[must_use]
+    pub fn origin_recovery_pending(&self) -> bool {
+        self.origin_recovery_pending.load(Ordering::Acquire)
+    }
+
+    /// Mark an origin recovery run as actively executing until the returned
+    /// guard drops. While held, placement coordination holds back new metadata
+    /// voter changes without blocking placements that recovery waits for.
+    #[must_use]
+    pub fn begin_origin_recovery(&self) -> OriginRecoveryGuard<'_> {
+        self.origin_recovery_running.store(true, Ordering::Release);
+        OriginRecoveryGuard(&self.origin_recovery_running)
+    }
+
+    /// Whether an origin recovery run is actively executing on this node.
+    #[must_use]
+    pub fn origin_recovery_running(&self) -> bool {
+        self.origin_recovery_running.load(Ordering::Acquire)
     }
 
     /// Record shard 0's current `is_applied_settled_primary` answer so peer

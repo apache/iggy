@@ -473,6 +473,11 @@ where
             return true;
         };
         if let WirePlacementStep::MetadataVoters { primary } = *step {
+            let frontier = self.plane.metadata().applied_frontier();
+            if frontier.origin_recovery_running() {
+                self.discard_placement_step(report);
+                return false;
+            }
             let Some((members, next)) = self.plane.metadata().mux_stm.streams().read(|inner| {
                 inner.cluster.placement(*operation_id).and_then(|record| {
                     inner
@@ -482,12 +487,16 @@ where
             }) else {
                 return false;
             };
-            let live = self.probe_metadata_target_voters(&members).await;
+            let Some(live) = self.probe_metadata_target_voters(&members).await else {
+                self.discard_placement_step(report);
+                return false;
+            };
+            if frontier.origin_recovery_running() {
+                self.discard_placement_step(report);
+                return false;
+            }
             if let Err(shortfall) = metadata_target_quorum_check(&members, next, live) {
-                // The primary confirms itself unless the probe was cut short.
-                if live.confirmed != 0 {
-                    self.log_target_shortfall(*operation_id, &shortfall);
-                }
+                self.log_target_shortfall(*operation_id, &shortfall);
                 self.discard_placement_step(report);
                 return false;
             }
@@ -581,14 +590,14 @@ where
             return;
         }
         let own = consensus.node_id();
-        let away = metadata
-            .mux_stm
-            .streams()
-            .read(|inner| inner.cluster.maintained_nodes() | inner.cluster.leaving_nodes());
-        let is_away = |node: u8| away & 1_u32.checked_shl(u32::from(node)).unwrap_or(0) != 0;
-        if !is_away(own) {
+        let is_in =
+            |nodes: u32, node: u8| nodes & 1_u32.checked_shl(u32::from(node)).unwrap_or(0) != 0;
+        let Some(draining) = metadata.mux_stm.streams().read(|inner| {
+            let away = inner.cluster.maintained_nodes() | inner.cluster.leaving_nodes();
+            is_in(away, own).then(|| away | inner.cluster.departing_voters())
+        }) else {
             return;
-        }
+        };
         let view = consensus.view();
         let now = self.bus.monotonic_now();
         let asked = self.placement_coordinator.borrow().handoff;
@@ -603,7 +612,7 @@ where
             .nodes()
             .iter()
             .copied()
-            .filter(|node| *node != own && !is_away(*node))
+            .filter(|node| *node != own && !is_in(draining, *node))
             .filter(|node| {
                 observations.iter().any(|peer| {
                     peer.node == *node
@@ -1366,6 +1375,44 @@ mod tests {
         assert_eq!(logged(&shard), BTreeMap::new());
     }
 
+    /// A primary in a maintenance window does not confirm itself, so a probe
+    /// that no target voter answers ends with nothing confirmed. That is a
+    /// shortfall too, not a probe that was cut short.
+    #[compio::test]
+    async fn given_a_maintained_primary_when_no_target_voter_answers_should_log_the_shortfall() {
+        const WINDOW: u64 = 53;
+        let (mut shard, _inbox) = owner();
+        let mut inner = leaving_voter(false);
+        let _: Option<PlacementRecord> = inner.cluster.placements.insert(
+            WINDOW,
+            PlacementRecord {
+                operation_id: WINDOW,
+                request_id: 3,
+                static_roster: 0b111,
+                kind: PlacementKind::Maintain { node: 0 },
+                phase: PlacementPhase::Maintaining,
+                revision: WINDOW,
+                inflight: BTreeSet::new(),
+                moves_started: 0,
+                moves_completed: 0,
+                moves_abandoned: 0,
+                created_at_us: 0,
+            },
+        );
+        install(&mut shard, inner);
+
+        let lost = voter_step();
+        let mut probed = pin!(shard.placement_step_current(&lost));
+        assert_eq!(futures::poll!(&mut probed), Poll::Pending);
+        advance(&shard, PROBE_TIMEOUT);
+
+        assert!(!probed.await);
+        assert_eq!(
+            shard.placement_coordinator.borrow().missing_voters,
+            BTreeMap::from([(OPERATION, vec![0, SOURCE])])
+        );
+    }
+
     /// Node 2 leaves the metadata voters 0 to 2, after a cancelled voter
     /// change when `closed_change`.
     fn leaving_voter(closed_change: bool) -> StreamsInner {
@@ -1520,5 +1567,34 @@ mod tests {
             expected_revision: OPERATION_REVISION,
             step,
         }
+    }
+
+    #[compio::test]
+    async fn given_active_origin_recovery_when_checking_metadata_voters_step_should_discard_without_probing()
+     {
+        let (mut shard, _inbox) = owner();
+        install(&mut shard, leaving_voter(false));
+        let report = propose(
+            &shard,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            false,
+        );
+        let guard = shard
+            .plane
+            .metadata()
+            .applied_frontier()
+            .begin_origin_recovery();
+
+        assert!(!shard.placement_step_current(&report).await);
+        assert_eq!(shard.bus.sent.borrow().len(), 0);
+        assert_eq!(shard.placement_coordinator.borrow().proposed.len(), 0);
+        drop(guard);
+        assert!(
+            !shard
+                .plane
+                .metadata()
+                .applied_frontier()
+                .origin_recovery_running()
+        );
     }
 }

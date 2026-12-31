@@ -1333,6 +1333,7 @@ fn given_removed_voter_admission_refusal_when_checking_classification_should_rep
     for refusal in [
         IggyError::ClusterMetadataVoterRemoved,
         IggyError::ClusterStoreObjectsHeld,
+        IggyError::ClusterOriginRecoveryPending,
     ] {
         assert!(super::super::is_admission_refusal(&refusal), "{refusal}");
     }

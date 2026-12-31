@@ -179,6 +179,10 @@ where
                 && (consensus_ready(consensus) || consensus.is_learner())
                 && !consensus.has_untrusted_log()
                 && !consensus.is_transferring()
+                // A node that shuts down could stop right after the cut. The
+                // primary drops the nodes in a maintenance window itself,
+                // because this node may not have applied its newest window.
+                && !self.is_leaving()
                 && entry_ready
                 && connected.count_ones() as usize >= target_quorum(target),
         );
@@ -229,6 +233,23 @@ where
             .fold(0, |nodes, node| nodes | node_mask(&[node]))
     }
 
+    /// The nodes that could stop right after a cut, which no target counts:
+    /// those in a maintenance window, and this one while it shuts down. A
+    /// peer answers from the windows it applied, which can trail this primary.
+    fn stopping_nodes(&self, consensus: &VsrConsensus<B>) -> u32 {
+        let maintained = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| inner.cluster.maintained_nodes());
+        if self.is_leaving() {
+            maintained | node_mask(&[consensus.node_id()])
+        } else {
+            maintained
+        }
+    }
+
     /// Last completed probe of each metadata target on shard 0 in the current
     /// view.
     #[must_use]
@@ -248,14 +269,17 @@ where
     }
 
     /// Probe the proposed metadata voters with a fresh challenge scoped to this view and membership revision.
-    pub async fn probe_metadata_target_voters(&self, target_members: &[u8]) -> TargetVoters {
+    /// `None` when the probe was cut short: this node stopped leading the
+    /// view, the membership revision changed, or the challenge was replaced.
+    pub async fn probe_metadata_target_voters(
+        &self,
+        target_members: &[u8],
+    ) -> Option<TargetVoters> {
         // Run one target probe at a time so an overlapping caller does not
         // overwrite an in-flight challenge and leave the first without answers.
         let _probe_guard = self.target_probe_lock.lock().await;
         let metadata = self.plane.metadata();
-        let Some(consensus) = metadata.consensus.as_ref() else {
-            return TargetVoters::default();
-        };
+        let consensus = metadata.consensus.as_ref()?;
         let state_snapshot = || {
             metadata.mux_stm.streams().read(|state| {
                 (
@@ -281,7 +305,7 @@ where
                 ) == source
         };
         if !current() {
-            return TargetVoters::default();
+            return None;
         }
         let target = node_mask(target_members);
         let now = self.bus.monotonic_now();
@@ -301,7 +325,7 @@ where
                 pending &= !bit;
             }
             if !current() {
-                return TargetVoters::default();
+                return None;
             }
         }
         let mut replies = TargetReplies {
@@ -310,7 +334,7 @@ where
         };
         for _ in 0..=FRESH_TARGET_PROBE_WAIT.as_millis() / FRESH_TARGET_PROBE_POLL.as_millis() {
             if !current() {
-                return TargetVoters::default();
+                return None;
             }
             {
                 let mut state = self.primary_rebalance.borrow_mut();
@@ -319,13 +343,10 @@ where
                     if pending & bit == 0 {
                         continue;
                     }
-                    let Some(challenge) = state
+                    let challenge = state
                         .target_peer(&members, node)
                         .and_then(|peer| peer.target_challenge)
-                        .filter(|probe| probe.nonce == nonce)
-                    else {
-                        return TargetVoters::default();
-                    };
+                        .filter(|probe| probe.nonce == nonce)?;
                     if let Some(reply) = challenge.reply {
                         replies.record(reply, bit);
                         pending &= !bit;
@@ -339,12 +360,13 @@ where
             }
             self.bus.sleep(remaining.min(FRESH_TARGET_PROBE_POLL)).await;
         }
-        replies.retain(self.connected_nodes(consensus, target));
+        replies.retain(self.connected_nodes(consensus, target) & !self.stopping_nodes(consensus));
         let voters = replies.voters(target, &members);
-        if current() {
-            self.record_completed_target_probe(source, operation_id, target, voters);
+        if !current() {
+            return None;
         }
-        voters
+        self.record_completed_target_probe(source, operation_id, target, voters);
+        Some(voters)
     }
 
     fn record_completed_target_probe(

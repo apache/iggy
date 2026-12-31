@@ -261,6 +261,28 @@ pub enum OriginRecoveryError {
     PinnedObjectGone { prefix: ObjectPrefix, key: String },
 }
 
+impl OriginRecoveryError {
+    /// Whether every later attempt stops the same way until an operator
+    /// changes the store, the metadata or the configuration.
+    #[must_use]
+    pub const fn needs_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::OtherOrigin { .. }
+                | Self::UnlinkedPullers { .. }
+                | Self::UndecodableTopic { .. }
+                | Self::Manifest { .. }
+                | Self::Plan { .. }
+                | Self::NotEmpty(_)
+                | Self::RecoveredByAnother(_)
+                | Self::InvalidRecord
+                | Self::Unrestorable(_)
+                | Self::PinnedTopicGone(_)
+                | Self::PinnedObjectGone { .. }
+        )
+    }
+}
+
 /// The machine-readable summary of one recovery, stored next to its record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryReport {
@@ -1222,9 +1244,12 @@ impl OriginRecovery {
     ) -> Result<ProbedPartition, OriginRecoveryError> {
         let trim_point = match read_manifest(store, layout, &prefix).await? {
             Some(manifest) if manifest.prefix != prefix => {
-                return Err(OriginRecoveryError::LinkPlan {
+                return Err(OriginRecoveryError::Plan {
                     prefix,
-                    reason: format!("its manifest is of {:?}", manifest.prefix),
+                    error: RecoveryPlanError::ManifestOfAnotherPartition {
+                        expected: prefix,
+                        found: manifest.prefix,
+                    },
                 });
             }
             manifest => manifest.and_then(|manifest| manifest.trim_point),
