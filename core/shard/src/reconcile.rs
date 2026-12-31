@@ -19,16 +19,22 @@
 use super::TaggedSender;
 #[cfg(any(test, feature = "simulator"))]
 use super::validate_sender_ordering;
-use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
+use super::{
+    IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, RestorableMetadataStm, ShardFrame,
+};
 #[cfg(any(test, feature = "simulator"))]
 use crate::shards_table::PartitionShards;
 use crate::shards_table::ShardsTable;
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::migration::MigrationGate;
 use partitions::IggyPartition;
+use server_common::Message;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -306,6 +312,80 @@ where
                 created_revision,
                 up_to_offset: Some(up_to_offset),
             });
+        }
+    }
+
+    /// Run the segment cleaner pass that [`Self::request_clean_partition`]
+    /// staged for `namespace`.
+    pub(crate) async fn on_clean_partition(
+        &self,
+        namespace: IggyNamespace,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        // A fenced partition still belongs to the closed import until this
+        // replica applies the opening for the whole catalog.
+        if self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|state| state.cluster.migration.gate() == MigrationGate::ImportClosed)
+        {
+            return;
+        }
+        // Pump-side: the single writer of partition state. The timer
+        // task already resolved the retention decision off-pump, so
+        // this only mutates, serialized with reads on the same loop.
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        // The I/O lane finishes a removal after its pass, so a voter that
+        // removes on every pass would never report from the end of one. It
+        // reports the start the previous removal left before the next one.
+        let dispatched = partition.has_io_dispatcher();
+        if dispatched {
+            self.report_retention_start(namespace, partition);
+        }
+        let removal = partition
+            .clean_expired_segments(now, message_expiry, max_bytes)
+            .await;
+        if removal.invalidates_transfer {
+            self.drop_partition_transfer_state(namespace, partition);
+        }
+        if removal.segments > 0 {
+            tracing::debug!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                segments = removal.segments,
+                messages = removal.messages,
+                "segment cleaner removed sealed segments"
+            );
+        }
+        if removal.budget_spent {
+            // The pass stopped on its per-frame budget with more to
+            // remove. Leaving the rest to the next interval tick
+            // caps reclaim at one budget per interval, which a
+            // producer outruns forever on small segments. Re-stage
+            // as a frame rather than looping, so the pump keeps
+            // interleaving consensus ticks between passes. This
+            // terminates: a pass re-arms only when MORE than a full
+            // budget was removable and it retires exactly the
+            // budget, so the backlog strictly shrinks; a pass held
+            // by the consumer barrier stops at or below the budget
+            // and does not re-arm at all. The re-staged pass reports
+            // the start it reaches. A refused one waits for the cleaner's
+            // next pass.
+            let _: bool = self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+        } else if !dispatched {
+            self.report_retention_start(namespace, partition);
         }
     }
 
