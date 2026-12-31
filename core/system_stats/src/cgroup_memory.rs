@@ -64,7 +64,7 @@ fn memory_stats_for(cgroup: &str, mounts: &str, host_total_memory: u64) -> Optio
     // mount only a subtree, so the membership path is relative to its root.
     let v1 = v1_cgroup_path(cgroup);
     let path = v1.or_else(|| v2_cgroup_path(cgroup))?;
-    let (leaf, mount, files) = mounts.lines().find_map(|line| {
+    let samples = mounts.lines().filter_map(|line| {
         let (paths, filesystem) = line.split_once(" - ")?;
         let mut fields = filesystem.split_ascii_whitespace();
         let files = match (fields.next()?, v1) {
@@ -76,9 +76,15 @@ fn memory_stats_for(cgroup: &str, mounts: &str, host_total_memory: u64) -> Optio
         let root = mount_path(mount_fields.nth(3)?);
         let mount = mount_path(mount_fields.next()?);
         let relative = path.strip_prefix(root).ok()?;
-        Some((mount.join(relative), mount, files))
-    })?;
-    available_memory_within(&leaf, &mount, files, host_total_memory)
+        available_memory_within(&mount.join(relative), &mount, files, host_total_memory)
+    });
+    samples.reduce(|mut memory, other| {
+        memory.total = memory.total.min(other.total);
+        if other.stats.available < memory.stats.available {
+            memory.stats = other.stats;
+        }
+        memory
+    })
 }
 
 fn mount_path(field: &str) -> PathBuf {
@@ -417,6 +423,36 @@ mod tests {
             memory_stats_for("0::/pod ab/iggy", &mounts, HOST_TOTAL),
             None
         );
+    }
+
+    #[test]
+    fn given_overlapping_mounts_when_sampling_should_use_both_limits_in_either_order() {
+        let root = tempdir().unwrap();
+        let subtree = root.path().join("subtree");
+        let hierarchy = root.path().join("hierarchy");
+        create_dir_all(&subtree).unwrap();
+        create_dir_all(&hierarchy).unwrap();
+        write(subtree.join("memory.max"), "500").unwrap();
+        write(subtree.join("memory.current"), "100").unwrap();
+        write(subtree.join("memory.stat"), "anon 90\n").unwrap();
+        write(hierarchy.join("memory.max"), "1000").unwrap();
+        write(hierarchy.join("memory.current"), "950").unwrap();
+        write(hierarchy.join("memory.stat"), "anon 800\n").unwrap();
+        let narrow = format!(
+            "31 27 0:25 /pod {} rw - cgroup2 cgroup rw",
+            subtree.display()
+        );
+        let wide = format!(
+            "32 27 0:25 / {} rw - cgroup2 cgroup rw",
+            hierarchy.display()
+        );
+        for mounts in [format!("{narrow}\n{wide}"), format!("{wide}\n{narrow}")] {
+            let memory = memory_stats_for("0::/pod", &mounts, HOST_TOTAL).unwrap();
+            assert_eq!(memory.total, 500);
+            assert_eq!(memory.stats.limit, 1000);
+            assert_eq!(memory.stats.available, 50);
+            assert_eq!(memory.stats.anon, Some(800));
+        }
     }
 
     #[test]
