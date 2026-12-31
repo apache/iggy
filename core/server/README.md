@@ -137,7 +137,9 @@ On the 0.10.1-edge.17 line, revision 28 adds `GeoNote::Forget`, versioned geo no
 
 Revision 32 combines the geo position changes with revision 31's expiry transfer. [Upgrade all geo peers together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32).
 
-Revision 35 branches from revision 32. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 32 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-35).
+Revision 33 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 18 for a checkpoint that carries one, such as the state transfer of the partition. Revision 32 refuses the trim command and that format. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-33).
+
+Revision 35 branches from revision 33. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 33 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-35).
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -365,12 +367,14 @@ The gate uses elapsed time, so a brief view or role change preserves existing
 credit without restarting its lifetime. A restarted node has no credit until
 fresh evidence arrives. Single-replica nodes do not require network evidence.
 A primary advertises evidence to a backup only after that backup answered its
-previous probe. The backup ages the evidence from the arrival of that previous
-probe. A delayed probe therefore cannot extend backup credit past K. The one
-exception is a primary restart in the same view: a late probe of the old
-incarnation can then add its own transit time. The aging costs up to one probe
-interval of credit. If the primary stops probing, a backup therefore stops
-admitting up to one probe interval before the primary does.
+previous probe, and ages the evidence to the arrival of that answer. The backup
+ages the evidence from the arrival of that previous probe, so the time between
+the two probes counts once. A delayed probe therefore cannot extend backup
+credit past K. A probe carries the evidence of the probes before it, and with
+three or more voters the primary can renew its own evidence from another backup
+almost one probe interval after its last probe of this one. If the primary
+stops probing, a backup on healthy links therefore stops admitting up to about
+two probe intervals (2 seconds) before the primary does.
 K is a lease, not an instantaneous revocation guarantee.
 
 Message and size counters in stream, topic and system stats (`get_stream`,
@@ -1836,7 +1840,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 32, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-35) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 33, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-35) for all voters and learners.
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1846,11 +1850,11 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32 or 33.
 
-Those clusters and clusters on revisions 23 through 32 can also reuse them in a coordinated restart to revision 35. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32 or 35.
+Those clusters and clusters on revisions 23 through 33 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
 
-A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
+A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 
 Revision 16 can open a revision 17 directory but cannot replay a new `CreateTopic` entry. To roll back, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before starting revision 16.
 

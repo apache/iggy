@@ -30,6 +30,10 @@ use iggy::prelude::ClusterOperationBlocker;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+mod activation;
+mod cancel_after_stop;
+mod maintenance_window;
+
 const SOURCE: Digest = TARGET;
 const TARGET: Digest = Digest([2; 32]);
 const HISTORICAL: Digest = Digest([3; 32]);
@@ -513,30 +517,34 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
 
     let refused = controller.accept(plan, &assessment);
 
-    // Every refused first hop is listed, including the restart to the
-    // candidate that does not lead to this target.
+    // The search reports every restart that leaves the source, also the one
+    // to the candidate, which does not reach the target.
     let candidate = candidate_identity().expect("candidate").key;
-    let refusals = [destination.clone(), candidate].map(|to| RefusedRoute {
-        steps: vec![(historical.key.clone(), to, StepMode::CoordinatedRestart)],
-        reason: RouteRefusal::ModeNotAccepted,
-    });
+    let from = &historical.key;
+    let alternatives: Vec<RefusedRoute> = [&destination, &candidate]
+        .into_iter()
+        .map(|to| RefusedRoute {
+            steps: vec![(from.clone(), to.clone(), StepMode::CoordinatedRestart)],
+            reason: RouteRefusal::ModeNotAccepted,
+        })
+        .collect();
     assert!(
         matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
     );
     assert_eq!(assessment.routes.feasible, Vec::new());
-    assert_eq!(assessment.routes.refused, refusals.to_vec());
+    assert_eq!(assessment.routes.refused, alternatives);
     let explanation = assessment.explain();
     assert_eq!(
         explanation
             .lines()
             .filter(|line| line.starts_with("Refused: ") || line.starts_with("Feasible: "))
             .collect::<Vec<_>>(),
-        refusals
-            .iter()
-            .map(|route| format!(
-                "Refused: {} to {} by coordinated_restart: the operator does not accept this mode.",
-                historical.key, route.steps[0].1
+        [&destination, &candidate]
+            .into_iter()
+            .map(|to| format!(
+                "Refused: {} to {to} by coordinated_restart: the operator does not accept this mode.",
+                historical.key
             ))
             .collect::<Vec<_>>(),
         "{explanation}"

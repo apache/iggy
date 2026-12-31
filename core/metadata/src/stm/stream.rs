@@ -24,8 +24,9 @@ use crate::stm::cluster::{MoveRecord, MoveSubject, StoredConfiguration, group_co
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
-    JoinConsumerGroupRequest, LeaveConsumerGroupRequest, RefreshConsumerGroupSessionRequest,
-    RemoveConsumerGroupMemberRequest, RemoveConsumerGroupMembersRequest,
+    CreateConsumerGroupRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
+    RefreshConsumerGroupSessionRequest, RemoveConsumerGroupMemberRequest,
+    RemoveConsumerGroupMembersRequest,
 };
 use crate::stm::id_slab::IdSlab;
 use crate::stm::lifecycle::{
@@ -59,9 +60,7 @@ use iggy_binary_protocol::requests::cluster::{
     BindClusterNodeRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
     WireMovePartition,
 };
-use iggy_binary_protocol::requests::consumer_groups::{
-    CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
-};
+use iggy_binary_protocol::requests::consumer_groups::DeleteConsumerGroupRequest;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
 };
@@ -770,6 +769,16 @@ impl Topic {
     #[must_use]
     pub fn shares_one_incarnation(&self) -> bool {
         self.is_geo() || self.shadow.is_some()
+    }
+
+    /// The incarnation under which the peers address every partition of the
+    /// topic, see [`Self::shares_one_incarnation`]. `None` for a topic whose
+    /// partitions carry revisions of their own, and for one without any.
+    #[must_use]
+    pub fn incarnation(&self) -> Option<u64> {
+        self.shares_one_incarnation()
+            .then(|| self.partitions.first().map(|first| first.created_revision))
+            .flatten()
     }
 
     pub(crate) fn rebalance_consumer_groups(&mut self, metadata_op: u64, timestamp: IggyTimestamp) {

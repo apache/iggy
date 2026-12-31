@@ -73,6 +73,7 @@ mod budgets;
 mod chains;
 mod deferred;
 mod multi_target;
+mod replica;
 mod serving;
 mod split;
 mod waits;
@@ -211,12 +212,21 @@ impl Fixture {
         &self,
         wire: &FetchMessagesRequest,
     ) -> Result<(BusMessage, Vec<FetchReadGuard>), IggyError> {
+        self.fetch_holding_from(wire, false).await
+    }
+
+    /// [`Self::fetch_holding`] that a backup may serve when `from_replica`.
+    async fn fetch_holding_from(
+        &self,
+        wire: &FetchMessagesRequest,
+        from_replica: bool,
+    ) -> Result<(BusMessage, Vec<FetchReadGuard>), IggyError> {
         let request = fetch_request(&wire.to_bytes());
         fetch_messages(
             &self.shard,
             &self.sessions,
             (ClientOrigin::capture(&self.bus, TRANSPORT), &request),
-            (wire, None),
+            (wire, None, from_replica),
             (TRANSPORT, CLIENT, &self.attachment, DEFAULT_ROOT_USER_ID),
         )
         .await
@@ -231,13 +241,19 @@ impl Fixture {
 
     /// [`Self::serve`] for a frame that arrived at `origin`.
     async fn serve_from(&self, origin: ClientOrigin, body: &[u8]) {
+        self.serve_code_from(origin, FETCH_MESSAGES_CODE, body)
+            .await;
+    }
+
+    /// [`Self::serve_from`] under the command `code`.
+    async fn serve_code_from(&self, origin: ClientOrigin, code: u32, body: &[u8]) {
         let config = Arc::new(ServerConfig::default());
         handle_non_replicated_request(
             &self.shard,
             &self.sessions,
             &config,
             origin,
-            fetch_request(body),
+            request_with_code(code, body),
             ConnectionContext {
                 bound: Some((CLIENT, SESSION)),
                 attachment: Some(self.attachment.clone()),
@@ -499,12 +515,27 @@ impl StoredOffsets {
     }
 }
 
+/// The status of a reply frame.
+fn reply_status(frame: &[u8]) -> u32 {
+    const STATUS: usize = std::mem::offset_of!(ReplyHeader, status);
+    u32::from_le_bytes(
+        frame[STATUS..STATUS + size_of::<u32>()]
+            .try_into()
+            .expect("the reply holds a status"),
+    )
+}
+
 /// `body` as a fetch request of the root session.
 fn fetch_request(body: &[u8]) -> Message<RoutedRequestHeader> {
+    request_with_code(FETCH_MESSAGES_CODE, body)
+}
+
+/// `body` as a request of the root session under the command `code`.
+fn request_with_code(code: u32, body: &[u8]) -> Message<RoutedRequestHeader> {
     request_message(Operation::NonReplicated, CLIENT, SESSION, REQUEST, body).transmute_header(
         |old, header: &mut RoutedRequestHeader| {
             *header = old;
-            let code = FETCH_MESSAGES_CODE.to_le_bytes();
+            let code = code.to_le_bytes();
             header.reserved[..code.len()].copy_from_slice(&code);
         },
     )

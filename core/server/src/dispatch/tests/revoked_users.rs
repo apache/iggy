@@ -50,7 +50,7 @@ const SECRET: [u8; 32] = [0x5a; 32];
 async fn assert_revoked_user_cannot_resume(operation: Operation, primary: bool) {
     let bus = SpyBus::default();
     let directory = tempfile::tempdir().unwrap();
-    let shard = Rc::new(journaled_shard(&bus, directory.path()).await);
+    let shard = Rc::new(Box::pin(journaled_shard(&bus, directory.path())).await);
     let metadata = shard.plane.metadata();
     metadata.mux_stm.users().ensure_root_user("iggy", "hash");
     let create = CreateUserRequest {

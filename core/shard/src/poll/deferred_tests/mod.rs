@@ -28,8 +28,8 @@ use super::*;
 use crate::poll::completion::PollCompletionLane;
 use crate::poll::test_support::{
     PollTestMetadata, commit_messages, delete_history, grant_quorum_lease, install_group_owner,
-    partition_with_messages, partition_with_messages_at_revision, primary_with_pending_view_write,
-    store_consumer_offset,
+    normal_backup, partition_with_messages, partition_with_messages_at_revision,
+    primary_with_pending_view_write, store_consumer_offset,
 };
 use crate::poll::timeout_tests::{PollTestBus, evict_messages_for_disk_dispatch};
 use crate::shards_table::PapayaShardsTable;

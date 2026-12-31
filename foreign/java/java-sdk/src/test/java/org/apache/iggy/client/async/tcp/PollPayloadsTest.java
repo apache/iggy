@@ -106,7 +106,7 @@ class PollPayloadsTest {
         assertThat(poll.refCnt()).isZero();
 
         ByteBuf fetch = Unpooled.buffer(1).writeByte(1);
-        var fetched = router.fetchRequest(fetch, TOPIC, 0, Long.MAX_VALUE, state);
+        var fetched = router.fetchRequest(fetch, TOPIC, 0, Long.MAX_VALUE, state, null);
         assertThatThrownBy(fetched::join).hasCauseInstanceOf(IndexOutOfBoundsException.class);
         assertThat(fetch.refCnt()).isZero();
     }
