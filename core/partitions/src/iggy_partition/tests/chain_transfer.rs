@@ -1995,6 +1995,27 @@ async fn given_no_store_to_ask_when_offering_should_send_the_bytes_on_the_sender
     assert_eq!(offered(&offer), [0, 2, 4, 6]);
 }
 
+/// Boot could not load the offset file of a consumer on the sender, so an
+/// offer would carry no offset for it. The receiver would drop the offset it
+/// holds, and as the primary delete objects that a peer keeps for it.
+#[compio::test]
+async fn given_a_consumer_offset_that_did_not_load_when_offering_a_tiered_partition_should_refuse()
+{
+    let (_directory, mut origin) = Box::pin(tiered_origin()).await;
+    assert!(origin.seed_stranded_consumer_offset(ConsumerKind::Consumer, 7));
+
+    let refusal = origin.state_transfer_offer(&repair_config()).await;
+
+    assert!(
+        matches!(
+            refusal,
+            Err(PartitionTransferUnavailable::ConsumerOffsetUnloaded)
+        ),
+        "{refusal:?}"
+    );
+    assert!(PartitionTransferUnavailable::ConsumerOffsetUnloaded.transient());
+}
+
 #[compio::test]
 async fn given_an_evicted_prefix_when_checking_a_move_should_hold_until_every_object_is_readable() {
     let (_directory, mut copy, store) = Box::pin(tiered_origin_with_store()).await;

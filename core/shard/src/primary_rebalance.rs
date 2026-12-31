@@ -30,7 +30,6 @@
 //! overloaded node requires a view-change quorum including itself before
 //! handing off a partition, see [`crate::overload`].
 
-use crate::commit_batch;
 use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame, ShardsTable};
 use consensus::{
     Consensus, GroupRole, HeartbeatSchedule, Learner, MetadataHandle, PartitionsHandle,
@@ -42,8 +41,8 @@ use iggy_binary_protocol::primitives::partition_status::{
 };
 use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::{
-    Command, CommitReplyEntry, ConsensusHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
-    PrimaryRebalanceHeader, PrimaryRebalanceKind, StartViewChangeHeader,
+    Command, ConsensusHeader, HEADER_SIZE, HeartbeatState, PrepareHeader, PrimaryRebalanceHeader,
+    PrimaryRebalanceKind, StartViewChangeHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -132,10 +131,11 @@ mod moves;
 mod outbox;
 mod pacing;
 mod shedding;
+mod takers;
 #[cfg(test)]
 pub mod tests;
 
-use answers::{HandoffAnswer, HeartbeatAnswers, HeartbeatTerm};
+use answers::{HeartbeatAnswers, HeartbeatTerm};
 use declines::ADMISSION_LAPSE_HANDOFF_AFTER;
 pub use declines::PrimaryDeclines;
 use grants::{CededView, GrantLog};
@@ -152,6 +152,7 @@ pub use shedding::NodeHandoffState;
 pub use shedding::SHED_PASS_INTERVAL;
 #[cfg(test)]
 use shedding::least_given;
+pub use takers::Handoffs;
 
 /// Metadata consensus state and peer observations from shard 0 for cluster
 /// discovery responses.
@@ -1029,7 +1030,7 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let handed_off = match &mut *handoff {
             PrimaryHandoff::Walking {
                 shedding: false, ..
@@ -1113,60 +1114,16 @@ where
     /// its own to wait for.
     pub fn primary_handoff_pending(&self) -> bool {
         matches!(
-            *self.primary_handoff.borrow(),
+            *self.primary_handoff.pass.borrow(),
             PrimaryHandoff::Walking { .. }
         )
-    }
-
-    /// Note the heartbeats of `queue` that leave now, for the pass that walks.
-    pub(crate) fn note_heartbeats_sent(&self, queue: &[commit_batch::QueuedCommit]) {
-        let PrimaryHandoff::Walking {
-            answers,
-            answers_due_at,
-            ..
-        } = &mut *self.primary_handoff.borrow_mut()
-        else {
-            return;
-        };
-        let now = self.plane.partitions().tick_clock().now();
-        // The `Commit` of a learner is no heartbeat of the group.
-        for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
-            let entry = &queued.entry;
-            answers.note_sent(
-                IggyNamespace::from_raw(entry.group),
-                HeartbeatTerm::from(entry),
-                entry.timestamp_monotonic,
-                now,
-                *answers_due_at,
-            );
-        }
-    }
-
-    /// Note the reply `entry` of `node`, for the pass that walks.
-    pub(crate) fn note_heartbeat_answer(&self, node: u8, entry: &CommitReplyEntry) {
-        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
-            answers.note_answer(
-                IggyNamespace::from_raw(entry.group),
-                node,
-                HeartbeatTerm::from(entry),
-                entry.timestamp_monotonic,
-                HandoffAnswer::from(entry),
-            );
-        }
-    }
-
-    /// The partition `namespace` registered another life of `node`.
-    pub(crate) fn forget_heartbeat_answer(&self, namespace: IggyNamespace, node: u8) {
-        if let PrimaryHandoff::Walking { answers, .. } = &mut *self.primary_handoff.borrow_mut() {
-            answers.forget(namespace, node);
-        }
     }
 
     /// A node that leaves takes no primary: not from a move, not from a
     /// handoff, and not as the first primary of a new partition.
     pub(crate) fn is_leaving(&self) -> bool {
         matches!(
-            *self.primary_handoff.borrow(),
+            *self.primary_handoff.pass.borrow(),
             PrimaryHandoff::Walking {
                 shedding: false,
                 ..
@@ -1219,7 +1176,7 @@ where
         consensus: &VsrConsensus<B>,
         vote: &StartViewChangeHeader,
     ) {
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking { leaving, .. } = &mut *handoff else {
             return;
         };
@@ -1868,13 +1825,13 @@ where
             if self.failover_pending(state, consensus, now) {
                 return;
             }
-            // A backed-off target that may get no move now also sits out as a
-            // source: it lost the primaries moved to it, so it rarely has any
-            // to give.
+            // A node out of its move allowance may take no primary this round,
+            // but it stays a ready voter and may still give primaries away, so
+            // only the choice of target leaves it out.
             let mut allowances = state.move_allowances(now);
-            let mut candidates = state.eligible.clone();
-            for (eligible, allowance) in candidates.iter_mut().zip(&allowances) {
-                *eligible &= *allowance > 0;
+            let mut receivable = state.eligible.clone();
+            for (node, allowance) in receivable.iter_mut().zip(&allowances) {
+                *node &= *allowance > 0;
             }
             // Each planned move joins the moves in flight, so the next
             // pick counts it as done and the round ends in balance.
@@ -1888,18 +1845,23 @@ where
                     * usize::from(self.partition_shards.owner_count()),
             };
             while inflight.moves.len() < REBALANCE_MOVES_INFLIGHT_MAX
-                && let Some(plan) =
-                    metadata.primary_rebalance_candidate(&candidates, state.cursor, &inflight)
+                && let Some(plan) = metadata.primary_rebalance_candidate(
+                    &state.eligible,
+                    state.cursor,
+                    &inflight,
+                    Some(&receivable),
+                )
             {
                 let target = usize::from(plan.target);
                 if let Some(allowance) = allowances.get_mut(target)
-                    && let Some(eligible) = candidates.get_mut(target)
+                    && let Some(node) = receivable.get_mut(target)
                 {
                     *allowance = allowance.saturating_sub(1);
-                    *eligible &= *allowance > 0;
+                    *node &= *allowance > 0;
                 }
-                let mut probe =
-                    probe_header(consensus, self.next_forward_nonce(consensus.replica()));
+                let nonce =
+                    naming_target(self.next_forward_nonce(consensus.replica()), plan.target);
+                let mut probe = probe_header(consensus, nonce);
                 probe.kind = PrimaryRebalanceKind::SourceProbe;
                 probe.namespace = plan.namespace.inner();
                 probe.created_revision = plan.created_revision;
@@ -2747,17 +2709,61 @@ pub fn coordinator_ready<B: MessageBus>(consensus: &VsrConsensus<B>) -> bool {
     consensus.is_primary() && consensus_ready(consensus) && !consensus.votes_to_leave_view()
 }
 
+/// A move probe names its target in its nonce, which every reply and the
+/// grant echo. A witness then answers for the view change that elects that
+/// target, see [`witness_ready`]. The nonce of a probe that names none leaves
+/// these bits clear, and its recipients answer as the target.
+///
+/// Bit 126 is also [`metadata_target::FENCED_ENTRY`], which counts only in
+/// the reply to a metadata probe with bit 127 set. A move probe is no
+/// metadata probe and never sets bit 127, so the two uses never meet.
+const NAMES_TARGET: u128 = 1 << 126;
+const TARGET_SHIFT: u32 = 104;
+
+fn naming_target(nonce: u128, target: u8) -> u128 {
+    nonce | NAMES_TARGET | (u128::from(target) << TARGET_SHIFT)
+}
+
+fn named_target(nonce: u128) -> Option<u8> {
+    (nonce & NAMES_TARGET != 0)
+        .then(|| u8::try_from((nonce >> TARGET_SHIFT) & u128::from(u8::MAX)).ok())
+        .flatten()
+}
+
+/// Whether this replica of `partition` can vote in the view change that
+/// elects `target`, to which `probe` moves the primary. That view change
+/// runs in the next view that the target leads, and a replica that voted in
+/// a later view acknowledges nothing there. Whether this node could lead
+/// does not matter.
+fn witness_ready<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    probe: &PrimaryRebalanceHeader,
+    target: u8,
+) -> bool {
+    let consensus = partition.consensus();
+    partition_history_ready(partition, probe)
+        && consensus
+            .primary_transfer_view(target)
+            .is_some_and(|view| !consensus.acks_fenced_in(view))
+}
+
 /// Whether this replica may take the primary of `partition` that `probe`
-/// offers. A replica on `probation` lost a primary it meant to keep, so a
-/// steady window counts only if traffic flowed through it: a partition that
-/// stood idle proves nothing about how the node copes under load.
+/// offers. A move elects it in the next view it leads, and a replica that
+/// voted in a later view acknowledges nothing there, so it takes none. A
+/// replica on `probation` lost a primary it meant to keep, so a steady window
+/// counts only if traffic flowed through it: a partition that stood idle
+/// proves nothing about how the node copes under load.
 fn partition_ready<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     probe: &PrimaryRebalanceHeader,
     probation: bool,
 ) -> bool {
     let consensus = partition.consensus();
+    let led_view = consensus
+        .primary_transfer_view(consensus.node_id())
+        .unwrap_or_else(|| consensus.view());
     partition_history_ready(partition, probe)
+        && !consensus.acks_fenced_in(led_view)
         && partition.repair().is_none()
         && consensus.commit_min() >= probe.commit
         && consensus.commit_min() == consensus.commit_max()

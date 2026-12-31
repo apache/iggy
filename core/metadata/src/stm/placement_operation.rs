@@ -373,6 +373,7 @@ impl ClusterState {
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -529,6 +530,7 @@ impl ClusterState {
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }

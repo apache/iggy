@@ -54,6 +54,8 @@ use std::borrow::Cow;
 /// MetadataTransitionPruned: [operation_id:8]
 /// ReleasedDiskRecorded: [node:1][incarnation:16]
 /// StoreReleaseDropped:  [node:1][incarnation:16]
+/// RetentionStart: [namespace:8][incarnation:8][configuration_epoch:8]
+///                 [node:1][start_offset:8][metadata_op:8]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportClusterTransitionRequest {
@@ -333,6 +335,32 @@ pub enum ReportClusterTransitionRequest {
         /// Disk that settled its objects.
         incarnation: u128,
     },
+    /// A voter reports the first offset it still holds after local retention
+    /// trimmed its prefix, so the metadata primary can raise the deletion
+    /// floor to the offset every voter has already dropped. A start at or
+    /// below the first offset that the committed floor keeps retracts the
+    /// voter's earlier report.
+    RetentionStart {
+        /// Packed namespace of the partition group.
+        namespace: u64,
+        /// Group creation revision.
+        incarnation: u64,
+        /// Configuration under which the voter reports.
+        configuration_epoch: u64,
+        /// Voter reporting its own retained start.
+        node: u8,
+        /// First offset the voter still retains locally. A voter sends 0
+        /// before each state transfer installs its history. Zero, or any
+        /// start up to the first offset that the committed floor keeps,
+        /// retracts the report.
+        start_offset: u64,
+        /// Metadata op the voter had applied when it read `start_offset`.
+        /// The metadata primary counts the report as a repeat of a floor only
+        /// when the voter had applied the op that opened the floor's
+        /// candidate, so a report sent before the voter's history changed
+        /// confirms no floor that opened after the change.
+        metadata_op: u64,
+    },
 }
 
 /// How a store duty of a node changed.
@@ -472,6 +500,7 @@ const MIGRATION_SEALED_SIZE: usize = 8 * 7 + 1 + 16 * 2;
 const MIGRATION_UNSEALED_SIZE: usize = 8 * 5 + 1;
 const CLEANUP_SIZE: usize = 8;
 const DISK_CLEANUP_SIZE: usize = 1 + 16;
+const RETENTION_START_SIZE: usize = 8 * 3 + 1 + 8 * 2;
 
 impl ReportClusterTransitionRequest {
     /// Discriminant that precedes the report on the wire.
@@ -511,6 +540,7 @@ impl ReportClusterTransitionRequest {
             }
             Self::ReleasedDiskRecorded { .. } => WireClusterTransitionKind::ReleasedDiskRecorded,
             Self::StoreReleaseDropped { .. } => WireClusterTransitionKind::StoreReleaseDropped,
+            Self::RetentionStart { .. } => WireClusterTransitionKind::RetentionStart,
         }
     }
 
@@ -534,6 +564,7 @@ impl ReportClusterTransitionRequest {
                     | ACTIVATION_CROSSED_SIZE
                     | MIGRATION_PRODUCER_STATE_SIZE
                     | MIGRATION_SEALED_SIZE
+                    // Also `RETENTION_START_SIZE`, which has the same length.
                     | MIGRATION_UNSEALED_SIZE
             )
         )
@@ -589,6 +620,7 @@ impl ReportClusterTransitionRequest {
             | Self::MetadataTransitionPruned { .. }
             | Self::ReleasedDiskRecorded { .. }
             | Self::StoreReleaseDropped { .. }
+            | Self::RetentionStart { .. }
             | Self::AdvancePlacement { .. } => None,
         }
     }
@@ -648,6 +680,7 @@ impl ReportClusterTransitionRequest {
             Self::ReleasedDiskRecorded { .. } | Self::StoreReleaseDropped { .. } => {
                 DISK_CLEANUP_SIZE
             }
+            Self::RetentionStart { .. } => RETENTION_START_SIZE,
         }
     }
 }
@@ -936,6 +969,21 @@ impl WireEncode for ReportClusterTransitionRequest {
                 buf.put_u8(node);
                 buf.put_u128_le(incarnation);
             }
+            Self::RetentionStart {
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+                metadata_op,
+            } => {
+                buf.put_u64_le(namespace);
+                buf.put_u64_le(incarnation);
+                buf.put_u64_le(configuration_epoch);
+                buf.put_u8(node);
+                buf.put_u64_le(start_offset);
+                buf.put_u64_le(metadata_op);
+            }
         }
     }
 }
@@ -1179,6 +1227,14 @@ impl WireDecode for ReportClusterTransitionRequest {
                 node: check_node_id(read_u8(buf, at)?, at)?,
                 incarnation: read_u128_le(buf, at + 1)?,
             },
+            WireClusterTransitionKind::RetentionStart => Self::RetentionStart {
+                namespace: read_u64_le(buf, at)?,
+                incarnation: read_u64_le(buf, at + 8)?,
+                configuration_epoch: read_u64_le(buf, at + 16)?,
+                node: check_node_id(read_u8(buf, at + 24)?, at + 24)?,
+                start_offset: read_u64_le(buf, at + 25)?,
+                metadata_op: read_u64_le(buf, at + 33)?,
+            },
         };
         if let Self::MigrationSealed {
             start_offset,
@@ -1373,7 +1429,7 @@ mod tests {
         ]
     }
 
-    fn migration_reports() -> [ReportClusterTransitionRequest; 3] {
+    fn migration_reports() -> [ReportClusterTransitionRequest; 4] {
         [
             ReportClusterTransitionRequest::MigrationProducerState {
                 operation_id: 0x0102,
@@ -1403,12 +1459,20 @@ mod tests {
                 node: 2,
                 unseal_op: 10,
             },
+            ReportClusterTransitionRequest::RetentionStart {
+                namespace: 0x0304,
+                incarnation: 6,
+                configuration_epoch: 7,
+                node: 2,
+                start_offset: 20,
+                metadata_op: 11,
+            },
         ]
     }
 
     #[test]
     fn given_migration_reports_when_encoding_should_pin_the_seal_identity() {
-        let [producer, sealed, unsealed] = migration_reports();
+        let [producer, sealed, unsealed, retention_start] = migration_reports();
         let mut blocked = producer.to_bytes().to_vec();
         assert_eq!(blocked.len(), 50);
         assert_eq!(blocked[0], 32);
@@ -1448,6 +1512,20 @@ mod tests {
         assert!(ReportClusterTransitionRequest::is_encoded_size(
             unseal.len()
         ));
+
+        let start = retention_start.to_bytes();
+        assert_eq!(start.len(), 42);
+        assert_eq!(start[0], 39);
+        assert_eq!(&start[1..9], &[4, 3, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&start[9..17], &6u64.to_le_bytes());
+        assert_eq!(&start[17..25], &7u64.to_le_bytes());
+        assert_eq!(start[25], 2);
+        assert_eq!(&start[26..34], &20u64.to_le_bytes());
+        assert_eq!(&start[34..42], &11u64.to_le_bytes());
+        assert!(ReportClusterTransitionRequest::is_encoded_size(start.len()));
+        let mut bad_node = start.to_vec();
+        bad_node[25] = 32;
+        assert!(ReportClusterTransitionRequest::decode_from(&bad_node).is_err());
     }
 
     #[test]

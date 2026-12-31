@@ -88,6 +88,8 @@ use crate::peer_links::{LinkUnusable, VerifiedLink};
 
 #[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod tests;
 
 /// How long a topic reads plainly after the origin first refused chained
 /// reads, before it tries them again.
@@ -1289,16 +1291,35 @@ impl<L: LinkedLogs> TopicPull<L> {
         }
     }
 
-    /// Hand the pending batches of a partition to the pump.
+    /// Hand the pending batches of a partition to the pump. The rest of a
+    /// read of the bucket that waited for room goes only while the bucket
+    /// still gives batches, see [`crate::link_pulls::BucketFence::allows`].
     fn hand_over(&mut self, partition_id: u32) {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
             return;
+        };
+        let bucket_fence = if pulled.pending_source == Source::Bucket {
+            let fence = self
+                .logs
+                .peer_bucket(&self.key.origin)
+                .map(|bucket| bucket.fence(self.key.cluster_uid));
+            if !pulled.pending.is_empty() && fence.as_ref().is_none_or(|fence| !fence.allows()) {
+                pulled.pending.clear();
+                pulled
+                    .catch_up
+                    .pause(Instant::now(), self.settings.bucket_pause);
+                return self.after(partition_id, NextRead::Now);
+            }
+            fence
+        } else {
+            None
         };
         let handovers = std::mem::take(&mut pulled.pending);
         match self.logs.hand_over(
             pulled.member.namespace,
             pulled.member.created_revision,
             handovers,
+            bucket_fence,
         ) {
             Ok(outcome) => {
                 pulled.phase = Phase::HandingOver;
@@ -1366,6 +1387,11 @@ impl<L: LinkedLogs> TopicPull<L> {
                 namespace_raw = pulled.member.namespace.inner(),
                 "a pulled batch does not fit in a request of the linked shadow partition"
             );
+        }
+        if matches!(outcome.stop, Some(HandoverStop::BucketFenced)) {
+            pulled
+                .catch_up
+                .pause(Instant::now(), self.settings.bucket_pause);
         }
         let then = std::mem::replace(&mut pulled.then, NextRead::Now);
         let next = match pulled.follow.after_handover(outcome.stop, then) {

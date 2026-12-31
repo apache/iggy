@@ -71,7 +71,7 @@ Each shard therefore measures how late the 10ms consensus ticks of its message p
 - It stays a backup of every partition it stores, so durability does not change.
 - It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
 
-The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+While the node stays in the cluster, a handoff that its overload started and that still drains when the node recovers ends without moving the partition. A move that the rebalancer granted, and the handoff of a node that starts to leave, still go ahead. The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
 
 These settings live under `[cluster.overload]`.
 
@@ -122,7 +122,7 @@ These settings live under `[cluster.coordinator]`.
 | `skip_shard_zero_for_replicas` | `true` | Places replica connections on peer shards instead of shard 0 |
 | `replica_connections_per_peer` | Automatic | TCP links per peer. Every node must use the same effective count. |
 | `skip_shard_zero_for_clients` | `false` | When enabled, excludes shard 0 from client connection placement |
-| `skip_shard_zero_for_partitions` | `false` | When enabled, places no partition on shard 0, so a short stall of the metadata plane there cannot stop the heartbeats of partition groups. A longer one makes the node hand off its partition primaries, and attempt a handoff even to backups that decline them, see [A hang of shard 0](#a-hang-of-shard-0). Keep `skip_shard_zero_for_replicas` enabled with it, and use the same value on every node. A server with one shard refuses to start with it enabled. Older server binaries refuse a TOML configuration that contains this key. Remove the key before a rollback to one of them. |
+| `skip_shard_zero_for_partitions` | `false` | When enabled, places no partition on shard 0, so a short stall of the metadata plane there cannot stop the heartbeats of partition groups. A longer one makes the node hand off its partition primaries, and attempt a handoff even to backups that decline them, see [A hang of shard 0](#a-hang-of-shard-0). The rounds that store the consumer positions of geo topics move to shard 1 with the partitions, so no position round waits for shard 0. A client connected to shard 0 still gets the reply to its consumer offset store through that shard. Keep `skip_shard_zero_for_replicas` enabled with it, and use the same value on every node. A server with one shard refuses to start with it enabled. Older server binaries refuse a TOML configuration that contains this key. Remove the key before a rollback to one of them. |
 
 With `replica_connections_per_peer` omitted, Iggy divides the allocated shard count by the larger of four and the configured roster size, rounds down, and uses one to eight links per peer within the handshake limit. Three nodes with 32 shards each use eight links per peer. Five nodes with 32 shards each use six. If nodes derive different counts, configure a common value that fits the smallest node.
 

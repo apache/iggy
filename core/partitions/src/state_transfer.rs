@@ -93,7 +93,8 @@ use std::time::Instant;
 mod retry_checkpoints;
 
 pub use retry_checkpoints::{
-    ReceiptFrontier, inspect_retry_checkpoint, inspect_retry_checkpoint_frontier,
+    ReceiptCheckpoint, ReceiptFrontier, inspect_receipt_checkpoint, inspect_retry_checkpoint,
+    inspect_retry_checkpoint_frontier,
 };
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
@@ -1553,6 +1554,13 @@ pub enum PartitionTransferUnavailable {
     LocalExpiryUnreadable(std::io::Error),
     /// The machines' snapshot is past the size a receiver accepts.
     StateMachines(StateMachineError),
+    /// The offset file of a consumer or a consumer group of a tiered
+    /// partition did not load, so the offer would carry no offset for it.
+    /// A receiver installs the offsets of the offer in place of its own, and
+    /// as the primary it would then delete objects that a peer still reads
+    /// for that consumer. The refusal ends once a store or a delete of the
+    /// key applies.
+    ConsumerOffsetUnloaded,
 }
 
 impl PartitionTransferUnavailable {
@@ -1573,6 +1581,7 @@ impl PartitionTransferUnavailable {
             | Self::FlushPending
             | Self::AnchorCheckPending
             | Self::StoreCheckPending
+            | Self::ConsumerOffsetUnloaded
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
             | Self::UnprovenAppendReservation { .. }
@@ -1664,6 +1673,11 @@ impl fmt::Display for PartitionTransferUnavailable {
             Self::StateMachines(source) => {
                 write!(f, "cannot offer the state machines: {source}")
             }
+            Self::ConsumerOffsetUnloaded => write!(
+                f,
+                "the offset file of a consumer or a consumer group did not load, so the \
+                 offer of the tiered partition would erase its offset"
+            ),
         }
     }
 }
@@ -1727,6 +1741,8 @@ pub enum PartitionInstallError {
     },
     /// The offer would rewind a committed message frontier, including a shadow's
     /// durable peer frontier while the matching manifest is still being replayed.
+    /// A shadow partition takes a lower frontier that a rewind of its peer log
+    /// explains, see `IggyPartition::proves_peer_rewind`.
     OfferRewindsDurableData {
         /// The next offset that the offer holds.
         offer_next_offset: u64,
@@ -2412,6 +2428,10 @@ struct TransferProofs {
     local_expiry: Option<LocalExpiry>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "an isolated retry, the planted empty tail, the log sweep and a peer rewind are independent flags"
+)]
 pub(crate) struct PendingInstall {
     floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
@@ -2437,6 +2457,10 @@ pub(crate) struct PendingInstall {
     emptied_at: u64,
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
+    /// Whether the offer ends below this replica's frontier, as a rewind of
+    /// the peer log that the replica missed leaves it. The final frontier
+    /// write then lowers the durable frontier to the installed one.
+    rewinds_peer: bool,
     phase: InstallPhase,
     /// The previous history may have log files outside the live segment list.
     sweep_untracked_logs: bool,

@@ -418,6 +418,7 @@ impl ClusterState {
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
