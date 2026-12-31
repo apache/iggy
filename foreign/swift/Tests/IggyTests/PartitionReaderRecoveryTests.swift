@@ -97,6 +97,45 @@ struct PartitionReaderRecoveryTests {
         await server.stop()
     }
 
+    /// A join drops the assignment that the client holds and keeps the member
+    /// registered. A sync that ends then must not take the partitions from the
+    /// reader, or the close moves no offset back and the group skips the batch.
+    @Test func aSyncThatFindsNoCachedAssignmentKeepsTheUndeliveredBatch() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        let fetching = Locked(false)
+        let holds = Locked(true)
+        let held = AsyncSemaphore(permits: 0)
+        let release = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            if let fetch = try? request.fetch, fetch.autoCommit {
+                fetching.withLock { $0 = true }
+                _ = try? await held.acquire(1, deadline: .now + .seconds(3))
+            } else if request.code == CommandCode.syncConsumerGroup.rawValue, fetching.withLock({ $0 }), holds.exchange(false) {
+                held.release(1)
+                _ = try? await release.acquire(1, deadline: .now + .seconds(3))
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .onRead)
+        #expect(try await reader.nextBatch()?.messages.map(\.offset) == [0, 1])
+        #expect(topic.stored[1] == 1)
+
+        let state = client.core.groupState
+        state.clearSessionScoped()
+        state.applySync(memberGroupKey, member: (generation: 1, partitions: [1]), scope: state.sessionScope)
+        state.invalidateAssignment(memberGroupKey)
+        let syncs = await requests(server, .syncConsumerGroup).count
+        release.release(1)
+        #expect(await eventually { await requests(server, .syncConsumerGroup).count > syncs })
+        try await reader.close()
+        #expect(topic.stored[1] == nil)
+        await client.shutdown()
+        await server.stop()
+    }
+
     @Test func aLostReadCannotAccountForAnOffsetBeyondItsBatch() async throws {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
@@ -134,8 +173,10 @@ struct PartitionReaderRecoveryTests {
         try await changeSession(of: client, topic, owner: 3)
         try await consumer.seek(partitionID: 1, to: .next)
         #expect(topic.stored[1] == 7)
-        #expect(try await read(consumer, 1) == [8])
+        // The server stored offset 3 for this consumer, so nobody else receives the messages up to it.
+        #expect(try await read(consumer, 4) == [1, 2, 3, 8])
         await consumer.shutdown()
+        #expect(topic.stored[1] == 8)
         await client.shutdown()
         await server.stop()
     }
