@@ -738,3 +738,93 @@ fn given_a_spill_waiting_for_sync_when_the_view_changes_should_drop_the_stale_co
     assert!(installed.view > old.view);
     assert_eq!(installed.donor, NEW_PRIMARY);
 }
+
+#[test]
+fn given_a_complete_pull_when_a_slow_superblock_write_holds_the_install_should_keep_the_session() {
+    const NEW_PRIMARY: u8 = 1;
+    // Past the stall budget of a session, one retry interval for each of
+    // its retries and one more.
+    const SLOW_WRITE_TICKS: u32 =
+        (consensus::STATE_TRANSFER_MAX_STALL_RETRIES + 3) * partitions::REPAIR_RETRY_TICKS;
+    // Keeps the chunks in flight until the receiver records the new view.
+    const CHUNK_DELAY: u64 = 40;
+    let (mut sim, namespace, sent, old) = start_pull();
+    deliver_in_send_order(&mut sim);
+    *sim.network
+        .link_extra_delay(ProcessId::Replica(old.donor), ProcessId::Replica(LAGGING)) = CHUNK_DELAY;
+    set_superblock_write_delay(&sim, namespace, CONSENSUS_TICK_INTERVAL * SLOW_WRITE_TICKS);
+    grant_primary(&sim, namespace, NEW_PRIMARY);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            let receiver = partition_copy(sim, LAGGING, namespace);
+            receiver.consensus().view() > old.view && receiver.view_persist_pending()
+        }),
+        "the receiver never began to record the new view"
+    );
+    // Only the write that records the new view is slow.
+    set_superblock_write_delay(&sim, namespace, Duration::ZERO);
+    *sim.network
+        .link_extra_delay(ProcessId::Replica(old.donor), ProcessId::Replica(LAGGING)) = 0;
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_copy(sim, LAGGING, namespace)
+                .transfer()
+                .is_some_and(|session| session.artifacts.iter().all(ChunkProgress::complete))
+        }),
+        "the pull never completed, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    let receiver = partition_copy(&sim, LAGGING, namespace);
+    assert!(
+        receiver.view_persist_pending(),
+        "the pull completed after the write"
+    );
+    assert_eq!(receiver.transfer().unwrap().nonce, old.session);
+
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.transfer_history
+                .partition_counts(namespace, LAGGING)
+                .nonempty_completions
+                > 0
+        }),
+        "no install, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    let sessions = sim.transfer_history.partition(namespace, LAGGING);
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|session| session.install == Some(InstallResult::Installed))
+            .map(|session| session.session),
+        Some(old.session),
+        "the receiver threw away its complete pull, sessions {sessions:?}"
+    );
+    assert_eq!(
+        sim.transfer_history.partition_counts(namespace, LAGGING),
+        TransferCounts {
+            nonempty_completions: 1,
+            ..TransferCounts::default()
+        }
+    );
+    assert_receiver_messages(&mut sim, namespace, &[sent]);
+}
+
+/// One TCP connection per link from here on: every frame arrives in send
+/// order, after the shortest delay plus any extra delay of its link.
+fn deliver_in_send_order(sim: &mut Simulator) {
+    sim.network.set_faults(&PacketSimulatorOptions {
+        ordered: true,
+        ..PacketSimulatorOptions::default()
+    });
+}
+
+fn set_superblock_write_delay(sim: &Simulator, namespace: IggyNamespace, delay: Duration) {
+    sim.replicas[usize::from(LAGGING)]
+        .partition_superblocks
+        .borrow()
+        .get(&namespace)
+        .expect("the receiver holds a superblock of the partition")
+        .1
+        .set_write_delay(sim.executor.timer(), delay);
+}

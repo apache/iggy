@@ -33,8 +33,8 @@ use crate::{commit_batch, next_repair_peer};
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
-    Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, StateTransferStage,
-    Status, VsrAction, VsrConsensus,
+    ChunkProgress, Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind,
+    StateTransferStage, Status, VsrAction, VsrConsensus,
 };
 
 use crate::PARKED_VOTE_EXPIRY_TICKS;
@@ -1491,13 +1491,20 @@ where
             let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
                 return ControlFlow::Break(());
             };
+            // A complete pull installs once the local history writes land,
+            // and one superblock write may take far longer than the retries.
+            let install_waits = partition.history_is_busy();
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
+                let install_waits = install_waits
+                    && session.target_accepted
+                    && session.artifacts.iter().all(ChunkProgress::complete);
                 // A nonce-preserving retry renews the same pinned offer
                 // while this node validates or syncs its local files.
                 if session.target_accepted
                     && (session.scan.is_some()
                         || session.spill.is_some()
+                        || install_waits
                         || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
                     && session
                         .idle_ticks
@@ -1532,7 +1539,7 @@ where
                     }
                     return None;
                 }
-                if session.idle_ticks < sweep.repair_retry_ticks {
+                if install_waits || session.idle_ticks < sweep.repair_retry_ticks {
                     return None;
                 }
                 session.idle_ticks = 0;
