@@ -364,7 +364,7 @@ where
             .clean_expired_segments(now, message_expiry, max_bytes)
             .await;
         if removal.invalidates_transfer {
-            self.drop_partition_transfer_state(namespace, partition);
+            self.drop_removed_segment_state(namespace, partition);
         }
         if removal.segments > 0 {
             tracing::debug!(

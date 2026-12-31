@@ -743,7 +743,7 @@ async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_onl
             .on_message(request_transfer_chunk(
                 namespace,
                 NONCE,
-                offset as u64,
+                (0, offset as u64),
                 CHUNK_LEN,
             ))
             .await;
@@ -819,7 +819,12 @@ async fn given_a_partial_retention_unlink_when_cleanup_retries_should_serve_the_
         Some(MessageBag::StateTransferTarget(target)) if target.header().available == 1
     ));
     let request_chunk = |nonce, offset| {
-        request_transfer_chunk(namespace, nonce, offset, u32::try_from(chunk_len).unwrap())
+        request_transfer_chunk(
+            namespace,
+            nonce,
+            (0, offset),
+            u32::try_from(chunk_len).unwrap(),
+        )
     };
 
     std::fs::remove_file(&retired_index).unwrap();
@@ -835,6 +840,7 @@ async fn given_a_partial_retention_unlink_when_cleanup_retries_should_serve_the_
         .await;
     let token = queued_retention(&owner).await;
     owner.on_message(request_chunk(OLD_NONCE, 0)).await;
+    owner.settle_served_reads().await;
     assert!(matches!(
         replies.borrow_mut().pop(),
         Some(MessageBag::StateTransferTarget(target))
@@ -893,6 +899,101 @@ async fn given_a_partial_retention_unlink_when_cleanup_retries_should_serve_the_
     }
 }
 
+/// Retention removes the oldest segment of an offer that a requester pulls.
+/// The offer stays, so the requester goes on with the segments that remain
+/// under the nonce it holds, and only a chunk of the removed segment sends
+/// it back for a new offer.
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_served_offer_when_retention_removes_its_oldest_segment_should_serve_the_rest_under_its_nonce()
+ {
+    const NONCE: u128 = 1;
+    const RETIRED_ARTIFACT: u32 = 0;
+    const LIVE_ARTIFACT: u32 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&replies);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if matches!(
+            message.header().command,
+            Command::StateTransferTarget | Command::StateChunk
+        ) {
+            recorded
+                .borrow_mut()
+                .push(MessageBag::try_from(message).unwrap());
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let chunk_len = owner.state_chunk_len_max();
+    let (retired_log, _) =
+        commit_retention_segments(&owner, namespace, directory.path(), chunk_len * 2).await;
+    let live_bytes = std::fs::read(directory.path().join("00000000000000000001.log")).unwrap();
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target)) if target.header().available == 1
+    ));
+
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .remove_sealed_segments_up_to(0)
+        .await;
+    owner.accept_partition_io_completion(queued_retention(&owner).await);
+    assert!(!retired_log.exists());
+    let chunk_len_u32 = u32::try_from(chunk_len).unwrap();
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (LIVE_ARTIFACT, 0),
+            chunk_len_u32,
+        ))
+        .await;
+    owner.settle_served_reads().await;
+    let reply = replies.borrow_mut().pop();
+    let Some(MessageBag::StateChunk(chunk)) = reply else {
+        panic!(
+            "expected a chunk of the live segment, got {:?}",
+            reply.map(|reply| reply.command())
+        );
+    };
+    assert_eq!(
+        (chunk.header().nonce, chunk.body()),
+        (NONCE, &live_bytes[..chunk_len])
+    );
+
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (RETIRED_ARTIFACT, 0),
+            chunk_len_u32,
+        ))
+        .await;
+    owner.settle_served_reads().await;
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target))
+            if target.header().unavailable_transient == 1 && target.header().nonce == NONCE
+    ));
+}
+
 /// Commit two sealed segments, the second big enough for multiple chunks.
 #[cfg(unix)]
 async fn commit_retention_segments(
@@ -936,7 +1037,7 @@ async fn queued_retention(owner: &IoTestShard) -> super::super::PartitionIoToken
 fn request_transfer_chunk(
     namespace: IggyNamespace,
     nonce: u128,
-    offset: u64,
+    (artifact, offset): (u32, u64),
     len: u32,
 ) -> MessageBag {
     MessageBag::RequestStateChunk(
@@ -949,6 +1050,7 @@ fn request_transfer_chunk(
                 header.replica = TRANSFER_REQUESTER;
                 header.partition_incarnation = SERVED_INCARNATION;
                 header.nonce = nonce;
+                header.artifact = artifact;
                 header.offset = offset;
                 header.len = len;
                 header.seal();

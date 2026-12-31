@@ -47,6 +47,7 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 mod disk_io;
+mod offers;
 
 const STREAM_NAME: &str = "partition-transfer-stream";
 const TOPIC_NAME: &str = "partition-transfer-topic";

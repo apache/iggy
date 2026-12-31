@@ -948,12 +948,12 @@ where
     /// resident payloads behind them.
     ///
     /// Called wherever a partition's segments stop being the bytes an offer
-    /// describes -- retention cleaning, a committed truncate, an install. None of
-    /// the caches can detect that themselves: the builder cache is keyed on
-    /// `commit_op` (which a metadata-plane truncate never moves), the shard's
-    /// offers on the requester, and the payloads on a checksum over the bytes
-    /// that just went away -- so a puller mid-transfer keeps receiving deleted
-    /// data and keeps both expiry clocks reset while doing it.
+    /// describes -- an install, a tiered eviction, a rebuild. None of the
+    /// caches can detect that themselves: the builder cache is keyed on
+    /// `commit_op`, the shard's offers on the requester, and the payloads on a
+    /// checksum over the bytes that just went away -- so a puller mid-transfer
+    /// keeps receiving deleted data and keeps both expiry clocks reset while
+    /// doing it.
     pub(crate) fn drop_partition_transfer_state(
         &self,
         namespace: IggyNamespace,
@@ -963,6 +963,31 @@ where
     {
         partition.clear_state_transfer_offer_cache();
         self.drop_served_state_for(namespace.inner());
+    }
+
+    /// Drop what a removal of leading segments, by retention or a committed
+    /// truncate, makes stale on the serving side of `namespace`: the
+    /// partition's offer cache, a build in progress and the resident payloads.
+    ///
+    /// The served offers stay. A removal can run on every cleaner pass of a busy
+    /// topic, and a pull that restarts on each one may never end. The pull
+    /// takes the oldest segment first, as the removal does, so it usually holds
+    /// what a removal takes. With the resident payloads gone, every chunk is
+    /// read from its file, so a chunk of a removed segment fails its read,
+    /// which evicts that offer and restarts the requester without a charge.
+    pub(crate) fn drop_removed_segment_state(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) where
+        B: MessageBus,
+    {
+        partition.clear_state_transfer_offer_cache();
+        let namespace = namespace.inner();
+        let _: Option<u32> = self.partition_offer_builds.borrow_mut().remove(&namespace);
+        self.served_segment_cache
+            .borrow_mut()
+            .evict_namespace(namespace);
     }
 
     /// Removal and epoch entry both invalidate requester indices and learners.
