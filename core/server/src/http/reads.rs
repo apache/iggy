@@ -1709,40 +1709,6 @@ pub(in crate::http) mod tests {
         .await;
     }
 
-    /// What the partition answers `read` of `uri` with when it holds
-    /// nothing: no message, or a stored offset of 0.
-    fn empty_read_reply(uri: &str, read: &PartitionRead) -> PartitionReadReply {
-        match read {
-            PartitionRead::UnboundPollOnPrimary { metadata, .. } => PartitionReadReply::Poll {
-                context: metadata.context(0),
-                empty_permit: None,
-                fragments: Vec::new().into(),
-                current_offset: 0,
-                encryptor: None,
-                next_offset: None,
-            },
-            PartitionRead::ConsumerOffsetOnPrimary { .. } => PartitionReadReply::ConsumerOffset {
-                stored: Some(0),
-                current_offset: 0,
-            },
-            PartitionRead::Primary
-            | PartitionRead::PrimaryNow
-            | PartitionRead::DeferredPoll(_)
-            | PartitionRead::SessionsRetired { .. }
-            | PartitionRead::RetirementDebt { .. }
-            | PartitionRead::PollOnPrimary { .. }
-            | PartitionRead::Poll { .. }
-            | PartitionRead::ConsumerOffset { .. }
-            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
-            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
-            | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. }
-            | PartitionRead::Uncommitted => {
-                panic!("{uri} sent an unexpected partition read")
-            }
-        }
-    }
-
     async fn assert_read_refused_after_topic_recreation(uri: &str) {
         let (sender, shard_inbox, _shard_replies) = shard_channel(0, 1, 1);
         let state = read_state_on(Some(sender), None);
@@ -1846,7 +1812,8 @@ pub(in crate::http) mod tests {
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
             | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {
                 panic!("{uri} sent an unexpected partition read")
             }
         }

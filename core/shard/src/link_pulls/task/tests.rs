@@ -20,6 +20,7 @@
 
 use iggy_object_store::{KeyLayout, ManifestSegment, MemoryStore, SEGMENT_HASH_LEN};
 use metadata::stm::stream::LinkedShadowSource;
+use partitions::LinkGeneration;
 
 use super::super::catch_up::SegmentStart;
 use super::super::tests::piece_of;
@@ -69,6 +70,7 @@ impl LinkedLogs for Logs {
         LinkedLogView::Leading {
             next: SHADOW_NEXT,
             committed_next: SHADOW_NEXT,
+            generation: LinkGeneration::NONE,
         }
     }
 
@@ -175,7 +177,8 @@ fn given_a_successor_that_asks_about_the_shadow_while_a_segment_read_is_out_when
  {
     let (mut unasked, unasked_logs, _) = started_pull(true);
     let (unasked_read, unasked_chunk) = read_out(&mut unasked);
-    unasked.on_segment_read(0, unasked_read, Ok(unasked_chunk));
+    let unasked_entry = unasked.partitions[&0].entry;
+    unasked.on_segment_read((0, unasked_entry), unasked_read, Ok(unasked_chunk));
     assert_eq!(
         *unasked_logs.handed.borrow(),
         vec![vec![SHADOW_NEXT, SHADOW_NEXT + 10]],
@@ -185,7 +188,8 @@ fn given_a_successor_that_asks_about_the_shadow_while_a_segment_read_is_out_when
     let (mut pull, logs, status) = started_pull(true);
     let (read, chunk) = read_out(&mut pull);
     let _: bool = status.note_recovery_probe(CLUSTER, Instant::now());
-    pull.on_segment_read(0, read, Ok(chunk));
+    let entry = pull.partitions[&0].entry;
+    pull.on_segment_read((0, entry), read, Ok(chunk));
 
     assert!(logs.handed.borrow().is_empty());
     assert!(pull.partitions[&0].pending.is_empty());
@@ -196,13 +200,14 @@ fn given_the_rest_of_a_bucket_read_that_waits_for_the_pump_when_a_successor_asks
  {
     let (mut pull, logs, status) = started_pull(false);
     let (read, chunk) = read_out(&mut pull);
-    pull.on_segment_read(0, read, Ok(chunk));
+    let entry = pull.partitions[&0].entry;
+    pull.on_segment_read((0, entry), read, Ok(chunk));
     assert_eq!(pull.partitions[&0].pending.len(), 2, "the pump had no room");
     assert!(matches!(pull.partitions[&0].phase, Phase::Waiting { .. }));
 
     let _: bool = status.note_recovery_probe(CLUSTER, Instant::now());
     logs.room.set(true);
-    pull.on_wake(0);
+    pull.on_wake((0, entry));
 
     assert!(logs.handed.borrow().is_empty());
     assert!(pull.partitions[&0].pending.is_empty());

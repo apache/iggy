@@ -1675,6 +1675,7 @@ async fn given_a_recovering_linked_partition_when_scanned_should_list_none_and_p
                 gap: HandoverGap::Next,
                 skips: Vec::new(),
             }],
+            None,
         )
         .await;
 
