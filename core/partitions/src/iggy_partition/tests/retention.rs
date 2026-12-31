@@ -30,8 +30,8 @@ use crate::state_transfer::{
     ExpiryReservation, LOCAL_EXPIRY_FILE, LocalExpiry, STAGING_SUFFIX, fsync_dir,
 };
 use crate::{
-    CapturedPartitionIo, IggyPartition, Partition, PartitionIoContinuation, PartitionIoJob,
-    PartitionIoResult, PartitionIoStep, PollingConsumer, Segment, SegmentRemoval,
+    CapturedPartitionIo, IggyPartition, LinkHold, LinkHoldCap, Partition, PartitionIoContinuation,
+    PartitionIoJob, PartitionIoResult, PartitionIoStep, PollingConsumer, Segment, SegmentRemoval,
     iggy_partition::{
         SEGMENT_REMOVAL_BUDGET_PER_PASS, leading_expired_end, leading_oversized_end,
         nth_oldest_sealed_end,
@@ -732,6 +732,37 @@ async fn removal_spends_the_per_pass_budget_and_resumes_on_the_next_pass() {
         "a run that ends on the budget has nothing left to re-stage"
     );
     assert_eq!(segments_len(&exact), 1, "only the active segment survives");
+}
+
+#[compio::test]
+async fn given_a_link_hold_on_the_oldest_segment_when_removing_inline_should_not_ask_to_restage() {
+    const LINK_GROUP: u32 = 7;
+    let mut partition = partition_with_sealed_run(2);
+    partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ExternalGroup,
+        LINK_GROUP,
+        0,
+        0,
+    );
+    let hold = LinkHold {
+        now: IggyTimestamp::from(0),
+        message_expiry: IggyExpiry::NeverExpire,
+        max_bytes: None,
+        holders: vec![LINK_GROUP],
+        group_ids_end: u64::from(LINK_GROUP) + 1,
+        cap: LinkHoldCap::default(),
+    };
+
+    let removal = partition
+        .remove_held_segments_up_to(2 * MESSAGES_PER_SEGMENT - 1, hold)
+        .await;
+
+    assert_eq!(
+        removal,
+        SegmentRemoval::default(),
+        "a pass that the hold stops has nothing to re-stage"
+    );
+    assert_eq!(partition.log.segments().len(), 3);
 }
 
 #[compio::test]

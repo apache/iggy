@@ -517,30 +517,36 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
 
     let refused = controller.accept(plan, &assessment);
 
-    let alternative = RefusedRoute {
-        steps: vec![(
-            historical.key.clone(),
-            destination.clone(),
-            StepMode::CoordinatedRestart,
-        )],
-        reason: RouteRefusal::ModeNotAccepted,
-    };
+    // The search reports every restart that leaves the source, also the one
+    // to the candidate, which does not reach the target.
+    let candidate = candidate_identity().expect("candidate").key;
+    let from = &historical.key;
+    let alternatives: Vec<RefusedRoute> = [&destination, &candidate]
+        .into_iter()
+        .map(|to| RefusedRoute {
+            steps: vec![(from.clone(), to.clone(), StepMode::CoordinatedRestart)],
+            reason: RouteRefusal::ModeNotAccepted,
+        })
+        .collect();
     assert!(
         matches!(&refused, Err(RollingError::NotExecutable(explanation)) if explanation.explain().contains("no_route")),
         "{refused:?}"
     );
     assert_eq!(assessment.routes.feasible, Vec::new());
-    assert_eq!(assessment.routes.refused, vec![alternative]);
+    assert_eq!(assessment.routes.refused, alternatives);
     let explanation = assessment.explain();
     assert_eq!(
         explanation
             .lines()
             .filter(|line| line.starts_with("Refused: ") || line.starts_with("Feasible: "))
             .collect::<Vec<_>>(),
-        vec![format!(
-            "Refused: {} to {destination} by coordinated_restart: the operator does not accept this mode.",
-            historical.key
-        )],
+        [&destination, &candidate]
+            .into_iter()
+            .map(|to| format!(
+                "Refused: {} to {to} by coordinated_restart: the operator does not accept this mode.",
+                historical.key
+            ))
+            .collect::<Vec<_>>(),
         "{explanation}"
     );
     assert_eq!(survey.releases[&NodeSlot(1)].key, historical.key);
