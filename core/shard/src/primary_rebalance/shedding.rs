@@ -88,11 +88,21 @@ impl ForcedHandoffs {
         let _: Option<PreparedPrimaryTransfer> = self.partitions.insert(namespace, request);
     }
 
+    /// Whether `request` is the handoff of `namespace` that the lapse asked
+    /// of a member that declines it.
+    pub(super) fn holds(
+        &self,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+    ) -> bool {
+        self.partitions.get(&namespace) == Some(request)
+    }
+
     /// The handoff `request` of `namespace` was cancelled before its view
     /// change. When it was the one that used the allowance of the
     /// partition, the lapse allows another.
     fn release(&mut self, namespace: IggyNamespace, request: &PreparedPrimaryTransfer) {
-        if self.partitions.get(&namespace) == Some(request) {
+        if self.holds(namespace, request) {
             let _: Option<PreparedPrimaryTransfer> = self.partitions.remove(&namespace);
         }
     }

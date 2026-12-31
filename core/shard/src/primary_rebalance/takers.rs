@@ -24,7 +24,9 @@
 //! that the target and a view change quorum take it, see
 //! [`HeartbeatAnswers`].
 
-use super::{HeartbeatAnswers, HeartbeatTerm, PROBE_TIMEOUT, PrimaryHandoff};
+use super::{
+    ADMISSION_LAPSE_HANDOFF_AFTER, HeartbeatAnswers, HeartbeatTerm, PROBE_TIMEOUT, PrimaryHandoff,
+};
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, commit_batch};
 use consensus::{PartitionsHandle, VsrConsensus};
 use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
@@ -212,12 +214,15 @@ where
     /// sent over their current link takes this partition. A shedding pass
     /// reads the answers of its heartbeats by [`PASS_REFUSALS`], and a grant
     /// of the coordinator those since the capture of its move, or since it
-    /// arrived without one, as [`Self::grant_takers`] does.
+    /// arrived without one, as [`Self::grant_takers`] does. A handoff of a
+    /// node whose credit stayed out reads them as its pass chose the target,
+    /// see [`Self::shed_takers`].
     ///
     /// `None` once the handoff that made `request` ended: the node recovered,
     /// or the shedding pass that made it ended, or the grant expired. Another
-    /// shard can clear the last overload before the next tick of this one
-    /// ends its pass, so the overload is read here too.
+    /// shard can clear the last overload, and shard 0 can renew the credit,
+    /// before the next tick of this one ends its pass, so the overload and the
+    /// lapse are read here too.
     pub(super) fn transfer_takers(
         &self,
         consensus: &VsrConsensus<B>,
@@ -242,6 +247,21 @@ where
                         & answers.takers(namespace, link, PASS_REFUSALS)
                 })
             }
+            PrimaryTransferOrigin::AdmissionLapse => {
+                let PrimaryHandoff::Walking {
+                    shedding: true,
+                    handed_off,
+                    leaving,
+                    answers,
+                    ..
+                } = &*self.primary_handoff.pass.borrow()
+                else {
+                    return None;
+                };
+                (self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER)
+                    && handed_off.contains(&(namespace, *request)))
+                .then(|| self.shed_takers(consensus, namespace, request, *leaving, answers))
+            }
             PrimaryTransferOrigin::Coordinator => {
                 let granted = self.primary_handoff.granted.borrow();
                 match granted.grants.get(&namespace) {
@@ -253,8 +273,34 @@ where
             }
             // Only a node that leaves hands a partition off for shutdown, and
             // it gives the partition away without this check.
-            PrimaryTransferOrigin::Shutdown | PrimaryTransferOrigin::AdmissionLapse => None,
+            PrimaryTransferOrigin::Shutdown => None,
         }
+    }
+
+    /// The voters other than this node that the `answers` of a shedding pass
+    /// show taking the handoff of `namespace` by `request` as the pass chose
+    /// it, one bit per node. The target takes the partition, or only votes
+    /// when a lapse of the credit gave it the partition although it declines,
+    /// see `forced_handoff_target`. Every other member counts while its copy
+    /// votes in the view change, see [`PASS_VOTER_REFUSALS`].
+    fn shed_takers(
+        &self,
+        consensus: &VsrConsensus<B>,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+        leaving: u32,
+        answers: &HeartbeatAnswers,
+    ) -> u32 {
+        let link = |node| self.bus.replica_link_epoch(node);
+        let target_refusals = if self.forced_handoffs.borrow().holds(namespace, request) {
+            PASS_VOTER_REFUSALS
+        } else {
+            PASS_REFUSALS
+        };
+        let target = 1_u32.checked_shl(u32::from(request.target)).unwrap_or(0);
+        let takers = (answers.takers(namespace, link, target_refusals) & target)
+            | (answers.takers(namespace, link, PASS_VOTER_REFUSALS) & !target);
+        self.handoff_candidates(consensus, leaving) & takers
     }
 
     /// The coordinator captured the commit point of the partition of

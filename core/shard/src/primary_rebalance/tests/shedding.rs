@@ -1617,6 +1617,56 @@ fn given_a_forced_handoff_when_the_credit_returns_should_forget_it_while_the_nod
     assert!(shedding(&shard), "the overload keeps the pass");
 }
 
+/// A node whose credit stayed out checks its handoff again before the
+/// transfer, by the answers that its pass chose the target by: a member that
+/// takes the partition, or one that declines it when no member took it. The
+/// node keeps the partition once the credit returned.
+#[compio::test]
+async fn given_a_handoff_of_a_lapsed_credit_when_its_transfer_applies_should_move_the_partition_while_the_lapse_lasts()
+ {
+    for (answer, credit_returns, expected, case) in [
+        (0, false, Status::ViewChange, "a member takes the partition"),
+        (
+            CommitReplyEntry::LEAVING,
+            false,
+            Status::ViewChange,
+            "every member declines it",
+        ),
+        (
+            CommitReplyEntry::LEAVING,
+            true,
+            Status::Normal,
+            "the credit returned",
+        ),
+    ] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        lapse_admission(&shard);
+        if answer == 0 {
+            shard.tick_primary_shedding();
+            answer_heartbeats(&shard, &[SOURCE, TARGET], answer);
+            shard.tick_primary_handoff();
+        } else {
+            pass_with_declines(&shard, namespace, &[SOURCE, TARGET]);
+        }
+        let request = handed_off_transfer(&shard);
+        assert_eq!(
+            request.origin,
+            PrimaryTransferOrigin::AdmissionLapse,
+            "{case}"
+        );
+        // The drain ends as it would before the transfer applies.
+        let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.cancel_primary_transfer_of(&request), "{case}");
+        if credit_returns {
+            credit_admission(&shard);
+        }
+
+        assert_eq!(apply(&shard, namespace, request).await, expected, "{case}");
+    }
+}
+
 /// A forced handoff must pick only a member that answered this pass with a
 /// healthy voting copy, never a silent peer that still sits in the consensus
 /// quorum window or an unavailable or drained peer.
